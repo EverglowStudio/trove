@@ -726,6 +726,7 @@ struct TargetState {
     active_phase: TaskPhase,
     active_unit: TaskUnit,
     completed_terminal: bool,
+    failed_terminal: bool,
     stages: BTreeMap<StageKey, TargetStageState>,
 }
 
@@ -740,6 +741,7 @@ impl TargetState {
             active_phase: phase,
             active_unit: unit,
             completed_terminal: false,
+            failed_terminal: false,
             stages: BTreeMap::new(),
         }
     }
@@ -1158,7 +1160,10 @@ impl ProgressMeter {
             {
                 target.completed_terminal = true;
             }
-            if obs_is_running && !target.completed_terminal {
+            if matches!(obs.phase, TaskPhase::Failed | TaskPhase::Cancelled) {
+                target.failed_terminal = true;
+            }
+            if obs_is_running && !target.completed_terminal && !target.failed_terminal {
                 active_in_frame.insert(obs.target_key.clone());
             }
 
@@ -1268,6 +1273,26 @@ impl ProgressMeter {
         true
     }
 
+    /// Record a liveness heartbeat frame (`heartbeat_only`) carrying an advancing sequence
+    /// number so subsequent data frames do not trigger a synthetic `sequence_gap` window reset.
+    pub fn observe_heartbeat(&mut self, meta: &ObservationMeta) -> bool {
+        if self.terminal.is_some() {
+            return false;
+        }
+        let now = self.clock.now();
+        let reset_baseline = match self.accept_meta(meta) {
+            MetaAcceptance::Reject => return false,
+            MetaAcceptance::Accept => false,
+            MetaAcceptance::ResetBaseline => true,
+        };
+        self.disconnected = false;
+        if reset_baseline {
+            self.reset_all_windows(now);
+        }
+        self.sample_tick();
+        true
+    }
+
     /// Record a 1 Hz sampling tick across all active stages (enables stall detection
     /// when no new bytes arrive within the sliding window).
     pub fn sample_tick(&mut self) {
@@ -1277,7 +1302,7 @@ impl ProgressMeter {
         let now = self.clock.now();
         let mut active_stage_keys = BTreeSet::new();
         for target in self.targets.values_mut() {
-            if target.completed_terminal {
+            if target.completed_terminal || target.failed_terminal {
                 continue;
             }
             for (&stage_key, stage) in &mut target.stages {

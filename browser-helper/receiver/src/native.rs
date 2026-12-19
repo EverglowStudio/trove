@@ -29,7 +29,7 @@ pub use bridge::{
     MAX_BRIDGE_STAGE_METERS, MAX_EXTERNAL_INPUT_BYTES, MAX_JOB_TARGETS_PAGE_BYTES,
     MAX_SUBSCRIPTION_TAGS, SubscriptionBlockReason, SubscriptionEligibility, SubscriptionState,
     TagMatchMode, evaluate_subscription_eligibility, fit_job_targets_page_to_budget,
-    load_configured_nodes, reveal_in_finder, validate_local_date_type_path,
+    load_configured_nodes, reveal_in_finder, validate_local_date_type_path, validate_target_key,
 };
 pub use client::{CaptureOptions, Client, CredentialTab, Selection, TabMatch};
 pub use credential_status::{

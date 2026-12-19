@@ -437,14 +437,15 @@ impl ManagementStore {
 }
 
 impl ManagementStore {
-    /// Read only the selected live job state. A digest never needs the private
-    /// binding payload, target rows, or a separate transfer query per command.
+    /// Read only the selected live job state plus its binding so the runtime can
+    /// compute authoritative `can_pause` / `can_resume` capabilities consistently
+    /// with `GetJob` and `ListJobs`.
     pub(crate) async fn active_jobs(
         &self,
         state: &'static str,
         workspace: Option<&str>,
         limit: u32,
-    ) -> Result<(Vec<Job>, bool)> {
+    ) -> Result<(Vec<(Job, Binding)>, bool)> {
         use sea_orm::sea_query::{JoinType, Order};
         let mut query = Query::select();
         query
@@ -500,10 +501,8 @@ impl ManagementStore {
                         .map_err(|_| Error::Schema)
                 };
                 let payload: Vec<u8> = row.try_get("", "payload")?;
-                let restartable = decode_binding(&payload)
-                    .map(|binding| crate::runtime::binding_is_restartable(&binding))
-                    .unwrap_or(false);
-                let mut job = Job {
+                let binding = decode_binding(&payload)?;
+                let job = Job {
                     command_id: row.try_get("", "command_id")?,
                     provider_id: row.try_get("", "plugin_id")?,
                     workspace_id: row.try_get("", "workspace_id")?,
@@ -527,8 +526,7 @@ impl ManagementStore {
                     directories_pending: count("directories_pending")?,
                     ..Default::default()
                 };
-                crate::runtime::apply_job_pause_resume_capabilities(&mut job, restartable);
-                Ok(job)
+                Ok((job, binding))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok((jobs, more))

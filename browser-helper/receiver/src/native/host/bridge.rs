@@ -161,6 +161,7 @@ pub(super) struct BridgeHub {
     active_state: Option<(Uuid, BridgeStateFrame)>,
     controller: Option<(Uuid, Option<String>, mpsc::Sender<BridgeRequestFrame>)>,
     inflight_requests: HashMap<String, (Uuid, BridgeErrorCode)>,
+    inflight_target_cursors: HashMap<String, String>,
     capture_metrics: rust_state::Metrics<capture::Metric>,
 }
 
@@ -176,6 +177,7 @@ impl BridgeHub {
             active_state: None,
             controller: None,
             inflight_requests: HashMap::new(),
+            inflight_target_cursors: HashMap::new(),
             capture_metrics: rust_state::Metrics::default(),
         }
     }
@@ -329,6 +331,7 @@ impl BridgeHub {
                 let Some((_, code)) = self.inflight_requests.remove(&req_id) else {
                     continue;
                 };
+                self.inflight_target_cursors.remove(&req_id);
                 let _ = outgoing.try_send(Outgoing {
                     message: NativeMessage::BridgeResponse(Box::new(BridgeResponseFrame::error(
                         &req_id, code, None,
@@ -356,17 +359,28 @@ impl BridgeHub {
             return Ok(());
         }
         self.inflight_requests.remove(&response.request_id);
-        let (response, limit) = if matches!(&response.result, BridgeResult::JobTargetsPage { .. }) {
-            if response.validate().is_ok() {
-                (response, MAX_CONTROL_BYTES)
-            } else {
-                (
-                    BridgeResponseFrame::error(&response.request_id, BridgeErrorCode::Failed, None),
-                    MAX_CONTROL_BYTES,
-                )
+        let after_cursor = self.inflight_target_cursors.remove(&response.request_id);
+        let (response, limit) = match &response.result {
+            BridgeResult::JobTargetsPage { targets, .. } => {
+                let advances_cursor = after_cursor.as_deref().is_none_or(|cursor| {
+                    targets
+                        .first()
+                        .is_none_or(|first| first.target_key.as_str() > cursor)
+                });
+                if response.validate().is_ok() && advances_cursor {
+                    (response, MAX_CONTROL_BYTES)
+                } else {
+                    (
+                        BridgeResponseFrame::error(
+                            &response.request_id,
+                            BridgeErrorCode::Failed,
+                            None,
+                        ),
+                        MAX_CONTROL_BYTES,
+                    )
+                }
             }
-        } else {
-            (response, MAX_FRAME_BYTES)
+            _ => (response, MAX_FRAME_BYTES),
         };
         outgoing
             .try_send(Outgoing {
@@ -814,6 +828,10 @@ impl BridgeHub {
             );
         };
         let req_id = request.request_id.clone();
+        let target_cursor = match &request.action {
+            BridgeAction::LoadJobTargets { cursor, .. } => cursor.clone(),
+            _ => None,
+        };
         let disconnected = if matches!(&request.action, BridgeAction::SubmitCapture { .. }) {
             BridgeErrorCode::Unconfirmed
         } else {
@@ -824,6 +842,9 @@ impl BridgeHub {
                 outgoing,
                 BridgeResponseFrame::error(&req_id, BridgeErrorCode::HostUnavailable, None),
             );
+        }
+        if let Some(cursor) = target_cursor {
+            self.inflight_target_cursors.insert(req_id.clone(), cursor);
         }
         self.inflight_requests
             .insert(req_id, (*owner, disconnected));

@@ -1193,34 +1193,85 @@ impl BridgeResponseFrame {
     }
 }
 
+/// Matches `trove-management`'s exact 64-char lowercase hex target key / cursor format.
+pub fn validate_target_key(value: &str) -> Result<(), Error> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
+}
+
 /// Fit a paginated target list into a single native-messaging response frame
 /// bounded by `byte_budget` (clamped to `MAX_JOB_TARGETS_PAGE_BYTES`).
 ///
-/// When `targets` exceeds the frame budget or `MAX_BRIDGE_JOB_TARGETS`, the
-/// largest prefix that fits is returned with `has_more_targets = true` and
-/// `next_target_cursor` set to the last kept target's `target_key` (or `None`
-/// if even the first target cannot fit).
+/// Enforces exact pagination invariants:
+/// - `after_cursor` (if supplied) must be a valid 64-char lowercase hex target key,
+///   and every target's `target_key` must be a valid 64-char lowercase hex key strictly
+///   greater than `after_cursor` and strictly increasing across `targets`.
+/// - When `original_has_more` is `true`, `targets` must be non-empty and
+///   `original_next_cursor` must be `Some` valid 64-hex key matching the last target's
+///   `target_key`. When `original_has_more` is `false`, `original_next_cursor` must be `None`.
+/// - When `targets` exceeds the frame budget or `MAX_BRIDGE_JOB_TARGETS`, the largest
+///   non-empty prefix that fits is returned with `has_more_targets = true` and
+///   `next_target_cursor` set to the last kept target's `target_key`.
+/// - If `targets` is non-empty and even the first target cannot fit within `budget`,
+///   returns `Err(Error::ResourceExhausted)` rather than emitting an invalid empty page.
+#[allow(clippy::too_many_arguments)]
 pub fn fit_job_targets_page_to_budget(
     request_id: &str,
     node_id: String,
     command_id: String,
+    after_cursor: Option<&str>,
     targets: Vec<BridgeJobTarget>,
     original_has_more: bool,
     original_next_cursor: Option<String>,
     byte_budget: usize,
-) -> BridgeResponseFrame {
+) -> Result<BridgeResponseFrame, Error> {
+    wire::uuid(request_id)?;
+    validate_id(&node_id)?;
+    validate_id(&command_id)?;
+    if let Some(cursor) = after_cursor {
+        validate_target_key(cursor)?;
+    }
+    let mut prev_key = after_cursor;
+    for target in &targets {
+        validate_target_key(&target.target_key)?;
+        if let Some(prev) = prev_key
+            && target.target_key.as_str() <= prev
+        {
+            return Err(Error::InvalidRequest);
+        }
+        prev_key = Some(target.target_key.as_str());
+        validate_bridge_target(target)?;
+    }
+    if original_has_more {
+        let last_key = targets
+            .last()
+            .map(|t| t.target_key.as_str())
+            .ok_or(Error::InvalidRequest)?;
+        let cursor = original_next_cursor
+            .as_deref()
+            .ok_or(Error::InvalidRequest)?;
+        validate_target_key(cursor)?;
+        if cursor != last_key {
+            return Err(Error::InvalidRequest);
+        }
+    } else if original_next_cursor.is_some() {
+        return Err(Error::InvalidRequest);
+    }
+
     let budget = byte_budget.min(MAX_JOB_TARGETS_PAGE_BYTES);
     let max_count = targets.len().min(MAX_BRIDGE_JOB_TARGETS);
     let build = |keep: usize| {
         let truncated = keep < targets.len();
         let kept = targets[..keep].to_vec();
         let has_more_targets = truncated || original_has_more;
-        let next_target_cursor = if truncated {
-            kept.last()
-                .filter(|t| text(&t.target_key, 512).is_ok())
-                .map(|t| t.target_key.clone())
-        } else if original_has_more {
-            original_next_cursor.clone()
+        let next_target_cursor = if has_more_targets {
+            kept.last().map(|t| t.target_key.clone())
         } else {
             None
         };
@@ -1238,6 +1289,19 @@ pub fn fit_job_targets_page_to_budget(
         }
     };
 
+    if targets.is_empty() {
+        let empty = build(0);
+        if serde_json::to_vec(&empty)
+            .map_err(|_| Error::InvalidRequest)?
+            .len()
+            > budget
+        {
+            return Err(Error::ResourceExhausted);
+        }
+        empty.validate()?;
+        return Ok(empty);
+    }
+
     let mut lo = 0usize;
     let mut hi = max_count;
     while lo < hi {
@@ -1250,7 +1314,12 @@ pub fn fit_job_targets_page_to_budget(
             hi = mid - 1;
         }
     }
-    build(lo)
+    if lo == 0 {
+        return Err(Error::ResourceExhausted);
+    }
+    let fitted = build(lo);
+    fitted.validate()?;
+    Ok(fitted)
 }
 
 impl BridgeStateSnapshot {
@@ -1418,7 +1487,7 @@ impl BridgeRequestFrame {
                 validate_id(node_id)?;
                 validate_id(command_id)?;
                 if let Some(cursor) = cursor {
-                    text(cursor, 512).map_err(|_| Error::InvalidRequest)?;
+                    validate_target_key(cursor)?;
                 }
                 if let Some(limit) = limit
                     && (*limit == 0 || *limit > MAX_BRIDGE_JOB_TARGETS as u32)
@@ -2128,18 +2197,29 @@ fn validate_job_targets_page(
     if targets.len() > MAX_BRIDGE_JOB_TARGETS {
         return Err(Error::ResourceExhausted);
     }
-    if let Some(cursor) = next_target_cursor {
-        if !has_more_targets {
-            return Err(Error::InvalidRequest);
-        }
-        text(cursor, 512).map_err(|_| Error::InvalidRequest)?;
-    }
-    let mut target_keys = HashSet::with_capacity(targets.len());
+    let mut prev_key: Option<&str> = None;
     for target in targets {
-        if !target_keys.insert(target.target_key.as_str()) {
+        validate_target_key(&target.target_key)?;
+        if let Some(prev) = prev_key
+            && target.target_key.as_str() <= prev
+        {
             return Err(Error::InvalidRequest);
         }
+        prev_key = Some(target.target_key.as_str());
         validate_bridge_target(target)?;
+    }
+    if has_more_targets {
+        let last_key = targets
+            .last()
+            .map(|t| t.target_key.as_str())
+            .ok_or(Error::InvalidRequest)?;
+        let cursor = next_target_cursor.ok_or(Error::InvalidRequest)?;
+        validate_target_key(cursor)?;
+        if cursor != last_key {
+            return Err(Error::InvalidRequest);
+        }
+    } else if next_target_cursor.is_some() {
+        return Err(Error::InvalidRequest);
     }
     Ok(())
 }

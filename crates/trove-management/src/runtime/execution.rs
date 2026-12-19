@@ -241,6 +241,11 @@ impl Management {
                 },
             };
             let failures = self.failures.clone();
+            let placement_recovery = self
+                .placement_recovery
+                .lock()
+                .expect("placement recovery")
+                .clone();
             let release = self.residency.release();
             let heartbeat_progress = progress.clone();
             let execution = Execution {
@@ -311,7 +316,7 @@ impl Management {
                                     &failures,
                                 );
                                 let jobs = ingestion.jobs();
-                                let job = if let Some(mut publications) = publications {
+                                let mut job = if let Some(mut publications) = publications {
                                     let library = processing_store
                                         .library(&submission.space.workspace_id)?;
                                     let result = Box::pin(publications.observe(
@@ -332,6 +337,17 @@ impl Management {
                                         jobs.query_with_transfer(&submission.key).await?;
                                     job_wire(&binding, &record, Some(&transfer))?
                                 };
+                                let latest_binding = processing_store
+                                    .binding(&submission.key.command_id)
+                                    .await
+                                    .unwrap_or_else(|_| binding.clone());
+                                apply_authoritative_job_capabilities(
+                                    &processing_store,
+                                    placement_recovery.as_ref(),
+                                    &latest_binding,
+                                    &mut job,
+                                )
+                                .await?;
                                 // Subscription projections can outlive execution. Their durable settlement
                                 // schedules indexing and compaction together, including after a restart.
                                 if job.state == "completed"
@@ -426,7 +442,19 @@ impl Management {
         admission.execution_capacity(id)?;
         let store = self.store.clone();
         let ingest = self.ingest.clone();
+        let placement_recovery = self
+            .placement_recovery
+            .lock()
+            .expect("management placement recovery")
+            .clone();
         let delegated_to_settle = admission.delegated.remove(id);
+        if let Some(ref delegated) = delegated_to_settle {
+            let entry = admission
+                .delegated_settled_attempts
+                .entry(id.to_owned())
+                .or_insert(0);
+            *entry = (*entry).max(delegated.attempt);
+        }
         let command_id = id.to_owned();
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -436,22 +464,39 @@ impl Management {
             recovered_placement: None,
             done: owned_with_origin(
                 async move {
-                    let binding = store.binding(&command_id).await?;
-                    // A file binding may have only a product intent. Persist its
-                    // weft-ingest identity before withdrawal, without starting a provider.
-                    let snapshot = ingest.submit(binding.request.clone()).await?;
-                    retained_progress.durable(&snapshot);
-                    retained_progress.draining();
-                    let _ = withdraw(&ingest, &binding).await?;
-                    let (record, transfer) = ingest
-                        .jobs()
-                        .query_with_transfer(&binding.request.key)
+                    let outcome: Result<Job> = async {
+                        let binding = store.binding(&command_id).await?;
+                        // A file binding may have only a product intent. Persist its
+                        // weft-ingest identity before withdrawal, without starting a provider.
+                        let snapshot = ingest.submit(binding.request.clone()).await?;
+                        retained_progress.durable(&snapshot);
+                        retained_progress.draining();
+                        let _ = withdraw(&ingest, &binding).await?;
+                        let (record, transfer) = ingest
+                            .jobs()
+                            .query_with_transfer(&binding.request.key)
+                            .await?;
+                        let mut job = job_wire(&binding, &record, Some(&transfer))?;
+                        apply_authoritative_job_capabilities(
+                            &store,
+                            placement_recovery.as_ref(),
+                            &binding,
+                            &mut job,
+                        )
                         .await?;
-                    let job = job_wire(&binding, &record, Some(&transfer))?;
-                    if let Some(delegated) = delegated_to_settle {
-                        delegated.settle(Ok(job.clone()));
+                        Ok(job)
                     }
-                    Ok(job)
+                    .await;
+                    if let Some(delegated) = delegated_to_settle {
+                        match &outcome {
+                            Ok(job) => delegated.settle(Ok(job.clone())),
+                            Err(_) => delegated.settle(Err(Failure::record(
+                                Error::Conflict,
+                                "cancel_job",
+                            ))),
+                        }
+                    }
+                    outcome
                 },
                 "cancel_job",
                 &self.logging,

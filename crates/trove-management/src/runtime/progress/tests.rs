@@ -1056,3 +1056,127 @@ async fn live_heartbeats_continue_across_pre_ingest_admission_and_post_ingest_dr
     let _ = release_post_ingest.send(());
     owner.await.unwrap();
 }
+
+/// Regression test for delegated monitor lifecycle:
+/// Dropping a `DelegatedExecution` without calling `settle()` (e.g. on an early error during
+/// cancel) MUST immediately cancel and abort its monitor task so it never leaks; and
+/// `stop_for_shutdown()` MUST complete `finish` so active `JobProgressStream` watchers drain
+/// immediately instead of hanging while `Management` remains alive.
+#[tokio::test(start_paused = true)]
+async fn delegated_monitor_guard_aborts_on_drop_and_stop_for_shutdown_drains_watchers() {
+    let make_record = |command_id: &str| {
+        let key = weft_ingest::JobKey {
+            namespace: "trove".into(),
+            command_id: command_id.to_owned(),
+        };
+        let req = weft_ingest::jobs::SubmitJob {
+            key: key.clone(),
+            space: weft_storage::items::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: "ws".into(),
+            },
+            publication_scope: "scope".into(),
+            plugin_id: "fixture".into(),
+            artifact: "v1".into(),
+            target_node: "nas-1".into(),
+            source: "src".into(),
+            expected_root: None,
+            parent_item_id: None,
+            name: "entry".into(),
+            max_file_bytes: 1024,
+            incremental: None,
+        };
+        let snap = weft_ingest::jobs::JobSnapshot {
+            request: req,
+            request_digest: "d".repeat(64),
+            state: JobState::Running,
+            revision: 1,
+            attempt: 1,
+            worker_id: Some("mac-1".into()),
+            lease_until_ms: Some(60_000),
+            root_target: None,
+            candidate_checkpoint: None,
+            confirmed_skips: 0,
+            skip_counts: Default::default(),
+            targets: 1,
+            published_files: 0,
+            published_bytes: 0,
+            placements: 0,
+            paused_by_user: false,
+            failure: None,
+        };
+        (key, JobRecord::Full(Box::new(snap)), JobTransfer::default())
+    };
+
+    // 1) Dropping DelegatedExecution without settle() aborts its monitor task cleanly.
+    let parent_stop = CancellationToken::new();
+    let (key1, rec1, transfer1) = make_record(&uuid::Uuid::now_v7().to_string());
+    let delegated1 = DelegatedExecution::start(
+        &key1,
+        "nas-1",
+        "mac-1",
+        "ws",
+        1,
+        "a".repeat(64),
+        &rec1,
+        &transfer1,
+        &parent_stop,
+    );
+    let mut watch_rx = delegated1.progress.0.subscribe();
+    let monitor_stop = delegated1.monitor.stop.clone();
+    let weak_monitor = std::sync::Arc::downgrade(&delegated1.monitor);
+    // Drop delegated1 without calling settle() (simulating an early error return).
+    drop(delegated1);
+    tokio::task::yield_now().await;
+    assert!(
+        monitor_stop.is_cancelled(),
+        "Dropping DelegatedExecution must cancel monitor stop token"
+    );
+    assert!(
+        weak_monitor.upgrade().is_none(),
+        "DelegatedMonitorGuard must be dropped with no lingering Arc references"
+    );
+    // Monitor task must drop its cloned ProgressState sender so watch_rx closes immediately.
+    let closed = tokio::time::timeout(Duration::from_millis(50), watch_rx.changed())
+        .await
+        .expect("aborted monitor task must close progress watch sender promptly");
+    assert!(
+        closed.is_err(),
+        "watch sender must be closed once monitor task aborts"
+    );
+
+    // 2) stop_for_shutdown() completes `finish` and wakes active JobProgressStream without hanging.
+    let (key2, rec2, transfer2) = make_record(&uuid::Uuid::now_v7().to_string());
+    let delegated2 = DelegatedExecution::start(
+        &key2,
+        "nas-1",
+        "mac-1",
+        "ws",
+        1,
+        "b".repeat(64),
+        &rec2,
+        &transfer2,
+        &parent_stop,
+    );
+    let mut stream = delegated2.progress();
+    let initial = stream.message().await.expect("initial live frame");
+    assert_eq!(initial.state, TaskState::Running);
+
+    let handle = delegated2.stop_for_shutdown();
+    if let Some(handle) = handle {
+        handle.await.unwrap();
+    }
+    let terminal = tokio::time::timeout(Duration::from_millis(50), stream.message())
+        .await
+        .expect("stop_for_shutdown must wake active watcher without hanging")
+        .expect("watcher must observe terminal failure/shutdown frame");
+    assert_eq!(terminal.state, TaskState::Failed);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), stream.message())
+            .await
+            .expect("watcher EOF must not hang")
+            .is_none()
+    );
+    // Keeping `delegated2` alive still did NOT hang `stream`.
+    drop(delegated2);
+}

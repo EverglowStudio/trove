@@ -3412,6 +3412,65 @@ impl ManagementStore {
     /// Atomically resume a paused subscription run by its original `command_id`.
     /// Returns `Ok(true)` when the subscription scheduler should be woken to claim/continue it,
     /// `Ok(false)` when it is already actively running.
+    /// Read-only check mirroring `resume_paused_subscription_run`'s SQL/runtime invariants.
+    /// Returns `Ok(Some((subscription_item_id, requires_enabled)))` when the run is eligible
+    /// to pause/resume in SQL, or `Ok(None)` when superseded, dry-run, paused for credentials,
+    /// or its checkpoint/backfill window no longer permits resuming.
+    pub(crate) async fn subscription_run_resume_eligible(
+        &self,
+        binding: &Binding,
+    ) -> Result<Option<(String, bool)>> {
+        let command_id = binding.request.key.command_id.as_str();
+        let Some(current) = runs::Entity::find_by_id(command_id.to_owned())
+            .one(&self.connection)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if current.dry_request.is_some() {
+            return Ok(None);
+        }
+        let Some(state) = states::Entity::find_by_id(current.subscription_item_id.clone())
+            .one(&self.connection)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if state.paused_reason.is_some() {
+            return Ok(None);
+        }
+        if state
+            .active_command_id
+            .as_deref()
+            .is_some_and(|active| active != command_id)
+        {
+            return Ok(None);
+        }
+        if current.window_id.is_none() && state.checkpoint_bytes != current.committed_checkpoint {
+            return Ok(None);
+        }
+        if let Some(window_id) = &current.window_id {
+            let queue = windows(&state)?;
+            let Some(window) = queue.iter().find(|w| &w.window_id == window_id) else {
+                return Ok(None);
+            };
+            if window.completed || window.archived {
+                return Ok(None);
+            }
+            let expected_incremental = IncrementalDiscovery::Backfill {
+                after: window.after.to_vec(),
+                through: window.through.to_vec(),
+            };
+            if binding.request.incremental.as_ref() != Some(&expected_incremental) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((
+            current.subscription_item_id,
+            current.window_id.is_none(),
+        )))
+    }
+
     pub(crate) async fn resume_paused_subscription_run(
         &self,
         key: &weft_ingest::JobKey,

@@ -268,6 +268,7 @@ impl Worker {
                                 cancel,
                                 reporter: work_reporter,
                                 active_target,
+                                totals: std::sync::Mutex::new(WorkerTotals::default()),
                             };
                             let outcome = execution.run().await;
                             drop(execution);
@@ -331,6 +332,118 @@ impl Worker {
     }
 }
 
+#[derive(Default)]
+struct WorkerTotals {
+    saw_root: bool,
+    partial: bool,
+    directories_pending: u64,
+    targets_known: u64,
+    targets_done: u64,
+    bytes_done_total: u64,
+    bytes_total: u64,
+    files_without_size: u64,
+}
+
+impl WorkerTotals {
+    fn record_root(&mut self, root: &SourceTarget, reporter: &DelegatedProgressReporter) {
+        self.saw_root = true;
+        if root.directory {
+            self.directories_pending = self.directories_pending.saturating_add(1);
+        } else {
+            self.targets_known = self.targets_known.saturating_add(1);
+            if let Some(size) = root.size {
+                self.bytes_total = self.bytes_total.saturating_add(size);
+            } else {
+                self.files_without_size = self.files_without_size.saturating_add(1);
+            }
+        }
+        self.publish(reporter);
+    }
+
+    fn record_directory_page(
+        &mut self,
+        started_with_cursor: bool,
+        targets: &[SourceTarget],
+        is_final: bool,
+        reporter: &DelegatedProgressReporter,
+    ) {
+        if !self.saw_root || started_with_cursor {
+            self.partial = true;
+            return;
+        }
+        for target in targets {
+            if target.directory {
+                self.directories_pending = self.directories_pending.saturating_add(1);
+            } else {
+                self.targets_known = self.targets_known.saturating_add(1);
+                if let Some(size) = target.size {
+                    self.bytes_total = self.bytes_total.saturating_add(size);
+                } else {
+                    self.files_without_size = self.files_without_size.saturating_add(1);
+                }
+            }
+        }
+        if is_final {
+            self.directories_pending = self.directories_pending.saturating_sub(1);
+        }
+        self.publish(reporter);
+    }
+
+    fn record_resolved_size(
+        &mut self,
+        expected_size: Option<u64>,
+        resolved_size: Option<u64>,
+        reporter: &DelegatedProgressReporter,
+    ) {
+        if !self.saw_root || self.partial {
+            return;
+        }
+        if expected_size.is_none()
+            && let Some(size) = resolved_size
+        {
+            self.files_without_size = self.files_without_size.saturating_sub(1);
+            self.bytes_total = self.bytes_total.saturating_add(size);
+            self.publish(reporter);
+        }
+    }
+
+    fn record_target_done(
+        &mut self,
+        published_bytes: Option<u64>,
+        reporter: &DelegatedProgressReporter,
+    ) {
+        self.targets_done = self.targets_done.saturating_add(1);
+        if let Some(bytes) = published_bytes {
+            self.bytes_done_total = self.bytes_done_total.saturating_add(bytes);
+        }
+        self.publish(reporter);
+    }
+
+    fn publish(&self, reporter: &DelegatedProgressReporter) {
+        if !self.saw_root || self.partial {
+            return;
+        }
+        let targets_final = self.directories_pending == 0;
+        let total_kind = if targets_final && self.files_without_size == 0 {
+            TaskTotalKind::Exact
+        } else if targets_final && self.targets_known > 0 {
+            TaskTotalKind::Estimated
+        } else {
+            TaskTotalKind::Unspecified
+        };
+        let bytes_total = ((targets_final && self.files_without_size == 0) || self.bytes_total > 0)
+            .then_some(self.bytes_total);
+        reporter.set_totals(
+            Some(self.targets_known),
+            Some(self.targets_done),
+            Some(targets_final),
+            Some(self.bytes_done_total),
+            bytes_total,
+            total_kind,
+        );
+    }
+}
+
 struct Execution<'a> {
     worker: &'a Worker,
     assignment: &'a Assignment,
@@ -340,6 +453,7 @@ struct Execution<'a> {
     cancel: CancellationToken,
     reporter: Arc<DelegatedProgressReporter>,
     active_target: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    totals: std::sync::Mutex<WorkerTotals>,
 }
 impl Execution<'_> {
     async fn run(&self) -> Result<(), ConnectError> {
@@ -359,6 +473,10 @@ impl Execution<'_> {
                         .map_err(provider_error)?
                         .into_root()
                         .await?;
+                    self.totals
+                        .lock()
+                        .expect("delegated worker totals")
+                        .record_root(&target, &self.reporter);
                     client.record(proof, &PullUpdate::Root(target)).await?;
                 }
                 PullWork::Directory {
@@ -410,6 +528,7 @@ impl Execution<'_> {
                 PROVIDER_TIMEOUT,
             )
             .map_err(provider_error)?;
+        let started_with_cursor = !cursor.is_empty();
         let result = async {
             let mut discovered = 0u64;
             loop {
@@ -429,7 +548,17 @@ impl Execution<'_> {
                         "discovery continued after final page",
                     ));
                 }
-                discovered = discovered.saturating_add(frame.targets.len() as u64);
+                let page_targets: Vec<SourceTarget> = frame.targets.iter().map(source).collect();
+                discovered = discovered.saturating_add(page_targets.len() as u64);
+                self.totals
+                    .lock()
+                    .expect("delegated worker totals")
+                    .record_directory_page(
+                        started_with_cursor,
+                        &page_targets,
+                        frame.r#final,
+                        &self.reporter,
+                    );
                 self.reporter.set_run_stage(TaskStage {
                     completed: discovered,
                     total: frame.r#final.then_some(discovered),
@@ -459,7 +588,7 @@ impl Execution<'_> {
                             directory: target.key(),
                             cursor,
                             next_cursor: next_cursor.clone(),
-                            targets: frame.targets.iter().map(source).collect(),
+                            targets: page_targets,
                             checkpoints: frame.checkpoints,
                             candidate_checkpoint: frame.candidate_checkpoint,
                             confirmed_skips: frame.confirmed_skips,
@@ -484,15 +613,22 @@ impl Execution<'_> {
         parent: Option<&str>,
         name: &str,
     ) -> Result<(), ConnectError> {
+        let target_key = target.key();
         let mut retried = false;
         loop {
             match self.file(target, parent, name).await {
                 Ok(()) => return Ok(()),
-                Err(FileError::Job(e)) => return Err(e),
+                Err(FileError::Job(e)) => {
+                    *self.active_target.lock().expect("delegated active target") = None;
+                    self.reporter.clear_target(&target_key);
+                    return Err(e);
+                }
                 Err(FileError::Target(code))
                     if !retried
                         && matches!(code, ErrorCode::Unavailable | ErrorCode::DeadlineExceeded) =>
                 {
+                    *self.active_target.lock().expect("delegated active target") = None;
+                    self.reporter.clear_target(&target_key);
                     retried = true;
                     tokio::select! {
                         _ = self.cancel.cancelled() => return Err(cancelled()),
@@ -500,13 +636,19 @@ impl Execution<'_> {
                     }
                 }
                 Err(FileError::Target(code)) => {
+                    *self.active_target.lock().expect("delegated active target") = None;
+                    self.reporter.finish_target(&target_key, TaskState::Failed);
+                    self.totals
+                        .lock()
+                        .expect("delegated worker totals")
+                        .record_target_done(None, &self.reporter);
                     return self
                         .worker
                         .client
                         .record(
                             &self.assignment.proof,
                             &PullUpdate::TargetFailed {
-                                target_key: target.key(),
+                                target_key,
                                 code: code.grpc_code() as i32,
                             },
                         )
@@ -554,9 +696,26 @@ impl Execution<'_> {
             .await?
         else {
             *self.active_target.lock().expect("delegated active target") = None;
+            self.reporter
+                .finish_target(&target_key, TaskState::Cancelled);
+            self.totals
+                .lock()
+                .expect("delegated worker totals")
+                .record_target_done(None, &self.reporter);
             return Ok(());
         };
         let pinned_key = pinned.key();
+        if pinned_key != target_key {
+            self.reporter.clear_target(&target_key);
+            self.reporter
+                .set_current_target(Some(pinned_key.clone()), Some(name.to_owned()));
+            *self.active_target.lock().expect("delegated active target") =
+                Some((pinned_key.clone(), name.to_owned()));
+        }
+        self.totals
+            .lock()
+            .expect("delegated worker totals")
+            .record_resolved_size(target.size, pinned.size, &self.reporter);
         self.reporter
             .observe_target_stage(DelegatedTargetStageObservation {
                 target_key: pinned_key.clone(),
@@ -590,9 +749,17 @@ impl Execution<'_> {
                     stop.cancel();
                     let _ = import.await;
                     *self.active_target.lock().expect("delegated active target") = None;
+                    self.reporter.clear_target(&pinned_key);
                     return Err(cancelled().into());
                 }
-                manifest = &mut import => manifest.map_err(cas_error)?,
+                manifest = &mut import => match manifest.map_err(cas_error) {
+                    Ok(manifest) => manifest,
+                    Err(error) => {
+                        *self.active_target.lock().expect("delegated active target") = None;
+                        self.reporter.clear_target(&pinned_key);
+                        return Err(error.into());
+                    }
+                },
             }
         };
         drop(scratch);
@@ -680,6 +847,12 @@ impl Execution<'_> {
                     target_status: TaskState::Succeeded.into(),
                     ..Default::default()
                 });
+            self.totals
+                .lock()
+                .expect("delegated worker totals")
+                .record_target_done(Some(manifest.size), &self.reporter);
+        } else {
+            self.reporter.clear_target(&pinned_key);
         }
         *self.active_target.lock().expect("delegated active target") = None;
         // Only this temporary staging CAS contains this copy. NAS owns the published file.
@@ -823,14 +996,20 @@ impl<'a> Description<'a> {
         match prepared {
             Ok(Some((pinned, scratch, file, stream))) => {
                 let key = pinned.key();
-                write_stream(
+                if let Err(error) = write_stream(
                     stream,
                     file,
                     pinned.size,
                     limit,
                     reporter.map(|(rep, name)| (rep, key.as_str(), name)),
                 )
-                .await?;
+                .await
+                {
+                    if let Some((rep, _)) = reporter {
+                        rep.clear_target(&key);
+                    }
+                    return Err(error);
+                }
                 Ok(Some((pinned, scratch)))
             }
             skipped => {

@@ -68,6 +68,7 @@ pub(crate) struct Admission {
     external: external::ExternalAdmission,
     executions: BTreeMap<String, Execution>,
     delegated: BTreeMap<String, progress::DelegatedExecution>,
+    delegated_settled_attempts: BTreeMap<String, u64>,
 }
 pub(crate) type Completion<T> = Owned<std::result::Result<T, Failure>>;
 
@@ -502,6 +503,7 @@ impl Management {
                 external: Default::default(),
                 executions: BTreeMap::new(),
                 delegated: BTreeMap::new(),
+                delegated_settled_attempts: BTreeMap::new(),
             }),
             stop,
             failures: Default::default(),
@@ -1013,20 +1015,28 @@ impl Management {
         Ok(binding)
     }
 
-    pub(crate) fn job_is_restartable(&self, binding: &Binding) -> bool {
-        if !binding_is_restartable(binding) {
-            return false;
-        }
-        if binding.placement.is_some()
-            && self
-                .placement_recovery
-                .lock()
-                .expect("placement recovery")
-                .is_none()
-        {
-            return false;
-        }
-        true
+    pub(crate) async fn job_is_restartable(&self, binding: &Binding) -> Result<bool> {
+        let recovery = self
+            .placement_recovery
+            .lock()
+            .expect("placement recovery")
+            .clone();
+        job_binding_is_restartable(&self.store, recovery.as_ref(), binding).await
+    }
+
+    /// Authoritatively compute `(can_pause, can_resume)` matching `PauseJob` / `ResumeJob`
+    /// eligibility across `GetJob`, `ListJobs`, `Submit`, `GetStatusDigest`, `PauseJob`, and `ResumeJob`.
+    pub(crate) async fn apply_job_capabilities(
+        &self,
+        binding: &Binding,
+        job: &mut Job,
+    ) -> Result<()> {
+        let recovery = self
+            .placement_recovery
+            .lock()
+            .expect("placement recovery")
+            .clone();
+        apply_authoritative_job_capabilities(&self.store, recovery.as_ref(), binding, job).await
     }
 
     pub async fn pause(&self, id: &str) -> Result<Job> {
@@ -1036,11 +1046,15 @@ impl Management {
     pub async fn pause_in_workspace(&self, id: &str, workspace_id: Option<&str>) -> Result<Job> {
         let _work = self.continue_work()?;
         let binding = self.binding_in_workspace(id, workspace_id).await?;
-        if !self.job_is_restartable(&binding) {
+        if !self.job_is_restartable(&binding).await? {
             return Err(Error::Catalog(Arc::new(
                 weft_core::ConnectError::failed_precondition(
                     if binding.capture_writeback.is_some() {
                         "one-shot browser capture job cannot be paused because it cannot be resumed"
+                    } else if binding.placement.is_some() {
+                        "placement job cannot be paused because this host cannot recover it"
+                    } else if binding.request.incremental.is_some() {
+                        "subscription run cannot be paused because it cannot be resumed"
                     } else {
                         "non-restartable job cannot be paused without restart parameters"
                     },
@@ -1072,7 +1086,7 @@ impl Management {
             .query_with_transfer(&binding.request.key)
             .await?;
         let job = self.job_receipt(&binding, &record, Some(&transfer)).await?;
-        self.settle_delegated_progress(id, Ok(job.clone()));
+        self.settle_delegated_progress(id, job.attempt, Ok(job.clone()));
         Ok(job)
     }
 
@@ -1442,7 +1456,7 @@ impl Management {
                 value.state = "pending".into();
             }
         }
-        apply_job_pause_resume_capabilities(&mut value, self.job_is_restartable(binding));
+        self.apply_job_capabilities(binding, &mut value).await?;
         Ok(value)
     }
     pub async fn jobs(&self, page: JobPage) -> Result<Jobs> {
@@ -1835,8 +1849,8 @@ impl Management {
                     execution.progress.draining();
                 }
             }
-            let monitors = admission
-                .delegated
+            let drained_delegated = std::mem::take(&mut admission.delegated);
+            let monitors = drained_delegated
                 .values()
                 .filter_map(progress::DelegatedExecution::stop_for_shutdown)
                 .collect::<Vec<_>>();
@@ -2038,19 +2052,61 @@ fn job_wire(
             });
         }
     }
-    apply_job_pause_resume_capabilities(&mut value, binding_is_restartable(binding));
     Ok(value)
 }
 
-pub(crate) fn binding_is_restartable(binding: &Binding) -> bool {
-    binding.request.incremental.is_some()
-        || (binding.capture_writeback.is_none() && binding.recovery_start.is_some())
+pub(crate) async fn job_binding_is_restartable(
+    store: &ManagementStore,
+    placement_recovery: Option<&crate::placement::PlacementRecovery>,
+    binding: &Binding,
+) -> Result<bool> {
+    if binding.request.incremental.is_some() {
+        let Some((subscription_item_id, requires_enabled)) =
+            store.subscription_run_resume_eligible(binding).await?
+        else {
+            return Ok(false);
+        };
+        let library = match store.library(&binding.request.space.workspace_id) {
+            Ok(library) => library,
+            Err(Error::NotFound) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let item = match library.catalog().subscription(subscription_item_id).await {
+            Ok(item) => item,
+            Err(err) if err.code == connectrpc::ErrorCode::NotFound => return Ok(false),
+            Err(err) => return Err(subscriptions::catalog_error(err)),
+        };
+        if requires_enabled && !item.subscription.config.enabled {
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    if binding.capture_writeback.is_some() || binding.recovery_start.is_none() {
+        return Ok(false);
+    }
+    if let Some(placement) = &binding.placement {
+        return Ok(placement_recovery.is_some_and(|prepare| prepare(placement).is_some()));
+    }
+    Ok(true)
 }
 
-pub(crate) fn apply_job_pause_resume_capabilities(job: &mut Job, restartable: bool) {
+pub(crate) async fn apply_authoritative_job_capabilities(
+    store: &ManagementStore,
+    placement_recovery: Option<&crate::placement::PlacementRecovery>,
+    binding: &Binding,
+    job: &mut Job,
+) -> Result<()> {
     let active = matches!(job.state.as_str(), "pending" | "running");
+    let paused = job.state == "paused";
+    if (!active || job.paused_by_user) && !paused {
+        job.can_pause = false;
+        job.can_resume = false;
+        return Ok(());
+    }
+    let restartable = job_binding_is_restartable(store, placement_recovery, binding).await?;
     job.can_pause = restartable && active && !job.paused_by_user;
-    job.can_resume = restartable && job.state == "paused";
+    job.can_resume = restartable && paused;
+    Ok(())
 }
 
 #[cfg(test)]

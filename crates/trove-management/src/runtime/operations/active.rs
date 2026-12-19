@@ -12,20 +12,30 @@ impl Management {
             self.store.active_jobs("running", workspace, limit).await?;
         let (queued, queued_jobs_truncated) =
             self.store.active_jobs("pending", workspace, limit).await?;
-        let mut jobs = |rows: Vec<Job>| {
-            rows.into_iter()
-                .map(|job| {
-                    let progress = live
-                        .remove(&job.command_id)
-                        .filter(|p| p.attempt.is_none() || p.attempt == job.attempt);
-                    ActiveJobDigest {
-                        job: Some(job).into(),
-                        progress: progress.into(),
-                        ..Default::default()
-                    }
-                })
-                .collect()
-        };
+        let mut running_jobs = Vec::with_capacity(running.len());
+        for (mut job, binding) in running {
+            self.apply_job_capabilities(&binding, &mut job).await?;
+            let progress = live
+                .remove(&job.command_id)
+                .filter(|p| p.attempt.is_none() || p.attempt == job.attempt);
+            running_jobs.push(ActiveJobDigest {
+                job: Some(job).into(),
+                progress: progress.into(),
+                ..Default::default()
+            });
+        }
+        let mut queued_jobs = Vec::with_capacity(queued.len());
+        for (mut job, binding) in queued {
+            self.apply_job_capabilities(&binding, &mut job).await?;
+            let progress = live
+                .remove(&job.command_id)
+                .filter(|p| p.attempt.is_none() || p.attempt == job.attempt);
+            queued_jobs.push(ActiveJobDigest {
+                job: Some(job).into(),
+                progress: progress.into(),
+                ..Default::default()
+            });
+        }
         let (mut subscriptions, subscriptions_truncated, kinds) =
             self.store.active_subscriptions(workspace, limit).await?;
         let local = &self.store.node_id;
@@ -125,8 +135,8 @@ impl Management {
         Ok(StatusDigest {
             subscriptions,
             subscriptions_truncated,
-            running_jobs: jobs(running),
-            queued_jobs: jobs(queued),
+            running_jobs,
+            queued_jobs,
             running_jobs_truncated,
             queued_jobs_truncated,
             ..Default::default()

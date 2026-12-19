@@ -11,6 +11,8 @@
 mod support;
 
 use connectrpc::ErrorCode;
+use futures::future::BoxFuture;
+use std::sync::Arc;
 use std::time::Duration;
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,7 +20,12 @@ use trove_core::library::catalog::{
     ExternalId, SubscriptionConfig, SubscriptionDraft, SubscriptionKind, SubscriptionRoute,
 };
 use trove_management::{
+    ManagementStore,
     api::*,
+    placement::{
+        PlacementIntent, PlacementKey, PlacementProcessor, PlacementRecovery, PlacementSnapshot,
+        Processing,
+    },
     rpc,
     subscription_pull::{
         DELEGATED_DISCONNECT_TIMEOUT, DELEGATED_REPORT_INTERVAL, DelegatedProgressReporter,
@@ -26,7 +33,7 @@ use trove_management::{
     },
 };
 use weft_core::items::ItemFile;
-use weft_ingest::jobs::{FileDelivery, SourceTarget};
+use weft_ingest::jobs::{FileDelivery, JobRecord, SourceTarget};
 use weft_plugin_sdk::{CancellationToken, Server};
 
 const MIB: u64 = 1024 * 1024;
@@ -1388,6 +1395,975 @@ async fn server_authoritative_can_pause_and_can_resume_contrasts_uuid_oneshot_ca
     assert_eq!(ordinary_paused.state, "paused");
     assert!(!ordinary_paused.can_pause);
     assert!(ordinary_paused.can_resume);
+
+    drop(client);
+    assert_eq!(h.finish().await, None);
+}
+
+#[tokio::test]
+async fn delegated_interleaved_heartbeat_only_frames_do_not_reset_rate_windows() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (_sub_key, command_id) = submit_delegated_subscription(&h, &client).await;
+
+    tokio::time::pause();
+
+    let PullClaim::Assigned((_, _, claim)) = h
+        .management
+        .claim_subscription_pull(MAC_WORKER, WORKSPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected delegated assignment");
+    };
+    let proof = claim.lease_proof();
+    let root = SourceTarget {
+        id: claim.snapshot().request.source.clone(),
+        name: "root".into(),
+        version: "1".into(),
+        directory: true,
+        size: None,
+        public_metadata: Vec::new(),
+    };
+    let dir_key = root.key();
+    h.management
+        .record_subscription_pull(&proof, PullUpdate::Root(root))
+        .await
+        .unwrap();
+    let _ = h
+        .management
+        .next_subscription_pull_work(&proof)
+        .await
+        .unwrap();
+    let target = SourceTarget {
+        id: "vid-steady".into(),
+        name: "steady.mp4".into(),
+        version: "v1".into(),
+        directory: false,
+        size: Some(100 * MIB),
+        public_metadata: Vec::new(),
+    };
+    let target_key = target.key();
+    h.management
+        .record_subscription_pull(
+            &proof,
+            PullUpdate::Page {
+                directory: dir_key,
+                cursor: Vec::new(),
+                next_cursor: Vec::new(),
+                targets: vec![target],
+                candidate_checkpoint: b"steady-head".to_vec(),
+                confirmed_skips: 0,
+                skip_counts: Vec::new(),
+                checkpoints: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut watch = client
+        .watch_job_progress(JobKey {
+            command_id: command_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let _initial = watch.message().await.unwrap().unwrap();
+
+    let reporter = DelegatedProgressReporter::new(command_id.clone(), 1, MAC_WORKER);
+    let send = |report: DelegatedProgressReport| {
+        let client = &client;
+        let token = proof.token.clone();
+        async move {
+            client
+                .report_delegated_progress(ReportDelegatedProgressRequest {
+                    workspace_id: Some(WORKSPACE.into()),
+                    claim_token: token,
+                    report: Some(report).into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_owned()
+        }
+    };
+
+    // seq 1: data (0 MiB)
+    reporter.observe_target_stage(DelegatedTargetStageObservation {
+        target_key: target_key.clone(),
+        target_name: Some("steady.mp4".into()),
+        phase: TaskPhase::Transfer.into(),
+        unit: TaskUnit::Bytes.into(),
+        stage_state: TaskStageState::Running.into(),
+        stage_instance: 1,
+        completed: 0,
+        total: Some(100 * MIB),
+        total_kind: TaskTotalKind::Exact.into(),
+        waiting_reason: ProgressWaitingReason::None.into(),
+        received_bytes: 0,
+        received_total: Some(100 * MIB),
+        ..Default::default()
+    });
+    let r1 = reporter.next_report();
+    assert!(!r1.heartbeat_only);
+    assert_eq!(r1.sequence, 1);
+    assert!(send(r1).await.accepted);
+
+    // Interleave 500 ms heartbeat_only frames (seq 2, 4, 6, 8) between 1 s data frames (seq 3, 5, 7, 9).
+    // Rate must stay steady at 10 MiB/s with ZERO sequence_gap window resets!
+    for sec in 1..=4u64 {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let hb = reporter.next_report();
+        assert!(hb.heartbeat_only, "interleaved tick must be heartbeat_only");
+        assert_eq!(hb.sequence, sec * 2);
+        assert!(send(hb).await.accepted);
+
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let done = sec * 10 * MIB;
+        reporter.observe_target_stage(DelegatedTargetStageObservation {
+            target_key: target_key.clone(),
+            target_name: Some("steady.mp4".into()),
+            phase: TaskPhase::Transfer.into(),
+            unit: TaskUnit::Bytes.into(),
+            stage_state: TaskStageState::Running.into(),
+            stage_instance: 1,
+            completed: done,
+            total: Some(100 * MIB),
+            total_kind: TaskTotalKind::Exact.into(),
+            waiting_reason: ProgressWaitingReason::None.into(),
+            received_bytes: done,
+            received_total: Some(100 * MIB),
+            ..Default::default()
+        });
+        let data = reporter.next_report();
+        assert!(!data.heartbeat_only);
+        assert_eq!(data.sequence, sec * 2 + 1);
+        assert!(send(data).await.accepted);
+
+        if sec >= 2 {
+            let frame = next_matching!(&mut watch, |f: &JobProgress| {
+                f.stage_meters
+                    .iter()
+                    .any(|m| m.phase == TaskPhase::Transfer && m.completed == done)
+            });
+            assert_eq!(
+                frame.waiting_reason,
+                ProgressWaitingReason::None,
+                "sec={sec}: heartbeat_only must NEVER trigger sequence_gap / Estimating reset"
+            );
+            assert_approx(
+                frame.rate_per_sec,
+                10.0 * MIB as f64,
+                1e-3,
+                "steady rate across interleaved heartbeats",
+            );
+            assert_eq!(
+                frame.eta_seconds,
+                Some(10 - sec),
+                "sec={sec}: ETA must remain steady across interleaved heartbeats"
+            );
+            let active = frame
+                .active_targets
+                .iter()
+                .find(|t| t.target_key == target_key)
+                .expect("active target present");
+            assert_approx(
+                active.rate_per_sec,
+                10.0 * MIB as f64,
+                1e-3,
+                "target steady rate across interleaved heartbeats",
+            );
+            assert_eq!(active.eta_seconds, Some(10 - sec));
+        }
+    }
+
+    tokio::time::resume();
+    drop(watch);
+    drop(client);
+    assert_eq!(h.finish().await, None);
+}
+
+#[tokio::test]
+async fn delegated_unknown_reporter_totals_preserve_durable_exact_totals_and_eta() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (_sub_key, command_id) = submit_delegated_subscription(&h, &client).await;
+
+    tokio::time::pause();
+
+    let PullClaim::Assigned((_, _, claim)) = h
+        .management
+        .claim_subscription_pull(MAC_WORKER, WORKSPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected delegated assignment");
+    };
+    let proof = claim.lease_proof();
+    let root = SourceTarget {
+        id: claim.snapshot().request.source.clone(),
+        name: "root".into(),
+        version: "1".into(),
+        directory: true,
+        size: None,
+        public_metadata: Vec::new(),
+    };
+    let dir_key = root.key();
+    h.management
+        .record_subscription_pull(&proof, PullUpdate::Root(root))
+        .await
+        .unwrap();
+    let _ = h
+        .management
+        .next_subscription_pull_work(&proof)
+        .await
+        .unwrap();
+    let active_file = SourceTarget {
+        id: "active-a".into(),
+        name: "active-a.mp4".into(),
+        version: "v1".into(),
+        directory: false,
+        size: Some(60 * MIB),
+        public_metadata: Vec::new(),
+    };
+    let queued_file = SourceTarget {
+        id: "queued-b".into(),
+        name: "queued-b.mp4".into(),
+        version: "v1".into(),
+        directory: false,
+        size: Some(40 * MIB),
+        public_metadata: Vec::new(),
+    };
+    let active_key = active_file.key();
+    h.management
+        .record_subscription_pull(
+            &proof,
+            PullUpdate::Page {
+                directory: dir_key,
+                cursor: Vec::new(),
+                next_cursor: Vec::new(),
+                targets: vec![active_file, queued_file],
+                candidate_checkpoint: b"totals-head".to_vec(),
+                confirmed_skips: 0,
+                skip_counts: Vec::new(),
+                checkpoints: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut watch = client
+        .watch_job_progress(JobKey {
+            command_id: command_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let _initial = watch.message().await.unwrap().unwrap();
+
+    // Reporter NEVER calls set_totals() (and on step 2 explicitly sends TaskTotalKind::Unknown)
+    // while queued-b remains completely unobserved by the reporter.
+    let reporter = DelegatedProgressReporter::new(command_id.clone(), 1, MAC_WORKER);
+    for sec in 0..=4u64 {
+        if sec > 0 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        if sec == 2 {
+            reporter.set_totals(None, None, None, None, None, TaskTotalKind::Unknown);
+        }
+        let done = sec * 5 * MIB;
+        reporter.observe_target_stage(DelegatedTargetStageObservation {
+            target_key: active_key.clone(),
+            target_name: Some("active-a.mp4".into()),
+            phase: TaskPhase::Transfer.into(),
+            unit: TaskUnit::Bytes.into(),
+            stage_state: TaskStageState::Running.into(),
+            stage_instance: 1,
+            completed: done,
+            total: Some(60 * MIB),
+            total_kind: TaskTotalKind::Exact.into(),
+            waiting_reason: ProgressWaitingReason::None.into(),
+            received_bytes: done,
+            received_total: Some(60 * MIB),
+            ..Default::default()
+        });
+        let resp = client
+            .report_delegated_progress(ReportDelegatedProgressRequest {
+                workspace_id: Some(WORKSPACE.into()),
+                claim_token: proof.token.clone(),
+                report: Some(reporter.next_report()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert!(resp.accepted);
+    }
+
+    let frame = next_matching!(&mut watch, |f: &JobProgress| {
+        f.stage_meters
+            .iter()
+            .any(|m| m.phase == TaskPhase::Transfer && m.completed == 20 * MIB)
+    });
+    assert_eq!(
+        frame.total_kind,
+        TaskTotalKind::Exact,
+        "durable Exact total_kind must never be downgraded to Unknown"
+    );
+    assert_eq!(frame.bytes_total, Some(100 * MIB));
+    assert_eq!(frame.targets_known, 2);
+    assert!(frame.targets_final);
+    assert_approx(frame.rate_per_sec, 5.0 * MIB as f64, 1e-3, "job rate");
+    // Job remaining includes queued unobserved queued-b: (100 - 20) / 5 = 16s.
+    assert_eq!(frame.eta_seconds, Some(16));
+
+    tokio::time::resume();
+    drop(watch);
+    drop(client);
+    assert_eq!(h.finish().await, None);
+}
+
+#[tokio::test]
+async fn delegated_terminal_targets_depart_active_set_and_support_over_128_targets() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (_sub_key, command_id) = submit_delegated_subscription(&h, &client).await;
+
+    tokio::time::pause();
+
+    let PullClaim::Assigned((_, _, claim)) = h
+        .management
+        .claim_subscription_pull(MAC_WORKER, WORKSPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected delegated assignment");
+    };
+    let proof = claim.lease_proof();
+
+    let mut watch = client
+        .watch_job_progress(JobKey {
+            command_id: command_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let _initial = watch.message().await.unwrap().unwrap();
+
+    let reporter = DelegatedProgressReporter::new(command_id.clone(), 1, MAC_WORKER);
+    let send = |report: DelegatedProgressReport| {
+        let client = &client;
+        let token = proof.token.clone();
+        async move {
+            client
+                .report_delegated_progress(ReportDelegatedProgressRequest {
+                    workspace_id: Some(WORKSPACE.into()),
+                    claim_token: token,
+                    report: Some(report).into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_owned()
+        }
+    };
+
+    // Process 159 targets (well past the 128-target cap), mixing Succeeded, Failed, and Cancelled.
+    for idx in 0..159usize {
+        let key = format!("{idx:064x}");
+        let name = format!("item-{idx:03}.mp4");
+        tokio::time::advance(Duration::from_millis(100)).await;
+        reporter.observe_target_stage(DelegatedTargetStageObservation {
+            target_key: key.clone(),
+            target_name: Some(name.clone()),
+            phase: TaskPhase::Transfer.into(),
+            unit: TaskUnit::Bytes.into(),
+            stage_state: TaskStageState::Running.into(),
+            stage_instance: 1,
+            completed: 5 * MIB,
+            total: Some(10 * MIB),
+            total_kind: TaskTotalKind::Exact.into(),
+            waiting_reason: ProgressWaitingReason::None.into(),
+            received_bytes: 5 * MIB,
+            received_total: Some(10 * MIB),
+            target_status: TaskState::Running.into(),
+            ..Default::default()
+        });
+        assert!(send(reporter.next_report()).await.accepted);
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        if idx % 5 == 0 {
+            reporter.finish_target(&key, TaskState::Failed);
+        } else if idx % 7 == 0 {
+            reporter.finish_target(&key, TaskState::Cancelled);
+        } else {
+            reporter.observe_target_stage(DelegatedTargetStageObservation {
+                target_key: key,
+                target_name: Some(name),
+                phase: TaskPhase::Publish.into(),
+                unit: TaskUnit::Items.into(),
+                stage_state: TaskStageState::Finished.into(),
+                stage_instance: 1,
+                completed: 1,
+                total: Some(1),
+                total_kind: TaskTotalKind::Exact.into(),
+                waiting_reason: ProgressWaitingReason::None.into(),
+                target_status: TaskState::Succeeded.into(),
+                ..Default::default()
+            });
+        }
+        assert!(send(reporter.next_report()).await.accepted);
+    }
+
+    // Target #159 (slot > 128!) must still report live progress, rate, and ETA while all 159
+    // prior completed/failed/cancelled targets have departed `active_targets`.
+    let target_159 = format!("{:064x}", 159usize);
+    for step in 0..=3u64 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let done = step * 2 * MIB;
+        reporter.observe_target_stage(DelegatedTargetStageObservation {
+            target_key: target_159.clone(),
+            target_name: Some("item-159.mp4".into()),
+            phase: TaskPhase::Transfer.into(),
+            unit: TaskUnit::Bytes.into(),
+            stage_state: TaskStageState::Running.into(),
+            stage_instance: 1,
+            completed: done,
+            total: Some(10 * MIB),
+            total_kind: TaskTotalKind::Exact.into(),
+            waiting_reason: ProgressWaitingReason::None.into(),
+            received_bytes: done,
+            received_total: Some(10 * MIB),
+            target_status: TaskState::Running.into(),
+            ..Default::default()
+        });
+        assert!(send(reporter.next_report()).await.accepted);
+    }
+
+    let frame = next_matching!(&mut watch, |f: &JobProgress| {
+        f.active_targets
+            .iter()
+            .any(|t| t.target_key == target_159 && t.stage.completed == 6 * MIB)
+    });
+    assert_eq!(
+        frame.active_targets.len(),
+        1,
+        "completed/failed/cancelled targets must depart active_targets cleanly; got {}",
+        frame.active_targets.len()
+    );
+    let active_159 = &frame.active_targets[0];
+    assert_eq!(active_159.target_key, target_159);
+    assert_eq!(active_159.stage.completed, 6 * MIB);
+    assert_approx(
+        active_159.rate_per_sec,
+        2.0 * MIB as f64,
+        1e-3,
+        "target #159 live rate",
+    );
+    assert_eq!(active_159.eta_seconds, Some(2)); // (10 - 6) / 2 = 2s
+
+    tokio::time::resume();
+    drop(watch);
+    drop(client);
+    assert_eq!(h.finish().await, None);
+}
+
+#[tokio::test]
+async fn delegated_invalid_heartbeat_does_not_renew_lease_and_stale_report_cannot_resurrect_paused_watch()
+ {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (_sub_key, command_id) = submit_delegated_subscription(&h, &client).await;
+
+    let PullClaim::Assigned((_, _, claim)) = h
+        .management
+        .claim_subscription_pull(MAC_WORKER, WORKSPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected delegated assignment");
+    };
+    let proof = claim.lease_proof();
+
+    let lease_expiry = |record: JobRecord| match record {
+        JobRecord::Full(s) => s.lease_until_ms.expect("active lease_until_ms"),
+        other => panic!("expected Full job record, got {other:?}"),
+    };
+    let initial_expiry = lease_expiry(h.ingest.jobs().query(&proof.key).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // 1) Invalid report (wrong worker_node_id) on heartbeat_subscription_pull_with_progress
+    //    must reject BEFORE renewing the lease in SQLite!
+    let wrong_worker_report = DelegatedProgressReport {
+        command_id: command_id.clone(),
+        attempt: proof.attempt,
+        execution_node_id: "spoofed-mac".into(),
+        observation_id: "obs-bad".into(),
+        sequence: 1,
+        heartbeat_only: true,
+        ..Default::default()
+    };
+    assert!(
+        h.management
+            .heartbeat_subscription_pull_with_progress(&proof, Some(wrong_worker_report))
+            .await
+            .is_err()
+    );
+    let after_bad_worker = lease_expiry(h.ingest.jobs().query(&proof.key).await.unwrap());
+    assert_eq!(
+        after_bad_worker, initial_expiry,
+        "invalid progress report must NEVER extend lease expiration"
+    );
+
+    // 2) Pause the running delegated job -> watch settles to Paused.
+    //    Stale reports from the paused attempt must fail AND never resurrect the watch.
+    let mut watch = client
+        .watch_job_progress(JobKey {
+            command_id: command_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let live = watch.message().await.unwrap().unwrap().to_owned_message();
+    assert_eq!(live.observation_status, ProgressObservationStatus::Live);
+
+    let paused = client
+        .pause_job(JobKey {
+            command_id: command_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(paused.state, "paused");
+
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        next_matching!(&mut watch, |f: &JobProgress| f.state == TaskState::Paused)
+    })
+    .await
+    .expect("pause must settle watch");
+    assert_eq!(
+        settled.observation_status,
+        ProgressObservationStatus::Completed
+    );
+
+    let stale_report = DelegatedProgressReport {
+        command_id: command_id.clone(),
+        attempt: proof.attempt,
+        execution_node_id: MAC_WORKER.into(),
+        observation_id: "obs-stale".into(),
+        sequence: 2,
+        heartbeat_only: true,
+        ..Default::default()
+    };
+    let stale_rpc_err = client
+        .report_delegated_progress(ReportDelegatedProgressRequest {
+            workspace_id: Some(WORKSPACE.into()),
+            claim_token: proof.token.clone(),
+            report: Some(stale_report.clone()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stale_rpc_err.code, ErrorCode::Aborted);
+    assert!(
+        h.management
+            .heartbeat_subscription_pull_with_progress(&proof, Some(stale_report))
+            .await
+            .is_err()
+    );
+
+    let post_pause = client
+        .get_job_progress(JobKey {
+            command_id: command_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(post_pause.state, TaskState::Paused);
+    assert_eq!(
+        post_pause.observation_status,
+        ProgressObservationStatus::Completed
+    );
+
+    drop(watch);
+    drop(client);
+    assert_eq!(h.finish().await, None);
+}
+
+#[tokio::test]
+async fn management_close_drains_active_delegated_watch_without_hanging() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (_sub_key, command_id) = submit_delegated_subscription(&h, &client).await;
+
+    let PullClaim::Assigned((_, _, _claim)) = h
+        .management
+        .claim_subscription_pull(MAC_WORKER, WORKSPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected delegated assignment");
+    };
+
+    // Keep an extra Arc<Management> alive across close() to verify watchers do NOT hang
+    // waiting for Management to be dropped!
+    let keep_alive = Arc::clone(&h.management);
+    let mut watch = h.management.watch_progress(&command_id).await.unwrap();
+    let live = watch.message().await.expect("initial live delegated frame");
+    assert_eq!(live.observation_status, ProgressObservationStatus::Live);
+
+    // Run close() while keep_alive still holds Arc<Management>.
+    h.transport_stop.cancel();
+    h.server.await.unwrap().unwrap();
+    let close_res = keep_alive.close().await;
+    assert!(
+        close_res.is_ok(),
+        "close must succeed cleanly: {close_res:?}"
+    );
+
+    // Active watcher must promptly terminate (terminal shutdown frame -> EOF), NEVER hang.
+    let mut frames = 0usize;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = watch.message().await {
+            frames += 1;
+            if frame.state == TaskState::Failed {
+                break;
+            }
+        }
+        assert!(watch.message().await.is_none());
+    })
+    .await
+    .expect("Management::close must drain active delegated watchers without hanging");
+    assert!(frames >= 1);
+
+    drop(client);
+    drop(keep_alive);
+}
+
+struct NoopPlacementProcessor;
+
+impl PlacementProcessor for NoopPlacementProcessor {
+    fn process(
+        &self,
+        _store: ManagementStore,
+        _placement: PlacementSnapshot,
+        _cancel: CancellationToken,
+        _shutdown: CancellationToken,
+    ) -> BoxFuture<'static, trove_management::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_authoritative_capabilities_cover_placement_recovery_disabled_subscriptions_and_digest_parity()
+ {
+    let h = Harness::open().await;
+    let nas_node = h.platform.identity().await.unwrap();
+    let client = rpc::connect(&h.socket).await.unwrap();
+
+    // 1) Placement recovery callback IS registered (`Some`), returning `Some` for `Original`
+    //    and `None` for `Mp4StreamCopy` (modeling a host lacking remux capability).
+    let files = Arc::clone(&h.files);
+    let recovery: PlacementRecovery = Arc::new(move |snapshot: &PlacementSnapshot| match snapshot
+        .intent
+        .processing
+    {
+        Processing::Original => Some((
+            Arc::new(NoopPlacementProcessor) as Arc<dyn PlacementProcessor>,
+            Arc::clone(&files),
+        )),
+        Processing::Mp4StreamCopy { .. } => None,
+    });
+    h.management.set_placement_recovery(recovery).await.unwrap();
+
+    let source_a = Source {
+        id: id(),
+        workspace_id: WORKSPACE.into(),
+        provider: "management-fixture".into(),
+        execution_node_id: nas_node.clone(),
+        remote_id: "progress-gated".into(),
+        label: "Placement Source".into(),
+        entry_name: "fixture.bin".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let rev_a = h
+        .management
+        .store
+        .mutate(mutation(source_a.clone()))
+        .await
+        .unwrap()
+        .record
+        .revision;
+
+    let expected_root = SourceTarget {
+        id: "progress-gated".into(),
+        name: "fixture.bin".into(),
+        version: "v1".into(),
+        directory: false,
+        size: Some(CONTENT.len() as u64),
+        public_metadata: Vec::new(),
+    };
+
+    let remux_cmd = id();
+    let remux_key = PlacementKey {
+        execution_node_id: nas_node.clone(),
+        job: weft_ingest::JobKey {
+            namespace: "trove".into(),
+            command_id: remux_cmd.clone(),
+        },
+    };
+    h.management
+        .submit_placement(PlacementIntent {
+            key: remux_key.clone(),
+            source_id: source_a.id.clone(),
+            expected_source_revision: rev_a,
+            artifact: "v1".into(),
+            max_file_bytes: 1024 * 1024,
+            expected_root: expected_root.clone(),
+            save_node_ids: vec![nas_node.clone()],
+            processing: Processing::Mp4StreamCopy {
+                streams: vec![0, 1],
+            },
+        })
+        .await
+        .unwrap();
+
+    let orig_cmd = id();
+    let orig_key = PlacementKey {
+        execution_node_id: nas_node.clone(),
+        job: weft_ingest::JobKey {
+            namespace: "trove".into(),
+            command_id: orig_cmd.clone(),
+        },
+    };
+    h.management
+        .submit_placement(PlacementIntent {
+            key: orig_key.clone(),
+            source_id: source_a.id.clone(),
+            expected_source_revision: rev_a,
+            artifact: "v1".into(),
+            max_file_bytes: 1024 * 1024,
+            expected_root,
+            save_node_ids: vec![nas_node.clone()],
+            processing: Processing::Original,
+        })
+        .await
+        .unwrap();
+
+    let guard_a = h.files.acquire_use().await.unwrap();
+    let exec_remux = h
+        .management
+        .start_placement(
+            &remux_key,
+            start(&remux_cmd),
+            (Arc::new(NoopPlacementProcessor), guard_a),
+        )
+        .await
+        .unwrap();
+    let (mut gate_a, _) = tokio::time::timeout(Duration::from_secs(5), h.events.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut marker = [0u8; 1];
+    gate_a.read_exact(&mut marker).await.unwrap();
+
+    let guard_b = h.files.acquire_use().await.unwrap();
+    let exec_orig = h
+        .management
+        .start_placement(
+            &orig_key,
+            start(&orig_cmd),
+            (Arc::new(NoopPlacementProcessor), guard_b),
+        )
+        .await
+        .unwrap();
+    let (mut gate_b, _) = tokio::time::timeout(Duration::from_secs(5), h.events.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    gate_b.read_exact(&mut marker).await.unwrap();
+
+    // 2) Subscription head run: enabled -> can_pause = true; disabled -> can_pause = false.
+    let (sub_key, sub_cmd) = submit_delegated_subscription(&h, &client).await;
+
+    let assert_job_parity = |cmd: &str, expected_pause: bool, expected_resume: bool| {
+        let client = &client;
+        let cmd = cmd.to_owned();
+        async move {
+            let get = client
+                .get_job(JobKey {
+                    command_id: cmd.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_owned();
+            assert_eq!(get.can_pause, expected_pause, "GetJob can_pause for {cmd}");
+            assert_eq!(
+                get.can_resume, expected_resume,
+                "GetJob can_resume for {cmd}"
+            );
+
+            let list = client
+                .list_jobs(JobPage {
+                    workspace_id: Some(WORKSPACE.into()),
+                    limit: 32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_owned();
+            let listed = list
+                .jobs
+                .iter()
+                .find(|j| j.command_id == cmd)
+                .expect("job in ListJobs");
+            assert_eq!(listed.can_pause, get.can_pause, "ListJobs parity for {cmd}");
+            assert_eq!(
+                listed.can_resume, get.can_resume,
+                "ListJobs parity for {cmd}"
+            );
+
+            if matches!(get.state.as_str(), "pending" | "running") {
+                let digest = client
+                    .get_status_digest(StatusDigestRequest {
+                        workspace_id: Some(WORKSPACE.into()),
+                        active: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .into_owned();
+                let in_digest = digest
+                    .running_jobs
+                    .iter()
+                    .chain(digest.queued_jobs.iter())
+                    .find_map(|e| e.job.as_option().filter(|j| j.command_id == cmd))
+                    .expect("active job in GetStatusDigest");
+                assert_eq!(
+                    in_digest.can_pause, get.can_pause,
+                    "GetStatusDigest can_pause parity for {cmd}"
+                );
+                assert_eq!(
+                    in_digest.can_resume, get.can_resume,
+                    "GetStatusDigest can_resume parity for {cmd}"
+                );
+            }
+        }
+    };
+
+    // Unrecoverable remux placement: can_pause = false, can_resume = false across ALL RPCs,
+    // and PauseJob rejects with FailedPrecondition!
+    assert_job_parity(&remux_cmd, false, false).await;
+    let remux_pause_err = client
+        .pause_job(JobKey {
+            command_id: remux_cmd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(remux_pause_err.code, ErrorCode::FailedPrecondition);
+
+    // Recoverable original placement: can_pause = true across ALL RPCs, PauseJob succeeds!
+    assert_job_parity(&orig_cmd, true, false).await;
+    let orig_paused = client
+        .pause_job(JobKey {
+            command_id: orig_cmd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let _ = gate_b.write_all(b"g").await;
+    drop(gate_b);
+    let _ = exec_orig.wait().await;
+    assert_eq!(orig_paused.state, "paused");
+    assert!(!orig_paused.can_pause);
+    assert!(orig_paused.can_resume);
+    assert_job_parity(&orig_cmd, false, true).await;
+
+    // Enabled subscription head run: can_pause = true across GetJob/ListJobs/GetStatusDigest.
+    assert_job_parity(&sub_cmd, true, false).await;
+
+    // Disable subscription -> head run cannot resume, so can_pause becomes false everywhere
+    // and PauseJob rejects fail-closed!
+    client
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: id(),
+            key: Some(sub_key.clone()).into(),
+            enabled: false,
+            clear_credential_pause: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_job_parity(&sub_cmd, false, false).await;
+    let disabled_pause_err = client
+        .pause_job(JobKey {
+            command_id: sub_cmd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(disabled_pause_err.code, ErrorCode::FailedPrecondition);
+
+    // Re-enable -> pause -> disable while paused -> can_resume flips false matching ResumeJob!
+    client
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: id(),
+            key: Some(sub_key.clone()).into(),
+            enabled: true,
+            clear_credential_pause: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_job_parity(&sub_cmd, true, false).await;
+    let paused_sub = client
+        .pause_job(JobKey {
+            command_id: sub_cmd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(paused_sub.state, "paused");
+    assert!(paused_sub.can_resume);
+    assert_job_parity(&sub_cmd, false, true).await;
+
+    client
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: id(),
+            key: Some(sub_key).into(),
+            enabled: false,
+            clear_credential_pause: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_job_parity(&sub_cmd, false, false).await;
+    let disabled_resume_err = client
+        .resume_job(JobKey {
+            command_id: sub_cmd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(disabled_resume_err.code, ErrorCode::FailedPrecondition);
+
+    // Release the remux placement gate so Harness shuts down cleanly.
+    let _ = client
+        .cancel_job(JobKey {
+            command_id: remux_cmd,
+            ..Default::default()
+        })
+        .await;
+    let _ = gate_a.write_all(b"g").await;
+    drop(gate_a);
+    let _ = exec_remux.wait().await;
 
     drop(client);
     assert_eq!(h.finish().await, None);

@@ -21,6 +21,22 @@ pub const DELEGATED_REPORT_INTERVAL: Duration = LIVE_HEARTBEAT_INTERVAL;
 /// (distinct from normal completion and distinct from `InactiveUnobserved`).
 pub const DELEGATED_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub(crate) fn is_delegated_target_terminal(obs: &DelegatedTargetStageObservation) -> bool {
+    matches!(
+        obs.target_status.as_known(),
+        Some(TaskState::Succeeded | TaskState::Failed | TaskState::Cancelled)
+    ) || matches!(
+        obs.phase.as_known(),
+        Some(TaskPhase::Done | TaskPhase::Failed | TaskPhase::Cancelled)
+    ) || (obs.stage_state == TaskStageState::Finished
+        && matches!(
+            obs.phase.as_known(),
+            Some(TaskPhase::Publish | TaskPhase::Cleanup | TaskPhase::Done)
+        ))
+}
+
+const MAX_DELEGATED_TARGET_NAMES: usize = 512;
+
 struct Projection {
     value: JobProgress,
     ingest_sequence: Option<u64>,
@@ -622,13 +638,16 @@ impl ProgressState {
                 .total_kind
                 .as_known()
                 .filter(|k| *k != TaskTotalKind::Unspecified);
-            if report.targets_known.is_some()
+            let report_has_totals = report.targets_known.is_some()
                 || report.targets_done.is_some()
                 || report.targets_final.is_some()
                 || report.bytes_done_total.is_some()
                 || report.bytes_total.is_some()
-                || report_total_kind.is_some()
-            {
+                || matches!(
+                    report_total_kind,
+                    Some(TaskTotalKind::Exact | TaskTotalKind::Estimated)
+                );
+            if report_has_totals {
                 let mut merged = totals.unwrap_or(DurableJobTotals {
                     bytes_done_total: projection.value.bytes_done_total,
                     bytes_total: projection.value.bytes_total,
@@ -645,10 +664,22 @@ impl ProgressState {
                     merged.bytes_done_total = merged.bytes_done_total.max(done);
                 }
                 if let Some(total) = report.bytes_total {
-                    merged.bytes_total = Some(total);
+                    merged.bytes_total = Some(
+                        merged
+                            .bytes_total
+                            .map_or(total, |existing| existing.max(total)),
+                    );
                 }
                 if let Some(kind) = report_total_kind {
-                    merged.total_kind = kind;
+                    // Never let an unset/Unknown delegated reporter downgrade a known
+                    // durable Exact or Estimated job total.
+                    let preserve_known = matches!(
+                        merged.total_kind,
+                        TaskTotalKind::Exact | TaskTotalKind::Estimated
+                    ) && kind == TaskTotalKind::Unknown;
+                    if !preserve_known {
+                        merged.total_kind = kind;
+                    }
                 }
                 if let Some(known) = report.targets_known {
                     merged.targets_known = merged.targets_known.max(known);
@@ -657,7 +688,7 @@ impl ProgressState {
                     merged.targets_done = merged.targets_done.max(done);
                 }
                 if let Some(final_) = report.targets_final {
-                    merged.targets_final = final_;
+                    merged.targets_final = merged.targets_final || final_;
                 }
                 projection.value.bytes_done_total = merged.bytes_done_total;
                 projection.value.bytes_total = merged.bytes_total;
@@ -679,15 +710,34 @@ impl ProgressState {
                 projection.stages.observation_id.to_string()
             };
 
+            let generation = projection.meter.snapshot().generation;
+            let attempt_u32 = u32::try_from(report.attempt).unwrap_or(u32::MAX);
+            let meter_seq = if report.sequence != 0 {
+                report.sequence
+            } else {
+                projection.meter.snapshot().sequence.saturating_add(1)
+            };
+
             let heartbeat_only =
                 report.heartbeat_only || (report.targets.is_empty() && report.run_stage.is_unset());
             if heartbeat_only {
+                let hb_meta = ObservationMeta {
+                    attempt: attempt_u32,
+                    stage_instance: 0,
+                    observation_id: obs_id.clone(),
+                    sequence: meter_seq,
+                    generation,
+                };
+                if !projection.meter.observe_heartbeat(&hb_meta) {
+                    response.sequence = projection.value.sequence;
+                    response.generation = projection.meter.snapshot().generation;
+                    return false;
+                }
                 projection.delegated_attempt = Some(report.attempt);
                 projection.delegated_observation_id.clone_from(&obs_id);
                 if new_attempt || new_obs || report.sequence != 0 {
                     projection.delegated_last_sequence = report.sequence;
                 }
-                projection.meter.sample_tick();
                 let meter_snap = projection.meter.snapshot();
                 let current = &mut projection.value;
                 current.attempt = Some(report.attempt);
@@ -716,14 +766,6 @@ impl ProgressState {
                 projection.last_meter_snapshot = Some(meter_snap);
                 return true;
             }
-
-            let generation = projection.meter.snapshot().generation;
-            let attempt_u32 = u32::try_from(report.attempt).unwrap_or(u32::MAX);
-            let meter_seq = if report.sequence != 0 {
-                report.sequence
-            } else {
-                projection.meter.snapshot().sequence.saturating_add(1)
-            };
 
             let accepted = if !report.targets.is_empty() {
                 let explicit_transfer_targets: std::collections::BTreeSet<&str> = report
@@ -761,10 +803,25 @@ impl ProgressState {
                 };
                 let mut observations = Vec::with_capacity(report.targets.len() * 2);
                 for obs in &report.targets {
-                    let phase = task_phase_from_proto(obs.phase.to_i32());
+                    let mut phase = task_phase_from_proto(obs.phase.to_i32());
                     let unit = task_unit_from_proto(obs.unit.to_i32());
                     let total_kind = task_total_kind_from_proto(obs.total_kind.to_i32());
-                    let stage_state = task_stage_state_from_proto(obs.stage_state.to_i32());
+                    let mut stage_state = task_stage_state_from_proto(obs.stage_state.to_i32());
+                    match obs.target_status.as_known() {
+                        Some(TaskState::Failed) => {
+                            phase = TaskPhase::Failed;
+                            stage_state = TaskStageState::Finished;
+                        }
+                        Some(TaskState::Cancelled) => {
+                            phase = TaskPhase::Cancelled;
+                            stage_state = TaskStageState::Finished;
+                        }
+                        Some(TaskState::Succeeded) if phase == TaskPhase::Unspecified => {
+                            phase = TaskPhase::Done;
+                            stage_state = TaskStageState::Finished;
+                        }
+                        _ => {}
+                    }
                     let waiting = match obs.waiting_reason.as_known() {
                         Some(ProgressWaitingReason::Unspecified) | None => {
                             if stage_state == TaskStageState::Reused {
@@ -864,13 +921,35 @@ impl ProgressState {
                 projection.delegated_last_sequence = report.sequence;
             }
 
+            // Exclude terminal targets (succeeded/failed/cancelled) from `active_targets` so
+            // consumers observe clean target departure and reconcile durable state.
+            let terminal_keys: std::collections::BTreeSet<&str> = report
+                .targets
+                .iter()
+                .filter(|obs| is_delegated_target_terminal(obs))
+                .map(|obs| obs.target_key.as_str())
+                .collect();
+            for key in &terminal_keys {
+                projection.delegated_target_names.remove(*key);
+            }
+
             // Record non-logged target display names and project deduplicated active_targets.
             let mut active_order: Vec<String> = Vec::new();
             let mut active_by_key: BTreeMap<String, ActiveTargetProgress> = BTreeMap::new();
             for obs in &report.targets {
+                if terminal_keys.contains(obs.target_key.as_str()) {
+                    continue;
+                }
                 if let Some(name) = obs.target_name.as_deref()
                     && !name.is_empty()
                 {
+                    if projection.delegated_target_names.len() >= MAX_DELEGATED_TARGET_NAMES
+                        && !projection
+                            .delegated_target_names
+                            .contains_key(&obs.target_key)
+                    {
+                        projection.delegated_target_names.pop_first();
+                    }
                     projection
                         .delegated_target_names
                         .insert(obs.target_key.clone(), name.to_owned());
@@ -941,6 +1020,7 @@ impl ProgressState {
             let focused_target_key = report
                 .target_key
                 .clone()
+                .filter(|key| !terminal_keys.contains(key.as_str()))
                 .or_else(|| {
                     active_targets
                         .iter()
@@ -1487,17 +1567,33 @@ impl Execution {
 type DelegatedFinish =
     Arc<Mutex<Option<weft_core::task::Completion<std::result::Result<Job, Failure>>>>>;
 
+struct DelegatedMonitorGuard {
+    stop: CancellationToken,
+    handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for DelegatedMonitorGuard {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Ok(mut guard) = self.handle.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
+}
+
 /// Live NAS-side observation registry entry for an active delegated subscription pull run.
 #[derive(Clone)]
 pub(crate) struct DelegatedExecution {
     pub(crate) attempt: u64,
+    pub(crate) claim_token: String,
     pub(crate) worker_node_id: String,
     pub(crate) workspace_id: String,
     pub(crate) done: Completion<Job>,
     finish: DelegatedFinish,
     pub(crate) progress: ProgressState,
-    stop_monitor: CancellationToken,
-    monitor: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    monitor: Arc<DelegatedMonitorGuard>,
 }
 
 impl DelegatedExecution {
@@ -1508,6 +1604,7 @@ impl DelegatedExecution {
         worker_node_id: &str,
         workspace_id: &str,
         attempt: u64,
+        claim_token: String,
         record: &JobRecord,
         transfer: &JobTransfer,
         parent_stop: &CancellationToken,
@@ -1540,13 +1637,16 @@ impl DelegatedExecution {
         });
         Self {
             attempt,
+            claim_token,
             worker_node_id: worker_node_id.to_owned(),
             workspace_id: workspace_id.to_owned(),
             done,
             finish: Arc::new(Mutex::new(Some(finish))),
             progress,
-            stop_monitor,
-            monitor: Arc::new(Mutex::new(Some(monitor))),
+            monitor: Arc::new(DelegatedMonitorGuard {
+                stop: stop_monitor,
+                handle: Mutex::new(Some(monitor)),
+            }),
         }
     }
 
@@ -1563,21 +1663,40 @@ impl DelegatedExecution {
         self.progress.meter_snapshot()
     }
 
+    pub(crate) fn ingest_report(
+        &self,
+        report: &DelegatedProgressReport,
+        durable_state: Option<(&JobRecord, &JobTransfer)>,
+    ) -> ReportDelegatedProgressResponse {
+        if self.done.completed().is_some() {
+            let meter = self.progress.meter_snapshot();
+            return ReportDelegatedProgressResponse {
+                accepted: false,
+                sequence: self.progress.0.borrow().value.sequence,
+                generation: meter.generation,
+                ..Default::default()
+            };
+        }
+        self.progress.ingest_delegated(report, durable_state)
+    }
+
     pub(crate) fn rebind_attempt(
         &mut self,
         worker_node_id: &str,
         attempt: u64,
+        claim_token: String,
         record: &JobRecord,
         transfer: &JobTransfer,
     ) {
         self.attempt = attempt;
+        self.claim_token = claim_token;
         self.worker_node_id = worker_node_id.to_owned();
         self.progress
             .rebind_delegated_attempt(worker_node_id, attempt, record, transfer, true);
     }
 
     pub(crate) fn settle(&self, result: std::result::Result<Job, Failure>) {
-        self.stop_monitor.cancel();
+        self.monitor.stop.cancel();
         let task_state = match &result {
             Ok(job) => match job.state.as_str() {
                 "completed" => TaskState::Succeeded,
@@ -1597,11 +1716,14 @@ impl DelegatedExecution {
     }
 
     pub(crate) fn stop_for_shutdown(&self) -> Option<tokio::task::JoinHandle<()>> {
-        self.stop_monitor.cancel();
+        self.monitor.stop.cancel();
         if self.done.completed().is_none() {
             self.progress.draining();
+            if let Some(finish) = self.finish.lock().expect("delegated finish").take() {
+                finish.finish(Err(Failure::record(Error::Closed, "shutdown")));
+            }
         }
-        self.monitor.lock().expect("delegated monitor").take()
+        self.monitor.handle.lock().expect("delegated monitor").take()
     }
 }
 
