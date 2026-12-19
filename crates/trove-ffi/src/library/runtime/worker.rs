@@ -237,7 +237,7 @@ async fn dispatch(
             }
         }
         Command::Page { id, query, reply } => {
-            let result = load_page(&shared, &library, id, query).await;
+            let result = load_page(&shared, &library, &backing, id, query).await;
             let _ = reply.send(result);
         }
         Command::Open {
@@ -388,7 +388,13 @@ async fn dispatch(
     }
 }
 
-async fn load_page(shared: &Shared, library: &Library, id: TaskId, query: Query) -> Result<()> {
+async fn load_page(
+    shared: &Shared,
+    library: &Library,
+    backing: &Backing,
+    id: TaskId,
+    query: Query,
+) -> Result<()> {
     {
         let state = shared.lock();
         state.ensure_open()?;
@@ -405,6 +411,12 @@ async fn load_page(shared: &Shared, library: &Library, id: TaskId, query: Query)
         return Err(LibraryError::Worker);
     };
     let result = async {
+        #[cfg(unix)]
+        if let Backing::Daemon(daemon) = backing {
+            daemon.verify_pairing_active().await?;
+        }
+        #[cfg(not(unix))]
+        let _ = backing;
         let before = library.state().await?;
         if expected
             .as_ref()

@@ -15,13 +15,14 @@ use futures::future::BoxFuture;
 use std::{
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+use tokio::sync::watch;
 use weft_core::{
-    CancellationToken, ConnectError,
+    CancellationToken, ConnectError, ErrorCode,
     client::Client,
     files::{FileClient, FileError, FileRemote},
     items::{GetItem, ItemFile, ItemSpaceKey},
@@ -37,28 +38,58 @@ type Result<T> = std::result::Result<T, LibraryError>;
 
 const DAEMON_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(Clone)]
+struct PairingAuthContext {
+    management_sock: String,
+    workspace: String,
+    pairing_id: String,
+    expected: trove_host::ResolvedPairedEndpoint,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BoundItemFile {
+    pub item: GetItem,
+    pub expected_hash: String,
+    pub expected_size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DaemonFileBindings {
+    /// Original source File Item (verified for both Original and Derived representations).
+    pub source: BoundItemFile,
+    /// Derived output File Item (present for Preview/Remux/Proxy representations).
+    pub derived_output: Option<BoundItemFile>,
+}
+
 pub(super) struct Daemon {
     pub cache: Arc<FileCache>,
     pub location: LibraryLocation,
-    pub workspace: String,
     pub management_sock: Option<String>,
+    pairing_auth: Option<PairingAuthContext>,
 }
 
 /// Live-authorized `MediaSource` wrapper around `CacheSource`.
 ///
 /// Even when 100% of blocks are already warm in the app-private `FileCache`,
-/// every `read_at` performs a live authorization check against the daemon (or
-/// paired remote peer) before returning cached bytes. If the workspace file
-/// grant has been revoked or the backing File Item has been deleted/changed,
-/// the wrapper marks itself revoked, initiates closing the inner `CacheSource`,
-/// and immediately fails the read.
+/// every `read_at` performs a live authorization check against:
+/// 1. the local daemon's live pairing record (for `LibraryLocation::Pair`),
+/// 2. the scoped `FileService` manifest (for UDS grant / remote bearer token + CAS integrity),
+/// 3. the original source File Item binding (for both `Local` and `Pair`), and
+/// 4. any derived output File Item binding (for `Preview`, `Remux`, `Proxy`).
+///
+/// If the local pairing is disabled/revoked/rotated, the workspace file grant is
+/// revoked, or either the original or derived File Item binding is deleted/replaced,
+/// the wrapper marks itself revoked, closes and recycles the underlying `CacheSource`
+/// immediately before returning, initiates `MediaSession` close, and fails closed.
 struct AuthorizedDaemonSource {
     inner: Arc<CacheSource>,
     client: Client,
     manifest: Manifest,
-    pair_item: Option<GetItem>,
+    pairing_auth: Option<PairingAuthContext>,
+    bindings: DaemonFileBindings,
+    session: OnceLock<Weak<MediaSession>>,
     revoked: AtomicBool,
-    revoke_close: Mutex<Option<tokio::task::JoinHandle<MediaResult<()>>>>,
+    revoke_close: Mutex<Option<watch::Receiver<Option<MediaResult<()>>>>>,
 }
 
 impl AuthorizedDaemonSource {
@@ -66,27 +97,60 @@ impl AuthorizedDaemonSource {
         inner: Arc<CacheSource>,
         client: Client,
         manifest: Manifest,
-        pair_item: Option<GetItem>,
+        pairing_auth: Option<PairingAuthContext>,
+        bindings: DaemonFileBindings,
     ) -> Self {
         Self {
             inner,
             client,
             manifest,
-            pair_item,
+            pairing_auth,
+            bindings,
+            session: OnceLock::new(),
             revoked: AtomicBool::new(false),
             revoke_close: Mutex::new(None),
         }
     }
 
-    fn trigger_revoke_close(&self) {
+    fn attach_session(&self, session: &Arc<MediaSession>) {
+        let _ = self.session.set(Arc::downgrade(session));
+    }
+
+    fn start_revoke_close(&self) -> watch::Receiver<Option<MediaResult<()>>> {
         self.revoked.store(true, Ordering::Release);
-        let mut slot = self
-            .revoke_close
-            .lock()
-            .expect("AuthorizedDaemonSource revoke_close");
-        if slot.is_none() {
-            let inner = self.inner.clone();
-            *slot = Some(tokio::spawn(async move { inner.close().await }));
+        let rx = {
+            let mut slot = self
+                .revoke_close
+                .lock()
+                .expect("AuthorizedDaemonSource revoke_close");
+            if let Some(existing) = slot.as_ref() {
+                existing.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                let inner = self.inner.clone();
+                tokio::spawn(async move {
+                    let result = inner.close().await;
+                    let _ = tx.send(Some(result));
+                });
+                *slot = Some(rx.clone());
+                rx
+            }
+        };
+        if let Some(session) = self.session.get().and_then(Weak::upgrade) {
+            let _ = session.command(weft_media::MediaCommand::Close);
+        }
+        rx
+    }
+
+    async fn revoke_and_close(&self) {
+        let mut rx = self.start_revoke_close();
+        loop {
+            if rx.borrow().is_some() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
         }
     }
 }
@@ -104,12 +168,14 @@ impl MediaSource for AuthorizedDaemonSource {
     ) -> BoxFuture<'_, MediaResult<SourceRead>> {
         Box::pin(async move {
             if self.revoked.load(Ordering::Acquire) {
+                self.revoke_and_close().await;
                 return Err(MediaError::Io);
             }
             if let Err(error) = verify_daemon_file_authorized(
                 &self.client,
                 &self.manifest,
-                self.pair_item.clone(),
+                self.pairing_auth.as_ref(),
+                &self.bindings,
                 Some(&cancel),
             )
             .await
@@ -118,25 +184,27 @@ impl MediaSource for AuthorizedDaemonSource {
                     LibraryError::Cancelled => Err(MediaError::Cancelled),
                     LibraryError::Closed => Err(MediaError::Closed),
                     LibraryError::Integrity => {
-                        self.trigger_revoke_close();
+                        self.revoke_and_close().await;
                         Err(MediaError::Integrity)
                     }
                     LibraryError::VersionChanged => {
-                        self.trigger_revoke_close();
+                        self.revoke_and_close().await;
                         Err(MediaError::SourceChanged)
                     }
                     LibraryError::PermissionDenied | LibraryError::NotFound => {
-                        self.trigger_revoke_close();
+                        self.revoke_and_close().await;
                         Err(MediaError::Io)
                     }
                     _ => Err(MediaError::Io),
                 };
             }
             if self.revoked.load(Ordering::Acquire) {
+                self.revoke_and_close().await;
                 return Err(MediaError::Io);
             }
             let read = self.inner.read_at(offset, length, cancel).await?;
             if self.revoked.load(Ordering::Acquire) {
+                self.revoke_and_close().await;
                 return Err(MediaError::Io);
             }
             Ok(read)
@@ -145,13 +213,20 @@ impl MediaSource for AuthorizedDaemonSource {
 
     fn close(&self) -> BoxFuture<'_, MediaResult<()>> {
         Box::pin(async move {
-            let handle = self
+            let existing = self
                 .revoke_close
                 .lock()
                 .expect("AuthorizedDaemonSource revoke_close")
-                .take();
-            let revoke_result = match handle {
-                Some(task) => task.await.map_err(|_| MediaError::Worker)?,
+                .clone();
+            let revoke_result = match existing {
+                Some(mut rx) => loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        break res;
+                    }
+                    if rx.changed().await.is_err() {
+                        break Err(MediaError::Worker);
+                    }
+                },
                 None => Ok(()),
             };
             let inner_result = self.inner.close().await;
@@ -160,10 +235,49 @@ impl MediaSource for AuthorizedDaemonSource {
     }
 }
 
+fn map_pairing_error(error: ConnectError) -> LibraryError {
+    match error.code {
+        ErrorCode::FailedPrecondition
+        | ErrorCode::NotFound
+        | ErrorCode::PermissionDenied
+        | ErrorCode::Unauthenticated => LibraryError::PermissionDenied,
+        _ => LibraryError::from(error),
+    }
+}
+
+async fn verify_local_pairing_active(auth: &PairingAuthContext) -> Result<()> {
+    let live = trove_host::resolve_local_paired_endpoint(
+        &auth.management_sock,
+        &auth.workspace,
+        &auth.pairing_id,
+    )
+    .await
+    .map_err(map_pairing_error)?;
+    if live != auth.expected {
+        return Err(LibraryError::PermissionDenied);
+    }
+    Ok(())
+}
+
+async fn verify_bound_item_file(client: &Client, bound: &BoundItemFile) -> Result<()> {
+    let live_meta = client
+        .item_get_file_meta(bound.item.clone())
+        .await
+        .map_err(|err| match err.code {
+            ErrorCode::FailedPrecondition => LibraryError::VersionChanged,
+            _ => LibraryError::from(err),
+        })?;
+    if live_meta.hash != bound.expected_hash || live_meta.size != bound.expected_size {
+        return Err(LibraryError::VersionChanged);
+    }
+    Ok(())
+}
+
 async fn verify_daemon_file_authorized(
     client: &Client,
     manifest: &Manifest,
-    pair_item: Option<GetItem>,
+    pairing_auth: Option<&PairingAuthContext>,
+    bindings: &DaemonFileBindings,
     cancel: Option<&CancellationToken>,
 ) -> Result<()> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -173,6 +287,12 @@ async fn verify_daemon_file_authorized(
     let file_client = FileClient::new(transport, config);
     let hash = manifest.hash.clone();
     let check = async {
+        // 1. Live local pairing re-validation (fail closed immediately if pairing is
+        //    disabled/deleted/rotated on the local daemon even while remote token stays valid).
+        if let Some(auth) = pairing_auth {
+            verify_local_pairing_active(auth).await?;
+        }
+        // 2. Live FileService manifest check (enforces workspace file grant / remote bearer token).
         let actual = client
             .run(async move {
                 file_client.manifest(&hash).await.map_err(|err| match err {
@@ -187,14 +307,15 @@ async fn verify_daemon_file_authorized(
         if actual.hash != manifest.hash || actual.size != manifest.size {
             return Err(LibraryError::Integrity);
         }
-        if let Some(get_item) = pair_item {
-            let live_meta = client
-                .item_get_file_meta(get_item)
-                .await
-                .map_err(LibraryError::from)?;
-            if live_meta.hash != manifest.hash || live_meta.size != manifest.size {
-                return Err(LibraryError::VersionChanged);
+        // 3. Live original source Item binding check (both Local UDS and Pair modes,
+        //    for both Original and Derived representations).
+        verify_bound_item_file(client, &bindings.source).await?;
+        // 4. Live derived output Item binding check (Preview, Remux, Proxy).
+        if let Some(derived) = &bindings.derived_output {
+            if derived.expected_hash != manifest.hash || derived.expected_size != manifest.size {
+                return Err(LibraryError::Integrity);
             }
+            verify_bound_item_file(client, derived).await?;
         }
         Ok(())
     };
@@ -228,7 +349,7 @@ pub async fn connect_daemon(
 
     // The owned opening task retains and cleans up a late client/cache if the FFI observer detaches.
     tokio::spawn(async move {
-        let client = match &location {
+        let (client, pairing_auth) = match &location {
             LibraryLocation::Local => {
                 let token = match file_grant_token {
                     Some(token) => token,
@@ -243,7 +364,7 @@ pub async fn connect_daemon(
                 };
                 let headers = trove_host::file_grant_headers(&workspace, &token)
                     .map_err(|_| LibraryError::InvalidInput)?;
-                Client::unix_with_headers(&platform_sock, headers)?
+                (Client::unix_with_headers(&platform_sock, headers)?, None)
             }
             LibraryLocation::Pair { pairing_id } => {
                 let mgmt = management_sock
@@ -252,7 +373,7 @@ pub async fn connect_daemon(
                 let endpoint =
                     trove_host::resolve_local_paired_endpoint(mgmt, &workspace, pairing_id)
                         .await
-                        .map_err(LibraryError::from)?;
+                        .map_err(map_pairing_error)?;
                 let client = endpoint.connect_client().map_err(LibraryError::from)?;
                 let http = client.connection().is_some_and(|(transport, config)| {
                     matches!(transport, Transport::Http(_))
@@ -262,7 +383,13 @@ pub async fn connect_daemon(
                     client.close().await;
                     return Err(LibraryError::Unsupported);
                 }
-                client
+                let auth = PairingAuthContext {
+                    management_sock: mgmt.to_owned(),
+                    workspace: workspace.clone(),
+                    pairing_id: pairing_id.clone(),
+                    expected: endpoint,
+                };
+                (client, Some(auth))
             }
         };
 
@@ -284,12 +411,12 @@ pub async fn connect_daemon(
 
         let inner = Runtime::new(
             client,
-            workspace.clone(),
+            workspace,
             Backing::Daemon(Daemon {
                 cache,
                 location,
-                workspace,
                 management_sock,
+                pairing_auth,
             }),
         );
         if let Err(error) = inner.refresh().await {
@@ -425,23 +552,39 @@ pub(crate) fn unix_management_client(
 }
 
 impl Daemon {
+    pub async fn verify_pairing_active(&self) -> Result<()> {
+        if let Some(auth) = &self.pairing_auth {
+            let timed = tokio::time::timeout(DAEMON_AUTH_TIMEOUT, verify_local_pairing_active(auth));
+            timed.await.map_err(|_| LibraryError::Unavailable)??;
+        }
+        Ok(())
+    }
+
     pub async fn open_item(
         &self,
         client: &Client,
         space: ItemSpaceKey,
         entry: LibraryEntry,
     ) -> Result<Media> {
+        self.verify_pairing_active().await?;
         let expected = entry.file.as_ref().ok_or(LibraryError::InvalidInput)?;
-        let actual = client
-            .item_get_file_meta(GetItem {
-                space,
-                item_id: entry.item_id.clone(),
-            })
-            .await?;
+        let get = GetItem {
+            space,
+            item_id: entry.item_id.clone(),
+        };
+        let actual = client.item_get_file_meta(get.clone()).await?;
         if actual.hash != expected.hash || actual.size != expected.size {
             return Err(LibraryError::VersionChanged);
         }
-        self.open_fixed(client, actual, entry, Representation::Original)
+        let bindings = DaemonFileBindings {
+            source: BoundItemFile {
+                item: get,
+                expected_hash: actual.hash.clone(),
+                expected_size: actual.size,
+            },
+            derived_output: None,
+        };
+        self.open_fixed(client, actual, entry, Representation::Original, bindings)
             .await
     }
 
@@ -451,24 +594,22 @@ impl Daemon {
         file: ItemFile,
         entry: LibraryEntry,
         representation: Representation,
+        bindings: DaemonFileBindings,
     ) -> Result<Media> {
         let manifest = Manifest {
             hash: file.hash.clone(),
             size: file.size,
         };
-        let pair_item = match (&self.location, &representation) {
-            (LibraryLocation::Pair { .. }, Representation::Original) => Some(GetItem {
-                space: ItemSpaceKey {
-                    app_id: "trove".into(),
-                    workspace_id: self.workspace.clone(),
-                },
-                item_id: entry.item_id.clone(),
-            }),
-            _ => None,
-        };
-        // Enforce live authorization against the daemon (or paired peer) BEFORE
-        // opening any warm-cached `FileCache::open_remote` reader (F01 / P0 #1).
-        verify_daemon_file_authorized(client, &manifest, pair_item.clone(), None).await?;
+        // Enforce live pairing, grant/token, source Item, and derived output Item
+        // authorization BEFORE opening any warm-cached `FileCache::open_remote` reader (F01 / P0-2).
+        verify_daemon_file_authorized(
+            client,
+            &manifest,
+            self.pairing_auth.as_ref(),
+            &bindings,
+            None,
+        )
+        .await?;
 
         let cache = self.cache.clone();
         let cache_client = client.clone();
@@ -480,14 +621,19 @@ impl Daemon {
                 .map_err(cache_error)?;
 
         let cache_source = Arc::new(CacheSource::new(reader, representation.clone())?);
-        let source: Arc<dyn MediaSource> = Arc::new(AuthorizedDaemonSource::new(
+        let auth_source = Arc::new(AuthorizedDaemonSource::new(
             cache_source,
             client.clone(),
             manifest,
-            pair_item,
+            self.pairing_auth.clone(),
+            bindings,
         ));
+        let source: Arc<dyn MediaSource> = auth_source.clone();
         let inner = match MediaSession::open(source.clone()) {
-            Ok(session) => session,
+            Ok(session) => {
+                auth_source.attach_session(&session);
+                session
+            }
             Err(error) => {
                 let _ = source.close().await;
                 return Err(error.into());

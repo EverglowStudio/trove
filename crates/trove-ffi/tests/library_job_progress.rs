@@ -390,10 +390,21 @@ async fn open_pair(authority: &Arc<trove_host::TroveHost>, root: &std::path::Pat
         LIBRARY,
     )
     .unwrap();
-    let router = rpc::router(rpc::Handler::Owner {
-        owner: authority.files().owner(),
-        allow_proxy: false,
-    });
+    let router = rpc::router(rpc::Handler::scoped_owner(
+        authority.files().owner(),
+        false,
+        Arc::new(|_ctx, space| {
+            if space.app_id == "trove"
+                && matches!(space.workspace_id.as_str(), WORKSPACE | "other-workspace")
+            {
+                Ok(())
+            } else {
+                Err(weft_core::ConnectError::permission_denied(
+                    "unauthorized workspace",
+                ))
+            }
+        }),
+    ));
     let revoke = weft_core::CancellationToken::new();
     let revoked = revoke.clone();
     let rpc = trove_management::rpc::Rpc::new(

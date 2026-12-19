@@ -329,12 +329,8 @@ impl Publication {
         space: &ItemSpaceKey,
         mut source: LibraryEntry,
     ) -> Result<Media> {
-        let original = source
-            .file
-            .as_ref()
-            .ok_or(LibraryError::InvalidInput)?
-            .hash
-            .clone();
+        let original_file = source.file.as_ref().ok_or(LibraryError::InvalidInput)?.clone();
+        let original = original_file.hash.clone();
         let mut file = self.file.clone();
         // Compare the raw published ItemFile before this recipe-only MIME override.
         file.media_type = "image/png".into();
@@ -360,8 +356,26 @@ impl Publication {
             }
             #[cfg(unix)]
             Backing::Daemon(daemon) => {
+                let bindings = crate::library::daemon::DaemonFileBindings {
+                    source: crate::library::daemon::BoundItemFile {
+                        item: GetItem {
+                            space: space.clone(),
+                            item_id: source.item_id.clone(),
+                        },
+                        expected_hash: original_file.hash,
+                        expected_size: original_file.size,
+                    },
+                    derived_output: Some(crate::library::daemon::BoundItemFile {
+                        item: GetItem {
+                            space: space.clone(),
+                            item_id: self.item_id.clone(),
+                        },
+                        expected_hash: self.file.hash.clone(),
+                        expected_size: self.file.size,
+                    }),
+                };
                 daemon
-                    .open_fixed(client, file, source, representation)
+                    .open_fixed(client, file, source, representation, bindings)
                     .await?
             }
             Backing::Web(web) => web.open_fixed(client, file, source, representation).await?,

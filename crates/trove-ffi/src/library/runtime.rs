@@ -299,7 +299,10 @@ impl Runtime {
         {
             match self.backing.as_ref() {
                 Backing::Native(native) => native.location == super::LibraryLocation::Local,
-                Backing::Daemon(daemon) => daemon.management_sock.is_some(),
+                Backing::Daemon(daemon) => {
+                    daemon.location == super::LibraryLocation::Local
+                        && daemon.management_sock.is_some()
+                }
                 Backing::Web(_) => false,
             }
         }

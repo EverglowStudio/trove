@@ -325,6 +325,13 @@ async fn derive(
         return Publication::local(ready, &request, native, &selection.key.space)
             .map_err(Failure::new);
     }
+    #[cfg(unix)]
+    if let Backing::Daemon(daemon) = _backing {
+        daemon
+            .verify_pairing_active()
+            .await
+            .map_err(Failure::new)?;
+    }
     // The same Client and cache/range backend are borrowed, never independently closed.
     let ready = remote::execute(client, request.clone(), cancel).await?;
     Publication::remote(ready, &request).map_err(Failure::new)

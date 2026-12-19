@@ -34,6 +34,10 @@ pub(in crate::library) async fn prepare_probe(
     let work = async {
         let _foreground = shared.foreground(&cancel).await?;
         current(shared, revision, &original)?;
+        #[cfg(unix)]
+        if let Backing::Daemon(daemon) = backing {
+            daemon.verify_pairing_active().await?;
+        }
         check_source(client, &space, &request).await?;
         current(shared, revision, &original)?;
         let result = remote::execute(
@@ -92,6 +96,10 @@ pub(in crate::library) async fn prepare_remux(
     let control = async {
         let foreground = shared.foreground(&cancel).await?;
         current(shared, revision, original)?;
+        #[cfg(unix)]
+        if let Backing::Daemon(daemon) = backing {
+            daemon.verify_pairing_active().await?;
+        }
         check_source(client, &space, &request.source).await?;
         current(shared, revision, original)?;
         let result = remote::execute(
@@ -173,8 +181,23 @@ pub(in crate::library) async fn prepare_remux(
         }
         #[cfg(unix)]
         Backing::Daemon(daemon) => {
+            let bindings = crate::library::daemon::DaemonFileBindings {
+                source: crate::library::daemon::BoundItemFile {
+                    item: GetItem {
+                        space: space.clone(),
+                        item_id: request.source.source_item_id.clone(),
+                    },
+                    expected_hash: request.source.expected.hash.clone(),
+                    expected_size: request.source.expected.size,
+                },
+                derived_output: Some(crate::library::daemon::BoundItemFile {
+                    item: get.clone(),
+                    expected_hash: published_file.hash.clone(),
+                    expected_size: published_file.size,
+                }),
+            };
             daemon
-                .open_fixed(client, file, entry, representation)
+                .open_fixed(client, file, entry, representation, bindings)
                 .await
         }
         Backing::Web(web) => web.open_fixed(client, file, entry, representation).await,

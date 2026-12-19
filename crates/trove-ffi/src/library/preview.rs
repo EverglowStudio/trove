@@ -53,6 +53,10 @@ pub(super) async fn prepare(
             media_type: info.file.media_type.clone(),
         },
     };
+    #[cfg(unix)]
+    if let Backing::Daemon(daemon) = backing {
+        daemon.verify_pairing_active().await?;
+    }
     check_source(client, &space, &request).await?;
     shared.original(revision, &original)?;
     if observer.is_closed() {
@@ -101,6 +105,10 @@ pub(super) async fn prepare(
     let work = remote::thumbnail(shared, client, request.clone(), &cancel);
     let ready = owned(shared, revision, &original, observer, &cancel, work).await?;
     shared.original(revision, &original)?;
+    #[cfg(unix)]
+    if let Backing::Daemon(daemon) = backing {
+        daemon.verify_pairing_active().await?;
+    }
     check_source(client, &space, &request).await?;
     let get = GetItem {
         space,
@@ -118,7 +126,7 @@ pub(super) async fn prepare(
     file.media_type = "image/png".into();
     let representation = Representation::Preview {
         original: SourceIdentity::Cas {
-            hash: request.expected.hash,
+            hash: request.expected.hash.clone(),
         },
     };
     let entry = LibraryEntry {
@@ -154,8 +162,23 @@ pub(super) async fn prepare(
         }
         #[cfg(unix)]
         Backing::Daemon(daemon) => {
+            let bindings = super::daemon::DaemonFileBindings {
+                source: super::daemon::BoundItemFile {
+                    item: GetItem {
+                        space: get.space.clone(),
+                        item_id: request.source_item_id,
+                    },
+                    expected_hash: request.expected.hash,
+                    expected_size: request.expected.size,
+                },
+                derived_output: Some(super::daemon::BoundItemFile {
+                    item: get,
+                    expected_hash: ready.published_file.hash,
+                    expected_size: ready.published_file.size,
+                }),
+            };
             daemon
-                .open_fixed(client, file, entry, representation)
+                .open_fixed(client, file, entry, representation, bindings)
                 .await
         }
         Backing::Web(web) => web.open_fixed(client, file, entry, representation).await,

@@ -107,10 +107,12 @@ impl Server {
         let stop = CancellationToken::new();
         let shutdown = stop.clone();
         let state = probe.clone();
-        let items = rpc::service(Handler::Owner {
+        let items = rpc::service(Handler::for_workspace(
             owner,
-            allow_proxy: false,
-        });
+            false,
+            "trove",
+            super::WORKSPACE,
+        ));
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {

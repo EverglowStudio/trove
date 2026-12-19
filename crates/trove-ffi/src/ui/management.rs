@@ -8,7 +8,7 @@ use rust_state::Published;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
-use trove_core::library::Library;
+use trove_core::library::{Library, catalog::SubscriptionDraft};
 use trove_management::api::ManagementServiceClient;
 use trove_ui::{
     ActivityIntent, ActivitySnapshot, RouteOpsIntent, RouteOpsSnapshot, SubscriptionOpsIntent,
@@ -233,6 +233,7 @@ pub(super) struct ManagementInner {
     pump_cancel: CancellationToken,
     pump_task: Mutex<Option<TaskHandle<()>>>,
     close_state: tokio::sync::Mutex<Option<UiCloseReport>>,
+    on_close: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
 }
 
 impl ManagementInner {
@@ -242,6 +243,7 @@ impl ManagementInner {
         backend: Arc<ManagementServiceClient<Transport>>,
         client_handle: Option<Client>,
         library: Option<Arc<Library>>,
+        on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
     ) -> Result<Arc<Self>, UiFfiError> {
         let driver = ManagementOpsDriver::start(
             node_id.clone(),
@@ -350,6 +352,7 @@ impl ManagementInner {
             pump_cancel,
             pump_task: Mutex::new(Some(pump_handle)),
             close_state: tokio::sync::Mutex::new(None),
+            on_close: Mutex::new(on_close),
         }))
     }
 
@@ -443,6 +446,134 @@ impl ManagementInner {
         self.dispatch_activity(intent).await
     }
 
+    pub(super) async fn pause_job(
+        &self,
+        run_command_id: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if run_command_id.trim().is_empty() {
+            return Err(UiFfiError::invalid_input("run_command_id must be non-empty"));
+        }
+        self.dispatch_activity(ActivityIntent::PauseJob { run_command_id })
+            .await
+    }
+
+    pub(super) async fn resume_job(
+        &self,
+        run_command_id: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if run_command_id.trim().is_empty() {
+            return Err(UiFfiError::invalid_input("run_command_id must be non-empty"));
+        }
+        self.dispatch_activity(ActivityIntent::ResumeJob { run_command_id })
+            .await
+    }
+
+    pub(super) async fn cancel_job(
+        &self,
+        run_command_id: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if run_command_id.trim().is_empty() {
+            return Err(UiFfiError::invalid_input("run_command_id must be non-empty"));
+        }
+        self.dispatch_activity(ActivityIntent::CancelJob { run_command_id })
+            .await
+    }
+
+    pub(super) async fn set_management_capabilities(
+        &self,
+        can_control_jobs: bool,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.dispatch_activity(ActivityIntent::SetManagementCapabilities { can_control_jobs })
+            .await
+    }
+
+    pub(super) async fn run_subscription_now(
+        &self,
+        request_id: String,
+        subscription_id: String,
+        expected_revision: u64,
+        enqueue_if_busy: bool,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if request_id.trim().is_empty() || subscription_id.trim().is_empty() {
+            return Err(UiFfiError::invalid_input(
+                "request_id and subscription_id must be non-empty",
+            ));
+        }
+        self.dispatch_subscription(SubscriptionOpsIntent::RunNow {
+            request_id,
+            subscription_id,
+            expected_revision,
+            defer: enqueue_if_busy,
+        })
+        .await
+    }
+
+    pub(super) async fn withdraw_pending_run_now(
+        &self,
+        subscription_id: String,
+        request_id: String,
+        expected_revision: u64,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if request_id.trim().is_empty() || subscription_id.trim().is_empty() {
+            return Err(UiFfiError::invalid_input(
+                "request_id and subscription_id must be non-empty",
+            ));
+        }
+        self.dispatch_subscription(SubscriptionOpsIntent::WithdrawPendingRunNow {
+            subscription_id,
+            request_id,
+            expected_revision,
+        })
+        .await
+    }
+
+    pub(super) async fn edit_subscription_draft_json(
+        &self,
+        subscription_id: String,
+        draft_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if subscription_id.trim().is_empty() {
+            return Err(UiFfiError::invalid_input(
+                "subscription_id must be non-empty",
+            ));
+        }
+        let draft: SubscriptionDraft =
+            serde_json::from_str(&draft_json).map_err(UiFfiError::invalid_json)?;
+        self.dispatch_subscription(SubscriptionOpsIntent::EditSubscriptionDraft {
+            subscription_id,
+            draft: Box::new(draft),
+        })
+        .await
+    }
+
+    pub(super) async fn discard_subscription_draft(
+        &self,
+        subscription_id: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if subscription_id.trim().is_empty() {
+            return Err(UiFfiError::invalid_input(
+                "subscription_id must be non-empty",
+            ));
+        }
+        self.dispatch_subscription(SubscriptionOpsIntent::DiscardSubscriptionDraft {
+            subscription_id,
+        })
+        .await
+    }
+
+    pub(super) fn view_this_batch_context_json(&self) -> Result<Option<String>, UiFfiError> {
+        let guard = self.publish.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.closed {
+            return Err(UiFfiError::Closed);
+        }
+        match guard.last_activity.view_this_batch.as_ref() {
+            Some(batch) => serde_json::to_string(&batch.open_context())
+                .map(Some)
+                .map_err(UiFfiError::serialization),
+            None => Ok(None),
+        }
+    }
+
     async fn dispatch_subscription(
         &self,
         intent: SubscriptionOpsIntent,
@@ -534,6 +665,14 @@ impl ManagementInner {
             let mut publish = self.publish.lock().unwrap_or_else(|err| err.into_inner());
             publish.closed = true;
             self.views_tx.send_replace(None);
+        }
+        if let Some(callback) = self
+            .on_close
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            callback();
         }
 
         let report = UiCloseReport {

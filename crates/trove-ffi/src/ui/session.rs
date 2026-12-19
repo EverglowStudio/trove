@@ -371,7 +371,31 @@ where
             + 'static,
         Fut: Future<Output = Option<S::Reply>> + SendOutsideWasm + 'static,
     {
-        let initial_view = initial.view();
+        Self::start_from_store(
+            Store::new(initial),
+            generation_fn,
+            serialize_view_fn,
+            host_work_fn,
+            work_fact_mode,
+            driver,
+        )
+    }
+
+    pub(crate) fn start_from_store<Fut, Ser>(
+        store: Store<S>,
+        generation_fn: fn(&S::View) -> u64,
+        serialize_view_fn: Ser,
+        host_work_fn: fn(&S::Work) -> bool,
+        work_fact_mode: WorkFactMode,
+        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
+    ) -> Result<Self, UiFfiError>
+    where
+        Ser: Fn(&S::View, &BTreeMap<TaskId, S::Work>) -> Result<String, serde_json::Error>
+            + SendOutsideWasm
+            + 'static,
+        Fut: Future<Output = Option<S::Reply>> + SendOutsideWasm + 'static,
+    {
+        let initial_view = store.state().view();
         let initial_pending = BTreeMap::new();
         let initial_json =
             serialize_view_fn(&initial_view, &initial_pending).map_err(UiFfiError::serialization)?;
@@ -387,7 +411,7 @@ where
         let pending_work = Arc::new(Mutex::new(initial_pending));
 
         let writer = SessionWriter {
-            store: Store::new(initial),
+            store,
             driver: Box::new(driver),
             jobs: BTreeMap::new(),
             started: Instant::now(),

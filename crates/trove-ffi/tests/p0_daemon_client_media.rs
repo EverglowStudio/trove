@@ -2109,8 +2109,24 @@ async fn connect_daemon_pair_connects_to_real_https_peer_and_enforces_live_auth(
     let lan_stop = weft_core::CancellationToken::new();
     let lan_stop_task = lan_stop.clone();
     let lan_owner = remote_owner.clone();
+    let lan_authorize: weft_core::rpc::ItemSpaceAuthorizer = Arc::new(|_ctx, space| {
+        if space.app_id == "trove" && space.workspace_id == WS_P0 {
+            Ok(())
+        } else {
+            Err(weft_core::ConnectError::permission_denied(
+                "unauthorized workspace",
+            ))
+        }
+    });
     let lan_task = tokio::spawn(async move {
-        let _ = weft_core::lan::serve_lan(listener, lan_owner, lan_stop_task, lan).await;
+        let _ = weft_core::lan::serve_lan(
+            listener,
+            lan_owner,
+            lan_authorize,
+            lan_stop_task,
+            lan,
+        )
+        .await;
     });
 
     // 2. Launch local daemon (`local_host`) and persist the HTTPS pairing on its Owner.
@@ -3167,6 +3183,2551 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
     drop(batch_states);
     let _ = batch_view.close().await;
 
+    let app_close = ui_app.close().await;
+    assert!(app_close.clean, "ui_app close: {app_close:?}");
+    let lib_close = daemon_lib.close().await;
+    assert_eq!(lib_close.first_error, None);
+    drop(direct_lib);
+    drop(owner);
+    host.close().await.expect("close host");
+}
+
+// ============================================================================
+// P0-2 Mandatory Reverse-Case Revocation Tests & P1 UI Wiring Integration Tests
+// ============================================================================
+
+/// Deterministic noisy RGBA PNG spanning > 2 CAS chunks (`> 512 KiB`) so tests can
+/// warm-cache chunk 0 while keeping chunk 1 cold (cache miss).
+fn generate_multichunk_png(width: u32, height: u32, seed: u64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut buf, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        for chunk in pixels.as_chunks_mut::<4>().0.iter_mut() {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            let v = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            chunk[0] = (v & 0xff) as u8;
+            chunk[1] = ((v >> 8) & 0xff) as u8;
+            chunk[2] = ((v >> 16) & 0xff) as u8;
+            chunk[3] = 255;
+        }
+        writer.write_image_data(&pixels).expect("png pixels");
+    }
+    assert!(
+        buf.len() > CHUNK_SIZE * 2 + 256,
+        "multichunk PNG must exceed 2 CAS chunks, got {} bytes",
+        buf.len()
+    );
+    buf
+}
+
+async fn read_session_slice(
+    session: &TroveMediaSession,
+    offset: u64,
+    length: u32,
+) -> Result<Vec<u8>, MediaError> {
+    let generation = session.snapshot().generation;
+    let task = session.read_at(generation, offset, length, WorkPriority::Visible)?;
+    let buffer = tokio::time::timeout(DEADLINE, task.wait())
+        .await
+        .expect("media session read timeout")?;
+    let mut bytes = vec![0u8; buffer.length() as usize];
+    buffer.copy_into(&mut bytes)?;
+    Ok(bytes)
+}
+
+async fn wait_session_closed(session: &TroveMediaSession) {
+    if session.snapshot().phase == MediaPhase::Closed {
+        return;
+    }
+    let mut states = session.states();
+    tokio::time::timeout(DEADLINE, async {
+        while let Some(item) = states.next().await {
+            let state = item.expect("media state stream");
+            if state.phase == MediaPhase::Closed {
+                return;
+            }
+        }
+        assert_eq!(
+            session.snapshot().phase,
+            MediaPhase::Closed,
+            "media session must reach MediaPhase::Closed after revocation"
+        );
+    })
+    .await
+    .expect("timed out waiting for revoked MediaSession to close and recycle");
+}
+
+struct TestPreviewMapping {
+    output_item_id: String,
+    output_file: ItemFile,
+    orig_w: u32,
+    orig_h: u32,
+    out_w: u32,
+    out_h: u32,
+}
+
+/// Deterministic real Connect `ImagePreview` service backed by a real `Owner` + `FileStore` CAS
+/// so tests exercise `TroveLibrary::preview_image` and `TroveLibrary::select_image().prepare_preview()`
+/// over real UDS and real paired HTTPS without external image-tool env binaries.
+struct TestImagePreviewService {
+    owner: Arc<weft_core::service::Owner>,
+    workspace_id: String,
+    producer_node_id: String,
+    mappings: std::sync::Mutex<std::collections::BTreeMap<String, TestPreviewMapping>>,
+}
+
+impl TestImagePreviewService {
+    fn new(
+        owner: Arc<weft_core::service::Owner>,
+        workspace_id: impl Into<String>,
+        producer_node_id: impl Into<String>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            workspace_id: workspace_id.into(),
+            producer_node_id: producer_node_id.into(),
+            mappings: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        })
+    }
+
+    fn register_mapping(&self, source_item_id: String, mapping: TestPreviewMapping) {
+        self.mappings
+            .lock()
+            .expect("mappings lock")
+            .insert(source_item_id, mapping);
+    }
+}
+
+impl trove_core::library::preview::api::ImagePreview for TestImagePreviewService {
+    async fn thumbnail(
+        &self,
+        _context: connectrpc::RequestContext,
+        request: connectrpc::ServiceRequest<'_, trove_core::library::preview::api::ThumbnailRequest>,
+    ) -> connectrpc::ServiceResult<
+        connectrpc::ServiceStream<
+            impl connectrpc::Encodable<trove_core::library::preview::api::PreviewEvent>
+                + Send
+                + use<>,
+        >,
+    > {
+        use trove_core::library::preview::{
+            ImagePixelSize, ImageSourceMetadata, PreviewEvent, PreviewFailure, PreviewFailureCode,
+            PreviewFinished, PreviewOperation, PreviewReady, PreviewRequest, RECIPE_VERSION,
+            ReadyPreview, THUMBNAIL_MAX_EDGE, ThumbnailRequest,
+        };
+        let req: ThumbnailRequest = request.to_owned_message().try_into()?;
+        req.validate()?;
+        if req.workspace_id != self.workspace_id {
+            return Err(connectrpc::ConnectError::permission_denied(
+                "wrong workspace",
+            ));
+        }
+        let op = PreviewOperation {
+            producer_node_id: self.producer_node_id.clone(),
+            operation_id: uuid::Uuid::now_v7().to_string(),
+            request: PreviewRequest::Thumbnail(req.clone()),
+        };
+        let space = weft_core::items::ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: self.workspace_id.clone(),
+        };
+        let source_meta = self
+            .owner
+            .item_get_file_meta(weft_core::items::GetItem {
+                space,
+                item_id: req.source_item_id.clone(),
+            })
+            .await;
+        let outcome = match source_meta {
+            Ok(actual) if actual == req.expected => {
+                let mapped = {
+                    let guard = self.mappings.lock().expect("mappings lock");
+                    guard.get(&req.source_item_id).map(|m| TestPreviewMapping {
+                        output_item_id: m.output_item_id.clone(),
+                        output_file: m.output_file.clone(),
+                        orig_w: m.orig_w,
+                        orig_h: m.orig_h,
+                        out_w: m.out_w,
+                        out_h: m.out_h,
+                    })
+                };
+                match mapped {
+                    Some(m) => Ok(PreviewReady::Thumbnail(ReadyPreview {
+                        output_item_id: m.output_item_id,
+                        published_file: m.output_file,
+                        recipe_key: "a".repeat(64),
+                        recipe_version: RECIPE_VERSION,
+                        max_edge: THUMBNAIL_MAX_EDGE,
+                        producer_artifact: "b".repeat(64),
+                        publication_command_id: "c".repeat(64),
+                        reused: true,
+                        original_metadata: ImageSourceMetadata {
+                            stored_width: m.orig_w,
+                            stored_height: m.orig_h,
+                            exif_orientation: 1,
+                            oriented_width: m.orig_w,
+                            oriented_height: m.orig_h,
+                        },
+                        output_pixels: ImagePixelSize {
+                            width: m.out_w,
+                            height: m.out_h,
+                        },
+                    })),
+                    None => Err(PreviewFailure {
+                        primary: PreviewFailureCode::NotReady,
+                        cleanup: Vec::new(),
+                    }),
+                }
+            }
+            Ok(_) => Err(PreviewFailure {
+                primary: PreviewFailureCode::VersionChanged,
+                cleanup: Vec::new(),
+            }),
+            Err(_) => Err(PreviewFailure {
+                primary: PreviewFailureCode::NotReady,
+                cleanup: Vec::new(),
+            }),
+        };
+        let events = vec![
+            trove_core::library::preview::api::PreviewEvent::try_from(PreviewEvent::Accepted(
+                op.clone(),
+            )),
+            trove_core::library::preview::api::PreviewEvent::try_from(PreviewEvent::Finished(
+                Box::new(PreviewFinished {
+                    operation: op,
+                    outcome,
+                }),
+            )),
+        ];
+        Ok(connectrpc::Response::stream(futures::stream::iter(events)))
+    }
+
+    async fn tile(
+        &self,
+        _context: connectrpc::RequestContext,
+        _request: connectrpc::ServiceRequest<'_, trove_core::library::preview::api::TileRequest>,
+    ) -> connectrpc::ServiceResult<
+        connectrpc::ServiceStream<
+            impl connectrpc::Encodable<trove_core::library::preview::api::PreviewEvent>
+                + Send
+                + use<>,
+        >,
+    > {
+        let stream: futures::stream::Empty<
+            Result<trove_core::library::preview::api::PreviewEvent, connectrpc::ConnectError>,
+        > = futures::stream::empty();
+        if true {
+            return Err(connectrpc::ConnectError::unimplemented(
+                "tile not used in test",
+            ));
+        }
+        Ok(connectrpc::Response::stream(stream))
+    }
+
+    async fn cancel_and_wait<'a>(
+        &'a self,
+        _context: connectrpc::RequestContext,
+        request: connectrpc::ServiceRequest<'_, trove_core::library::preview::api::PreviewOperation>,
+    ) -> connectrpc::ServiceResult<
+        impl connectrpc::Encodable<trove_core::library::preview::api::PreviewFinished>
+            + Send
+            + use<'a>,
+    > {
+        use trove_core::library::preview::{
+            PreviewFailure, PreviewFailureCode, PreviewFinished, PreviewOperation,
+        };
+        let op: PreviewOperation = request.to_owned_message().try_into()?;
+        let finished = PreviewFinished {
+            operation: op,
+            outcome: Err(PreviewFailure {
+                primary: PreviewFailureCode::Cancelled,
+                cleanup: Vec::new(),
+            }),
+        };
+        Ok(connectrpc::Response::new(
+            trove_core::library::preview::api::PreviewFinished::try_from(finished)?,
+        ))
+    }
+}
+
+async fn seed_file_item(
+    host: &TroveHost,
+    lib: &Library,
+    staging: &Path,
+    cmd_id: &str,
+    name: &str,
+    bytes: &[u8],
+    media_type: &str,
+) -> (String, ItemFile) {
+    let manifest = import_blob(host, staging, name, bytes).await;
+    let file = ItemFile {
+        hash: manifest.hash,
+        size: manifest.size,
+        media_type: media_type.into(),
+    };
+    let created = lib
+        .apply(
+            cmd_id.into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "f".into(),
+                kind: ItemContentKind::File,
+                types: vec![FILE_TYPE.into()],
+                title: name.into(),
+                properties: ItemProperties::new(),
+                file: Some(file.clone()),
+            }],
+        )
+        .await
+        .expect("create file item")
+        .created_items;
+    let item_id = created["f"].clone();
+    host.files()
+        .owner()
+        .item_mark_local_ready(lib.space(), item_id.clone())
+        .await
+        .expect("mark item local ready");
+    (item_id, file)
+}
+
+#[tokio::test]
+async fn p0_2_live_local_pairing_revocation_recycles_open_original_and_preview_handles() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let remote_root = tmp.path().join("remote-host");
+    let local_root = tmp.path().join("local-host");
+    let staging = tmp.path().join("staging");
+    let pair_cache = tmp.path().join("pair-cache");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&pair_cache).unwrap();
+
+    // 1. Start real remote HTTPS peer with real Owner, FileStore CAS, AND real ImagePreview RPC.
+    let remote_host = TroveHost::initialize(host_config(remote_root))
+        .await
+        .expect("init remote host");
+    let remote_owner = remote_host.files().owner().clone();
+    let remote_client = weft_core::client::Client::direct(remote_owner.clone());
+    let remote_lib = Library::new(remote_client, WS_P0);
+
+    let orig_bytes = generate_multichunk_png(480, 480, 11);
+    let preview_bytes = generate_multichunk_png(440, 440, 22);
+    let (orig_id, orig_file) = seed_file_item(
+        &remote_host,
+        &remote_lib,
+        &staging,
+        "p02-pair:orig",
+        "pair-orig.png",
+        &orig_bytes,
+        "image/png",
+    )
+    .await;
+    let (prev_id, prev_file) = seed_file_item(
+        &remote_host,
+        &remote_lib,
+        &staging,
+        "p02-pair:prev",
+        "pair-prev.png",
+        &preview_bytes,
+        "image/png",
+    )
+    .await;
+
+    let preview_svc = TestImagePreviewService::new(remote_owner.clone(), WS_P0, "remote-nas");
+    preview_svc.register_mapping(
+        orig_id.clone(),
+        TestPreviewMapping {
+            output_item_id: prev_id.clone(),
+            output_file: prev_file.clone(),
+            orig_w: 480,
+            orig_h: 480,
+            out_w: 440,
+            out_h: 440,
+        },
+    );
+
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("self-signed");
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.signing_key.serialize_pem();
+    let bearer_token = "e".repeat(64);
+    let lan = weft_core::lan::LanConfig::from_pem(
+        cert_pem.as_bytes(),
+        key_pem.as_bytes(),
+        &bearer_token,
+    )
+    .expect("LanConfig");
+    let lan = remote_host
+        .files()
+        .with_lan_files(lan)
+        .expect("attach LAN files");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind HTTPS listener");
+    let remote_url = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let lan_stop = weft_core::CancellationToken::new();
+    let lan_stop_task = lan_stop.clone();
+    let lan_router = trove_core::library::preview::register(
+        weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
+            remote_owner.clone(),
+            false,
+            "trove",
+            WS_P0,
+        )),
+        preview_svc.clone(),
+    );
+    let lan_service = weft_core::rpc::configured_service(lan_router);
+    let lan_task = tokio::spawn(async move {
+        let _ = weft_core::lan::serve_lan_service(listener, lan_service, lan_stop_task, lan).await;
+    });
+
+    // 2. Launch local daemon with enabled pairing "lan-peer".
+    let local_host = TroveHost::initialize(host_config(local_root))
+        .await
+        .expect("init local host");
+    let local_endpoints = local_host.listen().expect("local listen");
+    local_host
+        .files()
+        .owner()
+        .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WS_P0.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "lan-peer".into(),
+            base_url: remote_url.clone(),
+            trusted_cert_pem: cert_pem.clone(),
+            bearer_token: bearer_token.clone(),
+            enabled: true,
+            ssh_loopback: false,
+            ..Default::default()
+        })
+        .await
+        .expect("enable pairing on local daemon");
+
+    // 3. Connect paired client and open BOTH original (warm + cold) AND derived preview (warm + cold).
+    let paired_lib = TroveLibrary::connect_daemon(
+        local_endpoints.platform.to_str().unwrap().into(),
+        Some(local_endpoints.management.to_str().unwrap().into()),
+        WS_P0.into(),
+        None,
+        pair_cache.to_str().unwrap().into(),
+        LibraryLocation::Pair {
+            pairing_id: "lan-peer".into(),
+        },
+    )
+    .await
+    .expect("connect paired library");
+
+    let target = LibraryMediaOpenTarget {
+        item_id: orig_id.clone(),
+        entry_id: String::new(),
+        display_name: "pair-orig.png".into(),
+        expected_hash: orig_file.hash.clone(),
+        expected_size: orig_file.size,
+        media_type: "image/png".into(),
+    };
+    let orig_warm = paired_lib
+        .open_media_target(target.clone())
+        .await
+        .expect("open orig warm");
+    let orig_cold = paired_lib
+        .open_media_target(target.clone())
+        .await
+        .expect("open orig cold");
+    // Warm ONLY chunk 0 of original (leave chunk 1 uncached!).
+    assert_eq!(
+        read_media_slice(&orig_warm, 0, 64)
+            .await
+            .expect("warm orig chunk 0"),
+        &orig_bytes[..64]
+    );
+
+    let orig_for_preview = paired_lib
+        .open_media_target(target.clone())
+        .await
+        .expect("open orig handle consumed by preview_image");
+    let prev_warm = paired_lib
+        .preview_image(orig_for_preview)
+        .await
+        .expect("open derived preview via preview_image");
+    assert_eq!(
+        read_media_slice(&prev_warm, 0, 64)
+            .await
+            .expect("warm preview chunk 0"),
+        &preview_bytes[..64]
+    );
+    let orig_for_select = paired_lib
+        .open_media_target(target.clone())
+        .await
+        .expect("open orig handle consumed by select_image");
+    let img_sel = paired_lib
+        .select_image(orig_for_select)
+        .expect("select_image");
+    let prev_cold = img_sel
+        .prepare_preview()
+        .await
+        .expect("prepare_preview derived output");
+
+    // 4. Disable local pairing on daemon WHILE remote HTTPS peer's bearer token remains 100% valid!
+    local_host
+        .files()
+        .owner()
+        .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WS_P0.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "lan-peer".into(),
+            base_url: remote_url,
+            trusted_cert_pem: cert_pem,
+            bearer_token,
+            enabled: false,
+            ssh_loopback: false,
+            ..Default::default()
+        })
+        .await
+        .expect("disable pairing on local daemon");
+
+    // 5a. Warm-cached chunk-0 read on original MUST fail closed AND recycle handle!
+    assert_eq!(
+        read_media_slice(&orig_warm, 0, 64)
+            .await
+            .expect_err("warm chunk-0 read on original MUST fail after local pairing disabled"),
+        MediaError::Io
+    );
+    wait_session_closed(&orig_warm.media()).await;
+    assert_eq!(
+        read_media_slice(&orig_warm, 0, 16)
+            .await
+            .expect_err("subsequent read on recycled handle must return Closed"),
+        MediaError::Closed
+    );
+
+    // 5b. Cold cache-miss chunk-1 read on original MUST fail closed AND recycle handle!
+    assert_eq!(
+        read_media_slice(&orig_cold, CHUNK_SIZE as u64, 64)
+            .await
+            .expect_err("cold chunk-1 miss on original MUST fail after local pairing disabled"),
+        MediaError::Io
+    );
+    wait_session_closed(&orig_cold.media()).await;
+
+    // 5c. Warm-cached chunk-0 read on derived preview MUST fail closed AND recycle handle!
+    assert_eq!(
+        read_media_slice(&prev_warm, 0, 64)
+            .await
+            .expect_err("warm chunk-0 hit on derived preview MUST fail after local pairing disabled"),
+        MediaError::Io
+    );
+    wait_session_closed(&prev_warm.media()).await;
+
+    // 5d. Cold cache-miss chunk-1 read on select_image derived preview MUST fail closed AND recycle!
+    assert_eq!(
+        read_session_slice(&prev_cold.media(), CHUNK_SIZE as u64, 64)
+            .await
+            .expect_err("cold chunk-1 miss on select_image preview MUST fail after pairing disabled"),
+        MediaError::Io
+    );
+    wait_session_closed(&prev_cold.media()).await;
+
+    // 5e. Re-opening original AND re-connecting MUST fail closed!
+    let reopen_err = paired_lib
+        .open_media_target(target)
+        .await
+        .err()
+        .expect("reopen original after local pairing disabled MUST fail closed");
+    assert_eq!(reopen_err, LibraryError::PermissionDenied);
+
+    let reconnect_err = TroveLibrary::connect_daemon(
+        local_endpoints.platform.to_str().unwrap().into(),
+        Some(local_endpoints.management.to_str().unwrap().into()),
+        WS_P0.into(),
+        None,
+        pair_cache.to_str().unwrap().into(),
+        LibraryLocation::Pair {
+            pairing_id: "lan-peer".into(),
+        },
+    )
+    .await
+    .err()
+    .expect("connect_daemon while pairing disabled MUST fail closed");
+    assert_eq!(reconnect_err, LibraryError::PermissionDenied);
+
+    let img_close = img_sel.owned_cancel_and_wait().await;
+    assert!(img_close.media_drained);
+    let lib_close = paired_lib.close().await;
+    assert!(
+        lib_close.cache_closed && lib_close.client_local_drained,
+        "paired_lib close must recycle every FileCache reader and local client stream cleanly: {lib_close:?}"
+    );
+    lan_stop.cancel();
+    let _ = lan_task.await;
+    local_host.close().await.expect("close local host");
+    drop(remote_lib);
+    drop(remote_owner);
+    remote_host.close().await.expect("close remote host");
+}
+
+#[tokio::test]
+async fn p0_2_derived_preview_and_original_item_binding_revocation_local_and_pair() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let staging = tmp.path().join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+
+    // =========================================================================
+    // Phase 1: Local UDS (grant-scoped) with real ImagePreview service
+    // =========================================================================
+    {
+        let uds_root = tmp.path().join("uds-host");
+        let uds_cache = tmp.path().join("uds-cache");
+        std::fs::create_dir_all(&uds_cache).unwrap();
+        let uds_host = TroveHost::initialize(host_config(uds_root))
+            .await
+            .expect("init uds host");
+        let uds_owner = uds_host.files().owner().clone();
+        let uds_direct = weft_core::client::Client::direct(uds_owner.clone());
+        let uds_lib_direct = Library::new(uds_direct, WS_P0);
+
+        let orig_a_bytes = generate_multichunk_png(460, 460, 101);
+        let prev_a_bytes = generate_multichunk_png(430, 430, 102);
+        let orig_b_bytes = generate_multichunk_png(460, 460, 201);
+        let prev_b_bytes = generate_multichunk_png(430, 430, 202);
+
+        let (orig_a_id, orig_a_file) = seed_file_item(
+            &uds_host,
+            &uds_lib_direct,
+            &staging,
+            "uds:orig-a",
+            "uds-orig-a.png",
+            &orig_a_bytes,
+            "image/png",
+        )
+        .await;
+        let (prev_a_id, prev_a_file) = seed_file_item(
+            &uds_host,
+            &uds_lib_direct,
+            &staging,
+            "uds:prev-a",
+            "uds-prev-a.png",
+            &prev_a_bytes,
+            "image/png",
+        )
+        .await;
+        let (orig_b_id, orig_b_file) = seed_file_item(
+            &uds_host,
+            &uds_lib_direct,
+            &staging,
+            "uds:orig-b",
+            "uds-orig-b.png",
+            &orig_b_bytes,
+            "image/png",
+        )
+        .await;
+        let (prev_b_id, prev_b_file) = seed_file_item(
+            &uds_host,
+            &uds_lib_direct,
+            &staging,
+            "uds:prev-b",
+            "uds-prev-b.png",
+            &prev_b_bytes,
+            "image/png",
+        )
+        .await;
+
+        let uds_preview = TestImagePreviewService::new(uds_owner.clone(), WS_P0, "local-uds");
+        uds_preview.register_mapping(
+            orig_a_id.clone(),
+            TestPreviewMapping {
+                output_item_id: prev_a_id.clone(),
+                output_file: prev_a_file.clone(),
+                orig_w: 460,
+                orig_h: 460,
+                out_w: 430,
+                out_h: 430,
+            },
+        );
+        uds_preview.register_mapping(
+            orig_b_id.clone(),
+            TestPreviewMapping {
+                output_item_id: prev_b_id.clone(),
+                output_file: prev_b_file.clone(),
+                orig_w: 460,
+                orig_h: 460,
+                out_w: 430,
+                out_h: 430,
+            },
+        );
+
+        let sock_path = tmp.path().join("p02-uds-platform.sock");
+        let uds_listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds sock");
+        let uds_stop = weft_core::CancellationToken::new();
+        let uds_stop_task = uds_stop.clone();
+        let grant_token = "d".repeat(64);
+        let expected_grant = grant_token.clone();
+        let file_http = weft_core::file_http::FileHttp::new(
+            uds_owner.files().expect("uds files").store(),
+        );
+        let file_access = weft_core::server::UnixFileAccess::scoped(
+            file_http,
+            Arc::new(move |ctx, _hash| {
+                let ok = ctx
+                    .header("x-trove-file-grant")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(expected_grant.as_str());
+                Box::pin(async move {
+                    if ok {
+                        Ok(None)
+                    } else {
+                        Err(weft_core::ConnectError::permission_denied(
+                            "missing grant token",
+                        ))
+                    }
+                })
+            }),
+        );
+        let uds_router = trove_core::library::preview::register(
+            weft_core::rpc::router(weft_core::rpc::Handler::local_owner(uds_owner.clone())),
+            uds_preview.clone(),
+        );
+        let uds_service = weft_core::rpc::configured_service(uds_router);
+        let uds_task = tokio::spawn(async move {
+            let _ = weft_core::server::serve_unix_service_with_files(
+                uds_listener,
+                uds_service,
+                Some(file_access),
+                uds_stop_task,
+            )
+            .await;
+        });
+
+        let uds_client_lib = TroveLibrary::connect_daemon(
+            sock_path.to_str().unwrap().into(),
+            None,
+            WS_P0.into(),
+            Some(grant_token),
+            uds_cache.to_str().unwrap().into(),
+            LibraryLocation::Local,
+        )
+        .await
+        .expect("connect uds daemon client");
+
+        // Case 1a (Local UDS): Delete DERIVED preview output Item while original Item & CAS blob remain!
+        let target_a = LibraryMediaOpenTarget {
+            item_id: orig_a_id.clone(),
+            entry_id: String::new(),
+            display_name: "uds-orig-a.png".into(),
+            expected_hash: orig_a_file.hash.clone(),
+            expected_size: orig_a_file.size,
+            media_type: "image/png".into(),
+        };
+        let orig_a = uds_client_lib
+            .open_media_target(target_a.clone())
+            .await
+            .expect("open uds orig_a");
+        let orig_a_for_prev = uds_client_lib
+            .open_media_target(target_a.clone())
+            .await
+            .expect("open uds orig_a_for_prev");
+        let prev_a_warm = uds_client_lib
+            .preview_image(orig_a_for_prev)
+            .await
+            .expect("open uds prev_a_warm");
+        assert_eq!(
+            read_media_slice(&prev_a_warm, 0, 64)
+                .await
+                .expect("warm uds prev_a chunk 0"),
+            &prev_a_bytes[..64]
+        );
+        let orig_a_for_select = uds_client_lib
+            .open_media_target(target_a.clone())
+            .await
+            .expect("open uds orig_a_for_select");
+        let sel_a = uds_client_lib
+            .select_image(orig_a_for_select)
+            .expect("select_image a");
+        let prev_a_cold = sel_a
+            .prepare_preview()
+            .await
+            .expect("prepare_preview prev_a_cold");
+
+        // Delete ONLY the derived output Item `prev_a_id` (CAS blob & `orig_a_id` remain intact!).
+        uds_lib_direct
+            .apply(
+                "uds:delete-prev-a".into(),
+                None,
+                vec![ItemMutation::Delete {
+                    item: ItemRef::Id(prev_a_id.clone()),
+                }],
+            )
+            .await
+            .expect("delete derived prev_a item");
+
+        assert_eq!(
+            read_media_slice(&prev_a_warm, 0, 64)
+                .await
+                .expect_err("Local UDS warm chunk-0 hit on deleted derived preview MUST fail"),
+            MediaError::Io
+        );
+        wait_session_closed(&prev_a_warm.media()).await;
+        assert_eq!(
+            read_session_slice(&prev_a_cold.media(), CHUNK_SIZE as u64, 64)
+                .await
+                .expect_err("Local UDS cold chunk-1 miss on deleted derived preview MUST fail"),
+            MediaError::Io
+        );
+        wait_session_closed(&prev_a_cold.media()).await;
+        let orig_a_reopen_prev = uds_client_lib
+            .open_media_target(target_a)
+            .await
+            .expect("open orig_a for preview reopen check");
+        let reopen_prev_a_err = uds_client_lib
+            .preview_image(orig_a_reopen_prev)
+            .await
+            .err()
+            .expect("reopening derived preview after output Item deletion MUST fail closed");
+        assert!(
+            matches!(
+                reopen_prev_a_err,
+                LibraryError::NotFound | LibraryError::VersionChanged | LibraryError::PermissionDenied
+            ),
+            "unexpected reopen derived preview error: {reopen_prev_a_err:?}"
+        );
+        // Original A itself is still valid and readable.
+        assert_eq!(
+            read_media_slice(&orig_a, 0, 64)
+                .await
+                .expect("orig_a stays readable"),
+            &orig_a_bytes[..64]
+        );
+        let _ = sel_a.owned_cancel_and_wait().await;
+        let _ = orig_a.close().await;
+
+        // Case 1b (Local UDS): Delete ORIGINAL source Item while derived preview Item & CAS blobs remain!
+        let target_b = LibraryMediaOpenTarget {
+            item_id: orig_b_id.clone(),
+            entry_id: String::new(),
+            display_name: "uds-orig-b.png".into(),
+            expected_hash: orig_b_file.hash.clone(),
+            expected_size: orig_b_file.size,
+            media_type: "image/png".into(),
+        };
+        let orig_b_warm = uds_client_lib
+            .open_media_target(target_b.clone())
+            .await
+            .expect("open uds orig_b_warm");
+        let orig_b_cold = uds_client_lib
+            .open_media_target(target_b.clone())
+            .await
+            .expect("open uds orig_b_cold");
+        assert_eq!(
+            read_media_slice(&orig_b_warm, 0, 64)
+                .await
+                .expect("warm uds orig_b chunk 0"),
+            &orig_b_bytes[..64]
+        );
+        let orig_b_for_prev = uds_client_lib
+            .open_media_target(target_b.clone())
+            .await
+            .expect("open uds orig_b_for_prev");
+        let prev_b_warm = uds_client_lib
+            .preview_image(orig_b_for_prev)
+            .await
+            .expect("open uds prev_b_warm");
+        assert_eq!(
+            read_media_slice(&prev_b_warm, 0, 64)
+                .await
+                .expect("warm uds prev_b chunk 0"),
+            &prev_b_bytes[..64]
+        );
+        let orig_b_for_select = uds_client_lib
+            .open_media_target(target_b.clone())
+            .await
+            .expect("open uds orig_b_for_select");
+        let sel_b = uds_client_lib
+            .select_image(orig_b_for_select)
+            .expect("select_image b");
+        let prev_b_cold = sel_b
+            .prepare_preview()
+            .await
+            .expect("prepare_preview prev_b_cold");
+
+        // Delete ONLY the original source Item `orig_b_id` (`prev_b_id` & CAS blobs remain!).
+        uds_lib_direct
+            .apply(
+                "uds:delete-orig-b".into(),
+                None,
+                vec![ItemMutation::Delete {
+                    item: ItemRef::Id(orig_b_id.clone()),
+                }],
+            )
+            .await
+            .expect("delete orig_b item");
+
+        assert_eq!(
+            read_media_slice(&orig_b_warm, 0, 64)
+                .await
+                .expect_err("Local UDS warm hit on deleted original MUST fail"),
+            MediaError::Io
+        );
+        wait_session_closed(&orig_b_warm.media()).await;
+        assert_eq!(
+            read_media_slice(&orig_b_cold, CHUNK_SIZE as u64, 64)
+                .await
+                .expect_err("Local UDS cold miss on deleted original MUST fail"),
+            MediaError::Io
+        );
+        wait_session_closed(&orig_b_cold.media()).await;
+        assert_eq!(
+            read_media_slice(&prev_b_warm, 0, 64)
+                .await
+                .expect_err("Local UDS warm hit on derived preview MUST fail when source Item deleted"),
+            MediaError::Io
+        );
+        wait_session_closed(&prev_b_warm.media()).await;
+        let prev_b_cold_err = read_session_slice(&prev_b_cold.media(), CHUNK_SIZE as u64, 64)
+            .await
+            .expect_err("Local UDS cold miss on derived preview MUST fail when source Item deleted");
+        assert!(
+            matches!(prev_b_cold_err, MediaError::Io | MediaError::Closed),
+            "expected Io or proactive watch Closed on deleted source derived preview, got {prev_b_cold_err:?}"
+        );
+        wait_session_closed(&prev_b_cold.media()).await;
+        let reopen_orig_b_err = uds_client_lib
+            .open_media_target(target_b)
+            .await
+            .err()
+            .expect("reopen orig_b after deletion MUST fail");
+        assert!(matches!(
+            reopen_orig_b_err,
+            LibraryError::NotFound | LibraryError::PermissionDenied
+        ));
+
+        let _ = sel_b.owned_cancel_and_wait().await;
+        let close = uds_client_lib.close().await;
+        assert!(
+            close.cache_closed && close.client_local_drained,
+            "uds_client_lib close must recycle all FileCache readers cleanly: {close:?}"
+        );
+        uds_stop.cancel();
+        let _ = uds_task.await;
+        drop(uds_lib_direct);
+        drop(uds_owner);
+        uds_host.close().await.expect("close uds host");
+    }
+
+    // =========================================================================
+    // Phase 2: Paired HTTPS with real ImagePreview service
+    // =========================================================================
+    {
+        let remote_root = tmp.path().join("pair-remote-host");
+        let local_root = tmp.path().join("pair-local-host");
+        let pair_cache = tmp.path().join("pair-derived-cache");
+        std::fs::create_dir_all(&pair_cache).unwrap();
+
+        let remote_host = TroveHost::initialize(host_config(remote_root))
+            .await
+            .expect("init remote host");
+        let remote_owner = remote_host.files().owner().clone();
+        let remote_lib = Library::new(
+            weft_core::client::Client::direct(remote_owner.clone()),
+            WS_P0,
+        );
+
+        let orig_a_bytes = generate_multichunk_png(460, 460, 301);
+        let prev_a_bytes = generate_multichunk_png(430, 430, 302);
+        let orig_b_bytes = generate_multichunk_png(460, 460, 401);
+        let prev_b_bytes = generate_multichunk_png(430, 430, 402);
+
+        let (orig_a_id, orig_a_file) = seed_file_item(
+            &remote_host,
+            &remote_lib,
+            &staging,
+            "pair:orig-a",
+            "pair-orig-a.png",
+            &orig_a_bytes,
+            "image/png",
+        )
+        .await;
+        let (prev_a_id, prev_a_file) = seed_file_item(
+            &remote_host,
+            &remote_lib,
+            &staging,
+            "pair:prev-a",
+            "pair-prev-a.png",
+            &prev_a_bytes,
+            "image/png",
+        )
+        .await;
+        let (orig_b_id, orig_b_file) = seed_file_item(
+            &remote_host,
+            &remote_lib,
+            &staging,
+            "pair:orig-b",
+            "pair-orig-b.png",
+            &orig_b_bytes,
+            "image/png",
+        )
+        .await;
+        let (prev_b_id, prev_b_file) = seed_file_item(
+            &remote_host,
+            &remote_lib,
+            &staging,
+            "pair:prev-b",
+            "pair-prev-b.png",
+            &prev_b_bytes,
+            "image/png",
+        )
+        .await;
+
+        let pair_preview = TestImagePreviewService::new(remote_owner.clone(), WS_P0, "nas-pair");
+        pair_preview.register_mapping(
+            orig_a_id.clone(),
+            TestPreviewMapping {
+                output_item_id: prev_a_id.clone(),
+                output_file: prev_a_file.clone(),
+                orig_w: 460,
+                orig_h: 460,
+                out_w: 430,
+                out_h: 430,
+            },
+        );
+        pair_preview.register_mapping(
+            orig_b_id.clone(),
+            TestPreviewMapping {
+                output_item_id: prev_b_id.clone(),
+                output_file: prev_b_file.clone(),
+                orig_w: 460,
+                orig_h: 460,
+                out_w: 430,
+                out_h: 430,
+            },
+        );
+
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("self-signed");
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+        let bearer_token = "f".repeat(64);
+        let lan = weft_core::lan::LanConfig::from_pem(
+            cert_pem.as_bytes(),
+            key_pem.as_bytes(),
+            &bearer_token,
+        )
+        .expect("LanConfig");
+        let lan = remote_host
+            .files()
+            .with_lan_files(lan)
+            .expect("attach LAN files");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind HTTPS listener");
+        let remote_url = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let lan_stop = weft_core::CancellationToken::new();
+        let lan_stop_task = lan_stop.clone();
+        let lan_router = trove_core::library::preview::register(
+            weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
+                remote_owner.clone(),
+                false,
+                "trove",
+                WS_P0,
+            )),
+            pair_preview.clone(),
+        );
+        let lan_service = weft_core::rpc::configured_service(lan_router);
+        let lan_task = tokio::spawn(async move {
+            let _ =
+                weft_core::lan::serve_lan_service(listener, lan_service, lan_stop_task, lan).await;
+        });
+
+        let local_host = TroveHost::initialize(host_config(local_root))
+            .await
+            .expect("init local host");
+        let local_endpoints = local_host.listen().expect("local listen");
+        local_host
+            .files()
+            .owner()
+            .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+                scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                    app_id: "trove".into(),
+                    workspace_id: WS_P0.into(),
+                    ..Default::default()
+                })
+                .into(),
+                pairing_id: "pair-derived".into(),
+                base_url: remote_url,
+                trusted_cert_pem: cert_pem,
+                bearer_token,
+                enabled: true,
+                ssh_loopback: false,
+                ..Default::default()
+            })
+            .await
+            .expect("register pairing");
+
+        let paired_lib = TroveLibrary::connect_daemon(
+            local_endpoints.platform.to_str().unwrap().into(),
+            Some(local_endpoints.management.to_str().unwrap().into()),
+            WS_P0.into(),
+            None,
+            pair_cache.to_str().unwrap().into(),
+            LibraryLocation::Pair {
+                pairing_id: "pair-derived".into(),
+            },
+        )
+        .await
+        .expect("connect paired library");
+
+        // Case 2a (Pair HTTPS): Delete DERIVED preview output Item while original & CAS remain!
+        let target_a = LibraryMediaOpenTarget {
+            item_id: orig_a_id.clone(),
+            entry_id: String::new(),
+            display_name: "pair-orig-a.png".into(),
+            expected_hash: orig_a_file.hash.clone(),
+            expected_size: orig_a_file.size,
+            media_type: "image/png".into(),
+        };
+        let orig_a = paired_lib
+            .open_media_target(target_a.clone())
+            .await
+            .expect("open pair orig_a");
+        let orig_a_for_prev = paired_lib
+            .open_media_target(target_a.clone())
+            .await
+            .expect("open pair orig_a_for_prev");
+        let prev_a_warm = paired_lib
+            .preview_image(orig_a_for_prev)
+            .await
+            .expect("open pair prev_a_warm");
+        assert_eq!(
+            read_media_slice(&prev_a_warm, 0, 64)
+                .await
+                .expect("warm pair prev_a chunk 0"),
+            &prev_a_bytes[..64]
+        );
+        let orig_a_for_select = paired_lib
+            .open_media_target(target_a.clone())
+            .await
+            .expect("open pair orig_a_for_select");
+        let sel_a = paired_lib
+            .select_image(orig_a_for_select)
+            .expect("select_image pair a");
+        let prev_a_cold = sel_a
+            .prepare_preview()
+            .await
+            .expect("prepare_preview pair prev_a_cold");
+
+        remote_lib
+            .apply(
+                "pair:delete-prev-a".into(),
+                None,
+                vec![ItemMutation::Delete {
+                    item: ItemRef::Id(prev_a_id.clone()),
+                }],
+            )
+            .await
+            .expect("delete remote prev_a");
+
+        assert_eq!(
+            read_media_slice(&prev_a_warm, 0, 64)
+                .await
+                .expect_err("Pair warm hit on deleted derived preview MUST fail"),
+            MediaError::Io
+        );
+        wait_session_closed(&prev_a_warm.media()).await;
+        assert_eq!(
+            read_session_slice(&prev_a_cold.media(), CHUNK_SIZE as u64, 64)
+                .await
+                .expect_err("Pair cold miss on deleted derived preview MUST fail"),
+            MediaError::Io
+        );
+        wait_session_closed(&prev_a_cold.media()).await;
+        let orig_a_reopen = paired_lib
+            .open_media_target(target_a)
+            .await
+            .expect("open pair orig_a for reopen check");
+        assert!(paired_lib.preview_image(orig_a_reopen).await.is_err());
+        let _ = sel_a.owned_cancel_and_wait().await;
+        let _ = orig_a.close().await;
+
+        // Case 2b (Pair HTTPS): Delete ORIGINAL source Item while derived preview Item & CAS remain!
+        let target_b = LibraryMediaOpenTarget {
+            item_id: orig_b_id.clone(),
+            entry_id: String::new(),
+            display_name: "pair-orig-b.png".into(),
+            expected_hash: orig_b_file.hash.clone(),
+            expected_size: orig_b_file.size,
+            media_type: "image/png".into(),
+        };
+        let orig_b_warm = paired_lib
+            .open_media_target(target_b.clone())
+            .await
+            .expect("open pair orig_b_warm");
+        let orig_b_cold = paired_lib
+            .open_media_target(target_b.clone())
+            .await
+            .expect("open pair orig_b_cold");
+        assert_eq!(
+            read_media_slice(&orig_b_warm, 0, 64)
+                .await
+                .expect("warm pair orig_b chunk 0"),
+            &orig_b_bytes[..64]
+        );
+        let orig_b_for_prev = paired_lib
+            .open_media_target(target_b.clone())
+            .await
+            .expect("open pair orig_b_for_prev");
+        let prev_b_warm = paired_lib
+            .preview_image(orig_b_for_prev)
+            .await
+            .expect("open pair prev_b_warm");
+        assert_eq!(
+            read_media_slice(&prev_b_warm, 0, 64)
+                .await
+                .expect("warm pair prev_b chunk 0"),
+            &prev_b_bytes[..64]
+        );
+        let orig_b_for_select = paired_lib
+            .open_media_target(target_b.clone())
+            .await
+            .expect("open pair orig_b_for_select");
+        let sel_b = paired_lib
+            .select_image(orig_b_for_select)
+            .expect("select_image pair b");
+        let prev_b_cold = sel_b
+            .prepare_preview()
+            .await
+            .expect("prepare_preview pair prev_b_cold");
+
+        remote_lib
+            .apply(
+                "pair:delete-orig-b".into(),
+                None,
+                vec![ItemMutation::Delete {
+                    item: ItemRef::Id(orig_b_id.clone()),
+                }],
+            )
+            .await
+            .expect("delete remote orig_b");
+
+        assert_eq!(
+            read_media_slice(&orig_b_warm, 0, 64)
+                .await
+                .expect_err("Pair warm hit on deleted original MUST fail"),
+            MediaError::Io
+        );
+        wait_session_closed(&orig_b_warm.media()).await;
+        assert_eq!(
+            read_media_slice(&orig_b_cold, CHUNK_SIZE as u64, 64)
+                .await
+                .expect_err("Pair cold miss on deleted original MUST fail"),
+            MediaError::Io
+        );
+        wait_session_closed(&orig_b_cold.media()).await;
+        assert_eq!(
+            read_media_slice(&prev_b_warm, 0, 64)
+                .await
+                .expect_err("Pair warm hit on derived preview MUST fail when source Item deleted"),
+            MediaError::Io
+        );
+        wait_session_closed(&prev_b_warm.media()).await;
+        let pair_prev_b_cold_err = read_session_slice(&prev_b_cold.media(), CHUNK_SIZE as u64, 64)
+            .await
+            .expect_err("Pair cold miss on derived preview MUST fail when source Item deleted");
+        assert!(
+            matches!(pair_prev_b_cold_err, MediaError::Io | MediaError::Closed),
+            "expected Io or proactive watch Closed on Pair deleted source derived preview, got {pair_prev_b_cold_err:?}"
+        );
+        wait_session_closed(&prev_b_cold.media()).await;
+        assert!(paired_lib.open_media_target(target_b).await.is_err());
+
+        let _ = sel_b.owned_cancel_and_wait().await;
+        let close = paired_lib.close().await;
+        assert!(
+            close.cache_closed && close.client_local_drained,
+            "paired_lib close must recycle all FileCache readers cleanly: {close:?}"
+        );
+        lan_stop.cancel();
+        let _ = lan_task.await;
+        local_host.close().await.expect("close local host");
+        drop(remote_lib);
+        drop(remote_owner);
+        remote_host.close().await.expect("close remote host");
+    }
+}
+
+#[tokio::test]
+async fn p1_ui_ffi_wiring_end_to_end_contracts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host_root = tmp.path().join("host-p1");
+    let nas_root = tmp.path().join("nas-p1");
+    let staging = tmp.path().join("staging");
+    let app_cache = tmp.path().join("app-cache");
+    let nas_cache = tmp.path().join("nas-cache");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&app_cache).unwrap();
+    std::fs::create_dir_all(&nas_cache).unwrap();
+
+    let host = TroveHost::initialize(host_config(host_root))
+        .await
+        .expect("init host");
+    let endpoints = host.listen().expect("listen host");
+    let owner = host.files().owner().clone();
+    let direct_lib = Library::local(owner.clone(), WS_P0);
+    direct_lib
+        .catalog()
+        .initialize()
+        .await
+        .expect("catalog initialize");
+    direct_lib
+        .view_store()
+        .initialize()
+        .await
+        .expect("view_store initialize");
+
+    // Seed 3 Works:
+    // - w1 (unrated): 2 images + 1 video (3 content members for B03/B04/B05!)
+    // - w2 (unrated): 1 image
+    // - w3 (rated 40): 1 video
+    let png1 = generate_real_png(32, 32);
+    let png2 = generate_real_png(36, 36);
+    let png3 = generate_real_png(40, 40);
+    let mp4_1 = generate_playable_multichunk_mp4(&staging, "p1-seq1.mp4", 41);
+    let mp4_2 = generate_playable_multichunk_mp4(&staging, "p1-seq2.mp4", 42);
+
+    let m_png1 = import_blob(&host, &staging, "w1-img1.png", &png1).await;
+    let m_png2 = import_blob(&host, &staging, "w1-img2.png", &png2).await;
+    let m_mp4_1 = import_blob(&host, &staging, "w1-vid3.mp4", &mp4_1).await;
+    let m_png3 = import_blob(&host, &staging, "w2-img1.png", &png3).await;
+    let m_mp4_2 = import_blob(&host, &staging, "w3-vid1.mp4", &mp4_2).await;
+
+    let make_work_mutations = |prefix: &str,
+                               title: &str,
+                               rating: Option<i64>,
+                               ts_ms: i64,
+                               members: Vec<(&str, &Manifest, &str, &str, i64)>| {
+        let mut muts = Vec::new();
+        let mut work_props = ItemProperties::new();
+        work_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("generic-feed"));
+        if let Some(r) = rating {
+            work_props.insert(RATING100.into(), serde_json::json!(r));
+        }
+        muts.push(ItemMutation::Create {
+            temp_id: format!("{prefix}:work"),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+            title: title.into(),
+            properties: work_props,
+            file: None,
+        });
+        for (idx, (fname, manifest, mime, kind, ordinal)) in members.into_iter().enumerate() {
+            let f_tid = format!("{prefix}:f{idx}");
+            let a_tid = format!("{prefix}:a{idx}");
+            let pres = serde_json::to_value(PresentationFacts {
+                original_name: Some(fname.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            let mut a_props = ItemProperties::new();
+            a_props.insert(MEDIA_KIND.into(), serde_json::json!(kind));
+            a_props.insert(MEDIA_MIME.into(), serde_json::json!(mime));
+            a_props.insert(MEDIA_ROLE.into(), serde_json::json!("primary"));
+            a_props.insert(PAGE_ORDINAL.into(), serde_json::json!(ordinal + 1));
+            a_props.insert(
+                TimeField::LatestImport.property().into(),
+                serde_json::json!(ts_ms),
+            );
+            a_props.insert(
+                TimeField::FirstImport.property().into(),
+                serde_json::json!(ts_ms),
+            );
+            a_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("generic-feed"));
+            muts.push(ItemMutation::Create {
+                temp_id: f_tid.clone(),
+                kind: ItemContentKind::File,
+                types: vec![FILE_TYPE.into()],
+                title: fname.into(),
+                properties: ItemProperties::new(),
+                file: Some(ItemFile {
+                    hash: manifest.hash.clone(),
+                    size: manifest.size,
+                    media_type: mime.into(),
+                }),
+            });
+            muts.push(ItemMutation::Create {
+                temp_id: a_tid.clone(),
+                kind: ItemContentKind::Metadata,
+                types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                title: format!("{title} #{ordinal}"),
+                properties: a_props,
+                file: None,
+            });
+            let mut rel_wa = ItemProperties::new();
+            rel_wa.insert(catalog::SOURCE_PROPERTY.into(), serde_json::json!("generic-feed"));
+            rel_wa.insert(CONFIRMED_PROPERTY.into(), serde_json::json!(true));
+            muts.push(ItemMutation::Link {
+                temp_id: format!("{prefix}:wa{idx}"),
+                parent: ItemRef::Temp(format!("{prefix}:work")),
+                child: ItemRef::Temp(a_tid.clone()),
+                relation: WORK_ARTIFACT_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                properties: rel_wa,
+                order: ItemOrderTarget::End,
+            });
+            let mut rel_af = ItemProperties::new();
+            rel_af.insert(catalog::SOURCE_PROPERTY.into(), serde_json::json!("generic-feed"));
+            rel_af.insert(CONFIRMED_PROPERTY.into(), serde_json::json!(true));
+            rel_af.insert(IS_PREFERRED.into(), serde_json::json!(true));
+            rel_af.insert(VARIANT_KEY.into(), serde_json::json!("original"));
+            rel_af.insert(PRESENTATION_FACTS.into(), pres);
+            muts.push(ItemMutation::Link {
+                temp_id: format!("{prefix}:af{idx}"),
+                parent: ItemRef::Temp(a_tid),
+                child: ItemRef::Temp(f_tid),
+                relation: ARTIFACT_FILE_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                properties: rel_af,
+                order: ItemOrderTarget::End,
+            });
+        }
+        muts
+    };
+
+    let c1 = direct_lib
+        .apply(
+            "p1:seed-w1".into(),
+            None,
+            make_work_mutations(
+                "w1",
+                "Work One MultiMedia",
+                None,
+                IMPORT_TS_MS + 3_000,
+                vec![
+                    ("w1-img1.png", &m_png1, "image/png", "image", 0),
+                    ("w1-img2.png", &m_png2, "image/png", "image", 1),
+                    ("w1-vid3.mp4", &m_mp4_1, "video/mp4", "video", 2),
+                ],
+            ),
+        )
+        .await
+        .expect("seed w1")
+        .created_items;
+    let w1_id = c1["w1:work"].clone();
+    let w1_f0 = c1["w1:f0"].clone();
+    let w1_f1 = c1["w1:f1"].clone();
+    let w1_f2 = c1["w1:f2"].clone();
+
+    let c2 = direct_lib
+        .apply(
+            "p1:seed-w2".into(),
+            None,
+            make_work_mutations(
+                "w2",
+                "Work Two Image",
+                None,
+                IMPORT_TS_MS + 2_000,
+                vec![("w2-img1.png", &m_png3, "image/png", "image", 0)],
+            ),
+        )
+        .await
+        .expect("seed w2")
+        .created_items;
+    let w2_id = c2["w2:work"].clone();
+    let w2_f0 = c2["w2:f0"].clone();
+
+    let c3 = direct_lib
+        .apply(
+            "p1:seed-w3".into(),
+            None,
+            make_work_mutations(
+                "w3",
+                "Work Three Video",
+                Some(40),
+                IMPORT_TS_MS + 1_000,
+                vec![("w3-vid1.mp4", &m_mp4_2, "video/mp4", "video", 0)],
+            ),
+        )
+        .await
+        .expect("seed w3")
+        .created_items;
+    let w3_id = c3["w3:work"].clone();
+    let w3_f0 = c3["w3:f0"].clone();
+
+    for fid in [&w1_f0, &w1_f1, &w1_f2, &w2_f0, &w3_f0] {
+        owner
+            .item_mark_local_ready(direct_lib.space(), fid.clone())
+            .await
+            .expect("mark file ready");
+    }
+    warm_search_until_ready(&owner, direct_lib.space(), None)
+        .await
+        .expect("warm search index");
+
+    // Seed a rogue user-saved view named "similar" with a custom seed to prove built-in
+    // canonical alias resolution NEVER lets user copies hijack built-in views!
+    let mut rogue_sim_spec = trove_core::library::views::presets::app_builtin_views_with_refs(
+        &trove_core::library::views::presets::AppBuiltinMountRefs::default(),
+        "hijack-user-seed-9999".into(),
+    )
+    .into_iter()
+    .find(|p| p.id == "similar")
+    .unwrap()
+    .spec;
+    rogue_sim_spec.name = "similar".into();
+    let rogue_created = direct_lib
+        .view_store()
+        .create("p1:rogue-similar".into(), None, rogue_sim_spec, true)
+        .await
+        .expect("create rogue similar view");
+    let rogue_sim_id = rogue_created
+        .created_items
+        .get(trove_core::library::views::CREATED_VIEW)
+        .unwrap()
+        .clone();
+
+    // 1. Connect GRANT-ONLY daemon client (management_sock = None) -> verify least-privilege
+    //    ViewEditor permissions (`allow_management_actions == false`, `can_publish_mounts == false`)!
+    let grant = host
+        .grant_file_workspace(WS_P0)
+        .expect("grant_file_workspace");
+    let daemon_lib = TroveLibrary::connect_daemon(
+        endpoints.platform.to_str().unwrap().into(),
+        None,
+        WS_P0.into(),
+        Some(grant),
+        app_cache.to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect grant-only daemon library");
+    let ui_app =
+        TroveUiApp::from_library(daemon_lib.clone(), "mac-p1-node".into(), None).expect("ui_app");
+
+    let status0: serde_json::Value =
+        serde_json::from_str(&ui_app.target_status_json().expect("target_status_json")).unwrap();
+    assert_eq!(status0["capabilities"]["local_management"], false);
+    assert_eq!(status0["capabilities"]["remote_management"], false);
+
+    let editor_unauth = ui_app
+        .open_view_editor(None, true)
+        .await
+        .expect("open_view_editor without mgmt auth");
+    let ed_snap0: ViewEditorSnapshot =
+        serde_json::from_str(&editor_unauth.snapshot().unwrap().json).unwrap();
+    assert!(
+        !ed_snap0.permissions.allow_management_actions,
+        "ViewEditor MUST deny management actions when management auth is absent"
+    );
+    assert!(
+        !ed_snap0.permissions.can_publish_mounts,
+        "ViewEditor MUST deny mount publication when management auth is absent"
+    );
+    // Trying to bind a management action in an unauthorized ViewEditor MUST be rejected!
+    let bad_action_env = editor_unauth
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::SetActions {
+                actions: vec![trove_core::library::views::ViewActionSpec::new(
+                    "subscription.runNow",
+                    trove_core::library::views::ActionScope::Row,
+                )],
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("dispatch SetActions");
+    let ed_snap1: ViewEditorSnapshot = serde_json::from_str(&bad_action_env.json).unwrap();
+    assert!(
+        !ed_snap1.validation_errors.is_empty(),
+        "management action MUST be rejected by least-privilege ViewEditor permissions"
+    );
+    editor_unauth.close().await;
+
+    // 2. Canonical built-in alias resolution NEVER gets hijacked by rogue user view!
+    let resolved_sim: serde_json::Value = serde_json::from_str(
+        &ui_app
+            .resolve_view_reference_json("similar".into())
+            .await
+            .expect("resolve_view_reference_json similar"),
+    )
+    .unwrap();
+    assert_eq!(resolved_sim["view_id"], "similar");
+    assert!(resolved_sim.get("persisted_item_id").is_none());
+    let resolved_sim_spec: trove_core::library::views::ViewSpec =
+        serde_json::from_value(resolved_sim["spec"].clone()).unwrap();
+    let canonical_seed = resolved_sim_spec
+        .query
+        .orders
+        .iter()
+        .find_map(|o| match &o.kind {
+            trove_core::library::views::OrderKind::Random { seed } => Some(seed.clone()),
+            _ => None,
+        })
+        .expect("similar must have random seed");
+    assert_eq!(
+        canonical_seed,
+        trove_ui::driver::CANONICAL_BUILTIN_SIMILAR_SEED,
+        "built-in 'similar' MUST use canonical seed, NOT rogue user copy"
+    );
+    // Explicit UUID still resolves the rogue user view!
+    let resolved_rogue: serde_json::Value = serde_json::from_str(
+        &ui_app
+            .resolve_view_reference_json(rogue_sim_id.clone())
+            .await
+            .expect("resolve explicit user UUID"),
+    )
+    .unwrap();
+    assert_eq!(resolved_rogue["view_id"], rogue_sim_id);
+
+    // 3. Re-randomize persistence, sibling refresh, sync watermark, read-only gating & playback preservation!
+    let conn = ui_app.open_connection().expect("open_connection");
+    let mut conn_states = conn.states();
+    conn.dispatch_json(serde_json::to_string(&ConnectionIntent::Connect).unwrap())
+        .await
+        .unwrap();
+    let _ = wait_envelope(&mut conn_states, |s: &ConnectionSnapshot| {
+        s.phase == ConnectionPhase::Connected
+    })
+    .await;
+
+    let sim_a = ui_app
+        .open_view("sim-a".into(), "similar".into(), None)
+        .await
+        .expect("open sim_a");
+    let sim_b = ui_app
+        .open_view("sim-b".into(), "similar".into(), None)
+        .await
+        .expect("open sim_b");
+    let mut sim_a_states = sim_a.states();
+    let mut sim_b_states = sim_b.states();
+
+    // Start a playing MediaStage to prove re-randomize NEVER interrupts playback!
+    let bg_stage = ui_app
+        .open_media_stage("pane-bg".into())
+        .expect("open bg_stage");
+    bg_stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::OpenTarget {
+                target: MediaOpenTarget {
+                    session_id: "sim-a".into(),
+                    query_generation: 1,
+                    row_id: w1_id.clone(),
+                    title: "w1-vid3.mp4".into(),
+                    work_id: Some(w1_id.clone()),
+                    artifact_id: None,
+                    binding_id: None,
+                    file_id: w1_f2.clone(),
+                    expected_hash: m_mp4_1.hash.clone(),
+                    expected_size: m_mp4_1.size,
+                    alias_occurrence: None,
+                    media_kind: MediaItemKind::Video,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    bg_stage
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::Play).unwrap())
+        .await
+        .unwrap();
+    let bg_gen_before: u64 = serde_json::from_str::<serde_json::Value>(
+        &bg_stage.snapshot().unwrap().json,
+    )
+    .unwrap()["media_generation"]
+        .as_u64()
+        .unwrap();
+
+    // Read-only ceiling blocks re-randomize before emitting any durable write!
+    sim_a
+        .set_read_only_ceiling(true)
+        .await
+        .expect("set read-only ceiling");
+    let ro_env = sim_a
+        .run_action_json(
+            "view.rerandomize".into(),
+            None,
+            "cmd-rerand-blocked".into(),
+            Some("{\"order_index\":0}".into()),
+        )
+        .await
+        .expect("dispatch blocked rerandomize");
+    let ro_snap: ViewSnapshot = serde_json::from_str(&ro_env.json).unwrap();
+    assert!(ro_snap.read_only_ceiling);
+    assert!(
+        !conn
+            .snapshot()
+            .unwrap()
+            .json
+            .contains("cmd-rerand-blocked"),
+        "read-only blocked re-randomize must NOT record a sync commit"
+    );
+    sim_a
+        .set_read_only_ceiling(false)
+        .await
+        .expect("lift read-only ceiling");
+
+    // Now execute real re-randomize!
+    sim_a
+        .run_action_json(
+            "view.rerandomize".into(),
+            None,
+            "cmd-rerand-live".into(),
+            Some("{\"order_index\":0}".into()),
+        )
+        .await
+        .expect("run view.rerandomize");
+
+    let (_, sim_a_after) = wait_envelope(&mut sim_a_states, |s: &ViewSnapshot| {
+        s.definition_version.is_some()
+    })
+    .await;
+    assert_ne!(
+        sim_a_after.view_id, "similar",
+        "re-randomized built-in similar must persist a canonical tagged UUID view"
+    );
+    assert_ne!(
+        sim_a_after.view_id, rogue_sim_id,
+        "re-randomized built-in similar must NEVER overwrite rogue user view"
+    );
+
+    // Sibling view `sim_b` MUST automatically receive DefinitionRefreshed and adopt the persisted UUID!
+    let (_, sim_b_after) = wait_envelope(&mut sim_b_states, |s: &ViewSnapshot| {
+        s.view_id == sim_a_after.view_id && matches!(s.phase, ViewPhase::Ready | ViewPhase::Empty)
+    })
+    .await;
+    assert_eq!(sim_b_after.view_id, sim_a_after.view_id);
+
+    // ConnectionSession MUST automatically track `cmd-rerand-live` AND verify it settled locally!
+    let (_, conn_after_rerand) = wait_envelope(&mut conn_states, |s: &ConnectionSnapshot| {
+        s.sync_commits.contains_key("cmd-rerand-live")
+    })
+    .await;
+    assert!(matches!(
+        conn_after_rerand.sync_commits["cmd-rerand-live"].state,
+        trove_ui::SyncCommitState::LocalSaved { .. }
+    ));
+    let settled_rerand: serde_json::Value = serde_json::from_str(
+        &conn
+            .check_commit_settled_json("cmd-rerand-live".into())
+            .await
+            .expect("check_commit_settled_json"),
+    )
+    .unwrap();
+    assert_eq!(settled_rerand["settled"], true);
+
+    // Active MediaStage MUST remain Playing at the exact same media_generation (G02)!
+    let bg_after: serde_json::Value =
+        serde_json::from_str(&bg_stage.snapshot().unwrap().json).unwrap();
+    assert_eq!(bg_after["media_generation"].as_u64(), Some(bg_gen_before));
+    assert_eq!(bg_after["playback_state"]["state"], "playing");
+    drop(sim_a_states);
+    drop(sim_b_states);
+    sim_a.close().await;
+    sim_b.close().await;
+    let _ = drive_media_stage_close_with_host_acks(&bg_stage).await;
+
+    // Reopening "similar" in a brand-new view resolves the persisted re-randomized UUID!
+    let resolved_sim_after: serde_json::Value = serde_json::from_str(
+        &ui_app
+            .resolve_view_reference_json("similar".into())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resolved_sim_after["view_id"], sim_a_after.view_id);
+
+    // 4. Authoritative rating refilter/resort + Undo across multiple open views (A06/F02)!
+    let rated_view = ui_app
+        .open_view("v-rated".into(), "rated".into(), None)
+        .await
+        .expect("open rated view");
+    let mut unrated_spec = serde_json::from_value::<trove_core::library::views::ViewSpec>(
+        serde_json::from_str::<serde_json::Value>(
+            &ui_app
+                .resolve_view_reference_json("recent_imports".into())
+                .await
+                .unwrap(),
+        )
+        .unwrap()["spec"]
+            .clone(),
+    )
+    .unwrap();
+    unrated_spec.name = "Unrated".into();
+    unrated_spec.query.predicate = Some(trove_core::library::views::AppPredicate::missing(
+        "work.rating100",
+    ));
+    let unrated_view = ui_app
+        .open_view(
+            "v-unrated".into(),
+            "unrated-custom".into(),
+            Some(serde_json::to_string(&unrated_spec).unwrap()),
+        )
+        .await
+        .expect("open unrated view");
+
+    let mut rated_states = rated_view.states();
+    let mut unrated_states = unrated_view.states();
+    rated_view
+        .dispatch_json(
+            serde_json::to_string(&ViewIntent::RequestPage {
+                direction: PageRequestDirection::Initial,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    unrated_view
+        .dispatch_json(
+            serde_json::to_string(&ViewIntent::RequestPage {
+                direction: PageRequestDirection::Initial,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let (_, rated_init) = wait_envelope(&mut rated_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+    })
+    .await;
+    assert_eq!(rated_init.rows.len(), 1);
+    assert_eq!(rated_init.rows[0].work_id.as_deref(), Some(w3_id.as_str()));
+
+    let (_, unrated_init) = wait_envelope(&mut unrated_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+    })
+    .await;
+    assert_eq!(unrated_init.rows.len(), 2);
+
+    // Rate w1 = 5 stars (100) via ActionCenter -> Rust MUST automatically remove w1 from
+    // `unrated_view` AND insert/sort w1 to the top of `rated_view`!
+    let ac = ui_app.open_action_center().expect("open_action_center");
+    let mut ac_states = ac.states();
+    ac.dispatch_json(
+        serde_json::to_string(&ActionIntent::RateWork {
+            command_id: "cmd-rate-w1".into(),
+            work_id: w1_id.clone(),
+            binding_id: None,
+            expected_version: None,
+            previous_rating100: None,
+            input: WorkRatingInput::Stars { stars: 5 },
+            active_filter_may_exclude: true,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_, ac_rated) = wait_envelope(&mut ac_states, |s: &ActionCenterSnapshot| {
+        s.commands
+            .get("cmd-rate-w1")
+            .is_some_and(|c| matches!(c.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let undo_token = ac_rated
+        .latest_undo
+        .clone()
+        .expect("rating must produce undo_token");
+
+    let (_, unrated_after_rate) = wait_envelope(&mut unrated_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+            && !s
+                .rows
+                .iter()
+                .any(|r| r.work_id.as_deref() == Some(w1_id.as_str()))
+    })
+    .await;
+    assert_eq!(unrated_after_rate.rows.len(), 1);
+    assert_eq!(
+        unrated_after_rate.rows[0].work_id.as_deref(),
+        Some(w2_id.as_str())
+    );
+
+    let (_, rated_after_rate) = wait_envelope(&mut rated_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+            && s.rows.len() == 2
+            && s.rows[0].work_id.as_deref() == Some(w1_id.as_str())
+    })
+    .await;
+    assert_eq!(
+        rated_after_rate.rows[1].work_id.as_deref(),
+        Some(w3_id.as_str())
+    );
+
+    // Undo rating via ActionCenter -> Rust MUST automatically restore w1 to `unrated_view`
+    // and remove w1 from `rated_view`!
+    ac.dispatch_json(
+        serde_json::to_string(&ActionIntent::DispatchUndo {
+            new_command_id: "cmd-undo-w1".into(),
+            undo_token,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let _ = wait_envelope(&mut ac_states, |s: &ActionCenterSnapshot| {
+        s.commands
+            .get("cmd-undo-w1")
+            .is_some_and(|c| matches!(c.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let _ = wait_envelope(&mut unrated_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+            && s.rows
+                .iter()
+                .any(|r| r.work_id.as_deref() == Some(w1_id.as_str()))
+    })
+    .await;
+    let _ = wait_envelope(&mut rated_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+            && s.rows.len() == 1
+            && s.rows[0].work_id.as_deref() == Some(w3_id.as_str())
+    })
+    .await;
+    drop(rated_states);
+    drop(unrated_states);
+    rated_view.close().await;
+    unrated_view.close().await;
+
+    // 5. Offline write sync watermarks, ReconcileCommand settlement, remote confirmation & E01 dual-target!
+    let nas_host = TroveHost::initialize(host_config(nas_root))
+        .await
+        .expect("init nas host");
+    let nas_endpoints = nas_host.listen().expect("listen nas host");
+    let nas_grant = nas_host
+        .grant_file_workspace(WS_P0)
+        .expect("nas grant_file_workspace");
+    let nas_lib = TroveLibrary::connect_daemon(
+        nas_endpoints.platform.to_str().unwrap().into(),
+        None,
+        WS_P0.into(),
+        Some(nas_grant),
+        nas_cache.to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect nas library");
+
+    let status_paired: serde_json::Value = serde_json::from_str(
+        &ui_app
+            .attach_remote_sync_library("nas-peer-1".into(), nas_lib.clone())
+            .await
+            .expect("attach_remote_sync_library"),
+    )
+    .unwrap();
+    assert_eq!(status_paired["remote_sync_configured"], true);
+    assert_eq!(status_paired["remote_sync_node_id"], "nas-peer-1");
+
+    // Local rating while remote_sync_configured == true MUST start as `PendingSync` (NEVER RemoteConfirmed!).
+    ac.dispatch_json(
+        serde_json::to_string(&ActionIntent::RateWork {
+            command_id: "cmd-rate-pending-sync".into(),
+            work_id: w2_id.clone(),
+            binding_id: None,
+            expected_version: None,
+            previous_rating100: None,
+            input: WorkRatingInput::Stars { stars: 3 },
+            active_filter_may_exclude: false,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let _ = wait_envelope(&mut ac_states, |s: &ActionCenterSnapshot| {
+        s.commands
+            .get("cmd-rate-pending-sync")
+            .is_some_and(|c| matches!(c.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let (_, conn_pending) = wait_envelope(&mut conn_states, |s: &ConnectionSnapshot| {
+        s.sync_commits.contains_key("cmd-rate-pending-sync")
+    })
+    .await;
+    assert!(
+        matches!(
+            conn_pending.sync_commits["cmd-rate-pending-sync"].state,
+            trove_ui::SyncCommitState::PendingSync { .. }
+        ),
+        "commit with remote sync configured must start in PendingSync, got {:?}",
+        conn_pending.sync_commits["cmd-rate-pending-sync"].state
+    );
+
+    // Self-confirmation with local node_id MUST be rejected!
+    let local_wm_json = conn
+        .local_sync_watermark_json()
+        .await
+        .expect("local_sync_watermark_json");
+    let self_confirm_err = conn
+        .confirm_remote_watermark_json(local_wm_json.clone())
+        .await
+        .expect_err("local node MUST NOT self-confirm remote sync watermarks");
+    assert!(matches!(self_confirm_err, UiFfiError::FailedPrecondition { .. }));
+
+    // Confirm with a distinct remote peer watermark (matching workspace + epoch, dominating version)!
+    let mut remote_wm: serde_json::Value = serde_json::from_str(&local_wm_json).unwrap();
+    remote_wm["node_id"] = serde_json::json!("nas-peer-1");
+    let confirmed = conn
+        .confirm_remote_watermark_json(remote_wm.to_string())
+        .await
+        .expect("confirm_remote_watermark_json");
+    assert!(
+        confirmed.contains(&"cmd-rate-pending-sync".to_owned()),
+        "distinct remote watermark must promote PendingSync commit to RemoteConfirmed: {confirmed:?}"
+    );
+    let conn_confirmed: ConnectionSnapshot =
+        serde_json::from_str(&conn.snapshot().unwrap().json).unwrap();
+    assert!(matches!(
+        conn_confirmed.sync_commits["cmd-rate-pending-sync"].state,
+        trove_ui::SyncCommitState::RemoteConfirmed { .. }
+    ));
+
+    // ReconcileCommand on reconnect MUST check real settlement (settled: true), NOT hardcoded false!
+    conn.dispatch_json(
+        serde_json::to_string(&ConnectionIntent::TrackInFlightCommand {
+            command_id: "cmd-rate-pending-sync".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    conn.dispatch_json(
+        serde_json::to_string(&ConnectionIntent::Disconnect {
+            reason: "transient network blip".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    conn.dispatch_json(serde_json::to_string(&ConnectionIntent::BeginReconnect).unwrap())
+        .await
+        .unwrap();
+    let (_, conn_reconciled) = wait_envelope(&mut conn_states, |s: &ConnectionSnapshot| {
+        s.phase == ConnectionPhase::Connected && s.reconciling_commands.is_empty()
+    })
+    .await;
+    assert!(conn_reconciled.reconciling_commands.is_empty());
+    drop(conn_states);
+
+    // E01 dual-target resilience: detaching/disconnecting remote peer MUST NOT disrupt local browsing/rating!
+    let status_detached: serde_json::Value = serde_json::from_str(
+        &ui_app
+            .detach_remote_sync_library()
+            .await
+            .expect("detach_remote_sync_library"),
+    )
+    .unwrap();
+    assert_eq!(status_detached["remote_sync_configured"], false);
+    ac.dispatch_json(
+        serde_json::to_string(&ActionIntent::RateWork {
+            command_id: "cmd-rate-offline-local".into(),
+            work_id: w2_id.clone(),
+            binding_id: None,
+            expected_version: None,
+            previous_rating100: Some(60),
+            input: WorkRatingInput::Stars { stars: 4 },
+            active_filter_may_exclude: false,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let _ = wait_envelope(&mut ac_states, |s: &ActionCenterSnapshot| {
+        s.commands
+            .get("cmd-rate-offline-local")
+            .is_some_and(|c| matches!(c.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    drop(ac_states);
+    let _ = nas_lib.close().await;
+    nas_host.close().await.expect("close nas host");
+
+    // 6. Continuous Rust media sequences + automatic cross-page continuation + Image->Video workspace handoff (B03/B04/B05)!
+    let seq_view = ui_app
+        .open_view("sess-seq".into(), "recent_imports".into(), None)
+        .await
+        .expect("open seq_view");
+    let mut seq_view_states = seq_view.states();
+    seq_view
+        .dispatch_json(
+            serde_json::to_string(&ViewIntent::RequestPage {
+                direction: PageRequestDirection::Initial,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = wait_envelope(&mut seq_view_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready && s.rows.len() == 3
+    })
+    .await;
+    drop(seq_view_states);
+
+    let ws_store_path = tmp.path().join("p1-workspace.json");
+    let ws = ui_app
+        .open_workspace_with_store(None, Some(ws_store_path.to_str().unwrap().into()))
+        .expect("open_workspace_with_store");
+    let ws_init: WorkspaceSnapshot = serde_json::from_str(&ws.snapshot().unwrap().json).unwrap();
+    let initial_tab_id = ws_init.active_tab_id.clone();
+    let PaneNode::Leaf(Pane {
+        pane_id: view_pane, ..
+    }) = &ws_init.tabs[&initial_tab_id].root
+    else {
+        panic!("expected initial single-pane tab");
+    };
+    let split_env = ws
+        .dispatch_json(
+            serde_json::to_string(&WorkspaceIntent::DoubleClickMedia {
+                tab_id: initial_tab_id,
+                pane_id: view_pane.clone(),
+                media: MediaPaneBinding {
+                    title: "w1-img1.png".into(),
+                    row_id: w1_id.clone(),
+                    work_id: Some(w1_id.clone()),
+                    artifact_id: None,
+                    binding_id: None,
+                    file_id: w1_f0.clone(),
+                    expected_hash: m_png1.hash.clone(),
+                    expected_size: m_png1.size,
+                    alias_occurrence: None,
+                    media_kind: MediaItemKind::Image,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("split media pane via DoubleClickMedia");
+    let split_ws: WorkspaceSnapshot = serde_json::from_str(&split_env.json).unwrap();
+    let tab_id = split_ws.active_tab_id.clone();
+    let mut media_pane_id = String::new();
+    split_ws.tabs[&tab_id].root.for_each_pane(&mut |pane| {
+        if matches!(pane.kind, PaneKind::Media(_)) {
+            media_pane_id = pane.pane_id.clone();
+        }
+    });
+    assert!(
+        !media_pane_id.is_empty(),
+        "DoubleClickMedia must create a media pane"
+    );
+
+    let stage = ui_app
+        .open_media_stage(media_pane_id.clone())
+        .expect("open_media_stage");
+    let mut stage_states = stage.states();
+    stage
+        .bind_workspace(ws.clone(), tab_id.clone(), true)
+        .expect("bind_workspace");
+
+    // Open sequence from `seq_view` with page_limit = 2 (page 1 has w1 + w2; page 2 has w3!).
+    let seq_open_env = ui_app
+        .open_media_sequence_from_view(
+            stage.clone(),
+            seq_view.clone(),
+            Some(w1_id.clone()),
+            Some(0),
+            None,
+            Some(2),
+        )
+        .await
+        .expect("open_media_sequence_from_view");
+    let stage0: serde_json::Value = serde_json::from_str(&seq_open_env.json).unwrap();
+    assert_eq!(stage0["current_target"]["file_id"], w1_f0);
+    assert_eq!(stage0["current_target"]["media_kind"], "image");
+    assert_eq!(stage0["has_next_page"], true);
+
+    // Step Right -> w1 member 1 (Image 2)
+    stage
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap())
+        .await
+        .unwrap();
+    let (_, s1): (_, serde_json::Value) = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+        v["current_target"]["file_id"] == w1_f1
+    })
+    .await;
+    assert_eq!(s1["current_target"]["media_kind"], "image");
+
+    // Step Right -> w1 member 2 (Video 1) — Image -> Video transition!
+    stage
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap())
+        .await
+        .unwrap();
+    let (_, s2): (_, serde_json::Value) = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+        v["current_target"]["file_id"] == w1_f2
+    })
+    .await;
+    assert_eq!(s2["current_target"]["media_kind"], "video");
+    let video_gen = s2["media_generation"].as_u64().unwrap();
+
+    // Sync Image -> Video transition to workspace and verify audio focus transfers!
+    let ws_after_video_env = stage
+        .sync_to_workspace(ws.clone(), tab_id.clone(), true)
+        .await
+        .expect("sync_to_workspace")
+        .expect("some workspace update");
+    let ws_after_video: WorkspaceSnapshot = serde_json::from_str(&ws_after_video_env.json).unwrap();
+    assert_eq!(
+        ws_after_video.active_audio_pane_id.as_deref(),
+        Some(media_pane_id.as_str()),
+        "Image -> Video transition MUST update workspace active_audio_pane_id"
+    );
+    let media_pane_after = ws_after_video.tabs[&tab_id]
+        .root
+        .find_pane(&media_pane_id)
+        .unwrap()
+        .as_media()
+        .unwrap();
+    assert_eq!(media_pane_after.media_kind(), MediaItemKind::Video);
+
+    // Observe position 01:23 (83_000 ms), pause, sync & verify persistence/restoration (B05)!
+    stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::ObservePosition {
+                media_generation: video_gen,
+                position_ms: 83_000,
+                duration_ms: Some(120_000),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    stage
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::Pause).unwrap())
+        .await
+        .unwrap();
+    let ws_paused_env = ws
+        .update_media_stage_state(tab_id.clone(), stage.clone(), false)
+        .await
+        .expect("workspace update_media_stage_state")
+        .expect("some update");
+    let ws_paused: WorkspaceSnapshot = serde_json::from_str(&ws_paused_env.json).unwrap();
+    assert_eq!(
+        ws_paused.tabs[&tab_id]
+            .root
+            .find_pane(&media_pane_id)
+            .unwrap()
+            .as_media()
+            .unwrap()
+            .position_ms,
+        83_000
+    );
+    let persisted_ws_json = ws.persist_json().expect("persist_json");
+
+    // Step Right -> w2 member 0 (still on page 1)
+    stage
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap())
+        .await
+        .unwrap();
+    let _ = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+        v["current_target"]["file_id"] == w2_f0
+    })
+    .await;
+
+    // Step Right across PAGE 1 -> PAGE 2 boundary -> Rust `bridge_task` MUST automatically
+    // fulfill `SequenceBoundaryRequested` and advance seamlessly onto `w3_f0`!
+    stage
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap())
+        .await
+        .unwrap();
+    let (_, s4): (_, serde_json::Value) = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+        v["current_target"]["file_id"] == w3_f0
+    })
+    .await;
+    assert_eq!(s4["current_target"]["work_id"], w3_id);
+    assert_eq!(s4["has_next_page"], false);
+    drop(stage_states);
+    stage.unbind_workspace();
+    let _ = drive_media_stage_close_with_host_acks(&stage).await;
+    seq_view.close().await;
+
+    // Verify re-opening workspace from persisted JSON restores pause position 01:23 (83_000 ms) paused!
+    let restored_ws = ui_app
+        .open_workspace(Some(persisted_ws_json))
+        .expect("reopen persisted workspace");
+    let restored_ws_snap: WorkspaceSnapshot =
+        serde_json::from_str(&restored_ws.snapshot().unwrap().json).unwrap();
+    let restored_media_pane = restored_ws_snap.tabs[&tab_id]
+        .root
+        .find_pane(&media_pane_id)
+        .unwrap()
+        .as_media()
+        .unwrap();
+    assert_eq!(restored_media_pane.position_ms, 83_000);
+    assert!(!restored_media_pane.is_playing);
+
+    // 7. D06 Batch view highlights & pending_sync + Portable TroveUiActivity + Live TroveUiManagement!
+    let d06_view = ui_app
+        .open_batch_view_with_context(
+            "sess-d06-ctx".into(),
+            "run-batch-42".into(),
+            vec![w1_id.clone()],
+            vec![w1_f1.clone()],
+            vec!["pending-sync-file-1".into()],
+        )
+        .await
+        .expect("open_batch_view_with_context");
+    let mut d06_states = d06_view.states();
+    let (_, d06_snap) = wait_envelope(&mut d06_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+    })
+    .await;
+    assert_eq!(d06_snap.rows.len(), 1);
+    assert_eq!(d06_snap.rows[0].highlighted_member_ids, vec![w1_f1.clone()]);
+    let batch_ctx = d06_snap.batch_context.as_ref().expect("batch_context");
+    assert!(batch_ctx.has_pending_sync);
+    assert_eq!(batch_ctx.pending_sync_file_ids, vec!["pending-sync-file-1"]);
+    drop(d06_states);
+    d06_view.close().await;
+
+    // Portable `TroveUiActivity` (works identically on wasm32 & native): starts read-only when
+    // management auth is absent, promotes when authorized, executes `CheckLocalFileVisibility`
+    // directly in Rust, and emits `view_this_batch_context_json()` -> `open_batch_view_json()`!
+    let activity = ui_app
+        .open_activity(Some("nas-1".into()), None)
+        .expect("open_activity");
+    let act_snap0: serde_json::Value =
+        serde_json::from_str(&activity.snapshot().unwrap().json).unwrap();
+    assert_eq!(act_snap0["can_control_jobs"], false);
+
+    ui_app
+        .set_management_authorization(true, false, Some("mac-p1-node".into()))
+        .await
+        .expect("set_management_authorization");
+    let act_snap1: serde_json::Value =
+        serde_json::from_str(&activity.snapshot().unwrap().json).unwrap();
+    assert_eq!(act_snap1["can_control_jobs"], true);
+
+    // Editor opened AFTER management authorization now receives `allow_management_actions: true`!
+    let editor_auth = ui_app
+        .open_view_editor(None, true)
+        .await
+        .expect("open_view_editor with mgmt auth");
+    let ed_auth_snap: ViewEditorSnapshot =
+        serde_json::from_str(&editor_auth.snapshot().unwrap().json).unwrap();
+    assert!(ed_auth_snap.permissions.allow_management_actions);
+    assert!(ed_auth_snap.permissions.can_publish_mounts);
+    editor_auth.close().await;
+
+    // Exercise Activity `OpenViewThisBatch` + host `JobResultsLoaded` + Rust-executed `CheckLocalFileVisibility`!
+    let open_batch_act = activity
+        .dispatch_json(
+            serde_json::to_string(&trove_ui::ActivityIntent::OpenViewThisBatch {
+                run_command_id: "run-web-88".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("ActivityIntent::OpenViewThisBatch");
+    let act_pending: serde_json::Value = serde_json::from_str(&open_batch_act.json).unwrap();
+    let list_results_task_id = act_pending["pending_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "list_job_results")
+        .expect("list_job_results pending work")["task_id"]
+        .as_u64()
+        .unwrap();
+    activity
+        .complete_work_json(
+            list_results_task_id,
+            serde_json::to_string(&trove_ui::ActivityReply::JobResultsLoaded {
+                run_command_id: "run-web-88".into(),
+                coverage: trove_ui::ResultsCoverage::Complete,
+                entries: vec![
+                    trove_ui::BatchResultEntry {
+                        target_key: "t1".into(),
+                        outcome: trove_ui::BatchResultOutcome::Added,
+                        projected: true,
+                        quarantined: false,
+                        directory: false,
+                        file_id: Some(w1_f0.clone()),
+                        work_id: Some(w1_id.clone()),
+                        work_ids: vec![w1_id.clone()],
+                    },
+                    trove_ui::BatchResultEntry {
+                        target_key: "t2".into(),
+                        outcome: trove_ui::BatchResultOutcome::Added,
+                        projected: true,
+                        quarantined: false,
+                        directory: false,
+                        file_id: Some("lagging-remote-file".into()),
+                        work_id: None,
+                        work_ids: Vec::new(),
+                    },
+                ],
+                summary: None,
+                next_cursor: None,
+                local_visible_files: Some(BTreeSet::from([w1_f0.clone()])),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("complete ListJobResults");
+    let batch_ctx_json = activity
+        .view_this_batch_context_json()
+        .expect("view_this_batch_context_json")
+        .expect("some batch context");
+    let d06_from_act = ui_app
+        .open_batch_view_json("sess-d06-from-act".into(), batch_ctx_json)
+        .await
+        .expect("open_batch_view_json");
+    let mut d06_act_states = d06_from_act.states();
+    let (_, d06_act_snap) = wait_envelope(&mut d06_act_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+    })
+    .await;
+    assert_eq!(d06_act_snap.rows.len(), 1);
+    assert_eq!(d06_act_snap.rows[0].highlighted_member_ids, vec![w1_f0.clone()]);
+    assert!(
+        d06_act_snap
+            .batch_context
+            .as_ref()
+            .unwrap()
+            .has_pending_sync
+    );
+    drop(d06_act_states);
+    d06_from_act.close().await;
+
+    // Exercise live `TroveUiManagement` typed methods (`edit_subscription_draft_json`,
+    // `discard_subscription_draft`, `run_subscription_now(..., enqueue_if_busy)`, `resume_job`)!
+    let sub_draft = trove_core::library::catalog::SubscriptionDraft {
+        kind: trove_core::library::catalog::SubscriptionKind::PublicIdentity,
+        title: "P1 Test Subscription".into(),
+        external_id: trove_core::library::catalog::ExternalId {
+            namespace: "generic-feed".into(),
+            value: "creator-42".into(),
+        },
+        source_provider: "generic-feed".into(),
+        config: trove_core::library::catalog::SubscriptionConfig {
+            enabled: true,
+            interval_secs: 3600,
+            filters: Default::default(),
+            route_policy: trove_core::library::catalog::SubscriptionRoute::Inherit,
+            execution_node_id: owner.identity().to_owned(),
+            parent_item_id: None,
+            account_ref: None,
+            initial_window: None,
+        },
+    };
+    let seeded_sub = direct_lib
+        .catalog()
+        .ensure_subscription("cmd-seed-sub-p1".into(), sub_draft.clone())
+        .await
+        .expect("seed subscription in catalog");
+
+    let mgmt = ui_app
+        .attach_management_unix(endpoints.management.to_str().unwrap().into(), WS_P0.into())
+        .expect("attach_management_unix");
+    let mut mgmt_states = mgmt.states();
+    mgmt.dispatch_subscription_json(
+        serde_json::to_string(&trove_ui::SubscriptionOpsIntent::LoadProviderGroups).unwrap(),
+    )
+    .await
+    .expect("LoadProviderGroups");
+    let _ = wait_envelope(&mut mgmt_states, |v: &serde_json::Value| {
+        v["subscriptions"]["groups"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|g| g["provider_id"] == "generic-feed")
+            })
+    })
+    .await;
+    mgmt.dispatch_subscription_json(
+        serde_json::to_string(&trove_ui::SubscriptionOpsIntent::LoadGroupPage {
+            provider_id: "generic-feed".into(),
+            reset: true,
+        })
+        .unwrap(),
+    )
+    .await
+    .expect("LoadGroupPage");
+    let (_, mgmt_sub_snap): (_, serde_json::Value) =
+        wait_envelope(&mut mgmt_states, |v: &serde_json::Value| {
+            v["subscriptions"]["groups"]
+                .as_array()
+                .is_some_and(|groups| {
+                    groups.iter().any(|g| {
+                        g["provider_id"] == "generic-feed"
+                            && g["entries"]
+                                .as_array()
+                                .is_some_and(|e| !e.is_empty())
+                    })
+                })
+        })
+        .await;
+    let group_entry = &mgmt_sub_snap["subscriptions"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["provider_id"] == "generic-feed")
+        .unwrap()["entries"][0];
+    let sub_id = group_entry["subscription_id"].as_str().unwrap().to_owned();
+    assert_eq!(sub_id, seeded_sub.item_id);
+    let sub_rev = group_entry["revision"].as_u64().unwrap();
+
+    // Stage unsaved draft edit -> verify `draft_dirty == true`, then discard -> `draft_dirty == false` (F04)!
+    let mut edited_draft = sub_draft;
+    edited_draft.title = "Edited Unsaved Title".into();
+    let draft_env = mgmt
+        .edit_subscription_draft_json(
+            sub_id.clone(),
+            serde_json::to_string(&edited_draft).unwrap(),
+        )
+        .await
+        .expect("edit_subscription_draft_json");
+    let draft_snap: serde_json::Value = serde_json::from_str(&draft_env.json).unwrap();
+    let draft_entry = &draft_snap["subscriptions"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["provider_id"] == "generic-feed")
+        .unwrap()["entries"][0];
+    assert_eq!(draft_entry["draft_dirty"], true);
+
+    let discarded_env = mgmt
+        .discard_subscription_draft(sub_id.clone())
+        .await
+        .expect("discard_subscription_draft");
+    let discarded_snap: serde_json::Value = serde_json::from_str(&discarded_env.json).unwrap();
+    let discarded_entry = &discarded_snap["subscriptions"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["provider_id"] == "generic-feed")
+        .unwrap()["entries"][0];
+    assert_eq!(discarded_entry["draft_dirty"], false);
+
+    // Trigger `run_subscription_now` with `enqueue_if_busy: true` (C02)!
+    let _ = mgmt
+        .run_subscription_now("req-run-now-1".into(), sub_id, sub_rev, true)
+        .await
+        .expect("run_subscription_now with enqueue_if_busy");
+
+    // Verify `resume_job` routes through `TroveUiApp` -> `TroveUiManagement` -> `ManagementBackend::resume_job`!
+    let _ = ui_app
+        .resume_job("nonexistent-job-check".into())
+        .await
+        .expect("ui_app.resume_job dispatches cleanly");
+    drop(mgmt_states);
+
+    let mgmt_close = mgmt.close().await;
+    assert!(mgmt_close.clean, "mgmt close: {mgmt_close:?}");
+    let act_close = activity.close().await;
+    assert!(act_close.clean, "activity close: {act_close:?}");
+    let conn_close = conn.close().await;
+    assert!(conn_close.clean, "conn close: {conn_close:?}");
+    let ws_close = ws.close().await;
+    assert!(ws_close.clean, "ws close: {ws_close:?}");
+    let restored_ws_close = restored_ws.close().await;
+    assert!(restored_ws_close.clean, "restored_ws close: {restored_ws_close:?}");
     let app_close = ui_app.close().await;
     assert!(app_close.clean, "ui_app close: {app_close:?}");
     let lib_close = daemon_lib.close().await;

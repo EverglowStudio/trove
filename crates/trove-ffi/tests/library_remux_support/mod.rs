@@ -129,10 +129,12 @@ impl Harness {
     }
 
     pub fn router(&self) -> connectrpc::Router {
-        weft_core::rpc::router(weft_core::rpc::Handler::Owner {
-            owner: self.host.files().owner(),
-            allow_proxy: false,
-        })
+        weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
+            self.host.files().owner(),
+            false,
+            "trove",
+            WORKSPACE,
+        ))
     }
 
     pub async fn close(self) {
