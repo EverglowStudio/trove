@@ -7,6 +7,9 @@ export const PANEL_SYNC_PORT_NAME = "trove-panel-sync";
 export const PENDING_UI_RECEIPTS_STORAGE_KEY = "trovePendingUiReceiptsV1";
 export const MAX_PENDING_UI_RECEIPTS = 64;
 export const MAX_TERMINAL_JOB_CACHE = 256;
+const MAX_RETIRED_OBSERVATION_IDS = 64;
+const JOB_OBSERVATION_GUARDS = new WeakMap();
+const TARGET_OBSERVATION_GUARDS = new WeakMap();
 
 export const NATIVE_ACTION_REQUIRED_CAPABILITY = Object.freeze({
   query_library_works: "library_panel",
@@ -159,6 +162,13 @@ function finiteNonNegative(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function firstSafeInteger(...values) {
+  for (const value of values) {
+    if (Number.isSafeInteger(value)) return value;
+  }
+  return null;
+}
+
 function normalizeJobState(rawState) {
   switch (rawState) {
     case "pending":
@@ -271,12 +281,17 @@ function normalizeTotalKind(rawKind, total, estimatedFlag) {
   return estimatedFlag ? "estimated" : "exact";
 }
 
+function isTargetExplicitlyNonTerminal(status) {
+  return status === "running" || status === "draining" || status === "pending" || status === "paused";
+}
+
 function isTargetTerminal(target) {
   if (!target || typeof target !== "object") return false;
   const status = normalizeJobState(target.status);
-  return isTerminalState(status)
-    || target.sealed === true
-    || target.eta_kind === "done"
+  if (isTerminalState(status)) return true;
+  if (isTargetExplicitlyNonTerminal(status)) return false;
+  // NEVER treat `sealed: true` alone as terminal `succeeded` — a sealed target may still be publishing!
+  return target.eta_kind === "done"
     || target.phase === "done"
     || target.phase === "failed"
     || target.phase === "cancelled";
@@ -293,6 +308,174 @@ function isTargetQueued(target) {
 
 function isTargetActive(target) {
   return Boolean(target && typeof target === "object" && !isTargetTerminal(target) && !isTargetQueued(target));
+}
+
+function emptyObservationGuard() {
+  return {
+    active: null,
+    retiredIds: new Set(),
+    retiredOrder: [],
+    idBindings: new Map(),
+  };
+}
+
+function cloneObservationGuard(guard) {
+  if (!guard) return emptyObservationGuard();
+  return {
+    active: guard.active ? { ...guard.active } : null,
+    retiredIds: new Set(guard.retiredIds),
+    retiredOrder: [...guard.retiredOrder],
+    idBindings: new Map(
+      Array.from(guard.idBindings.entries(), ([k, v]) => [k, { ...v }]),
+    ),
+  };
+}
+
+function seedObservationGuardFromWatermark(watermark) {
+  const guard = emptyObservationGuard();
+  if (!watermark || typeof watermark !== "object") return guard;
+  const hasLive =
+    (Number.isSafeInteger(watermark.sequence) && watermark.sequence > 0)
+    || (typeof watermark.observation_id === "string" && watermark.observation_id.length > 0)
+    || (Number.isSafeInteger(watermark.generation) && watermark.generation > 1)
+    || (Number.isSafeInteger(watermark.attempt) && watermark.attempt > 1);
+  if (!hasLive) return guard;
+  const active = {
+    attempt: Number.isSafeInteger(watermark.attempt) && watermark.attempt > 0 ? watermark.attempt : 1,
+    generation: Number.isSafeInteger(watermark.generation) && watermark.generation > 0 ? watermark.generation : 1,
+    sequence: Number.isSafeInteger(watermark.sequence) && watermark.sequence >= 0 ? watermark.sequence : 0,
+    stage_instance: Number.isSafeInteger(watermark.stage_instance) ? watermark.stage_instance : 0,
+    observation_id: typeof watermark.observation_id === "string" ? watermark.observation_id : "",
+  };
+  guard.active = active;
+  if (active.observation_id) {
+    guard.idBindings.set(active.observation_id, {
+      generation: active.generation,
+      attempt: active.attempt,
+    });
+  }
+  return guard;
+}
+
+function getJobObservationGuard(row) {
+  if (!row || typeof row !== "object") return emptyObservationGuard();
+  const existing = JOB_OBSERVATION_GUARDS.get(row);
+  if (existing) return existing;
+  return seedObservationGuardFromWatermark(row.progress?.watermark);
+}
+
+function copyJobObservationGuard(fromRow, toRow) {
+  if (!fromRow || !toRow || fromRow === toRow) return toRow;
+  const guard = JOB_OBSERVATION_GUARDS.get(fromRow);
+  if (guard) {
+    JOB_OBSERVATION_GUARDS.set(toRow, guard);
+  }
+  return toRow;
+}
+
+function getTargetObservationGuard(target) {
+  if (!target || typeof target !== "object") return emptyObservationGuard();
+  const existing = TARGET_OBSERVATION_GUARDS.get(target);
+  if (existing) return existing;
+  return seedObservationGuardFromWatermark(target.watermark);
+}
+
+function copyTargetObservationGuard(fromTarget, toTarget) {
+  if (!fromTarget || !toTarget || fromTarget === toTarget) return toTarget;
+  const guard = TARGET_OBSERVATION_GUARDS.get(fromTarget);
+  if (guard) {
+    TARGET_OBSERVATION_GUARDS.set(toTarget, guard);
+  }
+  return toTarget;
+}
+
+function retireObservationId(guard, obsId) {
+  if (!obsId || guard.retiredIds.has(obsId)) return;
+  guard.retiredIds.add(obsId);
+  guard.retiredOrder.push(obsId);
+  while (guard.retiredOrder.length > MAX_RETIRED_OBSERVATION_IDS) {
+    const evicted = guard.retiredOrder.shift();
+    if (evicted !== undefined) {
+      guard.retiredIds.delete(evicted);
+      guard.idBindings.delete(evicted);
+    }
+  }
+}
+
+function bindObservationId(guard, obsId, generation, attempt) {
+  if (!obsId || guard.idBindings.has(obsId)) return;
+  guard.idBindings.set(obsId, { generation, attempt });
+}
+
+/**
+ * Evaluate an incoming live `ObservationWatermark` against a per-job or per-target
+ * `ObservationGuard` (matching `crates/trove-ui/src/management_ops/activity.rs`):
+ * - Unconditionally rejects any retired `observation_id`.
+ * - Binds each non-empty `observation_id` to a single `(generation, attempt)`.
+ * - Permanently retires the superseded `observation_id` whenever advancing to a
+ *   new non-empty `observation_id` (within or across generations/attempts).
+ */
+function evaluateObservationWatermark(prevGuard, incoming) {
+  const nextGuard = cloneObservationGuard(prevGuard);
+  const obsId = typeof incoming?.observation_id === "string" ? incoming.observation_id : "";
+
+  if (obsId && nextGuard.retiredIds.has(obsId)) {
+    return { accepted: false, guard: prevGuard };
+  }
+  if (obsId && nextGuard.idBindings.has(obsId)) {
+    const bound = nextGuard.idBindings.get(obsId);
+    if (bound.generation !== incoming.generation || bound.attempt !== incoming.attempt) {
+      return { accepted: false, guard: prevGuard };
+    }
+  }
+
+  const current = nextGuard.active;
+  if (current) {
+    if (incoming.generation < current.generation) {
+      return { accepted: false, guard: prevGuard };
+    }
+    if (incoming.generation > current.generation) {
+      if (current.observation_id && current.observation_id !== obsId) {
+        retireObservationId(nextGuard, current.observation_id);
+      }
+      bindObservationId(nextGuard, obsId, incoming.generation, incoming.attempt);
+      nextGuard.active = { ...incoming, observation_id: obsId };
+      return { accepted: true, guard: nextGuard };
+    }
+    if (incoming.attempt > 0 && incoming.attempt < current.attempt) {
+      return { accepted: false, guard: prevGuard };
+    }
+    if (incoming.attempt > current.attempt) {
+      if (current.observation_id && current.observation_id !== obsId) {
+        retireObservationId(nextGuard, current.observation_id);
+      }
+      bindObservationId(nextGuard, obsId, incoming.generation, incoming.attempt);
+      nextGuard.active = { ...incoming, observation_id: obsId };
+      return { accepted: true, guard: nextGuard };
+    }
+    if (obsId === current.observation_id) {
+      if (incoming.sequence < current.sequence) {
+        return { accepted: false, guard: prevGuard };
+      }
+      nextGuard.active = { ...incoming, observation_id: obsId };
+      return { accepted: true, guard: nextGuard };
+    }
+    if (!obsId && current.observation_id) {
+      return { accepted: false, guard: prevGuard };
+    }
+    // Brand-new non-empty observation identity within the same (generation, attempt):
+    // permanently retire the superseded identity so delayed frames from it are rejected!
+    if (current.observation_id) {
+      retireObservationId(nextGuard, current.observation_id);
+    }
+    bindObservationId(nextGuard, obsId, incoming.generation, incoming.attempt);
+    nextGuard.active = { ...incoming, observation_id: obsId };
+    return { accepted: true, guard: nextGuard };
+  }
+
+  bindObservationId(nextGuard, obsId, incoming.generation, incoming.attempt);
+  nextGuard.active = { ...incoming, observation_id: obsId };
+  return { accepted: true, guard: nextGuard };
 }
 
 function markStageMeterStale(meter, reason) {
@@ -314,7 +497,7 @@ function markTargetStale(target, reason) {
   const stageMeters = Array.isArray(target.stage_meters)
     ? target.stage_meters.map((m) => markStageMeterStale(m, reason))
     : [];
-  return Object.freeze({
+  const nextTarget = Object.freeze({
     ...target,
     observation_stale: true,
     waiting_reason: reason,
@@ -323,6 +506,7 @@ function markTargetStale(target, reason) {
     eta_seconds: null,
     stage_meters: Object.freeze(stageMeters),
   });
+  return copyTargetObservationGuard(target, nextTarget);
 }
 
 function reconcileStageMeterTerminal(meter, terminalState) {
@@ -356,7 +540,7 @@ function reconcileTargetToTerminal(target, terminalState = "succeeded") {
   const stageMeters = Array.isArray(target?.stage_meters)
     ? target.stage_meters.map((m) => reconcileStageMeterTerminal(m, resolvedState))
     : [];
-  return Object.freeze({
+  const nextTarget = Object.freeze({
     ...target,
     status: resolvedState,
     phase: isSuccess ? "done" : resolvedState,
@@ -368,10 +552,37 @@ function reconcileTargetToTerminal(target, terminalState = "succeeded") {
     eta_seconds: null,
     eta_kind: isSuccess ? "done" : "unknown",
     waiting_reason: "none",
-    sealed: isSuccess ? true : Boolean(target?.sealed),
+    sealed: Boolean(target?.sealed),
     observation_stale: false,
     stage_meters: Object.freeze(stageMeters),
   });
+  return copyTargetObservationGuard(target, nextTarget);
+}
+
+function reconcileDepartedActiveTarget(target) {
+  const stageMeters = Array.isArray(target?.stage_meters)
+    ? target.stage_meters.map((m) => Object.freeze({
+      ...m,
+      rate_per_sec: null,
+      eta_seconds: null,
+      eta_kind: "unknown",
+      waiting_reason: "none",
+    }))
+    : [];
+  // Clear stale live rate/ETA and mark unconfirmed (`status: "unobserved"`),
+  // NEVER fabricating permanent `succeeded` / 100%, so subsequent live or
+  // authoritative terminal frames for this target are accepted cleanly.
+  const nextTarget = Object.freeze({
+    ...target,
+    status: "unobserved",
+    rate_per_sec: null,
+    eta_seconds: null,
+    eta_kind: "unknown",
+    waiting_reason: "none",
+    observation_stale: false,
+    stage_meters: Object.freeze(stageMeters),
+  });
+  return copyTargetObservationGuard(target, nextTarget);
 }
 
 function reconcileTargetToPaused(target, stale) {
@@ -386,7 +597,7 @@ function reconcileTargetToPaused(target, stale) {
       waiting_reason: waitingReason,
     }))
     : [];
-  return Object.freeze({
+  const nextTarget = Object.freeze({
     ...target,
     status: "paused",
     phase: target?.phase === "queued" ? "queued" : "paused",
@@ -397,6 +608,7 @@ function reconcileTargetToPaused(target, stale) {
     observation_stale: Boolean(stale),
     stage_meters: Object.freeze(stageMeters),
   });
+  return copyTargetObservationGuard(target, nextTarget);
 }
 
 function reconcileTargetToStalled(target, zeroRate = null) {
@@ -409,7 +621,7 @@ function reconcileTargetToStalled(target, zeroRate = null) {
       waiting_reason: "stalled",
     }))
     : [];
-  return Object.freeze({
+  const nextTarget = Object.freeze({
     ...target,
     rate_per_sec: zeroRate,
     eta_seconds: null,
@@ -418,6 +630,7 @@ function reconcileTargetToStalled(target, zeroRate = null) {
     observation_stale: false,
     stage_meters: Object.freeze(stageMeters),
   });
+  return copyTargetObservationGuard(target, nextTarget);
 }
 
 /**
@@ -542,7 +755,18 @@ function projectStageMeter(rawMeter, { stale, disconnected, terminal, parentStat
   });
 }
 
-function projectTargetRow(rawTarget, fallbackKey, { parentStale, disconnected, parentTerminal, parentState = "running" }) {
+function projectTargetRow(
+  rawTarget,
+  fallbackKey,
+  {
+    parentStale,
+    disconnected,
+    parentTerminal,
+    parentState = "running",
+    fallbackAttempt = 1,
+    fallbackGeneration = 1,
+  },
+) {
   const targetKey = typeof rawTarget?.target_key === "string" && rawTarget.target_key
     ? rawTarget.target_key
     : fallbackKey;
@@ -554,13 +778,16 @@ function projectTargetRow(rawTarget, fallbackKey, { parentStale, disconnected, p
   );
   const rawEtaKind = normalizeRawEtaKind(rawTarget?.eta_kind);
   const rawStatus = normalizeJobState(rawTarget?.status);
+  const explicitlyNonTerminal = isTargetExplicitlyNonTerminal(rawStatus);
+  // NEVER treat `sealed: true` alone as terminal `succeeded` — sealed blobs may still be publishing!
   const targetTerminal = parentTerminal
     || isTerminalState(rawStatus)
-    || rawTarget?.sealed === true
-    || rawEtaKind === "done"
-    || rawTarget?.phase === "done"
-    || rawTarget?.phase === "failed"
-    || rawTarget?.phase === "cancelled";
+    || (!explicitlyNonTerminal && (
+      rawEtaKind === "done"
+      || rawTarget?.phase === "done"
+      || rawTarget?.phase === "failed"
+      || rawTarget?.phase === "cancelled"
+    ));
 
   let targetStatus;
   if (targetTerminal) {
@@ -660,8 +887,12 @@ function projectTargetRow(rawTarget, fallbackKey, { parentStale, disconnected, p
     stage_instance: targetStageInstance,
     status: targetStatus,
     watermark: Object.freeze({
-      attempt: Number.isSafeInteger(rawWatermark.attempt) ? rawWatermark.attempt : 1,
-      generation: Number.isSafeInteger(rawWatermark.generation) ? rawWatermark.generation : 1,
+      attempt: Number.isSafeInteger(rawWatermark.attempt) && rawWatermark.attempt > 0
+        ? rawWatermark.attempt
+        : fallbackAttempt,
+      generation: Number.isSafeInteger(rawWatermark.generation) && rawWatermark.generation > 0
+        ? rawWatermark.generation
+        : fallbackGeneration,
       sequence: Number.isSafeInteger(rawWatermark.sequence) ? rawWatermark.sequence : 0,
       stage_instance: watermarkStageInstance,
       observation_id: typeof rawWatermark.observation_id === "string" ? rawWatermark.observation_id : "",
@@ -679,7 +910,7 @@ function projectTargetRow(rawTarget, fallbackKey, { parentStale, disconnected, p
     eta_basis: typeof rawTarget?.eta_basis === "string" && rawTarget.eta_basis ? rawTarget.eta_basis : "target",
     waiting_reason: waitingReason,
     bytes_retried: finiteNonNegative(rawTarget?.bytes_retried) ?? 0,
-    sealed: targetStatus === "succeeded" ? true : Boolean(rawTarget?.sealed),
+    sealed: Boolean(rawTarget?.sealed),
     projected: Boolean(rawTarget?.projected),
     excluded: Boolean(rawTarget?.excluded),
     observation_stale: effectiveStale,
@@ -697,20 +928,6 @@ function projectTargetRow(rawTarget, fallbackKey, { parentStale, disconnected, p
   });
 }
 
-function isOlderWatermark(incoming, previous) {
-  if (!incoming || !previous) return false;
-  if (incoming.generation !== previous.generation) return incoming.generation < previous.generation;
-  if (incoming.attempt !== previous.attempt) return incoming.attempt < previous.attempt;
-  if (incoming.observation_id && previous.observation_id && incoming.observation_id !== previous.observation_id) {
-    return false;
-  }
-  if (!incoming.observation_id && previous.observation_id && incoming.sequence < previous.sequence) {
-    return true;
-  }
-  if (incoming.sequence !== previous.sequence) return incoming.sequence < previous.sequence;
-  return false;
-}
-
 /**
  * Pure projection from a native bridge job (`BridgeJobStatus` or extended `JobRowState`)
  * into `@trove/panels` `JobRowState`. Performs ZERO JS rate or ETA calculation.
@@ -725,45 +942,37 @@ export function projectBridgeJobToJobRowState(
   const state = normalizeJobState(rawJob.state ?? rawProgress.state);
   const terminal = isTerminalState(state);
 
+  const prevWm = !authoritativeReset ? (previousRow?.progress?.watermark ?? null) : null;
+  const prevJobGuard = !authoritativeReset && previousRow
+    ? getJobObservationGuard(previousRow)
+    : emptyObservationGuard();
+
   const rawWm = rawProgress.watermark && typeof rawProgress.watermark === "object"
     ? rawProgress.watermark
     : {};
-  const hasLiveSequence =
-    Number.isSafeInteger(rawWm.sequence)
-    || Number.isSafeInteger(rawProgress.sequence)
-    || Number.isSafeInteger(rawJob.sequence);
-  const stageInstance = Number.isSafeInteger(rawWm.stage_instance)
-    ? rawWm.stage_instance
-    : (Number.isSafeInteger(rawProgress.stage_instance)
-      ? rawProgress.stage_instance
-      : (Number.isSafeInteger(rawJob.stage_instance) ? rawJob.stage_instance : 0));
+  const rawAttempt = firstSafeInteger(rawWm.attempt, rawProgress.attempt, rawJob.attempt);
+  const hasExplicitAttempt = rawAttempt !== null && rawAttempt > 0;
+  const rawGeneration = firstSafeInteger(
+    rawWm.generation,
+    rawProgress.generation,
+    rawProgress.observation_generation,
+    rawJob.generation,
+    rawJob.observation_generation,
+  );
+  const hasLiveGeneration = rawGeneration !== null && rawGeneration > 0;
+  const rawSequence = firstSafeInteger(rawWm.sequence, rawProgress.sequence, rawJob.sequence);
+  const hasLiveSequence = rawSequence !== null;
+  const stageInstance = firstSafeInteger(
+    rawWm.stage_instance,
+    rawProgress.stage_instance,
+    rawJob.stage_instance,
+  ) ?? 0;
   const observationId = typeof rawWm.observation_id === "string" && rawWm.observation_id
     ? rawWm.observation_id
     : (typeof rawProgress.observation_id === "string" ? rawProgress.observation_id : "");
+  const hasLiveObservationId = observationId.length > 0;
 
-  const incomingWatermark = {
-    attempt: Number.isSafeInteger(rawWm.attempt)
-      ? rawWm.attempt
-      : (Number.isSafeInteger(rawProgress.attempt)
-        ? rawProgress.attempt
-        : (Number.isSafeInteger(rawJob.attempt) ? rawJob.attempt : 1)),
-    generation: Number.isSafeInteger(rawWm.generation)
-      ? rawWm.generation
-      : (Number.isSafeInteger(rawProgress.generation)
-        ? rawProgress.generation
-        : (Number.isSafeInteger(rawProgress.observation_generation)
-          ? rawProgress.observation_generation
-          : (Number.isSafeInteger(rawJob.generation)
-            ? rawJob.generation
-            : (Number.isSafeInteger(rawJob.observation_generation) ? rawJob.observation_generation : 1)))),
-    sequence: Number.isSafeInteger(rawWm.sequence)
-      ? rawWm.sequence
-      : (Number.isSafeInteger(rawProgress.sequence)
-        ? rawProgress.sequence
-        : (Number.isSafeInteger(rawJob.sequence) ? rawJob.sequence : 0)),
-    stage_instance: stageInstance,
-    observation_id: observationId,
-  };
+  const effectiveAttempt = hasExplicitAttempt ? rawAttempt : (prevWm?.attempt ?? 1);
 
   // Never regress an already-observed terminal job back to a non-terminal state
   // on the same attempt.
@@ -771,54 +980,143 @@ export function projectBridgeJobToJobRowState(
     !authoritativeReset &&
     !disconnected &&
     previousRow &&
+    prevWm &&
     isTerminalState(previousRow.progress.state) &&
     !terminal &&
-    incomingWatermark.attempt <= previousRow.progress.watermark.attempt
+    effectiveAttempt <= prevWm.attempt
   ) {
     return previousRow;
   }
 
-  // Durable state transitions (`running -> paused`, `paused -> running/pending`, or
-  // `active -> terminal`) emitted by `BridgeJobStatus` when live progress is absent
-  // (`progress.sequence == null`) MUST supersede the prior live frame while keeping
-  // the prior watermark sequence so delayed older frames are still rejected.
-  const prevWm = previousRow?.progress?.watermark ?? null;
-  const durableLifecycleTransition = Boolean(
-    previousRow
-    && !hasLiveSequence
-    && prevWm
-    && incomingWatermark.generation >= prevWm.generation
-    && incomingWatermark.attempt >= prevWm.attempt
-    && (
-      (!isTerminalState(previousRow.progress.state) && terminal)
-      || (!isTerminalState(previousRow.progress.state) && previousRow.progress.state !== "paused" && state === "paused")
-      || (previousRow.progress.state === "paused" && (state === "running" || state === "pending" || state === "draining"))
-    ),
-  );
-
-  // D05 anti-regression guard: reject stale/out-of-order observations unless this is
-  // an authoritative initial/new-incarnation handshake, a disconnect transition, or
-  // an authoritative durable lifecycle transition without live sequence.
+  // Unconditionally reject any frame carrying a retired observation identity.
   if (
     !authoritativeReset &&
     !disconnected &&
-    !durableLifecycleTransition &&
     previousRow &&
-    isOlderWatermark(incomingWatermark, prevWm)
+    hasLiveObservationId &&
+    prevJobGuard.retiredIds.has(observationId)
   ) {
     return previousRow;
   }
 
-  const watermark = Object.freeze({
-    attempt: incomingWatermark.attempt,
-    generation: incomingWatermark.generation,
-    sequence: durableLifecycleTransition && prevWm
-      ? Math.max(incomingWatermark.sequence, prevWm.sequence)
-      : incomingWatermark.sequence,
-    stage_instance: incomingWatermark.stage_instance,
-    observation_id: incomingWatermark.observation_id
-      || (durableLifecycleTransition && prevWm ? prevWm.observation_id : ""),
-  });
+  // Authoritative durable lifecycle transitions (`paused`, `completed`, `cancelled`,
+  // `failed`, or `paused -> running/pending/draining`) emitted by `BridgeJobStatus`
+  // omit live `generation` and `sequence`. Do NOT default absent `generation` to `1`
+  // or apply live-observation generation monotonicity to durable transitions that
+  // omit live `generation`!
+  const prevState = previousRow?.progress?.state ?? null;
+  const isDurableStateTransition = Boolean(
+    previousRow
+    && (
+      (!isTerminalState(prevState) && terminal)
+      || (!isTerminalState(prevState) && state === "paused")
+      || (prevState === "paused" && (state === "running" || state === "pending" || state === "draining"))
+    ),
+  );
+  const isDurableNewerAttempt = Boolean(
+    previousRow
+    && prevWm
+    && hasExplicitAttempt
+    && rawAttempt > prevWm.attempt
+    && !hasLiveSequence
+    && !hasLiveGeneration,
+  );
+  const durableLifecycleTransition = Boolean(
+    previousRow
+    && prevWm
+    && (isDurableStateTransition || isDurableNewerAttempt)
+    && effectiveAttempt >= prevWm.attempt
+    && (!hasLiveGeneration || rawGeneration >= prevWm.generation)
+    && (
+      (!hasLiveGeneration && !hasLiveSequence)
+      || (!hasLiveSequence && hasLiveGeneration && rawGeneration >= prevWm.generation)
+      || (!hasLiveGeneration && !hasLiveObservationId && (terminal || state === "paused"))
+    ),
+  );
+
+  const boundForObs = hasLiveObservationId ? (prevJobGuard.idBindings.get(observationId) ?? null) : null;
+  const effectiveGeneration = hasLiveGeneration
+    ? rawGeneration
+    : ((durableLifecycleTransition || disconnected) && prevWm
+      ? prevWm.generation
+      : (boundForObs ? boundForObs.generation : 1));
+  const effectiveSequence = hasLiveSequence
+    ? rawSequence
+    : ((durableLifecycleTransition || disconnected) && prevWm ? prevWm.sequence : 0);
+
+  const incomingWatermark = {
+    attempt: effectiveAttempt,
+    generation: effectiveGeneration,
+    sequence: effectiveSequence,
+    stage_instance: stageInstance || ((durableLifecycleTransition || disconnected) && prevWm ? prevWm.stage_instance : 0),
+    observation_id: observationId || ((durableLifecycleTransition || disconnected) && prevWm ? prevWm.observation_id : ""),
+  };
+
+  let nextJobGuard = prevJobGuard;
+  let watermark;
+
+  if (authoritativeReset || !previousRow) {
+    const hasAnyLive = hasLiveSequence || hasLiveGeneration || hasLiveObservationId;
+    if (hasAnyLive) {
+      const evaluated = evaluateObservationWatermark(emptyObservationGuard(), incomingWatermark);
+      nextJobGuard = evaluated.guard;
+    } else {
+      nextJobGuard = emptyObservationGuard();
+    }
+    watermark = Object.freeze(incomingWatermark);
+  } else if (disconnected) {
+    // Preserve observation guard (including retired IDs and monotonic watermark) across
+    // disconnects so delayed pre-disconnect frames remain rejected on reconnect.
+    const mergedWm = {
+      attempt: prevWm ? Math.max(incomingWatermark.attempt, prevWm.attempt) : incomingWatermark.attempt,
+      generation: prevWm ? Math.max(incomingWatermark.generation, prevWm.generation) : incomingWatermark.generation,
+      sequence: prevWm && incomingWatermark.generation <= prevWm.generation
+        ? Math.max(incomingWatermark.sequence, prevWm.sequence)
+        : incomingWatermark.sequence,
+      stage_instance: incomingWatermark.stage_instance || (prevWm?.stage_instance ?? 0),
+      observation_id: incomingWatermark.observation_id || (prevWm?.observation_id ?? ""),
+    };
+    nextJobGuard = cloneObservationGuard(prevJobGuard);
+    watermark = Object.freeze(mergedWm);
+  } else if (durableLifecycleTransition) {
+    nextJobGuard = cloneObservationGuard(prevJobGuard);
+    if (prevWm && effectiveAttempt > prevWm.attempt) {
+      if (nextJobGuard.active?.observation_id) {
+        retireObservationId(nextJobGuard, nextJobGuard.active.observation_id);
+      }
+      nextJobGuard.active = null;
+      watermark = Object.freeze({
+        attempt: effectiveAttempt,
+        generation: effectiveGeneration,
+        sequence: hasLiveSequence ? rawSequence : 0,
+        stage_instance: stageInstance,
+        observation_id: observationId,
+      });
+      if (hasLiveObservationId) {
+        bindObservationId(nextJobGuard, observationId, watermark.generation, watermark.attempt);
+        nextJobGuard.active = { ...watermark };
+      }
+    } else {
+      watermark = Object.freeze({
+        attempt: effectiveAttempt,
+        generation: effectiveGeneration,
+        sequence: prevWm ? Math.max(rawSequence ?? 0, prevWm.sequence) : (rawSequence ?? 0),
+        stage_instance: stageInstance || (prevWm?.stage_instance ?? 0),
+        observation_id: observationId || (prevWm?.observation_id ?? ""),
+      });
+      if (nextJobGuard.active || watermark.sequence > 0 || watermark.observation_id || watermark.generation > 1) {
+        nextJobGuard.active = { ...watermark };
+      }
+    }
+  } else {
+    // D05 anti-regression guard with bounded retired observation identity tracking.
+    const evaluated = evaluateObservationWatermark(prevJobGuard, incomingWatermark);
+    if (!evaluated.accepted) {
+      return previousRow;
+    }
+    nextJobGuard = evaluated.guard;
+    watermark = Object.freeze(incomingWatermark);
+  }
 
   const rawEtaKind = normalizeRawEtaKind(rawProgress.eta_kind ?? rawJob.eta_kind);
   const rawWaitingReason = rawProgress.waiting_reason ?? rawJob.waiting_reason;
@@ -956,8 +1254,9 @@ export function projectBridgeJobToJobRowState(
   }
 
   // Project two-level JobTarget rows without flattening or losing per-target state.
-  // Reconcile targets that complete and leave the active set (D02) cleanly to terminal
-  // state instead of dropping them or retaining stale speed/ETA.
+  // Clear stale live speed/ETA when active targets leave the current target slice
+  // WITHOUT fabricating permanent `succeeded` / 100%, so subsequent live or
+  // authoritative terminal updates for those targets continue to apply cleanly.
   const incomingTargets = new Map();
   const rawTargets = rawJob.targets;
   const prevTargets = previousRow?.targets && typeof previousRow.targets === "object"
@@ -969,26 +1268,109 @@ export function projectBridgeJobToJobRowState(
 
   const registerIncomingTarget = (rawTarget, fallbackKey) => {
     if (!rawTarget || typeof rawTarget !== "object") return;
-    const projected = projectTargetRow(rawTarget, fallbackKey, {
+    const targetKey = typeof rawTarget.target_key === "string" && rawTarget.target_key
+      ? rawTarget.target_key
+      : fallbackKey;
+    const prevTarget = sameAttemptAsPrevious ? (prevTargets?.[targetKey] ?? null) : null;
+    const prevTargetGuard = prevTarget
+      ? getTargetObservationGuard(prevTarget)
+      : emptyObservationGuard();
+
+    const rawTargetWm = rawTarget.watermark && typeof rawTarget.watermark === "object"
+      ? rawTarget.watermark
+      : null;
+    const rawTargetAttempt = firstSafeInteger(rawTargetWm?.attempt);
+    const hasTargetAttempt = rawTargetAttempt !== null && rawTargetAttempt > 0;
+    const rawTargetGeneration = firstSafeInteger(rawTargetWm?.generation);
+    const hasTargetGeneration = rawTargetGeneration !== null && rawTargetGeneration > 0;
+    const rawTargetSequence = firstSafeInteger(rawTargetWm?.sequence);
+    const hasTargetSequence = rawTargetSequence !== null;
+    const targetObsId = typeof rawTargetWm?.observation_id === "string" ? rawTargetWm.observation_id : "";
+    const hasTargetObsId = targetObsId.length > 0;
+    const hasTargetLiveWatermark = Boolean(hasTargetGeneration || hasTargetSequence || hasTargetObsId);
+
+    const boundTargetObs = hasTargetObsId ? (prevTargetGuard.idBindings.get(targetObsId) ?? null) : null;
+    let projected = projectTargetRow(rawTarget, fallbackKey, {
       parentStale: observationStale,
       disconnected: wireDisconnected,
       parentTerminal: terminal,
       parentState: state,
+      fallbackAttempt: prevTarget?.watermark?.attempt ?? watermark.attempt,
+      fallbackGeneration: boundTargetObs ? boundTargetObs.generation : 1,
     });
-    const prevTarget = sameAttemptAsPrevious ? prevTargets?.[projected.target_key] ?? null : null;
+
     if (prevTarget && !disconnected) {
       // Never regress an already-terminal target back to non-terminal on the same attempt.
       if (isTargetTerminal(prevTarget) && !isTargetTerminal(projected)) {
         incomingTargets.set(projected.target_key, prevTarget);
         return;
       }
-      const hasTargetSeq = Boolean(
-        rawTarget.watermark && typeof rawTarget.watermark === "object" && Number.isSafeInteger(rawTarget.watermark.sequence),
-      );
-      if (hasTargetSeq && isOlderWatermark(projected.watermark, prevTarget.watermark)) {
+      // Unconditionally reject any frame carrying a retired target observation_id.
+      if (hasTargetObsId && prevTargetGuard.retiredIds.has(targetObsId)) {
         incomingTargets.set(projected.target_key, prevTarget);
         return;
       }
+
+      const targetDurableTransition = Boolean(
+        (!isTargetTerminal(prevTarget) && isTargetTerminal(projected))
+        || (prevTarget.status !== "paused" && projected.status === "paused")
+        || (prevTarget.status === "paused" && isTargetExplicitlyNonTerminal(projected.status) && projected.status !== "paused"),
+      );
+      const allowTargetDurableWithoutLiveGen = Boolean(
+        targetDurableTransition
+        && (!hasTargetGeneration || rawTargetGeneration >= prevTarget.watermark.generation)
+        && (!hasTargetLiveWatermark || (!hasTargetGeneration && !hasTargetObsId)),
+      );
+
+      if (allowTargetDurableWithoutLiveGen) {
+        const preservedWm = Object.freeze({
+          attempt: hasTargetAttempt ? rawTargetAttempt : prevTarget.watermark.attempt,
+          generation: hasTargetGeneration ? rawTargetGeneration : prevTarget.watermark.generation,
+          sequence: Math.max(rawTargetSequence ?? 0, prevTarget.watermark.sequence),
+          stage_instance: projected.watermark.stage_instance || prevTarget.watermark.stage_instance,
+          observation_id: targetObsId || prevTarget.watermark.observation_id,
+        });
+        projected = Object.freeze({ ...projected, watermark: preservedWm });
+        const nextTargetGuard = cloneObservationGuard(prevTargetGuard);
+        if (nextTargetGuard.active || preservedWm.sequence > 0 || preservedWm.observation_id || preservedWm.generation > 1) {
+          nextTargetGuard.active = { ...preservedWm };
+        }
+        TARGET_OBSERVATION_GUARDS.set(projected, nextTargetGuard);
+        incomingTargets.set(projected.target_key, projected);
+        return;
+      }
+
+      if (hasTargetLiveWatermark) {
+        const evaluated = evaluateObservationWatermark(prevTargetGuard, projected.watermark);
+        if (!evaluated.accepted) {
+          incomingTargets.set(projected.target_key, prevTarget);
+          return;
+        }
+        TARGET_OBSERVATION_GUARDS.set(projected, evaluated.guard);
+        incomingTargets.set(projected.target_key, projected);
+        return;
+      }
+
+      // Target omitted optional `watermark` completely while the parent job already passed
+      // job-level watermark validation: preserve the target's prior watermark & retired guard.
+      if (prevTargetGuard.active) {
+        projected = Object.freeze({ ...projected, watermark: prevTarget.watermark });
+        TARGET_OBSERVATION_GUARDS.set(projected, cloneObservationGuard(prevTargetGuard));
+      } else {
+        copyTargetObservationGuard(prevTarget, projected);
+      }
+      incomingTargets.set(projected.target_key, projected);
+      return;
+    }
+
+    if (disconnected && prevTarget) {
+      if (!hasTargetLiveWatermark && prevTarget.watermark) {
+        projected = Object.freeze({ ...projected, watermark: prevTarget.watermark });
+      }
+      TARGET_OBSERVATION_GUARDS.set(projected, cloneObservationGuard(prevTargetGuard));
+    } else if (hasTargetLiveWatermark) {
+      const evaluated = evaluateObservationWatermark(emptyObservationGuard(), projected.watermark);
+      TARGET_OBSERVATION_GUARDS.set(projected, evaluated.guard);
     }
     incomingTargets.set(projected.target_key, projected);
   };
@@ -1004,9 +1386,6 @@ export function projectBridgeJobToJobRowState(
   }
 
   const hasIncomingTargets = incomingTargets.size > 0;
-  const targetsKnown = Number.isSafeInteger(rawProgress.targets_known)
-    ? rawProgress.targets_known
-    : (Number.isSafeInteger(rawJob.items_total) ? rawJob.items_total : incomingTargets.size);
   const targetsDone = Number.isSafeInteger(rawProgress.targets_done)
     ? rawProgress.targets_done
     : (Number.isSafeInteger(rawJob.items_done) ? rawJob.items_done : 0);
@@ -1032,32 +1411,31 @@ export function projectBridgeJobToJobRowState(
         targetsMap[key] = markTargetStale(prevTarget, waitingReason);
       } else if (hasIncomingTargets) {
         if (isTargetQueued(prevTarget)) {
-          targetsMap[key] = targetsFinal && targetsKnown > 0 && targetsDone >= targetsKnown
-            ? reconcileTargetToTerminal(prevTarget, "succeeded")
+          targetsMap[key] = prevTarget.status === "paused"
+            ? copyTargetObservationGuard(
+              prevTarget,
+              Object.freeze({
+                ...prevTarget,
+                status: "pending",
+                phase: "queued",
+                rate_per_sec: null,
+                eta_seconds: null,
+                eta_kind: "queued",
+                waiting_reason: "queued",
+                observation_stale: false,
+              }),
+            )
             : prevTarget;
-        } else if (targetsDone > prevTargetsDone || !rawJob.has_more_targets) {
-          // D02: active target finished and left the active target set while another target continues.
-          targetsMap[key] = reconcileTargetToTerminal(prevTarget, "succeeded");
         } else {
-          // Paginated out without confirmation of completion: still never retain stale speed/ETA.
-          const clearedMeters = Array.isArray(prevTarget.stage_meters)
-            ? prevTarget.stage_meters.map((m) => Object.freeze({
-              ...m,
-              rate_per_sec: null,
-              eta_seconds: null,
-              eta_kind: "unknown",
-            }))
-            : [];
-          targetsMap[key] = Object.freeze({
-            ...prevTarget,
-            rate_per_sec: null,
-            eta_seconds: null,
-            eta_kind: "unknown",
-            stage_meters: Object.freeze(clearedMeters),
-          });
+          // Previously active target absent from partial/paginated update or before
+          // authoritative terminal target status arrives: clear stale live rate/ETA
+          // and mark unconfirmed (NOT permanent `succeeded` / 100%).
+          targetsMap[key] = reconcileDepartedActiveTarget(prevTarget);
         }
       } else if (targetsDone > prevTargetsDone && isTargetActive(prevTarget)) {
-        targetsMap[key] = reconcileTargetToTerminal(prevTarget, "succeeded");
+        // Aggregate targets_done increased without per-target terminal confirmation:
+        // clear stale live rate/ETA without fabricating permanent `succeeded` / 100%.
+        targetsMap[key] = reconcileDepartedActiveTarget(prevTarget);
       } else if (waitingReason === "stalled" && isTargetActive(prevTarget)) {
         targetsMap[key] = reconcileTargetToStalled(prevTarget, ratePerSec === 0 ? 0 : null);
       } else {
@@ -1083,7 +1461,7 @@ export function projectBridgeJobToJobRowState(
     ? rawProgress.phase
     : (typeof rawJob.phase === "string" && rawJob.phase ? rawJob.phase : state);
 
-  return Object.freeze({
+  const resultRow = Object.freeze({
     run_command_id: runCommandId,
     namespace: typeof rawJob.namespace === "string" && rawJob.namespace ? rawJob.namespace : "import",
     workspace_id: typeof rawJob.workspace_id === "string" && rawJob.workspace_id ? rawJob.workspace_id : workspaceId,
@@ -1135,6 +1513,8 @@ export function projectBridgeJobToJobRowState(
       ? rawProgress.error_id
       : (typeof rawJob.error_id === "string" ? rawJob.error_id : null),
   });
+  JOB_OBSERVATION_GUARDS.set(resultRow, nextJobGuard);
+  return resultRow;
 }
 
 /**
@@ -3570,7 +3950,7 @@ export function createExtensionPanelBridge({
             && (!hasWorkspace || job.workspace_id === intent.workspace_id)
             && (!hasNamespace || job.namespace === intent.namespace);
           return idMatches
-            ? Object.freeze({ ...job, expanded: Boolean(intent.expanded) })
+            ? copyJobObservationGuard(job, Object.freeze({ ...job, expanded: Boolean(intent.expanded) }))
             : job;
         });
         activityStore.setSnapshot(Object.freeze({ ...current, jobs: Object.freeze(nextJobs) }));

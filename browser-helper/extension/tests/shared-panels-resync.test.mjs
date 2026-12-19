@@ -3736,7 +3736,7 @@ test("exact serialized BridgeJobStatus wire payload with 3 targets (D01) project
 // 16. D02 Target Completion & Leaving Active Set Reconciliation
 // ===========================================================================
 
-test("D02: when target A completes and leaves active targets while B continues, A reconciles cleanly to terminal without stale speed/ETA", async (t) => {
+test("D02: target leaving active set clears stale speed/ETA without fabricating permanent succeeded, then reconciles on terminal target status or job completion", async (t) => {
   const MiB = 1024 * 1024;
   const { doc, win } = installDomEnv(t, { search: "" });
   const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
@@ -3775,8 +3775,9 @@ test("D02: when target A completes and leaves active targets while B continues, 
     clickElement(flushSync, jobsRoot.querySelector('[data-testid="progress-expand-toggle"]'));
     assert.equal(jobsRoot.querySelectorAll('[data-testid="progress-target-row"]').length, 3);
 
-    // Frame 2 (D02): Target A finishes and leaves `targets` while Target B continues
-    // (active-targets-only wire delta omitting finished A and still-queued C!).
+    // Frame 2 (D02): Target A departs from active `targets` while Target B continues
+    // (active-targets-only wire delta omitting A and still-queued C).
+    // A MUST clear stale speed/ETA without fabricating permanent `succeeded` / 100%!
     const frame2Job = makeExactD01BridgeJob();
     frame2Job.percent = 63;
     frame2Job.bytes_done = 250 * MiB;
@@ -3826,22 +3827,22 @@ test("D02: when target A completes and leaves active targets while B continues, 
     sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentSnapshot) });
     await flushMicrotasks();
 
-    const jobAfterAFinished = mounted.bridge.stores.activity.getSnapshot().jobs[0];
-    const targetA = jobAfterAFinished.targets["target-a"];
-    const targetB = jobAfterAFinished.targets["target-b"];
-    const targetC = jobAfterAFinished.targets["target-c"];
+    const jobAfterADeparted = mounted.bridge.stores.activity.getSnapshot().jobs[0];
+    const targetADeparted = jobAfterADeparted.targets["target-a"];
+    const targetB = jobAfterADeparted.targets["target-b"];
+    const targetC = jobAfterADeparted.targets["target-c"];
 
-    // Target A cleanly reconciled to terminal — ZERO stale speed or ETA!
-    assert.equal(targetA.status, "succeeded");
-    assert.equal(targetA.phase, "done");
-    assert.equal(targetA.sealed, true);
-    assert.equal(targetA.completed, 100 * MiB);
-    assert.equal(targetA.percent, 100);
-    assert.equal(targetA.rate_per_sec, null, "Completed target A MUST NOT retain stale speed");
-    assert.equal(targetA.eta_seconds, null, "Completed target A MUST NOT retain stale ETA");
-    assert.equal(targetA.eta_kind, "done");
-    assert.equal(targetA.waiting_reason, "none");
-    assert.equal(targetA.observation_stale, false);
+    // Departed Target A clears stale live speed/ETA and stays unconfirmed (NOT fake succeeded/100%).
+    assert.equal(targetADeparted.status, "unobserved");
+    assert.equal(targetADeparted.phase, "transfer");
+    assert.equal(targetADeparted.sealed, false);
+    assert.equal(targetADeparted.completed, 40 * MiB);
+    assert.equal(targetADeparted.percent, 40);
+    assert.equal(targetADeparted.rate_per_sec, null, "Departed target A MUST NOT retain stale speed");
+    assert.equal(targetADeparted.eta_seconds, null, "Departed target A MUST NOT retain stale ETA");
+    assert.equal(targetADeparted.eta_kind, "unknown");
+    assert.equal(targetADeparted.waiting_reason, "none");
+    assert.equal(targetADeparted.observation_stale, false);
 
     // Target B continues live!
     assert.equal(targetB.status, "running");
@@ -3858,19 +3859,77 @@ test("D02: when target A completes and leaves active targets while B continues, 
     assert.equal(targetC.rate_per_sec, null);
     assert.equal(targetC.eta_seconds, null);
 
-    // Verify rendered DOM target rows: A shows done/100% with NO rate/ETA; B continues live; C stays queued!
-    const rowsAfterA = jobsRoot.querySelectorAll('[data-testid="progress-target-row"]');
-    assert.equal(rowsAfterA.length, 3);
-    assert.equal(rowsAfterA[0].getAttribute("data-target-key"), "target-a");
-    assert.match(rowsAfterA[0].textContent, /File A\.jpg.*done.*100%/);
-    assert.equal(rowsAfterA[0].querySelector('[data-testid="target-rate"]'), null);
-    assert.equal(rowsAfterA[0].querySelector('[data-testid="target-eta"]'), null);
-    assert.equal(rowsAfterA[1].getAttribute("data-target-key"), "target-b");
-    assert.match(rowsAfterA[1].textContent, /Video B\.mp4.*~68%.*8\.0 MiB\/s.*~9s/);
-    assert.equal(rowsAfterA[2].getAttribute("data-target-key"), "target-c");
-    assert.match(rowsAfterA[2].textContent, /File C\.png.*queued/);
+    // Verify rendered DOM target rows: A has NO stale rate/ETA; B continues live; C stays queued!
+    const rowsAfterADeparted = jobsRoot.querySelectorAll('[data-testid="progress-target-row"]');
+    assert.equal(rowsAfterADeparted.length, 3);
+    assert.equal(rowsAfterADeparted[0].getAttribute("data-target-key"), "target-a");
+    assert.equal(rowsAfterADeparted[0].querySelector('[data-testid="target-rate"]'), null);
+    assert.equal(rowsAfterADeparted[0].querySelector('[data-testid="target-eta"]'), null);
+    assert.equal(rowsAfterADeparted[1].getAttribute("data-target-key"), "target-b");
+    assert.match(rowsAfterADeparted[1].textContent, /Video B\.mp4.*~68%.*8\.0 MiB\/s.*~9s/);
+    assert.equal(rowsAfterADeparted[2].getAttribute("data-target-key"), "target-c");
+    assert.match(rowsAfterADeparted[2].textContent, /File C\.png.*queued/);
 
-    // Frame 3: Whole job completes (`state: "completed"`, `progress.sequence: null`, `targets` omitted).
+    // Frame 3: Authoritative durable terminal row for Target A arrives while Target B continues!
+    const frame3Job = structuredClone(frame2Job);
+    frame3Job.updated_at_ms = 1_700_000_025_000;
+    frame3Job.progress.sequence = 25;
+    frame3Job.progress.watermark.sequence = 25;
+    frame3Job.progress.last_sample_at_ms = 1_700_000_025_000;
+    frame3Job.targets = [
+      {
+        target_key: "target-a",
+        name: "File A.jpg",
+        media_kind: "image",
+        phase: "done",
+        stage_instance: 10,
+        unit: "bytes",
+        completed: 100 * MiB,
+        total: 100 * MiB,
+        total_kind: "exact",
+        percent: 100.0,
+        eta_kind: "done",
+        status: "completed",
+        bytes_retried: 10 * MiB,
+        sealed: true,
+        projected: true,
+      },
+      {
+        ...frame2Job.targets[0],
+        completed: 180 * MiB,
+        percent: 82.0,
+        eta_seconds: 5,
+        watermark: {
+          attempt: 1,
+          generation: 1,
+          sequence: 25,
+          stage_instance: 20,
+          observation_id: "obs-d01-1",
+        },
+      },
+    ];
+    currentSnapshot = makeExactNativeD01BridgeSnapshot({ jobs: [frame3Job] });
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentSnapshot) });
+    await flushMicrotasks();
+
+    const jobAfterAConfirmed = mounted.bridge.stores.activity.getSnapshot().jobs[0];
+    const targetA = jobAfterAConfirmed.targets["target-a"];
+    assert.equal(targetA.status, "succeeded");
+    assert.equal(targetA.phase, "done");
+    assert.equal(targetA.sealed, true);
+    assert.equal(targetA.projected, true);
+    assert.equal(targetA.completed, 100 * MiB);
+    assert.equal(targetA.percent, 100);
+    assert.equal(targetA.rate_per_sec, null);
+    assert.equal(targetA.eta_seconds, null);
+    assert.equal(targetA.eta_kind, "done");
+    const rowsAfterAConfirmed = jobsRoot.querySelectorAll('[data-testid="progress-target-row"]');
+    assert.match(rowsAfterAConfirmed[0].textContent, /File A\.jpg.*done.*100%/);
+    assert.equal(rowsAfterAConfirmed[0].querySelector('[data-testid="target-rate"]'), null);
+    assert.equal(rowsAfterAConfirmed[0].querySelector('[data-testid="target-eta"]'), null);
+    assert.match(rowsAfterAConfirmed[1].textContent, /Video B\.mp4.*~82%.*8\.0 MiB\/s.*~5s/);
+
+    // Frame 4: Whole job completes (`state: "completed"`, `progress.sequence: null`, `generation` omitted, `targets` omitted).
     // Must NOT be discarded by watermark anti-regression, and B + C must reconcile to terminal!
     const completedJob = {
       command_id: "job-d01",
@@ -3902,7 +3961,6 @@ test("D02: when target A completes and leaves active targets while B continues, 
         source_total: null,
         source_estimated: false,
         error_id: null,
-        generation: 1,
         total_kind: "exact",
         display_percent: 100,
         exact_percent: 100,
@@ -4186,7 +4244,6 @@ test("Pause and Resume native actions respect can_pause/can_resume gating, dispa
               source_total: null,
               source_estimated: false,
               error_id: null,
-              generation: 1,
               total_kind: "exact",
               display_percent: 25,
               exact_percent: 25,
@@ -4331,6 +4388,18 @@ test("Pause and Resume native actions respect can_pause/can_resume gating, dispa
     assert.ok(jobsRoot.querySelector('[data-testid="progress-action-pause"]'));
     assert.equal(jobsRoot.querySelector('[data-testid="progress-action-resume"]'), null);
     assert.equal(jobsRoot.querySelector('[data-testid="progress-eta"]').textContent, "ETA ~18s");
+
+    // 4) Click Pause a SECOND time after generation advanced to 2 (durable pause omits generation!):
+    //    MUST transition cleanly from gen-2 running -> paused without getting stuck in running!
+    clickElement(flushSync, jobsRoot.querySelector('[data-testid="progress-action-pause"]'));
+    await flushMicrotasks();
+    assert.equal(dispatchedJobActions.length, 3);
+    const pausedGen2Job = mounted.bridge.stores.activity.getSnapshot().jobs[0];
+    assert.equal(pausedGen2Job.progress.state, "paused");
+    assert.equal(pausedGen2Job.progress.watermark.generation, 2);
+    assert.equal(pausedGen2Job.progress.rate_per_sec, null);
+    assert.equal(pausedGen2Job.progress.eta_seconds, null);
+    assert.ok(jobsRoot.querySelector('[data-testid="progress-action-resume"]'));
   } finally {
     flushSync(() => {
       mounted?.unmount();
@@ -4401,4 +4470,609 @@ test("Pause and Resume native actions respect can_pause/can_resume gating, dispa
     job_action: "resume",
   });
   tasks.close();
+});
+
+// ===========================================================================
+// 19. Durable Lifecycle Transitions After Generation Advancement (>= 2)
+// ===========================================================================
+
+test("durable lifecycle transitions (paused, completed, cancelled, failed) omitting generation succeed after generation >= 2", () => {
+  const MiB = 1024 * 1024;
+  const makeGen2RunningRow = () => {
+    const gen1 = makeExactD01BridgeJob();
+    const row1 = projectBridgeJobToJobRowState(gen1);
+    assert.equal(row1.progress.watermark.generation, 1);
+
+    const gen2 = makeExactD01BridgeJob();
+    gen2.updated_at_ms = 1_700_000_020_000;
+    gen2.progress.generation = 2;
+    gen2.progress.sequence = 14;
+    gen2.progress.observation_id = "obs-gen2";
+    gen2.progress.watermark = {
+      attempt: 1,
+      generation: 2,
+      sequence: 14,
+      stage_instance: 1,
+      observation_id: "obs-gen2",
+    };
+    assertExactBridgeJobStatusWire(gen2);
+    const row2 = projectBridgeJobToJobRowState(gen2, { previousRow: row1 });
+    assert.equal(row2.progress.state, "running");
+    assert.equal(row2.progress.watermark.generation, 2);
+    assert.equal(row2.progress.watermark.sequence, 14);
+    assert.equal(row2.progress.watermark.observation_id, "obs-gen2");
+    return row2;
+  };
+
+  const makeDurableFrame = (state, overrides = {}) => {
+    const frame = {
+      command_id: "job-d01",
+      node_id: "nas-remote-1",
+      provider: "trove.browser",
+      title: "Album batch D01",
+      state,
+      phase: state === "completed" ? "done" : state,
+      percent: state === "completed" ? 100 : 25,
+      bytes_done: state === "completed" ? 400 * MiB : 100 * MiB,
+      bytes_total: 400 * MiB,
+      speed_bps: null,
+      items_done: state === "completed" ? 3 : 0,
+      items_total: 3,
+      error_code: state === "failed" ? "upstream_502" : null,
+      can_retry: state === "failed" || state === "cancelled",
+      can_cancel: state === "paused",
+      can_pause: false,
+      can_resume: state === "paused",
+      local_date_type_path: null,
+      updated_at_ms: 1_700_000_030_000,
+      // Real native durable BridgeProgress: omits `generation`, `watermark`, `observation_id`, `sequence: null`!
+      progress: {
+        attempt: null,
+        sequence: null,
+        targets_final: true,
+        estimated: false,
+        source_bytes: null,
+        source_total: null,
+        source_estimated: false,
+        error_id: state === "failed" ? "err-502" : null,
+        ...(overrides.progress ?? {}),
+      },
+      ...(overrides.job ?? {}),
+    };
+    assertExactBridgeJobStatusWire(frame);
+    return frame;
+  };
+
+  // 1) gen-2 running -> durable paused (omitted generation)
+  const gen2ForPause = makeGen2RunningRow();
+  const pausedRow = projectBridgeJobToJobRowState(
+    makeDurableFrame("paused", {
+      job: { eta_kind: "paused" },
+      progress: { eta_kind: "paused", waiting_reason: "paused", display_percent: 25, total_kind: "exact" },
+    }),
+    { previousRow: gen2ForPause },
+  );
+  assert.equal(pausedRow.progress.state, "paused", "gen-2 running -> durable paused MUST NOT stay stuck in running");
+  assert.equal(pausedRow.progress.eta_kind, "paused");
+  assert.equal(pausedRow.progress.waiting_reason, "paused");
+  assert.equal(pausedRow.progress.rate_per_sec, null);
+  assert.equal(pausedRow.progress.eta_seconds, null);
+  assert.equal(pausedRow.supports_pause, false);
+  assert.equal(pausedRow.supports_resume, true);
+  assert.equal(pausedRow.progress.watermark.generation, 2, "must preserve gen-2 watermark across durable pause");
+  assert.equal(pausedRow.progress.watermark.sequence, 14);
+  assert.equal(pausedRow.progress.watermark.observation_id, "obs-gen2");
+
+  // Delayed gen-1 and older gen-2 live frames MUST still be rejected after durable pause!
+  const staleGen1 = makeExactD01BridgeJob();
+  staleGen1.progress.generation = 1;
+  staleGen1.progress.sequence = 99;
+  staleGen1.progress.watermark = { attempt: 1, generation: 1, sequence: 99, stage_instance: 1, observation_id: "obs-d01-1" };
+  assert.equal(projectBridgeJobToJobRowState(staleGen1, { previousRow: pausedRow }), pausedRow);
+
+  const staleGen2 = makeExactD01BridgeJob();
+  staleGen2.progress.generation = 2;
+  staleGen2.progress.sequence = 13;
+  staleGen2.progress.observation_id = "obs-gen2";
+  staleGen2.progress.watermark = { attempt: 1, generation: 2, sequence: 13, stage_instance: 1, observation_id: "obs-gen2" };
+  assert.equal(projectBridgeJobToJobRowState(staleGen2, { previousRow: pausedRow }), pausedRow);
+
+  // Explicit older generation: 1 paused frame while running at generation: 2 MUST be rejected!
+  const explicitOlderGenPause = makeDurableFrame("paused", {
+    job: { eta_kind: "paused" },
+    progress: { generation: 1, eta_kind: "paused", waiting_reason: "paused" },
+  });
+  assert.equal(projectBridgeJobToJobRowState(explicitOlderGenPause, { previousRow: gen2ForPause }), gen2ForPause);
+
+  // Durable paused -> durable cancelled (omitted generation) also applies cleanly!
+  const cancelledFromPaused = projectBridgeJobToJobRowState(makeDurableFrame("cancelled"), { previousRow: pausedRow });
+  assert.equal(cancelledFromPaused.progress.state, "cancelled");
+  assert.equal(cancelledFromPaused.progress.watermark.generation, 2);
+
+  // 2) gen-2 running -> durable completed (omitted generation)
+  const gen2ForCompleted = makeGen2RunningRow();
+  const completedRow = projectBridgeJobToJobRowState(
+    makeDurableFrame("completed", {
+      job: { eta_kind: "done" },
+      progress: { total_kind: "exact", display_percent: 100, exact_percent: 100, eta_kind: "done", targets_known: 3, targets_done: 3 },
+    }),
+    { previousRow: gen2ForCompleted },
+  );
+  assert.equal(completedRow.progress.state, "succeeded");
+  assert.equal(completedRow.progress.display_percent, 100);
+  assert.equal(completedRow.progress.eta_kind, "done");
+  assert.equal(completedRow.progress.rate_per_sec, null);
+  assert.equal(completedRow.progress.eta_seconds, null);
+  assert.equal(completedRow.progress.watermark.generation, 2);
+  assert.equal(completedRow.targets["target-a"].status, "succeeded");
+  assert.equal(completedRow.targets["target-a"].rate_per_sec, null);
+  assert.equal(completedRow.targets["target-a"].eta_seconds, null);
+
+  // 3) gen-2 running -> durable cancelled (omitted generation)
+  const gen2ForCancelled = makeGen2RunningRow();
+  const cancelledRow = projectBridgeJobToJobRowState(
+    makeDurableFrame("cancelled", { progress: { total_kind: "exact", display_percent: 25 } }),
+    { previousRow: gen2ForCancelled },
+  );
+  assert.equal(cancelledRow.progress.state, "cancelled");
+  assert.equal(cancelledRow.progress.eta_kind, "unknown");
+  assert.equal(cancelledRow.progress.rate_per_sec, null);
+  assert.equal(cancelledRow.progress.eta_seconds, null);
+  assert.equal(cancelledRow.progress.watermark.generation, 2);
+  assert.equal(cancelledRow.targets["target-a"].status, "cancelled");
+  assert.equal(cancelledRow.targets["target-a"].percent, 40, "cancelled target must keep observed percent, not invent 100%");
+
+  // 4) gen-2 running -> durable failed (omitted generation)
+  const gen2ForFailed = makeGen2RunningRow();
+  const failedRow = projectBridgeJobToJobRowState(
+    makeDurableFrame("failed", { progress: { total_kind: "exact", display_percent: 25 } }),
+    { previousRow: gen2ForFailed },
+  );
+  assert.equal(failedRow.progress.state, "failed");
+  assert.equal(failedRow.error_code, "upstream_502");
+  assert.equal(failedRow.error_id, "err-502");
+  assert.equal(failedRow.progress.rate_per_sec, null);
+  assert.equal(failedRow.progress.eta_seconds, null);
+  assert.equal(failedRow.progress.watermark.generation, 2);
+  assert.equal(failedRow.targets["target-a"].status, "failed");
+  assert.equal(failedRow.targets["target-a"].percent, 40, "failed target must keep observed percent, not invent 100%");
+});
+
+// ===========================================================================
+// 20. Retired Observation Identities (A:20 -> B:1 -> delayed A:19)
+// ===========================================================================
+
+test("retiring superseded observation_id rejects delayed A:19 after A:20 -> B:1 at both job and target levels", () => {
+  const MiB = 1024 * 1024;
+  const makeJobObsFrame = ({ obsId, seq, percent, rateMiB, generation = 1, attempt = 1 }) => {
+    const job = makeExactD01BridgeJob();
+    job.percent = percent;
+    job.speed_bps = rateMiB * MiB;
+    job.progress.attempt = attempt;
+    job.progress.generation = generation;
+    job.progress.sequence = seq;
+    job.progress.observation_id = obsId;
+    job.progress.watermark = { attempt, generation, sequence: seq, stage_instance: 1, observation_id: obsId };
+    job.progress.display_percent = percent;
+    job.progress.exact_percent = percent;
+    job.progress.rate_per_sec = rateMiB * MiB;
+    assertExactBridgeJobStatusWire(job);
+    return job;
+  };
+
+  // --- Job level: A:20 -> B:1 -> delayed A:19 ---
+  const rowA20 = projectBridgeJobToJobRowState(makeJobObsFrame({ obsId: "obs-A", seq: 20, percent: 60, rateMiB: 4 }));
+  assert.equal(rowA20.progress.watermark.observation_id, "obs-A");
+  assert.equal(rowA20.progress.watermark.sequence, 20);
+  assert.equal(rowA20.progress.display_percent, 60);
+
+  const rowB1 = projectBridgeJobToJobRowState(
+    makeJobObsFrame({ obsId: "obs-B", seq: 1, percent: 65, rateMiB: 6 }),
+    { previousRow: rowA20 },
+  );
+  assert.equal(rowB1.progress.watermark.observation_id, "obs-B");
+  assert.equal(rowB1.progress.watermark.sequence, 1);
+  assert.equal(rowB1.progress.display_percent, 65);
+  assert.equal(rowB1.progress.rate_per_sec, 6 * MiB);
+
+  // Delayed A:19 within same (generation: 1, attempt: 1) MUST be rejected!
+  const afterDelayedA19 = projectBridgeJobToJobRowState(
+    makeJobObsFrame({ obsId: "obs-A", seq: 19, percent: 55, rateMiB: 2 }),
+    { previousRow: rowB1 },
+  );
+  assert.equal(afterDelayedA19, rowB1, "Delayed retired obs-A:19 must NOT replace obs-B:1");
+  assert.equal(afterDelayedA19.progress.watermark.observation_id, "obs-B");
+  assert.equal(afterDelayedA19.progress.display_percent, 65);
+
+  // Even higher sequence or generation carrying retired obs-A MUST be rejected!
+  assert.equal(
+    projectBridgeJobToJobRowState(makeJobObsFrame({ obsId: "obs-A", seq: 25, percent: 90, rateMiB: 9 }), { previousRow: rowB1 }),
+    rowB1,
+  );
+  assert.equal(
+    projectBridgeJobToJobRowState(makeJobObsFrame({ obsId: "obs-A", seq: 1, percent: 90, rateMiB: 9, generation: 2 }), { previousRow: rowB1 }),
+    rowB1,
+  );
+
+  // Active obs-B CANNOT migrate across generations either!
+  assert.equal(
+    projectBridgeJobToJobRowState(makeJobObsFrame({ obsId: "obs-B", seq: 1, percent: 70, rateMiB: 7, generation: 2 }), { previousRow: rowB1 }),
+    rowB1,
+  );
+
+  // Next valid frame on obs-B advances cleanly!
+  const rowB2 = projectBridgeJobToJobRowState(
+    makeJobObsFrame({ obsId: "obs-B", seq: 2, percent: 70, rateMiB: 7 }),
+    { previousRow: rowB1 },
+  );
+  assert.equal(rowB2.progress.watermark.observation_id, "obs-B");
+  assert.equal(rowB2.progress.watermark.sequence, 2);
+  assert.equal(rowB2.progress.display_percent, 70);
+
+  // --- Target level: A:20 -> B:1 -> delayed A:19 while parent job watermark advances normally ---
+  const makeTargetObsFrame = ({ jobSeq, targetObsId, targetSeq, targetPercent, targetRateMiB, omitTargetA = false }) => {
+    const job = makeJobObsFrame({ obsId: "job-main", seq: jobSeq, percent: 50, rateMiB: 10 });
+    job.targets = [
+      ...(omitTargetA
+        ? []
+        : [
+          {
+            ...job.targets[0],
+            completed: targetPercent * MiB,
+            percent: targetPercent,
+            rate_per_sec: targetRateMiB * MiB,
+            watermark: {
+              attempt: 1,
+              generation: 1,
+              sequence: targetSeq,
+              stage_instance: 10,
+              observation_id: targetObsId,
+            },
+          },
+        ]),
+      {
+        ...job.targets[1],
+        completed: (60 + jobSeq) * MiB,
+        percent: Math.min(95, 27 + jobSeq),
+        watermark: {
+          attempt: 1,
+          generation: 1,
+          sequence: jobSeq,
+          stage_instance: 20,
+          observation_id: "job-main",
+        },
+      },
+    ];
+    assertExactBridgeJobStatusWire(job);
+    return job;
+  };
+
+  const tRow1 = projectBridgeJobToJobRowState(
+    makeTargetObsFrame({ jobSeq: 20, targetObsId: "target-obs-A", targetSeq: 20, targetPercent: 40, targetRateMiB: 4 }),
+  );
+  assert.equal(tRow1.targets["target-a"].watermark.observation_id, "target-obs-A");
+  assert.equal(tRow1.targets["target-a"].percent, 40);
+
+  const tRow2 = projectBridgeJobToJobRowState(
+    makeTargetObsFrame({ jobSeq: 21, targetObsId: "target-obs-B", targetSeq: 1, targetPercent: 55, targetRateMiB: 7 }),
+    { previousRow: tRow1 },
+  );
+  assert.equal(tRow2.targets["target-a"].watermark.observation_id, "target-obs-B");
+  assert.equal(tRow2.targets["target-a"].watermark.sequence, 1);
+  assert.equal(tRow2.targets["target-a"].percent, 55);
+  assert.equal(tRow2.targets["target-a"].rate_per_sec, 7 * MiB);
+
+  // Delayed target-obs-A:19 MUST be rejected while sibling target-b advances cleanly!
+  const tRow3 = projectBridgeJobToJobRowState(
+    makeTargetObsFrame({ jobSeq: 22, targetObsId: "target-obs-A", targetSeq: 19, targetPercent: 35, targetRateMiB: 1 }),
+    { previousRow: tRow2 },
+  );
+  assert.equal(tRow3.targets["target-a"].watermark.observation_id, "target-obs-B", "Delayed retired target-obs-A:19 must NOT replace target-obs-B:1");
+  assert.equal(tRow3.targets["target-a"].watermark.sequence, 1);
+  assert.equal(tRow3.targets["target-a"].percent, 55);
+  assert.equal(tRow3.targets["target-a"].rate_per_sec, 7 * MiB);
+  assert.equal(tRow3.targets["target-b"].watermark.sequence, 22, "Sibling target-b still advances normally");
+
+  // Retired target observation_id stays remembered even across a partial update omitting target-a!
+  const tRow4 = projectBridgeJobToJobRowState(
+    makeTargetObsFrame({ jobSeq: 23, omitTargetA: true }),
+    { previousRow: tRow3 },
+  );
+  assert.equal(tRow4.targets["target-a"].status, "unobserved");
+  assert.equal(tRow4.targets["target-a"].rate_per_sec, null);
+
+  const tRow5 = projectBridgeJobToJobRowState(
+    makeTargetObsFrame({ jobSeq: 24, targetObsId: "target-obs-A", targetSeq: 19, targetPercent: 35, targetRateMiB: 1 }),
+    { previousRow: tRow4 },
+  );
+  assert.equal(tRow5.targets["target-a"].watermark.observation_id, "target-obs-B", "Retired target-obs-A stays rejected after departure");
+  assert.equal(tRow5.targets["target-a"].percent, 55);
+
+  // Valid target-obs-B:2 updates target-a cleanly!
+  const tRow6 = projectBridgeJobToJobRowState(
+    makeTargetObsFrame({ jobSeq: 25, targetObsId: "target-obs-B", targetSeq: 2, targetPercent: 72, targetRateMiB: 9 }),
+    { previousRow: tRow5 },
+  );
+  assert.equal(tRow6.targets["target-a"].status, "running");
+  assert.equal(tRow6.targets["target-a"].watermark.observation_id, "target-obs-B");
+  assert.equal(tRow6.targets["target-a"].watermark.sequence, 2);
+  assert.equal(tRow6.targets["target-a"].percent, 72);
+  assert.equal(tRow6.targets["target-a"].rate_per_sec, 9 * MiB);
+
+  // Verify bounded retirement set (> 64 distinct IDs) keeps rejecting recent retired IDs without unbounded growth.
+  let boundedRow = rowB2;
+  for (let i = 1; i <= 70; i += 1) {
+    boundedRow = projectBridgeJobToJobRowState(
+      makeJobObsFrame({ obsId: `obs-rot-${i}`, seq: 1, percent: 70 + (i % 20), rateMiB: 5 }),
+      { previousRow: boundedRow },
+    );
+  }
+  assert.equal(boundedRow.progress.watermark.observation_id, "obs-rot-70");
+  assert.equal(
+    projectBridgeJobToJobRowState(
+      makeJobObsFrame({ obsId: "obs-rot-69", seq: 99, percent: 10, rateMiB: 1 }),
+      { previousRow: boundedRow },
+    ),
+    boundedRow,
+    "Recently retired obs-rot-69 must stay rejected within the bounded 64-entry window",
+  );
+});
+
+// ===========================================================================
+// 21. Target Reconciliation: Sealed Publishing & Partial Departing Targets
+// ===========================================================================
+
+test("sealed publishing targets stay non-terminal and two departing targets with has_more_targets + 1 completion never invent permanent succeeded", () => {
+  const MiB = 1024 * 1024;
+
+  // --- Part A: `sealed: true` during active `publish` phase is NOT terminal `succeeded` ---
+  const sealedPublishingJob = makeExactD01BridgeJob();
+  sealedPublishingJob.progress.sequence = 10;
+  sealedPublishingJob.progress.watermark.sequence = 10;
+  sealedPublishingJob.targets = [
+    {
+      target_key: "target-a",
+      name: "File A.jpg",
+      media_kind: "image",
+      phase: "publish",
+      stage_instance: 11,
+      unit: "bytes",
+      completed: 100 * MiB,
+      total: 100 * MiB,
+      total_kind: "exact",
+      percent: 99.0,
+      rate_per_sec: 0,
+      eta_kind: "estimating",
+      eta_basis: "target",
+      status: "running",
+      waiting_reason: "estimating",
+      bytes_retried: 0,
+      sealed: true,
+      projected: false,
+      watermark: { attempt: 1, generation: 1, sequence: 10, stage_instance: 11, observation_id: "obs-d01-1" },
+    },
+  ];
+  assertExactBridgeJobStatusWire(sealedPublishingJob);
+
+  const sealedRow = projectBridgeJobToJobRowState(sealedPublishingJob);
+  assert.equal(sealedRow.targets["target-a"].status, "running", "sealed publishing target MUST stay running, not succeeded");
+  assert.equal(sealedRow.targets["target-a"].phase, "publish");
+  assert.equal(sealedRow.targets["target-a"].sealed, true);
+  assert.equal(sealedRow.targets["target-a"].projected, false);
+  assert.equal(sealedRow.targets["target-a"].percent, 99);
+
+  // Subsequent live publish frame updates cleanly!
+  const sealedLiveUpdate = structuredClone(sealedPublishingJob);
+  sealedLiveUpdate.progress.sequence = 11;
+  sealedLiveUpdate.progress.watermark.sequence = 11;
+  sealedLiveUpdate.targets[0].projected = true;
+  sealedLiveUpdate.targets[0].watermark.sequence = 11;
+  assertExactBridgeJobStatusWire(sealedLiveUpdate);
+  const sealedProjectedRow = projectBridgeJobToJobRowState(sealedLiveUpdate, { previousRow: sealedRow });
+  assert.equal(sealedProjectedRow.targets["target-a"].status, "running");
+  assert.equal(sealedProjectedRow.targets["target-a"].projected, true);
+
+  // Sealed publishing target CAN still fail during publish!
+  const sealedFailedUpdate = structuredClone(sealedPublishingJob);
+  sealedFailedUpdate.progress.sequence = 12;
+  sealedFailedUpdate.progress.watermark.sequence = 12;
+  sealedFailedUpdate.targets[0].status = "failed";
+  sealedFailedUpdate.targets[0].phase = "failed";
+  sealedFailedUpdate.targets[0].failure_label = "projection_conflict";
+  delete sealedFailedUpdate.targets[0].rate_per_sec;
+  delete sealedFailedUpdate.targets[0].eta_kind;
+  delete sealedFailedUpdate.targets[0].waiting_reason;
+  sealedFailedUpdate.targets[0].watermark.sequence = 12;
+  assertExactBridgeJobStatusWire(sealedFailedUpdate);
+  const sealedFailedRow = projectBridgeJobToJobRowState(sealedFailedUpdate, { previousRow: sealedRow });
+  assert.equal(sealedFailedRow.targets["target-a"].status, "failed");
+  assert.equal(sealedFailedRow.targets["target-a"].phase, "failed");
+  assert.equal(sealedFailedRow.targets["target-a"].failure_label, "projection_conflict");
+  assert.equal(sealedFailedRow.targets["target-a"].sealed, true);
+
+  // Sealed publishing target is also marked stale on disconnect (not skipped as terminal!).
+  const staleSealedState = markBridgeStateJobsStale(
+    makeExactNativeD01BridgeSnapshot({ jobs: [sealedPublishingJob] }),
+    "disconnected",
+    1_700_000_099_000,
+  );
+  assert.equal(staleSealedState.jobs[0].targets[0].observation_stale, true);
+  assert.equal(staleSealedState.jobs[0].targets[0].rate_per_sec, null);
+
+  // --- Part B: Two departing active targets with `has_more_targets: true` and 1 completion ---
+  const frame1 = makeExactD01BridgeJob();
+  frame1.items_done = 0;
+  frame1.items_total = 4;
+  frame1.has_more_targets = true;
+  frame1.next_target_cursor = "cursor-page-2";
+  frame1.progress.targets_known = 4;
+  frame1.progress.targets_done = 0;
+  frame1.progress.sequence = 10;
+  frame1.progress.watermark.sequence = 10;
+  frame1.targets = [
+    {
+      ...frame1.targets[0],
+      watermark: { attempt: 1, generation: 1, sequence: 10, stage_instance: 10, observation_id: "obs-d01-1" },
+      stage_meters: [
+        {
+          phase: "transfer",
+          unit: "bytes",
+          stage_instance: 10,
+          completed: 40 * MiB,
+          total: 100 * MiB,
+          total_kind: "exact",
+          percent: 40.0,
+          rate_per_sec: 4 * MiB,
+          eta_seconds: 15,
+          eta_kind: "exact",
+          eta_basis: "target",
+          waiting_reason: "none",
+          bytes_retried: 0,
+        },
+      ],
+    },
+    {
+      ...frame1.targets[1],
+      watermark: { attempt: 1, generation: 1, sequence: 10, stage_instance: 20, observation_id: "obs-d01-1" },
+      stage_meters: [
+        {
+          phase: "transfer",
+          unit: "bytes",
+          stage_instance: 20,
+          completed: 60 * MiB,
+          total: 220 * MiB,
+          total_kind: "estimated",
+          percent: 27.0,
+          rate_per_sec: 8 * MiB,
+          eta_seconds: 20,
+          eta_kind: "estimated",
+          eta_basis: "target",
+          waiting_reason: "none",
+          bytes_retried: 0,
+        },
+      ],
+    },
+  ];
+  assertExactBridgeJobStatusWire(frame1);
+  const row1 = projectBridgeJobToJobRowState(frame1);
+  assert.equal(row1.targets["target-a"].status, "running");
+  assert.equal(row1.targets["target-b"].status, "running");
+
+  // Frame 2: BOTH target-a and target-b depart from `targets` with `has_more_targets: true`
+  // and only 1 additional completion (`targets_done: 0 -> 1`).
+  const frame2 = structuredClone(frame1);
+  frame2.items_done = 1;
+  frame2.has_more_targets = true;
+  frame2.next_target_cursor = "cursor-page-3";
+  frame2.progress.targets_done = 1;
+  frame2.progress.sequence = 15;
+  frame2.progress.watermark.sequence = 15;
+  frame2.targets = [
+    {
+      target_key: "target-c",
+      name: "File C.png",
+      media_kind: "image",
+      phase: "transfer",
+      stage_instance: 30,
+      unit: "bytes",
+      completed: 12 * MiB,
+      total: 80 * MiB,
+      total_kind: "exact",
+      percent: 15.0,
+      rate_per_sec: 5 * MiB,
+      eta_seconds: 14,
+      eta_kind: "exact",
+      eta_basis: "target",
+      status: "running",
+      waiting_reason: "none",
+      bytes_retried: 0,
+      watermark: { attempt: 1, generation: 1, sequence: 15, stage_instance: 30, observation_id: "obs-d01-1" },
+    },
+  ];
+  assertExactBridgeJobStatusWire(frame2);
+  const row2 = projectBridgeJobToJobRowState(frame2, { previousRow: row1 });
+
+  // NEITHER target-a NOR target-b may be fabricated as permanent `succeeded` / 100%!
+  for (const [key, expectedPct, expectedCompleted] of [
+    ["target-a", 40, 40 * MiB],
+    ["target-b", 27, 60 * MiB],
+  ]) {
+    const t = row2.targets[key];
+    assert.notEqual(t.status, "succeeded", `${key} MUST NOT be fabricated as succeeded`);
+    assert.equal(t.status, "unobserved", `${key} should be marked unconfirmed pending reconciliation`);
+    assert.equal(t.phase, "transfer", `${key} MUST NOT invent phase=done`);
+    assert.equal(t.sealed, false, `${key} MUST NOT fabricate sealed=true`);
+    assert.equal(t.completed, expectedCompleted, `${key} keeps last observed completed bytes`);
+    assert.equal(t.percent, expectedPct, `${key} MUST NOT fabricate 100%`);
+    assert.equal(t.rate_per_sec, null, `${key} clears stale live speed`);
+    assert.equal(t.eta_seconds, null, `${key} clears stale live ETA`);
+    assert.equal(t.eta_kind, "unknown");
+    assert.equal(t.stage_meters[0].rate_per_sec, null, `${key} stage meter clears stale speed`);
+    assert.equal(t.stage_meters[0].eta_seconds, null, `${key} stage meter clears stale ETA`);
+  }
+  assert.equal(row2.targets["target-c"].status, "running");
+  assert.equal(row2.targets["target-c"].percent, 15);
+
+  // Frame 3: Subsequent live frame arrives for still-running target-b AND authoritative terminal
+  // completion arrives for target-a — BOTH MUST be accepted cleanly!
+  const frame3 = structuredClone(frame2);
+  frame3.progress.sequence = 20;
+  frame3.progress.watermark.sequence = 20;
+  frame3.targets = [
+    {
+      target_key: "target-a",
+      name: "File A.jpg",
+      media_kind: "image",
+      phase: "done",
+      stage_instance: 10,
+      unit: "bytes",
+      completed: 100 * MiB,
+      total: 100 * MiB,
+      total_kind: "exact",
+      percent: 100.0,
+      eta_kind: "done",
+      status: "completed",
+      bytes_retried: 10 * MiB,
+      sealed: true,
+      projected: true,
+    },
+    {
+      target_key: "target-b",
+      name: "Video B.mp4",
+      media_kind: "video",
+      phase: "transfer",
+      stage_instance: 20,
+      unit: "bytes",
+      completed: 150 * MiB,
+      total: 220 * MiB,
+      total_kind: "estimated",
+      percent: 68.0,
+      rate_per_sec: 8 * MiB,
+      eta_seconds: 9,
+      eta_kind: "estimated",
+      eta_basis: "target",
+      status: "running",
+      waiting_reason: "none",
+      bytes_retried: 0,
+      watermark: { attempt: 1, generation: 1, sequence: 20, stage_instance: 20, observation_id: "obs-d01-1" },
+    },
+  ];
+  assertExactBridgeJobStatusWire(frame3);
+  const row3 = projectBridgeJobToJobRowState(frame3, { previousRow: row2 });
+
+  assert.equal(row3.targets["target-b"].status, "running", "Unfinished target-b MUST accept subsequent live frame!");
+  assert.equal(row3.targets["target-b"].completed, 150 * MiB);
+  assert.equal(row3.targets["target-b"].percent, 68);
+  assert.equal(row3.targets["target-b"].rate_per_sec, 8 * MiB);
+  assert.equal(row3.targets["target-b"].eta_seconds, 9);
+  assert.equal(row3.targets["target-b"].eta_kind, "estimated");
+
+  assert.equal(row3.targets["target-a"].status, "succeeded");
+  assert.equal(row3.targets["target-a"].phase, "done");
+  assert.equal(row3.targets["target-a"].completed, 100 * MiB);
+  assert.equal(row3.targets["target-a"].percent, 100);
+  assert.equal(row3.targets["target-a"].rate_per_sec, null);
+  assert.equal(row3.targets["target-a"].eta_seconds, null);
+  assert.equal(row3.targets["target-a"].eta_kind, "done");
+  assert.equal(row3.targets["target-a"].sealed, true);
 });
