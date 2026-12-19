@@ -12,13 +12,18 @@
 //!    exact equivalence between batched SQL recovery and full-scan semantics.
 
 use crate::{
-    AdoptedRunKind, Error, Management, ManagementStore,
+    AdoptedRunKind, DetachedTransferExecutor, DetachedTransferOutcome, DetachedTransferRequest,
+    Error, Management, ManagementStore, OwnerLifecycle,
     account_inventory::{
         AutoCancelPolicy, BillingReview, CancellationReceipt, CancellationState, PublicationRule,
         ReconciliationMode, ScheduledPull,
     },
     api::*,
-    runtime::scheduler::record_projection_error,
+    enrichment::{
+        DerivedLookupKey, EnrichmentStore, MetadataLookupBackend, MetadataLookupInvocation,
+        MetadataLookupProviderInfo, MetadataLookupResult, RunStatsDelta,
+    },
+    runtime::{scheduler::record_projection_error, versions::VersionCommitHookPoint},
     store::{
         self,
         entities::{binding, subscription_run as runs, subscription_runtime as states},
@@ -29,17 +34,21 @@ use crate::{
     },
 };
 use connectrpc::ConnectError;
+use futures::future::BoxFuture;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     path::Path,
+    pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::net::UnixListener;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use trove_core::library::{
     Library,
@@ -49,11 +58,17 @@ use trove_core::library::{
     },
     views::ProviderManifestMetadata,
 };
+use trove_integration_protocol::{
+    MetadataLookupAuthMode, MetadataLookupKey, MetadataLookupKeyKind,
+};
 use trove_integration_sdk::protocol as p;
 use uuid::Uuid;
 use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
 use weft_host_logging::Logging;
-use weft_ingest::{Config as IngestConfig, IngestRuntime, JobRecord, JobState, jobs::JobBudget};
+use weft_ingest::{
+    Config as IngestConfig, IngestRuntime, JobRecord, JobState,
+    jobs::{HandoffClaimExpectation, JobBudget},
+};
 use weft_plugin_host::{DataCallPolicy, Endpoint, Host, Registration};
 use weft_plugin_sdk::{
     ActionRequest, ActionResponse, Call, DiscoverRequest, DiscoveryStream, Manifest,
@@ -77,6 +92,18 @@ fn direct_route() -> RouteChoice {
 
 fn sqlite_url(path: &Path) -> String {
     format!("sqlite:{}?mode=rwc", path.display())
+}
+
+async fn sync_owner_fence(owner: &Owner, fence: WriterFence) {
+    owner
+        .storage(move |store| {
+            Box::pin(async move {
+                store.set_writer_fence(fence);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
 }
 
 fn atomic_clock(now: &Arc<AtomicI64>) -> Arc<dyn Fn() -> i64 + Send + Sync> {
@@ -468,6 +495,14 @@ async fn stale_writer_epoch_rejects_all_fenced_management_writes_with_zero_mutat
         .await
         .unwrap();
     assert_eq!(epoch_a, 2);
+    sync_owner_fence(
+        &owner_a,
+        WriterFence::Active {
+            epoch: epoch_a,
+            holder_id: "host-a".into(),
+        },
+    )
+    .await;
 
     // 1) Prepare subscription runs (active run for settlement & record_projection_error,
     //    plus finished compact_pending run for compact_subscriptions).
@@ -980,6 +1015,14 @@ async fn standby_activate_handoff_demote_reactivate_preserves_holds_windows_paus
         .await
         .unwrap();
     assert_eq!(epoch_2, 2);
+    sync_owner_fence(
+        &owner_a,
+        WriterFence::Active {
+            epoch: epoch_2,
+            holder_id: "host-a".into(),
+        },
+    )
+    .await;
     ingest_a
         .activate_writer(&BTreeSet::new(), &BTreeSet::new())
         .await
@@ -1275,6 +1318,14 @@ async fn standby_activate_handoff_demote_reactivate_preserves_holds_windows_paus
         .await
         .unwrap();
     assert_eq!(epoch_3, 3);
+    sync_owner_fence(
+        &owner_b,
+        WriterFence::Active {
+            epoch: epoch_3,
+            holder_id: "host-b".into(),
+        },
+    )
+    .await;
     ingest_b
         .activate_writer(&BTreeSet::new(), &BTreeSet::new())
         .await
@@ -1344,6 +1395,14 @@ async fn standby_activate_handoff_demote_reactivate_preserves_holds_windows_paus
         .await
         .unwrap();
     assert_eq!(epoch_4, 4);
+    sync_owner_fence(
+        &owner_a,
+        WriterFence::Active {
+            epoch: epoch_4,
+            holder_id: "host-a-rollback".into(),
+        },
+    )
+    .await;
     ingest_a
         .activate_writer(&BTreeSet::new(), &BTreeSet::new())
         .await
@@ -2128,6 +2187,1209 @@ async fn cold_start_scale_80_stored_19_current_11_recovery_keeps_19_resident_and
         2,
         "modified executor binary must invalidate path cache and re-verify"
     );
+
+    mgmt.close().await.unwrap();
+    ingest.close().await.unwrap();
+    plugin_stop.cancel();
+    for task in plugin_tasks {
+        let _ = task.await;
+    }
+}
+
+/// P0 #4 Contract Test:
+/// 1. An in-flight plugin selection commit is joined before `prepare_handoff()` completes.
+/// 2. A stale-epoch plugin/executor version commit (both DB epoch advance and local
+///    handoff/demotion) is hard-rejected with `Error::Fenced` without touching `plugin-versions.json`.
+#[tokio::test]
+async fn plugin_and_executor_version_commits_join_before_prepare_handoff_and_reject_stale_epoch_without_writing_disk()
+{
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let db_path = temp.path().join("versions-fence.sqlite");
+    let url = sqlite_url(&db_path);
+    let plugin_stop = CancellationToken::new();
+    let mut plugin_tasks = Vec::new();
+
+    {
+        let boot_owner = Owner::open(&url).await.unwrap();
+        let boot_platform = Arc::new(Store::open(&url).await.unwrap());
+        let mut boot_store = ManagementStore::open(&boot_platform).await.unwrap();
+        boot_store.attach_owner(&boot_owner);
+        let lib = Library::local(boot_owner.clone(), SPACE);
+        lib.catalog().initialize().await.unwrap();
+        boot_platform.close_pools().await.unwrap();
+    }
+
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(temp.path().join("cas")).unwrap(),
+    ));
+    let owner_a = Owner::open(&url).await.unwrap();
+    let platform_a = Arc::new(Store::open(&url).await.unwrap());
+    let mut store_a = ManagementStore::open_standby(platform_a.clone(), 128)
+        .await
+        .unwrap();
+    store_a.attach_owner(&owner_a);
+    let host_a = Arc::new(Host::new());
+    let ingest_a = Arc::new(
+        IngestRuntime::open_standby(
+            platform_a.clone(),
+            files.clone(),
+            temp.path().join("staging-a"),
+            ingest_config(&host_a),
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let mgmt_a = Management::new_standby(
+        store_a.clone(),
+        platform_a.clone(),
+        ingest_a.clone(),
+        host_a.clone(),
+        None,
+        Arc::new(Logging::open(temp.path().join("logs-a"), "info").unwrap()),
+        None,
+        None,
+    );
+
+    let reg_v1 = spawn_socket_plugin(
+        temp.path(),
+        "p-v1.sock",
+        PROVIDER,
+        "v1",
+        None,
+        plugin_stop.clone(),
+        &mut plugin_tasks,
+    )
+    .await;
+    let reg_v2_sock = temp.path().join("p-v2.sock");
+    let _ = spawn_socket_plugin(
+        temp.path(),
+        "p-v2.sock",
+        PROVIDER,
+        "v2",
+        None,
+        plugin_stop.clone(),
+        &mut plugin_tasks,
+    )
+    .await;
+
+    let index_path = temp.path().join("plugin-versions.json");
+    let initial_json = serde_json::to_vec(&serde_json::json!({
+        "executor": "builtin",
+        "executors": ["builtin"],
+        "entries": [
+            { "key": [PROVIDER, "v1"], "release": "", "current": true },
+            { "key": [PROVIDER, "v2"], "release": "rel-v2", "current": false },
+        ],
+        "retired": [],
+    }))
+    .unwrap();
+    std::fs::write(&index_path, &initial_json).unwrap();
+
+    // Restore plugin catalog while Standby (read-only restore is allowed on standby).
+    let sock_v2_for_loader = reg_v2_sock.clone();
+    mgmt_a
+        .restore_plugin_versions(
+            index_path.clone(),
+            vec![(reg_v1, None)],
+            move |release| {
+                if release == "rel-v2" {
+                    Ok((
+                        Registration {
+                            plugin_id: PROVIDER.into(),
+                            artifact: "v2".into(),
+                            endpoint: Endpoint::DevelopmentSocket(sock_v2_for_loader.clone()),
+                            startup_timeout: Duration::from_secs(10),
+                            shutdown_timeout: Duration::from_secs(5),
+                        },
+                        None,
+                    ))
+                } else {
+                    Err(Error::NotFound)
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    // While Standby, version mutations MUST immediately fail with Error::Fenced without touching disk.
+    assert!(matches!(
+        mgmt_a
+            .select_plugin_version(PROVIDER.into(), "v2".into())
+            .await,
+        Err(Error::Fenced)
+    ));
+    assert!(matches!(
+        mgmt_a.select_executor_version("builtin".into()).await,
+        Err(Error::Fenced)
+    ));
+    assert_eq!(std::fs::read(&index_path).unwrap(), initial_json);
+
+    // Promote Host A to epoch 2 and activate owner.
+    let epoch_2 = platform_a
+        .promote_writer_epoch(None, "host-a")
+        .await
+        .unwrap();
+    assert_eq!(epoch_2, 2);
+    sync_owner_fence(
+        &owner_a,
+        WriterFence::Active {
+            epoch: epoch_2,
+            holder_id: "host-a".into(),
+        },
+    )
+    .await;
+    ingest_a
+        .activate_writer(&BTreeSet::new(), &BTreeSet::new())
+        .await
+        .unwrap();
+    mgmt_a
+        .activate_owner(SPACE, epoch_2 as u64, &BTreeSet::new())
+        .await
+        .unwrap();
+
+    // (a) In-flight plugin selection commit is joined BEFORE prepare_handoff() completes.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    {
+        let entered = entered.clone();
+        let release = release.clone();
+        mgmt_a.set_version_commit_hook(Some(Arc::new(move |point| {
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                if point == VersionCommitHookPoint::AfterWrite {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            })
+        })));
+    }
+    let select_v2 = tokio::spawn({
+        let mgmt = mgmt_a.clone();
+        async move {
+            mgmt.select_plugin_version(PROVIDER.into(), "v2".into())
+                .await
+        }
+    });
+    entered.notified().await;
+
+    let mut handoff = Box::pin(mgmt_a.prepare_handoff(5_000));
+    assert!(
+        futures::poll!(handoff.as_mut()).is_pending(),
+        "prepare_handoff MUST wait for in-flight plugin version commit guard to drop"
+    );
+    // Any new mutation admitted after prepare_handoff began is immediately fenced.
+    assert!(matches!(
+        mgmt_a
+            .select_plugin_version(PROVIDER.into(), "v1".into())
+            .await,
+        Err(Error::Fenced)
+    ));
+    // Release the in-flight commit; both the commit and prepare_handoff finish cleanly.
+    release.notify_one();
+    let v2_report = select_v2.await.unwrap().unwrap();
+    assert!(
+        v2_report
+            .versions
+            .iter()
+            .any(|v| v.plugin_id == PROVIDER && v.artifact == "v2" && v.current)
+    );
+    let summary = handoff.await.unwrap();
+    assert!(summary.drained_cleanly);
+    assert_eq!(
+        mgmt_a.owner_lifecycle(),
+        OwnerLifecycle::PreparingHandoff { epoch: 2 }
+    );
+
+    // Resume Host A on epoch 2 to test stale-epoch rejection before disk write.
+    mgmt_a.set_version_commit_hook(None);
+    mgmt_a.resume_from_handoff(SPACE).await.unwrap();
+
+    // (b1) In-flight commit paused BEFORE verify_before_commit when prepare_handoff starts:
+    //      prepare_handoff joins it, and the commit fails with Error::Fenced without touching disk!
+    let pre_entered = Arc::new(Notify::new());
+    let pre_release = Arc::new(Notify::new());
+    {
+        let pre_entered = pre_entered.clone();
+        let pre_release = pre_release.clone();
+        mgmt_a.set_version_commit_hook(Some(Arc::new(move |point| {
+            let pre_entered = pre_entered.clone();
+            let pre_release = pre_release.clone();
+            Box::pin(async move {
+                if point == VersionCommitHookPoint::BeforeVerify {
+                    pre_entered.notify_one();
+                    pre_release.notified().await;
+                }
+            })
+        })));
+    }
+    let bytes_before_handoff_race = std::fs::read(&index_path).unwrap();
+    let racing_select = tokio::spawn({
+        let mgmt = mgmt_a.clone();
+        async move {
+            mgmt.select_plugin_version(PROVIDER.into(), "v1".into())
+                .await
+        }
+    });
+    pre_entered.notified().await;
+    let mut handoff2 = Box::pin(mgmt_a.prepare_handoff(5_000));
+    assert!(futures::poll!(handoff2.as_mut()).is_pending());
+    pre_release.notify_one();
+    assert!(matches!(
+        racing_select.await.unwrap(),
+        Err(Error::Fenced)
+    ));
+    assert!(handoff2.await.unwrap().drained_cleanly);
+    assert_eq!(
+        std::fs::read(&index_path).unwrap(),
+        bytes_before_handoff_race,
+        "commit paused before verify during prepare_handoff must NOT overwrite plugin-versions.json"
+    );
+
+    // (b2) Split-brain stale-epoch commit: Host A holds registration_lock under epoch 2,
+    //      Host B promotes DB to epoch 3 and writes its own selection to plugin-versions.json;
+    //      Host A MUST hard-reject with Error::Fenced without touching Host B's file!
+    mgmt_a.set_version_commit_hook(None);
+    mgmt_a.resume_from_handoff(SPACE).await.unwrap();
+    let split_entered = Arc::new(Notify::new());
+    let split_release = Arc::new(Notify::new());
+    {
+        let split_entered = split_entered.clone();
+        let split_release = split_release.clone();
+        mgmt_a.set_version_commit_hook(Some(Arc::new(move |point| {
+            let split_entered = split_entered.clone();
+            let split_release = split_release.clone();
+            Box::pin(async move {
+                if point == VersionCommitHookPoint::BeforeVerify {
+                    split_entered.notify_one();
+                    split_release.notified().await;
+                }
+            })
+        })));
+    }
+    let stale_select = tokio::spawn({
+        let mgmt = mgmt_a.clone();
+        async move {
+            mgmt.select_plugin_version(PROVIDER.into(), "v1".into())
+                .await
+        }
+    });
+    split_entered.notified().await;
+
+    // Host B promotes to epoch 3 and writes its authoritative selection to plugin-versions.json.
+    let platform_b = Arc::new(Store::open(&url).await.unwrap());
+    let epoch_3 = platform_b
+        .promote_writer_epoch(Some(epoch_2), "host-b")
+        .await
+        .unwrap();
+    assert_eq!(epoch_3, 3);
+    let host_b_selection = serde_json::to_vec(&serde_json::json!({
+        "executor": "builtin",
+        "executors": ["builtin"],
+        "entries": [
+            { "key": [PROVIDER, "v1"], "release": "", "current": false },
+            { "key": [PROVIDER, "v2"], "release": "rel-v2", "current": true },
+        ],
+        "retired": [],
+    }))
+    .unwrap();
+    std::fs::write(&index_path, &host_b_selection).unwrap();
+
+    // Release stale Host A commit -> hard-rejected with Error::Fenced, Host B's file untouched!
+    split_release.notify_one();
+    assert!(matches!(stale_select.await.unwrap(), Err(Error::Fenced)));
+    assert_eq!(
+        std::fs::read(&index_path).unwrap(),
+        host_b_selection,
+        "stale-epoch writer must NEVER overwrite new writer's plugin-versions.json"
+    );
+
+    // Same for executor version mutations on stale/demoted writer!
+    mgmt_a.set_version_commit_hook(None);
+    assert!(matches!(
+        mgmt_a.select_executor_version("builtin".into()).await,
+        Err(Error::Fenced)
+    ));
+    mgmt_a.demote_owner().await.unwrap();
+    assert!(matches!(
+        mgmt_a
+            .select_plugin_version(PROVIDER.into(), "v1".into())
+            .await,
+        Err(Error::Fenced)
+    ));
+    assert!(matches!(
+        mgmt_a.select_executor_version("builtin".into()).await,
+        Err(Error::Fenced)
+    ));
+    assert_eq!(std::fs::read(&index_path).unwrap(), host_b_selection);
+
+    mgmt_a.close().await.unwrap();
+    ingest_a.close().await.unwrap();
+    plugin_stop.cancel();
+    for task in plugin_tasks {
+        let _ = task.await;
+    }
+}
+
+struct BlockingLookupBackend {
+    entered: Arc<Notify>,
+    observed_cancel: Arc<Notify>,
+}
+
+impl MetadataLookupBackend for BlockingLookupBackend {
+    fn list_providers(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = crate::Result<Vec<MetadataLookupProviderInfo>>> + Send + '_>>
+    {
+        Box::pin(async {
+            Ok(vec![MetadataLookupProviderInfo {
+                provider_id: PROVIDER.into(),
+                capability_version: 1,
+                rule_version: "r1".into(),
+                auth_mode: MetadataLookupAuthMode::Anonymous,
+                key_kinds: vec![MetadataLookupKeyKind::TitleHints],
+                max_batch_size: 4,
+                url_patterns: Vec::new(),
+            }])
+        })
+    }
+
+    fn lookup_metadata(
+        &self,
+        invocation: MetadataLookupInvocation,
+    ) -> Pin<Box<dyn Future<Output = crate::Result<MetadataLookupResult>> + Send + '_>> {
+        let entered = self.entered.clone();
+        let observed_cancel = self.observed_cancel.clone();
+        Box::pin(async move {
+            entered.notify_one();
+            invocation.cancel.cancelled().await;
+            observed_cancel.notify_one();
+            Err(Error::Ingest(weft_ingest::Error::Cancelled))
+        })
+    }
+}
+
+/// P0 #5 Contract Test:
+/// 1. `prepare_handoff()` drains an in-flight `enrichment.sqlite` write transaction
+///    AND cancels/drains active enrichment workers BEFORE returning.
+/// 2. Any post-handoff enrichment write fails with `Error::Fenced` leaving
+///    `enrichment.sqlite` completely untouched.
+#[tokio::test]
+async fn enrichment_writes_and_workers_drain_before_prepare_handoff_and_post_handoff_writes_are_fenced()
+{
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let db_path = temp.path().join("enrichment-fence.sqlite");
+    let url = sqlite_url(&db_path);
+
+    {
+        let boot_owner = Owner::open(&url).await.unwrap();
+        let boot_platform = Arc::new(Store::open(&url).await.unwrap());
+        let mut boot_store = ManagementStore::open(&boot_platform).await.unwrap();
+        boot_store.attach_owner(&boot_owner);
+        let lib = Library::local(boot_owner.clone(), SPACE);
+        lib.catalog().initialize().await.unwrap();
+        boot_platform.close_pools().await.unwrap();
+    }
+
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(temp.path().join("cas")).unwrap(),
+    ));
+    let owner_a = Owner::open(&url).await.unwrap();
+    let platform_a = Arc::new(Store::open(&url).await.unwrap());
+    let mut store_a = ManagementStore::open_standby(platform_a.clone(), 128)
+        .await
+        .unwrap();
+    store_a.attach_owner(&owner_a);
+    let host_a = Arc::new(Host::new());
+    let ingest_a = Arc::new(
+        IngestRuntime::open_standby(
+            platform_a.clone(),
+            files.clone(),
+            temp.path().join("staging-a"),
+            ingest_config(&host_a),
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let data_root = temp.path().join("data-root");
+    let mgmt_a = Management::new_standby(
+        store_a.clone(),
+        platform_a.clone(),
+        ingest_a.clone(),
+        host_a.clone(),
+        None,
+        Arc::new(Logging::open(temp.path().join("logs-a"), "info").unwrap()),
+        None,
+        None,
+    )
+    .with_enrichment_data_root(data_root.clone());
+
+    let epoch_2 = platform_a
+        .promote_writer_epoch(None, "host-a")
+        .await
+        .unwrap();
+    sync_owner_fence(
+        &owner_a,
+        WriterFence::Active {
+            epoch: epoch_2,
+            holder_id: "host-a".into(),
+        },
+    )
+    .await;
+    ingest_a
+        .activate_writer(&BTreeSet::new(), &BTreeSet::new())
+        .await
+        .unwrap();
+    mgmt_a
+        .activate_owner(SPACE, epoch_2 as u64, &BTreeSet::new())
+        .await
+        .unwrap();
+
+    // (a) In-flight SQLite write transaction on `enrichment.sqlite` is joined by `prepare_handoff()`.
+    let enrich_a = mgmt_a.enrichment_store().await.unwrap();
+    let seed_run = enrich_a
+        .create_run(SPACE, "full", "{}", "{}")
+        .await
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let enrich_hooked = enrich_a.clone().with_write_hook(Arc::new({
+        let entered = entered.clone();
+        let release = release.clone();
+        move || {
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+            })
+        }
+    }));
+
+    let run_id = seed_run.run_id.clone();
+    let write_task = tokio::spawn(async move {
+        enrich_hooked
+            .update_run_state(
+                &run_id,
+                "scanned",
+                None,
+                None,
+                &RunStatsDelta {
+                    scanned_count: 7,
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    entered.notified().await;
+
+    let mut handoff = Box::pin(mgmt_a.prepare_handoff(5_000));
+    assert!(
+        futures::poll!(handoff.as_mut()).is_pending(),
+        "prepare_handoff MUST wait for in-flight enrichment.sqlite write guard to drop"
+    );
+    // Any new write attempted while handoff is draining fails immediately with Error::Fenced.
+    assert!(matches!(
+        enrich_a.create_run(SPACE, "full", "{}", "{}").await,
+        Err(Error::Fenced)
+    ));
+
+    release.notify_one();
+    let updated = write_task.await.unwrap().unwrap();
+    assert_eq!(updated.state, "scanned");
+    assert_eq!(updated.scanned_count, 7);
+    assert!(handoff.await.unwrap().drained_cleanly);
+
+    // (b) Post-handoff enrichment writes (via both cached EnrichmentStore and Management RPCs)
+    //     fail with Error::Fenced leaving enrichment.sqlite completely untouched.
+    assert!(matches!(
+        enrich_a.create_run(SPACE, "full", "{}", "{}").await,
+        Err(Error::Fenced)
+    ));
+    assert!(matches!(
+        enrich_a
+            .update_run_state(
+                &seed_run.run_id,
+                "failed",
+                None,
+                None,
+                &RunStatsDelta::default(),
+            )
+            .await,
+        Err(Error::Fenced)
+    ));
+    assert!(matches!(
+        mgmt_a.enrichment_store().await,
+        Err(Error::Fenced)
+    ));
+    assert!(matches!(
+        mgmt_a
+            .rpc_enrich_scan(
+                None,
+                EnrichScanRequest {
+                    workspace_id: SPACE.into(),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(Error::Fenced)
+    ));
+
+    // Verify enrichment.sqlite contents are untouched.
+    let inspect = EnrichmentStore::open_in_data_root(&data_root)
+        .await
+        .unwrap();
+    let runs = inspect.list_runs(SPACE, 100).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].run_id, seed_run.run_id);
+    assert_eq!(runs[0].state, "scanned");
+    assert_eq!(runs[0].scanned_count, 7);
+    inspect.close().await.unwrap();
+
+    // (c) Active enrichment worker (`rpc_enrich_fetch`) is cancelled AND drained by `prepare_handoff()`.
+    mgmt_a.resume_from_handoff(SPACE).await.unwrap();
+    let enrich_resumed = mgmt_a.enrichment_store().await.unwrap();
+    let keys_json = serde_json::to_string(&vec![DerivedLookupKey {
+        target_provider: Some(PROVIDER.into()),
+        required_account_scope: None,
+        origin: "title".into(),
+        key: MetadataLookupKey::TitleHints {
+            hints: trove_integration_protocol::TitleHints {
+                title: "Fixture Title".into(),
+                aliases: Vec::new(),
+                authors: Vec::new(),
+                published_year: None,
+                published_day: None,
+                duration_ms: None,
+                filename: None,
+                language: None,
+            },
+        },
+    }])
+    .unwrap();
+    enrich_resumed
+        .upsert_target(
+            &seed_run.run_id,
+            &uuid(),
+            "{}",
+            "{}",
+            "fp-1",
+            "pending",
+            &keys_json,
+        )
+        .await
+        .unwrap();
+
+    let worker_entered = Arc::new(Notify::new());
+    let worker_cancelled = Arc::new(Notify::new());
+    mgmt_a.set_metadata_lookup_backend(Arc::new(BlockingLookupBackend {
+        entered: worker_entered.clone(),
+        observed_cancel: worker_cancelled.clone(),
+    }));
+
+    let fetch_task = tokio::spawn({
+        let mgmt = mgmt_a.clone();
+        let run_id = seed_run.run_id.clone();
+        async move {
+            mgmt.rpc_enrich_fetch(
+                None,
+                EnrichFetchRequest {
+                    run_id,
+                    providers: vec![PROVIDER.into()],
+                    route: Some(direct_route()).into(),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    });
+    worker_entered.notified().await;
+
+    let handoff_res = mgmt_a.prepare_handoff(5_000).await.unwrap();
+    assert!(handoff_res.drained_cleanly);
+    // Worker observed cancellation and exited before prepare_handoff returned.
+    worker_cancelled.notified().await;
+    let fetch_outcome = fetch_task.await.unwrap();
+    assert!(
+        matches!(fetch_outcome, Err(Error::Fenced)),
+        "active enrichment worker must be fenced without post-handoff SQLite writes, got: {fetch_outcome:?}"
+    );
+    // Verify enrichment.sqlite was NOT mutated to `cancelled` during handoff!
+    let inspect_after_worker = EnrichmentStore::open_in_data_root(&data_root)
+        .await
+        .unwrap();
+    let run_after_worker = inspect_after_worker
+        .require_run(&seed_run.run_id)
+        .await
+        .unwrap();
+    assert_eq!(run_after_worker.state, "scanned");
+    inspect_after_worker.close().await.unwrap();
+
+    mgmt_a.close().await.unwrap();
+    ingest_a.close().await.unwrap();
+}
+
+/// P1 #12 Contract Test:
+/// Simulates a failure inside `prepare_handoff()` after admission is paused and
+/// active loops are stopped, proving:
+/// 1. Transient (non-fenced) failure auto-unwinds cleanly: `OwnerLifecycle::Active`,
+///    admission reopened, and all background loops restarted (never stranded).
+/// 2. `resume_from_handoff()` cleanly restores admission and all background loops
+///    from BOTH `PreparingHandoff` and `Demoted`.
+/// 3. Fenced failure does NOT unwind back to `Active`.
+#[tokio::test]
+async fn failed_prepare_handoff_auto_unwinds_and_resume_from_handoff_restores_all_loops_and_admission()
+{
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let db_path = temp.path().join("unwind.sqlite");
+    let url = sqlite_url(&db_path);
+
+    {
+        let boot_owner = Owner::open(&url).await.unwrap();
+        let boot_platform = Arc::new(Store::open(&url).await.unwrap());
+        let mut boot_store = ManagementStore::open(&boot_platform).await.unwrap();
+        boot_store.attach_owner(&boot_owner);
+        let lib = Library::local(boot_owner.clone(), SPACE);
+        lib.catalog().initialize().await.unwrap();
+        boot_platform.close_pools().await.unwrap();
+    }
+
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(temp.path().join("cas")).unwrap(),
+    ));
+    let owner_a = Owner::open(&url).await.unwrap();
+    let platform_a = Arc::new(Store::open(&url).await.unwrap());
+    let mut store_a = ManagementStore::open_standby(platform_a.clone(), 128)
+        .await
+        .unwrap();
+    store_a.attach_owner(&owner_a);
+    let host_a = Arc::new(Host::new());
+    let ingest_a = Arc::new(
+        IngestRuntime::open_standby(
+            platform_a.clone(),
+            files.clone(),
+            temp.path().join("staging-a"),
+            ingest_config(&host_a),
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let data_root = temp.path().join("data-unwind");
+    let mgmt_a = Management::new_standby(
+        store_a.clone(),
+        platform_a.clone(),
+        ingest_a.clone(),
+        host_a.clone(),
+        None,
+        Arc::new(Logging::open(temp.path().join("logs-a"), "info").unwrap()),
+        None,
+        None,
+    )
+    .with_enrichment_data_root(data_root);
+
+    assert_eq!(mgmt_a.owner_lifecycle(), OwnerLifecycle::Standby);
+    // Standby host cannot call resume_from_handoff or prepare_handoff.
+    assert!(matches!(
+        mgmt_a.resume_from_handoff(SPACE).await,
+        Err(Error::Fenced)
+    ));
+    assert!(matches!(mgmt_a.prepare_handoff(100).await, Err(Error::Fenced)));
+
+    let epoch_2 = platform_a
+        .promote_writer_epoch(None, "host-a")
+        .await
+        .unwrap();
+    sync_owner_fence(
+        &owner_a,
+        WriterFence::Active {
+            epoch: epoch_2,
+            holder_id: "host-a".into(),
+        },
+    )
+    .await;
+    ingest_a
+        .activate_writer(&BTreeSet::new(), &BTreeSet::new())
+        .await
+        .unwrap();
+    mgmt_a
+        .activate_owner(SPACE, epoch_2 as u64, &BTreeSet::new())
+        .await
+        .unwrap();
+
+    let assert_all_loops_live = |m: &Management| {
+        assert_eq!(m.owner_lifecycle(), OwnerLifecycle::Active { epoch: 2 });
+        assert!(m.is_owner_active());
+        assert!(m.scheduler_running());
+        assert!(m.admit_work().is_ok());
+        let loops = m.active_loops.lock().expect("active loops");
+        assert!(
+            loops
+                .dispatcher
+                .as_ref()
+                .is_some_and(|t| t.completed().is_none())
+        );
+        assert!(
+            loops
+                .inventory
+                .as_ref()
+                .is_some_and(|t| t.completed().is_none())
+        );
+        assert!(
+            loops
+                .maintenance
+                .as_ref()
+                .is_some_and(|t| t.completed().is_none())
+        );
+        assert!(
+            loops
+                .scheduler
+                .as_ref()
+                .is_some_and(|(ws, t)| ws == SPACE && t.completed().is_none())
+        );
+    };
+    assert_all_loops_live(&mgmt_a);
+
+    // 1) Transient failure inside prepare_handoff() auto-unwinds cleanly!
+    mgmt_a.inject_prepare_handoff_failure_for_test(Error::Io(Arc::new(
+        std::io::Error::other("simulated drain_counts transient failure"),
+    )));
+    let err = mgmt_a.prepare_handoff(5_000).await.unwrap_err();
+    assert!(matches!(err, Error::Io(_)));
+    assert_all_loops_live(&mgmt_a);
+    assert!(
+        mgmt_a.enrichment_store().await.is_ok(),
+        "auto-unwound owner must have a live open OwnerGeneration"
+    );
+
+    // 2) Clean prepare_handoff -> PreparingHandoff -> resume_from_handoff restores Active + all loops!
+    assert!(mgmt_a.prepare_handoff(5_000).await.unwrap().drained_cleanly);
+    assert_eq!(
+        mgmt_a.owner_lifecycle(),
+        OwnerLifecycle::PreparingHandoff { epoch: 2 }
+    );
+    assert!(!mgmt_a.is_owner_active());
+    assert!(!mgmt_a.scheduler_running());
+    assert!(matches!(mgmt_a.admit_work(), Err(Error::Conflict)));
+
+    mgmt_a.resume_from_handoff(SPACE).await.unwrap();
+    assert_all_loops_live(&mgmt_a);
+
+    // 3) demote_owner -> Demoted -> re-arm fence -> resume_from_handoff restores Active + all loops!
+    mgmt_a.demote_owner().await.unwrap();
+    assert_eq!(mgmt_a.owner_lifecycle(), OwnerLifecycle::Demoted);
+    assert!(!mgmt_a.is_owner_active());
+    assert!(!mgmt_a.scheduler_running());
+    platform_a.set_writer_fence(WriterFence::Active {
+        epoch: epoch_2,
+        holder_id: "host-a".into(),
+    });
+    mgmt_a.resume_from_handoff(SPACE).await.unwrap();
+    assert_all_loops_live(&mgmt_a);
+
+    // 4) Fenced failure inside prepare_handoff() MUST NOT unwind back to Active!
+    mgmt_a.inject_prepare_handoff_failure_for_test(Error::Fenced);
+    assert!(matches!(
+        mgmt_a.prepare_handoff(5_000).await,
+        Err(Error::Fenced)
+    ));
+    assert_eq!(mgmt_a.owner_lifecycle(), OwnerLifecycle::Demoted);
+    assert!(!mgmt_a.is_owner_active());
+    assert!(!mgmt_a.scheduler_running());
+    assert!(matches!(mgmt_a.admit_work(), Err(Error::Conflict)));
+
+    mgmt_a.close().await.unwrap();
+    ingest_a.close().await.unwrap();
+}
+
+enum FixtureDetachedBehavior {
+    HandOff,
+    CompleteEmptyDirectory {
+        platform: Arc<Store>,
+        ingest: Arc<IngestRuntime>,
+    },
+}
+
+struct FixtureDetachedExecutor {
+    captured: Arc<Mutex<Vec<DetachedTransferRequest>>>,
+    behaviors: Mutex<BTreeMap<String, FixtureDetachedBehavior>>,
+}
+
+impl DetachedTransferExecutor for FixtureDetachedExecutor {
+    fn run_detached(
+        &self,
+        req: DetachedTransferRequest,
+    ) -> BoxFuture<'_, crate::Result<DetachedTransferOutcome>> {
+        let source = req.source.clone();
+        self.captured
+            .lock()
+            .expect("captured detached requests")
+            .push(req.clone());
+        let behavior = self
+            .behaviors
+            .lock()
+            .expect("detached behaviors")
+            .remove(&source)
+            .expect("configured behavior for source");
+        Box::pin(async move {
+            match behavior {
+                FixtureDetachedBehavior::HandOff => Ok(DetachedTransferOutcome::HandedOff),
+                FixtureDetachedBehavior::CompleteEmptyDirectory { platform, ingest } => {
+                    let key = weft_ingest::jobs::JobKey {
+                        namespace: req.namespace.clone(),
+                        command_id: req.command_id.clone(),
+                    };
+                    // Prove the claim handed to the detached executor is live and
+                    // adoptable with the exact (attempt, worker_id, claim_token) proof!
+                    let adopted = ingest
+                        .jobs()
+                        .adopt_lease_for_handoff(
+                            &key,
+                            &HandoffClaimExpectation {
+                                attempt: req.attempt,
+                                worker_id: req.worker_id.clone(),
+                                claim_token: Some(req.claim_token.clone()),
+                            },
+                            "detached-watcher-worker",
+                            60_000,
+                        )
+                        .await
+                        .map_err(Error::from)?;
+                    let root = weft_ingest::jobs::SourceTarget {
+                        id: format!("root-{}", req.command_id),
+                        name: "root".into(),
+                        directory: true,
+                        size: None,
+                        version: String::new(),
+                        public_metadata: Vec::new(),
+                    };
+                    let target = ingest
+                        .jobs()
+                        .record_root(&adopted, root)
+                        .await
+                        .map_err(Error::from)?;
+                    ingest
+                        .jobs()
+                        .pin_publication(&adopted, &target.key)
+                        .await
+                        .map_err(Error::from)?;
+                    ingest
+                        .jobs()
+                        .prepare(&adopted, &target.key, None)
+                        .await
+                        .map_err(Error::from)?;
+                    weft_ingest::jobs::publish_job_target(&platform, &adopted, &target.key)
+                        .await
+                        .map_err(Error::from)?;
+                    ingest
+                        .jobs()
+                        .record_page(
+                            &adopted,
+                            &target.key,
+                            &[],
+                            weft_ingest::jobs::DiscoveryPage::default(),
+                        )
+                        .await
+                        .map_err(Error::from)?;
+                    ingest
+                        .jobs()
+                        .complete(&adopted)
+                        .await
+                        .map_err(Error::from)?;
+                    Ok(DetachedTransferOutcome::Completed)
+                }
+            }
+        })
+    }
+}
+
+/// P1 #13 Contract Test:
+/// Installing a `DetachedTransferExecutor` routes real management-submitted jobs
+/// (`start_file` and `execute_subscription_check`) through the detached hook while
+/// preserving admission, `AccountRunGuard`, `ProviderCalls`, credentials, route
+/// acquisition, and live `weft_ingest` job claims:
+/// 1. `DetachedTransferOutcome::HandedOff` exits cleanly WITHOUT failing, cancelling,
+///    or settling the job/subscription and leaves the live claim adoptable by Host B.
+/// 2. `DetachedTransferOutcome::Completed` proceeds cleanly to post-completion
+///    projection and subscription/job settlement.
+#[tokio::test]
+async fn detached_transfer_executor_routes_local_jobs_and_handles_handed_off_and_completed_cleanly()
+{
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let db_path = temp.path().join("detached-hook.sqlite");
+    let url = sqlite_url(&db_path);
+    let now = Arc::new(AtomicI64::new(1_700_000_500_000));
+    let clock = atomic_clock(&now);
+    let plugin_stop = CancellationToken::new();
+    let mut plugin_tasks = Vec::new();
+
+    let owner = Owner::open(&url).await.unwrap();
+    let platform = Arc::new(Store::open(&url).await.unwrap());
+    let mut store = ManagementStore::open_with_job_budget(&platform, JobBudget::new(128).unwrap())
+        .await
+        .unwrap()
+        .with_clock(clock.clone());
+    store.attach_owner(&owner);
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(temp.path().join("cas")).unwrap(),
+    ));
+    let host = Arc::new(Host::new());
+    let routes = weft_route::attach_routes(&owner, None, host.capacity())
+        .await
+        .unwrap();
+    let ingest = Arc::new(
+        IngestRuntime::open(
+            platform.clone(),
+            files.clone(),
+            temp.path().join("staging"),
+            ingest_config(&host),
+        )
+        .await
+        .unwrap(),
+    );
+    let mgmt = Management::new(
+        store.clone(),
+        platform.clone(),
+        ingest.clone(),
+        host.clone(),
+        Some(routes.clone()),
+        Arc::new(Logging::open(temp.path().join("logs"), "info").unwrap()),
+    );
+    let library = Library::local(owner.clone(), SPACE);
+    library.catalog().initialize().await.unwrap();
+
+    let reg = spawn_socket_plugin(
+        temp.path(),
+        "detached-plugin.sock",
+        PROVIDER,
+        "v1",
+        None,
+        plugin_stop.clone(),
+        &mut plugin_tasks,
+    )
+    .await;
+    mgmt.register(reg, None).await.unwrap();
+
+    let account_id = create_account(&store, PROVIDER, "acct-detached").await;
+    let t0 = now.load(Ordering::Acquire);
+    let sub_handoff =
+        create_subscription(&library, &store, PROVIDER, account_id, "creator-handoff", t0).await;
+    let sub_complete = create_subscription(
+        &library,
+        &store,
+        PROVIDER,
+        account_id,
+        "creator-complete",
+        t0,
+    )
+    .await;
+    let file_source_id = create_source(&store, PROVIDER, "direct-file-target").await;
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut behaviors = BTreeMap::new();
+    behaviors.insert("creator-handoff".into(), FixtureDetachedBehavior::HandOff);
+    behaviors.insert(
+        "creator-complete".into(),
+        FixtureDetachedBehavior::CompleteEmptyDirectory {
+            platform: platform.clone(),
+            ingest: ingest.clone(),
+        },
+    );
+    behaviors.insert(
+        "direct-file-target".into(),
+        FixtureDetachedBehavior::CompleteEmptyDirectory {
+            platform: platform.clone(),
+            ingest: ingest.clone(),
+        },
+    );
+    mgmt.set_detached_transfer_executor(Arc::new(FixtureDetachedExecutor {
+        captured: captured.clone(),
+        behaviors: Mutex::new(behaviors),
+    }));
+
+    // 1) Subscription check returning `DetachedTransferOutcome::HandedOff`:
+    mgmt.check_subscription_for_test(SPACE, &sub_handoff.item_id)
+        .await
+        .unwrap();
+
+    let handoff_req = {
+        let guard = captured.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        guard[0].clone()
+    };
+    assert_eq!(handoff_req.namespace, "trove");
+    assert_eq!(handoff_req.attempt, 1);
+    assert!(!handoff_req.claim_token.is_empty());
+    assert!(handoff_req.worker_id.starts_with("detached:"));
+    assert_eq!(handoff_req.plugin_id, PROVIDER);
+    assert_eq!(handoff_req.artifact, "v1");
+    assert_eq!(handoff_req.executor, "builtin");
+    assert_eq!(handoff_req.source, "creator-handoff");
+    assert_eq!(
+        handoff_req.account_id.as_deref(),
+        Some(account_id.to_string().as_str())
+    );
+    assert_eq!(
+        handoff_req.subscription_item_id.as_deref(),
+        Some(sub_handoff.item_id.as_str())
+    );
+    assert_eq!(handoff_req.run_kind, "ordinary");
+    let ctx: serde_json::Value = serde_json::from_str(&handoff_req.context_json).unwrap();
+    assert!(ctx.get("credentials").is_some(), "credentials must be prepared");
+    assert!(ctx.get("route").is_some(), "route lease must be acquired");
+    // Ensure Debug redacts secret claim_token and credentials.
+    let dbg_str = format!("{handoff_req:?}");
+    assert!(!dbg_str.contains(&handoff_req.claim_token));
+    assert!(!dbg_str.contains("sid=fixture"));
+
+    // Job stays Running (NOT failed/cancelled/paused), subscription stays unsettled,
+    // and AccountRunGuard was released cleanly!
+    let handoff_key = store::job_key(&handoff_req.command_id).unwrap();
+    let handoff_job = ingest.jobs().query(&handoff_key).await.unwrap();
+    assert_eq!(handoff_job.state(), JobState::Running);
+    let handoff_state = states::Entity::find_by_id(&sub_handoff.item_id)
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        handoff_state.active_command_id.as_deref(),
+        Some(handoff_req.command_id.as_str())
+    );
+    let handoff_run = runs::Entity::find_by_id(&handoff_req.command_id)
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(handoff_run.finished_at_ms, None);
+    assert!(
+        mgmt.acquire_account_slot_for_test(&account_id.to_string(), "probe-sub")
+            .is_some(),
+        "AccountRunGuard must be released cleanly on HandedOff"
+    );
+
+    // Adopting host can atomically adopt the live job lease using the exact proof!
+    let adopted = ingest
+        .jobs()
+        .adopt_lease_for_handoff(
+            &handoff_key,
+            &HandoffClaimExpectation {
+                attempt: handoff_req.attempt,
+                worker_id: handoff_req.worker_id.clone(),
+                claim_token: Some(handoff_req.claim_token.clone()),
+            },
+            "host-b-adopted-watcher",
+            60_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(adopted.snapshot().state, JobState::Running);
+    assert_eq!(
+        adopted.snapshot().worker_id.as_deref(),
+        Some("host-b-adopted-watcher")
+    );
+    // Cleanly settle the adopted job so sub_complete can acquire the same account in SQL.
+    let root = weft_ingest::jobs::SourceTarget {
+        id: format!("root-{}", handoff_req.command_id),
+        name: "root".into(),
+        directory: true,
+        size: None,
+        version: String::new(),
+        public_metadata: Vec::new(),
+    };
+    let root_target = ingest.jobs().record_root(&adopted, root).await.unwrap();
+    ingest
+        .jobs()
+        .pin_publication(&adopted, &root_target.key)
+        .await
+        .unwrap();
+    ingest
+        .jobs()
+        .prepare(&adopted, &root_target.key, None)
+        .await
+        .unwrap();
+    weft_ingest::jobs::publish_job_target(&platform, &adopted, &root_target.key)
+        .await
+        .unwrap();
+    ingest
+        .jobs()
+        .record_page(
+            &adopted,
+            &root_target.key,
+            &[],
+            weft_ingest::jobs::DiscoveryPage::default(),
+        )
+        .await
+        .unwrap();
+    ingest.jobs().complete(&adopted).await.unwrap();
+    mgmt.check_subscription_for_test(SPACE, &sub_handoff.item_id)
+        .await
+        .unwrap();
+
+    // 2) Subscription check returning `DetachedTransferOutcome::Completed`:
+    mgmt.check_subscription_for_test(SPACE, &sub_complete.item_id)
+        .await
+        .unwrap();
+    let complete_req = {
+        let guard = captured.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        guard[1].clone()
+    };
+    assert_eq!(complete_req.run_kind, "ordinary");
+    let complete_run = runs::Entity::find_by_id(&complete_req.command_id)
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(complete_run.state, "completed");
+    assert!(complete_run.finished_at_ms.is_some());
+    let complete_state = states::Entity::find_by_id(&sub_complete.item_id)
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(complete_state.active_command_id, None);
+    assert!(complete_state.next_check_at_ms.is_some());
+
+    // 3) Direct file job via `submit` + `start` returning `DetachedTransferOutcome::Completed`:
+    let file_cmd_id = uuid();
+    let submitted = mgmt
+        .submit(Submit {
+            command_id: file_cmd_id.clone(),
+            source_id: file_source_id,
+            artifact: "v1".into(),
+            start: Some(false),
+            max_file_bytes: 1024 * 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(submitted.state, "pending");
+    let exec = mgmt
+        .start(Start {
+            command_id: file_cmd_id.clone(),
+            anonymous: true,
+            route: Some(direct_route()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let done_job = exec.wait().await.unwrap();
+    assert_eq!(done_job.state, "completed");
+    let file_req = {
+        let guard = captured.lock().unwrap();
+        assert_eq!(guard.len(), 3);
+        guard[2].clone()
+    };
+    assert_eq!(file_req.run_kind, "file");
+    assert_eq!(file_req.subscription_item_id, None);
+    assert_eq!(file_req.account_id, None);
 
     mgmt.close().await.unwrap();
     ingest.close().await.unwrap();

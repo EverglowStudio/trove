@@ -93,6 +93,7 @@ async fn ingest_success_waits_for_original_owned_completion_and_retains_outer_fa
         cancel: CancellationToken::new(),
         pause: CancellationToken::new(),
         progress: progress.clone(),
+        handed_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let mut stream = execution.progress();
     let mut succeeded = input;
@@ -150,6 +151,7 @@ async fn slow_reader_coalesces_and_a_new_execution_cannot_rewrite_an_old_stream(
         cancel: CancellationToken::new(),
         pause: CancellationToken::new(),
         progress: progress.clone(),
+        handed_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let mut slow = execution.progress();
     assert_eq!(slow.message().await.unwrap().state, TaskState::Running);

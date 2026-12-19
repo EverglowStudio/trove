@@ -380,9 +380,8 @@ impl ManagementStore {
         }
         let fence = self.writer_fence();
         match fence {
-            weft_storage::WriterFence::Unfenced => Ok(()),
             weft_storage::WriterFence::ReadOnly => Err(Error::Fenced),
-            weft_storage::WriterFence::Active { .. } => {
+            weft_storage::WriterFence::Unfenced | weft_storage::WriterFence::Active { .. } => {
                 weft_storage::file_lifecycle::lock_metadata_shared_fenced(tx, &fence)
                     .await
                     .map_err(|error| match error {
@@ -1041,27 +1040,26 @@ pub(crate) async fn verify_sidecar_fence_on(
     connection: &DatabaseConnection,
     fence: &weft_storage::WriterFence,
 ) -> Result<()> {
-    match fence {
-        weft_storage::WriterFence::Unfenced => Ok(()),
-        weft_storage::WriterFence::ReadOnly => Err(Error::Fenced),
-        weft_storage::WriterFence::Active { epoch, holder_id } => {
-            use sea_orm::sea_query::{Alias, Query};
-            let mut query = Query::select();
-            query
-                .column(Alias::new("writer_epoch"))
-                .column(Alias::new("writer_holder_id"))
-                .from(Alias::new("weft_metadata"))
-                .and_where(Expr::col(Alias::new("id")).eq(1));
-            let row = connection
-                .query_one(&query)
-                .await?
-                .ok_or(Error::Schema)?;
-            let current_epoch: i64 = row.try_get("", "writer_epoch")?;
-            let current_holder: String = row.try_get("", "writer_holder_id")?;
-            if current_epoch != *epoch || current_holder != *holder_id {
-                return Err(Error::Fenced);
-            }
-            Ok(())
-        }
+    let (expected_epoch, expected_holder) = match fence {
+        weft_storage::WriterFence::ReadOnly => return Err(Error::Fenced),
+        weft_storage::WriterFence::Unfenced => (1_i64, ""),
+        weft_storage::WriterFence::Active { epoch, holder_id } => (*epoch, holder_id.as_str()),
+    };
+    use sea_orm::sea_query::{Alias, Query};
+    let mut query = Query::select();
+    query
+        .column(Alias::new("writer_epoch"))
+        .column(Alias::new("writer_holder_id"))
+        .from(Alias::new("weft_metadata"))
+        .and_where(Expr::col(Alias::new("id")).eq(1));
+    let row = connection
+        .query_one(&query)
+        .await?
+        .ok_or(Error::Schema)?;
+    let current_epoch: i64 = row.try_get("", "writer_epoch")?;
+    let current_holder: String = row.try_get("", "writer_holder_id")?;
+    if current_epoch != expected_epoch || current_holder != expected_holder {
+        return Err(Error::Fenced);
     }
+    Ok(())
 }

@@ -2,15 +2,86 @@ use super::scheduler::{ProjectionFailure, publications::Publications};
 use super::*;
 use crate::error::ProviderDiagnostics;
 use crate::scratch::ScratchReservation;
+use futures::future::BoxFuture;
 pub(crate) mod context;
 #[cfg(test)]
 mod diagnostics;
 use context::{Preparation, SubscriptionExecution};
 use weft_route::RouteError;
 
+const DETACHED_CLAIM_LEASE_MS: u32 = 60_000;
+
+/// Typed job descriptor passed from [`Management`] to a host-installed
+/// [`DetachedTransferExecutor`] (e.g., rolling NAS `TransferWorker` supervisor).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DetachedTransferRequest {
+    pub namespace: String,
+    pub command_id: String,
+    pub attempt: i64,
+    pub claim_token: String,
+    pub worker_id: String,
+    pub plugin_id: String,
+    pub artifact: String,
+    pub executor: String,
+    pub source: String,
+    pub account_id: Option<String>,
+    pub subscription_item_id: Option<String>,
+    pub run_kind: String,
+    pub context_json: String,
+    pub checkpoint: Option<Vec<u8>>,
+    pub expected_bytes: Option<u64>,
+}
+
+impl std::fmt::Debug for DetachedTransferRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DetachedTransferRequest")
+            .field("namespace", &self.namespace)
+            .field("command_id", &self.command_id)
+            .field("attempt", &self.attempt)
+            .field("claim_token", &"<redacted>")
+            .field("worker_id", &self.worker_id)
+            .field("plugin_id", &self.plugin_id)
+            .field("artifact", &self.artifact)
+            .field("executor", &self.executor)
+            .field("source", &self.source)
+            .field("account_id", &self.account_id)
+            .field("subscription_item_id", &self.subscription_item_id)
+            .field("run_kind", &self.run_kind)
+            .field("context_json_len", &self.context_json.len())
+            .field("has_checkpoint", &self.checkpoint.is_some())
+            .field("expected_bytes", &self.expected_bytes)
+            .finish()
+    }
+}
+
+/// Terminal or handoff outcome returned by [`DetachedTransferExecutor::run_detached`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetachedTransferOutcome {
+    /// Completed and durably published/settled by the detached transfer watcher.
+    Completed,
+    /// Detached across a host handoff; another host adopted settlement (do not fail or cancel the job!).
+    HandedOff,
+}
+
+/// Host-installed detached transfer hook used by rolling NAS hosts so real
+/// management-submitted and scheduled jobs execute via detached transfer workers.
+pub trait DetachedTransferExecutor: Send + Sync {
+    fn run_detached(
+        &self,
+        req: DetachedTransferRequest,
+    ) -> BoxFuture<'_, Result<DetachedTransferOutcome>>;
+}
+
+enum LocalRunOutcome {
+    Record(JobRecord),
+    HandedOff,
+}
+
 pub(super) struct Control {
     pub(super) download_admission: Option<DownloadAdmission>,
     pub(super) scratch_admission: Option<Arc<ScratchAdmission>>,
+    pub(super) detached_executor: Option<Arc<dyn DetachedTransferExecutor>>,
+    pub(super) run_kind: &'static str,
     pub(super) per_provider: usize,
     pub(super) wait_for_capacity: bool,
     pub(super) shutdown: CancellationToken,
@@ -22,6 +93,7 @@ pub(super) struct Control {
 pub(crate) struct DispatchedJob {
     pub previous: (JobRecord, weft_ingest::jobs::JobTransfer),
     pub scratch: Option<ScratchReservation>,
+    pub run_kind: Option<&'static str>,
 }
 
 struct Input {
@@ -112,19 +184,30 @@ impl Management {
             return Err(Error::Conflict);
         }
         let explicit_start = dispatched.is_none();
-        let (previous, scratch) = match dispatched {
-            Some(job) => (Some(job.previous), job.scratch),
+        let (previous, scratch, dispatched_run_kind) = match dispatched {
+            Some(job) => (Some(job.previous), job.scratch, job.run_kind),
             None => match self
                 .ingest
                 .jobs()
                 .query_with_transfer(&binding.request.key)
                 .await
             {
-                Ok(job) => (Some(job), None),
-                Err(weft_ingest::jobs::JobError::NotFound) => (None, None),
+                Ok(job) => (Some(job), None, None),
+                Err(weft_ingest::jobs::JobError::NotFound) => (None, None, None),
                 Err(error) => return Err(error.into()),
             },
         };
+        let run_kind = dispatched_run_kind.unwrap_or_else(|| {
+            match &binding.request.incremental {
+                Some(weft_ingest::jobs::IncrementalDiscovery::Backfill { after, .. })
+                    if after == store::subscriptions::HISTORY_MARKER =>
+                {
+                    "history"
+                }
+                Some(_) => "ordinary",
+                None => "file",
+            }
+        });
         let terminal_receipt = previous.as_ref().is_some_and(|(job, _)| {
             matches!(job.state(), JobState::Completed | JobState::Cancelled)
         });
@@ -166,6 +249,8 @@ impl Management {
         let control = Control {
             download_admission: self.download_admission.clone(),
             scratch_admission: self.scratch_admission.clone(),
+            detached_executor: self.detached_transfer_executor(),
+            run_kind,
             per_provider: self.host.capacity().per_provider(),
             wait_for_capacity: !explicit_start,
             shutdown: self.stop.clone(),
@@ -248,6 +333,8 @@ impl Management {
                 .clone();
             let release = self.residency.release();
             let heartbeat_progress = progress.clone();
+            let handed_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let task_handed_off = handed_off.clone();
             let execution = Execution {
                 recovered_placement: (!explicit_start && processor.is_some() && published)
                     .then(|| request.clone()),
@@ -316,27 +403,46 @@ impl Management {
                                     &failures,
                                 );
                                 let jobs = ingestion.jobs();
-                                let mut job = if let Some(mut publications) = publications {
+                                let outcome = if let Some(mut publications) = publications {
                                     let library = processing_store
                                         .library(&submission.space.workspace_id)?;
                                     let result = Box::pin(publications.observe(
                                         progress, running, &library, jobs, submission,
                                     ))
                                     .await;
-                                    let projection =
-                                        Box::pin(publications.drain(&library, jobs, submission))
-                                            .await
-                                            .map_err(ProjectionFailure::into_error);
-                                    Error::combine(result, projection)?;
-                                    let (record, transfer) =
-                                        jobs.query_with_transfer(&submission.key).await?;
-                                    job_wire(&binding, &record, Some(&transfer))?
+                                    if matches!(&result, Ok(LocalRunOutcome::HandedOff)) {
+                                        result?
+                                    } else {
+                                        let projection = Box::pin(
+                                            publications.drain(&library, jobs, submission),
+                                        )
+                                        .await
+                                        .map_err(ProjectionFailure::into_error);
+                                        Error::combine(result, projection)?
+                                    }
                                 } else {
-                                    let _ = running.await?;
-                                    let (record, transfer) =
-                                        jobs.query_with_transfer(&submission.key).await?;
-                                    job_wire(&binding, &record, Some(&transfer))?
+                                    running.await?
                                 };
+                                if matches!(outcome, LocalRunOutcome::HandedOff) {
+                                    task_handed_off
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    let job = match jobs.query_with_transfer(&submission.key).await {
+                                        Ok((record, transfer)) => {
+                                            job_wire(&binding, &record, Some(&transfer))?
+                                        }
+                                        Err(_) => Job {
+                                            command_id: submission.key.command_id.clone(),
+                                            source_id: binding.source_id.clone(),
+                                            provider_id: submission.plugin_id.clone(),
+                                            state: "running".into(),
+                                            ..Default::default()
+                                        },
+                                    };
+                                    return Ok(job);
+                                }
+                                let (record, transfer) =
+                                    jobs.query_with_transfer(&submission.key).await?;
+                                let mut job = job_wire(&binding, &record, Some(&transfer))?;
                                 let latest_binding = processing_store
                                     .binding(&submission.key.command_id)
                                     .await
@@ -409,6 +515,7 @@ impl Management {
                 cancel,
                 pause,
                 progress,
+                handed_off,
             };
             admission.executions.insert(id, execution.clone());
             self.admitted.send_replace(());
@@ -506,6 +613,7 @@ impl Management {
             cancel,
             pause: CancellationToken::new(),
             progress,
+            handed_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         admission.executions.insert(id.into(), execution.clone());
         Ok(execution)
@@ -521,7 +629,7 @@ async fn run(
     input: Input,
     control: Control,
     failures: &Mutex<Failures>,
-) -> Result<JobRecord> {
+) -> Result<LocalRunOutcome> {
     if control.shutdown.is_cancelled() {
         return Err(Error::Closed);
     }
@@ -532,16 +640,18 @@ async fn run(
     };
     control.progress.durable(&snapshot);
     if snapshot.state() == JobState::Completed {
-        return Ok(snapshot);
+        return Ok(LocalRunOutcome::Record(snapshot));
     }
     if snapshot.state() == JobState::Cancelled || control.cancel.is_cancelled() {
-        return withdraw(&ingest, binding).await;
+        return withdraw(&ingest, binding).await.map(LocalRunOutcome::Record);
     }
     if control.pause.is_cancelled() {
-        return pause_receipt(&ingest, binding, &control.progress).await;
+        return pause_receipt(&ingest, binding, &control.progress)
+            .await
+            .map(LocalRunOutcome::Record);
     }
     if control.shutdown.is_cancelled() {
-        return Ok(snapshot);
+        return Ok(LocalRunOutcome::Record(snapshot));
     }
     store.check_placement_source(binding).await?;
     if let Some(captured) = input.captured {
@@ -552,7 +662,8 @@ async fn run(
         return super::capture::execute(
             store, &ingest, routes, &registry, binding, captured, &control,
         )
-        .await;
+        .await
+        .map(LocalRunOutcome::Record);
     }
     // Only the lease owner prepares context, checkpoints and publishes. A
     // worker can produce data only for the generation fixed by this binding.
@@ -605,11 +716,22 @@ async fn run(
             &control,
         )
         .await;
-        let release = prepared.release().await;
+        let handed_off = matches!(&result, Ok(LocalRunOutcome::HandedOff));
+        let release = match prepared.release().await {
+            Err(error) if handed_off && error.is_fenced() => Ok(()),
+            other => other,
+        };
+        if handed_off {
+            break (prepared, result, release);
+        }
         if control.cancel.is_cancelled()
             && matches!(result, Err(Error::Ingest(weft_ingest::Error::ProviderLost)))
         {
-            break (prepared, withdraw(&ingest, binding).await, release);
+            break (
+                prepared,
+                withdraw(&ingest, binding).await.map(LocalRunOutcome::Record),
+                release,
+            );
         }
         if remaining == 0
             || release.is_err()
@@ -637,7 +759,7 @@ async fn run(
         transfer = Some(saved);
     };
     if release.is_ok()
-        && let Ok(ref record) = result
+        && let Ok(LocalRunOutcome::Record(ref record)) = result
         && matches!(record.state(), JobState::Completed | JobState::Cancelled)
         && let Some(routes) = prepared.routes()
     {
@@ -673,12 +795,14 @@ async fn execute(
     mut reserved: Option<ScratchReservation>,
     prepared: &Arc<Preparation>,
     control: &Control,
-) -> Result<JobRecord> {
+) -> Result<LocalRunOutcome> {
     if control.cancel.is_cancelled() {
-        return withdraw(ingest, binding).await;
+        return withdraw(ingest, binding).await.map(LocalRunOutcome::Record);
     }
     if control.pause.is_cancelled() {
-        return pause_receipt(ingest, binding, &control.progress).await;
+        return pause_receipt(ingest, binding, &control.progress)
+            .await
+            .map(LocalRunOutcome::Record);
     }
     if control.shutdown.is_cancelled() {
         return normalize(
@@ -686,7 +810,8 @@ async fn execute(
             binding,
             Err(Error::Ingest(weft_ingest::Error::Closed)),
         )
-        .await;
+        .await
+        .map(LocalRunOutcome::Record);
     }
     // Admission owns its SQL even if cancel, pause, or close arrives while it waits.
     let mut delay = Duration::from_millis(250);
@@ -738,9 +863,13 @@ async fn execute(
                 };
                 match acquired {
                     Ok(guard) => Some(guard),
-                    Err(ScratchWaitError::Cancelled) => return withdraw(ingest, binding).await,
+                    Err(ScratchWaitError::Cancelled) => {
+                        return withdraw(ingest, binding).await.map(LocalRunOutcome::Record);
+                    }
                     Err(ScratchWaitError::Paused) => {
-                        return pause_receipt(ingest, binding, &control.progress).await;
+                        return pause_receipt(ingest, binding, &control.progress)
+                            .await
+                            .map(LocalRunOutcome::Record);
                     }
                     Err(ScratchWaitError::Closed) => {
                         return normalize(
@@ -748,7 +877,8 @@ async fn execute(
                             binding,
                             Err(Error::Ingest(weft_ingest::Error::Closed)),
                         )
-                        .await;
+                        .await
+                        .map(LocalRunOutcome::Record);
                     }
                     Err(ScratchWaitError::ExceedsBudget) => return Err(Error::Capacity),
                     Err(ScratchWaitError::Io(error)) => return Err(Error::Io(Arc::new(error))),
@@ -761,11 +891,13 @@ async fn execute(
         };
         if control.cancel.is_cancelled() {
             drop(scratch_guard);
-            return withdraw(ingest, binding).await;
+            return withdraw(ingest, binding).await.map(LocalRunOutcome::Record);
         }
         if control.pause.is_cancelled() {
             drop(scratch_guard);
-            return pause_receipt(ingest, binding, &control.progress).await;
+            return pause_receipt(ingest, binding, &control.progress)
+                .await
+                .map(LocalRunOutcome::Record);
         }
         if control.shutdown.is_cancelled() {
             drop(scratch_guard);
@@ -774,7 +906,8 @@ async fn execute(
                 binding,
                 Err(Error::Ingest(weft_ingest::Error::Closed)),
             )
-            .await;
+            .await
+            .map(LocalRunOutcome::Record);
         }
         // Scratch and capacity waits can outlive an entitlement. This worker
         // owns the local pre-claim attempt and has not started a provider yet.
@@ -786,9 +919,9 @@ async fn execute(
             drop(scratch_guard);
             if snapshot.state() == JobState::Failed {
                 // Leave the credential failure available for normal settlement.
-                return Ok(snapshot.clone());
+                return Ok(LocalRunOutcome::Record(snapshot.clone()));
             }
-            return withdraw(ingest, binding).await;
+            return withdraw(ingest, binding).await.map(LocalRunOutcome::Record);
         }
         // Resolve the live plugin AFTER scratch admission completes so waiting jobs
         // pick up any plugin respawn that occurred while blocked on headroom.
@@ -814,13 +947,27 @@ async fn execute(
                 drop(plugin);
                 drop(scratch_guard);
                 tokio::select! {
-                    _ = control.shutdown.cancelled() => return normalize(ingest, binding, Err(Error::Ingest(weft_ingest::Error::Closed))).await,
-                    _ = control.cancel.cancelled() => return withdraw(ingest, binding).await,
-                    _ = control.pause.cancelled() => return pause_receipt(ingest, binding, &control.progress).await,
+                    _ = control.shutdown.cancelled() => return normalize(ingest, binding, Err(Error::Ingest(weft_ingest::Error::Closed))).await.map(LocalRunOutcome::Record),
+                    _ = control.cancel.cancelled() => return withdraw(ingest, binding).await.map(LocalRunOutcome::Record),
+                    _ = control.pause.cancelled() => return pause_receipt(ingest, binding, &control.progress).await.map(LocalRunOutcome::Record),
                     _ = wait.wait(calls) => {}
                 }
                 continue;
             }
+        }
+        if let Some(detached) = &control.detached_executor {
+            let outcome = execute_detached(
+                ingest,
+                binding,
+                transfer,
+                plugin,
+                prepared,
+                control,
+                detached.as_ref(),
+            )
+            .await;
+            drop(scratch_guard);
+            return outcome;
         }
         match ingest
             .start_resumable(
@@ -864,7 +1011,9 @@ async fn execute(
                 drop(scratch_guard);
                 if !control.wait_for_capacity || !matches!(&outcome, Err(e) if storage_exhausted(e))
                 {
-                    return normalize(ingest, binding, outcome).await;
+                    return normalize(ingest, binding, outcome)
+                        .await
+                        .map(LocalRunOutcome::Record);
                 }
                 control.progress.requeue_before_claim();
             }
@@ -873,7 +1022,9 @@ async fn execute(
             }
             Err(error) => {
                 drop(scratch_guard);
-                return normalize(ingest, binding, Err(error.into())).await;
+                return normalize(ingest, binding, Err(error.into()))
+                    .await
+                    .map(LocalRunOutcome::Record);
             }
         }
         if let Some(calls) = &prepared.calls {
@@ -883,9 +1034,9 @@ async fn execute(
         // intent and observers, without querying PG while storage remains full.
         loop {
             tokio::select! {
-                _ = control.shutdown.cancelled() => return normalize(ingest, binding, Err(Error::Ingest(weft_ingest::Error::Closed))).await,
-                _ = control.cancel.cancelled() => return withdraw(ingest, binding).await,
-                _ = control.pause.cancelled() => return pause_receipt(ingest, binding, &control.progress).await,
+                _ = control.shutdown.cancelled() => return normalize(ingest, binding, Err(Error::Ingest(weft_ingest::Error::Closed))).await.map(LocalRunOutcome::Record),
+                _ = control.cancel.cancelled() => return withdraw(ingest, binding).await.map(LocalRunOutcome::Record),
+                _ = control.pause.cancelled() => return pause_receipt(ingest, binding, &control.progress).await.map(LocalRunOutcome::Record),
                 _ = tokio::time::sleep(delay) => {}
             }
             delay = (delay * 2).min(Duration::from_secs(4));
@@ -895,6 +1046,222 @@ async fn execute(
                 Err(error) => return Err(error),
             }
         }
+    }
+}
+
+async fn execute_detached(
+    ingest: &IngestRuntime,
+    binding: &Binding,
+    transfer: Option<&weft_ingest::jobs::JobTransfer>,
+    plugin: PluginHandle,
+    prepared: &Arc<Preparation>,
+    control: &Control,
+    detached: &dyn DetachedTransferExecutor,
+) -> Result<LocalRunOutcome> {
+    if control.cancel.is_cancelled() {
+        return withdraw(ingest, binding).await.map(LocalRunOutcome::Record);
+    }
+    if control.pause.is_cancelled() {
+        return pause_receipt(ingest, binding, &control.progress)
+            .await
+            .map(LocalRunOutcome::Record);
+    }
+    if control.shutdown.is_cancelled() {
+        return normalize(
+            ingest,
+            binding,
+            Err(Error::Ingest(weft_ingest::Error::Closed)),
+        )
+        .await
+        .map(LocalRunOutcome::Record);
+    }
+    let worker_id = format!(
+        "detached:{}:{}",
+        binding.request.target_node,
+        uuid::Uuid::now_v7()
+    );
+    let claim = match ingest
+        .jobs()
+        .claim(
+            &binding.request.key,
+            &binding.request.target_node,
+            &worker_id,
+            DETACHED_CLAIM_LEASE_MS,
+        )
+        .await
+    {
+        Ok(claim) => claim,
+        Err(error) => {
+            return normalize(ingest, binding, Err(error.into()))
+                .await
+                .map(LocalRunOutcome::Record);
+        }
+    };
+    control
+        .progress
+        .durable(&JobRecord::Full(Box::new(claim.snapshot().clone())));
+    let proof = claim.lease_proof();
+    let attempt_i64 = match i64::try_from(proof.attempt) {
+        Ok(attempt) => attempt,
+        Err(_) => {
+            let _ = ingest.jobs().pause(&claim).await;
+            return Err(Error::Capacity);
+        }
+    };
+    let attempt = match weft_plugin_host::Attempt::new(
+        binding.request.key.request_id()?,
+        proof.attempt,
+    ) {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            let err = Error::from(error);
+            let cleanup = settle_detached_claim_on_error(ingest, &claim, &err, control).await;
+            return Error::combine(Err(err), cleanup);
+        }
+    };
+    let prep_stop = CancellationToken::new();
+    let cancel_bridge = {
+        let prep_stop = prep_stop.clone();
+        let cancel = control.cancel.clone();
+        let pause = control.pause.clone();
+        let shutdown = control.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = prep_stop.cancelled() => {}
+                _ = cancel.cancelled() => prep_stop.cancel(),
+                _ = pause.cancelled() => prep_stop.cancel(),
+                _ = shutdown.cancelled() => prep_stop.cancel(),
+            }
+        })
+    };
+    let prep_res = prepared.prepare(&attempt, &prep_stop).await;
+    prep_stop.cancel();
+    let _ = cancel_bridge.await;
+
+    if control.cancel.is_cancelled() {
+        return withdraw(ingest, binding).await.map(LocalRunOutcome::Record);
+    }
+    if control.pause.is_cancelled() {
+        let _ = ingest.jobs().pause(&claim).await;
+        return pause_receipt(ingest, binding, &control.progress)
+            .await
+            .map(LocalRunOutcome::Record);
+    }
+    let context_bytes = match prep_res {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let cleanup = settle_detached_claim_on_error(ingest, &claim, &error, control).await;
+            let combined = Error::combine(Err::<JobRecord, _>(error), cleanup);
+            return normalize(ingest, binding, combined)
+                .await
+                .map(LocalRunOutcome::Record);
+        }
+    };
+    let context_json = match String::from_utf8(context_bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            let err = Error::Invalid("prepared job context is not valid UTF-8");
+            let cleanup = settle_detached_claim_on_error(ingest, &claim, &err, control).await;
+            return Error::combine(Err(err), cleanup);
+        }
+    };
+
+    let checkpoint = match &binding.request.incremental {
+        Some(weft_ingest::jobs::IncrementalDiscovery::Checkpoint(checkpoint)) => {
+            Some(checkpoint.clone())
+        }
+        Some(weft_ingest::jobs::IncrementalDiscovery::Backfill { after, .. }) => {
+            Some(after.clone())
+        }
+        Some(weft_ingest::jobs::IncrementalDiscovery::Initial) | None => None,
+    };
+    let expected_bytes = binding
+        .request
+        .expected_root
+        .as_ref()
+        .and_then(|root| root.size)
+        .or_else(|| transfer.and_then(|t| (t.known_bytes > 0).then_some(t.known_bytes)));
+
+    let req = DetachedTransferRequest {
+        namespace: proof.key.namespace,
+        command_id: proof.key.command_id,
+        attempt: attempt_i64,
+        claim_token: proof.token,
+        worker_id,
+        plugin_id: binding.request.plugin_id.clone(),
+        artifact: binding.request.artifact.clone(),
+        executor: binding.executor.clone(),
+        source: binding.request.source.clone(),
+        account_id: prepared.account_id().map(str::to_owned),
+        subscription_item_id: binding
+            .request
+            .incremental
+            .as_ref()
+            .map(|_| binding.source_id.clone()),
+        run_kind: control.run_kind.to_owned(),
+        context_json,
+        checkpoint,
+        expected_bytes,
+    };
+    // Release the local plugin handle borrow before delegating execution so
+    // the detached worker is the sole execution owner.
+    drop(plugin);
+
+    match detached.run_detached(req).await {
+        Ok(DetachedTransferOutcome::HandedOff) => Ok(LocalRunOutcome::HandedOff),
+        Ok(DetachedTransferOutcome::Completed) => {
+            let record = ingest.jobs().query(&binding.request.key).await?;
+            control.progress.durable(&record);
+            Ok(LocalRunOutcome::Record(record))
+        }
+        Err(error) => {
+            let cleanup = if error.is_fenced() {
+                Ok(())
+            } else {
+                settle_detached_claim_on_error(ingest, &claim, &error, control).await
+            };
+            let combined = Error::combine(Err::<JobRecord, _>(error), cleanup);
+            normalize(ingest, binding, combined)
+                .await
+                .map(LocalRunOutcome::Record)
+        }
+    }
+}
+
+async fn settle_detached_claim_on_error(
+    ingest: &IngestRuntime,
+    claim: &weft_ingest::jobs::JobClaim,
+    error: &Error,
+    control: &Control,
+) -> Result<()> {
+    use weft_ingest::jobs::{FailureKind, JobError, JobFailure};
+    let res = if error.is_fenced() {
+        return Ok(());
+    } else if interrupted(error) || control.shutdown.is_cancelled() || control.pause.is_cancelled() {
+        ingest.jobs().pause(claim).await.map(|_| ())
+    } else {
+        let kind = match error {
+            Error::CredentialUnavailable(_) => FailureKind::Authentication,
+            Error::Route(_) => FailureKind::Route,
+            Error::Capacity => FailureKind::Capacity,
+            _ => FailureKind::Provider,
+        };
+        ingest
+            .jobs()
+            .fail(
+                claim,
+                JobFailure {
+                    kind,
+                    operation: "detached_transfer".into(),
+                    detail: error.primary_diagnostic(),
+                },
+            )
+            .await
+            .map(|_| ())
+    };
+    match res {
+        Ok(()) | Err(JobError::LeaseLost | JobError::Fenced) => Ok(()),
+        Err(cleanup) => Err(cleanup.into()),
     }
 }
 

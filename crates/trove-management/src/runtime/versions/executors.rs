@@ -348,9 +348,14 @@ impl Management {
         version: String,
         edit: Edit,
     ) -> Result<ExecutorVersions> {
+        // Acquire the active-generation guard BEFORE spawning so `prepare_handoff()`
+        // and `demote_owner()` deterministically drain every admitted mutation.
+        let gen_guard = self.acquire_owner_generation_guard()?;
+        let work = self.admit_work()?;
         let owner = self.clone();
         tokio::spawn(async move {
-            let _work = owner.admit_work()?;
+            let _work = work;
+            let gen_guard = gen_guard;
             let mut lock = owner.registration_lock.lock().await;
             let catalog = lock.as_mut().ok_or_else(invalid)?;
             catalog.forget_reaped();
@@ -446,12 +451,21 @@ impl Management {
                 } else if !retire && !table.current.values().all(healthy) {
                     return Err(Error::Conflict);
                 }
+                #[cfg(test)]
+                owner
+                    .run_version_commit_hook(VersionCommitHookPoint::BeforeVerify)
+                    .await;
+                gen_guard.verify_before_commit(&owner.store).await?;
                 let path = catalog.path.clone();
                 let next = tokio::task::spawn_blocking(move || {
                     next.write(&path)?;
                     Ok::<_, Error>(next)
                 })
                 .await??;
+                #[cfg(test)]
+                owner
+                    .run_version_commit_hook(VersionCommitHookPoint::AfterWrite)
+                    .await;
                 if let Some(staged) = staged.take() {
                     staged.install(&mut table).await;
                 }

@@ -248,9 +248,7 @@ impl Management {
 
     /// Lazily open or return the host's local `<data_root>/enrichment.sqlite` handle.
     pub async fn enrichment_store(&self) -> Result<EnrichmentStore> {
-        if self.stop.is_cancelled() {
-            return Err(Error::Closed);
-        }
+        let _open_guard = self.acquire_owner_generation_guard()?;
         // Standby and fenced hosts must never open or mutate `enrichment.sqlite`.
         self.store.verify_sidecar_writable().await?;
         if let Some(preset) = self
@@ -260,7 +258,7 @@ impl Management {
             .expect("enrichment preset store")
             .clone()
         {
-            return Ok(preset.with_management_fence(&self.store));
+            return Ok(preset.with_management_owner(&self.store, self.owner_gate.clone()));
         }
         let mut slot = self.enrichment.store_slot.lock().await;
         if let Some(existing) = slot.as_ref() {
@@ -273,7 +271,7 @@ impl Management {
             .expect("enrichment preset store")
             .clone()
         {
-            return Ok(preset.with_management_fence(&self.store));
+            return Ok(preset.with_management_owner(&self.store, self.owner_gate.clone()));
         }
         let root = self
             .enrichment
@@ -290,22 +288,24 @@ impl Management {
             .ok_or(Error::Invalid("enrichment data_root is not configured"))?;
         let opened = EnrichmentStore::open_in_data_root(&root)
             .await?
-            .with_management_fence(&self.store);
+            .with_management_owner(&self.store, self.owner_gate.clone());
         *slot = Some(opened.clone());
         Ok(opened)
     }
 
-    pub(crate) async fn close_enrichment(&self) {
-        {
-            let registry = self
-                .enrichment
-                .run_registry
-                .lock()
-                .expect("enrichment run registry");
-            for token in registry.active_runs.values() {
-                token.cancel();
-            }
+    pub(crate) fn cancel_enrichment_runs(&self) {
+        let registry = self
+            .enrichment
+            .run_registry
+            .lock()
+            .expect("enrichment run registry");
+        for token in registry.active_runs.values() {
+            token.cancel();
         }
+    }
+
+    pub(crate) async fn close_enrichment(&self) {
+        self.cancel_enrichment_runs();
         let opened = self.enrichment.store_slot.lock().await.take();
         if let Some(store) = opened
             && let Err(error) = store.close().await
@@ -368,7 +368,11 @@ impl Management {
         ))
     }
 
-    fn acquire_run_token(&self, run_id: &str) -> Result<(CancellationToken, ActiveRunGuard)> {
+    fn acquire_run_token(
+        &self,
+        run_id: &str,
+        gen_guard: &super::lifecycle::OwnerGenerationGuard,
+    ) -> Result<(CancellationToken, ActiveRunGuard)> {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -385,7 +389,7 @@ impl Management {
         if registry.active_runs.contains_key(run_id) {
             return Err(Error::Conflict);
         }
-        let token = self.stop.child_token();
+        let token = gen_guard.cancel_token().child_token();
         registry
             .active_runs
             .insert(run_id.to_owned(), token.clone());
@@ -1005,6 +1009,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichScanRequest,
     ) -> Result<EnrichScanResponse> {
+        let gen_guard = self.acquire_owner_generation_guard()?;
         let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::text(&request.workspace_id, 256)?;
@@ -1048,7 +1053,7 @@ impl Management {
         };
 
         let (store, token, _guard, run_id) = if let Some(resume_id) = request.resume_run_id {
-            let (tok, guard) = self.acquire_run_token(&resume_id)?;
+            let (tok, guard) = self.acquire_run_token(&resume_id, &gen_guard)?;
             let store = self.enrichment_store().await?;
             let existing = store.require_run(&resume_id).await?;
             if existing.library_id != request.workspace_id {
@@ -1078,7 +1083,7 @@ impl Management {
                     &options_json,
                 )
                 .await?;
-            let (tok, guard) = self.acquire_run_token(&created.run_id)?;
+            let (tok, guard) = self.acquire_run_token(&created.run_id, &gen_guard)?;
             (store, tok, guard, created.run_id)
         };
         scan_request.resume_run_id = Some(run_id);
@@ -1100,6 +1105,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichFetchRequest,
     ) -> Result<EnrichFetchResponse> {
+        let gen_guard = self.acquire_owner_generation_guard()?;
         let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::uuid(&request.run_id)?;
@@ -1130,7 +1136,7 @@ impl Management {
 
         // Register the run's CancellationToken BEFORE any async work (including
         // store/account lookup) so `EnrichCancel` can always observe and abort it.
-        let (token, _guard) = self.acquire_run_token(&request.run_id)?;
+        let (token, _guard) = self.acquire_run_token(&request.run_id, &gen_guard)?;
         let store = self.enrichment_store().await?;
         let run = store.require_run(&request.run_id).await?;
         require_scope(scope, &run.library_id)?;
@@ -1187,12 +1193,13 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichPreviewRequest,
     ) -> Result<EnrichPreviewResponse> {
+        let gen_guard = self.acquire_owner_generation_guard()?;
         let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::uuid(&request.run_id)?;
         let accept_threshold = parse_accept_threshold(request.accept_threshold)?;
 
-        let (token, _guard) = self.acquire_run_token(&request.run_id)?;
+        let (token, _guard) = self.acquire_run_token(&request.run_id, &gen_guard)?;
         let store = self.enrichment_store().await?;
         let run = store.require_run(&request.run_id).await?;
         require_scope(scope, &run.library_id)?;
@@ -1235,6 +1242,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichResolveDecisionRequest,
     ) -> Result<EnrichResolveDecisionResponse> {
+        let gen_guard = self.acquire_owner_generation_guard()?;
         let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::uuid(&request.run_id)?;
@@ -1256,7 +1264,7 @@ impl Management {
             }
         };
 
-        let (token, _guard) = self.acquire_run_token(&request.run_id)?;
+        let (token, _guard) = self.acquire_run_token(&request.run_id, &gen_guard)?;
         let store = self.enrichment_store().await?;
         let run = store.require_run(&request.run_id).await?;
         require_scope(scope, &run.library_id)?;
@@ -1289,6 +1297,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichApplyRequest,
     ) -> Result<EnrichApplyResponse> {
+        let gen_guard = self.acquire_owner_generation_guard()?;
         let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::uuid(&request.run_id)?;
@@ -1315,7 +1324,7 @@ impl Management {
         }
 
         // Acquire per-run exclusivity token BEFORE any async work.
-        let (token, _guard) = self.acquire_run_token(&request.run_id)?;
+        let (token, _guard) = self.acquire_run_token(&request.run_id, &gen_guard)?;
         let store = self.enrichment_store().await?;
         let run = store.require_run(&request.run_id).await?;
         require_scope(scope, &run.library_id)?;
@@ -1412,6 +1421,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichStatusRequest,
     ) -> Result<EnrichStatusResponse> {
+        let _gen_guard = self.acquire_owner_generation_guard()?;
         store::known_fields(&request)?;
         store::uuid(&request.run_id)?;
         let store = self.enrichment_store().await?;
@@ -1427,6 +1437,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichCancelRequest,
     ) -> Result<EnrichCancelResponse> {
+        let _gen_guard = self.acquire_owner_generation_guard()?;
         store::known_fields(&request)?;
         store::uuid(&request.run_id)?;
         let store = self.enrichment_store().await?;

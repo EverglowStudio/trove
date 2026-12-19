@@ -285,6 +285,7 @@ async fn dispatch(
             Some(execution::DispatchedJob {
                 previous,
                 scratch: None,
+                run_kind: Some("file"),
             }),
         )
         .await

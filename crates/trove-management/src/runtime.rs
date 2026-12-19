@@ -7,6 +7,9 @@ mod controls;
 mod dispatch;
 mod drain;
 pub use drain::DrainStatus;
+pub use execution::{DetachedTransferExecutor, DetachedTransferOutcome, DetachedTransferRequest};
+pub(crate) mod lifecycle;
+pub use lifecycle::OwnerLifecycle;
 pub use scheduler::{AdoptedAccountGuard, AdoptedRunKind};
 pub use versions::StartupTimings;
 pub(crate) mod enrichment;
@@ -56,10 +59,15 @@ pub struct Execution {
     cancel: CancellationToken,
     pause: CancellationToken,
     progress: progress::ProgressState,
+    handed_off: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Execution {
     pub async fn wait(&self) -> std::result::Result<Job, Failure> {
         self.done.wait().await
+    }
+
+    pub(crate) fn is_handed_off(&self) -> bool {
+        self.handed_off.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 pub(crate) struct Admission {
@@ -327,7 +335,23 @@ pub struct Management {
     processing: Arc<processing::ProcessingQueue>,
     dispatcher: Mutex<Option<tokio::sync::mpsc::Sender<dispatch::Command>>>,
     pub(crate) active_loops: Mutex<ActiveLoops>,
+    pub(crate) last_scheduler_workspace: Mutex<Option<String>>,
     lifecycle_lock: tokio::sync::Mutex<()>,
+    pub(crate) owner_gate: lifecycle::OwnerGenerationGate,
+    detached_transfer_executor:
+        std::sync::RwLock<Option<Arc<dyn execution::DetachedTransferExecutor>>>,
+    #[cfg(test)]
+    pub(crate) version_commit_hook: Mutex<
+        Option<
+            Arc<
+                dyn Fn(versions::VersionCommitHookPoint) -> futures::future::BoxFuture<'static, ()>
+                    + Send
+                    + Sync,
+            >,
+        >,
+    >,
+    #[cfg(test)]
+    prepare_handoff_fail_once: Mutex<Option<Error>>,
     residency: versions::Residency,
     discovery_queries: TaskTracker,
     pub(crate) maintenance_execution: Mutex<crate::maintenance::Execution>,
@@ -403,8 +427,88 @@ impl Management {
             .unwrap_or_default()
     }
 
+    pub fn owner_lifecycle(&self) -> OwnerLifecycle {
+        self.owner_gate.lifecycle()
+    }
+
+    /// Return the cancellation token for the current active ownership epoch.
+    /// Cancelled immediately when `prepare_handoff`, `demote_owner`, or `close`
+    /// begins. Returns an already-cancelled token when not active.
+    pub fn owner_epoch_token(&self) -> CancellationToken {
+        self.current_active_token()
+    }
+
+    /// Install a host-owned [`DetachedTransferExecutor`] so local resumable
+    /// jobs submitted or scheduled through `Management` delegate transfer
+    /// execution to detached transfer workers while keeping admission, account
+    /// lanes, `ProviderCalls`, credentials, route acquisition, and `weft_ingest`
+    /// job claims intact.
+    pub fn set_detached_transfer_executor(
+        &self,
+        executor: Arc<dyn execution::DetachedTransferExecutor>,
+    ) {
+        *self
+            .detached_transfer_executor
+            .write()
+            .expect("detached transfer executor") = Some(executor);
+    }
+
+    pub(crate) fn detached_transfer_executor(
+        &self,
+    ) -> Option<Arc<dyn execution::DetachedTransferExecutor>> {
+        self.detached_transfer_executor
+            .read()
+            .expect("detached transfer executor")
+            .clone()
+    }
+
+    pub(crate) fn acquire_owner_generation_guard(&self) -> Result<lifecycle::OwnerGenerationGuard> {
+        if self.stop.is_cancelled() || self.admission.lock().expect("management admission").closed {
+            return Err(Error::Closed);
+        }
+        self.owner_gate.acquire(&self.store.writer_fence)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_version_commit_hook(
+        &self,
+        hook: Option<
+            Arc<
+                dyn Fn(versions::VersionCommitHookPoint) -> futures::future::BoxFuture<'static, ()>
+                    + Send
+                    + Sync,
+            >,
+        >,
+    ) {
+        *self
+            .version_commit_hook
+            .lock()
+            .expect("version commit hook") = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_version_commit_hook(&self, point: versions::VersionCommitHookPoint) {
+        let hook = self
+            .version_commit_hook
+            .lock()
+            .expect("version commit hook")
+            .clone();
+        if let Some(hook) = hook {
+            hook(point).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_prepare_handoff_failure_for_test(&self, error: Error) {
+        *self
+            .prepare_handoff_fail_once
+            .lock()
+            .expect("prepare_handoff test hook") = Some(error);
+    }
+
     pub(crate) fn is_owner_active(&self) -> bool {
         !self.stop.is_cancelled()
+            && matches!(self.owner_gate.lifecycle(), OwnerLifecycle::Active { .. })
             && self
                 .active_token
                 .lock()
@@ -610,12 +714,29 @@ impl Management {
         if let Some(routes) = routes {
             let _ = routes_cell.set(routes);
         }
+        let (owner_gate, initial_epoch_stop) = if standby {
+            (lifecycle::OwnerGenerationGate::new_standby(), None)
+        } else {
+            let initial_epoch = match store.writer_fence() {
+                weft_storage::WriterFence::Active { epoch, .. } => u64::try_from(epoch).unwrap_or(0),
+                weft_storage::WriterFence::Unfenced | weft_storage::WriterFence::ReadOnly => 0,
+            };
+            let (gate, cancel) = lifecycle::OwnerGenerationGate::new_active(initial_epoch, &stop);
+            (gate, Some(cancel))
+        };
         let this = Arc::new(Self {
             store,
             self_weak: std::sync::OnceLock::new(),
             dispatcher: Mutex::new(None),
             active_loops: Mutex::new(ActiveLoops::default()),
+            last_scheduler_workspace: Mutex::new(None),
             lifecycle_lock: tokio::sync::Mutex::new(()),
+            owner_gate,
+            detached_transfer_executor: std::sync::RwLock::new(None),
+            #[cfg(test)]
+            version_commit_hook: Mutex::new(None),
+            #[cfg(test)]
+            prepare_handoff_fail_once: Mutex::new(None),
             residency: Default::default(),
             discovery_queries: TaskTracker::new(),
             maintenance_execution: Default::default(),
@@ -656,8 +777,7 @@ impl Management {
         });
         let _ = this.self_weak.set(Arc::downgrade(&this));
         this.residency.attach(&this);
-        if !standby {
-            let epoch_stop = this.stop.child_token();
+        if let Some(epoch_stop) = initial_epoch_stop {
             *this.active_token.lock().expect("management active token") = Some(epoch_stop.clone());
             this.start_dispatcher_loop(&epoch_stop);
             let mut loops = this.active_loops.lock().expect("management active loops");
@@ -724,100 +844,24 @@ impl Management {
         all_joined
     }
 
-    /// Reversible rolling-handoff preparation on the outgoing active owner:
-    /// pauses new admission without sealing `process_stop`, stops all 5
-    /// `ActiveLoops`, waits (up to `timeout_ms`) for short atomic critical
-    /// sections (external `dispatch_fenced`, in-flight billing cancels,
-    /// maintenance turn completion) WITHOUT waiting for detached transfers,
-    /// flushes pending provider holds, and closes open non-detached provider windows.
-    pub async fn prepare_handoff(&self, timeout_ms: u64) -> Result<HandoffQuiesceSummary> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
+    fn restore_active_owner_loops(&self, epoch: u64, workspace_id: Option<&str>) -> Result<()> {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let owner = self.self_weak().upgrade().ok_or(Error::Closed)?;
         {
-            let mut admission = self.admission.lock().expect("management admission");
+            let admission = self.admission.lock().expect("management admission");
             if admission.closed {
                 return Err(Error::Closed);
             }
-            admission.paused = true;
         }
-        let loops_stopped = self.stop_active_loops(Some(deadline)).await;
-
-        let mut active_external;
-        let mut active_billing;
-        let mut active_detached_transfers;
-        let mut maintenance_busy;
-        loop {
-            let counts = self.store.drain_counts_detailed().await?;
-            let in_memory_external = self
-                .admission
-                .lock()
-                .expect("management admission")
-                .external
-                .running() as u64;
-            let adopted_count = self
-                .store
-                .adopted_commands
-                .lock()
-                .expect("adopted commands")
-                .len() as u64;
-            active_external = in_memory_external.max(counts.external_dispatch_fenced);
-            active_billing = counts.billing_cancel_fenced;
-            active_detached_transfers = adopted_count.max(counts.running_ingest_jobs);
-            maintenance_busy = self
-                .maintenance_execution
-                .lock()
-                .expect("maintenance execution")
-                .is_busy();
-            if active_external == 0 && active_billing == 0 && !maintenance_busy {
-                break;
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let step = (deadline - now).min(Duration::from_millis(10));
-            tokio::time::sleep(step).await;
-        }
-
-        // Always flush pending hold writes and close open non-detached provider
-        // windows during handoff preparation, even when the critical-section
-        // wait loop reached `timeout_ms` due to remaining external/billing RPCs.
-        let holds_drained = match self.store.drain_provider_calls_for_handoff().await {
-            Ok(()) => true,
-            Err(error) if error.is_fenced() => true,
-            Err(error) => return Err(error),
-        };
-
-        Ok(HandoffQuiesceSummary {
-            active_detached_transfers,
-            active_external,
-            active_billing,
-            drained_cleanly: loops_stopped
-                && active_external == 0
-                && active_billing == 0
-                && !maintenance_busy
-                && holds_drained,
-        })
-    }
-
-    /// Reopen admission and restart all 5 `ActiveLoops` if a rolling handoff
-    /// is aborted before the candidate host promotes the writer epoch.
-    pub async fn resume_from_handoff(&self, workspace_id: &str) -> Result<()> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        if self.stop.is_cancelled() {
-            return Err(Error::Closed);
-        }
-        self.store.verify_sidecar_writable().await?;
-        self.store.hydrate_active_holds().await?;
-        let owner = self.self_weak().upgrade().ok_or(Error::Closed)?;
-        let epoch_stop = self.stop.child_token();
+        let (_prior, epoch_stop) = self.owner_gate.activate(epoch, &self.stop);
         *self.active_token.lock().expect("management active token") = Some(epoch_stop.clone());
         {
             let mut admission = self.admission.lock().expect("management admission");
             if admission.closed {
+                let _ = self.owner_gate.transition_to_demoted();
+                epoch_stop.cancel();
                 return Err(Error::Closed);
             }
             admission.paused = false;
@@ -831,10 +875,197 @@ impl Management {
                 loops.residency = Some(self.residency.spawn_loop(self, epoch_stop.clone()));
             }
         }
-        owner.start_scheduler(workspace_id);
+        if let Some(workspace_id) = workspace_id {
+            owner.start_scheduler(workspace_id);
+        }
         self.store.schedule_changed.notify_one();
         self.store.inventory_wake.notify_one();
         Ok(())
+    }
+
+    /// Reversible rolling-handoff preparation on the outgoing active owner:
+    /// transitions lifecycle to `PreparingHandoff`, pauses new admission without
+    /// sealing `process_stop`, stops all 5 `ActiveLoops`, drains all outstanding
+    /// `OwnerGenerationGuard`s (in-flight `plugin-versions.json` commits and
+    /// `enrichment.sqlite` writes/workers) and closes `enrichment.sqlite`, waits
+    /// (up to `timeout_ms`) for short atomic critical sections (external
+    /// `dispatch_fenced`, in-flight billing cancels, maintenance turn completion)
+    /// WITHOUT waiting for detached transfers, flushes pending provider holds,
+    /// and closes open non-detached provider windows.
+    ///
+    /// If any fallible step after pausing admission/stopping loops fails with a
+    /// non-fenced error, automatically unwinds back to `OwnerLifecycle::Active`
+    /// with admission reopened and all background loops restarted so the host is
+    /// never stranded.
+    pub async fn prepare_handoff(&self, timeout_ms: u64) -> Result<HandoffQuiesceSummary> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        {
+            let admission = self.admission.lock().expect("management admission");
+            if admission.closed {
+                return Err(Error::Closed);
+            }
+        }
+        let saved_workspace = self
+            .active_loops
+            .lock()
+            .expect("management active loops")
+            .scheduler
+            .as_ref()
+            .map(|(workspace, _)| workspace.clone())
+            .or_else(|| {
+                self.last_scheduler_workspace
+                    .lock()
+                    .expect("management last scheduler workspace")
+                    .clone()
+            });
+        let (epoch, draining_gen) = self.owner_gate.begin_preparing_handoff()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        {
+            let mut admission = self.admission.lock().expect("management admission");
+            if admission.closed {
+                let _ = self.owner_gate.transition_to_demoted();
+                return Err(Error::Closed);
+            }
+            admission.paused = true;
+        }
+        self.cancel_enrichment_runs();
+        let loops_stopped = self.stop_active_loops(Some(deadline)).await;
+        // Drain every in-flight generation-scoped sidecar/version mutation
+        // (`plugin-versions.json` commits and `enrichment.sqlite` writes/workers)
+        // BEFORE closing `enrichment.sqlite` or returning to release `host.lock`.
+        if let Some(generation) = draining_gen {
+            generation.drain().await;
+        }
+        self.close_enrichment().await;
+
+        let step_result: Result<HandoffQuiesceSummary> = async {
+            #[cfg(test)]
+            if let Some(err) = self
+                .prepare_handoff_fail_once
+                .lock()
+                .expect("prepare_handoff test hook")
+                .take()
+            {
+                return Err(err);
+            }
+
+            let mut active_external;
+            let mut active_billing;
+            let mut active_detached_transfers;
+            let mut maintenance_busy;
+            loop {
+                let counts = self.store.drain_counts_detailed().await?;
+                let in_memory_external = self
+                    .admission
+                    .lock()
+                    .expect("management admission")
+                    .external
+                    .running() as u64;
+                let adopted_count = self
+                    .store
+                    .adopted_commands
+                    .lock()
+                    .expect("adopted commands")
+                    .len() as u64;
+                active_external = in_memory_external.max(counts.external_dispatch_fenced);
+                active_billing = counts.billing_cancel_fenced;
+                active_detached_transfers = adopted_count.max(counts.running_ingest_jobs);
+                maintenance_busy = self
+                    .maintenance_execution
+                    .lock()
+                    .expect("maintenance execution")
+                    .is_busy();
+                if active_external == 0 && active_billing == 0 && !maintenance_busy {
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let step = (deadline - now).min(Duration::from_millis(10));
+                tokio::time::sleep(step).await;
+            }
+
+            // Always flush pending hold writes and close open non-detached provider
+            // windows during handoff preparation, even when the critical-section
+            // wait loop reached `timeout_ms` due to remaining external/billing RPCs.
+            let holds_drained = match self.store.drain_provider_calls_for_handoff().await {
+                Ok(()) => true,
+                Err(error) if error.is_fenced() => true,
+                Err(error) => return Err(error),
+            };
+
+            Ok(HandoffQuiesceSummary {
+                active_detached_transfers,
+                active_external,
+                active_billing,
+                drained_cleanly: loops_stopped
+                    && active_external == 0
+                    && active_billing == 0
+                    && !maintenance_busy
+                    && holds_drained,
+            })
+        }
+        .await;
+
+        match step_result {
+            Ok(summary) => Ok(summary),
+            Err(err) => {
+                if err.is_fenced() {
+                    let _ = self.owner_gate.transition_to_demoted();
+                } else {
+                    let _ = self.restore_active_owner_loops(epoch, saved_workspace.as_deref());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Reopen admission and restart all 5 `ActiveLoops` if a rolling handoff
+    /// is aborted before the candidate host promotes the writer epoch.
+    pub async fn resume_from_handoff(&self, workspace_id: &str) -> Result<()> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let current_lifecycle = self.owner_gate.lifecycle();
+        if matches!(current_lifecycle, OwnerLifecycle::Standby) {
+            return Err(Error::Fenced);
+        }
+        self.store.verify_sidecar_writable().await?;
+        let epoch = match self.store.writer_fence() {
+            weft_storage::WriterFence::Active { epoch, .. } => {
+                u64::try_from(epoch).map_err(|_| Error::Invalid("writer epoch"))?
+            }
+            weft_storage::WriterFence::Unfenced => match current_lifecycle {
+                OwnerLifecycle::Active { epoch } | OwnerLifecycle::PreparingHandoff { epoch } => {
+                    epoch
+                }
+                OwnerLifecycle::Demoted | OwnerLifecycle::Standby => 0,
+            },
+            weft_storage::WriterFence::ReadOnly => return Err(Error::Fenced),
+        };
+        self.store.hydrate_active_holds().await?;
+        if matches!(current_lifecycle, OwnerLifecycle::Active { epoch: active } if active == epoch)
+            && self.is_owner_active()
+            && !self.admission.lock().expect("management admission").paused
+        {
+            if let Some(owner) = self.self_weak().upgrade() {
+                owner.start_scheduler(workspace_id);
+            }
+            self.store.schedule_changed.notify_one();
+            self.store.inventory_wake.notify_one();
+            return Ok(());
+        }
+        let prior = self.owner_gate.transition_to_demoted();
+        let _ = self.stop_active_loops(None).await;
+        if let Some(generation) = prior {
+            generation.drain().await;
+        }
+        self.restore_active_owner_loops(epoch, Some(workspace_id))
     }
 
     /// Promote a standby or demoted `Management` instance to active ownership
@@ -862,7 +1093,12 @@ impl Management {
         }
         self.store.verify_sidecar_writable().await?;
 
+        let prior_gen = self.owner_gate.transition_to_demoted();
+        self.cancel_enrichment_runs();
         let _ = self.stop_active_loops(None).await;
+        if let Some(generation) = prior_gen {
+            generation.drain().await;
+        }
 
         // Clear stale in-memory caches and hydrate persisted SQL provider holds
         // so 429 / Retry-After deadlines from previous generations stay enforced.
@@ -876,11 +1112,13 @@ impl Management {
         self.reconcile_route_attempts().await?;
 
         let owner = self.self_weak().upgrade().ok_or(Error::Closed)?;
-        let epoch_stop = self.stop.child_token();
+        let (_prior, epoch_stop) = self.owner_gate.activate(epoch, &self.stop);
         *self.active_token.lock().expect("management active token") = Some(epoch_stop.clone());
         {
             let mut admission = self.admission.lock().expect("management admission");
             if admission.closed {
+                let _ = self.owner_gate.transition_to_demoted();
+                epoch_stop.cancel();
                 return Err(Error::Closed);
             }
             admission.paused = false;
@@ -903,14 +1141,24 @@ impl Management {
             .lock()
             .expect("placement recovery")
             .is_some();
-        let restored_bindings = if !plugin_ids.is_empty() {
+        let restored_bindings = match if !plugin_ids.is_empty() {
             self.dispatch_restored(dispatch::Recovery::Restored(plugin_ids))
-                .await?
+                .await
         } else if has_placement_recovery {
-            self.dispatch_restored(dispatch::Recovery::Placement)
-                .await?
+            self.dispatch_restored(dispatch::Recovery::Placement).await
         } else {
-            0
+            Ok(0)
+        } {
+            Ok(count) => count,
+            Err(err) => {
+                self.admission.lock().expect("management admission").paused = true;
+                let failed_gen = self.owner_gate.transition_to_demoted();
+                let _ = self.stop_active_loops(None).await;
+                if let Some(generation) = failed_gen {
+                    generation.drain().await;
+                }
+                return Err(err);
+            }
         };
         let binding_recover_ms = recover_started.elapsed().as_millis() as u64;
 
@@ -925,7 +1173,15 @@ impl Management {
         owner.start_scheduler(workspace_id);
         self.store.schedule_changed.notify_one();
         self.store.inventory_wake.notify_one();
-        self.store.notify_storage_changed().await?;
+        if let Err(err) = self.store.notify_storage_changed().await {
+            self.admission.lock().expect("management admission").paused = true;
+            let failed_gen = self.owner_gate.transition_to_demoted();
+            let _ = self.stop_active_loops(None).await;
+            if let Some(generation) = failed_gen {
+                generation.drain().await;
+            }
+            return Err(err);
+        }
 
         let ready_ms = activation_started.elapsed().as_millis() as u64;
         let artifact_verify_ms = {
@@ -959,17 +1215,24 @@ impl Management {
         })
     }
 
-    /// Demote an active owner back to read-only standby: cancels `active_token`,
-    /// awaits all 5 `ActiveLoops` to full quiescence, switches `ManagementStore`
-    /// to `WriterFence::ReadOnly`, and pauses admission without cancelling
-    /// `process_stop` or setting irreversible `admission.closed = true`.
+    /// Demote an active owner back to read-only standby: transitions lifecycle
+    /// to `Demoted`, cancels `active_token`, awaits all 5 `ActiveLoops` and all
+    /// outstanding `OwnerGenerationGuard`s (version commits & enrichment
+    /// writes/workers) to full quiescence, closes `enrichment.sqlite`, switches
+    /// `ManagementStore` to `WriterFence::ReadOnly`, and pauses admission without
+    /// cancelling `process_stop` or setting irreversible `admission.closed = true`.
     pub async fn demote_owner(&self) -> Result<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         {
             let mut admission = self.admission.lock().expect("management admission");
             admission.paused = true;
         }
+        let draining_gen = self.owner_gate.transition_to_demoted();
+        self.cancel_enrichment_runs();
         let _ = self.stop_active_loops(None).await;
+        if let Some(generation) = draining_gen {
+            generation.drain().await;
+        }
         self.close_enrichment().await;
         self.store.clear_adopted_state();
         self.store
@@ -2332,12 +2595,17 @@ impl Management {
                 monitors,
             )
         };
+        let draining_gen = self.owner_gate.transition_to_demoted();
+        self.cancel_enrichment_runs();
         for monitor in delegated_monitors {
             let _ = monitor.await;
         }
         // Accepted integration workers first drain their original Action/weft-ingest
         // work and routes. Product ownership closes shared services afterwards.
         let _ = self.stop_active_loops(None).await;
+        if let Some(generation) = draining_gen {
+            generation.drain().await;
+        }
         self.discovery_queries.close();
         self.discovery_queries.wait().await;
         self.close_external().await;

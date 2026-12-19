@@ -397,6 +397,10 @@ impl Management {
         if loops.scheduler.is_some() || self.is_epoch_stopped() {
             return;
         }
+        *self
+            .last_scheduler_workspace
+            .lock()
+            .expect("management last scheduler workspace") = Some(workspace_id.to_owned());
         let workspace = workspace_id.to_owned();
         let manager = Arc::downgrade(self);
         let stop = self.current_active_token();
@@ -1674,12 +1678,23 @@ impl Management {
                         .await;
                 }
                 let previous = self.ingest.jobs().query_with_transfer(&key).await?;
+                let run_kind = match account_guard.as_ref().map(|guard| guard.kind) {
+                    Some(RunKind::Ordinary) => "ordinary",
+                    Some(RunKind::History) => "history",
+                    Some(RunKind::Exclusive | RunKind::ReserveAutoCancelPull) => "exclusive",
+                    None if automatic_history => "history",
+                    None => "ordinary",
+                };
                 let execution = match self
                     .start_file(
                         start,
                         None,
                         Some(binding),
-                        Some(execution::DispatchedJob { previous, scratch }),
+                        Some(execution::DispatchedJob {
+                            previous,
+                            scratch,
+                            run_kind: Some(run_kind),
+                        }),
                     )
                     .await
                 {
@@ -1722,6 +1737,17 @@ impl Management {
                         &job.request,
                     )
                     .await;
+                if execution.is_handed_off() {
+                    if let Some(guard) = account_guard.as_mut() {
+                        guard.suppress_wake();
+                    }
+                    self.admission
+                        .lock()
+                        .expect("management admission")
+                        .executions
+                        .remove(&run.command_id);
+                    return Ok(CheckOutcome::Pending);
+                }
                 settlement_started = Some(Instant::now());
                 if let Err(e) = result {
                     if e.cause.is_fenced() {

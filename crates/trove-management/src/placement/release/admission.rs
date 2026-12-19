@@ -60,6 +60,7 @@ impl Management {
             cancel,
             pause: CancellationToken::new(),
             progress,
+            handed_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         admission
             .executions

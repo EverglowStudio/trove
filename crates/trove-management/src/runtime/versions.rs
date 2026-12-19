@@ -23,6 +23,13 @@ use weft_plugin_host::ProcessReservation;
 pub type PluginInput = (Registration, Option<Declaration>);
 type Key = (String, String);
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VersionCommitHookPoint {
+    BeforeVerify,
+    AfterWrite,
+}
+
 /// Disaggregated cold-start and activation phase timings emitted by plugin
 /// restoration and owner activation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,9 +487,14 @@ impl Management {
 
     async fn change_version(self: &Arc<Self>, k: Key, change: Change) -> Result<PluginVersions> {
         // The caller may lose its response. The host must finish commit or cleanup.
+        // Acquire the active-generation guard BEFORE spawning so `prepare_handoff()`
+        // and `demote_owner()` deterministically drain every admitted mutation.
+        let gen_guard = self.acquire_owner_generation_guard()?;
+        let work = self.admit_work()?;
         let owner = self.clone();
         tokio::spawn(async move {
-            let _work = owner.admit_work()?;
+            let _work = work;
+            let gen_guard = gen_guard;
             let mut guard = owner.registration_lock.lock().await;
             let catalog = guard.as_mut().ok_or_else(invalid)?;
             if owner.stop.is_cancelled() {
@@ -575,7 +587,15 @@ impl Management {
                         .await?;
                 }
                 owner
-                    .commit_version(catalog, next, &k, &mut candidate, retire, &mut staged)
+                    .commit_version(
+                        catalog,
+                        next,
+                        &k,
+                        &mut candidate,
+                        retire,
+                        &mut staged,
+                        &gen_guard,
+                    )
                     .await
             }
             .await;
@@ -612,6 +632,7 @@ impl Management {
         .await?
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_version(
         &self,
         catalog: &mut Catalog,
@@ -620,6 +641,7 @@ impl Management {
         candidate: &mut Option<RegisteredPlugin>,
         retire: bool,
         staged: &mut Option<executors::Staged>,
+        gen_guard: &super::lifecycle::OwnerGenerationGuard,
     ) -> Result<bool> {
         // Admission holds a read guard through binding commit, or the subscription
         // gate through selection and creation of a frozen subscription attempt.
@@ -672,12 +694,19 @@ impl Management {
                 ));
             }
         }
+        #[cfg(test)]
+        self.run_version_commit_hook(VersionCommitHookPoint::BeforeVerify)
+            .await;
+        gen_guard.verify_before_commit(&self.store).await?;
         let path = catalog.path.clone();
         let next = tokio::task::spawn_blocking(move || {
             next.write(&path)?;
             Ok::<_, Error>(next)
         })
         .await??;
+        #[cfg(test)]
+        self.run_version_commit_hook(VersionCommitHookPoint::AfterWrite)
+            .await;
         // The atomic rename is the commit point. Publish the same selection
         // before releasing the registry, including on a directory sync error.
         let prior = table.retained.remove(k);

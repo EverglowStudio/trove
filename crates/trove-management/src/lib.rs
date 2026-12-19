@@ -93,9 +93,10 @@ pub use runtime::versions::{
 };
 #[cfg(unix)]
 pub use runtime::{
-    ActivationReport, AdoptedAccountGuard, AdoptedRunKind, CaptureWritebackPage, DrainStatus,
-    Execution, HandoffQuiesceSummary, JobProgressStream, Management, PluginCacheSnapshot,
-    PluginHealth, PluginObserver, provider_views_from_plugins,
+    ActivationReport, AdoptedAccountGuard, AdoptedRunKind, CaptureWritebackPage,
+    DetachedTransferExecutor, DetachedTransferOutcome, DetachedTransferRequest, DrainStatus,
+    Execution, HandoffQuiesceSummary, JobProgressStream, Management, OwnerLifecycle,
+    PluginCacheSnapshot, PluginHealth, PluginObserver, provider_views_from_plugins,
 };
 #[cfg(unix)]
 pub use store::ManagementStore;
