@@ -142,7 +142,10 @@ final class SubscriptionsViewController: UIViewController {
     // MARK: - Public Testable Entry Points
 
     func openAddSubscriptionSheet(for providerId: String) -> SubscriptionEditorSheetViewController? {
-        guard let group = groupsById[providerId], group.canAddSubscription else { return nil }
+        guard activeViewConfiguration.showAddAction,
+              let group = groupsById[providerId],
+              group.canAddSubscription
+        else { return nil }
         let sheet = SubscriptionEditorSheetViewController(
             host: host,
             group: group,
@@ -155,7 +158,8 @@ final class SubscriptionsViewController: UIViewController {
     }
 
     func openEditSubscriptionSheet(for providerId: String, subscriptionId: String) -> SubscriptionEditorSheetViewController? {
-        guard let group = groupsById[providerId],
+        guard activeViewConfiguration.showEditAction,
+              let group = groupsById[providerId],
               let row = group.entries.first(where: { $0.subscriptionId == subscriptionId })
         else { return nil }
         let sheet = SubscriptionEditorSheetViewController(
@@ -170,7 +174,10 @@ final class SubscriptionsViewController: UIViewController {
     }
 
     func openPaidSyncModal(for providerId: String) -> PaidSyncModalViewController? {
-        guard let group = groupsById[providerId], group.supportsPaidSync else { return nil }
+        guard activeViewConfiguration.showSyncPaidAction,
+              let group = groupsById[providerId],
+              group.supportsPaidSync
+        else { return nil }
         let modal = PaidSyncModalViewController(
             host: host,
             group: group,
@@ -333,7 +340,7 @@ final class SubscriptionsViewController: UIViewController {
         let currentSnap = dataSource.snapshot()
         let structureUnchanged = currentSnap.sectionIdentifiers == snap.sectionIdentifiers
             && currentSnap.itemIdentifiers == snap.itemIdentifiers
-        let anyHeaderChanged = groups.contains { group in
+        let anyHeaderChanged = configChanged || groups.contains { group in
             Self.groupHeaderChanged(old: previousGroupsById[group.providerId], new: group)
         }
         if structureUnchanged && changedItems.isEmpty && !anyHeaderChanged {
@@ -360,7 +367,7 @@ final class SubscriptionsViewController: UIViewController {
 
         // Update any changed visible section headers in place without full table reload.
         for (secIdx, group) in groups.enumerated() {
-            guard Self.groupHeaderChanged(old: oldGroupsSnapshot[group.providerId], new: group) else { continue }
+            guard configChanged || Self.groupHeaderChanged(old: oldGroupsSnapshot[group.providerId], new: group) else { continue }
             let headerIndexPath = IndexPath(item: 0, section: secIdx)
             if let headerView = collectionView.supplementaryView(
                 forElementKind: UICollectionView.elementKindSectionHeader,
@@ -368,6 +375,7 @@ final class SubscriptionsViewController: UIViewController {
             ) as? ProviderGroupHeaderView {
                 headerView.configure(
                     group: group,
+                    viewConfiguration: activeViewConfiguration,
                     onAdd: { [weak self] in _ = self?.openAddSubscriptionSheet(for: group.providerId) },
                     onSyncPaid: { [weak self] in _ = self?.openPaidSyncModal(for: group.providerId) }
                 )
@@ -613,6 +621,7 @@ final class SubscriptionsViewController: UIViewController {
             else { return }
             header.configure(
                 group: group,
+                viewConfiguration: self.activeViewConfiguration,
                 onAdd: { [weak self] in
                     _ = self?.openAddSubscriptionSheet(for: group.providerId)
                 },
@@ -740,7 +749,12 @@ final class ProviderGroupHeaderView: UICollectionReusableView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(group: ProviderGroupState, onAdd: @escaping () -> Void, onSyncPaid: @escaping () -> Void) {
+    func configure(
+        group: ProviderGroupState,
+        viewConfiguration: SubscriptionViewConfiguration = .defaultAll,
+        onAdd: @escaping () -> Void,
+        onSyncPaid: @escaping () -> Void
+    ) {
         self.onAdd = onAdd
         self.onSyncPaid = onSyncPaid
 
@@ -762,12 +776,14 @@ final class ProviderGroupHeaderView: UICollectionReusableView {
         statusLabel.text = statusParts.isEmpty ? "\(group.scopedAccounts.count) account(s)" : statusParts.joined(separator: " · ")
         statusLabel.textColor = (!group.canAddSubscription || !group.routeReady) ? .systemOrange : .secondaryLabel
 
-        addButton.isEnabled = group.canAddSubscription
+        addButton.isHidden = !viewConfiguration.showAddAction
+        addButton.isEnabled = viewConfiguration.showAddAction && group.canAddSubscription
         addButton.accessibilityIdentifier = "trove.subscriptions.add.\(group.providerId)"
 
-        // Capability-driven ONLY — never hardcoded site names!
-        syncPaidButton.isHidden = !group.supportsPaidSync
-        syncPaidButton.isEnabled = group.supportsPaidSync && group.canAddSubscription
+        // Capability-driven & view-action-gated ONLY — never hardcoded site names!
+        let allowSyncPaid = viewConfiguration.showSyncPaidAction && group.supportsPaidSync
+        syncPaidButton.isHidden = !allowSyncPaid
+        syncPaidButton.isEnabled = allowSyncPaid && group.canAddSubscription
         syncPaidButton.accessibilityIdentifier = "trove.subscriptions.sync-paid.\(group.providerId)"
     }
 
@@ -962,7 +978,9 @@ final class SubscriptionRowCell: UICollectionViewCell {
 
         scheduleHintLabel.isHidden = !viewConfiguration.showToggleAction
         scheduleToggleSwitch.isHidden = !viewConfiguration.showToggleAction
+        scheduleToggleSwitch.isEnabled = viewConfiguration.canToggleEnabled
         editButton.isHidden = !viewConfiguration.showEditAction
+        editButton.isEnabled = viewConfiguration.showEditAction
 
         // Plane 2: Effective Route + Frozen Active Route
         var routeParts = ["Next route: \(row.effectiveRoute.summaryText)"]
@@ -1029,7 +1047,7 @@ final class SubscriptionRowCell: UICollectionViewCell {
     }
 
     @objc private func handleToggle() {
-        guard !isConfiguring else { return }
+        guard !isConfiguring, scheduleToggleSwitch.isEnabled else { return }
         onToggleEnabled?(scheduleToggleSwitch.isOn)
     }
 

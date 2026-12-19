@@ -1447,6 +1447,9 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
         var sequence: MediaSequence?
         var groupIndex: Int = 0
         var memberIndex: Int = 0
+        var deferActiveMediaOpen: Bool = false
+        var seekTargets: [UInt64] = []
+        var onObservePositionHook: (@Sendable () async -> Void)?
     }
 
     let paneId: String
@@ -1454,14 +1457,54 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
     private let factChannel = StreamChannel<UiFactEvent>()
 
-    init(paneId: String) {
+    init(paneId: String, deferActiveMediaOpen: Bool = false) {
         self.paneId = paneId
-        self.box = LockedBox(State(revision: 1, snapshot: MediaStageSnapshot(paneId: paneId)))
+        self.box = LockedBox(State(
+            revision: 1,
+            snapshot: MediaStageSnapshot(paneId: paneId),
+            deferActiveMediaOpen: deferActiveMediaOpen
+        ))
     }
 
     var completedReplies: [String] { box.withLock { $0.completedReplies } }
     var lastBackendClosedAcknowledged: Bool? { box.withLock { $0.lastBackendClosedAcknowledged } }
     var skippedRustReaderClose: Bool { box.withLock { $0.skippedRustReaderClose } }
+    var seekTargets: [UInt64] { box.withLock { $0.seekTargets } }
+
+    func setDeferActiveMediaOpen(_ deferOpen: Bool) {
+        box.withLock { $0.deferActiveMediaOpen = deferOpen }
+    }
+
+    func setOnObservePositionHook(_ hook: (@Sendable () async -> Void)?) {
+        box.withLock { $0.onObservePositionHook = hook }
+    }
+
+    /// Simulates Rust finishing async media open and publishing `active_media_generation == media_generation` (P1-6).
+    func completeDeferredMediaOpen() throws {
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            let cur = s.snapshot
+            let ready = MediaStageSnapshot(
+                paneId: cur.paneId,
+                mediaGeneration: cur.mediaGeneration,
+                currentTarget: cur.currentTarget,
+                groupIndex: cur.groupIndex,
+                memberIndex: cur.memberIndex,
+                playbackState: cur.playbackState,
+                playbackIntent: cur.playbackIntent,
+                positionMs: cur.positionMs,
+                durationMs: cur.durationMs,
+                volume: cur.volume,
+                userMuted: cur.userMuted,
+                closePhase: cur.closePhase,
+                activeMediaGeneration: cur.mediaGeneration,
+                pendingWork: cur.pendingWork
+            )
+            s.revision += 1
+            s.snapshot = ready
+            return UiSnapshotEnvelope(revision: s.revision, generation: ready.mediaGeneration, json: try UiJson.encode(ready))
+        }
+        stateChannel.yield(env)
+    }
 
     private static func target(in sequence: MediaSequence, groupIndex: Int, memberIndex: Int) -> MediaOpenTarget? {
         switch sequence {
@@ -1532,6 +1575,13 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
         let kind = obj["kind"] as? String ?? ""
 
+        if kind == "observe_position" {
+            let hook = box.withLock { $0.onObservePositionHook }
+            if let hook {
+                await hook()
+            }
+        }
+
         let env: UiSnapshotEnvelope = try box.withLock { s in
             var cur = s.snapshot
             switch kind {
@@ -1543,12 +1593,15 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                     s.sequence = .flat(items: [target])
                     s.groupIndex = 0
                     s.memberIndex = 0
+                    let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: target,
+                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: target,
                         playbackState: target.mediaKind.supportsAudio ? .playing : .paused,
                         playbackIntent: target.mediaKind.supportsAudio ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
-                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                        activeMediaGeneration: s.deferActiveMediaOpen ? nil : nextGen,
+                        pendingWork: cur.pendingWork
                     )
                 }
             case "open_sequence":
@@ -1563,12 +1616,15 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                     s.memberIndex = mIdx
                     let tgt = Self.target(in: seq, groupIndex: gIdx, memberIndex: mIdx)
                     let autoPlay = tgt?.mediaKind.supportsAudio ?? false
+                    let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: tgt,
+                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: tgt,
                         playbackState: autoPlay ? .playing : .paused,
                         playbackIntent: autoPlay ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
-                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                        activeMediaGeneration: s.deferActiveMediaOpen ? nil : nextGen,
+                        pendingWork: cur.pendingWork
                     )
                 }
             case "navigate_next_item", "next_item":
@@ -1582,12 +1638,15 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                     }
                     let tgt = Self.target(in: seq, groupIndex: s.groupIndex, memberIndex: s.memberIndex)
                     let autoPlay = tgt?.mediaKind.supportsAudio ?? false
+                    let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: tgt,
+                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: tgt,
                         playbackState: autoPlay ? .playing : .paused,
                         playbackIntent: autoPlay ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
-                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                        activeMediaGeneration: s.deferActiveMediaOpen ? nil : nextGen,
+                        pendingWork: cur.pendingWork
                     )
                 }
             case "navigate_prev_item", "prev_item":
@@ -1600,12 +1659,15 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                     }
                     let tgt = Self.target(in: seq, groupIndex: s.groupIndex, memberIndex: s.memberIndex)
                     let autoPlay = tgt?.mediaKind.supportsAudio ?? false
+                    let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: tgt,
+                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: tgt,
                         playbackState: autoPlay ? .playing : .paused,
                         playbackIntent: autoPlay ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
-                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                        activeMediaGeneration: s.deferActiveMediaOpen ? nil : nextGen,
+                        pendingWork: cur.pendingWork
                     )
                 }
             case "navigate_next_work", "next_work":
@@ -1614,12 +1676,15 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                     s.memberIndex = 0
                     let tgt = Self.target(in: seq, groupIndex: s.groupIndex, memberIndex: s.memberIndex)
                     let autoPlay = tgt?.mediaKind.supportsAudio ?? false
+                    let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: tgt,
+                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: tgt,
                         playbackState: autoPlay ? .playing : .paused,
                         playbackIntent: autoPlay ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
-                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                        activeMediaGeneration: s.deferActiveMediaOpen ? nil : nextGen,
+                        pendingWork: cur.pendingWork
                     )
                 }
             case "navigate_prev_work", "prev_work":
@@ -1628,12 +1693,15 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                     s.memberIndex = 0
                     let tgt = Self.target(in: seq, groupIndex: s.groupIndex, memberIndex: s.memberIndex)
                     let autoPlay = tgt?.mediaKind.supportsAudio ?? false
+                    let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: tgt,
+                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: tgt,
                         playbackState: autoPlay ? .playing : .paused,
                         playbackIntent: autoPlay ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
-                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                        activeMediaGeneration: s.deferActiveMediaOpen ? nil : nextGen,
+                        pendingWork: cur.pendingWork
                     )
                 }
             case "pause":
@@ -1641,23 +1709,43 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                     paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: .paused, playbackIntent: .paused,
                     positionMs: cur.positionMs, durationMs: cur.durationMs,
-                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                    activeMediaGeneration: cur.activeMediaGeneration,
+                    pendingWork: cur.pendingWork
                 )
             case "play":
                 cur = MediaStageSnapshot(
                     paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: .playing, playbackIntent: .playing,
                     positionMs: cur.positionMs, durationMs: cur.durationMs,
-                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                    activeMediaGeneration: cur.activeMediaGeneration,
+                    pendingWork: cur.pendingWork
                 )
             case "seek":
                 let targetMs = (obj["target_ms"] as? UInt64) ?? UInt64((obj["target_ms"] as? Int) ?? 0)
+                s.seekTargets.append(targetMs)
                 cur = MediaStageSnapshot(
                     paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                     positionMs: targetMs, durationMs: cur.durationMs,
-                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                    activeMediaGeneration: cur.activeMediaGeneration,
+                    pendingWork: cur.pendingWork
                 )
+            case "observe_position":
+                let obsGen = (obj["media_generation"] as? UInt64) ?? UInt64((obj["media_generation"] as? Int) ?? 0)
+                if obsGen == cur.mediaGeneration {
+                    let posMs = (obj["position_ms"] as? UInt64) ?? UInt64((obj["position_ms"] as? Int) ?? 0)
+                    cur = MediaStageSnapshot(
+                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                        playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
+                        positionMs: posMs, durationMs: cur.durationMs,
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                        activeMediaGeneration: cur.activeMediaGeneration,
+                        pendingWork: cur.pendingWork
+                    )
+                }
             case "set_user_muted":
                 let muted = obj["muted"] as? Bool ?? false
                 cur = MediaStageSnapshot(
@@ -1864,15 +1952,27 @@ private final class ContractThumbnailsDriver: UiThumbnailsDriver, @unchecked Sen
 }
 
 private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sendable {
-    private let box = LockedBox<(UInt64, ConnectionSnapshot)>((1, ConnectionSnapshot()))
+    struct State {
+        var revision: UInt64 = 1
+        var snapshot: ConnectionSnapshot
+        var receivedIntentKinds: [String] = []
+    }
+
+    private let box: LockedBox<State>
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
     private let factChannel = StreamChannel<UiFactEvent>()
 
+    init(initial: ConnectionSnapshot = ConnectionSnapshot()) {
+        self.box = LockedBox(State(revision: 1, snapshot: initial))
+    }
+
+    var receivedIntentKinds: [String] { box.withLock { $0.receivedIntentKinds } }
+
     func push(_ snapshot: ConnectionSnapshot) {
-        let env: UiSnapshotEnvelope? = box.withLock { pair in
-            pair.0 += 1
-            pair.1 = snapshot
-            return try? UiSnapshotEnvelope(revision: pair.0, generation: 1, json: UiJson.encode(snapshot))
+        let env: UiSnapshotEnvelope? = box.withLock { s in
+            s.revision += 1
+            s.snapshot = snapshot
+            return try? UiSnapshotEnvelope(revision: s.revision, generation: 1, json: UiJson.encode(snapshot))
         }
         if let env { stateChannel.yield(env) }
     }
@@ -1882,12 +1982,100 @@ private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sen
     }
 
     func snapshot() throws -> UiSnapshotEnvelope {
-        try box.withLock { UiSnapshotEnvelope(revision: $0.0, generation: 1, json: try UiJson.encode($0.1)) }
+        try box.withLock { UiSnapshotEnvelope(revision: $0.revision, generation: 1, json: try UiJson.encode($0.snapshot)) }
+    }
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
+
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
+        let kind = obj["kind"] as? String ?? ""
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            s.receivedIntentKinds.append(kind)
+            let cur = s.snapshot
+            switch kind {
+            case "connect":
+                s.snapshot = ConnectionSnapshot(
+                    nodeId: cur.nodeId,
+                    workspaceId: cur.workspaceId,
+                    routeGeneration: cur.routeGeneration + 1,
+                    phase: .connected,
+                    capabilities: cur.capabilities,
+                    remoteConfirmedWatermark: cur.remoteConfirmedWatermark,
+                    syncCommits: cur.syncCommits,
+                    reconcilingCommands: cur.reconcilingCommands,
+                    lastError: nil,
+                    closed: false
+                )
+            case "disconnect":
+                s.snapshot = ConnectionSnapshot(
+                    nodeId: cur.nodeId,
+                    workspaceId: cur.workspaceId,
+                    routeGeneration: cur.routeGeneration + 1,
+                    phase: .offline,
+                    capabilities: cur.capabilities,
+                    remoteConfirmedWatermark: cur.remoteConfirmedWatermark,
+                    syncCommits: cur.syncCommits,
+                    reconcilingCommands: cur.reconcilingCommands,
+                    lastError: nil,
+                    closed: false
+                )
+            default:
+                break
+            }
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+        }
+        stateChannel.yield(env)
+        return env
+    }
+
+    func close() async throws -> UiCloseReport { stateChannel.finish(); factChannel.finish(); return UiCloseReport(clean: true, errors: []) }
+}
+
+private final class SpyManagementDriver: UiManagementDriver, @unchecked Sendable {
+    let label: String
+    private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
+    private let factChannel = StreamChannel<UiFactEvent>()
+    private let closedBox = LockedBox(false)
+
+    init(label: String) {
+        self.label = label
+    }
+
+    var isClosed: Bool { closedBox.withLock { $0 } }
+
+    func snapshot() throws -> UiSnapshotEnvelope {
+        UiSnapshotEnvelope(revision: 1, generation: 1, json: try UiJson.encode(ManagementSnapshot()))
     }
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
-    func close() async throws -> UiCloseReport { stateChannel.finish(); factChannel.finish(); return UiCloseReport(clean: true, errors: []) }
+    func dispatchSubscriptionJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func dispatchRouteJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func dispatchActivityJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func close() async throws -> UiCloseReport {
+        closedBox.withLock { $0 = true }
+        stateChannel.finish()
+        factChannel.finish()
+        return UiCloseReport(clean: true, errors: [])
+    }
+}
+
+private final class SpyAuxiliaryLibraryHandle: CloseableLibraryHandle, @unchecked Sendable {
+    private let outcome: AuxiliaryLibraryCloseOutcome
+    private let closedBox = LockedBox(false)
+
+    init(firstError: String? = nil, cleanupErrors: [String] = []) {
+        self.outcome = AuxiliaryLibraryCloseOutcome(firstError: firstError, cleanupErrors: cleanupErrors)
+    }
+
+    var isClosed: Bool { closedBox.withLock { $0 } }
+
+    func closeAuxiliaryLibrary() async throws -> AuxiliaryLibraryCloseOutcome {
+        closedBox.withLock { $0 = true }
+        return outcome
+    }
 }
 
 private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked Sendable {
@@ -1939,7 +2127,7 @@ private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked S
 private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let workspace: ContractWorkspaceDriver
     let actionCenter = ContractActionCenterDriver()
-    let connection = ContractConnectionDriver()
+    let connection: ContractConnectionDriver
     let thumbnails = ContractThumbnailsDriver()
     let viewDrivers: LockedBox<[String: ContractViewDriver]>
     let inspectorDrivers = LockedBox<[ContractInspectorDriver]>([])
@@ -1948,10 +2136,18 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let openedContextPayloads = LockedBox<[String: ViewOpenContextPayload]>([:])
     let sequenceProvider = LockedBox<(@Sendable (String?, UInt32?, String?) -> (MediaSequence, Int, Int))?>(nil)
     let openMediaSequenceFromViewCount = LockedBox(0)
+    let lastSequenceOpenAnchor = LockedBox<(rowId: String?, memberIndex: UInt32?, fileId: String?)?>(nil)
+    let openViewCallCountBySession = LockedBox<[String: Int]>([:])
+    let openViewDelayMs = LockedBox<UInt64>(0)
+    let deferMediaOpenForNewStages = LockedBox(false)
+    let attachedManagementDrivers = LockedBox<[SpyManagementDriver]>([])
+    let pairedLibraryAttachments = LockedBox<[(nodeId: String, token: String, workspaceId: String)]>([])
+    let nextManagementAttachError = LockedBox<Error?>(nil)
 
     init(
         workspace: ContractWorkspaceDriver,
         views: [String: ContractViewDriver] = [:],
+        connection: ContractConnectionDriver = ContractConnectionDriver(),
         targetStatus: TargetStatusSnapshot = TargetStatusSnapshot(
             libraryNodeId: "apple-local",
             workspaceId: "default",
@@ -1971,6 +2167,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
         )
     ) {
         self.workspace = workspace
+        self.connection = connection
         self.viewDrivers = LockedBox(views)
         self.targetStatusBox = LockedBox(targetStatus)
     }
@@ -1985,6 +2182,11 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     }
 
     func openViewWithContextDriver(sessionId: String, viewId: String, specJson: String?, contextJson: String?) async throws -> any UiViewDriver {
+        openViewCallCountBySession.withLock { $0[sessionId, default: 0] += 1 }
+        let delay = openViewDelayMs.withLock { $0 }
+        if delay > 0 {
+            try await Task.sleep(for: .milliseconds(Int(delay)))
+        }
         let decodedCtx = contextJson.flatMap { try? UiJson.decode(ViewOpenContextPayload.self, from: $0) }
         if let decodedCtx {
             openedContextPayloads.withLock { $0[sessionId] = decodedCtx }
@@ -2024,9 +2226,10 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     }
 
     func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver {
-        mediaDrivers.withLock { map in
+        let deferOpen = deferMediaOpenForNewStages.withLock { $0 }
+        return mediaDrivers.withLock { map in
             if let existing = map[paneId] { return existing }
-            let created = ContractMediaStageDriver(paneId: paneId)
+            let created = ContractMediaStageDriver(paneId: paneId, deferActiveMediaOpen: deferOpen)
             map[paneId] = created
             return created
         }
@@ -2034,6 +2237,51 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
 
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver {
         ContractSaveAsEditorDriver(sourceViewId: existingViewId ?? "new")
+    }
+
+    func attachManagementUnixDriver(managementSock: String, workspaceId: String) throws -> any UiManagementDriver {
+        if let err = nextManagementAttachError.withLock({ $0 }) {
+            throw err
+        }
+        let status = targetStatusBox.withLock { $0 }
+        guard status.localManagementAuthorized else {
+            throw UiError(code: .permissionDenied, message: "Local management disabled")
+        }
+        let spy = SpyManagementDriver(label: "unix:\(managementSock)")
+        attachedManagementDrivers.withLock { $0.append(spy) }
+        return spy
+    }
+
+    func attachManagementPairedDriver(managementToken: String, workspaceId: String) throws -> any UiManagementDriver {
+        if let err = nextManagementAttachError.withLock({ $0 }) {
+            throw err
+        }
+        let status = targetStatusBox.withLock { $0 }
+        guard status.remoteManagementAuthorized else {
+            throw UiError(code: .permissionDenied, message: "Remote management disabled")
+        }
+        let spy = SpyManagementDriver(label: "paired:\(workspaceId)")
+        attachedManagementDrivers.withLock { $0.append(spy) }
+        return spy
+    }
+
+    func attachManagementPairedLibraryDriver(
+        managementNodeId: String,
+        pairedLibrary: TroveLibrary,
+        managementToken: String,
+        workspaceId: String
+    ) async throws -> any UiManagementDriver {
+        if let err = nextManagementAttachError.withLock({ $0 }) {
+            throw err
+        }
+        let status = targetStatusBox.withLock { $0 }
+        guard status.remoteManagementAuthorized else {
+            throw UiError(code: .permissionDenied, message: "Remote management disabled")
+        }
+        pairedLibraryAttachments.withLock { $0.append((managementNodeId, managementToken, workspaceId)) }
+        let spy = SpyManagementDriver(label: "pairedLib:\(managementNodeId)")
+        attachedManagementDrivers.withLock { $0.append(spy) }
+        return spy
     }
 
     func openMediaSequenceFromViewDriver(
@@ -2045,6 +2293,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
         pageLimit: UInt32?
     ) async throws -> UiSnapshotEnvelope {
         openMediaSequenceFromViewCount.withLock { $0 += 1 }
+        lastSequenceOpenAnchor.withLock { $0 = (anchorRowId, anchorMemberIndex, anchorFileId) }
         if let provider = sequenceProvider.withLock({ $0 }) {
             let (seq, gIdx, mIdx) = provider(anchorRowId, anchorMemberIndex, anchorFileId)
             let intentJson = try UiJson.encode(MediaStageIntent.openSequence(sequence: seq, groupIndex: gIdx, memberIndex: mIdx))
@@ -3042,14 +3291,19 @@ final class WorkspaceUIKitContracts: XCTestCase {
                 && root.paneTreeController.viewPaneController(for: "pane-local")?.connectionStatusBadgeLabel.text?.contains("exec-nas") == true
         }
 
-        // 3. Configure independent management execution node via TargetConfigurationViewController!
-        let targetSheet = root.openTargetConfiguration()
+        // 3. Configure independent management execution node via TargetConfigurationViewController (isolated defaults + secret store)!
+        let suiteName = "trove.test.defaultLaunch.\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        let secretStore = InMemorySecretStore()
+
+        let targetSheet = root.openTargetConfiguration(defaults: isolatedDefaults, secretStore: secretStore)
         targetSheet.loadViewIfNeeded()
         targetSheet.managementNodeField.text = "exec-cloud-2"
         targetSheet.localManagementSwitch.isOn = true
         targetSheet.remoteManagementSwitch.isOn = true
         targetSheet.readOnlyCeilingSwitch.isOn = false
-        await targetSheet.applyChanges()
+        _ = await targetSheet.applyChanges()
         try await eventually {
             host.targetStatus?.managementNodeId == "exec-cloud-2"
                 && host.targetStatus?.localManagementAuthorized == true
@@ -3715,6 +3969,439 @@ final class WorkspaceUIKitContracts: XCTestCase {
             let panes = host.workspaceSnapshot?.tabs["tab-a"]?.root.collectPanes() ?? []
             return panes.count == 4 && panes.contains(where: { $0.viewState?.context.viewId == "similar" })
         }
+    }
+
+    // MARK: P0-1 / P0-2 / P0-3 / P1-2: Secret Storage, Management Auth Detach, Read-Only Ceiling & Paired Library Wiring
+
+    func testP0TargetConfigZeroPlaintextTokenSecureFieldReadOnlyCeilingAndManagementAuthDetach() async throws {
+        let suiteName = "trove.test.p0config.\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        let secretStore = InMemorySecretStore()
+
+        let pane = Pane(paneId: "pane-p0", kind: .view(ViewPaneState(sessionId: "sess-p0", context: ViewPaneContext(viewId: "recent_imports"))))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "default", activeTabId: "tab-p0", activeFixedEntry: nil, focusedPaneId: "pane-p0",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-p0"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-p0": WorkspaceTab(tabId: "tab-p0", title: "Recent", pinState: .normal, kind: .independent(viewId: "recent_imports"), root: .leaf(pane))],
+            closed: false
+        )
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        // Real temporary local TroveLibrary returned by pairedManagementLibraryConnector to test P1-2 wiring cleanly!
+        // Note: `TroveLibrary.initializeLocal` creates `pairedTempRoot` itself with mode 0o700, so do NOT pre-create it!
+        let pairedTempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("trove-p1-2-paired-\(UUID().uuidString)", isDirectory: true)
+        tempURLs.append(pairedTempRoot)
+        try FileManager.default.createDirectory(at: pairedTempRoot, withIntermediateDirectories: true)
+        var connectorInvocations: [(platformSock: String, pairingId: String)] = []
+        host.pairedManagementLibraryConnector = { platformSock, _, workspaceId, _, _, pairingId in
+            connectorInvocations.append((platformSock, pairingId))
+            let instanceRoot = pairedTempRoot.appendingPathComponent("conn-\(connectorInvocations.count)", isDirectory: true)
+            return try await TroveLibrary.initializeLocal(root: instanceRoot.path, workspaceId: workspaceId)
+        }
+
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 960, height: 640))
+
+        // 1. P0-1 & P0-3 & P1-2: Enter secret token + pairing + toggle readOnlyCeilingSwitch ON alongside management changes!
+        let sheet1 = root.openTargetConfiguration(defaults: isolatedDefaults, secretStore: secretStore)
+        sheet1.loadViewIfNeeded()
+        XCTAssertTrue(sheet1.managementTokenField.isSecureTextEntry, "P0-1: token text field MUST use secure text entry")
+
+        let secretToken = "super-secret-mgmt-token-987654"
+        sheet1.platformSockField.text = "/tmp/test-platform.sock"
+        sheet1.managementNodeField.text = "exec-remote-pair"
+        sheet1.managementPairingField.text = "pair-remote-01"
+        sheet1.managementTokenField.text = secretToken
+        sheet1.localManagementSwitch.isOn = false
+        sheet1.remoteManagementSwitch.isOn = true
+        sheet1.readOnlyCeilingSwitch.isOn = true
+
+        let applied1 = await sheet1.applyChanges()
+        XCTAssertTrue(applied1, "Valid paired remote management attach must succeed")
+
+        // P0-1 assertions: ZERO secret token in UserDefaults JSON; token stored ONLY in secretStore!
+        let rawDefaultsJson = try XCTUnwrap(isolatedDefaults.string(forKey: TroveTargetProfile.defaultsKey))
+        XCTAssertFalse(rawDefaultsJson.contains(secretToken), "P0-1: UserDefaults MUST NEVER contain plaintext managementToken")
+        XCTAssertFalse(rawDefaultsJson.contains("managementToken"), "P0-1: UserDefaults JSON MUST NOT serialize a managementToken key")
+        XCTAssertEqual(TroveTargetProfile.loadManagementToken(workspaceId: "default", secretStore: secretStore), secretToken)
+
+        // P0-3 assertions: BOTH persisted profile AND live host targetStatus reflect readOnlyCeiling == true!
+        let savedProfile = try XCTUnwrap(TroveTargetProfile.load(defaults: isolatedDefaults))
+        XCTAssertTrue(savedProfile.readOnlyCeiling, "P0-3: persisted profile must preserve readOnlyCeiling == true")
+        XCTAssertTrue(host.targetStatus?.readOnlyCeiling == true, "P0-3: live host targetStatus must have readOnlyCeiling == true after Apply")
+        XCTAssertTrue(sheet1.readOnlyCeilingSwitch.isOn, "P0-3: readOnlyCeilingSwitch must remain ON after Apply")
+
+        // P1-2 assertions: independent paired management library was connected & attached!
+        XCTAssertEqual(connectorInvocations.count, 1)
+        XCTAssertEqual(connectorInvocations.first?.pairingId, "pair-remote-01")
+        XCTAssertNotNil(host.managementPairedLibrary, "P1-2: host must track dedicated paired management library handle")
+        XCTAssertEqual(appDriver.pairedLibraryAttachments.withLock { $0.first?.nodeId }, "exec-remote-pair")
+        XCTAssertEqual(appDriver.pairedLibraryAttachments.withLock { $0.first?.token }, secretToken)
+
+        // P0-1 re-open assertion: token is NEVER echoed in plaintext; placeholder shows Configured + Clear button visible!
+        let sheet2 = root.openTargetConfiguration(defaults: isolatedDefaults, secretStore: secretStore)
+        sheet2.loadViewIfNeeded()
+        XCTAssertTrue(sheet2.managementTokenField.isSecureTextEntry)
+        XCTAssertTrue((sheet2.managementTokenField.text ?? "").isEmpty, "P0-1: saved token must NEVER be echoed back in plaintext")
+        XCTAssertTrue(sheet2.managementTokenField.placeholder?.contains("Configured") == true)
+        XCTAssertFalse(sheet2.clearManagementTokenButton.isHidden)
+
+        // P0-2 error surfacing assertion: attachment failures MUST surface explicitly (never swallowed with try?)!
+        appDriver.nextManagementAttachError.withLock { $0 = UiError(code: .unavailable, message: "Paired execution node unreachable") }
+        let failedApply = await sheet2.applyChanges()
+        XCTAssertFalse(failedApply, "P0-2: applyChanges must return false when attachment fails")
+        XCTAssertTrue(sheet2.lastApplyErrorMessage?.contains("Paired execution node unreachable") == true)
+        XCTAssertTrue(sheet2.statusFeedbackLabel.text?.contains("Paired execution node unreachable") == true)
+        appDriver.nextManagementAttachError.withLock { $0 = nil }
+
+        // P0-2 disable & detach assertion: turning OFF both management switches MUST close existing driver,
+        // detach paired library, and make ensureManagementSession() throw!
+        let activeSpy = try XCTUnwrap(appDriver.attachedManagementDrivers.withLock { $0.last })
+        XCTAssertFalse(activeSpy.isClosed)
+        sheet2.localManagementSwitch.isOn = false
+        sheet2.remoteManagementSwitch.isOn = false
+        let disabledApply = await sheet2.applyChanges()
+        XCTAssertTrue(disabledApply)
+        XCTAssertTrue(activeSpy.isClosed, "P0-2: disabling management MUST close existing management driver")
+        XCTAssertNil(host.managementDriver, "P0-2: disabling management MUST clear cached managementDriver")
+        XCTAssertNil(host.managementPairedLibrary, "P0-2: disabling management MUST close & clear managementPairedLibrary")
+        XCTAssertThrowsError(try host.ensureManagementSession(), "P0-2: ensureManagementSession() MUST refuse when management is disabled")
+    }
+
+    // MARK: P1-1 & P1-3: Fresh Local Library Bootstrap (`initializeLocal`) & Startup Connection Verification
+
+    func testP1FreshLocalLibraryBootstrapInitializesAndReopensAndVerifiesInitialConnection() async throws {
+        // 1. P1-3: Connection starting in `.connecting` MUST dispatch `ConnectionIntent.connect` on startup -> `.connected`!
+        let ws = WorkspaceSnapshot(
+            workspaceId: "default", activeTabId: "", activeFixedEntry: nil, focusedPaneId: nil,
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: [], unpinnedTabs: [], fixedBottom: [], tabs: [:], closed: false
+        )
+        let connectingDriver = ContractConnectionDriver(initial: ConnectionSnapshot(phase: .connecting))
+        let mockApp = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), connection: connectingDriver)
+        let mockHost = try UiHostController(appDriver: mockApp)
+        try await eventually {
+            mockHost.connectionSnapshot?.phase == .connected
+                && connectingDriver.receivedIntentKinds.contains("connect")
+        }
+        _ = await mockHost.closeAll()
+
+        // 2. P1-1: Real unprovisioned fresh temp directory bootstraps via `TroveLibrary.initializeLocal`
+        //    and transitions connection out of `.connecting`, then reopens cleanly via `openExisting`!
+        let tempBase = FileManager.default.temporaryDirectory.appendingPathComponent("trove-p1-1-bootstrap-\(UUID().uuidString)", isDirectory: true)
+        tempURLs.append(tempBase)
+        let storeDir = tempBase.appendingPathComponent("store", isDirectory: true).path
+        let libraryRoot = tempBase.appendingPathComponent("library", isDirectory: true).path
+        let cacheDir = tempBase.appendingPathComponent("cache", isDirectory: true).path
+
+        let freshConfig = TroveLaunchConfiguration(
+            workspaceId: "default",
+            mediaCacheRoot: cacheDir,
+            libraryRoot: libraryRoot,
+            storeDir: storeDir,
+            nodeId: "apple-test-bootstrap",
+            autoCreateDefaultLocalLibrary: true
+        )
+        XCTAssertEqual(UiHostController.resolveBootstrapMode(configuration: freshConfig), .initializeLocal(root: libraryRoot))
+
+        let firstHost = try await UiHostController.openDefaultOrConfigured(configuration: freshConfig)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: URL(fileURLWithPath: libraryRoot).appendingPathComponent("library.sqlite").path),
+                      "P1-1: initializeLocal must create library.sqlite on fresh unprovisioned launch")
+        try await eventually {
+            firstHost.connectionSnapshot != nil && firstHost.connectionSnapshot?.phase != .connecting
+        }
+        let close1 = await firstHost.closeAll()
+        XCTAssertTrue(close1.clean, "First bootstrap host must close cleanly: \(close1.errors)")
+
+        // Now `library.sqlite` exists -> resolveBootstrapMode MUST select `.openExisting` and reopen cleanly!
+        XCTAssertEqual(UiHostController.resolveBootstrapMode(configuration: freshConfig), .openExisting(root: libraryRoot))
+        let reopenedHost = try await UiHostController.openDefaultOrConfigured(configuration: freshConfig)
+        try await eventually {
+            reopenedHost.connectionSnapshot != nil && reopenedHost.connectionSnapshot?.phase != .connecting
+        }
+        let close2 = await reopenedHost.closeAll()
+        XCTAssertTrue(close2.clean, "Reopened local host must close cleanly: \(close2.errors)")
+    }
+
+    // MARK: P1-4: Bidirectional Pagination Reversal (`[1-3] -> [2-4] -> [1-3] -> [2-4]`) Never Stalls
+
+    func testP1BidirectionalPaginationReversalDoesNotStallOnSecondForwardPass() async throws {
+        let allRows: [ViewRow] = (1...256).map { idx in
+            ViewRow(rowId: String(format: "row-%03d", idx), workId: "work-\(idx)", title: "Work #\(idx)")
+        }
+        let initialWindow = Array(allRows[0..<192]) // Pages 1-3 resident
+        let viewSnap = ViewSnapshot(
+            sessionId: "sess-rev",
+            viewId: "recent_imports",
+            title: "Recent Imports",
+            generation: 1,
+            phase: .ready,
+            layout: .list,
+            rows: initialWindow,
+            hasPrevious: false,
+            hasNext: true,
+            residentPageCount: 3,
+            totalRows: 256
+        )
+        let pane = Pane(paneId: "pane-rev", kind: .view(ViewPaneState(sessionId: "sess-rev", context: ViewPaneContext(viewId: "recent_imports", layout: .list))))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-rev", activeTabId: "tab-rev", activeFixedEntry: nil, focusedPaneId: "pane-rev",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-rev"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-rev": WorkspaceTab(tabId: "tab-rev", title: "Recent", pinState: .normal, kind: .independent(viewId: "recent_imports"), root: .leaf(pane))],
+            closed: false
+        )
+        let viewDriver = ContractViewDriver(initial: viewSnap, pagedDataset: allRows, pageSize: 64, maxResidentPages: 3)
+        let host = try UiHostController(appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-rev": viewDriver]))
+        self.host = host
+
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 960, height: 600))
+        try await eventually { root.paneTreeController.viewPaneController(for: "pane-rev")?.currentSnapshot?.rows.count == 192 }
+        let vp = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-rev"))
+
+        // Step 1: [1-3] -> [2-4] (`row-065..row-256`)
+        vp.compactListCollectionView.layoutIfNeeded()
+        vp.compactListCollectionView.contentOffset = CGPoint(x: 0, y: max(0, vp.compactListCollectionView.contentSize.height - vp.compactListCollectionView.bounds.height))
+        vp.evaluatePaginationForCurrentScroll()
+        try await eventually { vp.currentSnapshot?.rows.first?.rowId == "row-065" && vp.currentSnapshot?.rows.last?.rowId == "row-256" }
+
+        // Step 2: [2-4] -> [1-3] (`row-001..row-192`)
+        vp.compactListCollectionView.layoutIfNeeded()
+        vp.compactListCollectionView.contentOffset = .zero
+        vp.evaluatePaginationForCurrentScroll()
+        try await eventually { vp.currentSnapshot?.rows.first?.rowId == "row-001" && vp.currentSnapshot?.rows.last?.rowId == "row-192" }
+
+        // Step 3: [1-3] -> [2-4] AGAIN! Must NOT be suppressed by stale dedup key!
+        vp.compactListCollectionView.layoutIfNeeded()
+        vp.compactListCollectionView.contentOffset = CGPoint(x: 0, y: max(0, vp.compactListCollectionView.contentSize.height - vp.compactListCollectionView.bounds.height))
+        vp.evaluatePaginationForCurrentScroll()
+        try await eventually { vp.currentSnapshot?.rows.first?.rowId == "row-065" && vp.currentSnapshot?.rows.last?.rowId == "row-256" }
+    }
+
+    // MARK: P1-5 & P1-8: Inspector Member Open Sequence Resolution & Concurrent ViewSession Coalescing
+
+    func testP1InspectorMemberOpenResolvesFullContinuousSequenceAndConcurrentViewOpenCoalesces() async throws {
+        let hitRow = ViewRow(rowId: "row-work-1", workId: "work-1", title: "Multi-Member Work")
+        let viewSnap = ViewSnapshot(
+            sessionId: "sess-insp-seq", viewId: "recent_imports", title: "Recent",
+            layout: .list, rows: [hitRow], selection: "row-work-1"
+        )
+        let pane = Pane(paneId: "pane-insp-seq", kind: .view(ViewPaneState(sessionId: "sess-insp-seq", context: ViewPaneContext(viewId: "recent_imports", layout: .list))))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-p1-5", activeTabId: "tab-p1-5", activeFixedEntry: nil, focusedPaneId: "pane-insp-seq",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-p1-5"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-p1-5": WorkspaceTab(tabId: "tab-p1-5", title: "Recent", pinState: .normal, kind: .independent(viewId: "recent_imports"), root: .leaf(pane))],
+            closed: false
+        )
+        let viewDriver = ContractViewDriver(initial: viewSnap)
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-insp-seq": viewDriver])
+
+        let m0 = MediaOpenTarget(sessionId: "sess-insp-seq", queryGeneration: 1, rowId: "row-work-1", title: "Page 1", workId: "work-1", artifactId: "a1", bindingId: "b1", fileId: "f-img-1", expectedHash: "h1", expectedSize: 100, aliasOccurrence: nil, mediaKind: .image)
+        let m1 = MediaOpenTarget(sessionId: "sess-insp-seq", queryGeneration: 1, rowId: "row-work-1", title: "Page 2", workId: "work-1", artifactId: "a2", bindingId: "b2", fileId: "f-img-2", expectedHash: "h2", expectedSize: 100, aliasOccurrence: nil, mediaKind: .image)
+        let m2 = MediaOpenTarget(sessionId: "sess-insp-seq", queryGeneration: 1, rowId: "row-work-1", title: "Clip 3", workId: "work-1", artifactId: "a3", bindingId: "b3", fileId: "f-vid-3", expectedHash: "h3", expectedSize: 500, aliasOccurrence: nil, mediaKind: .video)
+        appDriver.sequenceProvider.withLock {
+            $0 = { _, anchorMemberIdx, _ in
+                (.works(groups: [WorkMediaGroup(workId: "work-1", title: "Multi-Member Work", rating100: nil, members: [m0, m1, m2])]), 0, Int(anchorMemberIdx ?? 0))
+            }
+        }
+
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 1100, height: 640))
+        try await eventually {
+            root.paneTreeController.viewPaneController(for: "pane-insp-seq") != nil
+                && appDriver.inspectorDrivers.withLock { !$0.isEmpty }
+        }
+        let vp = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-insp-seq"))
+        let inspDriver = try XCTUnwrap(appDriver.inspectorDrivers.withLock { $0.first })
+        let members = [
+            InspectorMemberSummary(artifactId: "a1", bindingId: "b1", fileId: "f-img-1", title: "Page 1", mediaKind: .image, expectedHash: "h1", expectedSize: 100),
+            InspectorMemberSummary(artifactId: "a2", bindingId: "b2", fileId: "f-img-2", title: "Page 2", mediaKind: .image, expectedHash: "h2", expectedSize: 100),
+            InspectorMemberSummary(artifactId: "a3", bindingId: "b3", fileId: "f-vid-3", title: "Clip 3", mediaKind: .video, expectedHash: "h3", expectedSize: 500),
+        ]
+        try inspDriver.setSnapshot(InspectorSnapshot(
+            generation: 1, phase: .ready,
+            target: InspectorTarget(rowId: "row-work-1", itemId: nil, workId: "work-1", artifactId: "a1", bindingId: "b1", fileId: "f-img-1", expectedHash: "h1", expectedSize: 100),
+            detail: InspectorDetail(title: "Multi-Member Work", mediaCount: 3, members: members, disambiguation: .singleWork(workId: "work-1", workTitle: "Multi-Member Work", rating100: nil)),
+            canPreview: true, canRate: true, ratingDisabledReason: nil, resolvedWorkId: "work-1"
+        ))
+        try await eventually {
+            findView(withAccessibilityId: "trove.inspector.member.f-vid-3", in: vp.inspectorController.view) != nil
+        }
+
+        // 1. P1-5: Tap member #2 (`f-vid-3`) inside Inspector -> MUST resolve full continuous Rust sequence anchored at (row-work-1, member 2, f-vid-3)!
+        let memberBtn = try XCTUnwrap(findView(withAccessibilityId: "trove.inspector.member.f-vid-3", in: vp.inspectorController.view) as? UIButton)
+        memberBtn.sendActions(for: .touchUpInside)
+        try await eventually {
+            appDriver.openMediaSequenceFromViewCount.withLock { $0 == 1 }
+        }
+        let anchor = try XCTUnwrap(appDriver.lastSequenceOpenAnchor.withLock { $0 })
+        XCTAssertEqual(anchor.rowId, "row-work-1", "P1-5: Inspector member open must carry canonical Work rowId")
+        XCTAssertEqual(anchor.memberIndex, 2, "P1-5: Inspector member open must carry anchor memberIndex")
+        XCTAssertEqual(anchor.fileId, "f-vid-3", "P1-5: Inspector member open must carry anchor fileId")
+
+        let splitMediaPane = try XCTUnwrap(host.workspaceSnapshot?.activeTab?.root.collectPanes().first(where: { $0.mediaState != nil }))
+        let mediaVC = try XCTUnwrap(root.paneTreeController.mediaStageController(for: splitMediaPane.paneId))
+        try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "f-vid-3" }
+        // ← steps backward to member #1 (`f-img-2`), proving full multi-member sequence is active!
+        mediaVC.performNavigatePrevItem()
+        try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "f-img-2" }
+
+        // 2. P1-8: Concurrent `ensureViewSession` calls for the same sessionId MUST coalesce to ONE open!
+        appDriver.openViewDelayMs.withLock { $0 = 40 }
+        async let openA = host.ensureViewSession(sessionId: "sess-coalesce-1", viewId: "recent_imports")
+        async let openB = host.ensureViewSession(sessionId: "sess-coalesce-1", viewId: "recent_imports")
+        let (snapA, snapB) = try await (openA, openB)
+        XCTAssertNotNil(snapA)
+        XCTAssertEqual(snapA?.sessionId, snapB?.sessionId)
+        XCTAssertEqual(appDriver.openViewCallCountBySession.withLock { $0["sess-coalesce-1"] }, 1,
+                       "P1-8: Concurrent ensureViewSession calls for the same sessionId MUST coalesce to a single driver open")
+    }
+
+    // MARK: P1-6 & P1-7: Delayed Async Open Preserves 01:23 Pause & Late Observation Discarded After Navigation
+
+    func testP1DelayedAsyncMediaOpenPreserves0123PauseAndLateObservationDiscardedAfterNavigation() async throws {
+        let vidBinding = MediaPaneBinding(
+            title: "Long Movie", rowId: "r-movie", workId: "w-movie", artifactId: nil, bindingId: nil,
+            fileId: "f-movie-1", expectedHash: "hm1", expectedSize: 900, aliasOccurrence: nil, mediaKind: .video
+        )
+        let mediaPane = Pane(
+            paneId: "pane-p1-6",
+            kind: .media(MediaPaneState(
+                binding: vidBinding, positionMs: 83_000, isPlaying: false,
+                wasPlayingBeforeLeave: false, playerPinned: false, volume: 1.0, userMuted: false
+            ))
+        )
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-p1-6", activeTabId: "tab-p1-6", activeFixedEntry: nil, focusedPaneId: "pane-p1-6",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-p1-6"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-p1-6": WorkspaceTab(tabId: "tab-p1-6", title: "Movie", pinState: .normal, kind: .independent(viewId: "recent_imports"), root: .leaf(mediaPane))],
+            closed: false
+        )
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
+        appDriver.deferMediaOpenForNewStages.withLock { $0 = true }
+
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        let tree = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(tree, size: CGSize(width: 960, height: 600))
+        let mediaVC = try XCTUnwrap(tree.mediaStageController(for: "pane-p1-6"))
+        let stageDriver = try XCTUnwrap(appDriver.mediaDrivers.withLock { $0["pane-p1-6"] })
+
+        // 1. P1-6: While async media open is STILL pending (`activeMediaGeneration == nil`),
+        //    `pendingInitialSeekMs` stays armed, no premature seek fires, and workspace position MUST stay 83_000 (NOT 0)!
+        try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "f-movie-1" }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(mediaVC.pendingInitialSeekMs, 83_000, "P1-6: pendingInitialSeekMs must stay armed until media open finishes")
+        XCTAssertTrue(stageDriver.seekTargets.isEmpty, "P1-6: seek must NOT dispatch before activeMediaGeneration is confirmed ready")
+        XCTAssertEqual(
+            host.workspaceSnapshot?.tabs["tab-p1-6"]?.root.findPane("pane-p1-6")?.mediaState?.positionMs,
+            83_000,
+            "P1-6: persisted 01:23 position MUST NOT be overwritten with 0 while open is in flight"
+        )
+
+        // Complete async media open -> seek(83_000) fires, pendingInitialSeekMs clears, final position is 83_000 paused!
+        try stageDriver.completeDeferredMediaOpen()
+        try await eventually {
+            mediaVC.currentSnapshot?.positionMs == 83_000
+                && mediaVC.pendingInitialSeekMs == nil
+                && host.workspaceSnapshot?.tabs["tab-p1-6"]?.root.findPane("pane-p1-6")?.mediaState?.positionMs == 83_000
+        }
+        XCTAssertEqual(stageDriver.seekTargets, [83_000])
+        XCTAssertEqual(mediaVC.currentSnapshot?.playbackState, .paused)
+
+        // 2. P1-7: Simulate late playback observation suspended across `await` while navigation advances to `f-next-2`!
+        let oldGen = try XCTUnwrap(mediaVC.currentSnapshot?.mediaGeneration)
+        let newerTarget = MediaOpenTarget(
+            sessionId: "ws", queryGeneration: 1, rowId: "r-next", title: "Newer Clip", workId: "w-next",
+            artifactId: nil, bindingId: nil, fileId: "f-next-2", expectedHash: "hn2", expectedSize: 200,
+            aliasOccurrence: nil, mediaKind: .image
+        )
+        stageDriver.setDeferActiveMediaOpen(false)
+        stageDriver.setOnObservePositionHook {
+            // During the `await observePosition` suspension, user navigates to `f-next-2` (new generation)!
+            let openNew = try? UiJson.encode(MediaStageIntent.openTarget(target: newerTarget))
+            if let openNew {
+                _ = try? await stageDriver.dispatchJson(intentJson: openNew)
+            }
+        }
+        await mediaVC.processPlaybackObservation(
+            mediaGeneration: oldGen,
+            expectedFileId: "f-movie-1",
+            positionMs: 90_000,
+            durationMs: 120_000,
+            isPlaying: true
+        )
+        stageDriver.setOnObservePositionHook(nil)
+        try await eventually {
+            host.workspaceSnapshot?.tabs["tab-p1-6"]?.root.findPane("pane-p1-6")?.mediaState?.binding?.fileId == "f-next-2"
+        }
+        // Give any stale task a chance to land if unguarded, then confirm newer binding was NEVER overwritten!
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(
+            host.workspaceSnapshot?.tabs["tab-p1-6"]?.root.findPane("pane-p1-6")?.mediaState?.binding?.fileId,
+            "f-next-2",
+            "P1-7: Late playback observation for old generation MUST be discarded after navigation"
+        )
+    }
+
+    // MARK: P1-10: Cooperative Quit Drains In-Flight `launchTask` & Reports Auxiliary Library Close Errors
+
+    func testP1CooperativeQuitDrainsInFlightLaunchTaskAndReportsAuxiliaryLibraryCloseErrors() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let testWindow = UIWindow(windowScene: scene)
+        testWindow.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        self.window = testWindow
+
+        let sceneDelegate = TroveSceneDelegate()
+        sceneDelegate.window = testWindow
+
+        let ws = WorkspaceSnapshot(
+            workspaceId: "default", activeTabId: "", activeFixedEntry: nil, focusedPaneId: nil,
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: [], unpinnedTabs: [], fixedBottom: [], tabs: [:], closed: false
+        )
+        let remoteSpy = SpyAuxiliaryLibraryHandle(firstError: "remote sync flush interrupted", cleanupErrors: ["remote WAL lock"])
+        let pairedMgmtSpy = SpyAuxiliaryLibraryHandle(firstError: "paired management socket timeout")
+
+        var createdLateHost: UiHostController?
+        var factoryEntered = false
+        sceneDelegate.hostFactory = { cfg in
+            factoryEntered = true
+            try? await Task.sleep(for: .milliseconds(80))
+            let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
+            let lateHost = try UiHostController(appDriver: appDriver, launchConfiguration: cfg)
+            lateHost.registerAuxiliaryCloseableLibrariesForTesting(
+                remoteSync: remoteSpy,
+                managementPaired: pairedMgmtSpy
+            )
+            createdLateHost = lateHost
+            return lateHost
+        }
+
+        sceneDelegate.startLaunch(configuration: TroveLaunchConfiguration(workspaceId: "default"))
+        try await eventually { factoryEntered }
+
+        // Trigger cooperative quit WHILE launchTask is still in flight!
+        let report = await sceneDelegate.cooperativeCloseAll()
+        let lateHost = try XCTUnwrap(createdLateHost, "P1-10: cooperativeCloseAll must await in-flight launchTask to completion")
+        XCTAssertTrue(lateHost.isClosed, "P1-10: late-arriving host must be closed cleanly")
+        XCTAssertNil(sceneDelegate.hostController, "P1-10: cancelled launch must NEVER mount host after shutdown")
+        XCTAssertTrue(remoteSpy.isClosed, "P1-10: remoteSyncLibrary must be closed on quit")
+        XCTAssertTrue(pairedMgmtSpy.isClosed, "P1-10: managementPairedLibrary must be closed on quit")
+        XCTAssertFalse(report.clean, "P1-10: auxiliary library close errors MUST surface in UiCloseReport")
+        XCTAssertTrue(report.errors.contains(where: { $0.contains("remote sync flush interrupted") }))
+        XCTAssertTrue(report.errors.contains(where: { $0.contains("paired management socket timeout") }))
+    }
+
+    private func findView(withAccessibilityId id: String, in root: UIView) -> UIView? {
+        if root.accessibilityIdentifier == id { return root }
+        for sub in root.subviews {
+            if let hit = findView(withAccessibilityId: id, in: sub) { return hit }
+        }
+        return nil
     }
 
     private func eventually(

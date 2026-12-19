@@ -1260,6 +1260,25 @@ private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
     }
     func openInspectorDriver() throws -> any UiInspectorDriver { P3P4NoopInspectorDriver() }
     func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver { P3P4MediaStageDriver(paneId: paneId) }
+    func targetStatusJson() throws -> String {
+        try UiJson.encode(TargetStatusSnapshot(
+            libraryNodeId: "apple-local",
+            workspaceId: "default",
+            libraryIsRemote: false,
+            remoteSyncConfigured: false,
+            remoteSyncNodeId: nil,
+            managementNodeId: "node-1",
+            capabilities: Capabilities(
+                localLibrary: true,
+                localManagement: true,
+                remoteMedia: false,
+                remoteManagement: true,
+                searchReady: true
+            ),
+            readOnlyCeiling: false,
+            canWriteViews: true
+        ))
+    }
     func listViewsJson() async throws -> String {
         listViewsCallCount.withLock { $0 += 1 }
         return try catalogBox.withLock { try UiJson.encode($0) }
@@ -2864,6 +2883,160 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             subsVC.lastReconfiguredItems == [.subscription(providerId: "p.a", subscriptionId: "sub-2")]
         }
         XCTAssertEqual(subsVC.fullReloadCount, 0, "F04 progress tick must NEVER trigger full table reloadData()")
+    }
+
+    // MARK: P1-9: Built-In Subscriptions Preset Retains Full Controls While Restricted Custom View Enforces Action Set
+
+    func testP1SubscriptionBuiltInPresetRetainsFullControlsWhileRestrictedCustomViewEnforcesActionSet() async throws {
+        let obsKey = JobObservationKey(nodeId: "node-1", workspaceId: "default", namespace: "trove", runCommandId: "run-p19-1")
+        let row = SubscriptionRowState(
+            subscriptionId: "sub-p19",
+            revision: 2,
+            draft: SubscriptionDraft(
+                kind: .publicIdentity,
+                title: "Creator P19",
+                externalId: ExternalId(namespace: "provider.alpha", value: "p19"),
+                sourceProvider: "provider.alpha",
+                config: SubscriptionConfig(enabled: true, intervalSecs: 3600, executionNodeId: "node-1")
+            ),
+            nextRunAtMs: 1_765_000_000_000,
+            effectiveRoute: EffectiveRouteDisplay(source: .providerOverride, choice: .node(nodeId: "n-1"), ready: true),
+            activeRunCommandId: "run-p19-1",
+            liveProgress: SubscriptionLiveProgress(runCommandId: "run-p19-1", phase: "download", percent: 30, ratePerSec: 8.0, etaSeconds: 10, stale: false),
+            canCancelActiveJob: true,
+            observationKey: obsKey
+        )
+        let group = ProviderGroupState(
+            providerId: "provider.alpha", label: "Provider Alpha", pluginAvailable: true, authorized: true,
+            totalSubscriptionCount: 1, supportsPaidSync: true,
+            accounts: [ProviderAccountOption(accountId: "a1", provider: "provider.alpha", label: "Main", enabled: true, credentialReady: true)],
+            entries: [row]
+        )
+
+        // Built-in `subscriptions` preset matching Rust's `app_builtin_views` (only lists add, syncPaid, runNow):
+        let builtinSpec = ViewSpec(
+            name: "Subscriptions",
+            source: .subscriptions,
+            presentation: ViewPresentation(
+                layout: .list,
+                fields: [
+                    ViewFieldDisplay(key: "subscription.name", format: .text),
+                    ViewFieldDisplay(key: "subscription.enabled", format: .toggle),
+                    ViewFieldDisplay(key: "schedule.nextRun", format: .date),
+                    ViewFieldDisplay(key: "run.progress", format: .progress),
+                ]
+            ),
+            actions: [
+                ViewActionSpec(key: "subscription.add", scope: .group),
+                ViewActionSpec(key: "subscription.syncPaid", scope: .group),
+                ViewActionSpec(key: "subscription.runNow", scope: .row),
+            ]
+        )
+        // Restricted custom persisted subscription view: displays `subscription.enabled` column
+        // WITHOUT `subscription.toggle_enabled`, WITHOUT `subscription.create`/`add`, WITHOUT `subscription.sync_paid`,
+        // WITHOUT `subscription.edit`, WITHOUT `job.cancel` — ONLY `subscription.run_now`!
+        let restrictedSpec = ViewSpec(
+            name: "Read-Only Status Board",
+            source: .subscriptions,
+            presentation: ViewPresentation(
+                layout: .list,
+                fields: [
+                    ViewFieldDisplay(key: "subscription.name", format: .text),
+                    ViewFieldDisplay(key: "subscription.enabled", format: .toggle),
+                    ViewFieldDisplay(key: "schedule.nextRun", format: .date),
+                ]
+            ),
+            actions: [
+                ViewActionSpec(key: "subscription.run_now", scope: .row),
+            ]
+        )
+        let catalog = ViewListEnvelope(
+            builtin: [AppBuiltinViewPreset(id: "subscriptions", pinState: .iconOnly, spec: builtinSpec)],
+            persisted: [ViewRecord(itemId: "sub-restricted", spec: restrictedSpec, enabled: true)]
+        )
+
+        let tabBuiltin = WorkspaceTab(
+            tabId: "tab-sub-builtin", title: "Subscriptions", pinState: .normal,
+            kind: .independent(viewId: "subscriptions"),
+            root: .leaf(Pane(paneId: "p-sub-bi", kind: .view(ViewPaneState(sessionId: "s-sub-bi", context: ViewPaneContext(viewId: "subscriptions")))))
+        )
+        let tabRestricted = WorkspaceTab(
+            tabId: "tab-sub-restricted", title: "Status Board", pinState: .normal,
+            kind: .independent(viewId: "sub-restricted"),
+            root: .leaf(Pane(paneId: "p-sub-rs", kind: .view(ViewPaneState(sessionId: "s-sub-rs", context: ViewPaneContext(viewId: "sub-restricted")))))
+        )
+        let ws = WorkspaceSnapshot(
+            workspaceId: "default", activeTabId: "tab-sub-builtin", activeFixedEntry: nil,
+            focusedPaneId: "p-sub-bi", activeAudioPaneId: nil,
+            iconOnlyTabs: [], normalTabs: ["tab-sub-builtin", "tab-sub-restricted"], unpinnedTabs: [],
+            fixedBottom: [], tabs: ["tab-sub-builtin": tabBuiltin, "tab-sub-restricted": tabRestricted], closed: false
+        )
+
+        let mgmtDriver = ContractManagementDriver(initial: ManagementSnapshot(
+            subscriptions: SubscriptionOpsSnapshot(groups: [group])
+        ))
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: ws), catalog: catalog)
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        await host.reloadViewsCatalog()
+        host.attachManagementDriver(mgmtDriver)
+
+        let root = WorkspaceRootViewController(host: host)
+        _ = try mountInWindow(root, size: CGSize(width: 1100, height: 720))
+
+        // 1. Built-in `subscriptions` screen MUST retain ALL standard controls (Add, Paid Sync, Toggle Enabled, Edit, Run Now, View Job, Cancel)!
+        try await eventually { root.subscriptionsController.activeViewConfiguration.viewId == "subscriptions" }
+        root.subscriptionsController.collectionView.layoutIfNeeded()
+        let biHeader = try XCTUnwrap(
+            root.subscriptionsController.collectionView.supplementaryView(
+                forElementKind: UICollectionView.elementKindSectionHeader,
+                at: IndexPath(item: 0, section: 0)
+            ) as? ProviderGroupHeaderView
+        )
+        XCTAssertFalse(biHeader.addButton.isHidden)
+        XCTAssertTrue(biHeader.addButton.isEnabled)
+        XCTAssertFalse(biHeader.syncPaidButton.isHidden)
+        XCTAssertTrue(biHeader.syncPaidButton.isEnabled)
+
+        let biCell = try XCTUnwrap(root.subscriptionsController.collectionView.visibleCells.first(where: { $0 is SubscriptionRowCell }) as? SubscriptionRowCell)
+        XCTAssertFalse(biCell.scheduleToggleSwitch.isHidden)
+        XCTAssertTrue(biCell.scheduleToggleSwitch.isEnabled, "Built-in subscriptions view must keep enabled toggle interactive")
+        XCTAssertFalse(biCell.editButton.isHidden, "Built-in subscriptions view must retain Edit button")
+        XCTAssertFalse(biCell.runNowButton.isHidden)
+        XCTAssertFalse(biCell.viewJobButton.isHidden, "Built-in subscriptions view must retain View Job button")
+        XCTAssertFalse(biCell.cancelRunningJobButton.isHidden, "Built-in subscriptions view must retain Cancel button")
+
+        // 2. Switch to Restricted Custom View -> Add, Paid Sync, Edit, View Job, Cancel hidden/blocked,
+        //    AND `scheduleToggleSwitch` is visible (column displayed) but DISABLED (mutation action omitted)!
+        _ = await host.dispatchWorkspace(.selectTab(tabId: "tab-sub-restricted"))
+        try await eventually { root.subscriptionsController.activeViewConfiguration.viewId == "sub-restricted" }
+        root.subscriptionsController.collectionView.layoutIfNeeded()
+
+        let rsHeader = try XCTUnwrap(
+            root.subscriptionsController.collectionView.supplementaryView(
+                forElementKind: UICollectionView.elementKindSectionHeader,
+                at: IndexPath(item: 0, section: 0)
+            ) as? ProviderGroupHeaderView
+        )
+        XCTAssertTrue(rsHeader.addButton.isHidden, "P1-9: Restricted view must hide Provider Add when subscription.create/add omitted")
+        XCTAssertTrue(rsHeader.syncPaidButton.isHidden, "P1-9: Restricted view must hide Paid Sync when subscription.sync_paid omitted")
+        XCTAssertNil(root.subscriptionsController.openAddSubscriptionSheet(for: "provider.alpha"))
+        XCTAssertNil(root.subscriptionsController.openPaidSyncModal(for: "provider.alpha"))
+
+        let rsCell = try XCTUnwrap(root.subscriptionsController.collectionView.visibleCells.first(where: { $0 is SubscriptionRowCell }) as? SubscriptionRowCell)
+        XCTAssertFalse(rsCell.scheduleToggleSwitch.isHidden, "Enabled column is configured, so status switch remains visible")
+        XCTAssertFalse(rsCell.scheduleToggleSwitch.isEnabled, "P1-9: Toggle MUST be disabled when subscription.toggle_enabled is omitted")
+        XCTAssertTrue(rsCell.editButton.isHidden, "P1-9: Edit must be hidden when omitted")
+        XCTAssertTrue(rsCell.viewJobButton.isHidden, "P1-9: View Job must be hidden when omitted")
+        XCTAssertTrue(rsCell.cancelRunningJobButton.isHidden, "P1-9: Cancel must be hidden when omitted")
+        XCTAssertFalse(rsCell.runNowButton.isHidden, "Configured snake_case subscription.run_now must remain visible")
+
+        // Attempting to fire valueChanged on disabled toggle MUST dispatch ZERO toggle_enabled intents!
+        rsCell.scheduleToggleSwitch.isOn = false
+        rsCell.scheduleToggleSwitch.sendActions(for: .valueChanged)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(mgmtDriver.subscriptionIntentKinds.contains("toggle_enabled"),
+                       "P1-9: Disabled toggle switch must NEVER dispatch toggle_enabled mutation")
     }
 
     private func assertCanonicalUUIDv7(_ value: String, file: StaticString = #filePath, line: UInt = #line) {

@@ -180,8 +180,15 @@ final class WorkspaceRootViewController: UIViewController {
 
     /// Presents the pure-UIKit Targets & Execution Node configuration sheet (E01).
     @discardableResult
-    func openTargetConfiguration() -> TargetConfigurationViewController {
-        let sheet = TargetConfigurationViewController(host: host)
+    func openTargetConfiguration(
+        defaults: UserDefaults = .standard,
+        secretStore: any TroveSecretStore = KeychainSecretStore.shared
+    ) -> TargetConfigurationViewController {
+        let sheet = TargetConfigurationViewController(
+            host: host,
+            defaults: defaults,
+            secretStore: secretStore
+        )
         activeTargetConfigController = sheet
         let nav = UINavigationController(rootViewController: sheet)
         nav.modalPresentationStyle = .formSheet

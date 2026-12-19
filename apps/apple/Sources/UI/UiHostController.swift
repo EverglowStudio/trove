@@ -1,12 +1,130 @@
 import CoreGraphics
 import Foundation
+import Security
 import TroveFfiApple
 import UIKit
+
+/// Pluggable secret storage used for sensitive credentials (e.g. remote management tokens).
+/// Production uses Apple Keychain (`KeychainSecretStore`); tests inject `InMemorySecretStore`
+/// so secrets are NEVER written to `UserDefaults` and tests never touch the user's real Keychain (P0-1).
+protocol TroveSecretStore: Sendable {
+    func loadSecret(account: String) -> String?
+    @discardableResult
+    func saveSecret(_ value: String, account: String) -> Bool
+    func deleteSecret(account: String)
+}
+
+/// Production Apple Keychain-backed secret store (`Security.framework`).
+final class KeychainSecretStore: TroveSecretStore, Sendable {
+    static let shared = KeychainSecretStore(service: "studio.everglow.trove.credentials")
+
+    let service: String
+
+    init(service: String = "studio.everglow.trove.credentials") {
+        self.service = service
+    }
+
+    func loadSecret(account: String) -> String? {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let text = String(data: data, encoding: .utf8),
+              !text.isEmpty
+        else {
+            return nil
+        }
+        return text
+    }
+
+    @discardableResult
+    func saveSecret(_ value: String, account: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
+            deleteSecret(account: account)
+            return true
+        }
+        let baseQuery: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+        ]
+        let attributes: [CFString: Any] = [
+            kSecValueData: data,
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData] = data
+            addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
+    func deleteSecret(account: String) {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// Thread-safe in-memory secret store for deterministic unit/XCTest isolation without touching Keychain.
+final class InMemorySecretStore: TroveSecretStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: String] = [:]
+
+    init(initial: [String: String] = [:]) {
+        self.storage = initial
+    }
+
+    func loadSecret(account: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[account]
+    }
+
+    @discardableResult
+    func saveSecret(_ value: String, account: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.lock()
+        defer { lock.unlock() }
+        if trimmed.isEmpty {
+            storage.removeValue(forKey: account)
+        } else {
+            storage[account] = trimmed
+        }
+        return true
+    }
+
+    func deleteSecret(account: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeValue(forKey: account)
+    }
+}
 
 /// Persisted target & execution-node profile allowing independent configuration of:
 /// 1) Local synced library / media target
 /// 2) Optional paired remote sync peer (disconnectable without blocking local browsing/rating)
 /// 3) Independent management execution node & authorization
+///
+/// SECURITY (P0-1): Contains ZERO secret tokens! Management tokens are stored exclusively
+/// in `TroveSecretStore` (Apple Keychain) and are NEVER serialized to `UserDefaults`.
 struct TroveTargetProfile: Sendable, Codable, Equatable {
     static let defaultsKey = "trove.targetProfile.v1"
 
@@ -19,7 +137,6 @@ struct TroveTargetProfile: Sendable, Codable, Equatable {
     var remoteSyncPairingId: String?
     var managementNodeId: String?
     var managementSock: String?
-    var managementToken: String?
     var managementPairingId: String?
     var localManagementAuthorized: Bool
     var remoteManagementAuthorized: Bool
@@ -35,7 +152,6 @@ struct TroveTargetProfile: Sendable, Codable, Equatable {
         remoteSyncPairingId: String? = nil,
         managementNodeId: String? = nil,
         managementSock: String? = nil,
-        managementToken: String? = nil,
         managementPairingId: String? = nil,
         localManagementAuthorized: Bool = false,
         remoteManagementAuthorized: Bool = false,
@@ -50,16 +166,47 @@ struct TroveTargetProfile: Sendable, Codable, Equatable {
         self.remoteSyncPairingId = remoteSyncPairingId
         self.managementNodeId = managementNodeId
         self.managementSock = managementSock
-        self.managementToken = managementToken
         self.managementPairingId = managementPairingId
         self.localManagementAuthorized = localManagementAuthorized
         self.remoteManagementAuthorized = remoteManagementAuthorized
         self.readOnlyCeiling = readOnlyCeiling
     }
 
+    static func managementTokenAccount(workspaceId: String) -> String {
+        "management-token.\(workspaceId)"
+    }
+
+    static func loadManagementToken(
+        workspaceId: String,
+        secretStore: any TroveSecretStore = KeychainSecretStore.shared
+    ) -> String? {
+        secretStore.loadSecret(account: managementTokenAccount(workspaceId: workspaceId))
+    }
+
+    @discardableResult
+    static func saveManagementToken(
+        _ token: String,
+        workspaceId: String,
+        secretStore: any TroveSecretStore = KeychainSecretStore.shared
+    ) -> Bool {
+        secretStore.saveSecret(token, account: managementTokenAccount(workspaceId: workspaceId))
+    }
+
+    static func deleteManagementToken(
+        workspaceId: String,
+        secretStore: any TroveSecretStore = KeychainSecretStore.shared
+    ) {
+        secretStore.deleteSecret(account: managementTokenAccount(workspaceId: workspaceId))
+    }
+
     static func load(defaults: UserDefaults = .standard) -> TroveTargetProfile? {
         guard let json = defaults.string(forKey: defaultsKey) else { return nil }
-        return try? UiJson.decode(TroveTargetProfile.self, from: json)
+        guard let decoded = try? UiJson.decode(TroveTargetProfile.self, from: json) else { return nil }
+        // Scrub any legacy plaintext managementToken field that may have existed in UserDefaults.
+        if json.contains("managementToken") || json.contains("management_token") {
+            decoded.save(defaults: defaults)
+        }
+        return decoded
     }
 
     func save(defaults: UserDefaults = .standard) {
@@ -71,6 +218,35 @@ struct TroveTargetProfile: Sendable, Codable, Equatable {
     static func clear(defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: defaultsKey)
     }
+}
+
+/// Result of closing an auxiliary `TroveLibrary` handle (remote sync or paired management).
+struct AuxiliaryLibraryCloseOutcome: Sendable, Equatable {
+    let firstError: String?
+    let cleanupErrors: [String]
+}
+
+/// Abstract closeable library handle so `UiHostController` collects & reports real close reports
+/// from `remoteSyncLibrary` and `managementPairedLibrary` (and XCTests can verify error propagation, P1-10).
+protocol CloseableLibraryHandle: AnyObject, Sendable {
+    func closeAuxiliaryLibrary() async throws -> AuxiliaryLibraryCloseOutcome
+}
+
+extension TroveLibrary: CloseableLibraryHandle {
+    func closeAuxiliaryLibrary() async throws -> AuxiliaryLibraryCloseOutcome {
+        let report = try await close()
+        return AuxiliaryLibraryCloseOutcome(
+            firstError: report.firstError.map { "\($0)" },
+            cleanupErrors: report.cleanupErrors.map { "\($0)" }
+        )
+    }
+}
+
+/// How local/daemon startup bootstraps the workspace library (P1-1).
+enum LocalLibraryBootstrapMode: Sendable, Equatable {
+    case connectDaemon(platformSock: String)
+    case openExisting(root: String)
+    case initializeLocal(root: String)
 }
 
 /// Launch configuration parsed from process arguments and persisted local synced library profile.
@@ -155,7 +331,8 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
 
     static func fromProcessArguments(
         _ arguments: [String] = ProcessInfo.processInfo.arguments,
-        savedProfile: TroveTargetProfile? = TroveTargetProfile.load()
+        savedProfile: TroveTargetProfile? = TroveTargetProfile.load(),
+        secretStore: any TroveSecretStore = KeychainSecretStore.shared
     ) -> TroveLaunchConfiguration {
         func value(after flag: String) -> String? {
             guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else {
@@ -196,17 +373,20 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
         }
 
         let explicitReadOnly = arguments.contains("-trove-read-only")
+        let resolvedWorkspaceId = value(after: "-trove-workspace") ?? savedProfile?.workspaceId ?? "default"
+        let resolvedMgmtToken = value(after: "-trove-management-token")
+            ?? TroveTargetProfile.loadManagementToken(workspaceId: resolvedWorkspaceId, secretStore: secretStore)
 
         return TroveLaunchConfiguration(
             platformSock: resolvedPlatformSock,
             managementSock: value(after: "-trove-management-sock") ?? savedProfile?.managementSock,
-            managementToken: value(after: "-trove-management-token") ?? savedProfile?.managementToken,
+            managementToken: resolvedMgmtToken,
             managementNodeId: value(after: "-trove-management-node") ?? savedProfile?.managementNodeId,
             managementPairingId: value(after: "-trove-management-pairing") ?? savedProfile?.managementPairingId,
             remoteSyncNodeId: value(after: "-trove-remote-sync-node") ?? savedProfile?.remoteSyncNodeId,
             remoteSyncPlatformSock: value(after: "-trove-remote-sync-sock") ?? savedProfile?.remoteSyncPlatformSock,
             remoteSyncPairingId: value(after: "-trove-remote-sync-pairing") ?? savedProfile?.remoteSyncPairingId,
-            workspaceId: value(after: "-trove-workspace") ?? savedProfile?.workspaceId ?? "default",
+            workspaceId: resolvedWorkspaceId,
             fileGrantToken: value(after: "-trove-grant"),
             mediaCacheRoot: value(after: "-trove-cache-root") ?? caches.path,
             libraryRoot: resolvedLibraryRoot,
@@ -349,14 +529,35 @@ final class UiHostController {
     private(set) var isAuthorizationRevoked = false
     private(set) var remoteSyncLibrary: TroveLibrary?
     private(set) var managementPairedLibrary: TroveLibrary?
+    private var auxiliaryRemoteSyncCloser: (any CloseableLibraryHandle)?
+    private var auxiliaryManagementPairedCloser: (any CloseableLibraryHandle)?
     private(set) var consumedViewActionRequests: [ViewActionRequestedFact] = []
     private var closeTask: Task<UiCloseReport, Never>?
 
+    private enum AttachedManagementMode {
+        case none
+        case localUnix
+        case remotePaired
+        case external
+    }
+
     private(set) var managementDriver: (any UiManagementDriver)?
+    private var attachedManagementMode: AttachedManagementMode = .none
     private var managementAttachmentGeneration: UInt64 = 0
     private var managementWatermark = EnvelopeWatermark()
     private var managementTasks: [Task<Void, Never>] = []
     private var lastSyncedJobsBadge: JobsBadge?
+
+    /// Injectable connector for independent paired remote management libraries (P1-2).
+    /// Production defaults to `TroveLibrary.connectDaemon(..., location: .pair(pairingId:))`.
+    var pairedManagementLibraryConnector: ((
+        _ platformSock: String,
+        _ managementSock: String?,
+        _ workspaceId: String,
+        _ fileGrantToken: String?,
+        _ mediaCacheRoot: String,
+        _ pairingId: String
+    ) async throws -> TroveLibrary)?
 
     /// Optional injectable factory for `UiViewEditorDriver` (production defaults to `appDriver.openViewEditorDriver`).
     var viewEditorDriverFactory: ((String?, Bool) async throws -> any UiViewEditorDriver)?
@@ -375,6 +576,8 @@ final class UiHostController {
     private var viewSnapshots: [String: ViewSnapshot] = [:]
     private var viewWatermarks: [String: EnvelopeWatermark] = [:]
     private var viewTasks: [String: [Task<Void, Never>]] = [:]
+    /// Coalesces concurrent `ensureViewSession(sessionId:)` calls so split-pane clone & ViewPane load share ONE open (P1-8).
+    private var inFlightViewOpens: [String: Task<ViewSnapshot?, Error>] = [:]
 
     private var inspectorDrivers: [String: any UiInspectorDriver] = [:]
     private var inspectorSnapshots: [String: InspectorSnapshot] = [:]
@@ -489,6 +692,82 @@ final class UiHostController {
 
         bootstrapInitialSnapshots()
         startCoreStreams()
+        coreTasks.append(Task { @MainActor [weak self] in
+            await self?.verifyInitialConnectionIfNeeded()
+        })
+    }
+
+    /// Dispatches `ConnectionIntent.connect` when the Rust connection session initializes in `.connecting`
+    /// so startup transitions cleanly to verified `Connected` / `LocalOnly` instead of hanging in `Connecting` (P1-3).
+    func verifyInitialConnectionIfNeeded() async {
+        guard !isClosed, !isAuthorizationRevoked else { return }
+        if connectionSnapshot?.phase == .connecting {
+            _ = await dispatchConnection(.connect)
+        }
+    }
+
+    /// Resolves whether startup connects to a live daemon, opens an existing `library.sqlite`,
+    /// or initializes a brand-new local library root via `TroveLibrary.initializeLocal` (P1-1).
+    static func resolveBootstrapMode(
+        configuration: TroveLaunchConfiguration,
+        fileManager: FileManager = .default
+    ) -> LocalLibraryBootstrapMode {
+        if let sock = configuration.platformSock?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sock.isEmpty
+        {
+            return .connectDaemon(platformSock: sock)
+        }
+        let root = configuration.libraryRoot
+            ?? TroveLaunchConfiguration.defaultLocalLibraryRoot(storeDir: configuration.storeDir)
+        let dbPath = URL(fileURLWithPath: root, isDirectory: true)
+            .appendingPathComponent("library.sqlite")
+            .path
+        if fileManager.fileExists(atPath: dbPath) {
+            return .openExisting(root: root)
+        }
+        return .initializeLocal(root: root)
+    }
+
+    /// Initializes a brand-new local synced Trove library on first unprovisioned launch via `TroveLibrary.initializeLocal` (P1-1).
+    /// Note: `weft_host::RootLease::open(root, initialize: true)` requires creating `root` itself with `0o700`,
+    /// so Swift creates ONLY the parent directory (and removes an empty pre-existing placeholder dir if present).
+    static func initializeLocal(configuration: TroveLaunchConfiguration) async throws -> UiHostController {
+        let root = configuration.libraryRoot
+            ?? TroveLaunchConfiguration.defaultLocalLibraryRoot(storeDir: configuration.storeDir)
+        let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+        let parentURL = rootURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            atPath: configuration.storeDir,
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: parentURL,
+            withIntermediateDirectories: true
+        )
+        if FileManager.default.fileExists(atPath: root),
+           let contents = try? FileManager.default.contentsOfDirectory(atPath: root),
+           contents.isEmpty
+        {
+            try? FileManager.default.removeItem(atPath: root)
+        }
+        let library = try await TroveLibrary.initializeLocal(
+            root: root,
+            workspaceId: configuration.workspaceId
+        )
+        let uiApp = try TroveUiApp.fromLibrary(
+            library: library,
+            nodeId: configuration.nodeId,
+            commandStorePath: configuration.commandStorePath
+        )
+        let controller = try UiHostController(
+            appDriver: uiApp,
+            library: library,
+            uiApp: uiApp,
+            launchConfiguration: configuration
+        )
+        await controller.verifyInitialConnectionIfNeeded()
+        await controller.reloadViewsCatalog()
+        return controller
     }
 
     /// Connects to a running local/remote Trove daemon over Unix sockets and initializes `TroveUiApp`.
@@ -524,6 +803,7 @@ final class UiHostController {
             uiApp: uiApp,
             launchConfiguration: configuration
         )
+        await controller.verifyInitialConnectionIfNeeded()
         await controller.reloadViewsCatalog()
         return controller
     }
@@ -554,52 +834,25 @@ final class UiHostController {
             uiApp: uiApp,
             launchConfiguration: configuration
         )
+        await controller.verifyInitialConnectionIfNeeded()
         await controller.reloadViewsCatalog()
         return controller
     }
 
-    /// Opens either the configured daemon/existing library OR restores/bootstraps the default
+    /// Opens either the configured daemon/existing library OR initializes a brand-new default
     /// local synced library workspace on regular launch without arguments, while applying
     /// independent remote sync peer & management execution node configuration without blocking local mode.
     static func openDefaultOrConfigured(configuration: TroveLaunchConfiguration) async throws -> UiHostController {
         let controller: UiHostController
-        if configuration.platformSock != nil {
+        switch resolveBootstrapMode(configuration: configuration) {
+        case .connectDaemon:
             controller = try await connectDaemon(configuration: configuration)
-        } else {
-            let root = configuration.libraryRoot ?? TroveLaunchConfiguration.defaultLocalLibraryRoot(storeDir: configuration.storeDir)
-            let effectiveConfig = TroveLaunchConfiguration(
-                platformSock: nil,
-                managementSock: configuration.managementSock,
-                managementToken: configuration.managementToken,
-                managementNodeId: configuration.managementNodeId,
-                managementPairingId: configuration.managementPairingId,
-                remoteSyncNodeId: configuration.remoteSyncNodeId,
-                remoteSyncPlatformSock: configuration.remoteSyncPlatformSock,
-                remoteSyncPairingId: configuration.remoteSyncPairingId,
-                workspaceId: configuration.workspaceId,
-                fileGrantToken: configuration.fileGrantToken,
-                mediaCacheRoot: configuration.mediaCacheRoot,
-                libraryRoot: root,
-                pairingId: configuration.pairingId,
-                fixturePath: configuration.fixturePath,
-                storeDir: configuration.storeDir,
-                nodeId: configuration.nodeId,
-                readOnlyCeiling: configuration.readOnlyCeiling,
-                localManagementAuthorized: configuration.localManagementAuthorized,
-                remoteManagementAuthorized: configuration.remoteManagementAuthorized,
-                autoCreateDefaultLocalLibrary: configuration.autoCreateDefaultLocalLibrary
-            )
-            if effectiveConfig.autoCreateDefaultLocalLibrary {
-                try FileManager.default.createDirectory(
-                    atPath: effectiveConfig.storeDir,
-                    withIntermediateDirectories: true
-                )
-                try FileManager.default.createDirectory(
-                    atPath: root,
-                    withIntermediateDirectories: true
-                )
-            }
+        case let .openExisting(root):
+            let effectiveConfig = configurationWithResolvedLibraryRoot(configuration, root: root)
             controller = try await openExisting(configuration: effectiveConfig)
+        case let .initializeLocal(root):
+            let effectiveConfig = configurationWithResolvedLibraryRoot(configuration, root: root)
+            controller = try await initializeLocal(configuration: effectiveConfig)
         }
 
         if configuration.readOnlyCeiling {
@@ -613,6 +866,33 @@ final class UiHostController {
                 remoteManagement: remoteMgmt,
                 managementNodeId: configuration.managementNodeId
             )
+            // P1-2: Auto-attach configured independent paired remote management library when authorized!
+            if remoteMgmt,
+               let token = configuration.managementToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !token.isEmpty
+            {
+                if let mgmtPairing = configuration.managementPairingId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !mgmtPairing.isEmpty,
+                   let mgmtPlatformSock = (configuration.platformSock ?? configuration.remoteSyncPlatformSock ?? configuration.managementSock)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !mgmtPlatformSock.isEmpty
+                {
+                    do {
+                        _ = try await controller.attachManagementPairedEndpoint(
+                            managementNodeId: configuration.managementNodeId ?? mgmtPairing,
+                            managementPairingId: mgmtPairing,
+                            platformSock: mgmtPlatformSock,
+                            managementSock: configuration.managementSock,
+                            managementToken: token,
+                            workspaceId: configuration.workspaceId,
+                            fileGrantToken: configuration.fileGrantToken,
+                            mediaCacheRoot: configuration.mediaCacheRoot
+                        )
+                    } catch {
+                        controller.recordError(error)
+                    }
+                }
+            }
         }
         // Attach optional independent remote sync peer without blocking local library startup if NAS is offline!
         if let syncNode = configuration.remoteSyncNodeId,
@@ -637,6 +917,34 @@ final class UiHostController {
         }
         _ = controller.refreshTargetStatus()
         return controller
+    }
+
+    private static func configurationWithResolvedLibraryRoot(
+        _ configuration: TroveLaunchConfiguration,
+        root: String
+    ) -> TroveLaunchConfiguration {
+        TroveLaunchConfiguration(
+            platformSock: nil,
+            managementSock: configuration.managementSock,
+            managementToken: configuration.managementToken,
+            managementNodeId: configuration.managementNodeId,
+            managementPairingId: configuration.managementPairingId,
+            remoteSyncNodeId: configuration.remoteSyncNodeId,
+            remoteSyncPlatformSock: configuration.remoteSyncPlatformSock,
+            remoteSyncPairingId: configuration.remoteSyncPairingId,
+            workspaceId: configuration.workspaceId,
+            fileGrantToken: configuration.fileGrantToken,
+            mediaCacheRoot: configuration.mediaCacheRoot,
+            libraryRoot: root,
+            pairingId: configuration.pairingId,
+            fixturePath: configuration.fixturePath,
+            storeDir: configuration.storeDir,
+            nodeId: configuration.nodeId,
+            readOnlyCeiling: configuration.readOnlyCeiling,
+            localManagementAuthorized: configuration.localManagementAuthorized,
+            remoteManagementAuthorized: configuration.remoteManagementAuthorized,
+            autoCreateDefaultLocalLibrary: configuration.autoCreateDefaultLocalLibrary
+        )
     }
 
     private static func loadPersistedWorkspace(at path: String?) -> String? {
@@ -1145,8 +1453,33 @@ final class UiHostController {
     }
 
     func hasPendingMediaOpen(for binding: MediaPaneBinding) -> Bool {
-        let seqKey = "\(binding.rowId)|\(binding.fileId)|\(binding.expectedHash)"
-        return pendingMediaOpenSourcesByKey[seqKey] != nil
+        matchPendingMediaOpenKey(for: binding) != nil
+    }
+
+    private func matchPendingMediaOpenKey(for binding: MediaPaneBinding) -> String? {
+        let exactKey = "\(binding.rowId)|\(binding.fileId)|\(binding.expectedHash)"
+        if pendingMediaOpenSourcesByKey[exactKey] != nil {
+            return exactKey
+        }
+        // P1-5: Fallback match by canonical `(workId, fileId, expectedHash)` or `(fileId, expectedHash)`
+        // so Inspector member opens NEVER lose their continuous Rust view sequence if `rowId` differs!
+        if let workId = binding.workId,
+           let match = pendingMediaOpenSourcesByKey.first(where: {
+               $0.value.target.workId == workId
+                   && $0.value.target.fileId == binding.fileId
+                   && $0.value.target.expectedHash == binding.expectedHash
+           })
+        {
+            return match.key
+        }
+        return pendingMediaOpenSourcesByKey.first(where: {
+            $0.value.target.fileId == binding.fileId && $0.value.target.expectedHash == binding.expectedHash
+        })?.key
+    }
+
+    private func consumePendingMediaOpenSource(for binding: MediaPaneBinding) -> PendingMediaOpenSource? {
+        guard let key = matchPendingMediaOpenKey(for: binding) else { return nil }
+        return pendingMediaOpenSourcesByKey.removeValue(forKey: key)
     }
 
     func hasOpenedSequence(for paneId: String) -> Bool {
@@ -1166,17 +1499,26 @@ final class UiHostController {
         if let existing = viewSnapshots[sessionId] {
             return existing
         }
-        if viewDrivers[sessionId] == nil {
+        if viewDrivers[sessionId] != nil {
+            return viewSnapshots[sessionId]
+        }
+        // P1-8: Coalesce concurrent opens for the same `sessionId` (e.g. `cloneViewSession` + `ViewPaneViewController.viewDidLoad`).
+        if let inFlight = inFlightViewOpens[sessionId] {
+            return try await inFlight.value
+        }
+
+        let openTask = Task<ViewSnapshot?, Error> { @MainActor [weak self] in
+            guard let self, !self.isClosed, !self.isAuthorizationRevoked else { return nil }
             if viewId.hasPrefix("batch:") {
                 let runId = String(viewId.dropFirst("batch:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let batchCtx = pendingBatchContextsByRunId[runId], !batchCtx.workIds.isEmpty {
-                    return try await openBatchViewSession(sessionId: sessionId, context: batchCtx)
+                if let batchCtx = self.pendingBatchContextsByRunId[runId], !batchCtx.workIds.isEmpty {
+                    return try await self.openBatchViewSessionCore(sessionId: sessionId, context: batchCtx)
                 }
             }
             let effectiveContextJson: String?
             if let contextJson {
                 effectiveContextJson = contextJson
-            } else if let savedPrefs = loadListColumnPreferences(forViewId: viewId) {
+            } else if let savedPrefs = self.loadListColumnPreferences(forViewId: viewId) {
                 let payload = ViewOpenContextPayload(listColumnPrefs: savedPrefs)
                 effectiveContextJson = try? UiJson.encode(payload)
             } else {
@@ -1186,7 +1528,7 @@ final class UiHostController {
             let driver: any UiViewDriver
             let openedWithContext: Bool
             if let effectiveContextJson {
-                driver = try await appDriver.openViewWithContextDriver(
+                driver = try await self.appDriver.openViewWithContextDriver(
                     sessionId: sessionId,
                     viewId: viewId,
                     specJson: specJson,
@@ -1194,7 +1536,7 @@ final class UiHostController {
                 )
                 openedWithContext = true
             } else {
-                driver = try await appDriver.openViewDriver(
+                driver = try await self.appDriver.openViewDriver(
                     sessionId: sessionId,
                     viewId: viewId,
                     specJson: specJson
@@ -1202,14 +1544,22 @@ final class UiHostController {
                 openedWithContext = false
             }
 
-            attachViewDriver(sessionId: sessionId, driver: driver)
+            guard !self.isClosed, !self.isAuthorizationRevoked, !Task.isCancelled else {
+                _ = try? await driver.close()
+                return nil
+            }
+
+            self.attachViewDriver(sessionId: sessionId, driver: driver)
 
             // 3A-P1-1: Immediately request initial page when opening without context restoration.
-            if !openedWithContext, viewSnapshots[sessionId]?.phase == .idle {
-                _ = await dispatchView(sessionId: sessionId, .requestPage(direction: .initial))
+            if !openedWithContext, self.viewSnapshots[sessionId]?.phase == .idle {
+                _ = await self.dispatchView(sessionId: sessionId, .requestPage(direction: .initial))
             }
+            return self.viewSnapshots[sessionId]
         }
-        return viewSnapshots[sessionId]
+        inFlightViewOpens[sessionId] = openTask
+        defer { inFlightViewOpens.removeValue(forKey: sessionId) }
+        return try await openTask.value
     }
 
     /// Restores active search query, results, selection, and collapsed-to-pill input state on a cloned or
@@ -1267,6 +1617,23 @@ final class UiHostController {
         context: BatchViewOpenContext
     ) async throws -> ViewSnapshot? {
         guard !isClosed, !isAuthorizationRevoked else { return nil }
+        if let inFlight = inFlightViewOpens[sessionId] {
+            return try await inFlight.value
+        }
+        let openTask = Task<ViewSnapshot?, Error> { @MainActor [weak self] in
+            guard let self else { return nil }
+            return try await self.openBatchViewSessionCore(sessionId: sessionId, context: context)
+        }
+        inFlightViewOpens[sessionId] = openTask
+        defer { inFlightViewOpens.removeValue(forKey: sessionId) }
+        return try await openTask.value
+    }
+
+    private func openBatchViewSessionCore(
+        sessionId: String,
+        context: BatchViewOpenContext
+    ) async throws -> ViewSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return nil }
         if let existingDriver = viewDrivers.removeValue(forKey: sessionId) {
             viewTasks.removeValue(forKey: sessionId)?.forEach { $0.cancel() }
             viewSnapshots.removeValue(forKey: sessionId)
@@ -1280,6 +1647,10 @@ final class UiHostController {
             batchMemberIds: context.batchMemberIds,
             pendingSyncFileIds: context.pendingSyncFileIds
         )
+        guard !isClosed, !isAuthorizationRevoked, !Task.isCancelled else {
+            _ = try? await driver.close()
+            return nil
+        }
         attachViewDriver(sessionId: sessionId, driver: driver)
         if viewSnapshots[sessionId]?.phase == .idle {
             _ = await dispatchView(sessionId: sessionId, .requestPage(direction: .initial))
@@ -1288,6 +1659,13 @@ final class UiHostController {
     }
 
     private func attachViewDriver(sessionId: String, driver: any UiViewDriver) {
+        // P1-8: If an older driver somehow occupied `sessionId`, cancel its stream tasks and close it cleanly!
+        if let oldDriver = viewDrivers.removeValue(forKey: sessionId) {
+            viewTasks.removeValue(forKey: sessionId)?.forEach { $0.cancel() }
+            Task { @MainActor in
+                _ = try? await oldDriver.close()
+            }
+        }
         viewDrivers[sessionId] = driver
         if let initial = try? driver.snapshot() {
             applyViewEnvelope(sessionId: sessionId, envelope: initial)
@@ -2089,18 +2467,40 @@ final class UiHostController {
             _ = try? await previous.close()
         }
         remoteSyncLibrary = remoteLibrary
+        auxiliaryRemoteSyncCloser = remoteLibrary
         let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
         applyTargetStatus(decoded)
+        // P1-3: Re-verify connection state when remote sync attaches/recovers after disconnect!
+        if connectionSnapshot?.phase != .connected {
+            _ = await dispatchConnection(.connect)
+        }
         return decoded
+    }
+
+    /// Registers an auxiliary closeable library handle for tests verifying P1-10 shutdown error propagation.
+    func registerAuxiliaryCloseableLibrariesForTesting(
+        remoteSync: (any CloseableLibraryHandle)? = nil,
+        managementPaired: (any CloseableLibraryHandle)? = nil
+    ) {
+        if let remoteSync {
+            auxiliaryRemoteSyncCloser = remoteSync
+        }
+        if let managementPaired {
+            auxiliaryManagementPairedCloser = managementPaired
+        }
     }
 
     @discardableResult
     func detachRemoteSyncLibrary() async -> TargetStatusSnapshot? {
         do {
             let json = try await appDriver.detachRemoteSyncLibrary()
-            if let prev = remoteSyncLibrary {
-                remoteSyncLibrary = nil
-                _ = try? await prev.close()
+            remoteSyncLibrary = nil
+            if let closer = auxiliaryRemoteSyncCloser {
+                auxiliaryRemoteSyncCloser = nil
+                let outcome = try await closer.closeAuxiliaryLibrary()
+                if let err = outcome.firstError {
+                    recordError(UiError(code: .internal, message: "Remote sync library close error: \(err)"))
+                }
             }
             let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
             applyTargetStatus(decoded)
@@ -2125,6 +2525,21 @@ final class UiHostController {
             )
             let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
             applyTargetStatus(decoded)
+
+            // P0-2: Immediately detach & close any live management handle that is no longer authorized!
+            let mustDetach: Bool
+            if !localManagement && !remoteManagement {
+                mustDetach = (managementDriver != nil || auxiliaryManagementPairedCloser != nil)
+            } else if attachedManagementMode == .localUnix && !localManagement {
+                mustDetach = true
+            } else if attachedManagementMode == .remotePaired && !remoteManagement {
+                mustDetach = true
+            } else {
+                mustDetach = false
+            }
+            if mustDetach {
+                await detachManagementSession()
+            }
             return decoded
         } catch {
             recordError(error)
@@ -2200,27 +2615,94 @@ final class UiHostController {
         }
     }
 
-    /// Wave 3B handoff: attach local Unix management socket session on top of `TroveUiApp`.
+    /// Wave 3B handoff: attach local Unix management socket session on top of `UiAppDriver`.
     @discardableResult
-    func attachManagementUnix(managementSock: String, workspaceId: String) throws -> TroveUiManagement {
-        guard let uiApp else { throw UiHostError.managementUnavailable }
-        let handle = try uiApp.attachManagementUnix(managementSock: managementSock, workspaceId: workspaceId)
-        attachManagementDriver(handle)
+    func attachManagementUnix(managementSock: String, workspaceId: String) throws -> any UiManagementDriver {
+        guard !isClosed, !isAuthorizationRevoked else { throw UiHostError.managementUnavailable }
+        if let status = targetStatus, !status.localManagementAuthorized {
+            throw UiError(code: .permissionDenied, message: "Local management authorization is disabled.")
+        }
+        let driver = try appDriver.attachManagementUnixDriver(
+            managementSock: managementSock,
+            workspaceId: workspaceId
+        )
+        attachedManagementMode = .localUnix
+        attachManagementDriver(driver, mode: .localUnix)
         _ = refreshTargetStatus()
-        return handle
+        return driver
     }
 
-    /// Wave 3B handoff: attach paired remote management session on top of `TroveUiApp`.
+    /// Wave 3B handoff: attach paired remote management session on top of `UiAppDriver`.
     @discardableResult
-    func attachManagementPaired(managementToken: String, workspaceId: String) throws -> TroveUiManagement {
-        guard let uiApp else { throw UiHostError.managementUnavailable }
-        let handle = try uiApp.attachManagementPaired(managementToken: managementToken, workspaceId: workspaceId)
-        attachManagementDriver(handle)
+    func attachManagementPaired(managementToken: String, workspaceId: String) throws -> any UiManagementDriver {
+        guard !isClosed, !isAuthorizationRevoked else { throw UiHostError.managementUnavailable }
+        if let status = targetStatus, !status.remoteManagementAuthorized {
+            throw UiError(code: .permissionDenied, message: "Remote management authorization is disabled.")
+        }
+        let driver = try appDriver.attachManagementPairedDriver(
+            managementToken: managementToken,
+            workspaceId: workspaceId
+        )
+        attachedManagementMode = .remotePaired
+        attachManagementDriver(driver, mode: .remotePaired)
         _ = refreshTargetStatus()
-        return handle
+        return driver
     }
 
-    /// Attach a remote management execution node targeting an independent paired HTTPS `TroveLibrary` (E01).
+    /// Connects a dedicated paired `TroveLibrary` for an independent remote management execution node
+    /// and attaches it via `attachManagementPairedLibrary` (P1-2).
+    @discardableResult
+    func attachManagementPairedEndpoint(
+        managementNodeId: String,
+        managementPairingId: String,
+        platformSock: String,
+        managementSock: String?,
+        managementToken: String,
+        workspaceId: String,
+        fileGrantToken: String? = nil,
+        mediaCacheRoot: String? = nil
+    ) async throws -> any UiManagementDriver {
+        guard !isClosed, !isAuthorizationRevoked else { throw UiHostError.managementUnavailable }
+        if let status = targetStatus, !status.remoteManagementAuthorized {
+            throw UiError(code: .permissionDenied, message: "Remote management authorization is disabled.")
+        }
+        let cacheRoot = mediaCacheRoot
+            ?? launchConfiguration?.mediaCacheRoot
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("TroveMediaCache").path
+        let pairedLib: TroveLibrary
+        if let connector = pairedManagementLibraryConnector {
+            pairedLib = try await connector(
+                platformSock,
+                managementSock,
+                workspaceId,
+                fileGrantToken ?? launchConfiguration?.fileGrantToken,
+                cacheRoot,
+                managementPairingId
+            )
+        } else {
+            pairedLib = try await TroveLibrary.connectDaemon(
+                platformSock: platformSock,
+                managementSock: managementSock,
+                workspaceId: workspaceId,
+                fileGrantToken: fileGrantToken ?? launchConfiguration?.fileGrantToken,
+                mediaCacheRoot: cacheRoot,
+                location: .pair(pairingId: managementPairingId)
+            )
+        }
+        do {
+            return try await attachManagementPairedLibrary(
+                managementNodeId: managementNodeId,
+                pairedLibrary: pairedLib,
+                managementToken: managementToken,
+                workspaceId: workspaceId
+            )
+        } catch {
+            _ = try? await pairedLib.close()
+            throw error
+        }
+    }
+
+    /// Attach a remote management execution node targeting an independent paired HTTPS `TroveLibrary` (E01 / P1-2).
     @discardableResult
     func attachManagementPairedLibrary(
         managementNodeId: String,
@@ -2228,17 +2710,22 @@ final class UiHostController {
         managementToken: String,
         workspaceId: String
     ) async throws -> any UiManagementDriver {
+        guard !isClosed, !isAuthorizationRevoked else { throw UiHostError.managementUnavailable }
+        if let status = targetStatus, !status.remoteManagementAuthorized {
+            throw UiError(code: .permissionDenied, message: "Remote management authorization is disabled.")
+        }
         let driver = try await appDriver.attachManagementPairedLibraryDriver(
             managementNodeId: managementNodeId,
             pairedLibrary: pairedLibrary,
             managementToken: managementToken,
             workspaceId: workspaceId
         )
+        await replaceManagementDriver(driver, mode: .remotePaired)
         if let previous = managementPairedLibrary, previous !== pairedLibrary {
             _ = try? await previous.close()
         }
         managementPairedLibrary = pairedLibrary
-        await replaceManagementDriver(driver)
+        auxiliaryManagementPairedCloser = pairedLibrary
         _ = refreshTargetStatus()
         return driver
     }
@@ -2247,51 +2734,80 @@ final class UiHostController {
     /// invalidates any previous attachment generation, clears stale management state, closes the previous
     /// driver, starts streaming its snapshots & facts, and syncs live `JobsBadge` counts to the sidebar (3B-P0-4).
     func attachManagementDriver(_ driver: any UiManagementDriver) {
-        let previousDriver = detachManagementStateLocked()
-        if let previousDriver {
+        attachManagementDriver(driver, mode: .external)
+    }
+
+    private func attachManagementDriver(_ driver: any UiManagementDriver, mode: AttachedManagementMode) {
+        let (previousDriver, previousPairedCloser) = detachManagementStateLocked()
+        if previousDriver != nil || previousPairedCloser != nil {
             Task { @MainActor in
-                _ = try? await previousDriver.close()
+                if let previousDriver {
+                    _ = try? await previousDriver.close()
+                }
+                if let previousPairedCloser {
+                    _ = try? await previousPairedCloser.closeAuxiliaryLibrary()
+                }
             }
         }
-        installManagementDriver(driver)
+        installManagementDriver(driver, mode: mode)
     }
 
     /// Async variant awaiting `previousDriver.close()` before attaching the replacement driver (3B-P0-4).
     func replaceManagementDriver(_ driver: any UiManagementDriver) async {
+        await replaceManagementDriver(driver, mode: .external)
+    }
+
+    private func replaceManagementDriver(_ driver: any UiManagementDriver, mode: AttachedManagementMode) async {
         await detachManagementSession()
         guard !isClosed, !isAuthorizationRevoked else {
             _ = try? await driver.close()
             return
         }
-        installManagementDriver(driver)
+        installManagementDriver(driver, mode: mode)
     }
 
-    /// Detaches and closes the current management session, immediately clearing cached snapshots & notifying observers (3B-P0-4).
+    /// Detaches and closes the current management session AND any paired management library,
+    /// immediately clearing cached snapshots & notifying observers (3B-P0-4, P0-2).
     func detachManagementSession() async {
-        let previousDriver = detachManagementStateLocked()
+        let (previousDriver, previousPairedCloser) = detachManagementStateLocked()
         if let previousDriver {
             _ = try? await previousDriver.close()
         }
+        if let previousPairedCloser {
+            do {
+                let outcome = try await previousPairedCloser.closeAuxiliaryLibrary()
+                if let err = outcome.firstError {
+                    recordError(UiError(code: .internal, message: "Management paired library close error: \(err)"))
+                }
+            } catch {
+                recordError(error)
+            }
+        }
     }
 
-    private func detachManagementStateLocked() -> (any UiManagementDriver)? {
+    private func detachManagementStateLocked() -> ((any UiManagementDriver)?, (any CloseableLibraryHandle)?) {
         managementAttachmentGeneration &+= 1
         managementTasks.forEach { $0.cancel() }
         managementTasks.removeAll()
         managementWatermark = EnvelopeWatermark()
         let previousDriver = managementDriver
+        let previousPairedCloser = auxiliaryManagementPairedCloser
         managementDriver = nil
+        attachedManagementMode = .none
+        managementPairedLibrary = nil
+        auxiliaryManagementPairedCloser = nil
         managementSnapshot = nil
         lastSyncedJobsBadge = nil
         for observer in managementClearedObservers.values {
             observer()
         }
-        return previousDriver
+        return (previousDriver, previousPairedCloser)
     }
 
-    private func installManagementDriver(_ driver: any UiManagementDriver) {
+    private func installManagementDriver(_ driver: any UiManagementDriver, mode: AttachedManagementMode) {
         let generation = managementAttachmentGeneration
         managementDriver = driver
+        attachedManagementMode = mode
 
         if let initial = try? driver.snapshot() {
             applyManagementEnvelope(initial, generation: generation)
@@ -2322,37 +2838,51 @@ final class UiHostController {
 
     /// Returns the attached `UiManagementDriver` or attaches via configured independent management
     /// execution target (paired remote management token OR local Unix management socket).
+    /// Enforces `targetStatus` authorization FIRST so disabled management NEVER operates (P0-2).
     @discardableResult
     func ensureManagementSession() throws -> any UiManagementDriver {
         guard !isClosed, !isAuthorizationRevoked else {
             throw UiHostError.managementUnavailable
         }
+        let status = targetStatus
+        let allowLocal = status?.localManagementAuthorized ?? (launchConfiguration?.localManagementAuthorized ?? true)
+        let allowRemote = status?.remoteManagementAuthorized ?? (launchConfiguration?.remoteManagementAuthorized ?? true)
+
+        if !allowLocal && !allowRemote {
+            throw UiError(code: .permissionDenied, message: "Management authorization is disabled.")
+        }
         if let existing = managementDriver {
+            if attachedManagementMode == .localUnix && !allowLocal {
+                throw UiError(code: .permissionDenied, message: "Local management authorization is disabled.")
+            }
+            if attachedManagementMode == .remotePaired && !allowRemote {
+                throw UiError(code: .permissionDenied, message: "Remote management authorization is disabled.")
+            }
             return existing
         }
         if let config = launchConfiguration {
             // Respect explicit remote management token target independently of local library target.
-            if let token = config.managementToken,
-               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               config.remoteManagementAuthorized != false
+            if allowRemote,
+               let token = config.managementToken,
+               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             {
                 let driver = try appDriver.attachManagementPairedDriver(
                     managementToken: token,
                     workspaceId: config.workspaceId
                 )
-                attachManagementDriver(driver)
+                attachManagementDriver(driver, mode: .remotePaired)
                 _ = refreshTargetStatus()
                 return driver
             }
-            if let sock = config.managementSock,
-               !sock.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               config.localManagementAuthorized != false
+            if allowLocal,
+               let sock = config.managementSock,
+               !sock.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             {
                 let driver = try appDriver.attachManagementUnixDriver(
                     managementSock: sock,
                     workspaceId: config.workspaceId
                 )
-                attachManagementDriver(driver)
+                attachManagementDriver(driver, mode: .localUnix)
                 _ = refreshTargetStatus()
                 return driver
             }
@@ -2637,8 +3167,7 @@ final class UiHostController {
 
         case let .openMediaInPane(tabId, paneId, media):
             guard !isAuthorizationRevoked else { return }
-            let seqKey = "\(media.rowId)|\(media.fileId)|\(media.expectedHash)"
-            if let pending = pendingMediaOpenSourcesByKey.removeValue(forKey: seqKey),
+            if let pending = consumePendingMediaOpenSource(for: media),
                viewDrivers[pending.sessionId] != nil
             {
                 sequenceOpenedPaneIds.insert(paneId)
@@ -2887,6 +3416,10 @@ final class UiHostController {
         isAuthorizationRevoked = true
         pendingMediaOpenSourcesByKey.removeAll()
         sequenceOpenedPaneIds.removeAll()
+        for (_, task) in inFlightViewOpens {
+            task.cancel()
+        }
+        inFlightViewOpens.removeAll()
 
         // 1. Clear views catalog.
         viewsCatalog = .init()
@@ -3077,6 +3610,7 @@ final class UiHostController {
         }
 
         for sessionId in viewSessionIds {
+            inFlightViewOpens.removeValue(forKey: sessionId)?.cancel()
             if let driver = viewDrivers.removeValue(forKey: sessionId) {
                 _ = try? await driver.close()
             }
@@ -3160,6 +3694,11 @@ final class UiHostController {
             errors.append("workspace: \(error.localizedDescription)")
         }
 
+        for (_, task) in inFlightViewOpens {
+            task.cancel()
+        }
+        inFlightViewOpens.removeAll()
+
         for (sessionId, driver) in viewDrivers {
             do {
                 let report = try await driver.close()
@@ -3206,7 +3745,7 @@ final class UiHostController {
         }
 
         // Stop management observation streams WITHOUT cancelling running backend jobs!
-        let mgmt = detachManagementStateLocked()
+        let (mgmt, pairedMgmtCloser) = detachManagementStateLocked()
         if let mgmt {
             do {
                 let report = try await mgmt.close()
@@ -3219,7 +3758,7 @@ final class UiHostController {
         coreTasks.forEach { $0.cancel() }
         coreTasks.removeAll()
 
-        // 4. Close TroveUiApp and owned TroveLibrary.
+        // 4. Close TroveUiApp and all owned / auxiliary TroveLibrary handles (reporting ALL close errors, P1-10!).
         do {
             let appReport = try await appDriver.close()
             if !appReport.clean { errors.append(contentsOf: appReport.errors) }
@@ -3227,13 +3766,33 @@ final class UiHostController {
             errors.append("uiApp: \(error.localizedDescription)")
         }
 
-        if let remoteLib = remoteSyncLibrary {
-            remoteSyncLibrary = nil
-            _ = try? await remoteLib.close()
+        remoteSyncLibrary = nil
+        if let remoteCloser = auxiliaryRemoteSyncCloser {
+            auxiliaryRemoteSyncCloser = nil
+            do {
+                let outcome = try await remoteCloser.closeAuxiliaryLibrary()
+                if let first = outcome.firstError {
+                    errors.append("remoteSyncLibrary: \(first)")
+                }
+                for cleanupErr in outcome.cleanupErrors {
+                    errors.append("remoteSyncLibraryCleanup: \(cleanupErr)")
+                }
+            } catch {
+                errors.append("remoteSyncLibrary: \(error.localizedDescription)")
+            }
         }
-        if let pairedMgmtLib = managementPairedLibrary {
-            managementPairedLibrary = nil
-            _ = try? await pairedMgmtLib.close()
+        if let pairedMgmtCloser {
+            do {
+                let outcome = try await pairedMgmtCloser.closeAuxiliaryLibrary()
+                if let first = outcome.firstError {
+                    errors.append("managementPairedLibrary: \(first)")
+                }
+                for cleanupErr in outcome.cleanupErrors {
+                    errors.append("managementPairedLibraryCleanup: \(cleanupErr)")
+                }
+            } catch {
+                errors.append("managementPairedLibrary: \(error.localizedDescription)")
+            }
         }
 
         if let library {
@@ -3251,6 +3810,10 @@ final class UiHostController {
         }
 
         return UiCloseReport(clean: errors.isEmpty, errors: errors)
+    }
+
+    func presentExternalError(_ error: Error) {
+        recordError(error)
     }
 
     private func recordError(_ error: Error) {

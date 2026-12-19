@@ -14,6 +14,8 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var launchTask: Task<Void, Never>?
     private var closeAllTask: Task<UiCloseReport, Never>?
+    private var isShuttingDown = false
+    private var lateLaunchCloseErrors: [String] = []
 
     /// Injectable factory for deterministic XCTest verification of default launch without process arguments.
     var hostFactory: (@MainActor (TroveLaunchConfiguration) async throws -> UiHostController)?
@@ -60,13 +62,16 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 } else {
                     host = try await UiHostController.openDefaultOrConfigured(configuration: config)
                 }
-                guard !Task.isCancelled else {
-                    _ = await host.closeAll()
+                guard !Task.isCancelled, !self.isShuttingDown else {
+                    let report = await host.closeAll()
+                    if !report.clean {
+                        self.lateLaunchCloseErrors.append(contentsOf: report.errors)
+                    }
                     return
                 }
                 self.attachHostController(host)
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !self.isShuttingDown else { return }
                 loading.showError("Failed to open workspace: \(error.localizedDescription)")
             }
         }
@@ -146,17 +151,25 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
     }
 
-    /// Cooperative shutdown drain invoked by Catalyst `⌘Q` Quit Trove or scene disconnect (3A-P0-6).
-    /// Retains ONE shared task so concurrent/repeated calls join the real drain and receive the real `UiCloseReport`.
+    /// Cooperative shutdown drain invoked by Catalyst `⌘Q` Quit Trove or scene disconnect (3A-P0-6, P1-10).
+    /// Retains ONE shared task so concurrent/repeated calls join the real drain, strictly awaits any in-flight
+    /// `launchTask` to finish (closing any late-arriving host), and reports ALL errors in `UiCloseReport`.
     func cooperativeCloseAll() async -> UiCloseReport {
         if let existing = closeAllTask {
             return await existing.value
         }
         let task = Task<UiCloseReport, Never> { @MainActor in
-            self.launchTask?.cancel()
+            self.isShuttingDown = true
+            self.lateLaunchCloseErrors.removeAll()
+            let pendingLaunch = self.launchTask
+            pendingLaunch?.cancel()
+            if let pendingLaunch {
+                await pendingLaunch.value
+            }
             self.launchTask = nil
 
-            var errors: [String] = []
+            var errors = self.lateLaunchCloseErrors
+            self.lateLaunchCloseErrors.removeAll()
             if let host = self.hostController {
                 let report = await host.closeAll()
                 if !report.clean {
@@ -333,10 +346,33 @@ final class TroveLaunchStatusViewController: UIViewController {
 final class TargetConfigurationViewController: UIViewController {
     private weak var host: UiHostController?
     private let initialConfiguration: TroveLaunchConfiguration?
+    private let defaults: UserDefaults
+    private let secretStore: any TroveSecretStore
     private let onProfileApplied: ((TroveTargetProfile) -> Void)?
 
     private var targetStatusToken: UUID?
     private var connectionToken: UUID?
+    private var isApplyingChanges = false
+    private var clearManagementTokenRequested = false
+    private(set) var lastApplyErrorMessage: String?
+
+    private struct CapturedTargetForm: Sendable {
+        let workspaceId: String
+        let libraryRoot: String?
+        let platformSock: String?
+        let pairingId: String?
+        let remoteSyncNodeId: String?
+        let remoteSyncSock: String?
+        let remoteSyncPairingId: String?
+        let managementNodeId: String?
+        let managementSock: String?
+        let managementPairingId: String?
+        let enteredManagementToken: String?
+        let clearManagementToken: Bool
+        let localManagementAuthorized: Bool
+        let remoteManagementAuthorized: Bool
+        let readOnlyCeiling: Bool
+    }
 
     private let scrollView = UIScrollView()
     private let contentStack = UIStackView()
@@ -354,7 +390,9 @@ final class TargetConfigurationViewController: UIViewController {
 
     let managementNodeField = UITextField()
     let managementSockField = UITextField()
+    let managementPairingField = UITextField()
     let managementTokenField = UITextField()
+    let clearManagementTokenButton = UIButton(type: .system)
     let localManagementSwitch = UISwitch()
     let remoteManagementSwitch = UISwitch()
     let readOnlyCeilingSwitch = UISwitch()
@@ -364,10 +402,14 @@ final class TargetConfigurationViewController: UIViewController {
     init(
         host: UiHostController?,
         initialConfiguration: TroveLaunchConfiguration? = nil,
+        defaults: UserDefaults = .standard,
+        secretStore: any TroveSecretStore = KeychainSecretStore.shared,
         onProfileApplied: ((TroveTargetProfile) -> Void)? = nil
     ) {
         self.host = host
         self.initialConfiguration = initialConfiguration ?? host?.launchConfiguration
+        self.defaults = defaults
+        self.secretStore = secretStore
         self.onProfileApplied = onProfileApplied
         super.init(nibName: nil, bundle: nil)
     }
@@ -417,71 +459,181 @@ final class TargetConfigurationViewController: UIViewController {
         }
     }
 
-    /// Programmatically applies authorization, read-only ceiling, and persisted target profile (used by Apply button & XCTest).
-    func applyChanges() async {
-        let profile = buildProfile()
-        profile.save()
+    /// Programmatically applies authorization, read-only ceiling, secret token storage, and persisted target profile
+    /// (used by Apply button & XCTest). Captures ALL form controls atomically before ANY async/stateful setter (P0-1/P0-2/P0-3/P1-2).
+    @discardableResult
+    func applyChanges() async -> Bool {
+        // P0-3: Snapshot ALL switch & text field values into an immutable struct BEFORE any callback can mutate UI!
+        let captured = captureForm()
+        let profile = makeProfile(from: captured)
+        profile.save(defaults: defaults)
+
+        // P0-1: Store or clear management token ONLY in `secretStore` (Keychain), NEVER in `UserDefaults`!
+        let effectiveManagementToken: String?
+        if let entered = captured.enteredManagementToken {
+            TroveTargetProfile.saveManagementToken(entered, workspaceId: captured.workspaceId, secretStore: secretStore)
+            effectiveManagementToken = entered
+        } else if captured.clearManagementToken {
+            TroveTargetProfile.deleteManagementToken(workspaceId: captured.workspaceId, secretStore: secretStore)
+            effectiveManagementToken = nil
+        } else {
+            effectiveManagementToken = TroveTargetProfile.loadManagementToken(
+                workspaceId: captured.workspaceId,
+                secretStore: secretStore
+            ) ?? initialConfiguration?.managementToken
+        }
+        clearManagementTokenRequested = false
+        managementTokenField.text = nil
+        updateTokenPlaceholder(workspaceId: captured.workspaceId)
+
+        lastApplyErrorMessage = nil
+        var applyErrors: [String] = []
 
         if let host {
-            _ = await host.setManagementAuthorization(
-                localManagement: localManagementSwitch.isOn,
-                remoteManagement: remoteManagementSwitch.isOn,
-                managementNodeId: normalizedText(managementNodeField)
-            )
-            _ = await host.setReadOnlyCeiling(readOnlyCeilingSwitch.isOn)
+            isApplyingChanges = true
+            defer { isApplyingChanges = false }
 
-            if let mgmtSock = normalizedText(managementSockField), !mgmtSock.isEmpty {
-                _ = try? host.attachManagementUnix(
-                    managementSock: mgmtSock,
-                    workspaceId: profile.workspaceId
-                )
-            } else if let mgmtToken = normalizedText(managementTokenField), !mgmtToken.isEmpty {
-                _ = try? host.attachManagementPaired(
-                    managementToken: mgmtToken,
-                    workspaceId: profile.workspaceId
-                )
+            // P0-2: Apply authorization FIRST so Rust and UiHostController immediately enforce disable/detach!
+            _ = await host.setManagementAuthorization(
+                localManagement: captured.localManagementAuthorized,
+                remoteManagement: captured.remoteManagementAuthorized,
+                managementNodeId: captured.managementNodeId
+            )
+
+            // P0-3: Apply captured read-only ceiling (immune to synchronous switch reset during authorization update).
+            _ = await host.setReadOnlyCeiling(captured.readOnlyCeiling)
+
+            // P0-2 & P1-2: Enforce management attachment strictly according to captured authorization switches;
+            // detach when disabled or endpoint cleared, and NEVER swallow attachment errors!
+            if !captured.localManagementAuthorized && !captured.remoteManagementAuthorized {
+                await host.detachManagementSession()
+            } else if captured.remoteManagementAuthorized, let token = effectiveManagementToken, !token.isEmpty {
+                do {
+                    if let mgmtPairing = captured.managementPairingId, !mgmtPairing.isEmpty {
+                        guard let mgmtPlatformSock = captured.platformSock
+                            ?? captured.remoteSyncSock
+                            ?? captured.managementSock
+                            ?? initialConfiguration?.platformSock,
+                            !mgmtPlatformSock.isEmpty
+                        else {
+                            throw UiError(
+                                code: .invalidArgument,
+                                message: "Paired remote management requires a platform socket alongside the pairing ID."
+                            )
+                        }
+                        _ = try await host.attachManagementPairedEndpoint(
+                            managementNodeId: captured.managementNodeId ?? mgmtPairing,
+                            managementPairingId: mgmtPairing,
+                            platformSock: mgmtPlatformSock,
+                            managementSock: captured.managementSock,
+                            managementToken: token,
+                            workspaceId: captured.workspaceId
+                        )
+                    } else {
+                        _ = try host.attachManagementPaired(
+                            managementToken: token,
+                            workspaceId: captured.workspaceId
+                        )
+                    }
+                } catch {
+                    applyErrors.append("Remote management attach failed: \(error.localizedDescription)")
+                    host.presentExternalError(error)
+                }
+            } else if captured.localManagementAuthorized, let mgmtSock = captured.managementSock, !mgmtSock.isEmpty {
+                do {
+                    _ = try host.attachManagementUnix(
+                        managementSock: mgmtSock,
+                        workspaceId: captured.workspaceId
+                    )
+                } catch {
+                    applyErrors.append("Local management attach failed: \(error.localizedDescription)")
+                    host.presentExternalError(error)
+                }
+            } else {
+                // Authorized mode has no configured endpoint/token -> detach any stale management session!
+                await host.detachManagementSession()
             }
 
-            if let remoteNode = normalizedText(remoteSyncNodeField),
-               let remoteSock = normalizedText(remoteSyncSockField),
-               let remotePairing = normalizedText(remoteSyncPairingField)
+            if let remoteNode = captured.remoteSyncNodeId,
+               let remoteSock = captured.remoteSyncSock,
+               let remotePairing = captured.remoteSyncPairingId
             {
-                let cfg = initialConfiguration ?? TroveLaunchConfiguration.fromProcessArguments([])
-                if let remoteLib = try? await TroveLibrary.connectDaemon(
-                    platformSock: remoteSock,
-                    managementSock: normalizedText(managementSockField),
-                    workspaceId: profile.workspaceId,
-                    fileGrantToken: cfg.fileGrantToken,
-                    mediaCacheRoot: cfg.mediaCacheRoot,
-                    location: .pair(pairingId: remotePairing)
-                ) {
-                    _ = try? await host.attachRemoteSyncLibrary(remoteNodeId: remoteNode, remoteLibrary: remoteLib)
+                let cfg = initialConfiguration ?? TroveLaunchConfiguration.fromProcessArguments([], secretStore: secretStore)
+                do {
+                    let remoteLib = try await TroveLibrary.connectDaemon(
+                        platformSock: remoteSock,
+                        managementSock: captured.managementSock,
+                        workspaceId: captured.workspaceId,
+                        fileGrantToken: cfg.fileGrantToken,
+                        mediaCacheRoot: cfg.mediaCacheRoot,
+                        location: .pair(pairingId: remotePairing)
+                    )
+                    _ = try await host.attachRemoteSyncLibrary(remoteNodeId: remoteNode, remoteLibrary: remoteLib)
+                } catch {
+                    applyErrors.append("Remote sync attach failed: \(error.localizedDescription)")
+                    host.presentExternalError(error)
                 }
             }
-            _ = host.refreshTargetStatus()
+
+            if let refreshed = host.refreshTargetStatus() {
+                applyTargetStatus(refreshed, forceSwitches: true)
+            }
+        }
+
+        if applyErrors.isEmpty {
             statusFeedbackLabel.text = "Applied target & execution-node configuration."
             statusFeedbackLabel.textColor = .systemGreen
+            onProfileApplied?(profile)
+            return true
+        } else {
+            let combined = applyErrors.joined(separator: "\n")
+            lastApplyErrorMessage = combined
+            statusFeedbackLabel.text = combined
+            statusFeedbackLabel.textColor = .systemRed
+            return false
         }
-        onProfileApplied?(profile)
     }
 
     func buildProfile() -> TroveTargetProfile {
-        let base = TroveTargetProfile.load() ?? TroveTargetProfile()
-        return TroveTargetProfile(
+        makeProfile(from: captureForm())
+    }
+
+    private func captureForm() -> CapturedTargetForm {
+        let base = TroveTargetProfile.load(defaults: defaults) ?? TroveTargetProfile()
+        return CapturedTargetForm(
             workspaceId: initialConfiguration?.workspaceId ?? base.workspaceId,
             libraryRoot: normalizedText(libraryRootField),
             platformSock: normalizedText(platformSockField),
             pairingId: initialConfiguration?.pairingId ?? base.pairingId,
             remoteSyncNodeId: normalizedText(remoteSyncNodeField),
-            remoteSyncPlatformSock: normalizedText(remoteSyncSockField),
+            remoteSyncSock: normalizedText(remoteSyncSockField),
             remoteSyncPairingId: normalizedText(remoteSyncPairingField),
             managementNodeId: normalizedText(managementNodeField),
             managementSock: normalizedText(managementSockField),
-            managementToken: normalizedText(managementTokenField),
-            managementPairingId: initialConfiguration?.managementPairingId ?? base.managementPairingId,
+            managementPairingId: normalizedText(managementPairingField),
+            enteredManagementToken: normalizedText(managementTokenField),
+            clearManagementToken: clearManagementTokenRequested,
             localManagementAuthorized: localManagementSwitch.isOn,
             remoteManagementAuthorized: remoteManagementSwitch.isOn,
             readOnlyCeiling: readOnlyCeilingSwitch.isOn
+        )
+    }
+
+    private func makeProfile(from form: CapturedTargetForm) -> TroveTargetProfile {
+        TroveTargetProfile(
+            workspaceId: form.workspaceId,
+            libraryRoot: form.libraryRoot,
+            platformSock: form.platformSock,
+            pairingId: form.pairingId,
+            remoteSyncNodeId: form.remoteSyncNodeId,
+            remoteSyncPlatformSock: form.remoteSyncSock,
+            remoteSyncPairingId: form.remoteSyncPairingId,
+            managementNodeId: form.managementNodeId,
+            managementSock: form.managementSock,
+            managementPairingId: form.managementPairingId,
+            localManagementAuthorized: form.localManagementAuthorized,
+            remoteManagementAuthorized: form.remoteManagementAuthorized,
+            readOnlyCeiling: form.readOnlyCeiling
         )
     }
 
@@ -552,10 +704,29 @@ final class TargetConfigurationViewController: UIViewController {
         contentStack.addArrangedSubview(makeSectionHeader("Management Execution Node & Authorization"))
         configureTextField(managementNodeField, placeholder: "Execution Node ID (independent of library)", id: "trove.target-config.management-node")
         configureTextField(managementSockField, placeholder: "Local Management Unix Socket", id: "trove.target-config.management-sock")
+        configureTextField(managementPairingField, placeholder: "Paired Remote Management Pairing ID", id: "trove.target-config.management-pairing")
         configureTextField(managementTokenField, placeholder: "Paired Remote Management Token", id: "trove.target-config.management-token")
+        managementTokenField.isSecureTextEntry = true
+        managementTokenField.textContentType = .password
+        managementTokenField.spellCheckingType = .no
+
+        var clearTokCfg = UIButton.Configuration.plain()
+        clearTokCfg.title = "Clear Saved Token"
+        clearTokCfg.baseForegroundColor = .systemRed
+        clearManagementTokenButton.configuration = clearTokCfg
+        clearManagementTokenButton.accessibilityIdentifier = "trove.target-config.clear-token"
+        clearManagementTokenButton.addTarget(self, action: #selector(handleClearManagementToken), for: .touchUpInside)
+
+        let tokenRow = UIStackView(arrangedSubviews: [managementTokenField, clearManagementTokenButton])
+        tokenRow.axis = .horizontal
+        tokenRow.spacing = 8
+        tokenRow.alignment = .center
+        clearManagementTokenButton.setContentHuggingPriority(.required, for: .horizontal)
+
         contentStack.addArrangedSubview(managementNodeField)
         contentStack.addArrangedSubview(managementSockField)
-        contentStack.addArrangedSubview(managementTokenField)
+        contentStack.addArrangedSubview(managementPairingField)
+        contentStack.addArrangedSubview(tokenRow)
 
         localManagementSwitch.accessibilityIdentifier = "trove.target-config.local-mgmt-auth"
         remoteManagementSwitch.accessibilityIdentifier = "trove.target-config.remote-mgmt-auth"
@@ -572,7 +743,8 @@ final class TargetConfigurationViewController: UIViewController {
     }
 
     private func populateInitialValues() {
-        let saved = TroveTargetProfile.load()
+        let saved = TroveTargetProfile.load(defaults: defaults)
+        let workspaceId = initialConfiguration?.workspaceId ?? saved?.workspaceId ?? "default"
         libraryRootField.text = initialConfiguration?.libraryRoot ?? saved?.libraryRoot
         platformSockField.text = initialConfiguration?.platformSock ?? saved?.platformSock
         remoteSyncNodeField.text = initialConfiguration?.remoteSyncNodeId ?? saved?.remoteSyncNodeId
@@ -580,13 +752,18 @@ final class TargetConfigurationViewController: UIViewController {
         remoteSyncPairingField.text = initialConfiguration?.remoteSyncPairingId ?? saved?.remoteSyncPairingId
         managementNodeField.text = host?.targetStatus?.managementNodeId ?? initialConfiguration?.managementNodeId ?? saved?.managementNodeId
         managementSockField.text = initialConfiguration?.managementSock ?? saved?.managementSock
-        managementTokenField.text = initialConfiguration?.managementToken ?? saved?.managementToken
+        managementPairingField.text = initialConfiguration?.managementPairingId ?? saved?.managementPairingId
+        // P0-1: NEVER echo back any saved token in plaintext; show placeholder when configured!
+        managementTokenField.text = nil
+        clearManagementTokenRequested = false
+        updateTokenPlaceholder(workspaceId: workspaceId)
+
         localManagementSwitch.isOn = host?.targetStatus?.localManagementAuthorized ?? initialConfiguration?.localManagementAuthorized ?? saved?.localManagementAuthorized ?? false
         remoteManagementSwitch.isOn = host?.targetStatus?.remoteManagementAuthorized ?? initialConfiguration?.remoteManagementAuthorized ?? saved?.remoteManagementAuthorized ?? false
         readOnlyCeilingSwitch.isOn = host?.targetStatus?.readOnlyCeiling ?? initialConfiguration?.readOnlyCeiling ?? saved?.readOnlyCeiling ?? false
 
         if let status = host?.targetStatus {
-            applyTargetStatus(status)
+            applyTargetStatus(status, forceSwitches: true)
         } else {
             activeTargetLabel.text = "Library: \(libraryRootField.text ?? "Local Synced Library")"
         }
@@ -595,11 +772,25 @@ final class TargetConfigurationViewController: UIViewController {
         }
     }
 
-    private func applyTargetStatus(_ status: TargetStatusSnapshot) {
+    private func updateTokenPlaceholder(workspaceId: String) {
+        let hasStoredToken = TroveTargetProfile.loadManagementToken(workspaceId: workspaceId, secretStore: secretStore) != nil
+            || !(initialConfiguration?.managementToken ?? "").isEmpty
+        if hasStoredToken && !clearManagementTokenRequested {
+            managementTokenField.placeholder = "Configured (leave blank to keep)"
+            clearManagementTokenButton.isHidden = false
+        } else {
+            managementTokenField.placeholder = "Paired Remote Management Token"
+            clearManagementTokenButton.isHidden = true
+        }
+    }
+
+    private func applyTargetStatus(_ status: TargetStatusSnapshot, forceSwitches: Bool = false) {
         activeTargetLabel.text = status.targetSummaryText
-        localManagementSwitch.isOn = status.localManagementAuthorized
-        remoteManagementSwitch.isOn = status.remoteManagementAuthorized
-        readOnlyCeilingSwitch.isOn = status.readOnlyCeiling
+        if forceSwitches || !isApplyingChanges {
+            localManagementSwitch.isOn = status.localManagementAuthorized
+            remoteManagementSwitch.isOn = status.remoteManagementAuthorized
+            readOnlyCeilingSwitch.isOn = status.readOnlyCeiling
+        }
         if let node = status.managementNodeId, !node.isEmpty, (managementNodeField.text ?? "").isEmpty {
             managementNodeField.text = node
         }
@@ -649,10 +840,20 @@ final class TargetConfigurationViewController: UIViewController {
         dismiss(animated: true)
     }
 
+    @objc private func handleClearManagementToken() {
+        clearManagementTokenRequested = true
+        managementTokenField.text = nil
+        let workspaceId = initialConfiguration?.workspaceId ?? TroveTargetProfile.load(defaults: defaults)?.workspaceId ?? "default"
+        TroveTargetProfile.deleteManagementToken(workspaceId: workspaceId, secretStore: secretStore)
+        updateTokenPlaceholder(workspaceId: workspaceId)
+        statusFeedbackLabel.text = "Saved management token cleared."
+        statusFeedbackLabel.textColor = .secondaryLabel
+    }
+
     @objc private func handleApply() {
         Task { @MainActor in
-            await applyChanges()
-            if presentingViewController != nil {
+            let succeeded = await applyChanges()
+            if succeeded, presentingViewController != nil {
                 dismiss(animated: true)
             }
         }

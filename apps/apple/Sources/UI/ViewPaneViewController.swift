@@ -687,9 +687,10 @@ final class ViewPaneViewController: UIViewController {
             let resolvedWorkId: String? = isOrphan ? nil : inspSnap.resolvedWorkId
             let resolvedArtifactId: String? = isOrphan ? nil : (inspSnap.resolvedArtifactId ?? member.artifactId)
             let resolvedBindingId: String? = isOrphan ? nil : (inspSnap.resolvedBindingId ?? member.bindingId)
+            let canonicalRowId = inspSnap.target?.rowId ?? self.currentSnapshot?.selection ?? member.fileId
             let binding = MediaPaneBinding(
                 title: member.title,
-                rowId: member.fileId,
+                rowId: canonicalRowId,
                 workId: resolvedWorkId,
                 artifactId: resolvedArtifactId,
                 bindingId: resolvedBindingId,
@@ -703,7 +704,7 @@ final class ViewPaneViewController: UIViewController {
             let openTarget = MediaOpenTarget(
                 sessionId: self.sessionId,
                 queryGeneration: self.currentSnapshot?.generation ?? 1,
-                rowId: self.currentSnapshot?.selection ?? member.fileId,
+                rowId: canonicalRowId,
                 title: member.title,
                 workId: resolvedWorkId,
                 artifactId: resolvedArtifactId,
@@ -1015,8 +1016,12 @@ final class ViewPaneViewController: UIViewController {
     // MARK: - Snapshot Rendering
 
     private func applyViewSnapshot(_ snapshot: ViewSnapshot) {
-        let previousLayout = currentSnapshot?.layout
-        if snapshot.generation != lastPaginationGeneration {
+        let previousSnapshot = currentSnapshot
+        let previousLayout = previousSnapshot?.layout
+        let windowChanged = previousSnapshot?.rows.first?.rowId != snapshot.rows.first?.rowId
+            || previousSnapshot?.rows.last?.rowId != snapshot.rows.last?.rowId
+            || previousSnapshot?.rows.count != snapshot.rows.count
+        if snapshot.generation != lastPaginationGeneration || windowChanged {
             lastPaginationGeneration = snapshot.generation
             lastNextPageRequestKey = nil
             lastPrevPageRequestKey = nil

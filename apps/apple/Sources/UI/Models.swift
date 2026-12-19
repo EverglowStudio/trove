@@ -1080,11 +1080,16 @@ struct SubscriptionViewConfiguration: Sendable, Equatable {
 
     static let defaultActionKeys: Set<String> = [
         "subscription.add",
+        "subscription.create",
         "subscription.edit",
         "subscription.toggleEnabled",
+        "subscription.toggle_enabled",
         "subscription.syncPaid",
+        "subscription.sync_paid",
         "subscription.runNow",
+        "subscription.run_now",
         "job.viewResults",
+        "job.view_results",
         "job.cancel",
     ]
 
@@ -1129,8 +1134,20 @@ struct SubscriptionViewConfiguration: Sendable, Equatable {
         !visibleFieldKeys.isDisjoint(with: ["history.lastRunAt", "history.lastImported", "history.lastStatus"])
     }
 
+    var showAddAction: Bool {
+        !enabledActionKeys.isDisjoint(with: ["subscription.add", "subscription.create"])
+    }
+
+    var showSyncPaidAction: Bool {
+        !enabledActionKeys.isDisjoint(with: ["subscription.syncPaid", "subscription.sync_paid"])
+    }
+
+    var canToggleEnabled: Bool {
+        !enabledActionKeys.isDisjoint(with: ["subscription.toggleEnabled", "subscription.toggle_enabled"])
+    }
+
     var showToggleAction: Bool {
-        enabledActionKeys.contains("subscription.toggleEnabled") || visibleFieldKeys.contains("subscription.enabled")
+        canToggleEnabled || visibleFieldKeys.contains("subscription.enabled")
     }
 
     var showEditAction: Bool {
@@ -1138,11 +1155,11 @@ struct SubscriptionViewConfiguration: Sendable, Equatable {
     }
 
     var showRunNowAction: Bool {
-        enabledActionKeys.contains("subscription.runNow")
+        !enabledActionKeys.isDisjoint(with: ["subscription.runNow", "subscription.run_now"])
     }
 
     var showViewJobAction: Bool {
-        !enabledActionKeys.isDisjoint(with: ["job.viewResults", "subscription.viewRuns"])
+        !enabledActionKeys.isDisjoint(with: ["job.viewResults", "job.view_results", "subscription.viewRuns", "subscription.view_runs"])
     }
 
     var showCancelJobAction: Bool {
@@ -1167,7 +1184,11 @@ struct SubscriptionViewConfiguration: Sendable, Equatable {
         let configuredActions = Set(spec.actions.map(\.key))
         let fields = configuredFields.isEmpty ? defaultFieldKeys : configuredFields
         let actions: Set<String>
-        if !configuredActions.isEmpty || (isCustomPersisted && !configuredFields.isEmpty) {
+        if !isCustomPersisted && viewId == "subscriptions" {
+            // Built-in default subscriptions view preserves the full standard action set
+            // (Add, Edit, Toggle Enabled, Run Now, Paid Sync, View Job, Cancel).
+            actions = defaultActionKeys.union(configuredActions)
+        } else if !configuredActions.isEmpty || (isCustomPersisted && !configuredFields.isEmpty) {
             actions = configuredActions
         } else {
             actions = defaultActionKeys
