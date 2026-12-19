@@ -20,6 +20,8 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
 use tokio::sync::{Notify, broadcast, watch};
 use trove_core::library::{
     ItemQueryScope, ItemReadVersion, ItemVersion, Library,
@@ -33,20 +35,20 @@ use trove_ui::{
     ActionCenter, ActionCenterSnapshot, ActionIntent, ActionReply, ActionWork, ActivityIntent,
     ActivityReply, ActivitySession, ActivitySnapshot, ActivityWork, BatchViewOpenContext,
     BoundaryNotice, BuiltinViewAlias, Capabilities, CommandPersistenceStore, CommandReceipt,
-    ConnectionIntent, ConnectionSession, ConnectionSnapshot, DirectoryMountContext,
-    EditorPermissions, InMemoryCommandStore,
-    InspectorIntent, InspectorSession, InspectorSnapshot, JobRowState, JobsBadge, LayoutChrome,
-    ListColumnPreferences, MediaItemKind, MediaOpenTarget, MediaSequenceSource,
-    MediaSequenceWindow, MediaStageClosePhase, MediaStageError, MediaStageErrorKind,
-    MediaStageFact, MediaStageIntent, MediaStageReply, MediaStageSession, MediaStageSnapshot,
-    MediaStageWork, OutputLease, PageRequestDirection, PlaybackIntent, PlaybackState,
-    ReconcileOutcome, Rect, ResourceBudget, SyncCommitRecord, SyncCommitState, ThumbnailIntent,
-    ThumbnailKey, ThumbnailReply, ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork,
-    UiError, UiErrorCode, VIEW_PAGE_SIZE, ViewEditorIntent, ViewEditorReply, ViewEditorSession,
-    ViewEditorSnapshot, ViewEditorWork, ViewIntent, ViewReference, ViewReply, ViewSession,
-    ViewSnapshot, ViewThisBatchState, ViewWork, WorkspaceIntent, WorkspaceReply, WorkspaceSession,
-    WorkspaceSnapshot, WorkspaceWork, build_batch_view_context, build_batch_works_view_spec,
-    compute_layout_with_stacks,
+    ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession, ConnectionSnapshot,
+    ConnectionWork, DirectoryMountContext, EditorPermissions, InMemoryCommandStore,
+    InspectorIntent, InspectorReply, InspectorSession, InspectorSnapshot, InspectorWork,
+    JobRowState, JobsBadge, LayoutChrome, ListColumnPreferences, MediaItemKind, MediaOpenTarget,
+    MediaPaneBinding, MediaSequenceSource, MediaSequenceWindow, MediaStageClosePhase,
+    MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageReply,
+    MediaStageSession, MediaStageSnapshot, MediaStageWork, OutputLease, PageRequestDirection,
+    PlaybackIntent, PlaybackState, ReconcileOutcome, Rect, ResourceBudget, SyncCommitRecord,
+    SyncCommitState, ThumbnailIntent, ThumbnailKey, ThumbnailReply, ThumbnailWindowSession,
+    ThumbnailWindowSnapshot, ThumbnailWork, UiError, UiErrorCode, VIEW_PAGE_SIZE,
+    ViewEditorIntent, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork,
+    ViewIntent, ViewReference, ViewReply, ViewSession, ViewSnapshot, ViewThisBatchState, ViewWork,
+    WorkspaceIntent, WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceWork,
+    build_batch_view_context, build_batch_works_view_spec, compute_layout_with_stacks,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, CommitSettlementCheck, SyncWatermarkSnapshot,
         check_commit_settled, confirm_remote_watermark_snapshot,
@@ -71,6 +73,8 @@ type ActiveStageMedia = Arc<Mutex<Option<(u64, Arc<TroveLibraryMedia>)>>>;
 const MEDIA_STAGE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded wait for in-flight Rust media reads to drain before proceeding with media close.
 const MEDIA_READ_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded wait for host-owned activity watch stop acknowledgements (`StopWatchJobProgress`).
+const ACTIVITY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Typed FFI error boundary for all `trove-ui` sessions and application factory methods.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -356,6 +360,7 @@ struct RegistryState {
     closing_orphans: Vec<Arc<dyn ClosableSession>>,
     action_center: Option<Weak<TroveUiActionCenter>>,
     views: Vec<Weak<TroveUiView>>,
+    view_editors: Vec<Weak<TroveUiViewEditor>>,
     connections: Vec<Weak<TroveUiConnection>>,
     activities: Vec<Weak<TroveUiActivity>>,
     #[cfg(unix)]
@@ -422,34 +427,6 @@ impl ChildRegistry {
             tag,
             session: Arc::downgrade(&erased),
         });
-        Ok(())
-    }
-
-    async fn register_or_drain_async<T: ClosableSession + 'static>(
-        &self,
-        tag: ChildTag,
-        child: &Arc<T>,
-    ) -> Result<(), UiFfiError> {
-        let erased: Arc<dyn ClosableSession> = child.clone();
-        let rejected = {
-            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-            if state.closing {
-                true
-            } else {
-                state
-                    .children
-                    .retain(|entry| entry.session.strong_count() > 0);
-                state.children.push(ChildEntry {
-                    tag,
-                    session: Arc::downgrade(&erased),
-                });
-                false
-            }
-        };
-        if rejected {
-            let _ = erased.close_erased().await;
-            return Err(UiFfiError::Closed);
-        }
         Ok(())
     }
 
@@ -641,10 +618,49 @@ impl ChildRegistry {
         Ok(())
     }
 
+    async fn register_view_editor_async(
+        &self,
+        editor: &Arc<TroveUiViewEditor>,
+    ) -> Result<(), UiFfiError> {
+        let erased: Arc<dyn ClosableSession> = editor.clone();
+        let rejected = {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            if state.closing {
+                true
+            } else {
+                state
+                    .children
+                    .retain(|entry| entry.session.strong_count() > 0);
+                state.view_editors.retain(|w| w.strong_count() > 0);
+                state.children.push(ChildEntry {
+                    tag: ChildTag::ViewEditor,
+                    session: Arc::downgrade(&erased),
+                });
+                state.view_editors.push(Arc::downgrade(editor));
+                false
+            }
+        };
+        if rejected {
+            let _ = erased.close_erased().await;
+            return Err(UiFfiError::Closed);
+        }
+        Ok(())
+    }
+
     fn live_views(&self) -> Vec<Arc<TroveUiView>> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         state.views.retain(|w| w.strong_count() > 0);
         state.views.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    fn live_view_editors(&self) -> Vec<Arc<TroveUiViewEditor>> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.view_editors.retain(|w| w.strong_count() > 0);
+        state
+            .view_editors
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
     }
 
     fn live_connections(&self) -> Vec<Arc<TroveUiConnection>> {
@@ -655,15 +671,29 @@ impl ChildRegistry {
 
     fn live_activities(&self) -> Vec<Arc<TroveUiActivity>> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state.activities.retain(|w| w.strong_count() > 0);
-        state.activities.iter().filter_map(Weak::upgrade).collect()
+        state
+            .activities
+            .retain(|w| w.upgrade().is_some_and(|a| !a.is_closed()));
+        state
+            .activities
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|a| !a.is_closed())
+            .collect()
     }
 
     #[cfg(unix)]
     fn live_managements(&self) -> Vec<Arc<TroveUiManagement>> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state.managements.retain(|w| w.strong_count() > 0);
-        state.managements.iter().filter_map(Weak::upgrade).collect()
+        state
+            .managements
+            .retain(|w| w.upgrade().is_some_and(|m| !m.is_closed()));
+        state
+            .managements
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|m| !m.is_closed())
+            .collect()
     }
 
     fn live_action_center(&self) -> Option<Arc<TroveUiActionCenter>> {
@@ -672,22 +702,116 @@ impl ChildRegistry {
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug)]
-struct AppTargetState {
-    local_management_authorized: bool,
-    remote_management_authorized: bool,
-    remote_sync_configured: bool,
-    remote_sync_node_id: Option<String>,
-    management_node_id: Option<String>,
-    read_only_ceiling: bool,
-    can_write_views: bool,
+struct LiveManagementRecord {
+    is_remote: bool,
+    node_id: String,
 }
 
 struct RemoteSyncPeer {
     node_id: String,
-    _library: Arc<TroveLibrary>,
+    library: Arc<TroveLibrary>,
     core_library: Arc<Library>,
     client: Option<Client>,
+}
+
+struct AppTargetState {
+    library_has_local_mgmt_sock: bool,
+    explicit_local_mgmt: Option<bool>,
+    explicit_remote_mgmt: Option<bool>,
+    explicit_mgmt_node_id: Option<String>,
+    #[cfg(unix)]
+    live_managements: BTreeMap<u64, LiveManagementRecord>,
+    remote_sync: Option<RemoteSyncPeer>,
+    read_only_ceiling: bool,
+    can_write_views: bool,
+}
+
+impl AppTargetState {
+    fn effective_management(&self, app_node_id: &str) -> (bool, bool, Option<String>) {
+        #[cfg(unix)]
+        let (has_live_local, has_live_remote, latest_live_node) = (
+            self.live_managements.values().any(|r| !r.is_remote),
+            self.live_managements.values().any(|r| r.is_remote),
+            self.live_managements
+                .iter()
+                .next_back()
+                .map(|(_, r)| r.node_id.clone()),
+        );
+        #[cfg(not(unix))]
+        let (has_live_local, has_live_remote, latest_live_node): (bool, bool, Option<String>) =
+            (false, false, None);
+
+        let local_mgmt = match self.explicit_local_mgmt {
+            Some(explicit) => explicit,
+            None => has_live_local || self.library_has_local_mgmt_sock,
+        };
+        let remote_mgmt = match self.explicit_remote_mgmt {
+            Some(explicit) => explicit,
+            None => has_live_remote,
+        };
+        let mgmt_node_id = if !local_mgmt && !remote_mgmt {
+            None
+        } else {
+            let live_node = latest_live_node.filter(|_| {
+                (has_live_remote && remote_mgmt) || (has_live_local && local_mgmt)
+            });
+            live_node
+                .or_else(|| self.explicit_mgmt_node_id.clone())
+                .or_else(|| local_mgmt.then(|| app_node_id.to_owned()))
+        };
+        (local_mgmt, remote_mgmt, mgmt_node_id)
+    }
+
+    fn capabilities(&self, app_node_id: &str, library_is_remote: bool) -> Capabilities {
+        let (local_management, remote_management, _) = self.effective_management(app_node_id);
+        Capabilities {
+            local_library: true,
+            local_management,
+            remote_media: library_is_remote || self.remote_sync.is_some(),
+            remote_management,
+            search_ready: false,
+        }
+    }
+
+    fn target_status_json(
+        &self,
+        app_node_id: &str,
+        workspace_id: &str,
+        library_is_remote: bool,
+    ) -> Result<String, UiFfiError> {
+        let (local_management, remote_management, management_node_id) =
+            self.effective_management(app_node_id);
+        let remote_sync_configured = self.remote_sync.is_some();
+        let remote_sync_node_id = self.remote_sync.as_ref().map(|p| p.node_id.clone());
+        let capabilities = Capabilities {
+            local_library: true,
+            local_management,
+            remote_media: library_is_remote || remote_sync_configured,
+            remote_management,
+            search_ready: false,
+        };
+        let wire = TargetStatusWire {
+            library_node_id: app_node_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            library_is_remote,
+            remote_sync_configured,
+            remote_sync_node_id,
+            management_node_id,
+            capabilities,
+            read_only_ceiling: self.read_only_ceiling,
+            can_write_views: self.can_write_views,
+        };
+        serde_json::to_string(&wire).map_err(UiFfiError::serialization)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TrackedCommitEntry {
+    local_version: ItemVersion,
+    remote_sync_configured: bool,
+    confirmed_watermark: Option<String>,
 }
 
 /// Cross-session coordinator shared weakly/downward by `TroveUiApp` and session drivers
@@ -696,26 +820,41 @@ struct AppCoordinator {
     node_id: String,
     workspace_id: String,
     library_is_remote: bool,
+    library: Arc<TroveLibrary>,
     core_library: Arc<Library>,
     registry: Arc<ChildRegistry>,
     target_state: Mutex<AppTargetState>,
-    tracked_commits: Arc<Mutex<BTreeMap<String, (ItemVersion, bool)>>>,
-    remote_sync: tokio::sync::RwLock<Option<RemoteSyncPeer>>,
+    tracked_commits: Arc<Mutex<BTreeMap<String, TrackedCommitEntry>>>,
+    #[cfg(unix)]
+    next_mgmt_handle_id: AtomicU64,
 }
 
 impl AppCoordinator {
+    async fn verify_library_pairing_ffi(&self) -> Result<(), UiFfiError> {
+        self.library
+            .verify_pairing_live()
+            .await
+            .map_err(UiFfiError::from)
+    }
+
+    async fn verify_library_pairing_ui(&self) -> Result<(), UiError> {
+        self.library
+            .verify_pairing_live()
+            .await
+            .map_err(map_library_error_to_ui_error)
+    }
+
+    #[cfg(unix)]
+    fn next_management_handle_id(&self) -> u64 {
+        self.next_mgmt_handle_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn capabilities(&self) -> Capabilities {
         let state = self
             .target_state
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        Capabilities {
-            local_library: true,
-            local_management: state.local_management_authorized,
-            remote_media: self.library_is_remote || state.remote_sync_configured,
-            remote_management: state.remote_management_authorized,
-            search_ready: false,
-        }
+        state.capabilities(&self.node_id, self.library_is_remote)
     }
 
     fn editor_permissions(&self, can_publish_mounts: bool) -> EditorPermissions {
@@ -723,13 +862,7 @@ impl AppCoordinator {
             .target_state
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let caps = Capabilities {
-            local_library: true,
-            local_management: state.local_management_authorized,
-            remote_media: self.library_is_remote || state.remote_sync_configured,
-            remote_management: state.remote_management_authorized,
-            search_ready: false,
-        };
+        let caps = state.capabilities(&self.node_id, self.library_is_remote);
         EditorPermissions::from_capabilities(
             caps,
             state.can_write_views && !state.read_only_ceiling,
@@ -741,34 +874,16 @@ impl AppCoordinator {
         let state = self
             .target_state
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone();
-        let capabilities = Capabilities {
-            local_library: true,
-            local_management: state.local_management_authorized,
-            remote_media: self.library_is_remote || state.remote_sync_configured,
-            remote_management: state.remote_management_authorized,
-            search_ready: false,
-        };
-        let wire = TargetStatusWire {
-            library_node_id: self.node_id.clone(),
-            workspace_id: self.workspace_id.clone(),
-            library_is_remote: self.library_is_remote,
-            remote_sync_configured: state.remote_sync_configured,
-            remote_sync_node_id: state.remote_sync_node_id,
-            management_node_id: state.management_node_id,
-            capabilities,
-            read_only_ceiling: state.read_only_ceiling,
-            can_write_views: state.can_write_views,
-        };
-        serde_json::to_string(&wire).map_err(UiFfiError::serialization)
+            .unwrap_or_else(|err| err.into_inner());
+        state.target_status_json(&self.node_id, &self.workspace_id, self.library_is_remote)
     }
 
     fn is_remote_sync_configured(&self) -> bool {
         self.target_state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .remote_sync_configured
+            .remote_sync
+            .is_some()
     }
 
     fn read_only_ceiling(&self) -> bool {
@@ -791,10 +906,54 @@ impl AppCoordinator {
         local_version: ItemVersion,
         remote_sync_configured: bool,
     ) {
-        self.tracked_commits
+        let mut map = self
+            .tracked_commits
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(commit_id, (local_version, remote_sync_configured));
+            .unwrap_or_else(|err| err.into_inner());
+        let preserved_wm = map
+            .get(&commit_id)
+            .filter(|existing| existing.local_version == local_version)
+            .and_then(|existing| existing.confirmed_watermark.clone());
+        map.insert(
+            commit_id,
+            TrackedCommitEntry {
+                local_version,
+                remote_sync_configured,
+                confirmed_watermark: preserved_wm,
+            },
+        );
+    }
+
+    async fn record_confirmed_commits(
+        &self,
+        source_conn_ptr: Option<usize>,
+        commit_ids: &[String],
+        watermark: &str,
+    ) {
+        if commit_ids.is_empty() || watermark.trim().is_empty() {
+            return;
+        }
+        {
+            let mut map = self
+                .tracked_commits
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for cid in commit_ids {
+                if let Some(entry) = map.get_mut(cid) {
+                    entry.confirmed_watermark = Some(watermark.to_owned());
+                }
+            }
+        }
+        let intent = ConnectionIntent::ConfirmRemoteWatermark {
+            commit_ids: commit_ids.to_vec(),
+            watermark: watermark.to_owned(),
+        };
+        for conn in self.registry.live_connections() {
+            if source_conn_ptr == Some(Arc::as_ptr(&conn) as usize) {
+                continue;
+            }
+            let _ = conn.session.dispatch(intent.clone()).await;
+        }
     }
 
     fn tracked_sync_records(&self) -> BTreeMap<String, SyncCommitRecord> {
@@ -802,14 +961,19 @@ impl AppCoordinator {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .iter()
-            .map(|(cid, (ver, remote_sync))| {
-                let state = if *remote_sync {
+            .map(|(cid, entry)| {
+                let state = if let Some(ref wm) = entry.confirmed_watermark {
+                    SyncCommitState::RemoteConfirmed {
+                        local_version: entry.local_version.clone(),
+                        confirmed_watermark: wm.clone(),
+                    }
+                } else if entry.remote_sync_configured {
                     SyncCommitState::PendingSync {
-                        local_version: ver.clone(),
+                        local_version: entry.local_version.clone(),
                     }
                 } else {
                     SyncCommitState::LocalSaved {
-                        local_version: ver.clone(),
+                        local_version: entry.local_version.clone(),
                     }
                 };
                 (
@@ -831,10 +995,27 @@ impl AppCoordinator {
         }
     }
 
+    async fn broadcast_editor_permissions(&self) {
+        for editor in self.registry.live_view_editors() {
+            editor.sync_live_permissions().await;
+        }
+    }
+
     async fn broadcast_capabilities(&self) {
         let capabilities = self.capabilities();
         self.broadcast_connection_intent(ConnectionIntent::UpdateCapabilities { capabilities })
             .await;
+    }
+
+    async fn broadcast_capabilities_and_editors(&self) {
+        let capabilities = self.capabilities();
+        let can_control = capabilities.local_management || capabilities.remote_management;
+        self.broadcast_connection_intent(ConnectionIntent::UpdateCapabilities { capabilities })
+            .await;
+        for activity in self.registry.live_activities() {
+            let _ = activity.set_management_capabilities(can_control).await;
+        }
+        self.broadcast_editor_permissions().await;
     }
 
     async fn on_action_receipt(&self, receipt: &CommandReceipt, rating_work_id: Option<String>) {
@@ -921,10 +1102,14 @@ impl AppCoordinator {
     }
 
     async fn close_remote_sync(&self) {
-        let peer = self.remote_sync.write().await.take();
-        if let Some(peer) = peer
-            && let Some(client) = peer.client
-        {
+        let client = {
+            let mut state = self
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            state.remote_sync.take().and_then(|peer| peer.client)
+        };
+        if let Some(client) = client {
             client.close().await;
         }
     }
@@ -994,20 +1179,23 @@ impl TroveUiApp {
             node_id: normalized_node.clone(),
             workspace_id,
             library_is_remote,
+            library: library.clone(),
             core_library: core_library.clone(),
             registry: registry.clone(),
             target_state: Mutex::new(AppTargetState {
-                local_management_authorized,
-                remote_management_authorized: false,
-                remote_sync_configured: false,
-                remote_sync_node_id: None,
-                management_node_id: local_management_authorized
-                    .then(|| normalized_node.clone()),
+                library_has_local_mgmt_sock: local_management_authorized,
+                explicit_local_mgmt: None,
+                explicit_remote_mgmt: None,
+                explicit_mgmt_node_id: None,
+                #[cfg(unix)]
+                live_managements: BTreeMap::new(),
+                remote_sync: None,
                 read_only_ceiling: false,
                 can_write_views: true,
             }),
             tracked_commits: Arc::new(Mutex::new(BTreeMap::new())),
-            remote_sync: tokio::sync::RwLock::new(None),
+            #[cfg(unix)]
+            next_mgmt_handle_id: AtomicU64::new(1),
         });
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1212,6 +1400,7 @@ impl TroveUiApp {
                 "session_id and view_id must be non-empty",
             ));
         }
+        self.coordinator.verify_library_pairing_ffi().await?;
         let (effective_view_id, spec, canonical_alias) = match spec_json {
             Some(json) => {
                 let spec: ViewSpec =
@@ -1250,6 +1439,7 @@ impl TroveUiApp {
                 "session_id and view_id must be non-empty",
             ));
         }
+        self.coordinator.verify_library_pairing_ffi().await?;
         let (effective_view_id, spec, canonical_alias) = match spec_json {
             Some(json) => {
                 let spec: ViewSpec =
@@ -1316,6 +1506,7 @@ impl TroveUiApp {
         if session_id.trim().is_empty() {
             return Err(UiFfiError::invalid_input("session_id must be non-empty"));
         }
+        self.coordinator.verify_library_pairing_ffi().await?;
         let (spec, ctx) = build_batch_view_context(
             &run_command_id,
             &work_ids,
@@ -1337,6 +1528,7 @@ impl TroveUiApp {
         if session_id.trim().is_empty() {
             return Err(UiFfiError::invalid_input("session_id must be non-empty"));
         }
+        self.coordinator.verify_library_pairing_ffi().await?;
         let ctx: BatchViewOpenContext =
             serde_json::from_str(&batch_context_json).map_err(UiFfiError::invalid_json)?;
         let spec = build_batch_works_view_spec(&ctx.run_command_id, &ctx.work_ids)?;
@@ -1347,13 +1539,21 @@ impl TroveUiApp {
     pub fn open_inspector(&self) -> Result<Arc<TroveUiInspector>, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
         let driver_lib = self.core_library.clone();
+        let coordinator = self.coordinator.clone();
         let session = FactSession::start(
             InspectorSession::new(),
             |v: &InspectorSnapshot| v.generation,
             WorkFactMode::FactsOnly,
             move |_id, work, _cancel| {
                 let lib = driver_lib.clone();
-                async move { Some(execute_inspector_work(&lib, work).await) }
+                let coord = coordinator.clone();
+                async move {
+                    if let Err(error) = coord.verify_library_pairing_ui().await {
+                        let InspectorWork::LoadDetail { generation, .. } = work;
+                        return Some(InspectorReply::LoadFailed { generation, error });
+                    }
+                    Some(execute_inspector_work(&lib, work).await)
+                }
             },
         )?;
         let handle = Arc::new(TroveUiInspector { session });
@@ -1425,6 +1625,23 @@ impl TroveUiApp {
                     _ => None,
                 };
                 async move {
+                    if !matches!(work, ActionWork::PersistUnresolved { .. })
+                        && let Err(error) = coord.verify_library_pairing_ui().await
+                    {
+                        return Some(match work {
+                            ActionWork::ExecuteCommand { command_id, .. }
+                            | ActionWork::ExecuteWorkRating { command_id, .. } => {
+                                ActionReply::Failed { command_id, error }
+                            }
+                            ActionWork::ReconcileCommand { command_id, .. } => {
+                                ActionReply::Reconciled {
+                                    command_id,
+                                    outcome: ReconcileOutcome::ConfirmedFailed { error },
+                                }
+                            }
+                            ActionWork::PersistUnresolved { .. } => unreachable!(),
+                        });
+                    }
                     let reply = execute_action_work_with_store(&lib, &*st, work).await;
                     match &reply {
                         ActionReply::Succeeded { receipt, .. } => {
@@ -1479,8 +1696,9 @@ impl TroveUiApp {
         can_publish_mounts: bool,
     ) -> Result<Arc<TroveUiViewEditor>, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
+        self.coordinator.verify_library_pairing_ffi().await?;
         let permissions = self.coordinator.editor_permissions(can_publish_mounts);
-        let initial = match existing_view_id {
+        let (initial, initial_orig_published) = match existing_view_id {
             Some(view_ref) => {
                 if view_ref.trim().is_empty() {
                     return Err(UiFfiError::invalid_input(
@@ -1492,9 +1710,13 @@ impl TroveUiApp {
                     Some(item_id) => {
                         let (record, version) =
                             read_consistent_view_record(&self.core_library, &item_id).await?;
-                        ViewEditorSession::from_record(&record, Some(version), permissions)
+                        let orig_pub = record.spec.mount.as_ref().is_some_and(|m| m.publish);
+                        (
+                            ViewEditorSession::from_record(&record, Some(version), permissions),
+                            orig_pub,
+                        )
                     }
-                    None => ViewEditorSession::for_new_spec(resolved.spec, permissions),
+                    None => (ViewEditorSession::for_new_spec(resolved.spec, permissions), false),
                 }
             }
             None => {
@@ -1503,32 +1725,81 @@ impl TroveUiApp {
                     .spec;
                 template.name = "Untitled View".into();
                 template.mount = None;
-                ViewEditorSession::for_new_spec(template, permissions)
+                (ViewEditorSession::for_new_spec(template, permissions), false)
             }
         };
 
+        let mut store = Store::new(initial);
+        if self.coordinator.read_only_ceiling() {
+            let _ = store.dispatch(Input::Send(ViewEditorIntent::SetReadOnlyCeiling {
+                read_only: true,
+            }));
+        }
+
         let driver_lib = self.core_library.clone();
         let coordinator = self.coordinator.clone();
-        let session = FactSession::start(
-            initial,
+        let original_published_mount = Arc::new(AtomicBool::new(initial_orig_published));
+        let drv_orig_published = original_published_mount.clone();
+        let session = FactSession::start_from_store(
+            store,
             |_: &ViewEditorSnapshot| 0,
+            |view, _| serde_json::to_string(view),
+            |_| false,
             WorkFactMode::FactsOnly,
             move |_id, work, _cancel| {
                 let lib = driver_lib.clone();
                 let coord = coordinator.clone();
+                let orig_published = drv_orig_published.clone();
                 let save_cmd_id = match &work {
                     ViewEditorWork::SaveView { command_id, .. }
                     | ViewEditorWork::SaveAsView { command_id, .. } => Some(command_id.clone()),
                     ViewEditorWork::RunIsolatedPreview { .. } => None,
                 };
                 async move {
+                    if let Err(error) = coord.verify_library_pairing_ui().await {
+                        return Some(match work {
+                            ViewEditorWork::RunIsolatedPreview { .. } => {
+                                ViewEditorReply::PreviewFailed { error }
+                            }
+                            ViewEditorWork::SaveView { .. } | ViewEditorWork::SaveAsView { .. } => {
+                                ViewEditorReply::SaveFailed { error }
+                            }
+                        });
+                    }
+                    match &work {
+                        ViewEditorWork::SaveView { spec, .. } => {
+                            let live_perms = coord.editor_permissions(can_publish_mounts);
+                            if let Err(error) = live_perms.check_save_allowed(
+                                spec,
+                                orig_published.load(Ordering::Acquire),
+                            ) {
+                                return Some(ViewEditorReply::SaveFailed { error });
+                            }
+                        }
+                        ViewEditorWork::SaveAsView { spec, .. } => {
+                            let live_perms = coord.editor_permissions(can_publish_mounts);
+                            if let Err(error) = live_perms.check_save_allowed(spec, false) {
+                                return Some(ViewEditorReply::SaveFailed { error });
+                            }
+                        }
+                        ViewEditorWork::RunIsolatedPreview { .. } => {}
+                    }
                     let reply = execute_view_editor_work(&lib, work).await;
                     match &reply {
                         ViewEditorReply::Saved {
                             record,
                             new_version,
+                        } => {
+                            orig_published.store(
+                                record.spec.mount.as_ref().is_some_and(|m| m.publish),
+                                Ordering::Release,
+                            );
+                            let commit_id = save_cmd_id
+                                .filter(|id| !id.trim().is_empty())
+                                .unwrap_or_else(|| format!("view:save:{}", record.item_id));
+                            coord.on_view_save(commit_id, new_version.clone()).await;
                         }
-                        | ViewEditorReply::SavedAs {
+                        ViewEditorReply::SavedAs {
                             record,
                             new_version,
                         } => {
@@ -1543,10 +1814,12 @@ impl TroveUiApp {
                 }
             },
         )?;
-        let handle = Arc::new(TroveUiViewEditor { session });
-        self.registry
-            .register_or_drain_async(ChildTag::ViewEditor, &handle)
-            .await?;
+        let handle = Arc::new(TroveUiViewEditor {
+            session,
+            coordinator: self.coordinator.clone(),
+            requested_can_publish_mounts: can_publish_mounts,
+        });
+        self.registry.register_view_editor_async(&handle).await?;
         Ok(handle)
     }
 
@@ -1808,6 +2081,7 @@ impl TroveUiApp {
         let bridge_stop = bridge_cancel.clone();
         let bridge_session = session.clone();
         let bridge_core = self.core_library.clone();
+        let bridge_coord = self.coordinator.clone();
         let bridge_limit = sequence_page_limit.clone();
         let bridge_ws = workspace_binding.clone();
         let bridge_ws_notify = workspace_notify.clone();
@@ -1816,16 +2090,31 @@ impl TroveUiApp {
         let mut view_rx = session.subscribe_views();
 
         let bridge_task = rust_runtime::spawn(async move {
-            let mut last_synced: Option<(String, String, MediaItemKind, bool, u64)> = None;
+            let mut last_synced: Option<SyncedStageSignature> = None;
             loop {
                 tokio::select! {
                     biased;
                     _ = bridge_stop.cancelled() => break,
                     fact_res = fact_rx.recv() => match fact_res {
                         Ok(event) if event.kind == "sequence_boundary_requested" => {
-                            if let Ok(fact @ MediaStageFact::SequenceBoundaryRequested { .. }) =
-                                serde_json::from_str::<MediaStageFact>(&event.json)
+                            if let Ok(
+                                fact @ MediaStageFact::SequenceBoundaryRequested {
+                                    request_id,
+                                    direction,
+                                    ..
+                                },
+                            ) = serde_json::from_str::<MediaStageFact>(&event.json)
                             {
+                                if let Err(error) = bridge_coord.verify_library_pairing_ui().await {
+                                    let _ = bridge_session
+                                        .dispatch(MediaStageIntent::SequenceBoundaryFailed {
+                                            request_id,
+                                            direction,
+                                            error,
+                                        })
+                                        .await;
+                                    continue;
+                                }
                                 let (seq_session_id, query_generation) = bridge_session
                                     .current_view()
                                     .ok()
@@ -1871,6 +2160,7 @@ impl TroveUiApp {
             session,
             active_media,
             core_library: self.core_library.clone(),
+            coordinator: self.coordinator.clone(),
             sequence_page_limit,
             workspace_binding,
             workspace_notify,
@@ -1935,19 +2225,32 @@ impl TroveUiApp {
         let _ = store.dispatch(Input::Send(ConnectionIntent::UpdateCapabilities {
             capabilities: initial_caps,
         }));
-        let prior_commits: Vec<(String, ItemVersion, bool)> = self
+        let prior_commits: Vec<(String, TrackedCommitEntry)> = self
             .coordinator
             .tracked_commits
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .iter()
-            .map(|(cid, (ver, remote_sync))| (cid.clone(), ver.clone(), *remote_sync))
+            .map(|(cid, entry)| (cid.clone(), entry.clone()))
             .collect();
-        for (commit_id, local_version, remote_sync_configured) in prior_commits {
+        let mut confirmed_by_watermark: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (commit_id, entry) in prior_commits {
             let _ = store.dispatch(Input::Send(ConnectionIntent::RecordLocalWrite {
-                commit_id,
-                local_version,
-                remote_sync_configured,
+                commit_id: commit_id.clone(),
+                local_version: entry.local_version,
+                remote_sync_configured: entry.remote_sync_configured,
+            }));
+            if let Some(wm) = entry.confirmed_watermark {
+                confirmed_by_watermark
+                    .entry(wm)
+                    .or_default()
+                    .push(commit_id);
+            }
+        }
+        for (watermark, commit_ids) in confirmed_by_watermark {
+            let _ = store.dispatch(Input::Send(ConnectionIntent::ConfirmRemoteWatermark {
+                commit_ids,
+                watermark,
             }));
         }
 
@@ -1963,6 +2266,34 @@ impl TroveUiApp {
                 let bound_workspace_id = bound_workspace_id.clone();
                 let coord = coordinator.clone();
                 async move {
+                    if let Err(error) = coord.verify_library_pairing_ui().await {
+                        let phase = if matches!(
+                            error.code,
+                            UiErrorCode::PermissionDenied | UiErrorCode::Unauthenticated
+                        ) {
+                            ConnectionPhase::Unauthorized
+                        } else {
+                            ConnectionPhase::Offline
+                        };
+                        return Some(match work {
+                            ConnectionWork::VerifyRoute {
+                                route_generation, ..
+                            }
+                            | ConnectionWork::RunScopedRead {
+                                route_generation, ..
+                            } => ConnectionReply::RouteFailed {
+                                route_generation,
+                                phase,
+                                error,
+                            },
+                            ConnectionWork::ReconcileCommand { command_id, .. } => {
+                                ConnectionReply::CommandReconciled {
+                                    command_id,
+                                    settled: false,
+                                }
+                            }
+                        });
+                    }
                     let base_caps = coord.capabilities();
                     let tracked = coord.tracked_sync_records();
                     let reply = execute_connection_work(
@@ -2002,13 +2333,13 @@ impl TroveUiApp {
         let effective_node = management_node_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
-                self.coordinator
+                let state = self
+                    .coordinator
                     .target_state
                     .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .management_node_id
-                    .clone()
-                    .unwrap_or_else(|| self.node_id.clone())
+                    .unwrap_or_else(|err| err.into_inner());
+                let (_, _, mgmt_node) = state.effective_management(&self.node_id);
+                mgmt_node.unwrap_or_else(|| self.node_id.clone())
             });
         let caps = self.coordinator.capabilities();
         let authorized_control = caps.local_management || caps.remote_management;
@@ -2018,6 +2349,7 @@ impl TroveUiApp {
         let can_control_flag = Arc::new(AtomicBool::new(effective_control));
         let ser_can_control = can_control_flag.clone();
         let core_lib = self.core_library.clone();
+        let drv_coord = self.coordinator.clone();
 
         let initial = ActivitySession::new(effective_node, self.library.workspace_id())
             .with_management_control(effective_control);
@@ -2035,6 +2367,7 @@ impl TroveUiApp {
             WorkFactMode::EmitWorkWithTaskId,
             move |_id, work, cancel| {
                 let lib = core_lib.clone();
+                let coord = drv_coord.clone();
                 async move {
                     match work {
                         ActivityWork::CheckLocalFileVisibility {
@@ -2042,6 +2375,9 @@ impl TroveUiApp {
                             file_ids,
                             ..
                         } => {
+                            if let Err(error) = coord.verify_library_pairing_ui().await {
+                                return Some(ActivityReply::Failed { error });
+                            }
                             let visible_file_to_works =
                                 check_local_files_visibility(&lib, file_ids).await;
                             Some(ActivityReply::LocalFileVisibilityChecked {
@@ -2068,6 +2404,7 @@ impl TroveUiApp {
         let handle = Arc::new(TroveUiActivity {
             session,
             can_control_jobs: can_control_flag,
+            closed_flag: AtomicBool::new(false),
         });
         self.registry.try_register_activity(&handle)?;
         Ok(handle)
@@ -2078,6 +2415,7 @@ impl TroveUiApp {
     /// `{"view_id": "...", "persisted_item_id": "...", "spec": {...}}`.
     pub async fn resolve_view_reference_json(&self, view_ref: String) -> Result<String, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
+        self.coordinator.verify_library_pairing_ffi().await?;
         let resolved = resolve_view_reference(&self.core_library, &view_ref).await?;
         let wire = ResolvedViewReferenceWire {
             view_id: resolved.view_id,
@@ -2102,6 +2440,7 @@ impl TroveUiApp {
         page_limit: Option<u32>,
     ) -> Result<String, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
+        self.coordinator.verify_library_pairing_ffi().await?;
         let source: MediaSequenceSource =
             serde_json::from_str(&source_json).map_err(UiFfiError::invalid_json)?;
         let limit = page_limit.unwrap_or(VIEW_PAGE_SIZE).clamp(1, 128);
@@ -2140,6 +2479,7 @@ impl TroveUiApp {
         page_limit: Option<u32>,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
+        self.coordinator.verify_library_pairing_ffi().await?;
         stage
             .open_media_sequence(
                 session_id,
@@ -2166,6 +2506,7 @@ impl TroveUiApp {
         page_limit: Option<u32>,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
+        self.coordinator.verify_library_pairing_ffi().await?;
         let (session_id, query_generation, source) = view.media_sequence_source()?;
         let limit = page_limit.unwrap_or(VIEW_PAGE_SIZE).clamp(1, 128);
         let resolved = resolve_media_sequence_for_source(
@@ -2216,9 +2557,9 @@ impl TroveUiApp {
                 "remote_node_id must be non-empty and valid",
             ));
         }
-        if remote_node == self.node_id.trim() || Arc::ptr_eq(&self.library, &remote_library) {
+        if remote_node == self.node_id.trim() || self.library.same_backing_target(&remote_library) {
             return Err(UiFfiError::FailedPrecondition {
-                message: "remote sync peer must have a distinct node_id and library instance"
+                message: "remote sync peer must have a distinct node_id and backing library target"
                     .into(),
             });
         }
@@ -2234,55 +2575,62 @@ impl TroveUiApp {
                 ),
             });
         }
+        self.coordinator.verify_library_pairing_ffi().await?;
+        remote_library.verify_pairing_live().await?;
         let (remote_core, independent_client) = remote_library.core_library();
-        let previous = {
-            let mut slot = self.coordinator.remote_sync.write().await;
-            slot.replace(RemoteSyncPeer {
-                node_id: remote_node.to_owned(),
-                _library: remote_library,
-                core_library: Arc::new(remote_core),
-                client: independent_client,
-            })
-        };
-        if let Some(prev) = previous
-            && let Some(client) = prev.client
-        {
-            client.close().await;
-        }
-        {
+        let (previous_client, status_json) = {
             let mut state = self
                 .coordinator
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            state.remote_sync_configured = true;
-            state.remote_sync_node_id = Some(remote_node.to_owned());
+            let prev = state.remote_sync.replace(RemoteSyncPeer {
+                node_id: remote_node.to_owned(),
+                library: remote_library,
+                core_library: Arc::new(remote_core),
+                client: independent_client,
+            });
+            let status_json = state.target_status_json(
+                &self.coordinator.node_id,
+                &self.coordinator.workspace_id,
+                self.coordinator.library_is_remote,
+            )?;
+            (prev.and_then(|p| p.client), status_json)
+        };
+        if let Some(client) = previous_client {
+            client.close().await;
         }
         self.coordinator.broadcast_capabilities().await;
-        self.coordinator.target_status_json()
+        Ok(status_json)
     }
 
     /// Detach any configured remote sync peer without disturbing local library browsing or writes.
     pub async fn detach_remote_sync_library(&self) -> Result<String, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
-        self.coordinator.close_remote_sync().await;
-        {
+        let (previous_client, status_json) = {
             let mut state = self
                 .coordinator
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            state.remote_sync_configured = false;
-            state.remote_sync_node_id = None;
+            let prev = state.remote_sync.take();
+            let status_json = state.target_status_json(
+                &self.coordinator.node_id,
+                &self.coordinator.workspace_id,
+                self.coordinator.library_is_remote,
+            )?;
+            (prev.and_then(|p| p.client), status_json)
+        };
+        if let Some(client) = previous_client {
+            client.close().await;
         }
         self.coordinator.broadcast_capabilities().await;
-        self.coordinator.target_status_json()
+        Ok(status_json)
     }
 
     /// Update explicit local/remote management authorization state (useful across both native
     /// dual-target transitions and `wasm32` web hosts), broadcasting updated capabilities to live
-    /// `TroveUiConnection` and `TroveUiActivity` sessions and updating least-privilege
-    /// `ViewEditor` permissions for subsequent editor opens.
+    /// `TroveUiConnection`, `TroveUiActivity`, and open `TroveUiViewEditor` sessions.
     pub async fn set_management_authorization(
         &self,
         local_management: bool,
@@ -2294,43 +2642,49 @@ impl TroveUiApp {
             let trimmed = s.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
-        {
+        let status_json = {
             let mut state = self
                 .coordinator
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            state.local_management_authorized = local_management;
-            state.remote_management_authorized = remote_management;
-            state.management_node_id = if local_management || remote_management {
+            state.explicit_local_mgmt = Some(local_management);
+            state.explicit_remote_mgmt = Some(remote_management);
+            state.explicit_mgmt_node_id = if local_management || remote_management {
                 normalized_mgmt_node
-                    .or_else(|| state.management_node_id.clone())
+                    .or_else(|| state.explicit_mgmt_node_id.clone())
                     .or_else(|| local_management.then(|| self.node_id.clone()))
             } else {
                 None
             };
-        }
-        let can_control = local_management || remote_management;
-        self.coordinator.broadcast_capabilities().await;
-        for activity in self.registry.live_activities() {
-            let _ = activity.set_management_capabilities(can_control).await;
-        }
-        self.coordinator.target_status_json()
+            state.target_status_json(
+                &self.coordinator.node_id,
+                &self.coordinator.workspace_id,
+                self.coordinator.library_is_remote,
+            )?
+        };
+        self.coordinator.broadcast_capabilities_and_editors().await;
+        Ok(status_json)
     }
 
     /// Enforce or lift a read-only ceiling across this `TroveUiApp`, propagating immediately to
-    /// all live `TroveUiView` sessions, the shared `TroveUiActionCenter`, and subsequent
-    /// `open_view_editor` permission checks (E05/G02).
+    /// all live `TroveUiView` sessions, the shared `TroveUiActionCenter`, and ALL open
+    /// `TroveUiViewEditor` sessions (E05/G02).
     pub async fn set_read_only_ceiling(&self, read_only: bool) -> Result<String, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
-        {
+        let status_json = {
             let mut state = self
                 .coordinator
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             state.read_only_ceiling = read_only;
-        }
+            state.target_status_json(
+                &self.coordinator.node_id,
+                &self.coordinator.workspace_id,
+                self.coordinator.library_is_remote,
+            )?
+        };
         for view in self.registry.live_views() {
             let _ = view.set_read_only_ceiling(read_only).await;
         }
@@ -2340,28 +2694,35 @@ impl TroveUiApp {
                 .dispatch(ActionIntent::SetReadOnlyCeiling { read_only })
                 .await;
         }
-        self.coordinator.target_status_json()
+        self.coordinator.broadcast_editor_permissions().await;
+        Ok(status_json)
     }
 
     /// Update whether this `TroveUiApp` holds view-definition write authorization, propagating
-    /// immediately to all live `TroveUiView` sessions and subsequent `open_view_editor` calls.
+    /// immediately to all live `TroveUiView` sessions and ALL open `TroveUiViewEditor` sessions.
     pub async fn set_write_authorization(
         &self,
         can_write_views: bool,
     ) -> Result<String, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
-        {
+        let status_json = {
             let mut state = self
                 .coordinator
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             state.can_write_views = can_write_views;
-        }
+            state.target_status_json(
+                &self.coordinator.node_id,
+                &self.coordinator.workspace_id,
+                self.coordinator.library_is_remote,
+            )?
+        };
         for view in self.registry.live_views() {
             let _ = view.set_write_authorization(can_write_views).await;
         }
-        self.coordinator.target_status_json()
+        self.coordinator.broadcast_editor_permissions().await;
+        Ok(status_json)
     }
 
     /// Resume a paused management job by `run_command_id` through the active attached management
@@ -2392,6 +2753,7 @@ impl TroveUiApp {
     /// so user-created views with matching names or sources can NEVER hijack canonical built-in IDs.
     pub async fn list_views_json(&self) -> Result<String, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
+        self.coordinator.verify_library_pairing_ffi().await?;
         let persisted = match list_persisted_views(&self.core_library).await {
             Ok(records) => records,
             Err(err)
@@ -2419,6 +2781,7 @@ impl TroveUiApp {
     /// Query `CatalogSearch/Readiness` over the active library connection and return JSON.
     pub async fn search_readiness_json(&self) -> Result<String, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
+        self.coordinator.verify_library_pairing_ffi().await?;
         let readiness = self
             .core_library
             .catalog()
@@ -2541,27 +2904,28 @@ impl TroveUiApp {
         }
         let (client_handle, backend) =
             crate::library::daemon::unix_management_client(&management_sock)?;
+        let handle_id = self.coordinator.next_management_handle_id();
         let on_close_coord = self.coordinator.clone();
-        let library_has_local_sock = self.library.has_management_sock();
         let on_close: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-            let mut state = on_close_coord
-                .target_state
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            state.local_management_authorized = library_has_local_sock;
-            if !state.local_management_authorized && !state.remote_management_authorized {
-                state.management_node_id = None;
+            {
+                let mut state = on_close_coord
+                    .target_state
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                state.live_managements.remove(&handle_id);
             }
-            drop(state);
-            let broadcast_coord = on_close_coord.clone();
-            let _ = rust_runtime::spawn(async move {
-                broadcast_coord.broadcast_capabilities().await;
-            });
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let broadcast_coord = on_close_coord.clone();
+                let _ = rust_runtime::spawn(async move {
+                    broadcast_coord.broadcast_capabilities_and_editors().await;
+                });
+            }
         });
         let inner = management::ManagementInner::start(
             self.node_id.clone(),
             workspace_id,
             Arc::new(backend),
+            None,
             Some(client_handle),
             Some(self.core_library.clone()),
             Some(on_close),
@@ -2574,13 +2938,21 @@ impl TroveUiApp {
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            state.local_management_authorized = true;
-            state.management_node_id = Some(self.node_id.clone());
+            state.explicit_local_mgmt = None;
+            state.live_managements.insert(
+                handle_id,
+                LiveManagementRecord {
+                    is_remote: false,
+                    node_id: self.node_id.clone(),
+                },
+            );
         }
-        let broadcast_coord = self.coordinator.clone();
-        let _ = rust_runtime::spawn(async move {
-            broadcast_coord.broadcast_capabilities().await;
-        });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let broadcast_coord = self.coordinator.clone();
+            let _ = rust_runtime::spawn(async move {
+                broadcast_coord.broadcast_capabilities_and_editors().await;
+            });
+        }
         Ok(handle)
     }
 
@@ -2591,23 +2963,39 @@ impl TroveUiApp {
         management_token: String,
         workspace_id: String,
     ) -> Result<Arc<TroveUiManagement>, UiFfiError> {
-        self.attach_management_paired_inner(
+        let handle = self.attach_management_paired_inner(
             self.node_id.clone(),
-            &self.library,
+            self.library.clone(),
             management_token,
             workspace_id,
-        )
+        )?;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let paired_lib = self.library.clone();
+            let weak_handle = Arc::downgrade(&handle);
+            let _ = rust_runtime::spawn(async move {
+                if paired_lib.verify_pairing_live().await.is_err()
+                    && let Some(h) = weak_handle.upgrade()
+                {
+                    let _ = h.close().await;
+                }
+            });
+        }
+        Ok(handle)
     }
 
     /// Attach a live `TroveUiManagement` session targeting a separate paired HTTPS `TroveLibrary`
     /// (e.g. remote NAS execution node) independently of this app's local SQLite/daemon Library (E01).
-    pub fn attach_management_paired_library(
+    ///
+    /// Live-verifies the local daemon pairing before opening the management session so a disabled
+    /// or revoked local pairing always fails closed even if remote bearer/management tokens are still valid.
+    pub async fn attach_management_paired_library(
         &self,
         management_node_id: String,
         paired_library: Arc<TroveLibrary>,
         management_token: String,
         workspace_id: String,
     ) -> Result<Arc<TroveUiManagement>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
         if management_node_id.trim().is_empty() || management_node_id.contains('\0') {
             return Err(UiFfiError::invalid_input(
                 "management_node_id must be non-empty and valid",
@@ -2616,9 +3004,11 @@ impl TroveUiApp {
         if paired_library.is_closed() {
             return Err(UiFfiError::Closed);
         }
+        self.coordinator.verify_library_pairing_ffi().await?;
+        paired_library.verify_pairing_live().await?;
         self.attach_management_paired_inner(
             management_node_id.trim().to_owned(),
-            &paired_library,
+            paired_library,
             management_token,
             workspace_id,
         )
@@ -2630,7 +3020,7 @@ impl TroveUiApp {
     fn attach_management_paired_inner(
         &self,
         management_node_id: String,
-        paired_library: &TroveLibrary,
+        paired_library: Arc<TroveLibrary>,
         management_token: String,
         workspace_id: String,
     ) -> Result<Arc<TroveUiManagement>, UiFfiError> {
@@ -2659,26 +3049,28 @@ impl TroveUiApp {
                 "paired management requires a direct authenticated HTTPS connection and distinct management token",
             )
         })?;
+        let handle_id = self.coordinator.next_management_handle_id();
         let on_close_coord = self.coordinator.clone();
         let on_close: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-            let mut state = on_close_coord
-                .target_state
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            state.remote_management_authorized = false;
-            state.management_node_id = state
-                .local_management_authorized
-                .then(|| on_close_coord.node_id.clone());
-            drop(state);
-            let broadcast_coord = on_close_coord.clone();
-            let _ = rust_runtime::spawn(async move {
-                broadcast_coord.broadcast_capabilities().await;
-            });
+            {
+                let mut state = on_close_coord
+                    .target_state
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                state.live_managements.remove(&handle_id);
+            }
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let broadcast_coord = on_close_coord.clone();
+                let _ = rust_runtime::spawn(async move {
+                    broadcast_coord.broadcast_capabilities_and_editors().await;
+                });
+            }
         });
         let inner = management::ManagementInner::start(
             management_node_id.clone(),
             workspace_id,
             Arc::new(backend),
+            Some(paired_library),
             None,
             Some(self.core_library.clone()),
             Some(on_close),
@@ -2691,13 +3083,21 @@ impl TroveUiApp {
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            state.remote_management_authorized = true;
-            state.management_node_id = Some(management_node_id);
+            state.explicit_remote_mgmt = None;
+            state.live_managements.insert(
+                handle_id,
+                LiveManagementRecord {
+                    is_remote: true,
+                    node_id: management_node_id,
+                },
+            );
         }
-        let broadcast_coord = self.coordinator.clone();
-        let _ = rust_runtime::spawn(async move {
-            broadcast_coord.broadcast_capabilities().await;
-        });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let broadcast_coord = self.coordinator.clone();
+            let _ = rust_runtime::spawn(async move {
+                broadcast_coord.broadcast_capabilities_and_editors().await;
+            });
+        }
         Ok(handle)
     }
 }
@@ -2762,6 +3162,55 @@ impl TroveUiApp {
                     *spec_slot.lock().unwrap_or_else(|err| err.into_inner()) = (**spec).clone();
                 }
                 async move {
+                    if let Err(error) = coord.verify_library_pairing_ui().await {
+                        return Some(match work {
+                            ViewWork::QueryPage {
+                                generation,
+                                direction,
+                                ..
+                            }
+                            | ViewWork::ExecuteSearch {
+                                generation,
+                                direction,
+                                ..
+                            } => ViewReply::Failed {
+                                generation,
+                                direction: Some(direction),
+                                error,
+                            },
+                            ViewWork::ReRandomizeView {
+                                generation,
+                                command_id,
+                                ..
+                            } => ViewReply::ReRandomizeFailed {
+                                generation,
+                                command_id,
+                                error,
+                            },
+                            ViewWork::LoadColumnPage {
+                                column_index,
+                                column_generation,
+                                ..
+                            } => ViewReply::ColumnFailed {
+                                column_index,
+                                column_generation,
+                                error,
+                            },
+                            ViewWork::ResolveOpenMedia {
+                                generation, row_id, ..
+                            } => ViewReply::MediaResolveFailed {
+                                generation,
+                                row_id,
+                                error,
+                            },
+                            ViewWork::PrefetchWindow { generation, .. }
+                            | ViewWork::PreviewDefinition { generation, .. } => ViewReply::Failed {
+                                generation,
+                                direction: None,
+                                error,
+                            },
+                        });
+                    }
                     let reply = execute_view_work(&lib, work).await;
                     match &reply {
                         ViewReply::PageLoaded {
@@ -2805,6 +3254,7 @@ impl TroveUiApp {
         let watch_cancel = CancellationToken::new();
         let watch_stop = watch_cancel.clone();
         let watch_session = session.clone();
+        let watch_coord = self.coordinator.clone();
         let mut watch_stream = self.core_library.watch();
         let watch_task = rust_runtime::spawn(async move {
             loop {
@@ -2813,6 +3263,14 @@ impl TroveUiApp {
                     _ = watch_stop.cancelled() => break,
                     item = watch_stream.next() => match item {
                         Some(Ok(space_state)) => {
+                            if let Err(error) = watch_coord.verify_library_pairing_ui().await {
+                                let _ = watch_session
+                                    .dispatch(ViewIntent::RevokeAuthorization {
+                                        reason: error.message,
+                                    })
+                                    .await;
+                                break;
+                            }
                             let new_version = ItemReadVersion::from(&space_state);
                             if watch_session
                                 .dispatch(ViewIntent::ExternalChangeObserved { new_version })
@@ -2984,6 +3442,23 @@ fn default_mime_for_kind(kind: MediaItemKind) -> &'static str {
         MediaItemKind::Video => "video/mp4",
         MediaItemKind::Audio => "audio/mpeg",
         MediaItemKind::Comic | MediaItemKind::Other => "application/octet-stream",
+    }
+}
+
+fn map_library_error_to_ui_error(err: LibraryError) -> UiError {
+    match err {
+        LibraryError::Closed => UiError::new(UiErrorCode::Closed, "library session closed"),
+        LibraryError::InvalidInput => UiError::invalid_argument(err.to_string()),
+        LibraryError::NotFound => UiError::new(UiErrorCode::NotFound, err.to_string()),
+        LibraryError::PermissionDenied => {
+            UiError::permission_denied("local daemon pairing disabled or revoked")
+        }
+        LibraryError::VersionChanged => {
+            UiError::new(UiErrorCode::VersionChanged, err.to_string())
+        }
+        LibraryError::Unavailable => UiError::new(UiErrorCode::Unavailable, err.to_string()),
+        LibraryError::Unsupported => UiError::new(UiErrorCode::Unsupported, err.to_string()),
+        other => UiError::new(UiErrorCode::Internal, other.to_string()),
     }
 }
 
@@ -3564,6 +4039,25 @@ impl Drop for TroveUiActionCenter {
 #[derive(uniffi::Object)]
 pub struct TroveUiViewEditor {
     session: FactSession<ViewEditorSession>,
+    coordinator: Arc<AppCoordinator>,
+    requested_can_publish_mounts: bool,
+}
+
+impl TroveUiViewEditor {
+    async fn sync_live_permissions(&self) {
+        let read_only = self.coordinator.read_only_ceiling();
+        let permissions = self
+            .coordinator
+            .editor_permissions(self.requested_can_publish_mounts);
+        let _ = self
+            .session
+            .dispatch(ViewEditorIntent::SetReadOnlyCeiling { read_only })
+            .await;
+        let _ = self
+            .session
+            .dispatch(ViewEditorIntent::SetPermissions { permissions })
+            .await;
+    }
 }
 
 #[uniffi::export]
@@ -3581,8 +4075,31 @@ impl TroveUiViewEditor {
     }
 
     pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let intent: ViewEditorIntent =
+        let mut intent: ViewEditorIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        match &mut intent {
+            ViewEditorIntent::SetPermissions { permissions } => {
+                let ceiling = self
+                    .coordinator
+                    .editor_permissions(self.requested_can_publish_mounts);
+                permissions.can_write_views =
+                    permissions.can_write_views && ceiling.can_write_views;
+                permissions.can_publish_mounts =
+                    permissions.can_publish_mounts && ceiling.can_publish_mounts;
+                permissions.allow_management_actions =
+                    permissions.allow_management_actions && ceiling.allow_management_actions;
+                permissions
+                    .granted_action_permissions
+                    .retain(|perm| ceiling.granted_action_permissions.contains(perm));
+                permissions
+                    .denied_field_keys
+                    .extend(ceiling.denied_field_keys.iter().cloned());
+            }
+            ViewEditorIntent::SetReadOnlyCeiling { read_only } => {
+                *read_only = *read_only || self.coordinator.read_only_ceiling();
+            }
+            _ => {}
+        }
         self.session.dispatch(intent).await
     }
 
@@ -3620,10 +4137,18 @@ struct WorkspaceStageBinding {
 
 type WorkspaceStageBindingSlot = Arc<Mutex<Option<WorkspaceStageBinding>>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SyncedStageSignature {
+    tab_id: String,
+    binding: MediaPaneBinding,
+    is_playing: bool,
+    position_ms: u64,
+}
+
 async fn sync_media_stage_binding(
     stage_session: &Arc<FactSession<MediaStageSession>>,
     binding_slot: &WorkspaceStageBindingSlot,
-    last_synced: &mut Option<(String, String, MediaItemKind, bool, u64)>,
+    last_synced: &mut Option<SyncedStageSignature>,
 ) {
     let binding = {
         let guard = binding_slot.lock().unwrap_or_else(|err| err.into_inner());
@@ -3643,21 +4168,18 @@ async fn sync_media_stage_binding(
         return;
     };
     let is_playing = matches!(snap.playback_state, PlaybackState::Playing);
-    let next_sig = (
-        tab_id.clone(),
-        target.file_id.clone(),
-        target.media_kind,
+    let next_sig = SyncedStageSignature {
+        tab_id: tab_id.clone(),
+        binding: MediaPaneBinding::from(target),
         is_playing,
-        snap.position_ms,
-    );
+        position_ms: snap.position_ms,
+    };
     if last_synced.as_ref() == Some(&next_sig) {
         return;
     }
-    let kind_changed_to_audible = last_synced
-        .as_ref()
-        .is_some_and(|(_, _, prev_kind, _, _)| {
-            !prev_kind.supports_audio() && target.media_kind.supports_audio()
-        });
+    let kind_changed_to_audible = last_synced.as_ref().is_some_and(|prev| {
+        !prev.binding.media_kind.supports_audio() && target.media_kind.supports_audio()
+    });
     let activate_audio = activate_audio_on_transition && kind_changed_to_audible;
     if let Some(intent) = snap.to_workspace_stage_update(tab_id, activate_audio)
         && workspace.session.dispatch(intent).await.is_ok()
@@ -3671,6 +4193,7 @@ pub struct TroveUiMediaStage {
     session: Arc<FactSession<MediaStageSession>>,
     active_media: ActiveStageMedia,
     core_library: Arc<Library>,
+    coordinator: Arc<AppCoordinator>,
     sequence_page_limit: Arc<AtomicU32>,
     workspace_binding: WorkspaceStageBindingSlot,
     workspace_notify: Arc<Notify>,
@@ -3712,6 +4235,7 @@ impl TroveUiMediaStage {
         anchor_file_id: Option<String>,
         page_limit: Option<u32>,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.coordinator.verify_library_pairing_ffi().await?;
         let source: MediaSequenceSource =
             serde_json::from_str(&source_json).map_err(UiFfiError::invalid_json)?;
         let limit = page_limit.unwrap_or(VIEW_PAGE_SIZE).clamp(1, 128);
@@ -4160,9 +4684,12 @@ impl TroveUiConnection {
         before: &ConnectionSnapshot,
         intent: ConnectionIntent,
     ) -> Result<Vec<String>, UiFfiError> {
-        let candidate_ids = match &intent {
-            ConnectionIntent::ConfirmRemoteWatermark { commit_ids, .. } => commit_ids.clone(),
-            _ => Vec::new(),
+        let (candidate_ids, watermark) = match &intent {
+            ConnectionIntent::ConfirmRemoteWatermark {
+                commit_ids,
+                watermark,
+            } => (commit_ids.clone(), Some(watermark.clone())),
+            _ => (Vec::new(), None),
         };
         let already_confirmed: BTreeSet<&str> = before
             .sync_commits
@@ -4173,15 +4700,26 @@ impl TroveUiConnection {
             .collect();
         self.session.dispatch(intent).await?;
         let after = self.session.current_view()?;
-        Ok(candidate_ids
-            .into_iter()
+        let confirmed_now: Vec<String> = candidate_ids
+            .iter()
             .filter(|id| {
-                !already_confirmed.contains(id.as_str())
-                    && after
-                        .sync_commits
-                        .get(id)
-                        .is_some_and(|rec| matches!(rec.state, SyncCommitState::RemoteConfirmed { .. }))
+                after
+                    .sync_commits
+                    .get(*id)
+                    .is_some_and(|rec| matches!(rec.state, SyncCommitState::RemoteConfirmed { .. }))
             })
+            .cloned()
+            .collect();
+        if let Some(wm) = watermark
+            && !confirmed_now.is_empty()
+        {
+            self.coordinator
+                .record_confirmed_commits(Some(self as *const Self as usize), &confirmed_now, &wm)
+                .await;
+        }
+        Ok(confirmed_now
+            .into_iter()
+            .filter(|id| !already_confirmed.contains(id.as_str()))
             .collect())
     }
 }
@@ -4203,24 +4741,54 @@ impl TroveUiConnection {
     pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: ConnectionIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
-        if let ConnectionIntent::RecordLocalWrite {
-            ref commit_id,
-            ref local_version,
-            remote_sync_configured,
-        } = intent
-        {
-            self.coordinator.record_tracked_commit(
-                commit_id.clone(),
-                local_version.clone(),
+        let confirm_info = match &intent {
+            ConnectionIntent::RecordLocalWrite {
+                commit_id,
+                local_version,
                 remote_sync_configured,
-            );
+            } => {
+                self.coordinator.record_tracked_commit(
+                    commit_id.clone(),
+                    local_version.clone(),
+                    *remote_sync_configured,
+                );
+                None
+            }
+            ConnectionIntent::ConfirmRemoteWatermark {
+                commit_ids,
+                watermark,
+            } => Some((commit_ids.clone(), watermark.clone())),
+            _ => None,
+        };
+        let envelope = self.session.dispatch(intent).await?;
+        if let Some((candidate_ids, watermark)) = confirm_info
+            && let Ok(after) = self.session.current_view()
+        {
+            let confirmed_ids: Vec<String> = candidate_ids
+                .into_iter()
+                .filter(|id| {
+                    after.sync_commits.get(id).is_some_and(|rec| {
+                        matches!(rec.state, SyncCommitState::RemoteConfirmed { .. })
+                    })
+                })
+                .collect();
+            if !confirmed_ids.is_empty() {
+                self.coordinator
+                    .record_confirmed_commits(
+                        Some(self as *const Self as usize),
+                        &confirmed_ids,
+                        &watermark,
+                    )
+                    .await;
+            }
         }
-        self.session.dispatch(intent).await
+        Ok(envelope)
     }
 
     /// Query this library's live CRDT sync watermark snapshot JSON (`node_id`, `workspace_id`,
     /// `epoch`, `change_head`, `applied_version`, `watermark_token`).
     pub async fn local_sync_watermark_json(&self) -> Result<String, UiFfiError> {
+        self.coordinator.verify_library_pairing_ffi().await?;
         let snap = query_library_sync_watermark(
             self.coordinator.node_id.clone(),
             &self.coordinator.core_library,
@@ -4262,6 +4830,7 @@ impl TroveUiConnection {
         if command_id.trim().is_empty() {
             return Err(UiFfiError::invalid_input("command_id must be non-empty"));
         }
+        self.coordinator.verify_library_pairing_ffi().await?;
         let local_version = self
             .session
             .current_view()
@@ -4277,7 +4846,7 @@ impl TroveUiConnection {
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
                     .get(&command_id)
-                    .map(|(v, _)| v.clone())
+                    .map(|entry| entry.local_version.clone())
             });
         let check = check_commit_settled(
             &self.coordinator.core_library,
@@ -4295,6 +4864,7 @@ impl TroveUiConnection {
         &self,
         remote_watermark_json: String,
     ) -> Result<Vec<String>, UiFfiError> {
+        self.coordinator.verify_library_pairing_ffi().await?;
         let remote_wire: SyncWatermarkWire =
             serde_json::from_str(&remote_watermark_json).map_err(UiFfiError::invalid_json)?;
         let remote_wm = remote_wire.into_snapshot();
@@ -4315,19 +4885,38 @@ impl TroveUiConnection {
     /// CRDT watermark and promote causally dominated local commits to `RemoteConfirmed`, returning
     /// ONLY the newly confirmed commit IDs.
     pub async fn poll_remote_watermarks(&self) -> Result<Vec<String>, UiFfiError> {
-        let (remote_node_id, remote_lib) = {
-            let guard = self.coordinator.remote_sync.read().await;
-            let peer = guard.as_ref().ok_or_else(|| UiFfiError::FailedPrecondition {
-                message: "no remote sync peer attached; call attach_remote_sync_library first"
-                    .into(),
-            })?;
-            (peer.node_id.clone(), peer.core_library.clone())
+        self.coordinator.verify_library_pairing_ffi().await?;
+        let (remote_node_id, remote_library, remote_core) = {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let peer = state
+                .remote_sync
+                .as_ref()
+                .ok_or_else(|| UiFfiError::FailedPrecondition {
+                    message: "no remote sync peer attached; call attach_remote_sync_library first"
+                        .into(),
+                })?;
+            (
+                peer.node_id.clone(),
+                peer.library.clone(),
+                peer.core_library.clone(),
+            )
         };
+        if self.coordinator.library.same_backing_target(&remote_library) {
+            return Err(UiFfiError::FailedPrecondition {
+                message: "cannot self-confirm sync watermarks against the same backing library"
+                    .into(),
+            });
+        }
+        remote_library.verify_pairing_live().await?;
         let before = self.session.current_view()?;
         let Some(intent) = query_remote_watermark_confirmation(
             &self.coordinator.core_library,
             &self.coordinator.node_id,
-            &remote_lib,
+            &remote_core,
             &remote_node_id,
             &before,
         )
@@ -4348,6 +4937,14 @@ impl TroveUiConnection {
         if remote_library.is_closed() {
             return Err(UiFfiError::Closed);
         }
+        if self.coordinator.library.same_backing_target(&remote_library) {
+            return Err(UiFfiError::FailedPrecondition {
+                message: "cannot self-confirm sync watermarks against the same backing library"
+                    .into(),
+            });
+        }
+        self.coordinator.verify_library_pairing_ffi().await?;
+        remote_library.verify_pairing_live().await?;
         let (remote_core, independent_client) = remote_library.core_library();
         let before = self.session.current_view()?;
         let query_res = query_remote_watermark_confirmation(
@@ -4480,6 +5077,13 @@ fn serialize_activity_snapshot(
 pub struct TroveUiActivity {
     session: FactSession<ActivitySession>,
     can_control_jobs: Arc<AtomicBool>,
+    closed_flag: AtomicBool,
+}
+
+impl TroveUiActivity {
+    fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::Acquire)
+    }
 }
 
 #[uniffi::export]
@@ -4581,11 +5185,54 @@ impl TroveUiActivity {
         }
     }
 
+    /// Begin graceful activity close, emitting host-owned `StopWatchJobProgress` directives
+    /// into `pending_work_json()` / `facts()` so the host can stop active watch streams and
+    /// acknowledge them via `complete_work_json` before calling `close()`.
+    pub async fn begin_close(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.closed_flag.store(true, Ordering::Release);
+        if self.session.current_view()?.closed {
+            return self.session.snapshot();
+        }
+        self.session.dispatch(ActivityIntent::Close).await
+    }
+
+    /// Gracefully and idempotently close this activity session, waiting up to
+    /// `ACTIVITY_CLOSE_TIMEOUT` for the host to acknowledge all emitted `StopWatchJobProgress`
+    /// directives via `complete_work_json`. Reports `clean: false` with an explicit error if
+    /// any host-owned watches remain unacknowledged.
     pub async fn close(&self) -> UiCloseReport {
         self.session
             .close_once(async {
-                let _ = self.session.dispatch(ActivityIntent::Close).await;
-                self.session.shutdown().await
+                self.closed_flag.store(true, Ordering::Release);
+                let mut errors = Vec::new();
+                let rx = self.session.subscribe_views();
+                let already_closed = self.session.current_view().is_ok_and(|v| v.closed);
+                if !already_closed {
+                    let _ = self.session.dispatch(ActivityIntent::Close).await;
+                }
+                let is_stop_watch = |work: &ActivityWork| {
+                    matches!(work, ActivityWork::StopWatchJobProgress { .. })
+                };
+                if self.session.pending_work_count(is_stop_watch) > 0 {
+                    let wait = self.session.wait_until_no_pending_work(rx, is_stop_watch);
+                    if weft_core::timeout(ACTIVITY_CLOSE_TIMEOUT, wait)
+                        .await
+                        .is_err()
+                    {
+                        let remaining = self.session.pending_work_count(is_stop_watch);
+                        if remaining > 0 {
+                            errors.push(format!(
+                                "activity close timed out with {remaining} unacknowledged StopWatchJobProgress directive(s)"
+                            ));
+                        }
+                    }
+                }
+                let shutdown = self.session.shutdown().await;
+                errors.extend(shutdown.errors);
+                UiCloseReport {
+                    clean: errors.is_empty(),
+                    errors,
+                }
             })
             .await
     }
@@ -4599,6 +5246,7 @@ impl ClosableSession for TroveUiActivity {
 
 impl Drop for TroveUiActivity {
     fn drop(&mut self) {
+        self.closed_flag.store(true, Ordering::Release);
         self.session.cancel();
     }
 }
@@ -4611,6 +5259,13 @@ impl Drop for TroveUiActivity {
 pub struct TroveUiManagement {
     #[cfg(unix)]
     inner: Arc<management::ManagementInner>,
+}
+
+#[cfg(unix)]
+impl TroveUiManagement {
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
 }
 
 #[uniffi::export]

@@ -52,6 +52,44 @@ impl Media {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LibraryBackingIdentity {
+    #[cfg(unix)]
+    NativeLocal {
+        owner_identity: String,
+        root: std::path::PathBuf,
+        workspace: String,
+    },
+    #[cfg(unix)]
+    NativePair {
+        owner_identity: String,
+        root: std::path::PathBuf,
+        workspace: String,
+        pairing_id: String,
+    },
+    #[cfg(unix)]
+    DaemonLocal {
+        platform_sock: std::path::PathBuf,
+        workspace: String,
+    },
+    #[cfg(unix)]
+    DaemonPair {
+        management_sock: std::path::PathBuf,
+        workspace: String,
+        pairing_id: String,
+        base_url: String,
+    },
+    WebPeer {
+        origin: String,
+        workspace: String,
+    },
+    #[cfg(target_arch = "wasm32")]
+    WebOpfs {
+        owner_identity: String,
+        workspace: String,
+    },
+}
+
 pub(super) enum Backing {
     #[cfg(unix)]
     Native(super::native::Native),
@@ -61,6 +99,64 @@ pub(super) enum Backing {
 }
 
 impl Backing {
+    pub(super) async fn verify_pairing_live(&self, space: &ItemSpaceKey) -> Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Native(native) => native.verify_pairing_active(space).await,
+            #[cfg(unix)]
+            Self::Daemon(daemon) => daemon.verify_pairing_active().await,
+            Self::Web(_) => {
+                let _ = space;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn identity(&self, workspace: &str) -> LibraryBackingIdentity {
+        match self {
+            #[cfg(unix)]
+            Self::Native(native) => match &native.location {
+                super::LibraryLocation::Local => LibraryBackingIdentity::NativeLocal {
+                    owner_identity: native.owner_identity(),
+                    root: native.root_path(),
+                    workspace: workspace.to_owned(),
+                },
+                super::LibraryLocation::Pair { pairing_id } => LibraryBackingIdentity::NativePair {
+                    owner_identity: native.owner_identity(),
+                    root: native.root_path(),
+                    workspace: workspace.to_owned(),
+                    pairing_id: pairing_id.clone(),
+                },
+            },
+            #[cfg(unix)]
+            Self::Daemon(daemon) => match daemon.pairing_identity() {
+                Some((management_sock, ws, pairing_id, base_url)) => {
+                    LibraryBackingIdentity::DaemonPair {
+                        management_sock,
+                        workspace: ws,
+                        pairing_id,
+                        base_url,
+                    }
+                }
+                None => LibraryBackingIdentity::DaemonLocal {
+                    platform_sock: daemon.platform_sock.clone(),
+                    workspace: workspace.to_owned(),
+                },
+            },
+            Self::Web(web) => match web {
+                super::web::Web::Peer { origin, .. } => LibraryBackingIdentity::WebPeer {
+                    origin: origin.clone(),
+                    workspace: workspace.to_owned(),
+                },
+                #[cfg(target_arch = "wasm32")]
+                super::web::Web::Opfs { owner, .. } => LibraryBackingIdentity::WebOpfs {
+                    owner_identity: owner.identity().to_owned(),
+                    workspace: workspace.to_owned(),
+                },
+            },
+        }
+    }
+
     async fn open_item(
         &self,
         client: &Client,
@@ -237,7 +333,10 @@ impl Runtime {
                 (LibraryLocation::Local, None) => Ok(Access::Local(native.host.get().management())),
                 (LibraryLocation::Pair { .. }, Some(token)) => {
                     trove_host::browser_capture::paired_management_client(&self.client, token)
-                        .map(|client| Access::Paired(Box::new(client)))
+                        .map(|client| Access::Paired {
+                            client: Box::new(client),
+                            backing: self.backing.clone(),
+                        })
                         .map_err(|_| LibraryError::InvalidInput)
                 }
                 _ => Err(LibraryError::Unsupported),
@@ -248,11 +347,17 @@ impl Runtime {
                         return Err(LibraryError::Unsupported);
                     };
                     let (_, mgmt) = super::daemon::unix_management_client(sock)?;
-                    Ok(Access::Paired(Box::new(mgmt)))
+                    Ok(Access::Paired {
+                        client: Box::new(mgmt),
+                        backing: self.backing.clone(),
+                    })
                 }
                 (LibraryLocation::Pair { .. }, Some(token)) => {
                     trove_host::browser_capture::paired_management_client(&self.client, token)
-                        .map(|client| Access::Paired(Box::new(client)))
+                        .map(|client| Access::Paired {
+                            client: Box::new(client),
+                            backing: self.backing.clone(),
+                        })
                         .map_err(|_| LibraryError::InvalidInput)
                 }
                 _ => Err(LibraryError::Unsupported),
@@ -268,6 +373,17 @@ impl Runtime {
 
     pub(crate) fn workspace_id(&self) -> &str {
         &self.space.workspace_id
+    }
+
+    pub(crate) async fn verify_pairing_live(&self) -> Result<()> {
+        if self.is_closed() {
+            return Err(LibraryError::Closed);
+        }
+        self.backing.verify_pairing_live(&self.space).await
+    }
+
+    pub(crate) fn backing_identity(&self) -> LibraryBackingIdentity {
+        self.backing.identity(&self.space.workspace_id)
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -412,6 +528,13 @@ impl Runtime {
         use super::{CaptureError, CaptureErrorKind};
         #[cfg(unix)]
         {
+            self.verify_pairing_live().await.map_err(|err| {
+                CaptureError::kind(match err {
+                    LibraryError::Closed => CaptureErrorKind::Closed,
+                    LibraryError::PermissionDenied => CaptureErrorKind::PermissionDenied,
+                    _ => CaptureErrorKind::Unavailable,
+                })
+            })?;
             let Backing::Native(native) = self.backing.as_ref() else {
                 return Err(CaptureError::kind(CaptureErrorKind::Unsupported));
             };

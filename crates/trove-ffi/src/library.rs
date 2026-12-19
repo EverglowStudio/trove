@@ -218,6 +218,15 @@ impl TroveLibrary {
         self.inner.is_closed()
     }
 
+    pub(crate) async fn verify_pairing_live(&self) -> Result<(), LibraryError> {
+        self.inner.verify_pairing_live().await
+    }
+
+    pub(crate) fn same_backing_target(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || self.inner.backing_identity() == other.inner.backing_identity()
+    }
+
     pub(crate) fn core_library(&self) -> (trove_core::library::Library, Option<weft_core::client::Client>) {
         self.inner.core_library()
     }

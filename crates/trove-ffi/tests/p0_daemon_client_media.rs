@@ -461,18 +461,23 @@ async fn wait_envelope<T: serde::de::DeserializeOwned>(
     stream: &mut rust_runtime::BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>>,
     mut predicate: impl FnMut(&T) -> bool,
 ) -> (UiSnapshotEnvelope, T) {
-    tokio::time::timeout(DEADLINE, async {
+    let mut last_json = String::new();
+    match tokio::time::timeout(DEADLINE, async {
         while let Some(item) = stream.next().await {
             let env = item.expect("ui state stream error");
+            last_json = env.json.clone();
             let parsed: T = serde_json::from_str(&env.json).expect("valid snapshot JSON");
             if predicate(&parsed) {
                 return (env, parsed);
             }
         }
-        panic!("ui state stream ended before predicate matched");
+        panic!("ui state stream ended before predicate matched; last={last_json}");
     })
     .await
-    .expect("timed out waiting for expected UI snapshot")
+    {
+        Ok(found) => found,
+        Err(err) => panic!("timed out waiting for expected UI snapshot ({err}); last={last_json}"),
+    }
 }
 
 struct SeedWorkSpec<'a> {
@@ -5734,5 +5739,1273 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     assert_eq!(lib_close.first_error, None);
     drop(direct_lib);
     drop(owner);
+    host.close().await.expect("close host");
+}
+
+#[tokio::test]
+async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_management() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let remote_root = tmp.path().join("remote-host");
+    let local_root = tmp.path().join("local-host");
+    let staging = tmp.path().join("staging");
+    let paired_cache = tmp.path().join("paired-cache");
+    let local_cache = tmp.path().join("local-cache");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&paired_cache).unwrap();
+    std::fs::create_dir_all(&local_cache).unwrap();
+
+    // 1. Remote HTTPS host serving ItemSpace + Search + ViewQuery + ManagementService.
+    let remote_host = TroveHost::initialize(host_config(remote_root))
+        .await
+        .expect("init remote host");
+    let remote_owner = remote_host.files().owner().clone();
+    let remote_lib = Library::local(remote_owner.clone(), WS_P0);
+    remote_lib.catalog().initialize().await.expect("remote catalog init");
+    remote_lib
+        .view_store()
+        .initialize()
+        .await
+        .expect("remote view_store init");
+
+    let png_bytes = generate_real_png(32, 32);
+    let png_manifest = import_blob(&remote_host, &staging, "paired-work.png", &png_bytes).await;
+    let mut work_props = ItemProperties::new();
+    work_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("generic-feed"));
+    let mut art_props = ItemProperties::new();
+    art_props.insert(MEDIA_KIND.into(), serde_json::json!("image"));
+    art_props.insert(MEDIA_MIME.into(), serde_json::json!("image/png"));
+    art_props.insert(MEDIA_ROLE.into(), serde_json::json!("primary"));
+    art_props.insert(PAGE_ORDINAL.into(), serde_json::json!(1));
+    art_props.insert(
+        TimeField::LatestImport.property().into(),
+        serde_json::json!(IMPORT_TS_MS),
+    );
+    art_props.insert(
+        TimeField::FirstImport.property().into(),
+        serde_json::json!(IMPORT_TS_MS),
+    );
+    art_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("generic-feed"));
+    let pres = serde_json::to_value(PresentationFacts {
+        original_name: Some("paired-work.png".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut rel_wa = ItemProperties::new();
+    rel_wa.insert(catalog::SOURCE_PROPERTY.into(), serde_json::json!("generic-feed"));
+    rel_wa.insert(CONFIRMED_PROPERTY.into(), serde_json::json!(true));
+    let mut rel_af = ItemProperties::new();
+    rel_af.insert(catalog::SOURCE_PROPERTY.into(), serde_json::json!("generic-feed"));
+    rel_af.insert(CONFIRMED_PROPERTY.into(), serde_json::json!(true));
+    rel_af.insert(IS_PREFERRED.into(), serde_json::json!(true));
+    rel_af.insert(VARIANT_KEY.into(), serde_json::json!("original"));
+    rel_af.insert(PRESENTATION_FACTS.into(), pres);
+    let seeded = remote_lib
+        .apply(
+            "seed:paired-work".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "w1".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                    title: "Paired Revocation Work".into(),
+                    properties: work_props,
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a1".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Primary Artifact".into(),
+                    properties: art_props,
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "f1".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "paired-work.png".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: png_manifest.hash.clone(),
+                        size: png_manifest.size,
+                        media_type: "image/png".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: "wa1".into(),
+                    parent: ItemRef::Temp("w1".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    child: ItemRef::Temp("a1".into()),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: rel_wa,
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af1".into(),
+                    parent: ItemRef::Temp("a1".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    child: ItemRef::Temp("f1".into()),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: rel_af,
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .expect("seed paired work");
+    let work_id = seeded.created_items["w1"].clone();
+
+    let sub_draft = trove_core::library::catalog::SubscriptionDraft {
+        kind: trove_core::library::catalog::SubscriptionKind::PublicIdentity,
+        title: "Paired Remote Sub".into(),
+        external_id: trove_core::library::catalog::ExternalId {
+            namespace: "generic-feed".into(),
+            value: "remote-creator".into(),
+        },
+        source_provider: "generic-feed".into(),
+        config: trove_core::library::catalog::SubscriptionConfig {
+            enabled: true,
+            interval_secs: 3600,
+            filters: Default::default(),
+            route_policy: trove_core::library::catalog::SubscriptionRoute::Inherit,
+            execution_node_id: remote_owner.identity().to_owned(),
+            parent_item_id: None,
+            account_ref: None,
+            initial_window: None,
+        },
+    };
+    let _ = remote_lib
+        .catalog()
+        .ensure_subscription("cmd-seed-remote-sub".into(), sub_draft)
+        .await
+        .expect("seed remote sub");
+
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("self-signed cert");
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.signing_key.serialize_pem();
+    let bearer_token = "a".repeat(64);
+    let mgmt_token = "m".repeat(64);
+    let expected_mgmt = mgmt_token.clone();
+
+    let lan = weft_core::lan::LanConfig::from_pem(
+        cert_pem.as_bytes(),
+        key_pem.as_bytes(),
+        &bearer_token,
+    )
+    .expect("LanConfig");
+    let lan = remote_host
+        .files()
+        .with_lan_files(lan)
+        .expect("attach LAN files");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind HTTPS listener");
+    let remote_url = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let lan_stop = weft_core::CancellationToken::new();
+    let lan_stop_task = lan_stop.clone();
+
+    let platform_router = trove_host::platform_router_for_workspace(
+        remote_owner.clone(),
+        WS_P0,
+        Arc::new(|_| Ok(())),
+    );
+    let mgmt_rpc = Arc::new(trove_management::rpc::Rpc::new(
+        remote_host.management(),
+        Arc::new(move |cx| {
+            if cx
+                .header("x-trove-management")
+                .and_then(|v| v.to_str().ok())
+                == Some(expected_mgmt.as_str())
+            {
+                Ok(())
+            } else {
+                Err(weft_core::ConnectError::permission_denied(
+                    "management token required",
+                ))
+            }
+        }),
+    ));
+    use trove_management::api::ManagementServiceExt;
+    let combined_router = mgmt_rpc.register(platform_router);
+    let lan_service = weft_core::rpc::configured_service(combined_router);
+    let lan_task = tokio::spawn(async move {
+        let _ =
+            weft_core::lan::serve_lan_service(listener, lan_service, lan_stop_task, lan).await;
+    });
+
+    // 2. Local daemon host registering pairing `pair-ui-mgmt` pointing to `remote_url`.
+    let local_host = TroveHost::initialize(host_config(local_root))
+        .await
+        .expect("init local host");
+    let local_endpoints = local_host.listen().expect("local listen");
+    local_host
+        .files()
+        .owner()
+        .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WS_P0.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "pair-ui-mgmt".into(),
+            base_url: remote_url.clone(),
+            trusted_cert_pem: cert_pem.clone(),
+            bearer_token: bearer_token.clone(),
+            enabled: true,
+            ssh_loopback: false,
+            ..Default::default()
+        })
+        .await
+        .expect("register enabled local pairing");
+
+    // 3. Connect paired TroveLibrary + local TroveLibrary, open UI sessions + paired Management.
+    let paired_lib = TroveLibrary::connect_daemon(
+        local_endpoints.platform.to_str().unwrap().into(),
+        Some(local_endpoints.management.to_str().unwrap().into()),
+        WS_P0.into(),
+        None,
+        paired_cache.to_str().unwrap().into(),
+        LibraryLocation::Pair {
+            pairing_id: "pair-ui-mgmt".into(),
+        },
+    )
+    .await
+    .expect("connect paired daemon library");
+    let local_grant = local_host
+        .grant_file_workspace(WS_P0)
+        .expect("local grant");
+    let local_lib = TroveLibrary::connect_daemon(
+        local_endpoints.platform.to_str().unwrap().into(),
+        Some(local_endpoints.management.to_str().unwrap().into()),
+        WS_P0.into(),
+        Some(local_grant),
+        local_cache.to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect local daemon library");
+
+    let paired_app = TroveUiApp::from_library(paired_lib.clone(), "mac-paired".into(), None)
+        .expect("paired TroveUiApp");
+    let local_app = TroveUiApp::from_library(local_lib.clone(), "mac-local".into(), None)
+        .expect("local TroveUiApp");
+
+    // Baseline checks while pairing is enabled: view query, list_views, and paired management work!
+    let _ = paired_app
+        .list_views_json()
+        .await
+        .expect("list_views_json while paired");
+    let view = paired_app
+        .open_view("sess-pair".into(), "recent_imports".into(), None)
+        .await
+        .expect("open_view while paired");
+    let mut view_states = view.states();
+    view.dispatch_json(
+        serde_json::to_string(&ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_, initial_view) = wait_envelope(&mut view_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready && !s.rows.is_empty()
+    })
+    .await;
+    assert_eq!(initial_view.rows.len(), 1);
+
+    let ac = paired_app.open_action_center().expect("open_action_center");
+    let mut ac_states = ac.states();
+    let inspector = paired_app.open_inspector().expect("open_inspector");
+    let mut insp_states = inspector.states();
+    let editor = paired_app
+        .open_view_editor(None, false)
+        .await
+        .expect("open_view_editor while paired");
+    let mut editor_states = editor.states();
+    let conn = paired_app.open_connection().expect("open_connection");
+
+    let paired_mgmt = local_app
+        .attach_management_paired_library(
+            "nas-exec".into(),
+            paired_lib.clone(),
+            mgmt_token.clone(),
+            WS_P0.into(),
+        )
+        .await
+        .expect("attach_management_paired_library while paired");
+    let mut mgmt_states = paired_mgmt.states();
+    paired_mgmt
+        .dispatch_subscription_json(
+            serde_json::to_string(&trove_ui::SubscriptionOpsIntent::LoadProviderGroups).unwrap(),
+        )
+        .await
+        .expect("LoadProviderGroups while paired");
+    let _ = wait_envelope(&mut mgmt_states, |v: &serde_json::Value| {
+        v["subscriptions"]["groups"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|g| g["provider_id"] == "generic-feed"))
+    })
+    .await;
+    drop(mgmt_states);
+
+    // 4. DISABLE the local pairing on `local_host` while remote bearer_token + mgmt_token remain 100% valid!
+    local_host
+        .files()
+        .owner()
+        .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WS_P0.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "pair-ui-mgmt".into(),
+            base_url: remote_url,
+            trusted_cert_pem: cert_pem,
+            bearer_token,
+            enabled: false,
+            ssh_loopback: false,
+            ..Default::default()
+        })
+        .await
+        .expect("disable local pairing");
+
+    // 5. Reverse-case proofs: EVERY single library, UI, write, and paired management path MUST fail closed!
+    assert_eq!(
+        paired_lib
+            .refresh()
+            .await
+            .expect_err("TroveLibrary::refresh must fail closed when local pairing is disabled"),
+        LibraryError::PermissionDenied
+    );
+    assert!(matches!(
+        paired_app.list_views_json().await,
+        Err(UiFfiError::PermissionDenied { .. })
+    ));
+    assert!(matches!(
+        paired_app.search_readiness_json().await,
+        Err(UiFfiError::PermissionDenied { .. })
+    ));
+    assert!(matches!(
+        paired_app
+            .resolve_view_reference_json("recent_imports".into())
+            .await,
+        Err(UiFfiError::PermissionDenied { .. })
+    ));
+    assert!(matches!(
+        conn.local_sync_watermark_json().await,
+        Err(UiFfiError::PermissionDenied { .. })
+    ));
+
+    // Already-open TroveUiView refresh MUST fail closed with ViewPhase::PermissionDenied AND drop retained rows!
+    view.dispatch_json(
+        serde_json::to_string(&ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_, revoked_view) = wait_envelope(&mut view_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::PermissionDenied
+    })
+    .await;
+    assert_eq!(revoked_view.phase, ViewPhase::PermissionDenied);
+    assert!(
+        revoked_view.rows.is_empty(),
+        "ViewPhase::PermissionDenied must scrub retained rows on pairing revocation"
+    );
+
+    // Already-open TroveUiInspector MUST fail closed with PermissionDenied!
+    inspector
+        .dispatch_json(
+            serde_json::to_string(&InspectorIntent::Select {
+                target: InspectorTarget {
+                    row_id: work_id.clone(),
+                    item_id: Some(work_id.clone()),
+                    work_id: Some(work_id.clone()),
+                    artifact_id: None,
+                    binding_id: None,
+                    file_id: None,
+                    expected_hash: None,
+                    expected_size: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (_, revoked_insp) = wait_envelope(&mut insp_states, |s: &InspectorSnapshot| {
+        s.phase == InspectorPhase::PermissionDenied
+    })
+    .await;
+    assert_eq!(revoked_insp.phase, InspectorPhase::PermissionDenied);
+    assert!(!revoked_insp.can_preview);
+    assert!(!revoked_insp.can_rate);
+
+    // Already-open TroveUiActionCenter rating write MUST fail closed AND NOT mutate remote work!
+    ac.dispatch_json(
+        serde_json::to_string(&ActionIntent::RateWork {
+            command_id: "cmd-rate-after-revoke".into(),
+            work_id: work_id.clone(),
+            binding_id: None,
+            expected_version: None,
+            previous_rating100: None,
+            input: WorkRatingInput::Stars { stars: 5 },
+            active_filter_may_exclude: false,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_, revoked_ac) = wait_envelope(&mut ac_states, |s: &ActionCenterSnapshot| {
+        s.commands
+            .get("cmd-rate-after-revoke")
+            .is_some_and(|c| matches!(c.status, CommandStatus::Failed { .. }))
+    })
+    .await;
+    match &revoked_ac.commands["cmd-rate-after-revoke"].status {
+        CommandStatus::Failed { error } => {
+            assert_eq!(error.code, trove_ui::UiErrorCode::PermissionDenied)
+        }
+        other => panic!("expected CommandStatus::Failed(PermissionDenied), got {other:?}"),
+    }
+    let remote_work_after = remote_lib.get(work_id.clone()).await.expect("get remote work");
+    assert!(
+        !remote_work_after.properties.contains_key(RATING100),
+        "revoked pairing rating MUST NOT mutate remote work!"
+    );
+
+    // Already-open TroveUiViewEditor Save MUST fail closed AND NOT persist any view!
+    let views_before = remote_lib
+        .view_store()
+        .list(String::new(), 128)
+        .await
+        .unwrap()
+        .entries
+        .len();
+    editor
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::Save {
+                command_id: "cmd-save-after-revoke".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (_, revoked_editor) = wait_envelope(&mut editor_states, |s: &ViewEditorSnapshot| {
+        matches!(s.phase, ViewEditorPhase::Error { .. })
+    })
+    .await;
+    match revoked_editor.phase {
+        ViewEditorPhase::Error { error } => {
+            assert_eq!(error.code, trove_ui::UiErrorCode::PermissionDenied)
+        }
+        other => panic!("expected ViewEditorPhase::Error(PermissionDenied), got {other:?}"),
+    }
+    assert_eq!(
+        remote_lib
+            .view_store()
+            .list(String::new(), 128)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        views_before,
+        "revoked pairing view save MUST NOT persist in remote ViewStore!"
+    );
+
+    // Already-open paired TroveUiManagement RPC AND new attach_management_paired_library MUST fail closed!
+    assert!(matches!(
+        paired_mgmt
+            .dispatch_subscription_json(
+                serde_json::to_string(&trove_ui::SubscriptionOpsIntent::LoadProviderGroups)
+                    .unwrap(),
+            )
+            .await,
+        Err(UiFfiError::PermissionDenied { .. })
+    ));
+    assert!(matches!(
+        paired_mgmt.resume_job("job-after-revoke".into()).await,
+        Err(UiFfiError::PermissionDenied { .. })
+    ));
+    assert!(matches!(
+        local_app
+            .attach_management_paired_library(
+                "nas-exec-2".into(),
+                paired_lib.clone(),
+                mgmt_token,
+                WS_P0.into(),
+            )
+            .await,
+        Err(UiFfiError::PermissionDenied { .. })
+    ));
+
+    drop(view_states);
+    drop(ac_states);
+    drop(insp_states);
+    drop(editor_states);
+    let _ = paired_mgmt.close().await;
+    let _ = local_app.close().await;
+    let _ = paired_app.close().await;
+    let _ = local_lib.close().await;
+    let _ = paired_lib.close().await;
+    lan_stop.cancel();
+    let _ = lan_task.await;
+    local_host.close().await.expect("close local host");
+    drop(remote_lib);
+    drop(remote_owner);
+    remote_host.close().await.expect("close remote host");
+}
+
+#[tokio::test]
+async fn p0_read_only_and_live_revoked_view_editor_cannot_persist_writes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host_root = tmp.path().join("host-ro-ed");
+    let app_cache = tmp.path().join("cache-ro-ed");
+    std::fs::create_dir_all(&app_cache).unwrap();
+
+    let host = TroveHost::initialize(host_config(host_root))
+        .await
+        .expect("init host");
+    let endpoints = host.listen().expect("listen host");
+    let owner = host.files().owner().clone();
+    let direct_lib = Library::local(owner.clone(), WS_P0);
+    direct_lib.catalog().initialize().await.unwrap();
+    direct_lib.view_store().initialize().await.unwrap();
+
+    let grant = host.grant_file_workspace(WS_P0).unwrap();
+    let daemon_lib = TroveLibrary::connect_daemon(
+        endpoints.platform.to_str().unwrap().into(),
+        Some(endpoints.management.to_str().unwrap().into()),
+        WS_P0.into(),
+        Some(grant),
+        app_cache.to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect daemon_lib");
+    let ui_app = TroveUiApp::from_library(daemon_lib.clone(), "mac-ed".into(), None)
+        .expect("TroveUiApp");
+
+    let initial_view_count = direct_lib
+        .view_store()
+        .list(String::new(), 128)
+        .await
+        .unwrap()
+        .entries
+        .len();
+
+    // 1. Open subscriptions view editor while fully writable + management authorized
+    //    (carries canonical management actions like `subscription.runNow`).
+    let editor_live = ui_app
+        .open_view_editor(Some("subscriptions".into()), true)
+        .await
+        .expect("open_view_editor writable");
+    let mut live_facts = editor_live.facts();
+    let initial_live_snap: ViewEditorSnapshot =
+        serde_json::from_str(&editor_live.snapshot().unwrap().json).unwrap();
+    assert!(initial_live_snap.permissions.can_write_views);
+    assert!(initial_live_snap.permissions.allow_management_actions);
+    assert!(
+        initial_live_snap.validation_errors.is_empty(),
+        "authorized subscriptions editor should start valid: {:?}",
+        initial_live_snap.validation_errors
+    );
+
+    // 2. Revoke view write authorization while `editor_live` is ALREADY OPEN!
+    ui_app
+        .set_write_authorization(false)
+        .await
+        .expect("set_write_authorization(false)");
+    let live_snap_after_no_write: ViewEditorSnapshot =
+        serde_json::from_str(&editor_live.snapshot().unwrap().json).unwrap();
+    assert!(
+        !live_snap_after_no_write.permissions.can_write_views,
+        "already-open editor MUST immediately receive revoked can_write_views"
+    );
+
+    // Attempt to escalate via `dispatch_json(SetPermissions)` MUST be clamped by AppCoordinator!
+    editor_live
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::SetPermissions {
+                permissions: trove_ui::EditorPermissions::full_local(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("dispatch clamped SetPermissions");
+    let live_snap_after_forge: ViewEditorSnapshot =
+        serde_json::from_str(&editor_live.snapshot().unwrap().json).unwrap();
+    assert!(
+        !live_snap_after_forge.permissions.can_write_views,
+        "direct SetPermissions MUST NOT escalate above live AppCoordinator policy"
+    );
+
+    // Both Save and SaveAs on `editor_live` MUST be blocked and persist ZERO views!
+    editor_live
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::Save {
+                command_id: "cmd-blocked-save-1".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let f1 = tokio::time::timeout(DEADLINE, live_facts.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f1.kind, "validation_blocked");
+
+    editor_live
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::SaveAs {
+                new_name: "Escaped SaveAs 1".into(),
+                command_id: Some("cmd-blocked-save-as-1".into()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let f2 = tokio::time::timeout(DEADLINE, live_facts.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f2.kind, "validation_blocked");
+    assert_eq!(
+        direct_lib
+            .view_store()
+            .list(String::new(), 128)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        initial_view_count
+    );
+
+    // 3. Newly opened editor while read-only ALSO blocks SaveAs!
+    let editor_ro = ui_app
+        .open_view_editor(None, false)
+        .await
+        .expect("open_view_editor read-only");
+    let mut ro_facts = editor_ro.facts();
+    editor_ro
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::SaveAs {
+                new_name: "Escaped ReadOnly SaveAs".into(),
+                command_id: Some("cmd-ro-save-as".into()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ro_fact = tokio::time::timeout(DEADLINE, ro_facts.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ro_fact.kind, "validation_blocked");
+    drop(ro_facts);
+    editor_ro.close().await;
+
+    // 4. Restore write auth, then activate read-only ceiling while `editor_live` is open -> SaveAs blocked!
+    ui_app.set_write_authorization(true).await.unwrap();
+    ui_app.set_read_only_ceiling(true).await.unwrap();
+    editor_live
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::SaveAs {
+                new_name: "Escaped Ceiling SaveAs".into(),
+                command_id: Some("cmd-ceiling-save-as".into()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let f3 = tokio::time::timeout(DEADLINE, live_facts.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f3.kind, "validation_blocked");
+
+    // 5. Lift read-only ceiling, revoke management auth while `editor_live` still has `subscription.runNow`!
+    ui_app.set_read_only_ceiling(false).await.unwrap();
+    ui_app
+        .set_management_authorization(false, false, None)
+        .await
+        .unwrap();
+    let live_snap_no_mgmt: ViewEditorSnapshot =
+        serde_json::from_str(&editor_live.snapshot().unwrap().json).unwrap();
+    assert!(!live_snap_no_mgmt.permissions.allow_management_actions);
+    assert!(!live_snap_no_mgmt.validation_errors.is_empty());
+
+    editor_live
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::SaveAs {
+                new_name: "Escaped Mgmt Action SaveAs".into(),
+                command_id: Some("cmd-mgmt-revoked-save-as".into()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let f4 = tokio::time::timeout(DEADLINE, live_facts.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f4.kind, "validation_blocked");
+    assert_eq!(
+        direct_lib
+            .view_store()
+            .list(String::new(), 128)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        initial_view_count,
+        "zero views may be persisted across all revoked/read-only Save and SaveAs attempts"
+    );
+
+    drop(live_facts);
+    editor_live.close().await;
+    let _ = ui_app.close().await;
+    let _ = daemon_lib.close().await;
+    drop(direct_lib);
+    drop(owner);
+    host.close().await.expect("close host");
+}
+
+#[tokio::test]
+async fn p1_connection_self_confirmation_persistence_and_remote_attach_race() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host_a_root = tmp.path().join("host-a");
+    let host_b_root = tmp.path().join("host-b");
+    let cache_a1 = tmp.path().join("cache-a1");
+    let cache_a2 = tmp.path().join("cache-a2");
+    let cache_b = tmp.path().join("cache-b");
+    std::fs::create_dir_all(&cache_a1).unwrap();
+    std::fs::create_dir_all(&cache_a2).unwrap();
+    std::fs::create_dir_all(&cache_b).unwrap();
+
+    let host_a = TroveHost::initialize(host_config(host_a_root))
+        .await
+        .expect("init host_a");
+    let ep_a = host_a.listen().expect("listen host_a");
+    Library::local(host_a.files().owner(), WS_P0)
+        .catalog()
+        .initialize()
+        .await
+        .expect("init host_a catalog");
+    let host_b = TroveHost::initialize(host_config(host_b_root))
+        .await
+        .expect("init host_b");
+    let ep_b = host_b.listen().expect("listen host_b");
+
+    let grant_a = host_a.grant_file_workspace(WS_P0).unwrap();
+    let grant_b = host_b.grant_file_workspace(WS_P0).unwrap();
+    let lib_a1 = TroveLibrary::connect_daemon(
+        ep_a.platform.to_str().unwrap().into(),
+        None,
+        WS_P0.into(),
+        Some(grant_a.clone()),
+        cache_a1.to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect lib_a1");
+    let lib_a2 = TroveLibrary::connect_daemon(
+        ep_a.platform.to_str().unwrap().into(),
+        None,
+        WS_P0.into(),
+        Some(grant_a),
+        cache_a2.to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect lib_a2 (same daemon as lib_a1)");
+    let lib_b = TroveLibrary::connect_daemon(
+        ep_b.platform.to_str().unwrap().into(),
+        None,
+        WS_P0.into(),
+        Some(grant_b),
+        cache_b.to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect lib_b (distinct daemon)");
+
+    let ui_app =
+        TroveUiApp::from_library(lib_a1.clone(), "mac-a".into(), None).expect("TroveUiApp");
+    let conn1 = ui_app.open_connection().expect("conn1");
+    let conn2 = ui_app.open_connection().expect("conn2 sibling");
+
+    // Bug #3: poll_remote_library_watermarks & attach_remote_sync_library MUST reject BOTH
+    // the exact primary Arc<TroveLibrary> AND a second handle to the SAME backing daemon,
+    // even with a spoofed distinct `remote_node_id`!
+    assert!(matches!(
+        conn1
+            .poll_remote_library_watermarks("spoofed-peer-1".into(), lib_a1.clone())
+            .await,
+        Err(UiFfiError::FailedPrecondition { .. })
+    ));
+    assert!(matches!(
+        conn1
+            .poll_remote_library_watermarks("spoofed-peer-2".into(), lib_a2.clone())
+            .await,
+        Err(UiFfiError::FailedPrecondition { .. })
+    ));
+    assert!(matches!(
+        ui_app
+            .attach_remote_sync_library("spoofed-peer-2".into(), lib_a2.clone())
+            .await,
+        Err(UiFfiError::FailedPrecondition { .. })
+    ));
+
+    // Bug #4: Confirmed sync state MUST propagate to siblings AND survive connection recreation!
+    ui_app
+        .attach_remote_sync_library("nas-b".into(), lib_b.clone())
+        .await
+        .expect("attach distinct lib_b");
+    let local_wm_json = conn1.local_sync_watermark_json().await.unwrap();
+    let local_wm_val: serde_json::Value = serde_json::from_str(&local_wm_json).unwrap();
+    let applied_version_json = serde_json::to_string(&local_wm_val["applied_version"]).unwrap();
+
+    // Record local write on conn1 (also persists into AppCoordinator) and sync to conn2.
+    conn1
+        .record_local_write_json(
+            "cmd-persist-confirmed".into(),
+            applied_version_json.clone(),
+            Some(true),
+        )
+        .await
+        .expect("record_local_write_json on conn1");
+    conn2
+        .record_local_write_json(
+            "cmd-persist-confirmed".into(),
+            applied_version_json,
+            Some(true),
+        )
+        .await
+        .expect("record_local_write_json on conn2");
+
+    let mut remote_wm = local_wm_val;
+    remote_wm["node_id"] = serde_json::json!("nas-b");
+    let confirmed = conn1
+        .confirm_remote_watermark_json(remote_wm.to_string())
+        .await
+        .expect("confirm_remote_watermark_json");
+    assert_eq!(confirmed, vec!["cmd-persist-confirmed"]);
+
+    // Sibling conn2 MUST also reflect RemoteConfirmed!
+    let conn2_snap: ConnectionSnapshot =
+        serde_json::from_str(&conn2.snapshot().unwrap().json).unwrap();
+    assert!(
+        matches!(
+            conn2_snap.sync_commits["cmd-persist-confirmed"].state,
+            trove_ui::SyncCommitState::RemoteConfirmed { .. }
+        ),
+        "sibling connection must receive confirmation: {:?}",
+        conn2_snap.sync_commits["cmd-persist-confirmed"]
+    );
+
+    // Close conn1 & open brand-new conn3 -> MUST replay as RemoteConfirmed (NEVER PendingSync/LocalSaved)!
+    let _ = conn1.close().await;
+    let conn3 = ui_app.open_connection().expect("reopened conn3");
+    let conn3_snap: ConnectionSnapshot =
+        serde_json::from_str(&conn3.snapshot().unwrap().json).unwrap();
+    assert!(
+        matches!(
+            conn3_snap.sync_commits["cmd-persist-confirmed"].state,
+            trove_ui::SyncCommitState::RemoteConfirmed { .. }
+        ),
+        "recreated connection MUST preserve RemoteConfirmed state, got {:?}",
+        conn3_snap.sync_commits["cmd-persist-confirmed"]
+    );
+
+    // Bug #5: Concurrent attach/detach race MUST NEVER leave split-brain between target_status_json
+    // and live `remote_sync` peer slot!
+    for round in 0..16 {
+        let node = format!("nas-race-{round}");
+        let (r1, r2) = tokio::join!(
+            ui_app.attach_remote_sync_library(node.clone(), lib_b.clone()),
+            ui_app.detach_remote_sync_library(),
+        );
+        assert!(r1.is_ok(), "attach round {round} failed: {r1:?}");
+        assert!(r2.is_ok(), "detach round {round} failed: {r2:?}");
+        let status: serde_json::Value =
+            serde_json::from_str(&ui_app.target_status_json().unwrap()).unwrap();
+        let configured = status["remote_sync_configured"].as_bool().unwrap();
+        let poll_res = conn3.poll_remote_watermarks().await;
+        if configured {
+            assert_eq!(status["remote_sync_node_id"].as_str(), Some(node.as_str()));
+            if let Err(UiFfiError::FailedPrecondition { ref message }) = poll_res {
+                assert!(
+                    !message.contains("no remote sync peer attached"),
+                    "split-brain: status says configured=true but peer slot is None!"
+                );
+            }
+        } else {
+            assert!(status["remote_sync_node_id"].is_null());
+            assert!(
+                matches!(
+                    poll_res,
+                    Err(UiFfiError::FailedPrecondition { ref message })
+                        if message.contains("no remote sync peer attached")
+                ),
+                "split-brain: status says configured=false but poll saw attached peer: {poll_res:?}"
+            );
+        }
+    }
+
+    let _ = conn2.close().await;
+    let _ = conn3.close().await;
+    let _ = ui_app.close().await;
+    let _ = lib_a1.close().await;
+    let _ = lib_a2.close().await;
+    let _ = lib_b.close().await;
+    host_a.close().await.expect("close host_a");
+    host_b.close().await.expect("close host_b");
+}
+
+#[tokio::test]
+async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host_root = tmp.path().join("host-p1-fixes");
+    let app_cache = tmp.path().join("cache-p1-fixes");
+    std::fs::create_dir_all(&app_cache).unwrap();
+
+    let host = TroveHost::initialize(host_config(host_root))
+        .await
+        .expect("init host");
+    let endpoints = host.listen().expect("listen host");
+    let grant = host.grant_file_workspace(WS_P0).unwrap();
+
+    // Connect WITHOUT management_sock so `library_has_local_mgmt_sock == false`.
+    let daemon_lib = TroveLibrary::connect_daemon(
+        endpoints.platform.to_str().unwrap().into(),
+        None,
+        WS_P0.into(),
+        Some(grant),
+        app_cache.to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect daemon_lib");
+    let ui_app =
+        TroveUiApp::from_library(daemon_lib.clone(), "mac-p1-fix".into(), None).expect("TroveUiApp");
+
+    // Bug #6: Attach TWO TroveUiManagement handles; closing #1 must preserve #2's auth and
+    // route `resume_job` to live #2; dropping #2 without close() must clear auth & routing!
+    let status0: serde_json::Value =
+        serde_json::from_str(&ui_app.target_status_json().unwrap()).unwrap();
+    assert_eq!(status0["capabilities"]["local_management"], false);
+
+    let m1 = ui_app
+        .attach_management_unix(endpoints.management.to_str().unwrap().into(), WS_P0.into())
+        .expect("attach m1");
+    let m2 = ui_app
+        .attach_management_unix(endpoints.management.to_str().unwrap().into(), WS_P0.into())
+        .expect("attach m2");
+    let status_two: serde_json::Value =
+        serde_json::from_str(&ui_app.target_status_json().unwrap()).unwrap();
+    assert_eq!(status_two["capabilities"]["local_management"], true);
+
+    // Close m1 -> m2 is still alive, so local_management MUST stay true and resume_job routes to m2!
+    let m1_report = m1.close().await;
+    assert!(m1_report.clean);
+    let status_after_m1: serde_json::Value =
+        serde_json::from_str(&ui_app.target_status_json().unwrap()).unwrap();
+    assert_eq!(
+        status_after_m1["capabilities"]["local_management"], true,
+        "closing one of two management handles must NOT wipe remaining live handle's auth"
+    );
+    ui_app
+        .resume_job("nonexistent-live-check".into())
+        .await
+        .expect("resume_job must route to remaining live m2, skipping closed m1");
+
+    // Drop m2 WITHOUT calling close() -> Drop MUST remove handle & clear stale auth!
+    drop(m2);
+    drop(m1);
+    let status_after_drop: serde_json::Value =
+        serde_json::from_str(&ui_app.target_status_json().unwrap()).unwrap();
+    assert_eq!(
+        status_after_drop["capabilities"]["local_management"], false,
+        "dropping last management handle without close() must clear local_management auth"
+    );
+    assert!(status_after_drop["management_node_id"].is_null());
+    assert!(matches!(
+        ui_app.resume_job("nonexistent-after-drop".into()).await,
+        Err(UiFfiError::FailedPrecondition { .. })
+    ));
+
+    // Bug #7: Stepping between two distinct occurrences of the EXACT SAME `file_id` MUST update
+    // `WorkspaceSnapshot`'s `MediaPaneBinding` (`row_id`, `binding_id`, `alias_occurrence`, `title`)!
+    let ws = ui_app.open_workspace(None).expect("open_workspace");
+    let ws_init: WorkspaceSnapshot = serde_json::from_str(&ws.snapshot().unwrap().json).unwrap();
+    let initial_tab_id = ws_init.active_tab_id.clone();
+    let PaneNode::Leaf(Pane {
+        pane_id: view_pane, ..
+    }) = &ws_init.tabs[&initial_tab_id].root
+    else {
+        panic!("expected leaf pane");
+    };
+    let shared_file_id = uuid::Uuid::now_v7().to_string();
+    let shared_hash = "e".repeat(64);
+    let split_env = ws
+        .dispatch_json(
+            serde_json::to_string(&WorkspaceIntent::DoubleClickMedia {
+                tab_id: initial_tab_id,
+                pane_id: view_pane.clone(),
+                media: MediaPaneBinding {
+                    title: "Initial".into(),
+                    row_id: "row-init".into(),
+                    work_id: Some("work-init".into()),
+                    artifact_id: None,
+                    binding_id: Some("bind-init".into()),
+                    file_id: shared_file_id.clone(),
+                    expected_hash: shared_hash.clone(),
+                    expected_size: 4096,
+                    alias_occurrence: Some("init/photo.png".into()),
+                    media_kind: MediaItemKind::Image,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("DoubleClickMedia");
+    let split_ws: WorkspaceSnapshot = serde_json::from_str(&split_env.json).unwrap();
+    let tab_id = split_ws.active_tab_id.clone();
+    let mut media_pane_id = String::new();
+    split_ws.tabs[&tab_id].root.for_each_pane(&mut |pane| {
+        if matches!(pane.kind, PaneKind::Media(_)) {
+            media_pane_id = pane.pane_id.clone();
+        }
+    });
+    let mut ws_states = ws.states();
+    let stage = ui_app
+        .open_media_stage(media_pane_id.clone())
+        .expect("open_media_stage");
+    stage
+        .bind_workspace(ws.clone(), tab_id.clone(), false)
+        .expect("bind_workspace");
+
+    let target_occ_1 = MediaOpenTarget {
+        session_id: "sess-same-file".into(),
+        query_generation: 1,
+        row_id: "row-occ-1".into(),
+        title: "First Occurrence".into(),
+        work_id: Some("work-1".into()),
+        artifact_id: Some("art-1".into()),
+        binding_id: Some("bind-1".into()),
+        file_id: shared_file_id.clone(),
+        expected_hash: shared_hash.clone(),
+        expected_size: 4096,
+        alias_occurrence: Some("dir-a/photo.png".into()),
+        media_kind: MediaItemKind::Image,
+    };
+    let target_occ_2 = MediaOpenTarget {
+        session_id: "sess-same-file".into(),
+        query_generation: 1,
+        row_id: "row-occ-2".into(),
+        title: "Second Occurrence".into(),
+        work_id: Some("work-2".into()),
+        artifact_id: Some("art-2".into()),
+        binding_id: Some("bind-2".into()),
+        file_id: shared_file_id.clone(),
+        expected_hash: shared_hash,
+        expected_size: 4096,
+        alias_occurrence: Some("dir-b/photo.png".into()),
+        media_kind: MediaItemKind::Image,
+    };
+    stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::OpenSequence {
+                sequence: MediaSequence::Works {
+                    groups: vec![
+                        WorkMediaGroup {
+                            work_id: "work-1".into(),
+                            title: "Work 1".into(),
+                            rating100: None,
+                            members: vec![target_occ_1],
+                        },
+                        WorkMediaGroup {
+                            work_id: "work-2".into(),
+                            title: "Work 2".into(),
+                            rating100: None,
+                            members: vec![target_occ_2],
+                        },
+                    ],
+                },
+                group_index: 0,
+                member_index: 0,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("OpenSequence same-file occurrences");
+    let _ = wait_envelope(&mut ws_states, |s: &WorkspaceSnapshot| {
+        s.tabs[&tab_id]
+            .root
+            .find_pane(&media_pane_id)
+            .and_then(|p| p.as_media())
+            .and_then(|m| m.binding.as_ref())
+            .is_some_and(|b| b.row_id == "row-occ-1")
+    })
+    .await;
+
+    // Step Right onto the SECOND occurrence of the SAME file_id!
+    stage
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap())
+        .await
+        .expect("NavigateNextItem to second occurrence of same file");
+    let (_, ws_after_step) = wait_envelope(&mut ws_states, |s: &WorkspaceSnapshot| {
+        s.tabs[&tab_id]
+            .root
+            .find_pane(&media_pane_id)
+            .and_then(|p| p.as_media())
+            .and_then(|m| m.binding.as_ref())
+            .is_some_and(|b| b.row_id == "row-occ-2")
+    })
+    .await;
+    let bound_after = ws_after_step.tabs[&tab_id]
+        .root
+        .find_pane(&media_pane_id)
+        .unwrap()
+        .as_media()
+        .unwrap()
+        .binding
+        .as_ref()
+        .expect("media pane binding");
+    assert_eq!(bound_after.file_id, shared_file_id);
+    assert_eq!(bound_after.title, "Second Occurrence");
+    assert_eq!(bound_after.binding_id.as_deref(), Some("bind-2"));
+    assert_eq!(
+        bound_after.alias_occurrence.as_deref(),
+        Some("dir-b/photo.png")
+    );
+    drop(ws_states);
+    stage.unbind_workspace();
+    let _ = drive_media_stage_close_with_host_acks(&stage).await;
+    let _ = ws.close().await;
+
+    // Bug #8: Portable `TroveUiActivity::close()` MUST honestly drain host-owned
+    // `StopWatchJobProgress` directives (clean when acked; non-clean on timeout!).
+    let watch_key = trove_ui::JobObservationKey {
+        node_id: "nas-web".into(),
+        workspace_id: WS_P0.into(),
+        namespace: "trove".into(),
+        run_command_id: "job-watch-drain-1".into(),
+    };
+
+    // 8a. Clean host-acknowledged close via `begin_close()` -> ack `StopWatchJobProgress` -> `close()`.
+    let act_clean = ui_app
+        .open_activity(Some("nas-web".into()), Some(true))
+        .expect("open act_clean");
+    let acq_env = act_clean
+        .dispatch_json(
+            serde_json::to_string(&trove_ui::ActivityIntent::AcquireObservation {
+                key: watch_key.clone(),
+                observer_id: "obs-clean".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("AcquireObservation");
+    let acq_snap: serde_json::Value = serde_json::from_str(&acq_env.json).unwrap();
+    let start_task_id = acq_snap["pending_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "start_watch_job_progress")
+        .expect("start_watch_job_progress pending")["task_id"]
+        .as_u64()
+        .unwrap();
+    act_clean
+        .complete_work_json(
+            start_task_id,
+            serde_json::to_string(&trove_ui::ActivityReply::WatchAcknowledged {
+                key: watch_key.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("ack StartWatchJobProgress");
+
+    let begin_env = act_clean.begin_close().await.expect("begin_close");
+    let begin_snap: serde_json::Value = serde_json::from_str(&begin_env.json).unwrap();
+    let stop_task_id = begin_snap["pending_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "stop_watch_job_progress")
+        .expect("begin_close MUST emit StopWatchJobProgress in pending_work")["task_id"]
+        .as_u64()
+        .unwrap();
+
+    let act_for_ack = act_clean.clone();
+    let key_for_ack = watch_key.clone();
+    let ack_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        act_for_ack
+            .complete_work_json(
+                stop_task_id,
+                serde_json::to_string(&trove_ui::ActivityReply::WatchAcknowledged {
+                    key: key_for_ack,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("ack StopWatchJobProgress");
+    });
+    let clean_report = act_clean.close().await;
+    ack_task.await.unwrap();
+    assert!(
+        clean_report.clean,
+        "host-acknowledged activity close must report clean: {clean_report:?}"
+    );
+
+    // 8b. Unacknowledged host watch MUST NOT falsely report `clean: true`!
+    let act_stuck = ui_app
+        .open_activity(Some("nas-web".into()), Some(true))
+        .expect("open act_stuck");
+    act_stuck
+        .dispatch_json(
+            serde_json::to_string(&trove_ui::ActivityIntent::AcquireObservation {
+                key: watch_key,
+                observer_id: "obs-stuck".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("AcquireObservation stuck");
+    let stuck_report = act_stuck.close().await;
+    assert!(
+        !stuck_report.clean,
+        "unacknowledged StopWatchJobProgress MUST NOT report clean: {stuck_report:?}"
+    );
+    assert!(
+        stuck_report
+            .errors
+            .iter()
+            .any(|e| e.contains("unacknowledged StopWatchJobProgress")),
+        "expected explicit unacknowledged StopWatchJobProgress error, got {stuck_report:?}"
+    );
+    drop(act_stuck);
+
+    let app_close = ui_app.close().await;
+    assert!(app_close.clean, "ui_app close: {app_close:?}");
+    let lib_close = daemon_lib.close().await;
+    assert_eq!(lib_close.first_error, None);
     host.close().await.expect("close host");
 }

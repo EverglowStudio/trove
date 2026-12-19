@@ -64,8 +64,22 @@ pub(super) struct DaemonFileBindings {
 pub(super) struct Daemon {
     pub cache: Arc<FileCache>,
     pub location: LibraryLocation,
+    pub platform_sock: PathBuf,
     pub management_sock: Option<String>,
     pairing_auth: Option<PairingAuthContext>,
+}
+
+impl Daemon {
+    pub(super) fn pairing_identity(&self) -> Option<(PathBuf, String, String, String)> {
+        self.pairing_auth.as_ref().map(|auth| {
+            (
+                resolve_comparable_path(Path::new(&auth.management_sock)),
+                auth.workspace.clone(),
+                auth.pairing_id.clone(),
+                auth.expected.base_url.clone(),
+            )
+        })
+    }
 }
 
 /// Live-authorized `MediaSource` wrapper around `CacheSource`.
@@ -409,17 +423,35 @@ pub async fn connect_daemon(
             }
         };
 
+        let canonical_platform_sock = resolve_comparable_path(Path::new(&platform_sock));
         let inner = Runtime::new(
             client,
             workspace,
             Backing::Daemon(Daemon {
                 cache,
                 location,
+                platform_sock: canonical_platform_sock,
                 management_sock,
                 pairing_auth,
             }),
         );
-        if let Err(error) = inner.refresh().await {
+        let mut refresh_err = None;
+        for _ in 0..3 {
+            match inner.refresh().await {
+                Ok(()) => {
+                    refresh_err = None;
+                    break;
+                }
+                Err(error @ (LibraryError::NotReady | LibraryError::Cancelled)) => {
+                    refresh_err = Some(error);
+                }
+                Err(error) => {
+                    refresh_err = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = refresh_err {
             let report = inner.close().await;
             return Err(report.first_error.unwrap_or(error));
         }

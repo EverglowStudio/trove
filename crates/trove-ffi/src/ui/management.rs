@@ -2,19 +2,339 @@
 //! directly to `trove-management` Connect RPC over UDS or paired HTTPS.
 
 use super::{UiCloseReport, UiFactEvent, UiFfiError, UiSnapshotEnvelope};
+use crate::library::{LibraryError, TroveLibrary};
 use futures::{StreamExt, stream};
-use rust_runtime::{BoxStream, CancellationToken, TaskHandle};
+use rust_runtime::{BoxFuture, BoxStream, CancellationToken, TaskHandle};
 use rust_state::Published;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::{broadcast, watch};
 use trove_core::library::{Library, catalog::SubscriptionDraft};
-use trove_management::api::ManagementServiceClient;
+use trove_management::api::{
+    self, ApplyPaidSubscriptionSyncReceipt, ApplyPaidSubscriptionSyncRequest,
+    EnsureSubscriptionRequest, Job, JobKey, JobPage, JobProgress, JobResults,
+    ListJobTargetsRequest, ListSubscriptionProviderGroupsRequest, ListSubscriptionsRequest,
+    ManagementServiceClient, MappingPage, Mutation, Page, PaidSubscriptionPreview,
+    PaidSubscriptionPreviewRequest, Receipt, Record, Records, RemoteKey, RouteEnable, RouteImport,
+    RouteList, RoutePool, RouteRefresh, RouteSubscribe, RunSubscriptionNowReceipt,
+    RunSubscriptionNowRequest, SetSubscriptionEnabledRequest, StatusDigest, StatusDigestRequest,
+    SubscriptionCapabilities, SubscriptionCapabilitiesRequest, SubscriptionEntry,
+    SubscriptionHistoryRequest, UpdateSubscriptionRequest,
+};
 use trove_ui::{
     ActivityIntent, ActivitySnapshot, RouteOpsIntent, RouteOpsSnapshot, SubscriptionOpsIntent,
-    SubscriptionOpsSnapshot, driver::ManagementOpsDriver,
+    SubscriptionOpsSnapshot,
+    driver::{ManagementBackend, ManagementOpsDriver},
 };
-use weft_core::{client::Client, transport::Transport};
+use weft_core::{ConnectError, client::Client, transport::Transport};
+
+/// Wraps a Connect `ManagementServiceClient` with live local-daemon pairing verification so
+/// revoking/disabling the local pairing fails closed before every management RPC and stream
+/// frame even while the remote peer's bearer + management tokens remain valid.
+pub(super) struct LivePairingManagementBackend {
+    inner: Arc<ManagementServiceClient<Transport>>,
+    paired_library: Option<Arc<TroveLibrary>>,
+}
+
+impl LivePairingManagementBackend {
+    pub(super) fn new(
+        inner: Arc<ManagementServiceClient<Transport>>,
+        paired_library: Option<Arc<TroveLibrary>>,
+    ) -> Self {
+        Self {
+            inner,
+            paired_library,
+        }
+    }
+
+    async fn ensure_pairing_active(&self) -> Result<(), ConnectError> {
+        let Some(library) = self.paired_library.as_ref() else {
+            return Ok(());
+        };
+        verify_pairing_connect_error(library).await
+    }
+}
+
+async fn verify_pairing_connect_error(library: &TroveLibrary) -> Result<(), ConnectError> {
+    library.verify_pairing_live().await.map_err(|err| match err {
+        LibraryError::PermissionDenied => {
+            ConnectError::permission_denied("local daemon pairing disabled or revoked")
+        }
+        LibraryError::Closed => ConnectError::failed_precondition("paired library session closed"),
+        other => ConnectError::unavailable(other.to_string()),
+    })
+}
+
+impl ManagementBackend for LivePairingManagementBackend {
+    fn list_provider_groups(
+        &self,
+        req: ListSubscriptionProviderGroupsRequest,
+    ) -> BoxFuture<'_, Result<api::SubscriptionProviderGroups, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::list_provider_groups(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn list_subscriptions(
+        &self,
+        req: ListSubscriptionsRequest,
+    ) -> BoxFuture<'_, Result<api::SubscriptionEntries, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::list_subscriptions(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn ensure_subscription(
+        &self,
+        req: EnsureSubscriptionRequest,
+    ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::ensure_subscription(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn update_subscription(
+        &self,
+        req: UpdateSubscriptionRequest,
+    ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::update_subscription(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn set_subscription_enabled(
+        &self,
+        req: SetSubscriptionEnabledRequest,
+    ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::set_subscription_enabled(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn run_subscription_now(
+        &self,
+        req: RunSubscriptionNowRequest,
+    ) -> BoxFuture<'_, Result<RunSubscriptionNowReceipt, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::run_subscription_now(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn preview_paid_subscriptions(
+        &self,
+        req: PaidSubscriptionPreviewRequest,
+    ) -> BoxFuture<'_, Result<PaidSubscriptionPreview, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::preview_paid_subscriptions(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn apply_paid_subscription_sync(
+        &self,
+        req: ApplyPaidSubscriptionSyncRequest,
+    ) -> BoxFuture<'_, Result<ApplyPaidSubscriptionSyncReceipt, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::apply_paid_subscription_sync(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn list_subscription_runs(
+        &self,
+        req: SubscriptionHistoryRequest,
+    ) -> BoxFuture<'_, Result<api::SubscriptionHistory, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::list_subscription_runs(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn list_routes(&self) -> BoxFuture<'_, Result<RouteList, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::list_routes(self.inner.as_ref()).await
+        })
+    }
+
+    fn enable_route(&self, req: RouteEnable) -> BoxFuture<'_, Result<(), ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::enable_route(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn put_route_pool(&self, req: RoutePool) -> BoxFuture<'_, Result<(), ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::put_route_pool(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn import_routes(&self, req: RouteImport) -> BoxFuture<'_, Result<(), ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::import_routes(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn subscribe_routes(&self, req: RouteSubscribe) -> BoxFuture<'_, Result<(), ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::subscribe_routes(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn refresh_routes(&self, req: RouteRefresh) -> BoxFuture<'_, Result<(), ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::refresh_routes(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn list_jobs(&self, req: JobPage) -> BoxFuture<'_, Result<api::Jobs, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::list_jobs(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn get_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::get_job(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn pause_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::pause_job(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn resume_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::resume_job(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn cancel_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::cancel_job(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn list_job_targets(
+        &self,
+        req: ListJobTargetsRequest,
+    ) -> BoxFuture<'_, Result<api::ListJobTargetsResponse, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::list_job_targets(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn list_job_results(&self, req: MappingPage) -> BoxFuture<'_, Result<JobResults, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::list_job_results(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn watch_job_progress(
+        &self,
+        req: JobKey,
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>>
+    {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            let inner_stream =
+                ManagementBackend::watch_job_progress(self.inner.as_ref(), req).await?;
+            let paired_library = self.paired_library.clone();
+            let guarded: BoxStream<'static, Result<JobProgress, ConnectError>> = Box::pin(
+                stream::unfold(
+                    (inner_stream, paired_library, false),
+                    |(mut s, paired_lib, done)| async move {
+                        if done {
+                            return None;
+                        }
+                        if let Some(lib) = paired_lib.as_ref()
+                            && let Err(err) = verify_pairing_connect_error(lib).await
+                        {
+                            return Some((Err(err), (s, paired_lib, true)));
+                        }
+                        match s.next().await {
+                            Some(Ok(msg)) => {
+                                if let Some(lib) = paired_lib.as_ref()
+                                    && let Err(err) = verify_pairing_connect_error(lib).await
+                                {
+                                    return Some((Err(err), (s, paired_lib, true)));
+                                }
+                                Some((Ok(msg), (s, paired_lib, false)))
+                            }
+                            Some(Err(err)) => Some((Err(err), (s, paired_lib, true))),
+                            None => None,
+                        }
+                    },
+                ),
+            );
+            Ok(guarded)
+        })
+    }
+
+    fn get_status_digest(
+        &self,
+        req: StatusDigestRequest,
+    ) -> BoxFuture<'_, Result<StatusDigest, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::get_status_digest(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn get_subscription_capabilities(
+        &self,
+        req: SubscriptionCapabilitiesRequest,
+    ) -> BoxFuture<'_, Result<SubscriptionCapabilities, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::get_subscription_capabilities(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn mutate(&self, req: Mutation) -> BoxFuture<'_, Result<Receipt, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::mutate(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn lookup_remote(&self, req: RemoteKey) -> BoxFuture<'_, Result<Record, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::lookup_remote(self.inner.as_ref(), req).await
+        })
+    }
+
+    fn list_records(&self, req: Page) -> BoxFuture<'_, Result<Records, ConnectError>> {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            ManagementBackend::list_records(self.inner.as_ref(), req).await
+        })
+    }
+}
 
 const MANAGEMENT_FACT_CAPACITY: usize = 256;
 
@@ -223,13 +543,15 @@ impl PublishState {
 }
 
 pub(super) struct ManagementInner {
-    driver: tokio::sync::RwLock<Option<ManagementOpsDriver<ManagementServiceClient<Transport>>>>,
+    driver: tokio::sync::RwLock<Option<ManagementOpsDriver<LivePairingManagementBackend>>>,
+    paired_library: Option<Arc<TroveLibrary>>,
     client_handle: tokio::sync::Mutex<Option<Client>>,
     publish: Arc<Mutex<PublishState>>,
     views_tx: watch::Sender<Option<UiSnapshotEnvelope>>,
     views_rx: watch::Receiver<Option<UiSnapshotEnvelope>>,
     facts_tx: broadcast::Sender<UiFactEvent>,
     closed_notify: CancellationToken,
+    closed_flag: AtomicBool,
     pump_cancel: CancellationToken,
     pump_task: Mutex<Option<TaskHandle<()>>>,
     close_state: tokio::sync::Mutex<Option<UiCloseReport>>,
@@ -241,14 +563,19 @@ impl ManagementInner {
         node_id: String,
         workspace_id: String,
         backend: Arc<ManagementServiceClient<Transport>>,
+        paired_library: Option<Arc<TroveLibrary>>,
         client_handle: Option<Client>,
         library: Option<Arc<Library>>,
         on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
     ) -> Result<Arc<Self>, UiFfiError> {
+        let guarded_backend = Arc::new(LivePairingManagementBackend::new(
+            backend,
+            paired_library.clone(),
+        ));
         let driver = ManagementOpsDriver::start(
             node_id.clone(),
             workspace_id.clone(),
-            backend,
+            guarded_backend,
             library,
         )?;
 
@@ -343,17 +670,42 @@ impl ManagementInner {
 
         Ok(Arc::new(Self {
             driver: tokio::sync::RwLock::new(Some(driver)),
+            paired_library,
             client_handle: tokio::sync::Mutex::new(client_handle),
             publish,
             views_tx,
             views_rx,
             facts_tx,
             closed_notify,
+            closed_flag: AtomicBool::new(false),
             pump_cancel,
             pump_task: Mutex::new(Some(pump_handle)),
             close_state: tokio::sync::Mutex::new(None),
             on_close: Mutex::new(on_close),
         }))
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::Acquire)
+    }
+
+    async fn ensure_pairing_active(&self) -> Result<(), UiFfiError> {
+        if let Some(library) = self.paired_library.as_ref() {
+            library.verify_pairing_live().await?;
+        }
+        Ok(())
+    }
+
+    fn fire_on_close(&self) {
+        self.closed_flag.store(true, Ordering::Release);
+        if let Some(callback) = self
+            .on_close
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            callback();
+        }
     }
 
     pub(super) fn snapshot(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
@@ -578,6 +930,9 @@ impl ManagementInner {
         &self,
         intent: SubscriptionOpsIntent,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if !matches!(intent, SubscriptionOpsIntent::Close) {
+            self.ensure_pairing_active().await?;
+        }
         let guard = self.driver.read().await;
         let driver = guard.as_ref().ok_or(UiFfiError::Closed)?;
         driver.dispatch_subscription(intent).await?;
@@ -588,6 +943,9 @@ impl ManagementInner {
         &self,
         intent: RouteOpsIntent,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if !matches!(intent, RouteOpsIntent::Close) {
+            self.ensure_pairing_active().await?;
+        }
         let guard = self.driver.read().await;
         let driver = guard.as_ref().ok_or(UiFfiError::Closed)?;
         driver.dispatch_route(intent).await?;
@@ -598,6 +956,9 @@ impl ManagementInner {
         &self,
         intent: ActivityIntent,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if !matches!(intent, ActivityIntent::Close) {
+            self.ensure_pairing_active().await?;
+        }
         let guard = self.driver.read().await;
         let driver = guard.as_ref().ok_or(UiFfiError::Closed)?;
         driver.dispatch_activity(intent).await?;
@@ -606,7 +967,7 @@ impl ManagementInner {
 
     fn publish_now(
         &self,
-        driver: &ManagementOpsDriver<ManagementServiceClient<Transport>>,
+        driver: &ManagementOpsDriver<LivePairingManagementBackend>,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let subs = driver.subscription_snapshot().ok_or(UiFfiError::Closed)?;
         let routes = driver.route_snapshot().ok_or(UiFfiError::Closed)?;
@@ -636,6 +997,7 @@ impl ManagementInner {
         if let Some(report) = guard.as_ref() {
             return report.clone();
         }
+        self.closed_flag.store(true, Ordering::Release);
         let mut errors = Vec::new();
         self.pump_cancel.cancel();
         let pump = self
@@ -666,14 +1028,7 @@ impl ManagementInner {
             publish.closed = true;
             self.views_tx.send_replace(None);
         }
-        if let Some(callback) = self
-            .on_close
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
-        {
-            callback();
-        }
+        self.fire_on_close();
 
         let report = UiCloseReport {
             clean: errors.is_empty(),
@@ -687,6 +1042,7 @@ impl ManagementInner {
 impl Drop for ManagementInner {
     fn drop(&mut self) {
         self.cancel();
+        self.fire_on_close();
     }
 }
 

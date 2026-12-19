@@ -99,7 +99,7 @@ impl EditorPermissions {
         }
         Self {
             can_write_views,
-            can_publish_mounts: can_publish_mounts && has_management,
+            can_publish_mounts: can_publish_mounts && can_write_views && has_management,
             allow_management_actions: has_management,
             granted_action_permissions: granted,
             denied_field_keys: BTreeSet::new(),
@@ -114,6 +114,85 @@ impl EditorPermissions {
             granted_action_permissions: ["library.read"].into_iter().map(str::to_owned).collect(),
             denied_field_keys: BTreeSet::new(),
         }
+    }
+
+    /// Re-verify whether persisting `spec` is authorized under these live permissions.
+    ///
+    /// Used by FFI/execution drivers right before calling `ViewStore::create` or
+    /// `ViewStore::update` so revoking write, management, or mount-publish authorization
+    /// always fails closed even for already-open editors or in-flight save work.
+    pub fn check_save_allowed(
+        &self,
+        spec: &ViewSpec,
+        original_published_mount: bool,
+    ) -> Result<(), UiError> {
+        if !self.can_write_views {
+            return Err(UiError::permission_denied(
+                "read-only editor cannot persist view changes",
+            ));
+        }
+        validate_view_spec(spec).map_err(UiError::from)?;
+        for f in &spec.presentation.fields {
+            if self.denied_field_keys.contains(&f.key) {
+                return Err(UiError::permission_denied(format!(
+                    "permission denied for presentation field `{}`",
+                    f.key
+                )));
+            }
+        }
+        for key in &spec.presentation.inspector {
+            if self.denied_field_keys.contains(key) {
+                return Err(UiError::permission_denied(format!(
+                    "permission denied for inspector field `{key}`"
+                )));
+            }
+        }
+        if let Some(pred) = &spec.query.predicate {
+            let mut pred_fields = Vec::new();
+            collect_all_predicate_fields(pred, &mut pred_fields);
+            for key in pred_fields {
+                if self.denied_field_keys.contains(&key) {
+                    return Err(UiError::permission_denied(format!(
+                        "permission denied for filter field `{key}`"
+                    )));
+                }
+            }
+        }
+        let actions_reg = ActionRegistry;
+        for act in &spec.actions {
+            let Some(desc) = actions_reg.get(&act.key) else {
+                return Err(UiError::invalid_argument(format!(
+                    "unregistered action `{}`",
+                    act.key
+                )));
+            };
+            let is_management_action = matches!(
+                desc.category,
+                RegistryActionCategory::ManagementConfig | RegistryActionCategory::JobControl
+            ) || desc.required_permission.starts_with("management.");
+            if is_management_action && !self.allow_management_actions {
+                return Err(UiError::permission_denied(format!(
+                    "permission denied for management action `{}` (management authorization required)",
+                    act.key
+                )));
+            }
+            if !self
+                .granted_action_permissions
+                .contains(desc.required_permission)
+            {
+                return Err(UiError::permission_denied(format!(
+                    "permission denied for action `{}` (requires `{}`)",
+                    act.key, desc.required_permission
+                )));
+            }
+        }
+        let draft_published = spec.mount.as_ref().is_some_and(|m| m.publish);
+        if (draft_published || original_published_mount) && !self.can_publish_mounts {
+            return Err(UiError::permission_denied(
+                "cannot publish or modify published directory mounts",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -372,6 +451,15 @@ pub enum ViewEditorIntent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<String>,
     },
+    /// Dynamically update effective editor capabilities/permissions for an already-open session
+    /// (e.g. when write/management authorization changes or is revoked live).
+    SetPermissions {
+        permissions: EditorPermissions,
+    },
+    /// Dynamically enforce or lift a read-only ceiling on an already-open editor session.
+    SetReadOnlyCeiling {
+        read_only: bool,
+    },
     /// Discard isolated draft and cancel any in-flight preview cleanly.
     Cancel,
 }
@@ -491,6 +579,7 @@ pub struct ViewEditorSession {
     expected_version: Option<ItemVersion>,
     draft: ViewSpec,
     permissions: EditorPermissions,
+    read_only_ceiling: bool,
     phase: ViewEditorPhase,
     validation_errors: Vec<String>,
     source_change_impact: SourceChangeImpact,
@@ -523,6 +612,7 @@ impl ViewEditorSession {
             expected_version,
             draft: record.spec.clone(),
             permissions,
+            read_only_ceiling: false,
             phase: ViewEditorPhase::Editing,
             validation_errors: Vec::new(),
             source_change_impact: SourceChangeImpact::default(),
@@ -555,6 +645,7 @@ impl ViewEditorSession {
             expected_version: None,
             draft: spec,
             permissions,
+            read_only_ceiling: false,
             phase: ViewEditorPhase::Editing,
             validation_errors: Vec::new(),
             source_change_impact: SourceChangeImpact::default(),
@@ -731,10 +822,25 @@ impl ViewEditorSession {
         // and conflict-rebase retries).
         let orig_published = self.baseline_mount().is_some_and(|m| m.publish);
         let draft_published = self.draft.mount.as_ref().is_some_and(|m| m.publish);
-        if (draft_published || orig_published) && !self.permissions.can_publish_mounts {
+        if (draft_published || orig_published)
+            && (!self.permissions.can_publish_mounts || self.read_only_ceiling)
+        {
             self.validation_errors
                 .push("permission denied: cannot publish or modify published directory mounts".into());
         }
+    }
+
+    fn effective_permissions(&self) -> EditorPermissions {
+        let mut perms = self.permissions.clone();
+        if self.read_only_ceiling {
+            perms.can_write_views = false;
+            perms.can_publish_mounts = false;
+        }
+        perms
+    }
+
+    fn writes_allowed(&self) -> bool {
+        self.permissions.can_write_views && !self.read_only_ceiling
     }
 
     fn baseline_mount(&self) -> Option<&ViewMountSpec> {
@@ -813,9 +919,11 @@ impl ViewEditorSession {
         cx: &mut Context<ViewEditorWork, ViewEditorFact>,
     ) -> bool {
         self.recompute_validation();
-        if !self.permissions.can_write_views {
+        if !self.writes_allowed() {
             cx.fact(ViewEditorFact::ValidationBlocked {
-                errors: vec!["permission denied: read-only user must use SaveAs".into()],
+                errors: vec![
+                    "permission denied: read-only editor cannot persist view changes".into(),
+                ],
             });
             return false;
         }
@@ -983,7 +1091,7 @@ impl Feature for ViewEditorSession {
             phase: self.phase.clone(),
             draft: self.draft.clone(),
             dirty: self.is_new || self.draft != self.original_spec,
-            permissions: self.permissions.clone(),
+            permissions: self.effective_permissions(),
             validation_errors: self.validation_errors.clone(),
             source_change_impact: self.source_change_impact.clone(),
             invalidated_order_indices: self.invalidated_order_indices.clone(),
@@ -1326,6 +1434,16 @@ impl Feature for ViewEditorSession {
                     new_name,
                     command_id,
                 } => {
+                    self.recompute_validation();
+                    if !self.writes_allowed() {
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec![
+                                "permission denied: read-only editor cannot persist SaveAs view"
+                                    .into(),
+                            ],
+                        });
+                        return;
+                    }
                     let copy_spec = self.build_save_as_spec(new_name.clone());
                     let mut errors = Vec::new();
                     if let Err(err) = validate_view_spec(&copy_spec) {
@@ -1367,6 +1485,40 @@ impl Feature for ViewEditorSession {
                             spec: Box::new(copy_spec),
                         },
                     );
+                }
+                ViewEditorIntent::SetPermissions { permissions } => {
+                    self.permissions = permissions.clone();
+                    self.recompute_validation();
+                    if (!self.writes_allowed() || !self.validation_errors.is_empty())
+                        && self.save_slot.is_some()
+                    {
+                        cx.cancel_slot(&mut self.save_slot);
+                        if matches!(self.phase, ViewEditorPhase::Saving) {
+                            self.phase = ViewEditorPhase::Editing;
+                        }
+                        let mut errors = self.validation_errors.clone();
+                        if !self.writes_allowed() {
+                            errors.push(
+                                "permission denied: view write authorization was revoked".into(),
+                            );
+                        }
+                        cx.fact(ViewEditorFact::ValidationBlocked { errors });
+                    }
+                }
+                ViewEditorIntent::SetReadOnlyCeiling { read_only } => {
+                    self.read_only_ceiling = *read_only;
+                    self.recompute_validation();
+                    if !self.writes_allowed() && self.save_slot.is_some() {
+                        cx.cancel_slot(&mut self.save_slot);
+                        if matches!(self.phase, ViewEditorPhase::Saving) {
+                            self.phase = ViewEditorPhase::Editing;
+                        }
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec![
+                                "permission denied: read-only ceiling activated during save".into(),
+                            ],
+                        });
+                    }
                 }
                 ViewEditorIntent::Cancel => {
                     cx.cancel_slot(&mut self.preview_slot);
@@ -1502,5 +1654,191 @@ impl Feature for ViewEditorSession {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_state::{Effect, Store};
+    use trove_core::library::views::{ActionScope, AppViewQuery, ViewActionSpec};
+
+    fn sample_subscriptions_spec() -> ViewSpec {
+        ViewSpec {
+            version: 1,
+            name: "Editable Subscriptions".into(),
+            source: ViewSource::Subscriptions,
+            query: AppViewQuery::default(),
+            presentation: ViewPresentation {
+                layout: ViewLayout::List,
+                fields: Vec::new(),
+                inspector: Vec::new(),
+            },
+            actions: Vec::new(),
+            mount: None,
+        }
+    }
+
+    #[test]
+    fn read_only_editor_blocks_save_and_save_as() {
+        let mut store = Store::new(ViewEditorSession::for_new_spec(
+            sample_subscriptions_spec(),
+            EditorPermissions::read_only(),
+        ));
+
+        let save_tx = store.send(ViewEditorIntent::Save {
+            command_id: "cmd-ro-save".into(),
+        });
+        assert!(
+            !save_tx
+                .step
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::Run { .. })),
+            "read-only Save must not emit SaveView work"
+        );
+        assert!(
+            save_tx
+                .step
+                .facts
+                .iter()
+                .any(|f| matches!(f, ViewEditorFact::ValidationBlocked { .. })),
+            "read-only Save must emit ValidationBlocked"
+        );
+
+        let save_as_tx = store.send(ViewEditorIntent::SaveAs {
+            new_name: "Escaped Copy".into(),
+            command_id: Some("cmd-ro-save-as".into()),
+        });
+        assert!(
+            !save_as_tx
+                .step
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::Run { .. })),
+            "read-only SaveAs must not emit SaveAsView work"
+        );
+        assert!(
+            save_as_tx
+                .step
+                .facts
+                .iter()
+                .any(|f| matches!(f, ViewEditorFact::ValidationBlocked { .. })),
+            "read-only SaveAs must emit ValidationBlocked"
+        );
+    }
+
+    #[test]
+    fn live_permission_and_read_only_revocation_cancels_inflight_save_and_blocks_writes() {
+        let mut store = Store::new(ViewEditorSession::for_new_spec(
+            sample_subscriptions_spec(),
+            EditorPermissions::full_local(),
+        ));
+
+        // 1. Start a save while writable, then enforce read-only ceiling -> cancels in-flight save!
+        let save_tx = store.send(ViewEditorIntent::Save {
+            command_id: "cmd-inflight-save".into(),
+        });
+        let save_task_id = save_tx
+            .step
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run {
+                    id,
+                    work: ViewEditorWork::SaveView { .. },
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("expected in-flight SaveView work");
+        assert_eq!(save_tx.view.phase, ViewEditorPhase::Saving);
+
+        let ro_tx = store.send(ViewEditorIntent::SetReadOnlyCeiling { read_only: true });
+        assert!(
+            ro_tx
+                .step
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::Cancel { id } if *id == save_task_id)),
+            "SetReadOnlyCeiling(true) must cancel in-flight save"
+        );
+        assert_eq!(ro_tx.view.phase, ViewEditorPhase::Editing);
+        assert!(!ro_tx.view.permissions.can_write_views);
+        assert!(!ro_tx.view.permissions.can_publish_mounts);
+
+        let save_as_blocked = store.send(ViewEditorIntent::SaveAs {
+            new_name: "Blocked While ReadOnly".into(),
+            command_id: Some("cmd-ro-ceiling-save-as".into()),
+        });
+        assert!(
+            !save_as_blocked
+                .step
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::Run { .. }))
+        );
+        assert!(
+            save_as_blocked
+                .step
+                .facts
+                .iter()
+                .any(|f| matches!(f, ViewEditorFact::ValidationBlocked { .. }))
+        );
+
+        // 2. Lift read-only, bind a management action, then revoke management permissions live!
+        let _ = store.send(ViewEditorIntent::SetReadOnlyCeiling { read_only: false });
+        let mgmt_action = ViewActionSpec::new("subscription.runNow", ActionScope::Row);
+        let _ = store.send(ViewEditorIntent::AddAction {
+            action: mgmt_action.clone(),
+        });
+        let revoke_mgmt_tx = store.send(ViewEditorIntent::SetPermissions {
+            permissions: EditorPermissions::library_only(),
+        });
+        assert!(!revoke_mgmt_tx.view.permissions.allow_management_actions);
+        assert!(
+            !revoke_mgmt_tx.view.validation_errors.is_empty(),
+            "revoking management permissions must invalidate bound management actions"
+        );
+
+        let save_mgmt_blocked = store.send(ViewEditorIntent::Save {
+            command_id: "cmd-mgmt-revoked-save".into(),
+        });
+        assert!(
+            !save_mgmt_blocked
+                .step
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::Run { .. }))
+        );
+        let save_as_mgmt_blocked = store.send(ViewEditorIntent::SaveAs {
+            new_name: "Mgmt Action Copy".into(),
+            command_id: Some("cmd-mgmt-revoked-save-as".into()),
+        });
+        assert!(
+            !save_as_mgmt_blocked
+                .step
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::Run { .. }))
+        );
+
+        // 3. Direct check_save_allowed rejects both read-only and revoked management actions.
+        let mut spec_with_mgmt = sample_subscriptions_spec();
+        spec_with_mgmt.actions.push(mgmt_action);
+        assert!(
+            EditorPermissions::read_only()
+                .check_save_allowed(&sample_subscriptions_spec(), false)
+                .is_err()
+        );
+        assert!(
+            EditorPermissions::library_only()
+                .check_save_allowed(&spec_with_mgmt, false)
+                .is_err()
+        );
+        assert!(
+            EditorPermissions::full_local()
+                .check_save_allowed(&spec_with_mgmt, false)
+                .is_ok()
+        );
     }
 }

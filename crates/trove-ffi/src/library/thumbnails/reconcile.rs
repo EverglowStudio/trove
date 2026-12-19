@@ -6,7 +6,7 @@ use super::{
 use crate::library::{
     LIBRARY_PAGE_SIZE, LibraryEntry, LibraryError,
     directory::{Intent, Loaded, Query, same_stamp},
-    runtime::{Shared, entry},
+    runtime::{Backing, Shared, entry},
 };
 use rust_runtime::BoxFuture;
 use rust_state::{Input, TaskId};
@@ -32,6 +32,7 @@ pub(in crate::library) fn start(
     shared: &Arc<Shared>,
     library: &Arc<Library>,
     client: &Client,
+    backing: &Arc<Backing>,
 ) -> Option<BoxFuture<'static, Validated>> {
     let (id, parent, anchor, rows) = {
         let mut state = shared.lock();
@@ -62,11 +63,11 @@ pub(in crate::library) fn start(
             .collect();
         (id, parent, anchor, rows)
     };
-    let (library, client) = (library.clone(), client.clone());
+    let (library, client, backing) = (library.clone(), client.clone(), backing.clone());
     Some(Box::pin(async move {
         Validated {
             id,
-            result: read(&library, &client, parent, anchor, rows).await,
+            result: read(&library, &client, &backing, parent, anchor, rows).await,
         }
     }))
 }
@@ -74,10 +75,12 @@ pub(in crate::library) fn start(
 async fn read(
     library: &Library,
     client: &Client,
+    backing: &Backing,
     parent: Option<String>,
     anchor: Option<LibraryEntry>,
     rows: Vec<RowProof>,
 ) -> Result<Loaded> {
+    backing.verify_pairing_live(&library.space()).await?;
     let before = library.state().await?;
     let page = query(library, parent, anchor).await?;
     if page.entries.len() > LIBRARY_PAGE_SIZE as usize {

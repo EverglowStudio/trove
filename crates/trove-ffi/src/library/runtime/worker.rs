@@ -22,7 +22,7 @@ pub(super) async fn run(
             // S1 keeps its admitted revision until its owned command settles.
             // Watch still seals guards immediately and coalesces the latest proof.
             if command.is_none() && validation.is_none() {
-                validation = reconcile::start(&shared, &library, &client);
+                validation = reconcile::start(&shared, &library, &client, &backing);
             }
             if thumbnail.is_none() {
                 thumbnail = thumbnail_control::start(&shared, &client, &library.space(), &backing);
@@ -49,7 +49,11 @@ pub(super) async fn run(
             event = changes.next(), if !stopping => {
                 match event {
                     Some(Ok(value)) => {
-                        let _ = shared.dispatch(&mut shared.lock(), Input::Send(Intent::Changed(value)));
+                        if let Err(error) = backing.verify_pairing_live(&library.space()).await {
+                            shared.fail(error);
+                        } else {
+                            let _ = shared.dispatch(&mut shared.lock(), Input::Send(Intent::Changed(value)));
+                        }
                     }
                     Some(Err(error)) => { shared.fail(error.into()); },
                     None => { shared.fail(LibraryError::Unavailable); },
@@ -305,15 +309,19 @@ async fn dispatch(
             original,
             mut reply,
         } => {
-            let result = crate::library::remux::prepare_probe(
-                &shared,
-                &backing,
-                &client,
-                library.space(),
-                revision,
-                original,
-                &mut reply,
-            )
+            let result = async {
+                backing.verify_pairing_live(&library.space()).await?;
+                crate::library::remux::prepare_probe(
+                    &shared,
+                    &backing,
+                    &client,
+                    library.space(),
+                    revision,
+                    original,
+                    &mut reply,
+                )
+                .await
+            }
             .await;
             if matches!(result, Err(LibraryError::VersionChanged)) {
                 refresh_after_conflict(&shared, revision);
@@ -325,15 +333,19 @@ async fn dispatch(
             work,
             mut reply,
         } => {
-            let result = crate::library::remux::prepare_remux(
-                &shared,
-                &backing,
-                &client,
-                library.space(),
-                revision,
-                *work,
-                &mut reply,
-            )
+            let result = async {
+                backing.verify_pairing_live(&library.space()).await?;
+                crate::library::remux::prepare_remux(
+                    &shared,
+                    &backing,
+                    &client,
+                    library.space(),
+                    revision,
+                    *work,
+                    &mut reply,
+                )
+                .await
+            }
             .await;
             if matches!(result, Err(LibraryError::VersionChanged)) {
                 refresh_after_conflict(&shared, revision);
@@ -411,12 +423,7 @@ async fn load_page(
         return Err(LibraryError::Worker);
     };
     let result = async {
-        #[cfg(unix)]
-        if let Backing::Daemon(daemon) = backing {
-            daemon.verify_pairing_active().await?;
-        }
-        #[cfg(not(unix))]
-        let _ = backing;
+        backing.verify_pairing_live(&library.space()).await?;
         let before = library.state().await?;
         if expected
             .as_ref()

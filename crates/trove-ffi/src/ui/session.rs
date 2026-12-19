@@ -559,6 +559,34 @@ where
             .map_err(UiFfiError::from)?
     }
 
+    pub(crate) fn pending_work_count(&self, predicate: impl Fn(&S::Work) -> bool) -> usize {
+        if self.views.borrow().is_none() {
+            return 0;
+        }
+        self.pending_work
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .filter(|work| predicate(work))
+            .count()
+    }
+
+    pub(crate) async fn wait_until_no_pending_work(
+        &self,
+        mut rx: watch::Receiver<Option<UiSnapshotEnvelope>>,
+        predicate: impl Fn(&S::Work) -> bool,
+    ) {
+        loop {
+            let closed = rx.borrow_and_update().is_none();
+            if self.pending_work_count(&predicate) == 0 || closed {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     pub(crate) fn subscribe_views(&self) -> watch::Receiver<Option<UiSnapshotEnvelope>> {
         self.views.clone()
     }

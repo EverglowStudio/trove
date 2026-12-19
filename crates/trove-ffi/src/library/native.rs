@@ -40,6 +40,48 @@ pub(super) struct Native {
     pub host: Host,
     pub cache: Arc<FileCache>,
     pub location: LibraryLocation,
+    expected_pairing: Option<(String, String, String, String)>,
+}
+
+impl Native {
+    pub(super) async fn verify_pairing_active(&self, space: &ItemSpaceKey) -> Result<()> {
+        let Some((pairing_id, expected_url, expected_token, expected_cert)) =
+            &self.expected_pairing
+        else {
+            return Ok(());
+        };
+        let live = self
+            .host
+            .get()
+            .files()
+            .owner()
+            .paired_record(&space.app_id, &space.workspace_id, pairing_id)
+            .await
+            .map_err(|err| match err.code {
+                weft_core::ErrorCode::FailedPrecondition
+                | weft_core::ErrorCode::NotFound
+                | weft_core::ErrorCode::PermissionDenied
+                | weft_core::ErrorCode::Unauthenticated => LibraryError::PermissionDenied,
+                _ => LibraryError::from(err),
+            })?;
+        if live.base_url != *expected_url
+            || live.bearer_token != *expected_token
+            || live.trusted_cert_pem != *expected_cert
+        {
+            return Err(LibraryError::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    pub(super) fn owner_identity(&self) -> String {
+        self.host.get().files().owner().identity().to_owned()
+    }
+
+    pub(super) fn root_path(&self) -> PathBuf {
+        let files = self.host.get().files();
+        let root = files.root();
+        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    }
 }
 
 /// Private queued input, never a foreign DTO or Debug value.
@@ -107,6 +149,37 @@ pub(super) async fn assemble(
     location: LibraryLocation,
 ) -> Result<Arc<TroveLibrary>> {
     let base = Client::direct(host.get().files().owner());
+    let expected_pairing = match &location {
+        LibraryLocation::Local => None,
+        LibraryLocation::Pair { pairing_id } => {
+            let record = match host
+                .get()
+                .files()
+                .owner()
+                .paired_record("trove", &workspace, pairing_id)
+                .await
+            {
+                Ok(record) => record,
+                Err(error) => {
+                    base.close().await;
+                    host.close().await;
+                    return Err(match error.code {
+                        weft_core::ErrorCode::FailedPrecondition
+                        | weft_core::ErrorCode::NotFound
+                        | weft_core::ErrorCode::PermissionDenied
+                        | weft_core::ErrorCode::Unauthenticated => LibraryError::PermissionDenied,
+                        _ => LibraryError::from(error),
+                    });
+                }
+            };
+            Some((
+                pairing_id.clone(),
+                record.base_url,
+                record.bearer_token,
+                record.trusted_cert_pem,
+            ))
+        }
+    };
     let client = match &location {
         LibraryLocation::Local => Ok(base.clone()),
         LibraryLocation::Pair { pairing_id } => base
@@ -157,6 +230,7 @@ pub(super) async fn assemble(
             host,
             cache,
             location,
+            expected_pairing,
         }),
     );
     if let Err(error) = inner.refresh().await {

@@ -64,12 +64,19 @@ type ProgressStream = BoxStream<'static, Update>;
 
 pub(super) enum Access {
     Local(Arc<trove_management::Management>),
-    Paired(Box<trove_management::api::ManagementServiceClient<Transport>>),
+    Paired {
+        client: Box<trove_management::api::ManagementServiceClient<Transport>>,
+        backing: Arc<super::runtime::Backing>,
+    },
 }
 
 enum Source {
     Local(trove_management::JobProgressStream),
-    Paired(Box<trove_host::browser_capture::PairedJobWatch>),
+    Paired {
+        watch: Box<trove_host::browser_capture::PairedJobWatch>,
+        backing: Arc<super::runtime::Backing>,
+        space: ItemSpaceKey,
+    },
 }
 
 impl Access {
@@ -85,15 +92,20 @@ impl Access {
                     trove_management::Error::Closed => LibraryError::Closed,
                     _ => LibraryError::Storage,
                 }),
-            Self::Paired(client) => {
+            Self::Paired { client, backing } => {
+                backing.verify_pairing_live(&space).await?;
                 let request = trove_management::api::JobKey {
                     command_id: command.to_owned(),
-                    workspace_id: Some(space.workspace_id),
+                    workspace_id: Some(space.workspace_id.clone()),
                     ..Default::default()
                 };
                 trove_host::browser_capture::PairedJobWatch::open(&client, request)
                     .await
-                    .map(|watch| Source::Paired(Box::new(watch)))
+                    .map(|watch| Source::Paired {
+                        watch: Box::new(watch),
+                        backing,
+                        space,
+                    })
                     .map_err(Into::into)
             }
         }
@@ -104,7 +116,23 @@ impl Source {
     async fn next(&mut self) -> Intent {
         let result = match self {
             Self::Local(source) => Ok(source.message().await),
-            Self::Paired(source) => source.message().await.map_err(LibraryError::from),
+            Self::Paired {
+                watch,
+                backing,
+                space,
+            } => {
+                if let Err(err) = backing.verify_pairing_live(space).await {
+                    Err(err)
+                } else {
+                    match watch.message().await.map_err(LibraryError::from) {
+                        Ok(Some(job)) => match backing.verify_pairing_live(space).await {
+                            Ok(()) => Ok(Some(job)),
+                            Err(err) => Err(err),
+                        },
+                        other => other,
+                    }
+                }
+            }
         };
         match result {
             Ok(Some(job)) => Intent::Progress(job.into()),
