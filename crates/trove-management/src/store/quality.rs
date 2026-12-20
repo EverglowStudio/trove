@@ -6,13 +6,15 @@ use super::*;
 use crate::quality_index::Candidate;
 use records::{decode_ext, encode_ext, row_id};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use trove_core::library::catalog::facts;
 use weft_core::items::ItemFile;
 use weft_storage::items::publication::validate_publication_file;
 
 pub(super) const QUEUE: &str = "quality-queue";
 pub(super) const TASK: &str = "quality-task";
+const BINDING_CHANGED: &str = "binding_changed";
+const RECHECK: &str = "recheck:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,7 +134,13 @@ impl Pending {
 }
 
 fn task_id(workspace: &str, target: &str, c: &Candidate) -> Result<String> {
-    let key = encode_ext(&(target, &c.member_key, &c.revision, &c.file.hash))?;
+    let key = encode_ext(&(
+        target,
+        &c.work_key,
+        &c.member_key,
+        &c.revision,
+        &c.file.hash,
+    ))?;
     Ok(row_id(
         TASK,
         workspace,
@@ -149,19 +157,24 @@ fn due_key(target: &str, at_ms: i64, position: u64) -> String {
 }
 
 impl Task {
+    fn ready(&self, now: i64) -> State {
+        State::Ready(if self.pending.is_some() { 0 } else { now })
+    }
+
     fn remote_key(&self) -> String {
-        let due = match self.state {
-            State::Ready(at_ms) => at_ms,
-            State::Deferred { not_before_ms, .. } => not_before_ms,
-            _ => {
-                return format!(
-                    "x{}{:020}",
-                    blake3::hash(self.target.as_bytes()),
-                    self.position
-                );
+        let prefix = match &self.state {
+            State::Ready(at) => return due_key(&self.target, *at, self.position),
+            State::Deferred { not_before_ms, .. } => {
+                return due_key(&self.target, *not_before_ms, self.position);
             }
+            State::Blocked(reason) if reason == BINDING_CHANGED => RECHECK,
+            _ => "x",
         };
-        due_key(&self.target, due, self.position)
+        format!(
+            "{prefix}{}{:020}",
+            blake3::hash(self.target.as_bytes()),
+            self.position
+        )
     }
 
     fn decode(row: &rows::Model) -> Result<Self> {
@@ -337,6 +350,9 @@ impl Queue {
                 }
                 State::Succeeded
             }
+            Outcome::Blocked(reason) if reason == BINDING_CHANGED && lease.dispatched => {
+                State::Unknown
+            }
             Outcome::Blocked(reason) => {
                 text(&reason, 256)?;
                 State::Blocked(reason)
@@ -354,9 +370,7 @@ impl Queue {
                     reason,
                 }
             }
-            Outcome::Cancelled if !lease.dispatched => {
-                State::Ready(if task.pending.is_some() { 0 } else { now })
-            }
+            Outcome::Cancelled if !lease.dispatched => task.ready(now),
             Outcome::Unknown if task.pending.is_some() => return Err(Error::Conflict),
             Outcome::Cancelled | Outcome::Unknown => State::Unknown,
         };
@@ -493,18 +507,29 @@ impl ManagementStore {
                 queue.cursor = next.to_owned();
             }
             let now = std::cmp::max(self.now_ms(), 0);
-            let mut known: BTreeSet<_> = rows::Entity::find()
+            // A recheck may race a graph edit. Only a fresh indexed scan can
+            // reopen that exact binding. Skip all other duplicates by key alone.
+            let mut known: BTreeMap<_, _> = rows::Entity::find()
                 .select_only()
-                .column(rows::Column::Id)
+                .columns([rows::Column::Id, rows::Column::RemoteKey])
                 .filter(rows::Column::Id.is_in(&ids))
-                .into_tuple::<String>()
+                .into_tuple::<(String, String)>()
                 .all(&tx)
                 .await?
                 .into_iter()
                 .collect();
             let mut insert = Vec::new();
+            let mut reopened = false;
             for (candidate, id) in candidates.iter().zip(ids) {
-                if !known.insert(id.clone()) {
+                if let Some(key) = known.insert(id.clone(), String::new()) {
+                    if cursor.is_some() && key.starts_with(RECHECK) {
+                        let (row, mut task) = Task::load(&tx, &id).await?;
+                        task.candidate = candidate.clone();
+                        let ready = task.ready(now);
+                        queue.stats.transition(&mut task, ready)?;
+                        task.save(&tx, &row).await?;
+                        reopened = true;
+                    }
                     continue;
                 }
                 queue.stats.ready += 1;
@@ -528,7 +553,7 @@ impl ManagementStore {
             let added = rows::Entity::insert_many(insert)
                 .exec_without_returning(&tx)
                 .await?;
-            if added > 0 || cursor.is_some_and(|(expected, next)| expected != next) {
+            if added > 0 || reopened || cursor.is_some_and(|(expected, next)| expected != next) {
                 queue.save(&tx).await?;
             }
             Ok(added)
@@ -1069,6 +1094,98 @@ mod tests {
         );
         drop(store);
         second.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_fresh_scan_can_reopen_a_changed_binding_without_losing_staged_bytes() {
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let (_platform, store) = open("sqlite::memory:", &clock).await;
+        let mut batch = [page("1"), page("1"), page("1")];
+        batch[1].work_key = "work-2".into();
+        batch[2].work_key = "work-3".into();
+        assert_eq!(
+            store
+                .quality_seed(SPACE, PROVIDER, TARGET, &batch, None)
+                .await
+                .unwrap(),
+            3
+        );
+        let pending = Pending {
+            file_id: id(),
+            file: file(b"verified"),
+            metadata: serde_json::json!({"width": 3000}),
+        };
+        for (index, reason) in [BINDING_CHANGED, "denied", BINDING_CHANGED]
+            .into_iter()
+            .enumerate()
+        {
+            let item = claim(&store).await.unwrap();
+            assert_eq!(item.candidate, batch[index]);
+            if index != 1 {
+                store.quality_mark_dispatched(&item).await.unwrap();
+            }
+            if index == 0 {
+                store.quality_stage(&item, pending.clone()).await.unwrap();
+            }
+            store
+                .quality_settle(&item, Outcome::Blocked(reason.into()))
+                .await
+                .unwrap();
+        }
+        batch[0].file_id = id();
+        batch[0].subscription_id = None;
+        assert_eq!(
+            store
+                .quality_seed(SPACE, PROVIDER, TARGET, &batch, None)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(claim(&store).await.is_none());
+        assert_eq!(
+            store
+                .quality_seed(SPACE, PROVIDER, TARGET, &batch, Some(("", "")))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            stats(&store).await,
+            Stats {
+                ready: 1,
+                pending: 1,
+                blocked: 1,
+                unknown: 1,
+                ..Stats::default()
+            }
+        );
+        let resumed = claim(&store).await.unwrap();
+        assert_eq!(resumed.candidate, batch[0]);
+        assert_eq!(resumed.pending.as_ref(), Some(&pending));
+        store
+            .quality_settle(
+                &resumed,
+                Outcome::Defer {
+                    not_before_ms: NOW + 1,
+                    reason: "publish".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(claim(&store).await.is_none());
+        clock.store(NOW + 1, Ordering::SeqCst);
+        let resumed = claim(&store).await.unwrap();
+        assert_eq!(resumed.pending, Some(pending));
+        assert!(matches!(
+            store.quality_mark_dispatched(&resumed).await,
+            Err(Error::Conflict)
+        ));
+        store
+            .quality_settle(&resumed, Outcome::Succeeded)
+            .await
+            .unwrap();
+        assert!(claim(&store).await.is_none());
+        schema::check_offline(&store.connection).await.unwrap();
     }
 
     #[tokio::test]
