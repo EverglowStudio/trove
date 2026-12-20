@@ -56,7 +56,13 @@ impl Catalog<'_> {
         let variant_key = variant_key_override
             .or(media_input.variant_key.as_deref())
             .unwrap_or(facts::DEFAULT_VARIANT_KEY);
-        if quality::skip_replay(media_input, variant_key, &existing_entries, file)? {
+        if quality::skip_replay(
+            media_input,
+            variant_key,
+            existing.as_ref(),
+            &existing_entries,
+            file,
+        )? {
             return Ok(());
         }
         let effective_provider =

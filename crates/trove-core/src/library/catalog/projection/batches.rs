@@ -16,6 +16,11 @@ pub struct PublicationPlan {
 }
 
 impl PublicationPlan {
+    /// True if the observed graph already satisfies this publication.
+    pub fn is_empty(&self) -> bool {
+        self.mutations.is_empty()
+    }
+
     /// Everything since `start` forms one record and its associated assertions.
     /// Keep a single numbering space for temporary item and edge IDs.
     pub(super) fn finish_unit(&mut self, start: usize) {

@@ -42,10 +42,15 @@ fn same_content(a: &ItemFile, b: &ItemFile) -> bool {
 pub(super) fn skip_replay(
     media: &PublicMedia,
     variant: &str,
+    artifact: Option<&Item>,
     entries: &[ItemEntry],
     file: &Item,
 ) -> Result<bool, ConnectError> {
-    if media.role.unwrap_or(MediaRole::Primary) != MediaRole::Primary {
+    if !matches!(
+        variant,
+        facts::DEFAULT_VARIANT_KEY | RESIZED_VARIANT | SOURCE_VARIANT
+    ) || media.role.unwrap_or(MediaRole::Primary) != MediaRole::Primary
+    {
         return Ok(false);
     }
     let field = |key: &str| media.ext.as_ref()?.get(key)?.as_str();
@@ -57,11 +62,23 @@ pub(super) fn skip_replay(
             "missing media quality revision",
         ));
     }
+    if verified && media.is_preferred != Some(true) {
+        return Err(ConnectError::invalid_argument(
+            "verified source must be preferred",
+        ));
+    }
+    let Some(artifact) = artifact else {
+        return Ok(false);
+    };
+    // A deleted binding can leave its Artifact visible (e.g. an attachment).
+    // An old receipt must never recreate the removed page.
+    let mut has_page = false;
     for entry in entries {
         let Some(edge) = &entry.edge else { continue };
         if !primary(edge) {
             continue;
         }
+        has_page = true;
         let current = edge_variant_key(edge);
         if quality(edge) == Some(QUALITY_VERIFIED) {
             if verified
@@ -77,10 +94,7 @@ pub(super) fn skip_replay(
                     "conflicting verified publication",
                 ));
             }
-            return Ok(matches!(
-                variant,
-                facts::DEFAULT_VARIANT_KEY | RESIZED_VARIANT | SOURCE_VARIANT
-            ));
+            return Ok(true);
         }
         if direct || verified {
             if direct && current == variant && quality(edge) == Some(QUALITY_DIRECT) {
@@ -93,11 +107,83 @@ pub(super) fn skip_replay(
             }
             return Ok(true);
         }
-        if quality(edge) == Some(QUALITY_DIRECT) && variant == facts::DEFAULT_VARIANT_KEY {
+        if quality(edge) == Some(QUALITY_DIRECT) && current == RESIZED_VARIANT {
             return Ok(true);
         }
     }
-    Ok(false)
+    let previous_quality = ext_field(&artifact.properties, QUALITY_KEY).and_then(Value::as_str);
+    Ok(!has_page
+        && (direct
+            || verified
+            || matches!(previous_quality, Some(QUALITY_DIRECT | QUALITY_VERIFIED))))
+}
+
+fn verified_media<'a>(
+    public: &'a PublicationMetadata,
+    revision: &str,
+) -> Result<&'a PublicMedia, ConnectError> {
+    let media = public
+        .0
+        .media
+        .as_ref()
+        .ok_or_else(|| ConnectError::invalid_argument("missing media"))?;
+    let field = |key: &str| media.ext.as_ref()?.get(key)?.as_str();
+    if public.variant_key() != SOURCE_VARIANT
+        || media.is_preferred != Some(true)
+        || media.role.unwrap_or(MediaRole::Primary) != MediaRole::Primary
+        || field(QUALITY_KEY) != Some(QUALITY_VERIFIED)
+        || revision.trim().is_empty()
+        || field(QUALITY_REVISION_KEY) != Some(revision)
+    {
+        return Err(ConnectError::invalid_argument(
+            "invalid verified source or revision",
+        ));
+    }
+    Ok(media)
+}
+
+fn published_by(edge: &ItemEdge, provider: &str) -> bool {
+    edge.alive
+        && edge.visible
+        && edge.properties.get(SOURCE_PROPERTY).and_then(Value::as_str) == Some(provider)
+}
+
+fn visible_page<'a>(
+    bindings: &'a [ItemEntry],
+    provider: &str,
+    ordinal: Option<i64>,
+) -> Result<(&'a ItemEdge, &'a ItemFile), ConnectError> {
+    let mut pages = bindings.iter().filter_map(|entry| {
+        let edge = entry.edge.as_ref()?;
+        (primary(edge) || edge_is_preferred(edge) || edge_variant_key(edge) == SOURCE_VARIANT)
+            .then_some((edge, &entry.item))
+    });
+    let Some((edge, current)) = pages.next() else {
+        return Err(ConnectError::failed_precondition(
+            "quality binding is unavailable",
+        ));
+    };
+    let previous_ordinal = edge
+        .properties
+        .get(facts::PAGE_ORDINAL)
+        .and_then(Value::as_i64);
+    if pages.next().is_some()
+        || !primary(edge)
+        || !edge_is_preferred(edge)
+        || !published_by(edge, provider)
+        || !current.alive
+        || current.kind != ItemContentKind::File
+        || ordinal.zip(previous_ordinal).is_some_and(|(a, b)| a != b)
+    {
+        return Err(ConnectError::failed_precondition(
+            "conflicting page binding",
+        ));
+    }
+    let version = current
+        .file
+        .as_ref()
+        .ok_or_else(|| ConnectError::failed_precondition("missing page File version"))?;
+    Ok((edge, version))
 }
 
 impl Catalog<'_> {
@@ -167,30 +253,16 @@ impl Catalog<'_> {
         let scope = public
             .effective_account_scope(provider, &AccountScope::from_optional(file.account_scope)?)?;
         public.validate_namespaces(provider, &scope)?;
-        let Some(MemberIdentity::Platform(member)) =
+        let Some(member @ MemberIdentity::Platform(_)) =
             public.member_identity(provider, scope.clone())?
         else {
             return Err(ConnectError::invalid_argument(
                 "quality upgrade requires a platform member",
             ));
         };
-        let member_id = MemberIdentity::Platform(member).external_id()?;
-        let media = public.0.media.as_ref().expect("platform member has media");
-        let evidence = media
-            .ext
-            .as_ref()
-            .ok_or_else(|| ConnectError::invalid_argument("missing quality evidence"))?;
-        if public.variant_key() != SOURCE_VARIANT
-            || media.is_preferred != Some(true)
-            || media.role.unwrap_or(MediaRole::Primary) != MediaRole::Primary
-            || evidence.get(QUALITY_KEY).and_then(Value::as_str) != Some(QUALITY_VERIFIED)
-            || expected_revision.trim().is_empty()
-            || evidence.get(QUALITY_REVISION_KEY).and_then(Value::as_str) != Some(expected_revision)
-        {
-            return Err(ConnectError::invalid_argument(
-                "invalid verified source or revision",
-            ));
-        }
+        let member_id = member.external_id()?;
+        let member_key = member_id.key()?;
+        let media = verified_media(public, expected_revision)?;
         let stored = file
             .file
             .ok_or_else(|| ConnectError::invalid_argument("missing published File version"))?;
@@ -210,12 +282,13 @@ impl Catalog<'_> {
             .ok_or_else(|| ConnectError::failed_precondition("quality member is unavailable"))?;
         let artifact_id = &artifact.summary.id;
         let work_key = public.work_external_id_scoped(provider, &scope)?.key()?;
+        let work_id = self.lookup_work_id_by_key(&work_key).await?;
         let parents = self
             .parents_all(artifact_id, WORK_ARTIFACT_RELATION)
             .await?;
         if !matches!(parents.as_slice(), [parent] if parent.item.alive
-            && parent.edge.as_ref().and_then(|e| e.properties.get(SOURCE_PROPERTY)).and_then(Value::as_str) == Some(provider)
-            && self.lookup_work_id_by_key(&work_key).await?.as_ref() == Some(&parent.item.id))
+            && work_id.as_ref() == Some(&parent.item.id)
+            && parent.edge.as_ref().is_some_and(|edge| published_by(edge, provider)))
         {
             return Err(ConnectError::failed_precondition(
                 "quality member Work changed",
@@ -223,74 +296,53 @@ impl Catalog<'_> {
         }
 
         let bindings = self.publication_bindings(artifact_id).await?;
-        let mut pages = bindings
-            .iter()
-            .filter_map(|entry| entry.edge.as_ref())
-            .filter(|edge| {
-                primary(edge) || edge_is_preferred(edge) || edge_variant_key(edge) == SOURCE_VARIANT
-            });
-        let Some(edge) = pages.next() else {
-            return Err(ConnectError::failed_precondition(
-                "quality binding is unavailable",
-            ));
-        };
-        if pages.next().is_some()
-            || !edge.alive
-            || !edge.visible
-            || !primary(edge)
-            || !edge_is_preferred(edge)
-            || edge.properties.get(SOURCE_PROPERTY).and_then(Value::as_str) != Some(provider)
-            || edge
-                .properties
-                .get(facts::SOURCE_KEY)
-                .and_then(Value::as_str)
-                != Some(&member_id.key()?)
-            || media
-                .page_ordinal
-                .zip(
-                    edge.properties
-                        .get(facts::PAGE_ORDINAL)
-                        .and_then(Value::as_i64),
-                )
-                .is_some_and(|(a, b)| a != b)
-        {
-            return Err(ConnectError::failed_precondition(
-                "conflicting page binding",
-            ));
-        }
-        let current = self.get(edge.child.clone()).await?;
+        let (edge, current) = visible_page(&bindings, provider, media.page_ordinal)?;
         let variant = edge_variant_key(edge);
         let claim = identity::file_external_id(&member_id, variant)?;
-        if !current.summary.alive
-            || current.summary.kind != ItemContentKind::File
-            || current
-                .properties
-                .get(EXTERNAL_ID_PROPERTY)
-                .and_then(Value::as_str)
-                != Some(&claim.key()?)
-            || self
-                .lookup(Some(FILE_TYPE.into()), claim, String::new(), 2)
-                .await?
-                .entries
-                .len()
-                != 1
-            || self
-                .parents_all(&edge.child, ARTIFACT_FILE_RELATION)
-                .await?
-                .len()
-                != 1
+        let source_key = edge
+            .properties
+            .get(facts::SOURCE_KEY)
+            .and_then(Value::as_str);
+        // Native imports identify the original binding by its exact File claim.
+        if source_key != Some(&member_key)
+            && !(variant == facts::DEFAULT_VARIANT_KEY && source_key == Some(&claim.key()?))
+        {
+            return Err(ConnectError::failed_precondition(
+                "quality binding source changed",
+            ));
+        }
+        let claimed = self
+            .lookup(Some(FILE_TYPE.into()), claim, String::new(), 2)
+            .await?;
+        let owners = self
+            .parents_all(&edge.child, ARTIFACT_FILE_RELATION)
+            .await?;
+        if !matches!(claimed.entries.as_slice(), [owner] if owner.item.id == edge.child)
+            || !matches!(owners.as_slice(), [owner] if owner.edge.as_ref() == Some(edge))
         {
             return Err(ConnectError::failed_precondition(
                 "conflicting page File claim",
             ));
         }
+        let source_claim = identity::file_external_id(&member_id, SOURCE_VARIANT)?;
+        let source_key = source_claim.key()?;
+        if file.item_id != edge.child
+            && (target
+                .properties
+                .get(EXTERNAL_ID_PROPERTY)
+                .is_some_and(|v| v != &source_key)
+                || !self
+                    .parents_all(file.item_id, ARTIFACT_FILE_RELATION)
+                    .await?
+                    .is_empty())
+        {
+            return Err(ConnectError::failed_precondition(
+                "source File is already bound",
+            ));
+        }
         if quality(edge) == Some(QUALITY_VERIFIED)
             && revision(edge) == Some(expected_revision)
-            && current
-                .summary
-                .file
-                .as_ref()
-                .is_some_and(|v| same_content(v, stored))
+            && same_content(current, stored)
         {
             return Ok(PublicationPlan::default());
         }
@@ -300,18 +352,19 @@ impl Catalog<'_> {
         let unmarked = variant == facts::DEFAULT_VARIANT_KEY
             && ext_field(&edge.properties, QUALITY_KEY).is_none()
             && ext_field(&edge.properties, QUALITY_REVISION_KEY).is_none();
-        if !(direct || unmarked)
-            || edge.child != expected_file_id
-            || current.summary.file.as_ref() != Some(expected_file)
-        {
+        if !(direct || unmarked) || edge.child != expected_file_id || current != expected_file {
             return Err(ConnectError::failed_precondition(
                 "observed page or revision changed",
             ));
         }
 
         let mut plan = PublicationPlan::default();
-        let mut properties = edge.properties.clone();
-        let mut ext = properties
+        let evidence = Map::from_iter([
+            (QUALITY_KEY.into(), Value::from(QUALITY_VERIFIED)),
+            (QUALITY_REVISION_KEY.into(), Value::from(expected_revision)),
+        ]);
+        let mut ext = edge
+            .properties
             .get(facts::EXT_PROPERTY)
             .and_then(Value::as_object)
             .cloned()
@@ -334,26 +387,18 @@ impl Catalog<'_> {
                 }],
             });
         } else {
-            if !self
-                .parents_all(file.item_id, ARTIFACT_FILE_RELATION)
-                .await?
-                .is_empty()
-            {
-                return Err(ConnectError::failed_precondition(
-                    "source File is already bound",
-                ));
-            }
-            let source_claim = identity::file_external_id(&member_id, SOURCE_VARIANT)?;
             self.ensure_file_claimed(
                 &target,
                 &source_claim,
-                &source_claim.key()?,
+                &source_key,
                 &BTreeSet::new(),
                 true,
                 &mut plan.mutations,
             )
             .await?;
             plan.snapshots.insert(target.summary.id, target.properties);
+            let mut properties = edge.properties.clone();
+            properties.insert(facts::SOURCE_KEY.into(), member_key.into());
             properties.insert(facts::EXT_PROPERTY.into(), Value::Object(ext));
             properties.insert(facts::VARIANT_KEY.into(), SOURCE_VARIANT.into());
             let mime = media.mime.as_deref().unwrap_or(&stored.media_type);
@@ -370,9 +415,17 @@ impl Catalog<'_> {
                 (&edge.properties, &mut properties),
                 (&artifact.properties, &mut patch),
             ] {
-                if let Some(mut presentation) = old.get(facts::PRESENTATION_FACTS).cloned() {
-                    presentation["original_name"] = media.name.clone().into();
-                    updated.insert(facts::PRESENTATION_FACTS.into(), presentation);
+                if let Some(presentation) = old.get(facts::PRESENTATION_FACTS) {
+                    let mut presentation: facts::PresentationFacts =
+                        serde_json::from_value(presentation.clone()).map_err(|_| {
+                            ConnectError::failed_precondition("invalid page presentation")
+                        })?;
+                    presentation.original_name = Some(media.name.clone());
+                    updated.insert(
+                        facts::PRESENTATION_FACTS.into(),
+                        serde_json::to_value(presentation)
+                            .map_err(|_| ConnectError::internal("invalid page presentation"))?,
+                    );
                 }
             }
             if artifact.summary.title == edge.name {
