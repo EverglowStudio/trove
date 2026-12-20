@@ -78,6 +78,16 @@ impl ExecutedEntry {
             escaped,
         }
     }
+
+    pub(super) fn normalize_literal(&mut self) {
+        if self.escaped {
+            let is_dir = matches!(self.entry.target, ViewTarget::Directory { .. });
+            self.entry.name = unescape_to_literal(&self.entry.name, is_dir);
+            self.escaped = false;
+        } else {
+            normalize(&mut self.entry.name);
+        }
+    }
 }
 
 pub(super) fn is_date_type(plan: &ViewPlan) -> bool {
@@ -189,13 +199,7 @@ fn unescape_to_literal(key: &str, is_dir: bool) -> String {
 pub(super) fn assign_materialized(entries: &mut [ExecutedEntry]) -> Result<(), ConnectError> {
     let mut buckets = BTreeMap::<String, Vec<usize>>::new();
     for (slot, item) in entries.iter_mut().enumerate() {
-        let is_dir = matches!(item.entry.target, ViewTarget::Directory { .. });
-        if item.escaped {
-            item.entry.name = unescape_to_literal(&item.entry.name, is_dir);
-            item.escaped = false;
-        } else {
-            normalize(&mut item.entry.name);
-        }
+        item.normalize_literal();
         buckets
             .entry(item.entry.name.clone())
             .or_default()
@@ -329,12 +333,12 @@ pub(super) fn strip_collision_ordinal(name: &str, is_dir: bool) -> Option<(&str,
     (number >= 2).then_some((prefix, extension, number))
 }
 
-pub(super) fn normalized_literal(item: &ExecutedEntry) -> String {
+fn normalized_literal(item: &ExecutedEntry) -> String {
     let is_dir = matches!(item.entry.target, ViewTarget::Directory { .. });
     if item.escaped {
         unescape_to_literal(&item.entry.name, is_dir)
     } else {
-        item.entry.name.nfc().collect()
+        date_layout::normalized_component(&item.entry.name).into_owned()
     }
 }
 

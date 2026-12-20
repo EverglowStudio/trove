@@ -543,28 +543,6 @@ impl EntryBacking {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn live_bytes(&self) -> usize {
-        match self {
-            Self::Memory { bytes, .. } => *bytes,
-            Self::Spilled(_) => 0,
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn spill_now(&mut self, tracker: &mut BudgetTracker) -> Result<(), ConnectError> {
-        let Self::Memory { entries, bytes } = self else {
-            return Ok(());
-        };
-        let mut writer = SpillEntryWriter::new()?;
-        for existing in entries.drain(..) {
-            writer.push(&existing)?;
-        }
-        tracker.sub(*bytes);
-        *self = Self::Spilled(writer);
-        Ok(())
-    }
-
     fn push(
         &mut self,
         entry: ViewEntry,
@@ -720,11 +698,6 @@ impl CandidateSorter {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn live_bytes(&self) -> usize {
-        self.in_memory_bytes
-    }
-
     fn push(
         &mut self,
         candidate: NamingCandidate,
@@ -749,10 +722,15 @@ impl CandidateSorter {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn flush_run(&mut self, tracker: &mut BudgetTracker) -> Result<(), ConnectError> {
+        self.in_memory.sort_unstable();
+        self.spill_sorted_run(tracker)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spill_sorted_run(&mut self, tracker: &mut BudgetTracker) -> Result<(), ConnectError> {
         if self.in_memory.is_empty() {
             return Ok(());
         }
-        self.in_memory.sort();
         let run = SpillRun::from_sorted(&self.in_memory)?;
         self.runs.push(run);
         self.in_memory.clear();
@@ -772,19 +750,49 @@ impl CandidateSorter {
         }
     }
 
-    fn prepare_for_scans(
+    // A complete in-memory run lets us bound the second pass before writing
+    // anything. Late literals and duplicate bases both reserve spellings.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn date_resolution_fits(&self, remaining: usize) -> bool {
+        let (occupied_budget, stream_budget, override_budget) = resolution_budgets(remaining);
+        let mut occupied = 0usize;
+        let mut stream = 0usize;
+        let mut overrides = 0usize;
+        let max_name = date_layout::DATE_FINAL_NAME_BUDGET_BYTES;
+        for siblings in self.in_memory.chunk_by(|a, b| a.base == b.base) {
+            let base = &siblings[0].base;
+            let duplicates = siblings.len() - 1;
+            if duplicates != 0 || reserves_ordinal(base) {
+                occupied += estimate_string_set_entry_bytes(base);
+            }
+            occupied += duplicates * (estimate_string_set_entry_bytes("") + max_name);
+            stream += duplicates * estimate_collision_item_bytes(base);
+            overrides += duplicates * (estimate_override_entry_bytes("") + max_name);
+        }
+        occupied <= occupied_budget && stream <= stream_budget && overrides <= override_budget
+    }
+
+    fn prepare_for_scan(
         &mut self,
+        mode: NamingMode,
+        budget: usize,
         tracker: &mut BudgetTracker,
-        force_spill: bool,
     ) -> Result<(), ConnectError> {
+        // The slot breaks all ties. An in-place sort needs no auxiliary run.
+        self.in_memory.sort_unstable();
         #[cfg(not(target_arch = "wasm32"))]
-        if !self.runs.is_empty() || force_spill {
-            self.flush_run(tracker)?;
-            return Ok(());
+        if !self.runs.is_empty()
+            || (tracker.live_bytes > budget / 2
+                && (mode != NamingMode::DateNames
+                    || !self.date_resolution_fits(budget.saturating_sub(tracker.live_bytes))))
+        {
+            // Entries alone already fit in half the budget. Releasing only
+            // the candidate run restores the other half for name resolution.
+            self.spill_sorted_run(tracker)?;
+            self.in_memory = Vec::new();
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = (tracker, force_spill);
-        self.in_memory.sort();
+        let _ = (mode, budget, tracker);
         Ok(())
     }
 
@@ -813,7 +821,7 @@ impl CandidateSorter {
             }
             return Ok(());
         }
-        for item in self.in_memory.iter().cloned() {
+        for item in std::mem::take(&mut self.in_memory) {
             visit(item)?;
         }
         Ok(())
@@ -1588,14 +1596,13 @@ impl DirectoryMaterializer {
                         .push(item.entry, self.entry_budget, &mut self.tracker)?;
                 }
                 NamingMode::DateNames => {
-                    let base = date_names::normalized_literal(&item);
+                    item.normalize_literal();
+                    let base = item.entry.name.clone();
                     let is_dir = matches!(item.entry.target, ViewTarget::Directory { .. });
                     let collision_key = match item.collision_key {
                         Some(key) => key,
                         None => DateCollisionKey::for_entry(&item.entry)?,
                     };
-                    item.entry.name = base.clone();
-                    item.escaped = false;
                     self.name_hashes.push(name_hash64(&base));
                     self.entries
                         .push(item.entry, self.entry_budget, &mut self.tracker)?;
@@ -1640,43 +1647,23 @@ impl DirectoryMaterializer {
         let mut colliding_entries = 0usize;
         let mut collisions_spilled = false;
 
-        // If Phase 1 buffers still hold significant RAM before collision
-        // resolution, spill them to disk so Phase 2 stays strictly within
-        // `self.budget.max_memory_bytes`.
-        #[cfg(not(target_arch = "wasm32"))]
-        let force_spill_sorter = if self.mode != NamingMode::Calendar
-            && self
-                .entries
-                .live_bytes()
-                .saturating_add(self.sorter.live_bytes())
-                > self.budget.max_memory_bytes / 2
-        {
-            self.entries.spill_now(&mut self.tracker)?;
-            true
-        } else {
-            false
-        };
-        #[cfg(target_arch = "wasm32")]
-        let force_spill_sorter = false;
-
-        let remaining = self
-            .budget
-            .max_memory_bytes
-            .saturating_sub(self.tracker.live_bytes)
-            .max(1);
-        let occupied_budget = (remaining / 2).max(1);
-        let stream_budget = (remaining / 4).max(1);
-        let override_budget = remaining
-            .saturating_sub(occupied_budget)
-            .saturating_sub(stream_budget)
-            .max(1);
+        if self.mode != NamingMode::Calendar {
+            self.sorter.prepare_for_scan(
+                self.mode,
+                self.budget.max_memory_bytes,
+                &mut self.tracker,
+            )?;
+        }
+        let (occupied_budget, stream_budget, override_budget) = resolution_budgets(
+            self.budget
+                .max_memory_bytes
+                .saturating_sub(self.tracker.live_bytes),
+        );
         let mut overrides_backing = OverrideBacking::new(override_budget);
 
         match self.mode {
             NamingMode::Calendar => {}
             NamingMode::ReadableNames => {
-                self.sorter
-                    .prepare_for_scans(&mut self.tracker, force_spill_sorter)?;
                 collisions_spilled = resolve_readable_names(
                     &mut self.sorter,
                     occupied_budget,
@@ -1686,8 +1673,6 @@ impl DirectoryMaterializer {
                 )?;
             }
             NamingMode::DateNames => {
-                self.sorter
-                    .prepare_for_scans(&mut self.tracker, force_spill_sorter)?;
                 collisions_spilled = resolve_date_names(
                     &mut self.sorter,
                     occupied_budget,
@@ -1733,6 +1718,21 @@ impl DirectoryMaterializer {
             stats,
         })
     }
+}
+
+fn resolution_budgets(remaining: usize) -> (usize, usize, usize) {
+    let occupied = (remaining / 2).max(1);
+    let stream = (remaining / 4).max(1);
+    let overrides = remaining
+        .saturating_sub(occupied)
+        .saturating_sub(stream)
+        .max(1);
+    (occupied, stream, overrides)
+}
+
+fn reserves_ordinal(base: &str) -> bool {
+    date_names::strip_collision_ordinal(base, false).is_some()
+        || date_names::strip_collision_ordinal(base, true).is_some()
 }
 
 fn resolve_readable_names(
@@ -1831,8 +1831,7 @@ fn resolve_date_names(
         } else {
             if let Some(finished_base) = prev_base.take()
                 && group_len == 1
-                && (date_names::strip_collision_ordinal(&finished_base, false).is_some()
-                    || date_names::strip_collision_ordinal(&finished_base, true).is_some())
+                && reserves_ordinal(&finished_base)
             {
                 occupied.insert(finished_base, tracker)?;
             }
@@ -1844,8 +1843,7 @@ fn resolve_date_names(
     })?;
     if let Some(finished_base) = prev_base.take()
         && group_len == 1
-        && (date_names::strip_collision_ordinal(&finished_base, false).is_some()
-            || date_names::strip_collision_ordinal(&finished_base, true).is_some())
+        && reserves_ordinal(&finished_base)
     {
         occupied.insert(finished_base, tracker)?;
     }
@@ -2056,6 +2054,48 @@ mod tests {
             mtime_ns: Some(mtime_ns),
         };
         ExecutedEntry::plain(entry, false)
+    }
+
+    #[test]
+    fn only_spill_the_sort_run_when_remaining_space_cannot_cover_collisions() {
+        for dense in [false, true] {
+            let mut rows = Vec::new();
+            for i in 0..256 {
+                let name = match i {
+                    0 | 1 | 255 => "shared.jpg".to_owned(),
+                    254 => "shared (2).jpg".to_owned(),
+                    _ if dense => "shared.jpg".to_owned(),
+                    _ => format!("video-{i:05}.jpg"),
+                };
+                rows.push(file_entry(&format!("file-{i}"), &name, 256 - i));
+            }
+            // Pick a budget independent of the target's enum layout. Both
+            // halves fit individually, but their sum crosses the halfway mark.
+            let mut probe =
+                DirectoryMaterializer::new(NamingMode::DateNames, MaterializeBudget::default());
+            probe.push_page(rows.clone()).unwrap();
+            let total = probe.tracker.live_bytes;
+            let keys = probe.sorter.in_memory_bytes;
+            let budget = total + keys.max(total - keys);
+            drop(probe);
+
+            let mut builder = DirectoryMaterializer::new(
+                NamingMode::DateNames,
+                MaterializeBudget::new(256, budget),
+            );
+            for page in rows.chunks(128) {
+                builder.push_page(page.to_vec()).unwrap();
+            }
+            let result = builder.finish(test_generation()).unwrap();
+            let stats = result.stats();
+            assert!(stats.peak_buffer_bytes <= budget);
+            assert!(!stats.entries_spilled);
+            assert_eq!(stats.sort_runs_spilled, usize::from(dense));
+            date_names::assign_materialized(&mut rows).unwrap();
+            let expected: Vec<_> = rows.into_iter().map(|row| row.entry).collect();
+            assert_eq!(result.read_page(0, 128).unwrap(), expected[..128]);
+            assert_eq!(result.read_page(128, 128).unwrap(), expected[128..]);
+        }
     }
 
     // Isolate the cost after hydration. The full allocator is independent of
