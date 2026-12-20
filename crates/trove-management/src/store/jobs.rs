@@ -444,6 +444,8 @@ pub(crate) struct Binding {
     pub replaced_by_command_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces_command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub browser_capture: bool,
 }
 
 pub(crate) enum BindReplacementOutcome {
@@ -516,6 +518,12 @@ pub(crate) fn job_key(command_id: &str) -> Result<DurableKey> {
         command_id: command_id.into(),
     })
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobOriginSqlFilter {
+    Subscription,
+    NonSubscription,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum RecoverySqlFilter<'a> {
     Plugin(&'a str),
@@ -658,6 +666,12 @@ impl ManagementStore {
                     return Err(Error::Conflict);
                 }
             }
+            let browser_capture = submit.browser_capture
+                || orig_binding.browser_capture
+                || orig_binding.capture_replay.is_some()
+                || orig_binding.capture_writeback.is_some()
+                || capture_replay.is_some();
+            submit.browser_capture = browser_capture;
             let digest = blake3::hash(&encode(&submit)?).to_hex().to_string();
             let publication_scope = publication_scope(
                 &source.id,
@@ -678,6 +692,7 @@ impl ManagementStore {
                 view_frozen: true,
                 replaced_by_command_id: None,
                 replaces_command_id: Some(original_command_id.to_owned()),
+                browser_capture,
                 request: SubmitJob {
                     key,
                     incremental: None,
@@ -858,6 +873,10 @@ impl ManagementStore {
         }
         let start_on_submit = submit.start.unwrap_or(true);
         submit.start = Some(start_on_submit);
+        if initial_capture_replay.is_some() {
+            submit.browser_capture = true;
+        }
+        let browser_capture = submit.browser_capture;
         let placement = placement.map(|intent| intent.canonical()).transpose()?;
         if let Some(intent) = &placement
             && (intent.submit() != submit || intent.key.execution_node_id != self.node_id)
@@ -951,6 +970,7 @@ impl ManagementStore {
                 view_frozen,
                 replaced_by_command_id: None,
                 replaces_command_id,
+                browser_capture,
                 request: SubmitJob {
                     key,
                     incremental: None,
@@ -1199,26 +1219,56 @@ impl ManagementStore {
     /// Page this product's file intents; external jobs share the weft-ingest
     /// namespace but have their own typed Management queries and receipts.
     pub(crate) async fn binding_ids(&self, after: &str, limit: u32) -> Result<Vec<String>> {
+        self.binding_ids_ordered(after, limit, false)
+            .await
+            .map(|(ids, _)| ids)
+    }
+
+    /// Page this product's file intents in either ascending (`command_id ASC`) or
+    /// descending (`command_id DESC`, newest first) cursor order using a `limit + 1` probe.
+    pub(crate) async fn binding_ids_ordered(
+        &self,
+        after: &str,
+        limit: u32,
+        newest_first: bool,
+    ) -> Result<(Vec<String>, bool)> {
         if !after.is_empty() {
             uuid(after)?;
         }
         if !(1..=MAX_PAGE).contains(&limit) {
             return Err(Error::Invalid("invalid page size"));
         }
-        Ok(binding::Entity::find()
+        let mut query = binding::Entity::find()
             .select_only()
-            .column(binding::Column::CommandId)
-            .filter(binding::Column::CommandId.gt(after))
-            .order_by_asc(binding::Column::CommandId)
-            .limit(u64::from(limit))
+            .column(binding::Column::CommandId);
+        if !after.is_empty() {
+            query = if newest_first {
+                query.filter(binding::Column::CommandId.lt(after))
+            } else {
+                query.filter(binding::Column::CommandId.gt(after))
+            };
+        }
+        query = if newest_first {
+            query.order_by_desc(binding::Column::CommandId)
+        } else {
+            query.order_by_asc(binding::Column::CommandId)
+        };
+        let mut ids = query
+            .limit(u64::from(limit) + 1)
             .into_tuple::<String>()
             .all(&self.connection)
-            .await?)
+            .await?;
+        let has_more = ids.len() > limit as usize;
+        if has_more {
+            ids.pop();
+        }
+        Ok((ids, has_more))
     }
 
     /// Page matching product file intents filtered server-side by job state,
-    /// provider_id, and/or workspace_id BEFORE pagination and binding decode.
+    /// provider_id, workspace_id, and/or origin BEFORE pagination and binding decode.
     /// Returns `(ids, has_more)` using a `limit + 1` probe so continuation cursors never stall.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn filtered_binding_ids(
         &self,
         after: &str,
@@ -1226,6 +1276,8 @@ impl ManagementStore {
         state: Option<&str>,
         provider_id: Option<&str>,
         workspace_id: Option<&str>,
+        origin: Option<JobOriginSqlFilter>,
+        newest_first: bool,
     ) -> Result<(Vec<String>, bool)> {
         use sea_orm::sea_query::{Cond, JoinType, Order, Query};
         if !after.is_empty() {
@@ -1245,9 +1297,44 @@ impl ManagementStore {
                 Cond::all()
                     .add(Expr::col(("j", "namespace")).eq("trove"))
                     .add(Expr::col(("j", "command_id")).equals(("b", "command_id"))),
+            );
+        match origin {
+            Some(JobOriginSqlFilter::Subscription) => {
+                query.join_as(
+                    JoinType::InnerJoin,
+                    "trove_subscription_run_history",
+                    "r",
+                    Expr::col(("r", "command_id")).equals(("b", "command_id")),
+                );
+            }
+            Some(JobOriginSqlFilter::NonSubscription) => {
+                query
+                    .join_as(
+                        JoinType::LeftJoin,
+                        "trove_subscription_run_history",
+                        "r",
+                        Expr::col(("r", "command_id")).equals(("b", "command_id")),
+                    )
+                    .and_where(Expr::col(("r", "command_id")).is_null());
+            }
+            None => {}
+        }
+        if !after.is_empty() {
+            if newest_first {
+                query.and_where(Expr::col(("b", "command_id")).lt(after));
+            } else {
+                query.and_where(Expr::col(("b", "command_id")).gt(after));
+            }
+        }
+        query
+            .order_by(
+                ("b", "command_id"),
+                if newest_first {
+                    Order::Desc
+                } else {
+                    Order::Asc
+                },
             )
-            .and_where(Expr::col(("b", "command_id")).gt(after))
-            .order_by(("b", "command_id"), Order::Asc)
             .limit(u64::from(limit) + 1);
         if let Some(state) = state {
             query.and_where(Expr::col(("j", "state")).eq(state));

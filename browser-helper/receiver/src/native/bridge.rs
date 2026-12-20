@@ -373,6 +373,8 @@ pub struct BridgeJobStatus {
     pub node_id: String,
     pub provider: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub state: BridgeJobState,
     pub phase: String,
     #[serde(default)]
@@ -879,6 +881,7 @@ pub enum BridgeRequestKind {
     BridgeRequest,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BridgeResult {
@@ -2230,6 +2233,11 @@ fn validate_bridge_job(job: &BridgeJobStatus) -> Result<(), Error> {
     validate_id(&job.node_id)?;
     validate_provider(&job.provider)?;
     text(&job.title, 512).map_err(|_| Error::InvalidRequest)?;
+    if let Some(origin) = &job.origin
+        && !matches!(origin.as_str(), "capture" | "subscription" | "source")
+    {
+        return Err(Error::InvalidRequest);
+    }
     text(&job.phase, 128).map_err(|_| Error::InvalidRequest)?;
     if job.percent.is_some_and(|p| p > 100)
         || job.updated_at_ms > wire::JS_MAX

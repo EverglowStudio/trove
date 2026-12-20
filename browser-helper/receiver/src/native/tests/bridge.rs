@@ -1962,6 +1962,7 @@ async fn d01_three_target_job_progress_eta_and_targets_serialize_through_native_
         node_id: "nas-remote-1".into(),
         provider: "trove.site-alpha".into(),
         title: "Creator D01 Batch".into(),
+        origin: Some("subscription".into()),
         state: BridgeJobState::Running,
         phase: "source_download".into(),
         percent: Some(25),
@@ -2158,6 +2159,10 @@ async fn d01_three_target_job_progress_eta_and_targets_serialize_through_native_
     assert_eq!(wire_json["eta_kind"], "exact");
     assert_eq!(wire_json["can_pause"], true);
     assert_eq!(wire_json["can_resume"], false);
+    assert_eq!(wire_json["origin"], "subscription");
+    let mut bad_origin = snapshot.clone();
+    bad_origin.jobs[0].origin = Some("arbitrary".into());
+    assert!(bad_origin.validate().is_err());
     assert_eq!(wire_json["progress"]["exact_percent"], 25.0);
     assert_eq!(wire_json["progress"]["eta_seconds"], 25);
     assert_eq!(wire_json["progress"]["eta_kind"], "exact");

@@ -5995,6 +5995,12 @@ struct JsonActivitySnapshot<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<&'a str>,
     has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_filter: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_filter: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_filter: Option<&'a str>,
     badge: &'a JobsBadge,
     active_observation_counts: &'a BTreeMap<String, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6027,6 +6033,9 @@ fn serialize_activity_snapshot(
         jobs: &view.jobs,
         next_cursor: view.next_cursor.as_deref(),
         has_more: view.has_more,
+        status_filter: view.status_filter.as_deref(),
+        provider_filter: view.provider_filter.as_deref(),
+        origin_filter: view.origin_filter.as_deref(),
         badge: &view.badge,
         active_observation_counts: &view.active_observation_counts,
         focused_run_command_id: view.focused_run_command_id.as_deref(),
@@ -6663,5 +6672,23 @@ mod unit_tests {
             target_a.get_for_key(&key).map(|c| c.command_id),
             Some("cmd-c2".into())
         );
+    }
+
+    #[test]
+    fn serialize_activity_snapshot_preserves_active_filters() {
+        let session = ActivitySession::new("node-1", "ws-1");
+        let mut store = rust_state::Store::new(session);
+        let out = store.send(ActivityIntent::LoadJobs {
+            status_filter: Some("failed".into()),
+            provider_filter: Some("trove.browser".into()),
+            origin_filter: Some("capture".into()),
+            reset: true,
+        });
+        let json = serialize_activity_snapshot(&out.view, &BTreeMap::new(), true)
+            .expect("serialize activity snapshot");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed["status_filter"].as_str(), Some("failed"));
+        assert_eq!(parsed["provider_filter"].as_str(), Some("trove.browser"));
+        assert_eq!(parsed["origin_filter"].as_str(), Some("capture"));
     }
 }

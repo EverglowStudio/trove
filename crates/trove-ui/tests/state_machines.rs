@@ -3641,6 +3641,7 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
     let load = store.send(ActivityIntent::LoadJobs {
         status_filter: None,
         provider_filter: None,
+        origin_filter: None,
         reset: true,
     });
     let load_tid = match &load.step.effects[0] {
@@ -3654,6 +3655,7 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
         node_id: "node-1".into(),
         name: "Sync Run".into(),
         provider_id: "prov-a".into(),
+        origin: None,
         durable_revision: Some(10),
         progress: JobProgressView {
             watermark: ObservationWatermark {
@@ -3740,6 +3742,7 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
     let reload = store.send(ActivityIntent::LoadJobs {
         status_filter: None,
         provider_filter: None,
+        origin_filter: None,
         reset: false,
     });
     let reload_tid = match &reload.step.effects[0] {
@@ -6393,6 +6396,7 @@ fn activity_focus_or_load_job_fetches_absent_job_and_expands_it() {
                 node_id: "node-1".into(),
                 name: "Offpage Job".into(),
                 provider_id: "prov-a".into(),
+                origin: None,
                 durable_revision: Some(3),
                 progress: JobProgressView {
                     state: ObservedJobState::Succeeded,
@@ -8241,6 +8245,7 @@ fn activity_queued_pending_resume_reattaches_live_observation() {
     let load_jobs = store.send(ActivityIntent::LoadJobs {
         status_filter: None,
         provider_filter: None,
+        origin_filter: None,
         reset: true,
     });
     let load_jobs_tid = match &load_jobs.step.effects[0] {
@@ -8257,6 +8262,7 @@ fn activity_queued_pending_resume_reattaches_live_observation() {
                 provider_id: "provider-a".into(),
                 namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
                 name: "Queued Resume".into(),
+                origin: None,
                 durable_revision: Some(4),
                 progress: JobProgressView {
                     state: ObservedJobState::Paused,
@@ -8330,6 +8336,7 @@ fn activity_queued_pending_resume_reattaches_live_observation() {
                 provider_id: "provider-a".into(),
                 namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
                 name: "Queued Resume".into(),
+                origin: None,
                 durable_revision: Some(5),
                 progress: JobProgressView {
                     state: ObservedJobState::Pending,
@@ -9508,6 +9515,7 @@ fn activity_active_run_inactive_unobserved_stays_visible_and_respects_server_can
     let load = store.send(ActivityIntent::LoadJobs {
         status_filter: None,
         provider_filter: None,
+        origin_filter: None,
         reset: true,
     });
     let load_tid = match &load.step.effects[0] {
@@ -9524,6 +9532,7 @@ fn activity_active_run_inactive_unobserved_stays_visible_and_respects_server_can
                 node_id: "node-1".into(),
                 name: "Non-restartable Source".into(),
                 provider_id: "provider-a".into(),
+                origin: None,
                 durable_revision: Some(1),
                 progress: JobProgressView {
                     observation_status: ObservationLifecycleStatus::Live,
@@ -10102,5 +10111,162 @@ fn view_session_exit_search_never_resurrects_completed_column_pending_tasks() {
             }
         )),
         "ColumnRequestPage after exiting search MUST dispatch cleanly without wedged pending_task"
+    );
+}
+
+#[test]
+fn activity_preserves_readable_name_and_reapplies_filters_on_live_updates() {
+    let mut store = Store::new(ActivitySession::new("node-1", "ws-1"));
+    let _ = store.send(ActivityIntent::SetManagementCapabilities {
+        can_control_jobs: true,
+    });
+
+    // 1. Load running capture job under status_filter = Some("running").
+    let load = store.send(ActivityIntent::LoadJobs {
+        status_filter: Some("running".into()),
+        provider_filter: None,
+        origin_filter: None,
+        reset: true,
+    });
+    let list_tid = load
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ActivityWork::ListJobs { .. },
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("expected ListJobs work");
+    let running_cap = JobRowState {
+        run_command_id: "cmd-cap-1".into(),
+        namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
+        workspace_id: "ws-1".into(),
+        node_id: "node-1".into(),
+        name: "Captured Gallery Vol. 1".into(),
+        provider_id: "trove.browser".into(),
+        origin: Some("capture".into()),
+        durable_revision: Some(1),
+        progress: JobProgressView {
+            state: ObservedJobState::Running,
+            ..Default::default()
+        },
+        expanded: false,
+        targets: BTreeMap::new(),
+        next_target_cursor: None,
+        has_more_targets: false,
+        supports_pause: true,
+        supports_resume: false,
+        supports_cancel: true,
+        supports_retry: false,
+        server_can_pause: Some(true),
+        server_can_resume: Some(false),
+        error_id: None,
+    };
+    let loaded = store.receive(
+        list_tid,
+        ActivityReply::JobsLoaded {
+            jobs: vec![running_cap.clone()],
+            next_cursor: None,
+            append: false,
+        },
+    );
+    assert_eq!(loaded.view.jobs.len(), 1);
+    assert_eq!(loaded.view.jobs[0].name, "Captured Gallery Vol. 1");
+
+    // 2. Cancelling returns a receipt with fallback name -> job leaves "running" filter, AND
+    //    clearing filters proves the readable title & origin were preserved!
+    let cancel_out = store.send(ActivityIntent::CancelJob {
+        run_command_id: "cmd-cap-1".into(),
+    });
+    let cancel_tid = cancel_out
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ActivityWork::CancelJob { .. },
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("expected CancelJob work");
+    let mut fallback_cancelled = running_cap.clone();
+    fallback_cancelled.name = "trove.browser (cmd-cap-1)".into();
+    fallback_cancelled.origin = None;
+    fallback_cancelled.progress.state = ObservedJobState::Cancelled;
+    let after_cancel = store.receive(
+        cancel_tid,
+        ActivityReply::JobControlApplied {
+            job: Box::new(fallback_cancelled),
+        },
+    );
+    assert!(
+        after_cancel.view.jobs.is_empty(),
+        "cancelled job must be excluded from active 'running' filter view"
+    );
+
+    // Clear filters -> cached row is visible again with its readable title & origin preserved!
+    let unfiltered = store.send(ActivityIntent::LoadJobs {
+        status_filter: None,
+        provider_filter: None,
+        origin_filter: None,
+        reset: true,
+    });
+    assert_eq!(unfiltered.view.jobs.len(), 1);
+    assert_eq!(unfiltered.view.jobs[0].name, "Captured Gallery Vol. 1");
+    assert_eq!(unfiltered.view.jobs[0].origin.as_deref(), Some("capture"));
+
+    // 3. Under origin_filter = Some("capture"), DurableJobLoaded for a subscription must NOT leak
+    //    into the filtered view.
+    let cap_load = store.send(ActivityIntent::LoadJobs {
+        status_filter: None,
+        provider_filter: None,
+        origin_filter: Some("capture".into()),
+        reset: true,
+    });
+    let focus_out = store.send(ActivityIntent::FocusOrLoadJob {
+        run_command_id: "cmd-sub-99".into(),
+    });
+    let read_tid = focus_out
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ActivityWork::ReadDurableJobState { .. },
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("expected ReadDurableJobState");
+    let mut sub_row = running_cap;
+    sub_row.run_command_id = "cmd-sub-99".into();
+    sub_row.name = "Creator Alpha Studio".into();
+    sub_row.provider_id = "trove.alpha".into();
+    sub_row.origin = Some("subscription".into());
+    sub_row.progress.state = ObservedJobState::Succeeded;
+    let after_sub_loaded = store.receive(
+        read_tid,
+        ActivityReply::DurableJobLoaded {
+            key: JobObservationKey {
+                node_id: "node-1".into(),
+                workspace_id: "ws-1".into(),
+                namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
+                run_command_id: "cmd-sub-99".into(),
+            },
+            job: Box::new(sub_row),
+        },
+    );
+    let _ = cap_load;
+    assert!(
+        after_sub_loaded
+            .view
+            .jobs
+            .iter()
+            .all(|j| j.run_command_id != "cmd-sub-99"),
+        "subscription row loaded via DurableJobLoaded must not leak into capture-filtered view"
     );
 }

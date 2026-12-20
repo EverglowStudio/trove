@@ -1256,17 +1256,31 @@ fn wire_job_to_row(node_id: &str, job: Job) -> JobRowState {
     };
     progress.clamp_display_percent();
 
+    let display_name = job
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if job.provider_id.is_empty() {
+                job.command_id.clone()
+            } else {
+                format!("{} ({})", job.provider_id, job.command_id)
+            }
+        });
+    let origin = job
+        .origin
+        .filter(|o| matches!(o.as_str(), "capture" | "subscription" | "source"));
+
     JobRowState {
-        name: if job.provider_id.is_empty() {
-            job.command_id.clone()
-        } else {
-            format!("{} ({})", job.provider_id, job.command_id)
-        },
+        name: display_name,
         run_command_id: job.command_id,
         namespace: "trove".into(),
         workspace_id: job.workspace_id,
         node_id: node_id.to_owned(),
         provider_id: job.provider_id,
+        origin,
         durable_revision: job.revision,
         progress,
         expanded: false,
@@ -2414,6 +2428,7 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                             workspace_id,
                             status_filter,
                             provider_filter,
+                            origin_filter,
                             after,
                             limit,
                             ..
@@ -2426,6 +2441,8 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                                     state: status_filter,
                                     provider_id: provider_filter,
                                     workspace_id: Some(workspace_id),
+                                    newest_first: true,
+                                    origin: origin_filter,
                                     ..Default::default()
                                 })
                                 .await
@@ -3586,6 +3603,7 @@ mod tests {
             .dispatch_activity(ActivityIntent::LoadJobs {
                 status_filter: None,
                 provider_filter: None,
+                origin_filter: None,
                 reset: false,
             })
             .await
@@ -6643,6 +6661,7 @@ mod tests {
             .dispatch_activity(ActivityIntent::LoadJobs {
                 status_filter: None,
                 provider_filter: None,
+                origin_filter: None,
                 reset: true,
             })
             .await

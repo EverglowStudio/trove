@@ -2465,6 +2465,7 @@ async fn exercise_rolling_lifecycle_body_conflict_fencing(url: &str) {
         capture_replay: None,
         replaced_by_command_id: None,
         replaces_command_id: None,
+        browser_capture: false,
         request: fix.req.clone(),
     };
     let submit_for_digest = Submit {

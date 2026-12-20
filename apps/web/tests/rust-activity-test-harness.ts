@@ -207,7 +207,7 @@ function validateActivityIntentStrict(intent: Record<string, unknown>): void {
     case "load_jobs":
       assertAllowedKeys(
         intent,
-        new Set(["kind", "status_filter", "provider_filter", "reset"]),
+        new Set(["kind", "status_filter", "provider_filter", "origin_filter", "reset"]),
         "ActivityIntent::LoadJobs",
       );
       return;
@@ -514,6 +514,9 @@ export function createTestRustActivitySession(
   let hasMore = false;
   let lastError: UiError | null = null;
   let viewThisBatch: ViewThisBatchState | null = null;
+  let statusFilter: string | null = null;
+  let providerFilter: string | null = null;
+  let originFilter: string | null = null;
 
   let revision = 1;
   let nextTaskId = 1;
@@ -613,6 +616,9 @@ export function createTestRustActivitySession(
       jobs: list,
       ...(nextCursor !== null ? { next_cursor: nextCursor } : {}),
       has_more: hasMore,
+      ...(statusFilter !== null ? { status_filter: statusFilter } : {}),
+      ...(providerFilter !== null ? { provider_filter: providerFilter } : {}),
+      ...(originFilter !== null ? { origin_filter: originFilter } : {}),
       badge: { active_count: activeCount, has_error: hasError },
       active_observation_counts: obsCounts,
       ...(viewThisBatch !== null ? { view_this_batch: viewThisBatch } : {}),
@@ -1028,6 +1034,9 @@ export function createTestRustActivitySession(
         break;
       case "load_jobs": {
         const reset = Boolean(intent.reset);
+        statusFilter = (intent.status_filter as string | null) ?? null;
+        providerFilter = (intent.provider_filter as string | null) ?? null;
+        originFilter = (intent.origin_filter as string | null) ?? null;
         const after = reset ? "" : (nextCursor ?? "");
         if (reset) nextCursor = null;
         loading = true;
@@ -1036,8 +1045,9 @@ export function createTestRustActivitySession(
           kind: "list_jobs",
           node_id: nodeId,
           workspace_id: workspaceId,
-          status_filter: (intent.status_filter as string | null) ?? null,
-          provider_filter: (intent.provider_filter as string | null) ?? null,
+          status_filter: statusFilter,
+          provider_filter: providerFilter,
+          origin_filter: originFilter,
           after,
           limit: 64,
         });

@@ -290,6 +290,23 @@ function ExtensionBatchSummaryCard({
  * (`node_id`, `workspace_id`, `namespace`, `run_command_id`) on every control callback
  * and explicitly capability-gates `View batch` against `capabilities.job_results`.
  */
+type ExtensionActivityFilter = "all" | "active" | "capture" | "subscription" | "failed";
+
+function isActiveJobRow(job: JobRowState): boolean {
+  const s = job.progress.state;
+  return s === "running" || s === "pending" || s === "draining" || s === "paused";
+}
+
+function matchesExtensionActivityFilter(
+  job: JobRowState,
+  filter: ExtensionActivityFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "active") return isActiveJobRow(job);
+  if (filter === "failed") return job.progress.state === "failed";
+  return job.origin === filter;
+}
+
 function ExtensionJobsActivityPanel({
   bridge,
   compact = true,
@@ -302,6 +319,7 @@ function ExtensionJobsActivityPanel({
   const snapshot = useSnapshotStore(bridge.stores.activity);
   const connection = useSnapshotStore(bridge.stores.connection);
   const meta = useSnapshotStore(bridge.stores.meta);
+  const [filter, setFilter] = useState<ExtensionActivityFilter>("all");
 
   const canControlJobs = meta.capabilities.canControlJobs;
   const controlDisabledReason = meta.capabilities.controlDisabledReason;
@@ -317,6 +335,24 @@ function ExtensionJobsActivityPanel({
     connection !== undefined &&
     connection.phase !== "connected" &&
     connection.phase !== "connecting";
+
+  const filterCounts = {
+    all: snapshot.jobs.length,
+    active: snapshot.jobs.filter(isActiveJobRow).length,
+    capture: snapshot.jobs.filter((job: JobRowState) => job.origin === "capture").length,
+    subscription: snapshot.jobs.filter((job: JobRowState) => job.origin === "subscription").length,
+    failed: snapshot.jobs.filter((job: JobRowState) => job.progress.state === "failed").length,
+  };
+  const visibleJobs = snapshot.jobs.filter((job: JobRowState) =>
+    matchesExtensionActivityFilter(job, filter),
+  );
+  const filterOptions: readonly { readonly id: ExtensionActivityFilter; readonly label: string }[] = [
+    { id: "all", label: "All" },
+    { id: "active", label: "Active" },
+    { id: "capture", label: "Captures" },
+    { id: "subscription", label: "Subscriptions" },
+    { id: "failed", label: "Failed" },
+  ];
 
   return (
     <section
@@ -392,15 +428,53 @@ function ExtensionJobsActivityPanel({
         />
       )}
 
+      {snapshot.jobs.length > 0 && (
+        <div
+          className="trove-toolbar-group"
+          role="toolbar"
+          aria-label="Filter extension jobs"
+          data-testid="ext-activity-filter-bar"
+        >
+          {filterOptions.map((option) => {
+            const selected = filter === option.id;
+            const count = filterCounts[option.id];
+            return (
+              <button
+                key={option.id}
+                type="button"
+                className={selected ? "trove-btn trove-btn-primary" : "trove-btn trove-btn-quiet"}
+                aria-pressed={selected}
+                data-testid={`ext-activity-filter-${option.id}`}
+                onClick={() => setFilter(option.id)}
+              >
+                {option.label} ({count})
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {snapshot.jobs.length === 0 ? (
         <EmptyState
           kind="empty"
           title="No jobs yet"
           description="Import jobs and subscription runs for this workspace appear here."
         />
+      ) : visibleJobs.length === 0 ? (
+        <div className="trove-empty-state" data-testid="ext-activity-filter-empty">
+          <p>No jobs match this filter.</p>
+          <button
+            type="button"
+            className="trove-btn"
+            data-testid="ext-activity-filter-reset"
+            onClick={() => setFilter("all")}
+          >
+            Show all jobs
+          </button>
+        </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-          {snapshot.jobs.map((job: JobRowState) => {
+          {visibleJobs.map((job: JobRowState) => {
             const identity = jobIdentityPayload(job);
             const rowKey = formatJobIdentityKey(identity);
             const baseSnap = jobRowToProgressSnapshot(job, canControlJobs, controlDisabledReason);

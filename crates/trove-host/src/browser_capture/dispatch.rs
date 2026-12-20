@@ -429,6 +429,7 @@ impl Dispatch<'_> {
                     source_id: source.id,
                     artifact: item.artifact,
                     max_file_bytes: self.destination.max_file_bytes,
+                    browser_capture: true,
                     ..Default::default()
                 })
                 .await

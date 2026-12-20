@@ -3407,4 +3407,92 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
       await client.close();
     }
   });
+
+  it("preserves status_filter, provider_filter, and origin_filter across Refresh and Load more", async () => {
+    const listRequests: Array<Record<string, unknown>> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = url.split("/").pop() ?? "";
+      const body = decodeConnectRequestJson(init?.body);
+
+      if (method === "ListJobs") {
+        listRequests.push(body);
+        return new Response(
+          JSON.stringify({
+            jobs: [
+              {
+                commandId: listRequests.length === 1 ? "job-cap-2" : "job-cap-1",
+                sourceId: "src-cap",
+                workspaceId: "ws-filter-roundtrip",
+                providerId: "trove.browser",
+                title: "Captured Gallery Vol. 1",
+                origin: "capture",
+                state: "completed",
+                attempt: 1,
+                revision: 1,
+              },
+            ],
+            next: listRequests.length <= 2 ? "job-cap-2" : "",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+
+    const mockBindings = createMockWasmBindings();
+    const backend = createWasmWorkerBackend(mockBindings.bindingsBridge, {
+      fetchImpl,
+      activityStalenessCheckIntervalMs: 0,
+    });
+    const { transport } = createInMemoryWorkerTransport(backend);
+    const client = new TroveUiWorkerClient(transport);
+
+    try {
+      await client.connectHttpsRemote({
+        workspaceId: "ws-filter-roundtrip",
+        url: "https://nas.example.test",
+        token: "tok",
+        managementToken: "mgmt-tok",
+        writable: true,
+        managementAuthorized: true,
+      });
+      await flushMicrotasks(20);
+
+      await client.dispatchActivity({
+        kind: "load_jobs",
+        status_filter: "failed",
+        provider_filter: "trove.browser",
+        origin_filter: "capture",
+        reset: true,
+      });
+      await flushMicrotasks(20);
+
+      const snap = client.activityStore.getSnapshot();
+      expect(snap.status_filter).toBe("failed");
+      expect(snap.provider_filter).toBe("trove.browser");
+      expect(snap.origin_filter).toBe("capture");
+      expect(snap.has_more).toBe(true);
+
+      // Load more using the snapshot's preserved filters must keep the same server filters & cursor.
+      await client.dispatchActivity({
+        kind: "load_jobs",
+        status_filter: snap.status_filter ?? null,
+        provider_filter: snap.provider_filter ?? null,
+        origin_filter: snap.origin_filter ?? null,
+        reset: false,
+      });
+      await flushMicrotasks(20);
+
+      const loadMoreReq = listRequests[listRequests.length - 1]!;
+      expect(loadMoreReq.newestFirst).toBe(true);
+      expect(loadMoreReq.state).toBe("failed");
+      expect(loadMoreReq.providerId).toBe("trove.browser");
+      expect(loadMoreReq.origin).toBe("capture");
+      expect(loadMoreReq.after).toBe("job-cap-2");
+    } finally {
+      await client.close();
+    }
+  });
 });

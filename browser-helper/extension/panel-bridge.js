@@ -1589,6 +1589,11 @@ export function projectBridgeJobToJobRowState(
     ? rawProgress.phase
     : (typeof rawJob.phase === "string" && rawJob.phase ? rawJob.phase : state);
 
+  const rawOrigin = typeof rawJob.origin === "string" ? rawJob.origin : null;
+  const origin = (rawOrigin === "capture" || rawOrigin === "subscription" || rawOrigin === "source")
+    ? rawOrigin
+    : (previousRow && typeof previousRow.origin === "string" ? previousRow.origin : null);
+
   const resultRow = Object.freeze({
     run_command_id: runCommandId,
     namespace: typeof rawJob.namespace === "string" && rawJob.namespace ? rawJob.namespace : "import",
@@ -1600,6 +1605,7 @@ export function projectBridgeJobToJobRowState(
     provider_id: typeof rawJob.provider_id === "string" && rawJob.provider_id
       ? rawJob.provider_id
       : (typeof rawJob.provider === "string" && rawJob.provider ? rawJob.provider : "trove.browser"),
+    ...(origin ? { origin } : {}),
     durable_revision: Number.isSafeInteger(rawJob.durable_revision) ? rawJob.durable_revision : null,
     progress: Object.freeze({
       watermark,
@@ -2233,8 +2239,11 @@ export function projectBridgeStateToActivitySnapshot(
         }) ?? (prevRow && isTerminalState(prevRow.progress?.state) ? prevRow : null);
 
         if (cachedTerminal) {
-          recordTerminalJobInCache(terminalJobCache, cachedTerminal);
-          projectedJobs.push(cachedTerminal);
+          const taggedTerminal = cachedTerminal.origin === "capture"
+            ? cachedTerminal
+            : Object.freeze({ ...cachedTerminal, origin: "capture" });
+          recordTerminalJobInCache(terminalJobCache, taggedTerminal);
+          projectedJobs.push(taggedTerminal);
           continue;
         }
 
@@ -2249,6 +2258,7 @@ export function projectBridgeStateToActivitySnapshot(
             namespace: batchNamespace,
             provider: "trove.browser",
             title: `Browser import · #${(command.ordinals ?? []).join(",") || "1"}`,
+            origin: "capture",
             state: stateTag,
             phase: stateTag === "pending" ? "queued" : stateTag,
             waiting_reason: disconnected ? "disconnected" : (stateTag === "pending" ? "queued" : "none"),

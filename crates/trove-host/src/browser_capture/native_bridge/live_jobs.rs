@@ -11,11 +11,29 @@ use native::{
 };
 
 const JOBS_PER_NODE: usize = 32;
+const CAPTURE_HISTORY_RESERVE: usize = 16;
+const MAX_CAPTURE_SCAN_PAGES: usize = 8;
 const JS_MAX_SAFE_INT: u64 = (1u64 << 53) - 1;
 
-// Unfiltered pages are oldest first. Query active states independently so a
-// full history page cannot hide a new admission. Deduplicate within this node.
-pub(super) async fn snapshot_jobs<F, Fut>(list: F) -> Vec<Job>
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SnapshotJobPriority {
+    Active = 0,
+    ReservedCapture = 1,
+    History = 2,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SnapshotJob {
+    pub(super) priority: SnapshotJobPriority,
+    pub(super) job: Job,
+}
+
+// Query active jobs newest-first (merging both `pending` and `running` before truncation),
+// reserve bounded slots for recent browser captures (following continuation cursors when a
+// bounded scan window contains non-capture jobs), then fill remaining slots with newest-first
+// history. Preserve retention priority so reserved captures survive downstream truncation and
+// byte-budget trimming.
+pub(super) async fn snapshot_jobs<F, Fut>(list: F) -> Vec<SnapshotJob>
 where
     F: Fn(JobPage) -> Fut,
     Fut: Future<Output = Option<api::Jobs>>,
@@ -23,32 +41,93 @@ where
     let active = |state: &str| JobPage {
         state: Some(state.into()),
         limit: JOBS_PER_NODE as u32,
+        newest_first: true,
         ..Default::default()
     };
     let (pending, running) = tokio::join!(list(active("pending")), list(active("running")));
+    let mut active_by_id: HashMap<String, Job> = HashMap::new();
+    // Insert pending first, then running so running wins if a command advanced between queries.
+    for job in pending.into_iter().flat_map(|page| page.jobs) {
+        if matches!(job.state.as_str(), "pending" | "running") {
+            active_by_id.insert(job.command_id.clone(), job);
+        }
+    }
+    for job in running.into_iter().flat_map(|page| page.jobs) {
+        if matches!(job.state.as_str(), "pending" | "running") {
+            active_by_id.insert(job.command_id.clone(), job);
+        }
+    }
+    let mut active_jobs: Vec<Job> = active_by_id.into_values().collect();
+    active_jobs.sort_by(|a, b| b.command_id.cmp(&a.command_id));
+    active_jobs.truncate(JOBS_PER_NODE);
+
     let mut seen = HashSet::new();
     let mut jobs = Vec::with_capacity(JOBS_PER_NODE);
-    // Prefer running if a command advanced between the two queries.
-    for page in [running, pending].into_iter().flatten() {
-        for job in page.jobs {
-            if matches!(job.state.as_str(), "pending" | "running")
-                && seen.insert(job.command_id.clone())
-            {
-                jobs.push(job);
-                if jobs.len() == JOBS_PER_NODE {
-                    return jobs;
+    for job in active_jobs {
+        seen.insert(job.command_id.clone());
+        jobs.push(SnapshotJob {
+            priority: SnapshotJobPriority::Active,
+            job,
+        });
+    }
+    if jobs.len() == JOBS_PER_NODE {
+        return jobs;
+    }
+
+    let capture_limit = CAPTURE_HISTORY_RESERVE.min(JOBS_PER_NODE - jobs.len());
+    if capture_limit > 0 {
+        let mut collected_captures = 0usize;
+        let mut capture_after = String::new();
+        for _ in 0..MAX_CAPTURE_SCAN_PAGES {
+            let remaining = capture_limit.saturating_sub(collected_captures);
+            if remaining == 0 {
+                break;
+            }
+            let Some(captures) = list(JobPage {
+                after: capture_after.clone(),
+                limit: remaining as u32,
+                newest_first: true,
+                origin: Some("capture".into()),
+                ..Default::default()
+            })
+            .await
+            else {
+                break;
+            };
+            for job in captures.jobs {
+                if seen.insert(job.command_id.clone()) {
+                    jobs.push(SnapshotJob {
+                        priority: SnapshotJobPriority::ReservedCapture,
+                        job,
+                    });
+                    collected_captures += 1;
+                    if jobs.len() == JOBS_PER_NODE || collected_captures >= capture_limit {
+                        break;
+                    }
                 }
             }
+            if jobs.len() == JOBS_PER_NODE
+                || collected_captures >= capture_limit
+                || captures.next.is_empty()
+                || (!capture_after.is_empty() && captures.next >= capture_after)
+            {
+                break;
+            }
+            capture_after = captures.next;
+        }
+        if jobs.len() == JOBS_PER_NODE {
+            return jobs;
         }
     }
 
-    // A history page can overlap active rows. One extra full page covers
-    // all such overlaps without scanning the full history on every poll.
+    // A newest-first history page can overlap active or reserved capture rows.
+    // One extra full page covers overlaps without scanning the full history on every poll.
     let mut after = String::new();
     for limit in [JOBS_PER_NODE - jobs.len(), JOBS_PER_NODE] {
         let Some(page) = list(JobPage {
-            after,
+            after: after.clone(),
             limit: limit as u32,
+            newest_first: true,
             ..Default::default()
         })
         .await
@@ -57,18 +136,94 @@ where
         };
         for job in page.jobs {
             if seen.insert(job.command_id.clone()) {
-                jobs.push(job);
+                jobs.push(SnapshotJob {
+                    priority: SnapshotJobPriority::History,
+                    job,
+                });
                 if jobs.len() == JOBS_PER_NODE {
                     return jobs;
                 }
             }
         }
-        if page.next.is_empty() {
+        if page.next.is_empty() || (!after.is_empty() && page.next >= after) {
             break;
         }
         after = page.next;
     }
     jobs
+}
+
+pub(super) fn sort_bridge_jobs_for_display(jobs: &mut [BridgeJobStatus]) {
+    jobs.sort_by(|a, b| {
+        let a_inactive = !matches!(a.state, BridgeJobState::Running | BridgeJobState::Pending);
+        let b_inactive = !matches!(b.state, BridgeJobState::Running | BridgeJobState::Pending);
+        a_inactive
+            .cmp(&b_inactive)
+            .then_with(|| b.command_id.cmp(&a.command_id))
+    });
+}
+
+fn looks_like_sensitive_job_title(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.contains("%3a%2f%2f")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("ftp:")
+        || lower.starts_with("file:")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+    {
+        return true;
+    }
+    if (lower.contains('?') || lower.contains('&')) && lower.contains('=') {
+        return true;
+    }
+    if (lower.contains("%3f") || lower.contains("%26")) && lower.contains("%3d") {
+        return true;
+    }
+    for marker in [
+        "authorization:",
+        "bearer ",
+        "basic ",
+        "cookie:",
+        "set-cookie:",
+        "x-api-key:",
+        "x-trove-management:",
+        "sig=",
+        "token=",
+        "auth=",
+        "cookie=",
+        "password=",
+        "secret=",
+        "apikey=",
+        "api_key=",
+        "access_key=",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sanitize_bridge_job_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || looks_like_sensitive_job_title(trimmed)
+        || trove_core::library::catalog::facts::validate_replay_public_text(trimmed, "job title")
+            .is_err()
+    {
+        return None;
+    }
+    let clean = sanitize_text(trimmed, 256)?;
+    if looks_like_sensitive_job_title(&clean)
+        || trove_core::library::catalog::facts::validate_replay_public_text(&clean, "job title")
+            .is_err()
+    {
+        return None;
+    }
+    Some(clean)
 }
 
 #[derive(Default)]
@@ -264,12 +419,12 @@ pub(super) fn fit_jobs_to_budget(
 impl BridgeRuntime {
     pub(super) async fn project_jobs_with_budget(
         &self,
-        jobs: Vec<(String, Job)>,
+        jobs: Vec<(String, SnapshotJob)>,
         byte_budget: usize,
     ) -> Vec<BridgeJobStatus> {
         let observed: Vec<ProjectedJobEntry> =
-            stream::iter(jobs.into_iter().map(|(node, job)| async move {
-                self.observe_job_entry(&node, &job, false).await
+            stream::iter(jobs.into_iter().map(|(node, item)| async move {
+                self.observe_job_entry(&node, &item.job, false).await
             }))
             .buffered(8)
             .collect()
@@ -402,14 +557,16 @@ impl BridgeRuntime {
             return None;
         };
         let name = source.entry_name.trim();
-        (source.id == job.source_id
-            && source.provider == job.provider_id
-            && source.workspace_id == workspace
-            && !name.is_empty()
-            && name.len() <= 240
-            && !name.contains(['/', '\\', ':', '?', '#', '='])
-            && !name.contains(char::is_control))
-        .then(|| name.to_owned())
+        if source.id != job.source_id
+            || source.provider != job.provider_id
+            || source.workspace_id != workspace
+            || name.len() > 240
+            || name.contains(['/', '\\', ':', '?', '#', '='])
+            || name.contains(char::is_control)
+        {
+            return None;
+        }
+        sanitize_bridge_job_title(name)
     }
 
     pub(super) async fn get_job(&self, node: &str, command_id: &str) -> BridgeResult {
@@ -460,13 +617,23 @@ impl BridgeRuntime {
         };
         match job {
             Some(job) if job.command_id == command_id => {
-                let (mut entry, title) = tokio::join!(
-                    self.observe_job_entry(node, &job, true),
-                    self.job_title(node, &job)
-                );
-                if let Some(title) = title {
-                    entry.status.title = title;
-                }
+                let has_safe_title = job
+                    .title
+                    .as_deref()
+                    .and_then(sanitize_bridge_job_title)
+                    .is_some();
+                let entry = if has_safe_title {
+                    self.observe_job_entry(node, &job, true).await
+                } else {
+                    let (mut entry, title) = tokio::join!(
+                        self.observe_job_entry(node, &job, true),
+                        self.job_title(node, &job)
+                    );
+                    if let Some(title) = title {
+                        entry.status.title = title;
+                    }
+                    entry
+                };
                 BridgeResult::JobUpdated {
                     job: fit_single_job_to_budget(
                         entry,
@@ -1352,11 +1519,23 @@ pub(super) fn project_job_entry(
         .map(|p| p.targets_done)
         .or_else(|| (job.published_files > 0 || done).then_some(job.published_files));
 
+    let title = job
+        .title
+        .as_deref()
+        .and_then(sanitize_bridge_job_title)
+        .unwrap_or_else(|| job.command_id.clone());
+    let origin = job
+        .origin
+        .as_deref()
+        .filter(|value| matches!(*value, "capture" | "subscription" | "source"))
+        .map(str::to_owned);
+
     let status = BridgeJobStatus {
         command_id: job.command_id.clone(),
         node_id: node_id.to_owned(),
         provider,
-        title: job.command_id.clone(),
+        title,
+        origin,
         state,
         phase: phase.into(),
         percent,
@@ -1507,6 +1686,7 @@ mod tests {
                     source_id: source.id.clone(),
                     artifact: "fixture-v1".into(),
                     max_file_bytes: 4096,
+                    browser_capture: true,
                     ..Default::default()
                 })
                 .await
@@ -1533,23 +1713,29 @@ mod tests {
             .cancel(&ids[JOBS_PER_NODE])
             .await
             .unwrap();
-        let last = &ids[JOBS_PER_NODE];
+        let newest = &ids[JOBS_PER_NODE];
+        let oldest = &ids[0];
+        let after_cancel = runtime.collect_snapshot().await;
+        assert_eq!(after_cancel.jobs.len(), JOBS_PER_NODE);
+        assert_eq!(&after_cancel.jobs[0].command_id, newest);
+        assert_eq!(after_cancel.jobs[0].title, "sample");
+        assert_eq!(after_cancel.jobs[0].origin.as_deref(), Some("capture"));
         assert!(
-            !runtime
-                .collect_snapshot()
-                .await
+            !after_cancel
                 .jobs
                 .iter()
-                .any(|job| &job.command_id == last)
+                .any(|job| &job.command_id == oldest)
         );
-        let BridgeResult::JobUpdated { job } = runtime.get_job(&runtime.local_node_id, last).await
+        let BridgeResult::JobUpdated { job } =
+            runtime.get_job(&runtime.local_node_id, oldest).await
         else {
-            panic!("missing capture outside the history page");
+            panic!("missing oldest capture outside newest-first history page");
         };
         assert_eq!(job.title, "sample");
+        assert_eq!(job.origin.as_deref(), Some("capture"));
         assert_eq!(job.state, BridgeJobState::Cancelled);
-        assert_eq!(&job.command_id, last);
-        let mut original = runtime.management.job(last).await.unwrap();
+        assert_eq!(&job.command_id, oldest);
+        let mut original = runtime.management.job(oldest).await.unwrap();
         original.provider_id = "other".into();
         assert_eq!(
             runtime.job_title(&runtime.local_node_id, &original).await,
@@ -1576,19 +1762,30 @@ mod tests {
     #[tokio::test]
     async fn transition_and_history_overlap_preserve_one_slot_per_command() {
         let jobs = snapshot_jobs(|page| {
-            let (jobs, next) = match page.state.as_deref() {
-                Some("running") => (vec![row(0, "running")], ""),
-                Some("pending") => (vec![row(0, "pending"), row(1, "pending")], ""),
-                None if page.after.is_empty() => {
+            assert!(
+                page.newest_first,
+                "snapshot_jobs must request newest_first pages"
+            );
+            let (jobs, next) = match (page.state.as_deref(), page.origin.as_deref()) {
+                (Some("running"), _) => (vec![row(99, "running")], ""),
+                (Some("pending"), _) => (vec![row(99, "pending"), row(98, "pending")], ""),
+                (None, Some("capture")) => (vec![row(97, "completed")], ""),
+                (None, None) if page.after.is_empty() => {
                     let rows = (0..page.limit as usize)
-                        .map(|id| row(id, "completed"))
+                        .map(|i| row(99 - i, "completed"))
                         .collect();
-                    (rows, "cmd-029")
+                    (rows, "cmd-071")
                 }
-                None if page.after == "cmd-029" => {
-                    (vec![row(30, "completed"), row(31, "completed")], "")
-                }
-                _ => panic!("unexpected job page"),
+                (None, None) if page.after == "cmd-071" => (
+                    vec![
+                        row(70, "completed"),
+                        row(69, "completed"),
+                        row(68, "completed"),
+                        row(67, "completed"),
+                    ],
+                    "",
+                ),
+                _ => panic!("unexpected job page: {page:?}"),
             };
             std::future::ready(Some(api::Jobs {
                 jobs,
@@ -1597,16 +1794,198 @@ mod tests {
             }))
         })
         .await;
-        assert_eq!(jobs[0].state, "running");
-        assert_eq!(jobs[1].state, "pending");
+        assert_eq!(jobs[0].job.command_id, "cmd-099");
+        assert_eq!(jobs[0].job.state, "running");
+        assert_eq!(jobs[0].priority, SnapshotJobPriority::Active);
+        assert_eq!(jobs[1].job.command_id, "cmd-098");
+        assert_eq!(jobs[1].job.state, "pending");
+        assert_eq!(jobs[1].priority, SnapshotJobPriority::Active);
+        assert_eq!(jobs[2].job.command_id, "cmd-097");
+        assert_eq!(jobs[2].priority, SnapshotJobPriority::ReservedCapture);
         assert_eq!(
             jobs.iter()
-                .map(|j| &j.command_id)
+                .map(|j| &j.job.command_id)
                 .collect::<HashSet<_>>()
                 .len(),
             JOBS_PER_NODE
         );
         assert_eq!(jobs.len(), JOBS_PER_NODE);
+    }
+
+    #[tokio::test]
+    async fn capture_history_reserve_protects_recent_captures_behind_many_subscriptions() {
+        let mut capture_row = row(10, "completed");
+        capture_row.origin = Some("capture".into());
+        capture_row.title = Some("Captured Gallery".into());
+        let jobs = snapshot_jobs(|page| {
+            assert!(page.newest_first);
+            let (jobs, next) = match (page.state.as_deref(), page.origin.as_deref()) {
+                (Some("running" | "pending"), _) => (Vec::new(), ""),
+                (None, Some("capture")) => (vec![capture_row.clone()], ""),
+                (None, None) if page.after.is_empty() => {
+                    let rows = (0..page.limit as usize)
+                        .map(|i| {
+                            let mut sub = row(99 - i, "completed");
+                            sub.origin = Some("subscription".into());
+                            sub.title = Some(format!("Sub {i}"));
+                            sub
+                        })
+                        .collect();
+                    (rows, "cmd-060")
+                }
+                _ => (Vec::new(), ""),
+            };
+            std::future::ready(Some(api::Jobs {
+                jobs,
+                next: next.into(),
+                ..Default::default()
+            }))
+        })
+        .await;
+        assert_eq!(jobs.len(), JOBS_PER_NODE);
+        assert_eq!(jobs[0].job.command_id, "cmd-010");
+        assert_eq!(jobs[0].priority, SnapshotJobPriority::ReservedCapture);
+        assert_eq!(jobs[1].job.command_id, "cmd-099");
+        assert_eq!(jobs[1].priority, SnapshotJobPriority::History);
+        assert!(
+            jobs.iter().any(|j| j.job.command_id == "cmd-010"),
+            "reserved capture must remain visible despite 32+ newer subscription runs"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_jobs_sort_newest_first_before_truncation() {
+        let jobs = snapshot_jobs(|page| {
+            let jobs = match (page.state.as_deref(), page.origin.as_deref()) {
+                (Some("running"), _) => (1..=JOBS_PER_NODE)
+                    .rev()
+                    .map(|i| row(i, "running"))
+                    .collect(),
+                (Some("pending"), _) => vec![row(99, "pending")],
+                _ => Vec::new(),
+            };
+            std::future::ready(Some(api::Jobs {
+                jobs,
+                next: String::new(),
+                ..Default::default()
+            }))
+        })
+        .await;
+        assert_eq!(jobs.len(), JOBS_PER_NODE);
+        assert_eq!(jobs[0].job.command_id, "cmd-099");
+        assert_eq!(jobs[0].job.state, "pending");
+        assert_eq!(jobs[1].job.command_id, "cmd-032");
+        assert_eq!(jobs[1].job.state, "running");
+        assert!(
+            !jobs.iter().any(|j| j.job.command_id == "cmd-001"),
+            "oldest running job should be displaced by newer pending job"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_reserve_follows_continuation_cursors_across_empty_scan_pages() {
+        let mut capture_row = row(50, "completed");
+        capture_row.origin = Some("capture".into());
+        capture_row.title = Some("Deep Capture".into());
+        let jobs = snapshot_jobs(|page| {
+            let (jobs, next) = match (page.state.as_deref(), page.origin.as_deref()) {
+                (Some("running" | "pending"), _) => (Vec::new(), ""),
+                (None, Some("capture")) if page.after.is_empty() => (Vec::new(), "cmd-200"),
+                (None, Some("capture")) if page.after == "cmd-200" => (Vec::new(), "cmd-100"),
+                (None, Some("capture")) if page.after == "cmd-100" => {
+                    (vec![capture_row.clone()], "")
+                }
+                (None, None) if page.after.is_empty() => (vec![row(250, "completed")], ""),
+                _ => (Vec::new(), ""),
+            };
+            std::future::ready(Some(api::Jobs {
+                jobs,
+                next: next.into(),
+                ..Default::default()
+            }))
+        })
+        .await;
+        assert!(
+            jobs.iter().any(|j| {
+                j.job.command_id == "cmd-050" && j.priority == SnapshotJobPriority::ReservedCapture
+            }),
+            "snapshot_jobs must follow continuation cursors to find reserved captures"
+        );
+    }
+
+    #[test]
+    fn reserved_capture_survives_tight_budget_trimming_ahead_of_newer_history() {
+        let make_entry = |id: &str, origin: &str, title: &str| {
+            let mut job = Job {
+                command_id: id.into(),
+                provider_id: "trove.alpha".into(),
+                state: "completed".into(),
+                title: Some(title.into()),
+                origin: Some(origin.into()),
+                ..Default::default()
+            };
+            if origin == "capture" {
+                job.provider_id = "trove.browser".into();
+            }
+            project_job_entry("node-1", &job, None, None)
+        };
+        let capture = make_entry("cmd-010", "capture", "Older Reserved Capture");
+        let capture_size = serialized_len(&capture.status);
+        let mut entries = vec![capture];
+        let long_title = "Long Subscription Title ".repeat(8);
+        for i in (69..=99).rev() {
+            entries.push(make_entry(
+                &format!("cmd-{i:03}"),
+                "subscription",
+                &format!("{long_title} #{i}"),
+            ));
+        }
+        // Budget fits only ~4 jobs total; reserved capture MUST survive because entries are in
+        // retention priority order before `fit_jobs_to_budget`.
+        let budget = capture_size * 4;
+        let mut kept = fit_jobs_to_budget(entries, budget);
+        assert!(kept.len() < 10);
+        assert!(
+            kept.iter().any(|j| j.command_id == "cmd-010"),
+            "reserved capture must survive tight budget trimming"
+        );
+        sort_bridge_jobs_for_display(&mut kept);
+        assert!(
+            kept.iter().any(|j| j.command_id == "cmd-010"),
+            "reserved capture remains after chronological display sort"
+        );
+        assert_eq!(kept[0].command_id, "cmd-099");
+    }
+
+    #[test]
+    fn sanitize_bridge_job_title_rejects_credentials_and_percent_encoded_secrets() {
+        for secret in [
+            "Authorization: Bearer SYNTHETIC_SECRET_12345",
+            "Bearer SYNTHETIC_SECRET_12345",
+            "clip%3Fsig%3Dsecret_token",
+            "https:__fixture.example_item?sig=secret_token",
+            "Cookie: session=abc123",
+        ] {
+            assert_eq!(
+                sanitize_bridge_job_title(secret),
+                None,
+                "secret title must be rejected: {secret}"
+            );
+            let job = Job {
+                command_id: "cmd-safe-fallback".into(),
+                provider_id: "trove.browser".into(),
+                state: "completed".into(),
+                title: Some(secret.into()),
+                origin: Some("capture".into()),
+                ..Default::default()
+            };
+            let entry = project_job_entry("node-1", &job, None, None);
+            assert_eq!(entry.status.title, "cmd-safe-fallback");
+        }
+        assert_eq!(
+            sanitize_bridge_job_title("Captured Gallery Vol. 1").as_deref(),
+            Some("Captured Gallery Vol. 1")
+        );
     }
 
     #[test]

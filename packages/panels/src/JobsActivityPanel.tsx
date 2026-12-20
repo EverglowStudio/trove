@@ -118,6 +118,7 @@ export function jobRowToProgressSnapshot(
     id: job.run_command_id,
     name: job.name,
     providerId: job.provider_id,
+    ...(job.origin ? { origin: job.origin } : {}),
     state: job.progress.state,
     phase: job.progress.phase,
     unit: primaryUnit,
@@ -444,6 +445,23 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
     connection.phase !== "connected" &&
     connection.phase !== "connecting";
 
+  const activeStatusFilter = snapshot.status_filter ?? null;
+  const activeProviderFilter = snapshot.provider_filter ?? null;
+  const activeOriginFilter = snapshot.origin_filter ?? null;
+
+  const filterPresets: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly status: string | null;
+    readonly origin: string | null;
+  }[] = [
+    { id: "all", label: "All", status: null, origin: null },
+    { id: "capture", label: "Captures", status: null, origin: "capture" },
+    { id: "subscription", label: "Subscriptions", status: null, origin: "subscription" },
+    { id: "running", label: "Running", status: "running", origin: null },
+    { id: "failed", label: "Failed", status: "failed", origin: null },
+  ];
+
   return (
     <section
       className={className ? `trove-panel ${className}` : "trove-panel"}
@@ -467,8 +485,9 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
           onClick={() =>
             onIntent({
               kind: "load_jobs",
-              status_filter: null,
-              provider_filter: null,
+              status_filter: activeStatusFilter,
+              provider_filter: activeProviderFilter,
+              origin_filter: activeOriginFilter,
               reset: true,
             })
           }
@@ -476,6 +495,38 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
           {snapshot.loading ? "Refreshing…" : "Refresh"}
         </button>
       </header>
+
+      <div
+        className="trove-toolbar-group"
+        role="toolbar"
+        aria-label="Filter jobs"
+        data-testid="activity-filter-bar"
+      >
+        {filterPresets.map((preset) => {
+          const isSelected =
+            activeStatusFilter === preset.status && activeOriginFilter === preset.origin;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              className={isSelected ? "trove-btn trove-btn-primary" : "trove-btn trove-btn-quiet"}
+              aria-pressed={isSelected}
+              data-testid={`activity-filter-${preset.id}`}
+              onClick={() =>
+                onIntent({
+                  kind: "load_jobs",
+                  status_filter: preset.status,
+                  provider_filter: activeProviderFilter,
+                  origin_filter: preset.origin,
+                  reset: true,
+                })
+              }
+            >
+              {preset.label}
+            </button>
+          );
+        })}
+      </div>
 
       {(hasStaleObservation || connectionDisconnected) && (
         <div
@@ -588,8 +639,9 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
           onClick={() =>
             onIntent({
               kind: "load_jobs",
-              status_filter: null,
-              provider_filter: null,
+              status_filter: activeStatusFilter,
+              provider_filter: activeProviderFilter,
+              origin_filter: activeOriginFilter,
               reset: false,
             })
           }

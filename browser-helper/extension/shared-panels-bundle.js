@@ -7507,7 +7507,7 @@ var require_client = /* @__PURE__ */ __commonJSMin(((exports) => {
 	exports.hydrateRoot = m.hydrateRoot;
 }));
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/components/src/store.ts
+//#region .worktrees/trove-jobs-newest-title/packages/components/src/store.ts
 var import_react_dom = require_react_dom();
 var import_client = require_client();
 var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
@@ -7598,7 +7598,7 @@ var require_react_jsx_runtime_production_min = /* @__PURE__ */ __commonJSMin(((e
 	exports.jsxs = q;
 }));
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/components/src/StatusBadge.tsx
+//#region .worktrees/trove-jobs-newest-title/packages/components/src/StatusBadge.tsx
 var import_jsx_runtime = (/* @__PURE__ */ __commonJSMin(((exports, module) => {
 	module.exports = require_react_jsx_runtime_production_min();
 })))();
@@ -7832,7 +7832,7 @@ function EmptyState({ kind, title, description, errorId, action, className }) {
 	});
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/components/src/RatingControl.tsx
+//#region .worktrees/trove-jobs-newest-title/packages/components/src/RatingControl.tsx
 /**
 * Pure display projection for `trove:rating100` honoring A06 semantics:
 * - `null`/`undefined`: missing attribute ("Unrated")
@@ -8001,7 +8001,7 @@ function RatingControl({ rating100, onRate, onClear, locked = false, disabled = 
 	});
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/components/src/ProgressRow.tsx
+//#region .worktrees/trove-jobs-newest-title/packages/components/src/ProgressRow.tsx
 const ETA_BLOCKING_REASONS = /* @__PURE__ */ new Set([
 	"queued",
 	"paused",
@@ -8257,6 +8257,18 @@ function TargetRow({ target, parentStale }) {
 		]
 	});
 }
+function formatOriginLabel(origin) {
+	if (origin === "capture") return "Capture";
+	if (origin === "subscription") return "Subscription";
+	if (origin === "source") return "Import";
+	return null;
+}
+function formatShortProvider(providerId) {
+	if (!providerId) return null;
+	const trimmed = providerId.trim();
+	if (!trimmed || trimmed === "unknown") return null;
+	return trimmed.startsWith("trove.") ? trimmed.slice(6) : trimmed;
+}
 function ProgressRow({ snapshot, expanded, defaultExpanded = false, onToggleExpand, onLoadMoreTargets, onPause, onResume, onCancel, onRetry, onViewBatch, compact = false, className }) {
 	const [internalExpanded, setInternalExpanded] = (0, import_react.useState)(defaultExpanded);
 	const isExpanded = expanded ?? internalExpanded;
@@ -8278,6 +8290,9 @@ function ProgressRow({ snapshot, expanded, defaultExpanded = false, onToggleExpa
 	const caps = snapshot.capabilities;
 	const isIndeterminate = snapshot.totalKind === "unknown" && !TERMINAL_STATES.has(snapshot.state) && snapshot.state !== "unobserved" && snapshot.state !== "paused" && !snapshot.isStale && snapshot.waitingReason !== "disconnected";
 	const targetsRegionId = `trove-targets-${snapshot.id}`;
+	const originLabel = formatOriginLabel(snapshot.origin);
+	const shortProvider = formatShortProvider(snapshot.providerId);
+	const showProviderBadge = shortProvider !== null && !snapshot.name.toLowerCase().startsWith(shortProvider.toLowerCase()) && !(snapshot.providerId && snapshot.name.startsWith(snapshot.providerId));
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("article", {
 		className: className ? `trove-progress-row ${className}` : "trove-progress-row",
 		"data-testid": "progress-row",
@@ -8305,6 +8320,19 @@ function ProgressRow({ snapshot, expanded, defaultExpanded = false, onToggleExpa
 							className: "trove-progress-title",
 							title: snapshot.name,
 							children: snapshot.name
+						}),
+						originLabel && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "trove-badge",
+							"data-testid": "progress-origin-badge",
+							"data-origin": snapshot.origin ?? void 0,
+							"data-tone": "neutral",
+							children: originLabel
+						}),
+						showProviderBadge && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "trove-badge",
+							"data-testid": "progress-provider-badge",
+							"data-tone": "neutral",
+							children: shortProvider
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 							className: "trove-badge",
@@ -8462,7 +8490,7 @@ function ProgressRow({ snapshot, expanded, defaultExpanded = false, onToggleExpa
 	});
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/components/src/LayoutPrimitives.tsx
+//#region .worktrees/trove-jobs-newest-title/packages/components/src/LayoutPrimitives.tsx
 /**
 * Return true when an event originates from an interactive text input or editor
 * so list/view keyboard shortcuts never hijack typing or IME input.
@@ -8687,7 +8715,7 @@ function KeyboardListRow({ rowId, selected, onSelect, onActivate, children, clas
 	});
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/panels/src/types.ts
+//#region .worktrees/trove-jobs-newest-title/packages/panels/src/types.ts
 const MAX_U64 = 18446744073709551615n;
 /**
 * Convert a peer ID (`string | bigint | number`) into a lossless decimal string
@@ -8765,7 +8793,7 @@ function normalizeUndoToken(token) {
 	};
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/panels/src/useSnapshotInput.ts
+//#region .worktrees/trove-jobs-newest-title/packages/panels/src/useSnapshotInput.ts
 const NOOP_UNSUBSCRIBE = () => {};
 const NOOP_SUBSCRIBE = () => NOOP_UNSUBSCRIBE;
 /**
@@ -8782,7 +8810,7 @@ function useSnapshotInput(input) {
 	}, [store, snapshot]));
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/panels/src/ViewBrowserPanel.tsx
+//#region .worktrees/trove-jobs-newest-title/packages/panels/src/ViewBrowserPanel.tsx
 function formatFieldDisplayValue(value) {
 	switch (value.kind) {
 		case "text": return value.value;
@@ -9379,7 +9407,7 @@ function ViewBrowserPanel(props) {
 	});
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/panels/src/InspectorPanel.tsx
+//#region .worktrees/trove-jobs-newest-title/packages/panels/src/InspectorPanel.tsx
 function resolvedWorkId(disambiguation) {
 	if (disambiguation.kind === "single_work") return disambiguation.work_id;
 	if (disambiguation.kind === "ambiguous_multi_work") return disambiguation.chosen_work_id ?? null;
@@ -9602,7 +9630,7 @@ function InspectorPanel(props) {
 	});
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/panels/src/ActionBarPanel.tsx
+//#region .worktrees/trove-jobs-newest-title/packages/panels/src/ActionBarPanel.tsx
 function defaultCommandId$1() {
 	return `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
@@ -9746,7 +9774,7 @@ function ActionBarPanel(props) {
 	});
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/panels/src/ViewEditorPanel.tsx
+//#region .worktrees/trove-jobs-newest-title/packages/panels/src/ViewEditorPanel.tsx
 const DEFAULT_SOURCES = [
 	"works",
 	"directory",
@@ -10687,7 +10715,7 @@ function ViewEditorPanel(props) {
 	});
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/panels/src/JobsActivityPanel.tsx
+//#region .worktrees/trove-jobs-newest-title/packages/panels/src/JobsActivityPanel.tsx
 function mapStageMeter(meter) {
 	return {
 		phase: meter.phase,
@@ -10752,6 +10780,7 @@ function jobRowToProgressSnapshot(job, canControlJobs = true, controlDisabledRea
 		id: job.run_command_id,
 		name: job.name,
 		providerId: job.provider_id,
+		...job.origin ? { origin: job.origin } : {},
 		state: job.progress.state,
 		phase: job.progress.phase,
 		unit: primaryUnit,
@@ -11041,6 +11070,9 @@ function JobsActivityPanel(props) {
 	}
 	const hasStaleObservation = snapshot.jobs.some((job) => job.progress.observation_stale || job.progress.waiting_reason === "disconnected");
 	const connectionDisconnected = connection !== null && connection !== void 0 && connection.phase !== "connected" && connection.phase !== "connecting";
+	const activeStatusFilter = snapshot.status_filter ?? null;
+	const activeProviderFilter = snapshot.provider_filter ?? null;
+	const activeOriginFilter = snapshot.origin_filter ?? null;
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
 		className: className ? `trove-panel ${className}` : "trove-panel",
 		"aria-label": "Import jobs and activity",
@@ -11068,12 +11100,67 @@ function JobsActivityPanel(props) {
 					disabled: snapshot.loading,
 					onClick: () => onIntent({
 						kind: "load_jobs",
-						status_filter: null,
-						provider_filter: null,
+						status_filter: activeStatusFilter,
+						provider_filter: activeProviderFilter,
+						origin_filter: activeOriginFilter,
 						reset: true
 					}),
 					children: snapshot.loading ? "Refreshing…" : "Refresh"
 				})]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "trove-toolbar-group",
+				role: "toolbar",
+				"aria-label": "Filter jobs",
+				"data-testid": "activity-filter-bar",
+				children: [
+					{
+						id: "all",
+						label: "All",
+						status: null,
+						origin: null
+					},
+					{
+						id: "capture",
+						label: "Captures",
+						status: null,
+						origin: "capture"
+					},
+					{
+						id: "subscription",
+						label: "Subscriptions",
+						status: null,
+						origin: "subscription"
+					},
+					{
+						id: "running",
+						label: "Running",
+						status: "running",
+						origin: null
+					},
+					{
+						id: "failed",
+						label: "Failed",
+						status: "failed",
+						origin: null
+					}
+				].map((preset) => {
+					const isSelected = activeStatusFilter === preset.status && activeOriginFilter === preset.origin;
+					return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						className: isSelected ? "trove-btn trove-btn-primary" : "trove-btn trove-btn-quiet",
+						"aria-pressed": isSelected,
+						"data-testid": `activity-filter-${preset.id}`,
+						onClick: () => onIntent({
+							kind: "load_jobs",
+							status_filter: preset.status,
+							provider_filter: activeProviderFilter,
+							origin_filter: preset.origin,
+							reset: true
+						}),
+						children: preset.label
+					}, preset.id);
+				})
 			}),
 			(hasStaleObservation || connectionDisconnected) && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 				className: "trove-banner",
@@ -11153,8 +11240,9 @@ function JobsActivityPanel(props) {
 				"data-testid": "activity-load-more-jobs",
 				onClick: () => onIntent({
 					kind: "load_jobs",
-					status_filter: null,
-					provider_filter: null,
+					status_filter: activeStatusFilter,
+					provider_filter: activeProviderFilter,
+					origin_filter: activeOriginFilter,
 					reset: false
 				}),
 				children: "Load more jobs"
@@ -11163,7 +11251,7 @@ function JobsActivityPanel(props) {
 	});
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/packages/panels/src/RatingWorkspacePanel.tsx
+//#region .worktrees/trove-jobs-newest-title/packages/panels/src/RatingWorkspacePanel.tsx
 function isStoreAdapter(value) {
 	return typeof value === "object" && value !== null && "getSnapshot" in value && "subscribe" in value && typeof value.getSnapshot === "function" && typeof value.subscribe === "function";
 }
@@ -11303,7 +11391,7 @@ function RatingWorkspacePanel({ view, inspector, actions, activity, connection =
 	});
 }
 //#endregion
-//#region .worktrees/weft-workspace-joint-release/trove/browser-helper/extension/panel-app.tsx
+//#region .worktrees/trove-jobs-newest-title/browser-helper/extension/panel-app.tsx
 const FILTER_OPTIONS = [
 	{
 		id: "all",
@@ -11545,22 +11633,35 @@ function ExtensionBatchSummaryCard({ batch, canViewJobResults, jobResultsDisable
 		]
 	});
 }
-/**
-* Extension-aware JobsActivityPanel wrapper built on `@trove/components` `ProgressRow`
-* and `@trove/panels` `jobRowToProgressSnapshot`. Carries COMPLETE job identity
-* (`node_id`, `workspace_id`, `namespace`, `run_command_id`) on every control callback
-* and explicitly capability-gates `View batch` against `capabilities.job_results`.
-*/
+function isActiveJobRow(job) {
+	const s = job.progress.state;
+	return s === "running" || s === "pending" || s === "draining" || s === "paused";
+}
+function matchesExtensionActivityFilter(job, filter) {
+	if (filter === "all") return true;
+	if (filter === "active") return isActiveJobRow(job);
+	if (filter === "failed") return job.progress.state === "failed";
+	return job.origin === filter;
+}
 function ExtensionJobsActivityPanel({ bridge, compact = true, onOpenBatchWorks }) {
 	const snapshot = useSnapshotStore(bridge.stores.activity);
 	const connection = useSnapshotStore(bridge.stores.connection);
 	const meta = useSnapshotStore(bridge.stores.meta);
+	const [filter, setFilter] = (0, import_react.useState)("all");
 	const canControlJobs = meta.capabilities.canControlJobs;
 	const controlDisabledReason = meta.capabilities.controlDisabledReason;
 	const canViewJobResults = meta.capabilities.canViewJobResults;
 	const jobResultsDisabledReason = meta.capabilities.jobResultsDisabledReason;
 	const hasStaleObservation = snapshot.jobs.some((job) => job.progress.observation_stale || job.progress.waiting_reason === "disconnected");
 	const connectionDisconnected = connection !== null && connection !== void 0 && connection.phase !== "connected" && connection.phase !== "connecting";
+	const filterCounts = {
+		all: snapshot.jobs.length,
+		active: snapshot.jobs.filter(isActiveJobRow).length,
+		capture: snapshot.jobs.filter((job) => job.origin === "capture").length,
+		subscription: snapshot.jobs.filter((job) => job.origin === "subscription").length,
+		failed: snapshot.jobs.filter((job) => job.progress.state === "failed").length
+	};
+	const visibleJobs = snapshot.jobs.filter((job) => matchesExtensionActivityFilter(job, filter));
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
 		className: "trove-panel",
 		"aria-label": "Import jobs and activity",
@@ -11629,17 +11730,71 @@ function ExtensionJobsActivityPanel({ bridge, compact = true, onOpenBatchWorks }
 					onOpenBatchWorks?.(workIds, fileIds, batch);
 				}
 			}),
+			snapshot.jobs.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "trove-toolbar-group",
+				role: "toolbar",
+				"aria-label": "Filter extension jobs",
+				"data-testid": "ext-activity-filter-bar",
+				children: [
+					{
+						id: "all",
+						label: "All"
+					},
+					{
+						id: "active",
+						label: "Active"
+					},
+					{
+						id: "capture",
+						label: "Captures"
+					},
+					{
+						id: "subscription",
+						label: "Subscriptions"
+					},
+					{
+						id: "failed",
+						label: "Failed"
+					}
+				].map((option) => {
+					const selected = filter === option.id;
+					const count = filterCounts[option.id];
+					return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						className: selected ? "trove-btn trove-btn-primary" : "trove-btn trove-btn-quiet",
+						"aria-pressed": selected,
+						"data-testid": `ext-activity-filter-${option.id}`,
+						onClick: () => setFilter(option.id),
+						children: [
+							option.label,
+							" (",
+							count,
+							")"
+						]
+					}, option.id);
+				})
+			}),
 			snapshot.jobs.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(EmptyState, {
 				kind: "empty",
 				title: "No jobs yet",
 				description: "Import jobs and subscription runs for this workspace appear here."
+			}) : visibleJobs.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "trove-empty-state",
+				"data-testid": "ext-activity-filter-empty",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: "No jobs match this filter." }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+					type: "button",
+					className: "trove-btn",
+					"data-testid": "ext-activity-filter-reset",
+					onClick: () => setFilter("all"),
+					children: "Show all jobs"
+				})]
 			}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 				style: {
 					display: "flex",
 					flexDirection: "column",
 					gap: "8px"
 				},
-				children: snapshot.jobs.map((job) => {
+				children: visibleJobs.map((job) => {
 					const identity = jobIdentityPayload(job);
 					const rowKey = formatJobIdentityKey(identity);
 					const baseSnap = jobRowToProgressSnapshot(job, canControlJobs, controlDisabledReason);

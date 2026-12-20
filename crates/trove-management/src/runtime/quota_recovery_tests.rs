@@ -579,6 +579,7 @@ fn sub_binding_row(request: &SubmitJob, sub_item_id: &str) -> binding::ActiveMod
         view_frozen: false,
         replaced_by_command_id: None,
         replaces_command_id: None,
+        browser_capture: false,
         request: request.clone(),
     };
     let digest = request.digest().unwrap();

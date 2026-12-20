@@ -1336,6 +1336,7 @@ export interface JobRowState {
   readonly node_id: string;
   readonly name: string;
   readonly provider_id: string;
+  readonly origin?: string | null;
   readonly durable_revision?: number | null;
   readonly progress: JobProgressView;
   readonly expanded: boolean;
@@ -1421,6 +1422,9 @@ export interface ActivitySnapshot {
   readonly jobs: readonly JobRowState[];
   readonly next_cursor?: string | null;
   readonly has_more: boolean;
+  readonly status_filter?: string | null;
+  readonly provider_filter?: string | null;
+  readonly origin_filter?: string | null;
   readonly badge: JobsBadge;
   readonly active_observation_counts: Readonly<Record<string, number>>;
   readonly focused_run_command_id?: string | null;
@@ -1436,6 +1440,7 @@ export type ActivityIntent =
       readonly kind: "load_jobs";
       readonly status_filter: string | null;
       readonly provider_filter: string | null;
+      readonly origin_filter?: string | null;
       readonly reset: boolean;
     }
   | { readonly kind: "acquire_observation"; readonly key: JobObservationKey; readonly observer_id: string }

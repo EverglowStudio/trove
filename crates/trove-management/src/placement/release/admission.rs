@@ -23,7 +23,8 @@ impl Management {
                 "release requires a completed original publication",
             ));
         }
-        let job = job_wire(&binding, &record, Some(&transfer))?;
+        let mut job = job_wire(&binding, &record, Some(&transfer))?;
+        populate_job_display_meta(&self.store, &binding, &mut job).await;
         let store = self.store.clone();
         let platform = self.platform.clone();
         let cancel = CancellationToken::new();

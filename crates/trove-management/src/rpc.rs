@@ -1351,8 +1351,10 @@ impl ManagementService for Rpc {
         request.workspace_id = effective_ws.clone();
         self.finish(
             "list_jobs",
-            self.management
-                .jobs_in_workspace(request, effective_ws.as_deref()),
+            Box::pin(
+                self.management
+                    .jobs_in_workspace(request, effective_ws.as_deref()),
+            ),
         )
         .await
     }

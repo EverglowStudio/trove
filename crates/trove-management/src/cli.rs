@@ -427,6 +427,10 @@ enum JobCommand {
         state: Option<String>,
         #[arg(long, value_name = "PROVIDER_ID")]
         provider: Option<String>,
+        #[arg(long)]
+        newest_first: bool,
+        #[arg(long, value_name = "capture|subscription|source|non_subscription")]
+        origin: Option<String>,
     },
     #[command(about = "按过滤条件分页查看作业目标明细（至多 128 条）")]
     Targets {
@@ -1377,6 +1381,8 @@ where
             limit,
             state,
             provider,
+            newest_first,
+            origin,
         }) => call!(
             list_jobs,
             JobPage {
@@ -1384,6 +1390,8 @@ where
                 limit,
                 state,
                 provider_id: provider,
+                newest_first,
+                origin,
                 ..Default::default()
             }
         ),

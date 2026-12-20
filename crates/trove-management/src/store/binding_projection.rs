@@ -177,6 +177,7 @@ pub(crate) fn decode(row: &binding::Model) -> Result<Binding> {
                 artifact: value.request.artifact.clone(),
                 max_file_bytes: value.request.max_file_bytes,
                 start: Some(value.start_on_submit),
+                browser_capture: value.browser_capture,
                 ..Default::default()
             };
             blake3::hash(&encode(&submit).map_err(|_| Error::Schema)?)

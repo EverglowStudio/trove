@@ -11,6 +11,7 @@ import {
   markBridgeStateJobsStale,
   projectBatchSummaryToViewThisBatch,
   projectBridgeJobToJobRowState,
+  projectBridgeStateToActivitySnapshot,
 } from "../panel-bridge.js";
 import { sessionArea } from "./background-fixture.mjs";
 import { resetSiteAdapters } from "../adapters/registry.js";
@@ -879,6 +880,7 @@ const WIRE_JOB_STATUS_KEYS = new Set([
   "node_id",
   "provider",
   "title",
+  "origin",
   "state",
   "phase",
   "percent",
@@ -894,6 +896,8 @@ const WIRE_JOB_STATUS_KEYS = new Set([
   "can_cancel",
   "can_pause",
   "can_resume",
+  "replaced_by_command_id",
+  "replaces_command_id",
   "local_date_type_path",
   "updated_at_ms",
   "progress",
@@ -6193,6 +6197,388 @@ test("extension pagination rescans cleanly when hash-ordered targets grow after 
     assert.deepEqual(missingC, [], "Job C MUST have zero missing targets after mid-flight growth (including File #70)");
     assert.deepEqual(Object.keys(getJob(JOB_C).targets), allTargetsC.map((x) => x.target_key));
     assert.equal(getJob(JOB_C).targets[missingTargetC.target_key].name, "file-c-070.jpg");
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+test("PopupSharedJobsPanel renders readable titles, origin/provider badges, and instant All/Active/Captures/Subscriptions/Failed filters", async (t) => {
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+  const JOB_ACTIVE_SUB = "01a29999-0000-7000-8000-000000000004";
+  const JOB_DONE_CAP = "01a29999-0000-7000-8000-000000000003";
+  const JOB_FAILED_CAP = "01a29999-0000-7000-8000-000000000002";
+  const JOB_DONE_SUB = "01a29999-0000-7000-8000-000000000001";
+
+  const makeWireJob = ({ command_id, provider, title, origin, state, phase, bytes_done }) => {
+    const job = {
+      command_id,
+      node_id: "nas-remote-1",
+      provider,
+      title,
+      origin,
+      state,
+      phase,
+      percent: state === "completed" ? 100 : state === "running" ? 50 : null,
+      bytes_done,
+      bytes_total: state === "running" ? bytes_done * 2 : null,
+      speed_bps: state === "running" ? 1024 * 1024 : null,
+      ...(state === "running" ? { eta_seconds: 10, eta_kind: "exact" } : {}),
+      items_done: state === "completed" ? 5 : 1,
+      items_total: 5,
+      error_code: state === "failed" ? "Provider" : null,
+      can_retry: state === "failed",
+      can_cancel: state === "running",
+      can_pause: state === "running",
+      can_resume: false,
+      local_date_type_path: null,
+      updated_at_ms: 1_760_000_000_000,
+      progress: {
+        attempt: 1,
+        sequence: 1,
+        targets_final: state !== "running",
+        estimated: false,
+        source_bytes: null,
+        source_total: null,
+        source_estimated: false,
+        error_id: null,
+        generation: state === "running" ? 1 : null,
+        stage_instance: null,
+        observation_id: state === "running" ? `obs-${command_id}` : null,
+        ...(state === "running"
+          ? {
+            watermark: { attempt: 1, generation: 1, sequence: 1, stage_instance: 0, observation_id: `obs-${command_id}` },
+          }
+          : {}),
+        total_kind: state === "failed" ? "unknown" : "exact",
+        exact_percent: state === "completed" ? 100 : state === "running" ? 50 : null,
+        display_percent: state === "completed" ? 100 : state === "running" ? 50 : null,
+        rate_per_sec: state === "running" ? 1024 * 1024 : null,
+        ...(state === "running" ? { eta_seconds: 10, eta_kind: "exact" } : {}),
+        eta_basis: null,
+        waiting_reason: "none",
+        bytes_retried: 0,
+        observation_stale: false,
+        targets_known: 5,
+        targets_done: state === "completed" ? 5 : 1,
+        last_sample_at_ms: 1_760_000_000_000,
+        stage_meters: [],
+      },
+      targets: [],
+      has_more_targets: false,
+      next_target_cursor: null,
+    };
+    assertExactBridgeJobStatusWire(job);
+    return job;
+  };
+
+  const bridgeJobs = [
+    makeWireJob({
+      command_id: JOB_ACTIVE_SUB,
+      provider: "trove.alpha",
+      title: "Creator Alpha Studio",
+      origin: "subscription",
+      state: "running",
+      phase: "source_download",
+      bytes_done: 2_000_000,
+    }),
+    makeWireJob({
+      command_id: JOB_DONE_CAP,
+      provider: "trove.browser",
+      title: "Captured Gallery Vol. 1",
+      origin: "capture",
+      state: "completed",
+      phase: "done",
+      bytes_done: 5_000_000,
+    }),
+    makeWireJob({
+      command_id: JOB_FAILED_CAP,
+      provider: "trove.browser",
+      title: "Broken Media Page",
+      origin: "capture",
+      state: "failed",
+      phase: "failed",
+      bytes_done: 0,
+    }),
+    makeWireJob({
+      command_id: JOB_DONE_SUB,
+      provider: "trove.beta",
+      title: "Creator Beta Feed",
+      origin: "subscription",
+      state: "completed",
+      phase: "done",
+      bytes_done: 8_000_000,
+    }),
+  ];
+
+  const exactSnapshot = makeExactNativeD01BridgeSnapshot({ jobs: bridgeJobs });
+  assertExactBridgeStateSnapshotWire(exactSnapshot);
+
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789c2" };
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type === "bridge_request" && frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(exactSnapshot) },
+        });
+      }
+    },
+  });
+
+  sw.initialPort.onMessage.emit({
+    version: 1,
+    type: "bridge_state",
+    browser_id: localStore.nativeBrowserId,
+    host_instance_id: "01941234-5678-7abc-8def-0123456789f2",
+    sequence: 1,
+    issued_at_ms: 1_760_000_005_000,
+    expires_at_ms: 1_760_000_035_000,
+    state: structuredClone(exactSnapshot),
+  });
+
+  const { doc, win } = installDomEnv(t, { search: "" });
+  const container = doc.createElement("div");
+  container.id = "shared-jobs-activity-root";
+  doc.body.appendChild(container);
+  const uiApi = sw.createUiApi({
+    senderUrl: `chrome-extension://${sw.extId}/popup.html`,
+  });
+
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({
+      doc,
+      win,
+      api: uiApi,
+      isSidePanel: false,
+      syncInitial: false,
+    });
+  });
+
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    const visibleJobIds = () =>
+      Array.from(doc.querySelectorAll('[data-testid="ext-job-item"]')).map((el) =>
+        el.getAttribute("data-run-command-id"),
+      );
+
+    // Default "All" shows all 4 jobs in exact host newest-first order with readable titles & origin badges.
+    assert.deepEqual(visibleJobIds(), [JOB_ACTIVE_SUB, JOB_DONE_CAP, JOB_FAILED_CAP, JOB_DONE_SUB]);
+    assert.ok(doc.body.textContent.includes("Creator Alpha Studio"));
+    assert.ok(doc.body.textContent.includes("Captured Gallery Vol. 1"));
+    const originBadges = Array.from(doc.querySelectorAll('[data-testid="progress-origin-badge"]')).map((el) =>
+      el.textContent.trim(),
+    );
+    assert.deepEqual(originBadges, ["Subscription", "Capture", "Capture", "Subscription"]);
+    const providerBadges = Array.from(doc.querySelectorAll('[data-testid="progress-provider-badge"]')).map((el) =>
+      el.textContent.trim(),
+    );
+    assert.deepEqual(providerBadges, ["alpha", "browser", "browser", "beta"]);
+
+    // Click "Captures" filter -> shows only the 2 browser capture jobs.
+    flushSync(() => {
+      doc.querySelector('[data-testid="ext-activity-filter-capture"]').click();
+    });
+    assert.deepEqual(visibleJobIds(), [JOB_DONE_CAP, JOB_FAILED_CAP]);
+
+    // Click "Subscriptions" filter -> shows only the 2 subscription jobs.
+    flushSync(() => {
+      doc.querySelector('[data-testid="ext-activity-filter-subscription"]').click();
+    });
+    assert.deepEqual(visibleJobIds(), [JOB_ACTIVE_SUB, JOB_DONE_SUB]);
+
+    // Click "Active" filter -> shows only the 1 running job.
+    flushSync(() => {
+      doc.querySelector('[data-testid="ext-activity-filter-active"]').click();
+    });
+    assert.deepEqual(visibleJobIds(), [JOB_ACTIVE_SUB]);
+
+    // Click "Failed" filter -> shows only the 1 failed capture job.
+    flushSync(() => {
+      doc.querySelector('[data-testid="ext-activity-filter-failed"]').click();
+    });
+    assert.deepEqual(visibleJobIds(), [JOB_FAILED_CAP]);
+
+    // Click "All" filter -> restores all 4 jobs.
+    flushSync(() => {
+      doc.querySelector('[data-testid="ext-activity-filter-all"]').click();
+    });
+    assert.deepEqual(visibleJobIds(), [JOB_ACTIVE_SUB, JOB_DONE_CAP, JOB_FAILED_CAP, JOB_DONE_SUB]);
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+test("synthesized capture_batches rows carry origin='capture' and appear under Captures filter", async (t) => {
+  const JOB_HOST_SUB = "019f0000-0000-7000-8000-000000000020";
+  const JOB_PENDING_BATCH = "019f0000-0000-7000-8000-000000000021";
+  const JOB_REJECTED_BATCH = "019f0000-0000-7000-8000-000000000022";
+
+  const snapshot = {
+    host_connected: true,
+    nodes: [
+      {
+        node_id: "local-node",
+        label: "This device",
+        kind: "local",
+        online: true,
+        plugins: [
+          {
+            id: "trove.browser",
+            name: "Browser",
+            version: "1.0.0",
+            ready: true,
+            can_capture: true,
+            can_subscribe: false,
+            requires_account: false,
+          },
+        ],
+        ready_accounts: [],
+      },
+    ],
+    jobs: [
+      {
+        command_id: JOB_HOST_SUB,
+        node_id: "local-node",
+        provider: "trove.alpha",
+        title: "Creator Alpha Studio",
+        origin: "subscription",
+        state: "completed",
+        phase: "done",
+        percent: 100,
+        bytes_done: 100,
+        items_done: 1,
+        items_total: 1,
+        updated_at_ms: 1_760_000_001_000,
+      },
+    ],
+  };
+
+  const payload = {
+    connected: true,
+    connection_phase: "connected",
+    state: snapshot,
+    capture_batches: [
+      {
+        batch_id: "batch-synth-1",
+        target_node_id: "local-node",
+        workspace_id: "default",
+        namespace: "import",
+        clicked_at_ms: 1_760_000_002_000,
+        entries: [
+          {
+            ordinals: [1],
+            commands: [
+              {
+                command_id: JOB_PENDING_BATCH,
+                ordinals: [1],
+                admission: "pending",
+              },
+              {
+                command_id: JOB_REJECTED_BATCH,
+                ordinals: [2],
+                admission: "rejected",
+                error_id: "err-capture-rejected",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const projected = projectBridgeStateToActivitySnapshot(payload);
+  const byId = new Map(projected.jobs.map((j) => [j.run_command_id, j]));
+  assert.equal(byId.get(JOB_PENDING_BATCH)?.origin, "capture");
+  assert.equal(byId.get(JOB_REJECTED_BATCH)?.origin, "capture");
+  assert.equal(byId.get(JOB_HOST_SUB)?.origin, "subscription");
+
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore: { nativeBrowserId: "01941234-5678-7abc-8def-0123456789ee" },
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(snapshot) },
+        });
+      }
+    },
+  });
+  sw.initialPort.onMessage.emit({
+    version: 1,
+    type: "bridge_state",
+    browser_id: "01941234-5678-7abc-8def-0123456789ee",
+    host_instance_id: "01941234-5678-7abc-8def-0123456789ef",
+    sequence: 1,
+    issued_at_ms: 1_760_000_005_000,
+    expires_at_ms: 1_760_000_035_000,
+    state: structuredClone(snapshot),
+  });
+
+  const { doc, win } = installDomEnv(t, { search: "" });
+  const container = doc.createElement("div");
+  container.id = "shared-jobs-activity-root";
+  doc.body.appendChild(container);
+  const uiApi = sw.createUiApi({
+    senderUrl: `chrome-extension://${sw.extId}/popup.html`,
+  });
+
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({
+      doc,
+      win,
+      api: uiApi,
+      isSidePanel: false,
+      syncInitial: false,
+    });
+  });
+
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await mounted.bridge.applyFullSnapshot({
+      type: "panel_handshake",
+      worker_incarnation_id: "inc-synth-capture",
+      route_generation: 99,
+      revision: 1,
+      connected: true,
+      connection_phase: "connected",
+      state: structuredClone(snapshot),
+      capture_batches: structuredClone(payload.capture_batches),
+    });
+    await flushMicrotasks();
+
+    const visibleJobIds = () =>
+      Array.from(doc.querySelectorAll('[data-testid="ext-job-item"]')).map((el) =>
+        el.getAttribute("data-run-command-id"),
+      );
+
+    flushSync(() => {
+      doc.querySelector('[data-testid="ext-activity-filter-capture"]').click();
+    });
+    assert.deepEqual(visibleJobIds(), [JOB_PENDING_BATCH, JOB_REJECTED_BATCH]);
+    const captureBtn = doc.querySelector('[data-testid="ext-activity-filter-capture"]');
+    assert.ok(captureBtn.textContent.includes("2"), "Captures filter count must include synthesized rows");
+
+    flushSync(() => {
+      doc.querySelector('[data-testid="ext-activity-filter-subscription"]').click();
+    });
+    assert.deepEqual(visibleJobIds(), [JOB_HOST_SUB]);
   } finally {
     flushSync(() => {
       mounted?.unmount();

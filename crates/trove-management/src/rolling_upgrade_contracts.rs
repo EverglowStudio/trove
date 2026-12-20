@@ -1676,6 +1676,7 @@ async fn adopted_history_slot_allows_concurrent_ordinary_across_executor_change_
         view_frozen: true,
         replaced_by_command_id: None,
         replaces_command_id: None,
+        browser_capture: false,
         request: binding_req,
     };
     {

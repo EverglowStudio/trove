@@ -264,6 +264,7 @@ fn owned_with_origin<T: Clone + Send + Sync + 'static>(
             failure
         }
     };
+    let work = Box::pin(work);
     let task_retain = retain.clone();
     let task = tokio::spawn(
         async move {
@@ -3059,7 +3060,15 @@ impl Management {
                 }
                 let (page, has_more) = if workspace_id.is_some() {
                     self.store
-                        .filtered_binding_ids(&after, store::MAX_PAGE, None, None, workspace_id)
+                        .filtered_binding_ids(
+                            &after,
+                            store::MAX_PAGE,
+                            None,
+                            None,
+                            workspace_id,
+                            None,
+                            false,
+                        )
                         .await?
                 } else {
                     let page = self.store.binding_ids(&after, store::MAX_PAGE).await?;
@@ -3416,6 +3425,9 @@ impl Management {
                         artifact: current_artifact,
                         max_file_bytes: binding.request.max_file_bytes,
                         start: Some(false),
+                        browser_capture: binding.browser_capture
+                            || binding.capture_replay.is_some()
+                            || binding.capture_writeback.is_some(),
                         ..Default::default()
                     },
                     initial_replay,
@@ -3652,60 +3664,87 @@ impl Management {
         snapshot: &JobRecord,
         transfer: Option<&weft_ingest::jobs::JobTransfer>,
     ) -> Result<Job> {
-        let mut value = job_wire(binding, snapshot, transfer)?;
-        if let Some(failure) = value.failure.as_option_mut()
-            && let Some(label) = self
-                .store
-                .job_diagnostic(&binding.request.key.command_id)
-                .await?
-        {
-            failure.diagnostic_label = Some(label);
-            value.error_id = store::records::job_error_id(
-                &self.store.connection,
-                &binding.request.key.command_id,
-            )
-            .await?;
-        }
-        let (active_execution, completed_error_id, retry_in_flight) = {
-            let admission = self.admission.lock().expect("management admission");
-            let retry_in_flight = admission
-                .retry_in_flight
-                .contains(&binding.request.key.command_id);
-            let (active, err_id) = match admission.executions.get(&binding.request.key.command_id) {
-                Some(execution) => match execution.done.completed() {
-                    None => (
-                        !execution.pause.is_cancelled() && !execution.cancel.is_cancelled(),
-                        None,
-                    ),
-                    Some(Err(failure)) => (false, Some(failure.id)),
-                    Some(Ok(_)) => (false, None),
-                },
-                None => (false, None),
-            };
-            (active, err_id, retry_in_flight)
-        };
-        if retry_in_flight {
-            value.can_retry = false;
-        }
-        if let Some(error_id) = completed_error_id {
-            value.error_id = Some(error_id);
-        }
-        if value.state == "paused" && !value.paused_by_user {
-            let queued_resume = active_execution
-                || (binding.request.incremental.is_some()
-                    && self
-                        .store
-                        .is_active_subscription_run(
-                            &binding.source_id,
-                            &binding.request.key.command_id,
-                        )
-                        .await?);
-            if queued_resume {
-                value.state = "pending".into();
+        let mut cache = JobDisplayCache::default();
+        self.job_receipt_with_cache(binding, snapshot, transfer, &mut cache)
+            .await
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_job_display_meta<'a>(
+        &'a self,
+        binding: &'a Binding,
+        cache: &'a mut JobDisplayCache,
+    ) -> std::pin::Pin<Box<dyn Future<Output = (Option<String>, &'static str)> + Send + 'a>> {
+        resolve_job_display_meta_with_store(&self.store, binding, cache)
+    }
+
+    fn job_receipt_with_cache<'a>(
+        &'a self,
+        binding: &'a Binding,
+        snapshot: &'a JobRecord,
+        transfer: Option<&'a weft_ingest::jobs::JobTransfer>,
+        cache: &'a mut JobDisplayCache,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Job>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut value = job_wire(binding, snapshot, transfer)?;
+            if let Some(failure) = value.failure.as_option_mut()
+                && let Some(label) = self
+                    .store
+                    .job_diagnostic(&binding.request.key.command_id)
+                    .await?
+            {
+                failure.diagnostic_label = Some(label);
+                value.error_id = store::records::job_error_id(
+                    &self.store.connection,
+                    &binding.request.key.command_id,
+                )
+                .await?;
             }
-        }
-        self.apply_job_capabilities(binding, &mut value).await?;
-        Ok(value)
+            let (active_execution, completed_error_id, retry_in_flight) = {
+                let admission = self.admission.lock().expect("management admission");
+                let retry_in_flight = admission
+                    .retry_in_flight
+                    .contains(&binding.request.key.command_id);
+                let (active, err_id) =
+                    match admission.executions.get(&binding.request.key.command_id) {
+                        Some(execution) => match execution.done.completed() {
+                            None => (
+                                !execution.pause.is_cancelled() && !execution.cancel.is_cancelled(),
+                                None,
+                            ),
+                            Some(Err(failure)) => (false, Some(failure.id)),
+                            Some(Ok(_)) => (false, None),
+                        },
+                        None => (false, None),
+                    };
+                (active, err_id, retry_in_flight)
+            };
+            if retry_in_flight {
+                value.can_retry = false;
+            }
+            if let Some(error_id) = completed_error_id {
+                value.error_id = Some(error_id);
+            }
+            if value.state == "paused" && !value.paused_by_user {
+                let queued_resume = active_execution
+                    || (binding.request.incremental.is_some()
+                        && self
+                            .store
+                            .is_active_subscription_run(
+                                &binding.source_id,
+                                &binding.request.key.command_id,
+                            )
+                            .await?);
+                if queued_resume {
+                    value.state = "pending".into();
+                }
+            }
+            self.apply_job_capabilities(binding, &mut value).await?;
+            let (title, origin) = self.resolve_job_display_meta(binding, cache).await;
+            value.title = title;
+            value.origin = Some(origin.into());
+            Ok(value)
+        })
     }
     pub async fn jobs(&self, page: JobPage) -> Result<Jobs> {
         self.jobs_in_workspace(page, None).await
@@ -3716,8 +3755,19 @@ impl Management {
         page: JobPage,
         workspace_id: Option<&str>,
     ) -> Result<Jobs> {
+        Box::pin(self.jobs_in_workspace_inner(page, workspace_id)).await
+    }
+
+    async fn jobs_in_workspace_inner(
+        &self,
+        page: JobPage,
+        workspace_id: Option<&str>,
+    ) -> Result<Jobs> {
         if !page.after.is_empty() {
             store::uuid(&page.after)?;
+        }
+        if !(1..=store::MAX_PAGE).contains(&page.limit) {
+            return Err(Error::Invalid("invalid page size"));
         }
         if let Some(ws) = workspace_id {
             store::text(ws, 256)?;
@@ -3741,6 +3791,25 @@ impl Management {
                 Some(provider)
             }
         };
+        let (origin_sql_filter, exact_origin_filter) = match page.origin.as_deref() {
+            None | Some("") => (None, None),
+            Some(JOB_ORIGIN_SUBSCRIPTION) => (
+                Some(store::jobs::JobOriginSqlFilter::Subscription),
+                Some(JOB_ORIGIN_SUBSCRIPTION),
+            ),
+            Some("non_subscription") => {
+                (Some(store::jobs::JobOriginSqlFilter::NonSubscription), None)
+            }
+            Some(JOB_ORIGIN_CAPTURE) => (
+                Some(store::jobs::JobOriginSqlFilter::NonSubscription),
+                Some(JOB_ORIGIN_CAPTURE),
+            ),
+            Some(JOB_ORIGIN_SOURCE) => (
+                Some(store::jobs::JobOriginSqlFilter::NonSubscription),
+                Some(JOB_ORIGIN_SOURCE),
+            ),
+            Some(_) => return Err(Error::Invalid("invalid job origin filter")),
+        };
         let workspace_filter = match (
             workspace_id.filter(|ws| !ws.is_empty()),
             page.workspace_id.as_deref().filter(|ws| !ws.is_empty()),
@@ -3755,33 +3824,143 @@ impl Management {
         if let Some(workspace) = workspace_filter {
             store::text(workspace, 256)?;
         }
-        let (ids, next) =
-            if state_filter.is_some() || provider_filter.is_some() || workspace_filter.is_some() {
-                let (ids, has_more) = self
+        let mut display_cache = JobDisplayCache::default();
+        if matches!(
+            exact_origin_filter,
+            Some(JOB_ORIGIN_CAPTURE | JOB_ORIGIN_SOURCE)
+        ) {
+            const MAX_ORIGIN_SCAN_PAGES: usize = 8;
+            let limit = page.limit as usize;
+            let batch_limit = page.limit.clamp(32, store::MAX_PAGE);
+            let mut jobs = Vec::with_capacity(limit);
+            let mut cursor = page.after.clone();
+            let mut found_extra_match = false;
+            let mut last_sql_has_more = false;
+            for _ in 0..MAX_ORIGIN_SCAN_PAGES {
+                let (ids, sql_has_more) = self
                     .store
                     .filtered_binding_ids(
-                        &page.after,
-                        page.limit,
+                        &cursor,
+                        batch_limit,
                         state_filter,
                         provider_filter,
                         workspace_filter,
+                        origin_sql_filter,
+                        page.newest_first,
                     )
                     .await?;
-                let next = if has_more {
-                    ids.last().cloned().unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                (ids, next)
+                last_sql_has_more = sql_has_more;
+                if ids.is_empty() {
+                    break;
+                }
+                for id in ids {
+                    let binding = self.store.binding(&id).await?;
+                    if let Some(expected_workspace) = workspace_filter
+                        && binding.request.space.workspace_id != expected_workspace
+                    {
+                        cursor = id;
+                        continue;
+                    }
+                    let (record, transfer) = match self
+                        .ingest
+                        .jobs()
+                        .query_with_transfer(&binding.request.key)
+                        .await
+                    {
+                        Ok(pair) => pair,
+                        Err(weft_ingest::jobs::JobError::NotFound) => {
+                            cursor = id;
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    let receipt = self
+                        .job_receipt_with_cache(
+                            &binding,
+                            &record,
+                            Some(&transfer),
+                            &mut display_cache,
+                        )
+                        .await?;
+                    if let Some(expected_state) = state_filter
+                        && receipt.state != expected_state
+                    {
+                        cursor = id;
+                        continue;
+                    }
+                    if let Some(expected_provider) = provider_filter
+                        && receipt.provider_id != expected_provider
+                    {
+                        cursor = id;
+                        continue;
+                    }
+                    if receipt.origin.as_deref() == exact_origin_filter {
+                        if jobs.len() < limit {
+                            jobs.push(receipt);
+                            cursor = id;
+                        } else {
+                            found_extra_match = true;
+                            break;
+                        }
+                    } else {
+                        cursor = id;
+                    }
+                }
+                if found_extra_match || !sql_has_more {
+                    break;
+                }
+            }
+            let next = if found_extra_match {
+                jobs.last()
+                    .map(|j| j.command_id.clone())
+                    .unwrap_or_default()
+            } else if last_sql_has_more {
+                cursor
             } else {
-                let ids = self.store.binding_ids(&page.after, page.limit).await?;
-                let next = if ids.len() == page.limit as usize {
-                    ids.last().cloned().unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                (ids, next)
+                String::new()
             };
+            return Ok(Jobs {
+                jobs,
+                next,
+                ..Default::default()
+            });
+        }
+
+        let (ids, next) = if state_filter.is_some()
+            || provider_filter.is_some()
+            || workspace_filter.is_some()
+            || origin_sql_filter.is_some()
+        {
+            let (ids, has_more) = self
+                .store
+                .filtered_binding_ids(
+                    &page.after,
+                    page.limit,
+                    state_filter,
+                    provider_filter,
+                    workspace_filter,
+                    origin_sql_filter,
+                    page.newest_first,
+                )
+                .await?;
+            let next = if has_more {
+                ids.last().cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (ids, next)
+        } else {
+            let (ids, has_more) = self
+                .store
+                .binding_ids_ordered(&page.after, page.limit, page.newest_first)
+                .await?;
+            let next = if has_more {
+                ids.last().cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (ids, next)
+        };
         let mut jobs = Vec::with_capacity(ids.len());
         for id in ids {
             let binding = self.store.binding(&id).await?;
@@ -3802,7 +3981,9 @@ impl Management {
                 Err(weft_ingest::jobs::JobError::NotFound) => continue,
                 Err(error) => return Err(error.into()),
             };
-            let receipt = self.job_receipt(&binding, &record, Some(&transfer)).await?;
+            let receipt = self
+                .job_receipt_with_cache(&binding, &record, Some(&transfer), &mut display_cache)
+                .await?;
             if let Some(expected_state) = state_filter
                 && receipt.state != expected_state
             {
@@ -3810,6 +3991,16 @@ impl Management {
             }
             if let Some(expected_provider) = provider_filter
                 && receipt.provider_id != expected_provider
+            {
+                continue;
+            }
+            if let Some(expected_origin) = exact_origin_filter
+                && receipt.origin.as_deref() != Some(expected_origin)
+            {
+                continue;
+            }
+            if origin_sql_filter == Some(store::jobs::JobOriginSqlFilter::NonSubscription)
+                && receipt.origin.as_deref() == Some(JOB_ORIGIN_SUBSCRIPTION)
             {
                 continue;
             }
@@ -4321,6 +4512,211 @@ async fn count_pending_projections(
     Ok(total)
 }
 
+const JOB_ORIGIN_CAPTURE: &str = "capture";
+const JOB_ORIGIN_SUBSCRIPTION: &str = "subscription";
+const JOB_ORIGIN_SOURCE: &str = "source";
+const MAX_JOB_TITLE_CHARS: usize = 160;
+
+#[derive(Default)]
+struct JobDisplayCache {
+    sources: std::collections::HashMap<String, Option<Source>>,
+    subscription_titles: std::collections::HashMap<(String, String), Option<String>>,
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_job_display_meta_with_store<'a>(
+    store: &'a ManagementStore,
+    binding: &'a Binding,
+    cache: &'a mut JobDisplayCache,
+) -> std::pin::Pin<Box<dyn Future<Output = (Option<String>, &'static str)> + Send + 'a>> {
+    Box::pin(async move {
+        if binding.request.incremental.is_some() {
+            let key = (
+                binding.request.space.workspace_id.clone(),
+                binding.source_id.clone(),
+            );
+            let title = if let Some(cached) = cache.subscription_titles.get(&key) {
+                cached.clone()
+            } else {
+                let resolved = match store.library(&binding.request.space.workspace_id) {
+                    Ok(library) => match library.catalog().get(binding.source_id.clone()).await {
+                        Ok(item) => sanitize_job_title(&item.summary.title),
+                        Err(_) => None,
+                    },
+                    Err(_) => None,
+                };
+                cache.subscription_titles.insert(key, resolved.clone());
+                resolved
+            };
+            return (title, JOB_ORIGIN_SUBSCRIPTION);
+        }
+
+        let source = if let Some(cached) = cache.sources.get(&binding.source_id) {
+            cached.clone()
+        } else {
+            let resolved = match store
+                .get(Key {
+                    kind: "source".into(),
+                    id: binding.source_id.clone(),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(record) => match record.value {
+                    Some(record::Value::Source(source)) => Some(*source),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            cache
+                .sources
+                .insert(binding.source_id.clone(), resolved.clone());
+            resolved
+        };
+
+        let is_capture = binding.browser_capture
+            || binding.capture_replay.is_some()
+            || binding.capture_writeback.is_some();
+        if is_capture {
+            let title = binding
+                .capture_replay
+                .as_ref()
+                .and_then(capture_replay_title)
+                .or_else(|| {
+                    source
+                        .as_ref()
+                        .and_then(|s| sanitize_job_title(&s.entry_name))
+                })
+                .or_else(|| source.as_ref().and_then(|s| sanitize_job_title(&s.label)));
+            (title, JOB_ORIGIN_CAPTURE)
+        } else {
+            let title = source
+                .as_ref()
+                .and_then(|s| sanitize_job_title(&s.label))
+                .or_else(|| {
+                    source
+                        .as_ref()
+                        .and_then(|s| sanitize_job_title(&s.entry_name))
+                });
+            (title, JOB_ORIGIN_SOURCE)
+        }
+    })
+}
+
+pub(super) fn populate_job_display_meta<'a>(
+    store: &'a ManagementStore,
+    binding: &'a Binding,
+    job: &'a mut Job,
+) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let mut cache = JobDisplayCache::default();
+        let (title, origin) = resolve_job_display_meta_with_store(store, binding, &mut cache).await;
+        job.title = title;
+        job.origin = Some(origin.into());
+    })
+}
+
+fn looks_like_sensitive_url_title(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.contains("%3a%2f%2f")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("ftp:")
+        || lower.starts_with("file:")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+    {
+        return true;
+    }
+    if (lower.contains('?') || lower.contains('&')) && lower.contains('=') {
+        return true;
+    }
+    if (lower.contains("%3f") || lower.contains("%26")) && lower.contains("%3d") {
+        return true;
+    }
+    for marker in [
+        "authorization:",
+        "bearer ",
+        "basic ",
+        "cookie:",
+        "set-cookie:",
+        "x-api-key:",
+        "x-trove-management:",
+        "sig=",
+        "token=",
+        "auth=",
+        "cookie=",
+        "password=",
+        "secret=",
+        "apikey=",
+        "api_key=",
+        "access_key=",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sanitize_job_title(raw: &str) -> Option<String> {
+    let mut normalized = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = normalized.trim_end();
+    if trimmed.is_empty()
+        || looks_like_sensitive_url_title(trimmed)
+        || trove_core::library::catalog::facts::validate_replay_public_text(trimmed, "job title")
+            .is_err()
+    {
+        return None;
+    }
+    let count = trimmed.chars().count();
+    if count <= MAX_JOB_TITLE_CHARS {
+        Some(trimmed.to_owned())
+    } else {
+        let mut out: String = trimmed
+            .chars()
+            .take(MAX_JOB_TITLE_CHARS.saturating_sub(1))
+            .collect();
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+        Some(out)
+    }
+}
+
+fn capture_replay_title(spec: &store::jobs::CaptureReplaySpec) -> Option<String> {
+    spec.observed_snapshot
+        .as_ref()
+        .and_then(|s| s.title.as_deref())
+        .and_then(sanitize_job_title)
+        .or_else(|| {
+            spec.page_metadata
+                .as_ref()
+                .and_then(|m| m.title.as_deref())
+                .and_then(sanitize_job_title)
+        })
+        .or_else(|| sanitize_job_title(&spec.page.title))
+        .or_else(|| {
+            spec.media
+                .first()
+                .and_then(|m| sanitize_job_title(&m.display_name))
+        })
+}
+
 fn job_wire(
     binding: &Binding,
     record: &JobRecord,
@@ -4742,5 +5138,7 @@ mod resume_drain_tests {
 
 #[cfg(all(test, unix))]
 mod body_conflict_recovery_tests;
+#[cfg(all(test, unix))]
+mod list_jobs_tests;
 #[cfg(all(test, unix))]
 mod retry_repair_tests;

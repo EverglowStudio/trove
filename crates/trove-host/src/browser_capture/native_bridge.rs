@@ -515,7 +515,14 @@ impl BridgeRuntime {
             }
         }
 
-        jobs.sort_by_key(|(_, j)| !matches!(j.state.as_str(), "running" | "pending"));
+        // Order by retention priority (`Active`, then `ReservedCapture`, then `History`,
+        // newest-first within each tier) BEFORE count truncation and byte-budget trimming so
+        // reserved browser captures are never evicted by newer background subscription history.
+        jobs.sort_by(|(_, a), (_, b)| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| b.job.command_id.cmp(&a.job.command_id))
+        });
         jobs.truncate(native::MAX_BRIDGE_JOBS);
         let mut snapshot = BridgeStateSnapshot {
             host_connected: true,
@@ -534,6 +541,8 @@ impl BridgeRuntime {
             };
             size = size.saturating_sub(serde_json::to_vec(&job).map_or(0, |v| v.len()));
         }
+        // Only after all truncation and byte budgeting is complete, sort into presentation order.
+        live_jobs::sort_bridge_jobs_for_display(&mut snapshot.jobs);
         snapshot
     }
 
@@ -3757,7 +3766,7 @@ struct PolledRemote {
     routes: Option<RouteList>,
     capabilities: Option<SubscriptionCapabilities>,
     accounts: Vec<BridgeReadyAccount>,
-    jobs: Vec<Job>,
+    jobs: Vec<live_jobs::SnapshotJob>,
 }
 
 impl PolledRemote {

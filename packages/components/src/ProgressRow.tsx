@@ -104,6 +104,7 @@ export interface ProgressSnapshot {
   readonly id: string;
   readonly name: string;
   readonly providerId?: string;
+  readonly origin?: "capture" | "subscription" | "source" | string | null;
   readonly state: ObservedJobState;
   readonly phase: string;
   readonly unit?: string;
@@ -463,6 +464,20 @@ function TargetRow({
   );
 }
 
+function formatOriginLabel(origin: string | null | undefined): string | null {
+  if (origin === "capture") return "Capture";
+  if (origin === "subscription") return "Subscription";
+  if (origin === "source") return "Import";
+  return null;
+}
+
+function formatShortProvider(providerId: string | undefined): string | null {
+  if (!providerId) return null;
+  const trimmed = providerId.trim();
+  if (!trimmed || trimmed === "unknown") return null;
+  return trimmed.startsWith("trove.") ? trimmed.slice("trove.".length) : trimmed;
+}
+
 export function ProgressRow({
   snapshot,
   expanded,
@@ -531,6 +546,12 @@ export function ProgressRow({
     !snapshot.isStale &&
     snapshot.waitingReason !== "disconnected";
   const targetsRegionId = `trove-targets-${snapshot.id}`;
+  const originLabel = formatOriginLabel(snapshot.origin);
+  const shortProvider = formatShortProvider(snapshot.providerId);
+  const showProviderBadge =
+    shortProvider !== null &&
+    !snapshot.name.toLowerCase().startsWith(shortProvider.toLowerCase()) &&
+    !(snapshot.providerId && snapshot.name.startsWith(snapshot.providerId));
 
   return (
     <article
@@ -559,6 +580,25 @@ export function ProgressRow({
           <span className="trove-progress-title" title={snapshot.name}>
             {snapshot.name}
           </span>
+          {originLabel && (
+            <span
+              className="trove-badge"
+              data-testid="progress-origin-badge"
+              data-origin={snapshot.origin ?? undefined}
+              data-tone="neutral"
+            >
+              {originLabel}
+            </span>
+          )}
+          {showProviderBadge && (
+            <span
+              className="trove-badge"
+              data-testid="progress-provider-badge"
+              data-tone="neutral"
+            >
+              {shortProvider}
+            </span>
+          )}
           <span className="trove-badge" data-testid="progress-stage-badge" data-tone="accent">
             {snapshot.phase}
           </span>

@@ -174,6 +174,7 @@ export interface RustJobRowState {
   readonly node_id: string;
   readonly name: string;
   readonly provider_id: string;
+  readonly origin?: string;
   readonly durable_revision?: number;
   readonly progress: RustJobProgressView;
   readonly expanded: boolean;
@@ -242,6 +243,7 @@ export type ActivityWorkDirective =
       readonly workspace_id: string;
       readonly status_filter: string | null;
       readonly provider_filter: string | null;
+      readonly origin_filter?: string | null;
       readonly after: string;
       readonly limit: number;
     }
@@ -944,6 +946,12 @@ export function mapWireJobToRustRow(
   const jobWorkspaceId =
     parseOptionalString(getField(raw, "workspaceId", "workspace_id")) ?? workspaceId;
   const providerId = parseOptionalString(getField(raw, "providerId", "provider_id")) ?? "";
+  const title = parseOptionalString(getField(raw, "title"));
+  const rawOrigin = parseOptionalString(getField(raw, "origin"));
+  const origin =
+    rawOrigin === "capture" || rawOrigin === "subscription" || rawOrigin === "source"
+      ? rawOrigin
+      : null;
   const state = normalizeObservedJobState(getField(raw, "state"));
   const attempt = parseSafeNonNegativeInt(getField(raw, "attempt")) ?? 0;
   const durableRevision = parseSafeNonNegativeInt(getField(raw, "revision"));
@@ -988,8 +996,9 @@ export function mapWireJobToRustRow(
     namespace: "trove",
     workspace_id: jobWorkspaceId,
     node_id: nodeId,
-    name: providerId ? `${providerId} (${runCommandId})` : runCommandId,
+    name: title ?? (providerId ? `${providerId} (${runCommandId})` : runCommandId),
     provider_id: providerId,
+    ...(origin !== null ? { origin } : {}),
     ...(durableRevision !== null ? { durable_revision: durableRevision } : {}),
     progress: {
       // Keep durable revision strictly separate from live observation generation (`generation = 0`).
@@ -1503,6 +1512,9 @@ export function parseAndProjectRustActivitySnapshot(
     jobs,
     next_cursor: parsed.next_cursor ?? null,
     has_more: Boolean(parsed.has_more),
+    status_filter: parsed.status_filter ?? null,
+    provider_filter: parsed.provider_filter ?? null,
+    origin_filter: parsed.origin_filter ?? null,
     badge: parsed.badge ?? { active_count: 0, has_error: false },
     active_observation_counts: parsed.active_observation_counts ?? {},
     focused_run_command_id: parsed.focused_run_command_id ?? null,
@@ -2104,8 +2116,10 @@ export function createWebManagementActivityExecutor(
                 workspaceId: work.workspace_id,
                 after: work.after,
                 limit: work.limit,
+                newestFirst: true,
                 ...(work.status_filter ? { state: work.status_filter } : {}),
                 ...(work.provider_filter ? { providerId: work.provider_filter } : {}),
+                ...(work.origin_filter ? { origin: work.origin_filter } : {}),
               },
               controller,
             );

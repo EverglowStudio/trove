@@ -411,7 +411,7 @@ impl Management {
                 done: owned_with_origin(
                     async move {
                         heartbeat_progress
-                            .drive_heartbeats(async move {
+                            .drive_heartbeats(Box::pin(async move {
                                 let _release = release;
                                 let started_at = std::time::Instant::now();
                                 super::operations::JobLog::target_phase(
@@ -598,7 +598,7 @@ impl Management {
                                 if matches!(outcome, LocalRunOutcome::HandedOff) {
                                     task_handed_off
                                         .store(true, std::sync::atomic::Ordering::Release);
-                                    let job = match jobs.query_with_transfer(&submission.key).await {
+                                    let mut job = match jobs.query_with_transfer(&submission.key).await {
                                         Ok((record, transfer)) => {
                                             job_wire(&binding, &record, Some(&transfer))?
                                         }
@@ -610,6 +610,12 @@ impl Management {
                                             ..Default::default()
                                         },
                                     };
+                                    populate_job_display_meta(
+                                        &processing_store,
+                                        &binding,
+                                        &mut job,
+                                    )
+                                    .await;
                                     return Ok(job);
                                 }
                                 let (record, transfer) =
@@ -626,6 +632,12 @@ impl Management {
                                     &mut job,
                                 )
                                 .await?;
+                                populate_job_display_meta(
+                                    &processing_store,
+                                    &latest_binding,
+                                    &mut job,
+                                )
+                                .await;
                                 // Subscription projections can outlive execution. Their durable settlement
                                 // schedules indexing and compaction together, including after a restart.
                                 if job.state == "completed"
@@ -676,7 +688,7 @@ impl Management {
                                     Some(started_at.elapsed().as_millis() as u64),
                                 );
                                 Ok(job)
-                            })
+                            }))
                             .await
                     },
                     "run_job",
@@ -763,6 +775,7 @@ impl Management {
                             &mut job,
                         )
                         .await?;
+                        populate_job_display_meta(&store, &binding, &mut job).await;
                         Ok(job)
                     }
                     .await;
@@ -895,7 +908,7 @@ async fn run(
             );
         }
         let prepared = Arc::new(prepared);
-        let result = execute(
+        let result = Box::pin(execute(
             &ingest,
             binding,
             &registry,
@@ -904,7 +917,7 @@ async fn run(
             attempt_adopted,
             &prepared,
             &control,
-        )
+        ))
         .await;
         let handed_off = matches!(&result, Ok(LocalRunOutcome::HandedOff));
         if handed_off {

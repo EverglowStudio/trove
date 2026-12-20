@@ -459,6 +459,8 @@ pub struct JobRowState {
     pub node_id: String,
     pub name: String,
     pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// Durable store revision tracked strictly SEPARATELY from live observation generation (P1-12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_revision: Option<u64>,
@@ -898,6 +900,12 @@ pub struct ActivitySnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_filter: Option<String>,
     pub badge: JobsBadge,
     pub active_observation_counts: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -926,6 +934,8 @@ pub enum ActivityIntent {
     LoadJobs {
         status_filter: Option<String>,
         provider_filter: Option<String>,
+        #[serde(default)]
+        origin_filter: Option<String>,
         reset: bool,
     },
     /// Acquire a shared `WatchJobProgress` observation for `(key, observer_id)`.
@@ -1000,6 +1010,8 @@ pub enum ActivityWork {
         workspace_id: String,
         status_filter: Option<String>,
         provider_filter: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_filter: Option<String>,
         after: String,
         limit: u32,
     },
@@ -1139,6 +1151,7 @@ pub struct ActivitySession {
     has_more: bool,
     status_filter: Option<String>,
     provider_filter: Option<String>,
+    origin_filter: Option<String>,
     observations: BTreeMap<JobObservationKey, SharedObservationEntry>,
     job_observation_guards: BTreeMap<String, ObservationGuard>,
     target_observation_guards: BTreeMap<(String, String), ObservationGuard>,
@@ -1164,6 +1177,14 @@ pub struct ActivitySession {
     closed: bool,
 }
 
+fn is_fallback_job_name(row: &JobRowState) -> bool {
+    let trimmed = row.name.trim();
+    trimmed.is_empty()
+        || trimmed == row.run_command_id
+        || (!row.provider_id.is_empty()
+            && trimmed == format!("{} ({})", row.provider_id, row.run_command_id))
+}
+
 impl ActivitySession {
     pub fn new(node_id: impl Into<String>, workspace_id: impl Into<String>) -> Self {
         Self {
@@ -1176,6 +1197,7 @@ impl ActivitySession {
             has_more: false,
             status_filter: None,
             provider_filter: None,
+            origin_filter: None,
             observations: BTreeMap::new(),
             job_observation_guards: BTreeMap::new(),
             target_observation_guards: BTreeMap::new(),
@@ -1268,8 +1290,17 @@ impl ActivitySession {
 
             let prev_server_can_pause = existing.server_can_pause;
             let prev_server_can_resume = existing.server_can_resume;
+            let prev_name = existing.name.clone();
+            let prev_name_is_fallback = is_fallback_job_name(existing);
+            let prev_origin = existing.origin.clone();
             *existing = incoming;
             existing.expanded = expanded;
+            if !prev_name_is_fallback && is_fallback_job_name(existing) {
+                existing.name = prev_name;
+            }
+            if existing.origin.is_none() {
+                existing.origin = prev_origin;
+            }
             if existing.targets.is_empty() {
                 existing.targets = targets;
                 existing.next_target_cursor = next_target_cursor;
@@ -1441,6 +1472,54 @@ impl ActivitySession {
             cx.fact(ActivityFact::ObservationMarkedStale { key: key.clone() });
         }
     }
+    fn matches_active_filters(&self, job: &JobRowState) -> bool {
+        if let Some(status) = self
+            .status_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let matches_status = match status.to_ascii_lowercase().as_str() {
+                "pending" | "queued" => job.progress.state == ObservedJobState::Pending,
+                "running" => matches!(
+                    job.progress.state,
+                    ObservedJobState::Running | ObservedJobState::Draining
+                ),
+                "paused" => job.progress.state == ObservedJobState::Paused,
+                "completed" | "succeeded" => job.progress.state == ObservedJobState::Succeeded,
+                "cancelled" => job.progress.state == ObservedJobState::Cancelled,
+                "failed" => job.progress.state == ObservedJobState::Failed,
+                _ => true,
+            };
+            if !matches_status {
+                return false;
+            }
+        }
+        if let Some(provider) = self
+            .provider_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && job.provider_id != provider
+        {
+            return false;
+        }
+        if let Some(origin) = self
+            .origin_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let matches_origin = match origin {
+                "non_subscription" => job.origin.as_deref() != Some("subscription"),
+                other => job.origin.as_deref() == Some(other),
+            };
+            if !matches_origin {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl Feature for ActivitySession {
@@ -1457,7 +1536,9 @@ impl Feature for ActivitySession {
         let jobs = self
             .ordered_job_ids
             .iter()
-            .filter_map(|id| self.jobs.get(id).cloned())
+            .filter_map(|id| self.jobs.get(id))
+            .filter(|job| self.matches_active_filters(job))
+            .cloned()
             .collect();
         let active_observation_counts = self
             .observations
@@ -1475,6 +1556,9 @@ impl Feature for ActivitySession {
             jobs,
             next_cursor: self.next_cursor.clone(),
             has_more: self.has_more,
+            status_filter: self.status_filter.clone(),
+            provider_filter: self.provider_filter.clone(),
+            origin_filter: self.origin_filter.clone(),
             badge: self.badge(),
             active_observation_counts,
             focused_run_command_id: self.focused_run_command_id.clone(),
@@ -1550,10 +1634,12 @@ impl Feature for ActivitySession {
                 ActivityIntent::LoadJobs {
                     status_filter,
                     provider_filter,
+                    origin_filter,
                     reset,
                 } => {
                     self.status_filter = status_filter.clone();
                     self.provider_filter = provider_filter.clone();
+                    self.origin_filter = origin_filter.clone();
                     let after = if *reset {
                         self.next_cursor = None;
                         String::new()
@@ -1568,6 +1654,7 @@ impl Feature for ActivitySession {
                             workspace_id: self.workspace_id.clone(),
                             status_filter: status_filter.clone(),
                             provider_filter: provider_filter.clone(),
+                            origin_filter: origin_filter.clone(),
                             after,
                             limit: 64,
                         },
@@ -1712,6 +1799,7 @@ impl Feature for ActivitySession {
                             node_id: key.node_id.clone(),
                             name: key.run_command_id.clone(),
                             provider_id: String::new(),
+                            origin: None,
                             durable_revision: None,
                             progress: next_progress,
                             expanded: false,

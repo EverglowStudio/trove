@@ -513,6 +513,7 @@ async fn prepared_lookup_is_complete_or_capacity_and_survives_actual_reopen() {
             view_frozen: false,
             replaced_by_command_id: None,
             replaces_command_id: None,
+            browser_capture: false,
             start_on_submit: false,
             recovery_start: None,
             source_id: p.intent.source_id.clone(),

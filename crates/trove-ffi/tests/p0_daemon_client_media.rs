@@ -1103,6 +1103,7 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
             serde_json::to_string(&trove_ui::ActivityIntent::LoadJobs {
                 status_filter: None,
                 provider_filter: None,
+                origin_filter: None,
                 reset: true,
             })
             .unwrap(),

@@ -634,6 +634,7 @@ message Submit {
   string artifact = 4;
   uint64 max_file_bytes = 5;
   optional bool start = 6; // Omission requests immediate execution.
+  bool browser_capture = 7; // Immutable admission provenance: submitted by browser capture flow.
 }
 message JobKey {
   string command_id = 1;
@@ -645,6 +646,8 @@ message JobPage {
   optional string state = 3;
   optional string provider_id = 4;
   optional string workspace_id = 5;
+  bool newest_first = 6;
+  optional string origin = 7;
 }
 message Job {
   string command_id = 1;
@@ -679,6 +682,10 @@ message Job {
   bool can_retry = 27;
   optional string replaced_by_command_id = 28;
   optional string replaces_command_id = 29;
+  // Bounded non-secret human-readable title (subscription title, capture page/media title, or source label).
+  optional string title = 30;
+  // Authoritative job origin: "capture", "subscription", or "source".
+  optional string origin = 31;
 }
 // Latest observation of one admitted file execution. No durable progress history.
 enum TaskState {

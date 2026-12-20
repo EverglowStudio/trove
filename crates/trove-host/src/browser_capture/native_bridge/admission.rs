@@ -230,6 +230,7 @@ impl BridgeRuntime {
             source_id: source.id.clone(),
             artifact: item.artifact,
             max_file_bytes,
+            browser_capture: true,
             ..Default::default()
         };
         let timer = Instant::now();
