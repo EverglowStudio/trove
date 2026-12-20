@@ -13,6 +13,10 @@ use trove_core::library::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, EXTERNAL_ID_PROPERTY, ExternalId, FILE_TYPE,
         SOURCE_PROPERTY, WORK_ARTIFACT_RELATION, WORK_TYPE, facts,
         identity::{self, AccountScope, MemberIdentity},
+        projection::{
+            QUALITY_ARCHIVE, QUALITY_DIRECT, QUALITY_KEY, QUALITY_REVISION_KEY, QUALITY_VERIFIED,
+            RESIZED_VARIANT, SOURCE_VARIANT,
+        },
     },
 };
 use weft_core::items::ItemFile;
@@ -31,8 +35,17 @@ pub(crate) struct Candidate {
     pub subscription_id: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LocalChoice {
+    artifact_id: String,
+    file_id: String,
+    file: ItemFile,
+    reading: Candidate,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Page {
+    pub local: Vec<LocalChoice>,
     pub candidates: Vec<Candidate>,
     pub satisfied: u64,
     pub verified: u64,
@@ -44,6 +57,7 @@ pub(crate) struct Page {
 
 enum Status {
     Upgrade(Box<Candidate>),
+    Prefer(Box<LocalChoice>),
     Satisfied,
     Verified,
     Unknown,
@@ -120,6 +134,10 @@ pub(crate) async fn scan(
     for entry in artifacts.entries {
         match classify(library, store, provider, &entry.item.id, evidence).await? {
             Status::Upgrade(candidate) => page.candidates.push(*candidate),
+            Status::Prefer(choice) => {
+                page.local.push(*choice);
+                page.satisfied += 1;
+            }
             Status::Satisfied => page.satisfied += 1,
             Status::Verified => page.verified += 1,
             Status::Unknown => page.unknown += 1,
@@ -162,7 +180,7 @@ pub(crate) async fn register(
             .quality_seed(
                 &library.space().workspace_id,
                 provider,
-                trove_core::library::catalog::projection::SOURCE_VARIANT,
+                SOURCE_VARIANT,
                 std::slice::from_ref(c.as_ref()),
                 None,
             )
@@ -384,6 +402,7 @@ async fn classify(
         return Ok(Status::Unknown);
     }
     let mut live = Vec::new();
+    let mut archive = None;
     for binding in bindings.entries {
         let Some(edge) = binding.edge else { continue };
         let Some(file) = binding.item.file else {
@@ -404,7 +423,7 @@ async fn classify(
             == Some(true);
         let variant = edge_variant_key(&edge);
         if !preferred
-            && variant != "source"
+            && variant != SOURCE_VARIANT
             && text(&edge.properties, facts::MEDIA_ROLE) != Some("primary")
         {
             continue;
@@ -417,15 +436,31 @@ async fn classify(
             return Ok(Status::Unknown);
         }
         let local = evidence.lookup(&member, &file.hash);
+        if quality(&edge, QUALITY_KEY) == Some(QUALITY_ARCHIVE) {
+            return Ok(Status::Satisfied);
+        }
         if text(&edge.properties, SOURCE_PROPERTY).is_some_and(identity::is_local_provider)
             || local.is_some_and(|row| row.origin == Origin::Archive)
         {
-            return Ok(Status::Satisfied);
+            if archive.is_some()
+                || !member.matches(&edge)
+                || ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                    &store.connection,
+                    &library.space().workspace_id,
+                    &member.key,
+                    variant,
+                )
+                .await?
+            {
+                return Ok(Status::Satisfied);
+            }
+            archive = Some((edge.child, file));
+            continue;
         }
         if !member.matches(&edge) {
             return Ok(Status::Unknown);
         }
-        if quality(&edge, "quality") == Some("verified") {
+        if quality(&edge, QUALITY_KEY) == Some(QUALITY_VERIFIED) {
             return Ok(Status::Verified);
         }
         let source = text(&edge.properties, facts::SOURCE_KEY);
@@ -438,11 +473,14 @@ async fn classify(
     }
     // A purchase can only target a unique primary page and an unambiguous
     // original File claim. An additional live page needs reconciliation first.
-    if live.is_empty() {
-        return Ok(Status::Excluded);
-    }
     let [(edge, file, local, true)] = live.as_slice() else {
-        return Ok(Status::Unknown);
+        return Ok(if archive.is_some() {
+            Status::Satisfied
+        } else if live.is_empty() {
+            Status::Excluded
+        } else {
+            Status::Unknown
+        });
     };
 
     let parents = query(
@@ -460,5 +498,47 @@ async fn classify(
     if !matches!(parents.entries.as_slice(), [entry] if entry.item.id == artifact_id) {
         return Ok(Status::Unknown);
     }
-    evidence::classify_source(library, store, &member, &work, edge, file.clone(), *local).await
+    let status =
+        evidence::classify_source(library, store, &member, &work, edge, file.clone(), *local)
+            .await?;
+    let Some((file_id, file)) = archive else {
+        return Ok(status);
+    };
+    Ok(match status {
+        Status::Upgrade(reading) => Status::Prefer(Box::new(LocalChoice {
+            artifact_id: artifact_id.to_owned(),
+            file_id,
+            file,
+            reading: *reading,
+        })),
+        _ => Status::Satisfied,
+    })
+}
+
+/// Re-evaluate both bindings against the same graph version used by the write.
+/// A concurrent publication is picked up by the next scan.
+pub(crate) async fn prefer_local(
+    library: &Library,
+    store: &ManagementStore,
+    choice: &LocalChoice,
+    evidence: &Evidence,
+) -> Result<()> {
+    let provider = &choice.reading.provider;
+    let version = library.state().await.map_err(catalog)?.applied_version;
+    if matches!(classify(library, store, provider, &choice.artifact_id, evidence).await?,
+        Status::Prefer(current) if current.as_ref() == choice)
+    {
+        library
+            .catalog()
+            .prefer_local_quality_at(
+                provider,
+                &choice.artifact_id,
+                &choice.file_id,
+                &choice.file,
+                version,
+            )
+            .await
+            .map_err(catalog)?;
+    }
+    Ok(())
 }

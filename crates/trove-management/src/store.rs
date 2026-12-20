@@ -85,6 +85,7 @@ pub struct ManagementStore {
     pub(crate) connection: DatabaseConnection,
     // Only for unlocked scheduler candidates. Rechecks and writes use the primary.
     pub(crate) poll_connection: DatabaseConnection,
+    pub(crate) publication_jobs: Option<weft_ingest::jobs::JobStore>,
     pub(crate) platform: Option<std::sync::Arc<weft_storage::Store>>,
     pub(crate) writer_fence: std::sync::Arc<std::sync::RwLock<weft_storage::WriterFence>>,
     pub(crate) node_id: String,
@@ -253,6 +254,7 @@ impl ManagementStore {
             node_id: Self::recovery_node(connection).await?,
             connection: connection.clone(),
             poll_connection: connection.clone(),
+            publication_jobs: None,
             platform: None,
             writer_fence: std::sync::Arc::new(std::sync::RwLock::new(
                 weft_storage::WriterFence::Unfenced,
@@ -321,6 +323,7 @@ impl ManagementStore {
             job_budget,
             connection: store.connection().clone(),
             poll_connection: store.read_connection().clone(),
+            publication_jobs: Some(weft_ingest::jobs::JobStore::new(store)),
             platform: None,
             writer_fence: store.writer_fence_handle(),
             adopted_commands: Default::default(),
@@ -371,6 +374,7 @@ impl ManagementStore {
             connection: platform.connection().clone(),
             poll_connection: platform.read_connection().clone(),
             writer_fence: platform.writer_fence_handle(),
+            publication_jobs: Some(weft_ingest::jobs::JobStore::new(&platform)),
             platform: Some(platform),
             node_id,
         })

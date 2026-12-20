@@ -4,8 +4,11 @@ use std::io::{BufRead, BufReader, Write};
 
 #[derive(Default, Serialize)]
 struct Totals {
+    readable: u64,
     candidates: u64,
     satisfied: u64,
+    local_choices: u64,
+    local_pending: u64,
     verified: u64,
     unknown: u64,
     unlocated: u64,
@@ -100,7 +103,16 @@ impl Pass {
         )
         .await?;
         let next = page.next.unwrap_or_default();
+        self.totals.local_choices += page.local.len() as u64;
         if config.mode == Mode::Continuous {
+            for choice in &page.local {
+                if quality_index::prefer_local(library, store, choice, &self.plan.evidence)
+                    .await
+                    .is_err()
+                {
+                    self.totals.local_pending += 1;
+                }
+            }
             store
                 .quality_seed(
                     workspace,
@@ -111,6 +123,10 @@ impl Pass {
                 )
                 .await?;
         }
+        // Only count pages with established live bindings. Unknown and
+        // suppressed pages are reported separately.
+        self.totals.readable +=
+            page.candidates.len() as u64 + page.satisfied + page.verified + page.unlocated;
         self.totals.candidates += page.candidates.len() as u64;
         self.totals.satisfied += page.satisfied;
         self.totals.verified += page.verified;

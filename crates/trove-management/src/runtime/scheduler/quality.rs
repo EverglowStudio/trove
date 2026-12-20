@@ -70,24 +70,31 @@ struct PageRun<'a> {
 
 enum Phase {
     Preflight,
+    Unsent,
     Dispatched,
     Blocked(&'static str),
-    Account,
-    Page,
+    Account(i64),
+    Page(i64),
     Staged,
 }
 
 impl Phase {
     // Only classify the authenticated Describe response. A later Read or
     // cleanup failure must never authorize another charge.
-    fn describe_error(&mut self, error: &weft_plugin_host::Error) {
+    fn describe_error(&mut self, error: &weft_plugin_host::Error, now: i64) {
         use connectrpc::ErrorCode::*;
         let weft_plugin_host::Error::Rpc(rpc) = error else {
             return;
         };
+        let delay = match store::retry::rpc_wait_ms(rpc, now) {
+            0 => RECHECK_MS,
+            ms => ms,
+        };
         *self = match (rpc.code, rpc.message.as_deref()) {
-            (ResourceExhausted, Some("quality_page_deferred")) => Self::Page,
-            (ResourceExhausted, Some("quality_account_deferred")) => Self::Account,
+            (ResourceExhausted, Some("quality_page_deferred")) => Self::Page(delay),
+            (ResourceExhausted, Some("quality_account_deferred" | "quality_rate_limited")) => {
+                Self::Account(delay)
+            }
             (FailedPrecondition, Some("quality_source_unavailable")) => {
                 Self::Blocked("source_unavailable")
             }
@@ -143,19 +150,20 @@ impl PageRun<'_> {
         let store = &self.manager.store;
         let config = &self.plan.config;
         let mut phase = Phase::Preflight;
+        let mut staged = self.claim.pending.clone();
         let result = async {
             if self.stop.is_cancelled() {
                 return Ok(Outcome::Cancelled);
             }
-            if let Some(pending) = &self.claim.pending {
+            if let Some(pending) = &staged {
                 phase = Phase::Staged;
                 return Box::pin(self.publish(pending)).await;
             }
             if !self.eligible().await? {
                 return Ok(Outcome::Blocked("binding_changed".into()));
             }
-            let pending = Box::pin(self.download(&mut phase)).await?;
-            Box::pin(self.publish(&pending)).await
+            let pending = staged.insert(Box::pin(self.download(&mut phase)).await?);
+            Box::pin(self.publish(pending)).await
         }
         .await;
         let now = store.now_ms();
@@ -165,21 +173,22 @@ impl PageRun<'_> {
         };
         let outcome = match result {
             Ok(outcome) => outcome,
-            Err(_) if self.stop.is_cancelled() => Outcome::Cancelled,
             Err(error) => match phase {
+                Phase::Unsent => Outcome::Unsent,
+                _ if self.stop.is_cancelled() => Outcome::Cancelled,
                 Phase::Dispatched => Outcome::Unknown,
                 Phase::Blocked(reason) => Outcome::Blocked(reason.into()),
-                Phase::Page => defer(RECHECK_MS, "page_deferred"),
-                Phase::Account => {
+                Phase::Page(delay) => defer(delay, "page_deferred"),
+                Phase::Account(delay) => {
                     store
                         .quality_pause(
                             &config.workspace,
                             &config.provider,
                             SOURCE_VARIANT,
-                            now.saturating_add(RECHECK_MS),
+                            now.saturating_add(delay),
                         )
                         .await?;
-                    defer(RECHECK_MS, "account_deferred")
+                    defer(delay, "account_deferred")
                 }
                 Phase::Staged => defer(30_000, "publication_pending"),
                 Phase::Preflight => {
@@ -200,11 +209,25 @@ impl PageRun<'_> {
                 }
             },
         };
-        store.quality_settle(self.claim, outcome).await
+        let published = matches!(outcome, Outcome::Succeeded);
+        store.quality_settle(self.claim, outcome).await?;
+        if published && let Some(pending) = staged {
+            match tokio::fs::remove_file(self.plan.staged_path(&pending)).await {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 }
 
 impl Plan {
+    fn staged_path(&self, pending: &Pending) -> PathBuf {
+        self.root
+            .join(format!("quality-{}.part", pending.command_id))
+    }
+
     async fn advance(
         &self,
         manager: &Management,
@@ -224,14 +247,10 @@ impl Plan {
             if manager
                 .ordinary_due(library, workspace, "", Some(account), None, None)
                 .await?
-                || store::records::provider_hold_until(
-                    &store.connection,
-                    workspace,
-                    provider,
-                    account,
-                )
-                .await?
-                .is_some_and(|until| until > store.now_ms())
+                || store
+                    .check_account_hold(workspace, provider, account)
+                    .await?
+                    .is_some()
             {
                 return Ok(());
             }

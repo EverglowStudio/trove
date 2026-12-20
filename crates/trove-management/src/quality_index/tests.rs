@@ -242,11 +242,26 @@ async fn legacy_receipt_proves_only_the_projected_file_and_archive_wins_across_v
     let mut archive = envelope;
     archive["media"]["variant_key"] = "alternate".into();
     archive["media"]["is_preferred"] = false.into();
-    f.publish(b"local archive", archive).await;
+    let local_id = f.publish(b"local archive", archive).await;
     let proof = [row(7, b"local archive", "archive")].into_iter().collect();
     let page = f.scan(&proof).await;
     assert_eq!(page.satisfied, 1);
     assert_eq!(page.local.len(), 1);
     assert!(page.candidates.is_empty());
+    assert_eq!(page.local[0].file_id, local_id);
+    prefer_local(&f.library, &f.store, &page.local[0], &proof)
+        .await
+        .unwrap();
+    let result = f.scan(&empty).await;
+    assert_eq!(result.satisfied, 1);
+    assert!(result.local.is_empty() && result.candidates.is_empty());
+    assert!(
+        f.library
+            .get(candidate.file_id.clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
     assert!(!f.current(candidate, &proof).await);
 }

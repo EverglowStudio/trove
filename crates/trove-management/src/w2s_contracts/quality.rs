@@ -5,11 +5,25 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use weft_plugin_sdk::{DiscoveryFrame, ReadFrame, Target};
 
+mod recovery;
+
 const PROVIDER: &str = "trove.fixture";
 const READING: &[u8] = b"reading copy";
 const ORIGINAL: &[u8] = b"verified full size";
 
-struct Fixture(Arc<AtomicUsize>);
+fn public_metadata(source: bool, body: &[u8]) -> Value {
+    json!({
+        "work": {"external_id":{"namespace":PROVIDER,"value":"book"},
+            "title":"Gallery","source_url":"https://example.test/books/1"},
+        "media": {"external_id":{"namespace":PROVIDER,"value":"book:page:1"},
+            "name":"page.jpg","kind":"image","mime":"image/jpeg","page_ordinal":1,
+            "variant_key": if source { "source" } else { "resized" }, "is_preferred":true,
+            "ext":{"quality_revision":"r1","quality":if source { "verified" } else { "direct" },
+                "quality_hash":blake3::hash(body).to_hex().as_str()}}
+    })
+}
+
+struct Fixture(Arc<AtomicUsize>, Option<&'static str>);
 impl Plugin for Fixture {
     fn manifest(&self) -> Manifest {
         StubPlugin {
@@ -39,19 +53,21 @@ impl Plugin for Fixture {
                 blake3::hash(READING).to_hex().as_str()
             );
             assert_eq!(input["quality_upgrade"]["revision"], "r1");
-            assert_eq!(input["quality_account"]["cookie"], "session=fixture");
             assert!(call.invocation.account_ref.is_some());
             self.0.fetch_add(1, Ordering::SeqCst);
+            if let Some(message) = self.1 {
+                if message == "quality_charge_uncertain" {
+                    return Err(ConnectError::failed_precondition(message));
+                }
+                let mut error = ConnectError::resource_exhausted(message);
+                error
+                    .trailers_mut()
+                    .insert("retry-after", "71".parse().unwrap());
+                return Err(error);
+            }
+            assert_eq!(input["quality_account"]["cookie"], "session=fixture");
         }
-        let metadata = json!({
-            "work": {"external_id":{"namespace":PROVIDER,"value":"book"},
-                "title":"Gallery","source_url":"https://example.test/books/1"},
-            "media": {"external_id":{"namespace":PROVIDER,"value":"book:page:1"},
-                "name":"page.jpg","kind":"image","mime":"image/jpeg","page_ordinal":1,
-                "variant_key": if source { "source" } else { "resized" }, "is_preferred":true,
-                "ext":{"quality_revision":"r1","quality":if source { "verified" } else { "direct" },
-                    "quality_hash":blake3::hash(body).to_hex().as_str()}}
-        });
+        let metadata = public_metadata(source, body);
         let entry = Target {
             id: request.target,
             display_name: "page.jpg".into(),
@@ -268,7 +284,7 @@ async fn upgrade(
 }
 
 // The full debug IngestRuntime::start_inner path exceeds libtest's current-thread
-// stack. Keep that requirement local to these two complete import fixtures.
+// stack. Keep that requirement local to these complete import fixtures.
 fn run_import_contract(test: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
@@ -287,7 +303,7 @@ fn quality_direct_import_and_idle_upgrade_use_different_bindings() {
 async fn direct_import() {
     let mut host = TestHost::open().await;
     let calls = Arc::new(AtomicUsize::new(0));
-    host.attach_plugin(Fixture(calls.clone())).await;
+    host.attach_plugin(Fixture(calls.clone(), None)).await;
     let store = &host.management.store;
     let account = create_account(store, PROVIDER, "reader")
         .await

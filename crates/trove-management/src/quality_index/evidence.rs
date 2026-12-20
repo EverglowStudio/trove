@@ -129,7 +129,7 @@ pub(super) async fn classify_source(
 ) -> Result<Status> {
     let workspace = library.space().workspace_id;
     let variant = edge_variant_key(edge);
-    for key in [variant, "source"] {
+    for key in [variant, SOURCE_VARIANT] {
         if ManagementStore::recently_deleted_excludes_variant_in_transaction(
             &store.connection,
             &workspace,
@@ -148,11 +148,12 @@ pub(super) async fn classify_source(
         return Ok(Status::Excluded);
     }
     let ext = edge.properties.get(facts::EXT_PROPERTY);
-    let direct = variant == "resized"
-        && quality(edge, "quality") == Some("direct")
-        && quality(edge, "quality_revision").is_some();
+    let direct = variant == RESIZED_VARIANT
+        && quality(edge, QUALITY_KEY) == Some(QUALITY_DIRECT)
+        && quality(edge, QUALITY_REVISION_KEY).is_some();
     let legacy = variant == facts::DEFAULT_VARIANT_KEY
-        && ext.is_none_or(|e| e.get("quality").is_none() && e.get("quality_revision").is_none());
+        && ext
+            .is_none_or(|e| e.get(QUALITY_KEY).is_none() && e.get(QUALITY_REVISION_KEY).is_none());
     if !(direct || legacy)
         || !text(&edge.properties, SOURCE_PROPERTY)
             .is_some_and(|p| identity::providers_equivalent(p, member.provider))
@@ -164,7 +165,7 @@ pub(super) async fn classify_source(
     {
         return Ok(Status::Excluded);
     }
-    let ext_revision = quality(edge, "quality_revision");
+    let ext_revision = quality(edge, QUALITY_REVISION_KEY);
     let local_revision = local.and_then(|e| e.revision.as_deref());
     let revision = ext_revision.or(local_revision);
     if ext_revision

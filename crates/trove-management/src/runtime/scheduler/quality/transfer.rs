@@ -1,15 +1,52 @@
 //! One admitted attempt owns the route and the provider snapshot from Describe through Read.
 use super::*;
+use crate::store::provider_calls::ProviderCalls;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
 use trove_core::library::ItemFile;
-use weft_plugin_host::Attempt;
+use weft_plugin_host::{Attempt, DataCallPolicy};
 use weft_plugin_sdk::{DiscoverRequest, ReadRequest, ReleaseRequest, Target};
 use weft_route::{AcquireRoute, RoutePermit};
 
 const TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+// Every credential used by a data call observes the same generation and
+// real provider cooldowns. Quality-specific quota waits belong to this lane.
+#[derive(Default)]
+struct Admission {
+    calls: Vec<Arc<ProviderCalls>>,
+    dispatched: AtomicBool,
+}
+
+impl DataCallPolicy for Admission {
+    fn admit(&self) -> std::result::Result<(), connectrpc::ConnectError> {
+        self.calls.iter().try_for_each(|call| call.admit())
+    }
+
+    fn dispatched(&self) {
+        self.dispatched.store(true, Ordering::Release);
+        for call in &self.calls {
+            call.dispatched();
+        }
+    }
+
+    fn failed(&self, error: &connectrpc::ConnectError) {
+        if error.code == connectrpc::ErrorCode::ResourceExhausted
+            && matches!(
+                error.message.as_deref(),
+                Some("quality_page_deferred" | "quality_account_deferred")
+            )
+        {
+            return;
+        }
+        for call in &self.calls {
+            call.failed(error);
+        }
+    }
+}
 
 #[derive(PartialEq, Eq)]
 struct Credentials {
@@ -32,6 +69,21 @@ impl PageRun<'_> {
                 None => None,
             },
         })
+    }
+
+    pub(super) async fn authorize_publication(&self, pending: &Pending) -> Result<()> {
+        let config = &self.plan.config;
+        if pending.account_ref != config.account_ref
+            || pending.quota_account_ref != config.quota_account_ref
+        {
+            return Err(Error::Disabled);
+        }
+        let credentials = self.credentials().await?;
+        store::json_context(&credentials.content.payload)?;
+        if let Some(second) = credentials.budget {
+            store::json_context(&second.payload)?;
+        }
+        Ok(())
     }
 
     pub(super) async fn download(&self, phase: &mut Phase) -> Result<Pending> {
@@ -59,8 +111,35 @@ impl PageRun<'_> {
                 self.stop.child_token(),
             )
             .await?;
-        let revoked = permit.cancellation();
-        let result = {
+        let mut admission = Arc::new(Admission::default());
+        let result = async {
+            let manifest = plugin.manifest();
+            let store = &self.manager.store;
+            let executor = store::executor(store.plugin_defaults.read().await.as_ref())?;
+            for account in config.accounts() {
+                let calls = ProviderCalls::attach(
+                    store,
+                    &config.workspace,
+                    &config.provider,
+                    account,
+                    self.manager.diagnostics.clone(),
+                )
+                .await?;
+                calls.bind_manifest(&manifest.metadata)?;
+                if calls
+                    .enter_window(&executor, &manifest.artifact, &manifest.instance_id)
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::Conflict);
+                }
+                Arc::get_mut(&mut admission)
+                    .expect("unbound policy")
+                    .calls
+                    .push(calls);
+            }
+            attempt.bind_data_policy(admission.clone())?;
+            let revoked = permit.cancellation();
             let mut transfer =
                 Box::pin(self.transfer(&plugin, &attempt, &permit, &credentials, phase));
             tokio::select! { biased;
@@ -68,8 +147,16 @@ impl PageRun<'_> {
                 _ = revoked.cancelled() => { attempt.cancel(); transfer.await }
                 result = &mut transfer => result,
             }
-        };
-        Error::combine(result, permit.release().await.map_err(Error::from))
+        }
+        .await;
+        if matches!(*phase, Phase::Dispatched) && !admission.dispatched.load(Ordering::Acquire) {
+            *phase = Phase::Unsent;
+        }
+        let mut result = Error::combine(result, permit.release().await.map_err(Error::from));
+        for calls in &admission.calls {
+            result = Error::combine(result, calls.drain().await);
+        }
+        result
     }
 
     async fn transfer(
@@ -133,52 +220,68 @@ impl PageRun<'_> {
         {
             Ok(entry) => entry,
             Err(error) => {
-                phase.describe_error(&error);
+                phase.describe_error(&error, self.manager.store.now_ms());
                 return Err(error.into());
             }
         };
-        let checked = (|| {
-            let size = entry
-                .size
-                .filter(|v| (1..=MAX_BYTES).contains(v))
-                .ok_or(Error::Schema)?;
-            if entry.directory || entry.id != c.member_key {
-                return Err(Error::Evidence("mismatched quality target"));
+        let result = self
+            .receive(plugin, attempt, &entry, &context, scratch)
+            .await;
+        if result.is_ok() {
+            *phase = Phase::Staged;
+            if &self.credentials().await? != credentials {
+                return Err(Error::Conflict);
             }
-            let metadata: Value =
-                serde_json::from_slice(&entry.public_metadata).map_err(|_| Error::Schema)?;
-            let (_, _, hash, mime) = publication::proof(c, &metadata)?;
-            Ok((
-                ItemFile {
-                    hash: hash.into(),
-                    size,
-                    media_type: mime.into(),
-                },
-                metadata,
-            ))
-        })();
-        let (file, metadata) = match checked {
-            Ok(pair) => pair,
-            Err(error) if entry.release_lease_id != 0 => {
-                return Error::combine(
-                    Err(error),
-                    plugin
-                        .release_when_ready(
-                            attempt,
-                            ReleaseRequest {
-                                target: Some(entry).into(),
-                                context,
-                                ..Default::default()
-                            },
-                            TIMEOUT,
-                        )
-                        .await
-                        .map_err(Error::from),
-                );
-            }
-            Err(error) => return Err(error),
+        } else if entry.release_lease_id != 0 {
+            // Only release the original lease. Stop may already have cancelled
+            // the data attempt; cleanup has no data policy and never calls Read.
+            let inv = attempt.invocation();
+            let cleanup = Attempt::new(inv.request_id, inv.attempt)?;
+            cleanup.bind_account_ref(Some(&self.plan.config.account_ref))?;
+            return Error::combine(
+                result,
+                plugin
+                    .release_when_ready(
+                        &cleanup,
+                        ReleaseRequest {
+                            target: Some(entry).into(),
+                            context,
+                            ..Default::default()
+                        },
+                        TIMEOUT,
+                    )
+                    .await
+                    .map_err(Error::from),
+            );
+        }
+        result
+    }
+
+    async fn receive(
+        &self,
+        plugin: &PluginHandle,
+        attempt: &Attempt,
+        entry: &Target,
+        context: &[u8],
+        scratch: tempfile::NamedTempFile,
+    ) -> Result<Pending> {
+        let c = &self.claim.candidate;
+        let size = entry
+            .size
+            .filter(|v| (1..=MAX_BYTES).contains(v))
+            .ok_or(Error::Schema)?;
+        if entry.directory || entry.id != c.member_key {
+            return Err(Error::Evidence("mismatched quality target"));
+        }
+        let metadata: Value =
+            serde_json::from_slice(&entry.public_metadata).map_err(|_| Error::Schema)?;
+        let (_, _, hash, mime) = publication::proof(c, &metadata)?;
+        let file = ItemFile {
+            hash: hash.into(),
+            size,
+            media_type: mime.into(),
         };
-        let request = read_request(entry, context);
+        let request = read_request(entry.clone(), context.to_vec());
         let mut stream = plugin.read_when_ready(attempt, request, TIMEOUT).await?;
         let (fd, path) = scratch.into_parts();
         let mut output = tokio::fs::File::from_std(fd);
@@ -198,6 +301,7 @@ impl PageRun<'_> {
                 }
             }
             output.flush().await?;
+            output.sync_all().await?;
             Ok(())
         }
         .await;
@@ -210,20 +314,29 @@ impl PageRun<'_> {
         if written != file.size || hash.finalize().to_hex().as_str() != file.hash {
             return Err(Error::Evidence("quality snapshot changed"));
         }
-        let sha = format!("{:x}", digest.finalize());
-        let sealed = self
-            .manager
-            .ingest
-            .seal_staged_file(&path, written, &sha)
+        drop(output);
+        let pending = Pending {
+            command_id: uuid::Uuid::now_v7().to_string(),
+            account_ref: self.plan.config.account_ref.clone(),
+            quota_account_ref: self.plan.config.quota_account_ref.clone(),
+            sha256: format!("{:x}", digest.finalize()),
+            file,
+            metadata,
+        };
+        let destination = self.plan.staged_path(&pending);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            path.persist_noclobber(&destination).map_err(|e| e.error)?;
+            #[cfg(unix)]
+            std::fs::File::open(destination.parent().ok_or(Error::Schema)?)?.sync_all()?;
+            Ok(())
+        })
+        .await??;
+        // Persist the intent before sealing or creating any catalog objects.
+        // Ambiguous database commits retain the private file for reconciliation.
+        self.manager
+            .store
+            .quality_stage(self.claim, pending.clone())
             .await?;
-        if sealed.hash != file.hash || sealed.size != written {
-            return Err(Error::Conflict);
-        }
-        let pending = self.stage(file, metadata).await?;
-        *phase = Phase::Staged;
-        if &self.credentials().await? != credentials {
-            return Err(Error::Conflict);
-        }
         Ok(pending)
     }
 }

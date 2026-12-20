@@ -94,7 +94,7 @@ pub(super) mod promotion_receipt {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-pub(super) mod file_owner {
+pub(crate) mod file_owner {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
     #[sea_orm(table_name = "trove_management_file_owner")]
@@ -113,7 +113,7 @@ pub(super) mod file_owner {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-pub(super) mod publication_owner {
+pub(crate) mod publication_owner {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
     #[sea_orm(table_name = "trove_management_publication_owner")]

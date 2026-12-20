@@ -3,10 +3,10 @@ use super::*;
 use crate::recently_deleted::ownership::LogicalFileOwner;
 use serde_json::Value;
 use trove_core::library::{
-    ItemContentKind, ItemFile, ItemMutation,
+    ItemContentKind, ItemMutation,
     catalog::{
         FILE_TYPE,
-        identity::AccountScope,
+        identity::{self, AccountScope},
         projection::{
             PublicationMetadata, PublishedFile, QUALITY_KEY, QUALITY_REVISION_KEY, QUALITY_VERIFIED,
         },
@@ -49,64 +49,113 @@ pub(super) fn proof<'a>(
 }
 
 impl PageRun<'_> {
-    pub(super) async fn stage(&self, file: ItemFile, metadata: Value) -> Result<Pending> {
+    async fn materialize(&self, pending: &Pending) -> Result<String> {
+        let file = &pending.file;
+        let sealed = self
+            .manager
+            .ingest
+            .seal_staged_file(&self.plan.staged_path(pending), file.size, &pending.sha256)
+            .await?;
+        if sealed.hash != file.hash || sealed.size != file.size {
+            return Err(Error::Conflict);
+        }
         let candidate = &self.claim.candidate;
-        let file_id = if candidate.file.hash == file.hash {
-            if file.size != candidate.file.size {
-                return Err(Error::Conflict);
-            }
+        if candidate.file.hash == file.hash {
+            return Ok(candidate.file_id.clone());
+        }
+        let title = pending.metadata["media"]["name"]
+            .as_str()
+            .ok_or(Error::Schema)?;
+        let created = self
+            .library
+            .apply(
+                pending.command_id.clone(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "source".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: title.into(),
+                    properties: Default::default(),
+                    file: Some(file.clone()),
+                }],
+            )
+            .await
+            .map_err(catalog_error)?;
+        created
+            .created_items
+            .get("source")
+            .cloned()
+            .ok_or(Error::Schema)
+    }
+
+    // A previous lease may have published before its settlement was committed.
+    // Recognize only the live exact result. Never create a File to test for replay.
+    async fn replay(
+        &self,
+        pending: &Pending,
+        public: &PublicationMetadata,
+        revision: &str,
+    ) -> Result<Outcome> {
+        let candidate = &self.claim.candidate;
+        let provider = &candidate.provider;
+        let same = candidate.file.hash == pending.file.hash;
+        let catalog = self.library.catalog();
+        let file_id = if same {
             candidate.file_id.clone()
         } else {
-            let title = metadata["media"]["name"].as_str().ok_or(Error::Schema)?;
-            let created = self
-                .library
-                .apply(
-                    uuid::Uuid::now_v7().to_string(),
-                    None,
-                    vec![ItemMutation::Create {
-                        temp_id: "source".into(),
-                        kind: ItemContentKind::File,
-                        types: vec![FILE_TYPE.into()],
-                        title: title.into(),
-                        properties: Default::default(),
-                        file: Some(file.clone()),
-                    }],
-                )
+            let member = public.member_external_id(provider).map_err(catalog_error)?;
+            let id = identity::file_external_id(&member, SOURCE_VARIANT).map_err(catalog_error)?;
+            let matches = catalog
+                .lookup(Some(FILE_TYPE.into()), id, String::new(), 2)
                 .await
                 .map_err(catalog_error)?;
-            created
-                .created_items
-                .get("source")
-                .ok_or(Error::Schema)?
-                .clone()
+            let [entry] = matches.entries.as_slice() else {
+                return Ok(Outcome::Blocked("binding_changed".into()));
+            };
+            entry.item.id.clone()
         };
-        let file = if candidate.file_id == file_id {
-            candidate.file.clone()
+        let file = PublishedFile {
+            item_id: &file_id,
+            file: Some(if same { &candidate.file } else { &pending.file }),
+            ..Default::default()
+        };
+        let applied = catalog
+            .plan_quality_upgrade(
+                provider,
+                file,
+                public,
+                &candidate.file_id,
+                &candidate.file,
+                revision,
+            )
+            .await
+            .is_ok_and(|plan| plan.is_empty());
+        Ok(if applied {
+            Outcome::Succeeded
         } else {
-            file
-        };
-        let pending = Pending {
-            file_id,
-            file,
-            metadata,
-        };
-        self.manager
-            .store
-            .quality_stage(self.claim, pending.clone())
-            .await?;
-        Ok(pending)
+            Outcome::Blocked("binding_changed".into())
+        })
     }
 
     pub(super) async fn publish(&self, pending: &Pending) -> Result<Outcome> {
         let candidate = &self.claim.candidate;
         let (public, revision, hash, mime) = proof(candidate, &pending.metadata)?;
-        let same = pending.file_id == candidate.file_id;
+        let same = pending.file.hash == candidate.file.hash;
         if pending.file.hash != hash
-            || (!same && pending.file.media_type != mime)
-            || (same && pending.file != candidate.file)
+            || pending.file.media_type != mime
+            || (same && pending.file.size != candidate.file.size)
         {
             return Err(Error::Conflict);
         }
+        self.authorize_publication(pending).await?;
+        if !self.eligible().await? {
+            return self.replay(pending, &public, revision).await;
+        }
+        if self.stop.is_cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        let file_id = self.materialize(pending).await?;
         let space = self.library.space();
         let provider = &candidate.provider;
         let member_key = public
@@ -119,7 +168,7 @@ impl PageRun<'_> {
                 .reserve_file_ownership(
                     &space,
                     None,
-                    &pending.file_id,
+                    &file_id,
                     &LogicalFileOwner {
                         source_provider: provider.clone(),
                         work_key: public
@@ -136,7 +185,7 @@ impl PageRun<'_> {
                 .item_set_local_file(
                     &space,
                     &LocalFileState {
-                        item_id: pending.file_id.clone(),
+                        item_id: file_id.clone(),
                         hash: hash.to_owned(),
                         source_pairing_id: None,
                         selected: true,
@@ -166,28 +215,13 @@ impl PageRun<'_> {
         }
         let catalog = self.library.catalog();
         let file = PublishedFile {
-            item_id: &pending.file_id,
-            file: Some(&pending.file),
+            item_id: &file_id,
+            file: Some(if same { &candidate.file } else { &pending.file }),
             ..Default::default()
         };
+        self.authorize_publication(pending).await?;
         if !self.eligible().await? {
-            // Publication may have committed just before the previous lease was lost.
-            // Only an already applied, identical plan is a successful replay.
-            if let Ok(plan) = catalog
-                .plan_quality_upgrade(
-                    provider,
-                    file,
-                    &public,
-                    &candidate.file_id,
-                    &candidate.file,
-                    revision,
-                )
-                .await
-                && plan.is_empty()
-            {
-                return Ok(Outcome::Succeeded);
-            }
-            return Ok(Outcome::Blocked("binding_changed".into()));
+            return self.replay(pending, &public, revision).await;
         }
         if self.stop.is_cancelled() {
             return Ok(Outcome::Cancelled);
