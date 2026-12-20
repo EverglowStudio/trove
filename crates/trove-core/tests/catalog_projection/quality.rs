@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::Arc;
-use trove_core::library::views::ViewTarget;
+use trove_core::library::{ItemVersion, views::ViewTarget};
 
 const REVISION: &str = "page-revision-1";
 const IMPORT: i64 = 1_700_000_000_000;
@@ -28,6 +28,18 @@ fn metadata(variant: &str) -> PublicationMetadata {
             data["media"]["height"] = json!(2400);
             data["media"]["source_rel_path"] = json!("Elsewhere/007.webp");
             data["work"]["title"] = json!("Unrelated replacement title");
+        }
+        "alternate" => {
+            data["media"]["variant_key"] = json!("alternate");
+            data["media"]["is_preferred"] = json!(false);
+            data["media"]["name"] = json!("007.webp");
+            data["media"]["mime"] = json!("image/webp");
+            data["media"]["width"] = json!(1800);
+            data["media"]["height"] = json!(2400);
+            data["media"]["ext"] = json!({"keep_archive":true});
+        }
+        "other" => {
+            data["media"]["variant_key"] = json!("other");
         }
         "original" => (),
         _ => unreachable!(),
@@ -141,6 +153,29 @@ impl Fixture {
                 &self.old,
                 REVISION,
             )
+            .await
+    }
+
+    async fn add_archive(&self) {
+        Box::pin(self.library.catalog().project_metadata(
+            PROVIDER,
+            PublishedFile {
+                item_id: &self.new_id,
+                file: Some(&self.new),
+                view: Some(&provider()),
+                first_published_at_ms: Some(IMPORT + 86_400_000),
+                ..Default::default()
+            },
+            &metadata("alternate"),
+        ))
+        .await
+        .unwrap();
+    }
+
+    async fn prefer_archive(&self, version: ItemVersion) -> Result<(), weft_core::ConnectError> {
+        self.library
+            .catalog()
+            .prefer_local_quality_at(PROVIDER, &self.artifact, &self.new_id, &self.new, version)
             .await
     }
 
@@ -358,11 +393,22 @@ async fn default_key_needs_original_file_evidence_and_replays_do_not_add_a_page(
 
 #[tokio::test]
 async fn verified_same_bytes_preserve_the_binding_and_its_variant_claim() {
-    let f = Box::pin(Fixture::new("resized")).await;
+    for variant in ["original", "resized"] {
+        Box::pin(verify_same_bytes(variant)).await;
+    }
+}
+
+async fn verify_same_bytes(variant: &str) {
+    let f = Box::pin(Fixture::new(variant)).await;
     let original = f.library.get(f.old_id.clone()).await.unwrap();
+    let original_artifact = f.library.get(f.artifact.clone()).await.unwrap();
     let old_binding = edges(&f.library, &f.artifact, ARTIFACT_FILE_RELATION)
         .await
         .remove(0);
+    let native = presets::native().identity;
+    let date = presets::date_type().identity;
+    let old_native = Box::pin(read_view(&f.library, native.clone())).await;
+    let old_date = Box::pin(read_view(&f.library, date.clone())).await;
     let duplicate = f
         .owner
         .files()
@@ -389,6 +435,7 @@ async fn verified_same_bytes_preserve_the_binding_and_its_variant_claim() {
         .unwrap();
     }
     Box::pin(f.rescan("resized")).await;
+    Box::pin(f.rescan("original")).await;
     let state = f.library.state().await.unwrap();
     assert_eq!(state.change_head, before.change_head + 1);
     assert_eq!(original, f.library.get(f.old_id.clone()).await.unwrap());
@@ -396,9 +443,48 @@ async fn verified_same_bytes_preserve_the_binding_and_its_variant_claim() {
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[0].id, old_binding.id);
     assert_eq!(bindings[0].child, f.old_id);
-    assert_eq!(bindings[0].properties[VARIANT_KEY], "resized");
+    assert_eq!(bindings[0].properties[VARIANT_KEY], variant);
     assert_eq!(bindings[0].properties[EXT_PROPERTY]["quality"], "verified");
-    assert_eq!(bindings[0].properties[EXT_PROPERTY]["keep"], true);
+    if variant == "resized" {
+        assert_eq!(bindings[0].properties[EXT_PROPERTY]["keep"], true);
+    }
+    assert_eq!(bindings[0].name, "007.webp");
+    assert_eq!(
+        bindings[0].properties[TimeField::BindingImported.property()],
+        IMPORT
+    );
+    assert_eq!(
+        bindings[0].properties[DATE_FACTS],
+        old_binding.properties[DATE_FACTS]
+    );
+    let artifact = f.library.get(f.artifact.clone()).await.unwrap();
+    assert_eq!(artifact.summary.title, "007.webp");
+    assert_eq!(
+        artifact.properties[DATE_FACTS],
+        original_artifact.properties[DATE_FACTS]
+    );
+    for properties in [&bindings[0].properties, &artifact.properties] {
+        assert_eq!(properties[MEDIA_MIME], "image/webp");
+        assert_eq!(properties[WIDTH], 1800);
+        assert_eq!(properties[HEIGHT], 2400);
+        assert_eq!(properties[PRESENTATION_FACTS]["original_name"], "007.webp");
+        assert_eq!(
+            properties[PRESENTATION_FACTS]["source_relative_path"],
+            "Book/007.jpg"
+        );
+    }
+    for (view, old) in [(native, old_native), (date, old_date)] {
+        let actual = Box::pin(read_view(&f.library, view)).await;
+        assert_eq!(old.len(), 1);
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].1, f.old_id);
+        assert_eq!(actual[0].2, f.old);
+        let (filename, parent) = actual[0].0.split_last().unwrap();
+        let (old_filename, old_parent) = old[0].0.split_last().unwrap();
+        assert_eq!(parent, old_parent);
+        assert!(old_filename.ends_with(".jpg"), "{old_filename}");
+        assert!(filename.ends_with(".webp"), "{filename}");
+    }
     assert!(
         !f.library
             .get(duplicate_id)
@@ -488,16 +574,14 @@ async fn changed_graph_deleted_items_or_replaced_file_cannot_commit_a_stale_upgr
     f.owner.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn conflicting_primary_blocks_switch_and_independent_attachment_stays_visible() {
-    let f = Box::pin(Fixture::new("resized")).await;
+async fn extra_representation(f: &Fixture, role: &str) -> ItemEdge {
     let library = &f.library;
     let path = f.temp.path().join("extra");
     fs::write(&path, b"another representation").unwrap();
     let extra = f.owner.files().unwrap().import_file(path).await.unwrap();
     let extra_id = publish(library, &extra, "extra.bin").await;
-    let extra_ref = ItemRef::Id(extra_id.clone());
-    let link = |role: &str| ItemMutation::Link {
+    let extra_ref = ItemRef::Id(extra_id);
+    let link = ItemMutation::Link {
         temp_id: "extra".into(),
         parent: ItemRef::Id(f.artifact.clone()),
         child: extra_ref.clone(),
@@ -531,47 +615,45 @@ async fn conflicting_primary_blocks_switch_and_independent_attachment_stays_visi
                     type_id: CATALOG_TYPE.into(),
                 },
                 ItemMutation::AddType {
-                    item: extra_ref.clone(),
+                    item: extra_ref,
                     type_id: FILE_TYPE.into(),
                 },
-                link("primary"),
+                link,
             ],
         )
         .await
         .unwrap()
         .created_edges["extra"]
         .clone();
+    edges(library, &f.artifact, ARTIFACT_FILE_RELATION)
+        .await
+        .into_iter()
+        .find(|edge| edge.id == extra_edge)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn conflicting_primary_blocks_switch_and_independent_attachment_stays_visible() {
+    let f = Box::pin(Fixture::new("resized")).await;
+    let library = &f.library;
+    let extra = extra_representation(&f, "primary").await;
     let state = library.state().await.unwrap();
     assert_eq!(
         Box::pin(f.upgrade()).await.unwrap_err().code,
         ErrorCode::FailedPrecondition
     );
     assert_eq!(state, library.state().await.unwrap());
-    let attachment_id = library
-        .apply(
-            "add-independent".into(),
-            None,
-            vec![
-                ItemMutation::Unlink {
-                    edge_id: extra_edge,
-                },
-                link("attachment"),
-            ],
-        )
-        .await
-        .unwrap()
-        .created_edges["extra"]
-        .clone();
+    set_edge_field(&f, &extra.id, MEDIA_ROLE, "attachment".into()).await;
     let attachment = edges(library, &f.artifact, ARTIFACT_FILE_RELATION)
         .await
         .into_iter()
-        .find(|edge| edge.id == attachment_id)
+        .find(|edge| edge.id == extra.id)
         .unwrap();
     Box::pin(f.upgrade()).await.unwrap();
     let bindings = edges(library, &f.artifact, ARTIFACT_FILE_RELATION).await;
     assert_eq!(bindings.len(), 2);
     assert!(bindings.contains(&attachment));
-    let expected = BTreeSet::from([f.new_id.clone(), extra_id.clone()]);
+    let expected = BTreeSet::from([f.new_id.clone(), extra.child]);
     for view in [presets::native().identity, presets::date_type().identity] {
         let files = Box::pin(read_view(library, view)).await;
         assert_eq!(files.len(), 2);
@@ -584,6 +666,186 @@ async fn conflicting_primary_blocks_switch_and_independent_attachment_stays_visi
         );
     }
     f.owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_archive_keeps_one_page_and_its_attachment_in_both_directories_on_replay() {
+    for reading in ["original", "resized"] {
+        Box::pin(local_archive_read_back(reading)).await;
+    }
+}
+
+async fn local_archive_read_back(reading: &str) {
+    let f = Box::pin(Fixture::new(reading)).await;
+    let library = &f.library;
+    Box::pin(f.add_archive()).await;
+    if reading == "resized" {
+        let archive = edges(library, &f.artifact, ARTIFACT_FILE_RELATION)
+            .await
+            .into_iter()
+            .find(|edge| edge.child == f.new_id)
+            .unwrap();
+        set_edge_field(&f, &archive.id, SOURCE_PROPERTY, "local".into()).await;
+    }
+    let attachment = extra_representation(&f, "attachment").await;
+    let original = library.get(f.old_id.clone()).await.unwrap();
+    let archive = library.get(f.new_id.clone()).await.unwrap();
+    let work = library.get(f.work.clone()).await.unwrap();
+    let artifact = library.get(f.artifact.clone()).await.unwrap();
+    let prior = edges(library, &f.artifact, ARTIFACT_FILE_RELATION).await;
+    assert_eq!(prior.len(), 3);
+    let previous = prior.iter().find(|edge| edge.child == f.new_id).unwrap();
+    assert_eq!(previous.properties[IS_PREFERRED], false);
+    let before = library.state().await.unwrap();
+    Box::pin(f.prefer_archive(before.applied_version))
+        .await
+        .unwrap();
+    let after = library.state().await.unwrap();
+    assert_eq!(after.change_head, before.change_head + 1);
+    assert_eq!(work, library.get(f.work.clone()).await.unwrap());
+    assert_eq!(original, library.get(f.old_id.clone()).await.unwrap());
+    assert_eq!(archive, library.get(f.new_id.clone()).await.unwrap());
+    let mut reader = f
+        .owner
+        .files()
+        .unwrap()
+        .open_reader(&f.old.hash)
+        .await
+        .unwrap();
+    assert_eq!(reader.read_at(0, f.old.size).unwrap().as_ref(), BYTES);
+    drop(reader);
+    let current = library.get(f.artifact.clone()).await.unwrap();
+    assert_eq!(
+        current.properties[DATE_FACTS],
+        artifact.properties[DATE_FACTS]
+    );
+    assert_eq!(
+        current.properties[TimeField::FirstImport.property()],
+        IMPORT
+    );
+    assert_eq!(
+        current.properties[TimeField::LatestImport.property()],
+        IMPORT
+    );
+    assert_eq!(current.properties[EXT_PROPERTY]["quality"], "archive");
+    assert!(
+        current.properties[EXT_PROPERTY]
+            .get("quality_revision")
+            .is_none()
+    );
+    assert_eq!(current.properties[EXT_PROPERTY]["keep_archive"], true);
+    if reading == "resized" {
+        assert_eq!(current.properties[EXT_PROPERTY]["keep"], true);
+    }
+    assert_eq!(current.properties[PAGE_ORDINAL], 7);
+    let bindings = edges(library, &f.artifact, ARTIFACT_FILE_RELATION).await;
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.contains(&attachment));
+    let page = bindings.iter().find(|edge| edge.child == f.new_id).unwrap();
+    assert_eq!(page.id, previous.id);
+    assert_eq!(page.properties[VARIANT_KEY], "alternate");
+    assert_eq!(page.properties[IS_PREFERRED], true);
+    assert_eq!(page.properties[EXT_PROPERTY]["quality"], "archive");
+    assert_eq!(page.properties[EXT_PROPERTY]["keep_archive"], true);
+    assert_eq!(
+        page.properties[TimeField::BindingImported.property()],
+        IMPORT
+    );
+    assert_eq!(page.properties[DATE_FACTS], previous.properties[DATE_FACTS]);
+
+    Box::pin(f.rescan("original")).await;
+    Box::pin(f.rescan("resized")).await;
+    assert_eq!(after, library.state().await.unwrap());
+    for view in [presets::native().identity, presets::date_type().identity] {
+        let files = Box::pin(read_view(library, view)).await;
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|(_, id, _)| id == &attachment.child));
+        let (path, _, file) = files.iter().find(|(_, id, _)| id == &f.new_id).unwrap();
+        assert_eq!(file, &f.new);
+        assert!(path.last().unwrap().ends_with(".webp"));
+    }
+    library
+        .apply(
+            "remove-local-page".into(),
+            None,
+            vec![ItemMutation::Unlink {
+                edge_id: page.id.clone(),
+            }],
+        )
+        .await
+        .unwrap();
+    let removed = library.state().await.unwrap();
+    Box::pin(f.rescan("original")).await;
+    Box::pin(f.rescan("resized")).await;
+    assert_eq!(removed, library.state().await.unwrap());
+    assert_eq!(
+        edges(library, &f.artifact, ARTIFACT_FILE_RELATION).await,
+        vec![attachment]
+    );
+    f.owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_archive_rejects_stale_evidence_wrong_page_and_conflicting_primaries() {
+    let f = Box::pin(Fixture::new("original")).await;
+    let library = &f.library;
+    let stale = library.state().await.unwrap().applied_version;
+    Box::pin(f.add_archive()).await;
+    let before = library.state().await.unwrap();
+    assert_eq!(
+        Box::pin(f.prefer_archive(stale)).await.unwrap_err().code,
+        ErrorCode::Aborted
+    );
+    let result = Box::pin(library.catalog().prefer_local_quality_at(
+        PROVIDER,
+        &f.artifact,
+        &f.new_id,
+        &f.old,
+        before.applied_version.clone(),
+    ))
+    .await;
+    assert_eq!(result.unwrap_err().code, ErrorCode::FailedPrecondition);
+    assert_eq!(before, library.state().await.unwrap());
+    let bindings = edges(library, &f.artifact, ARTIFACT_FILE_RELATION).await;
+    let archive = bindings.iter().find(|edge| edge.child == f.new_id).unwrap();
+    for (key, value) in [
+        (PAGE_ORDINAL, json!(1)),
+        (SOURCE_KEY, json!("another member")),
+        (SOURCE_PROPERTY, json!("another-source")),
+    ] {
+        set_edge_field(&f, &archive.id, key, value).await;
+        assert_archive_rejected(&f).await;
+        set_edge_field(&f, &archive.id, key, archive.properties[key].clone()).await;
+    }
+    extra_representation(&f, "primary").await;
+    assert_archive_rejected(&f).await;
+    assert_eq!(
+        edges(library, &f.artifact, ARTIFACT_FILE_RELATION)
+            .await
+            .len(),
+        3
+    );
+    f.owner.close().await.unwrap();
+
+    let f = Box::pin(Fixture::new("other")).await;
+    Box::pin(f.add_archive()).await;
+    assert_archive_rejected(&f).await;
+    assert_eq!(
+        edges(&f.library, &f.artifact, ARTIFACT_FILE_RELATION)
+            .await
+            .len(),
+        2
+    );
+    f.owner.close().await.unwrap();
+}
+
+async fn assert_archive_rejected(f: &Fixture) {
+    let before = f.library.state().await.unwrap();
+    let error = Box::pin(f.prefer_archive(before.applied_version.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::FailedPrecondition);
+    assert_eq!(before, f.library.state().await.unwrap());
 }
 
 #[tokio::test]
@@ -658,17 +920,21 @@ async fn equal_bytes_owned_by_another_member_cannot_prove_quality() {
 }
 
 async fn set_binding_field(f: &Fixture, key: &str, value: Value) {
-    use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
     let binding = edges(&f.library, &f.artifact, ARTIFACT_FILE_RELATION)
         .await
         .remove(0);
+    set_edge_field(f, &binding.id, key, value).await;
+}
+
+async fn set_edge_field(f: &Fixture, id: &str, key: &str, value: Value) {
+    use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
     let head = f.library.state().await.unwrap().change_head;
     f.library
         .apply(
             format!("set-field-{head}"),
             None,
             vec![ItemMutation::EditEdgeProperties {
-                edge_id: binding.id,
+                edge_id: id.into(),
                 mutations: vec![ItemPropertyMutation::MapSet {
                     path: vec![],
                     key: key.into(),
