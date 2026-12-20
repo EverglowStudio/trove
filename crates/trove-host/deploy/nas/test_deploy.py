@@ -1575,12 +1575,16 @@ class RollingHostUpgrade(unittest.TestCase):
 
     def _mk_container(self, cid, service, image, restart="unless-stopped"):
         mounts = []
+        specs = []
         if service in ("nas-blue", "nas-green"):
             mounts.append({"Type": "bind", "Source": str(self.root / "plugins"), "Destination": "/plugins", "RW": False})
+        if service in ("worker-supervisor", "worker-supervisor-next"):
+            mounts.append({"Type": "bind", "Source": str(self.scratch), "Destination": "/scratch", "RW": True})
+            specs.append({"Type": "bind", "Source": str(self.scratch), "Target": "/scratch", "BindOptions": {}})
         return {
             "Id": cid, "Name": "/" + cid, "Image": image,
             "Config": {"Labels": {**self.managed_labels, "com.docker.compose.service": service}},
-            "HostConfig": {"RestartPolicy": {"Name": restart}},
+            "HostConfig": {"RestartPolicy": {"Name": restart}, "Mounts": specs},
             "State": {"Running": True, "Status": "running", "StartedAt": f"t-{self.clock}-{cid}", "ExitCode": 0},
             "Mounts": mounts,
         }
@@ -1714,6 +1718,8 @@ class RollingHostUpgrade(unittest.TestCase):
                 self.slot_health_ports[cid] = listen
                 self.slot_health_envs[cid] = dict(svc_cfg.get("environment") or {})
             self.containers[cid] = self._mk_container(cid, svc, img, restart=restart)
+            if svc in ("worker-supervisor", "worker-supervisor-next") and "scratch_fault" in self.faults:
+                self.faults["scratch_fault"](self.containers[cid])
             self.networks[0]["Containers"][cid] = {}
             if svc in ("nas-blue", "nas-green"):
                 slot = svc.removeprefix("nas-")
@@ -1732,6 +1738,12 @@ class RollingHostUpgrade(unittest.TestCase):
             return b"ok"
         if args[0] == "exec":
             cid = args[1]
+            if args[2] == "/bin/sh":
+                self.assertEqual(args[3:], ("-ec", "test -d /scratch && test -w /scratch && test -x /scratch"))
+                self.events.append(("scratch-check", cid))
+                if self.faults.get("scratch_denied"):
+                    raise subprocess.CalledProcessError(1, args)
+                return b""
             if args[2] == "/usr/local/bin/trove-healthcheck":
                 self.events.append(("healthcheck", cid))
                 if not self.containers.get(cid, {}).get("State", {}).get("Running"):
@@ -2341,6 +2353,223 @@ class RollingHostUpgrade(unittest.TestCase):
         self.assertEqual(self.ns["read_committed_slot"]()["active_ingress_image"], self.ing_img3)
         self.assertEqual(self.containers["analyzer-1"], analyzer_before)
 
+    def prepare_live_template(self):
+        # Reconstruct the exact preceding template by removing only the
+        # supervisor entry. Neither the NAS slot nor any service may differ.
+        bind = (b"    - type: bind\n"
+                b"      source: ${SCRATCH_ROOT:?dedicated scratch directory required}\n"
+                b"      target: /scratch\n      bind:\n        create_host_path: false\n")
+        candidate = self.base / "candidate"
+        candidate.mkdir()
+        for name in ("deploy", "compose.rolling.yaml"):
+            (candidate / name).write_bytes(Path(__file__).with_name(name).read_bytes())
+        self.ns["SCRIPT"] = candidate / "deploy"
+        template = (candidate / "compose.rolling.yaml").read_bytes()
+        head, anchor, rest = template.partition(b"x-worker-supervisor-common: &worker-supervisor-common\n")
+        self.assertEqual(head.count(bind), 1)
+        self.assertEqual(rest.partition(b"\nnetworks:")[0].count(bind), 1)
+        old = head + anchor + rest.replace(bind, b"", 1)
+        self.assertEqual(hashlib.sha256(old).hexdigest(), self.ns["PRE_SUPERVISOR_SCRATCH_SHA256"])
+        self.assertEqual(hashlib.sha256(template).hexdigest(), self.ns["SUPERVISOR_SCRATCH_SHA256"])
+        (self.root / "compose.rolling.yaml").write_bytes(old)
+        (self.root / "deploy").write_bytes(b"#!/bin/sh\n# previous deployment\n")
+        (self.root / "deploy").chmod(0o700)
+        old_script = self.ns["sha256_file"](self.root / "deploy")
+        ids = {name: self.ns["bind_path"](name).stat().st_ino
+               for name in (".", *self.ns["BINDS"], *self.ns["ROLLING_BINDS"])}
+        self.ns["session"].update(created_dirs=ids, rolling_compose_sha256=hashlib.sha256(old).hexdigest())
+        self.ns["save_session"]()
+        reg = dict(root=str(self.root), volume_root=str(self.volume), scratch_root=str(self.scratch),
+                   rolling=True, deploy_sha256=old_script, root_identity=ids["."],
+                   volume_identity=ids["volume"], scratch_identity=ids["scratch"])
+        self.ns["marker"].write_text(json.dumps(reg))
+        self.ns["write_committed_slot"](self.ns["build_committed_slot"]({"NAS_IMAGE": self.img_a}))
+        self.containers["test-worker-supervisor-1"]["Mounts"].clear()
+        self.containers["test-worker-supervisor-1"]["HostConfig"]["Mounts"].clear()
+        return SimpleNamespace(
+            project="test", session=None, release=None, analyzer_image=None, plugins_only=False,
+            from_deploy_sha256=old_script, to_deploy_sha256=self.ns["sha256_file"](self.ns["SCRIPT"]),
+            to_rolling_compose_sha256=hashlib.sha256(template).hexdigest(), apply=True,
+        )
+
+    def test_live_template_only_publishes_scratch_bind_and_preserves_running_services(self):
+        args = self.prepare_live_template()
+        receipt = self.ns["marker"]
+        registered = json.loads(receipt.read_bytes())
+        registered["rolling_enable_receipt"] = dict(
+            from_deploy_sha256="a" * 64, to_deploy_sha256=args.from_deploy_sha256,
+            to_rolling_compose_sha256=self.ns["PRE_SUPERVISOR_SCRATCH_SHA256"])
+        receipt.write_text(json.dumps(registered))
+        session = self.root / "session-manifest.json"
+        template = self.root / "compose.rolling.yaml"
+        controls = [self.root / "compose.yaml", self.root / "current", self.root / "active_slot",
+                    self.ns["committed_slot_path"](), *self.root.glob("releases/*.env")]
+        originals = {p: (p.stat().st_ino, p.read_bytes()) for p in controls}
+        services = json.loads(json.dumps(self.containers))
+        files = [receipt, session, template, self.root / "deploy"]
+        before = [p.read_bytes() for p in files]
+        with self.assertRaisesRegex(self.refused, "worker_supervisor_scratch_required"):
+            self.ns["worker_supervisor_upgrade"](self.sup_img2)
+        self.assertFalse(self.compose_starts)
+        args.apply = False
+        old_script, args.from_deploy_sha256 = args.from_deploy_sha256, None
+        self.ns["locked"]("enable-rolling", args)
+        facts = self.ns["facts"]
+        self.assertTrue(facts["live_supervisor_scratch"] and facts["dry_run"] and facts["analyzer"]["verified"])
+        self.assertEqual(facts["from_rolling_compose_sha256"], self.ns["PRE_SUPERVISOR_SCRATCH_SHA256"])
+        self.assertEqual(facts["from_deploy_sha256"], old_script)
+        args.apply = True
+        with self.assertRaisesRegex(self.refused, "rolling_template_checksums_required"):
+            self.ns["locked"]("enable-rolling", args)
+        self.assertEqual([p.read_bytes() for p in files], before)
+        args.from_deploy_sha256 = old_script
+        self.ns["locked"]("enable-rolling", args)
+        self.assertEqual(self.ns["sha256_file"](template), args.to_rolling_compose_sha256)
+        self.assertEqual(json.loads(session.read_bytes())["rolling_compose_sha256"], args.to_rolling_compose_sha256)
+        self.assertEqual(json.loads(receipt.read_bytes())["rolling_enable_receipt"], {
+            "from_deploy_sha256": old_script, "to_deploy_sha256": args.to_deploy_sha256,
+            "from_rolling_compose_sha256": self.ns["PRE_SUPERVISOR_SCRATCH_SHA256"],
+            "to_rolling_compose_sha256": args.to_rolling_compose_sha256,
+        })
+        installed = [(p.stat().st_ino, p.read_bytes()) for p in files]
+        self.ns["locked"]("enable-rolling", args)
+        self.assertEqual([(p.stat().st_ino, p.read_bytes()) for p in files], installed)
+        self.assertEqual(originals, {p: (p.stat().st_ino, p.read_bytes()) for p in controls})
+        self.assertEqual(self.containers, services)
+        self.assertEqual(self.sup_transfers["test-worker-supervisor-1"], [2, 1, 0])
+        self.assertTrue(all(event[0] == "host-status" for event in self.events))
+        self.ns["worker_supervisor_upgrade"](self.sup_img2, "/slots/worker-supervisor-v2.sock")
+        self.assertTrue(self.ns["facts"]["supervisor_scratch_verified"])
+        for cid in ("test-nas-blue-1", "analyzer-1", "test-ingress-1", "test-pg-1"):
+            self.assertEqual(self.containers[cid], services[cid])
+
+    def test_live_template_rejects_analyzer_scratch_access_and_replaced_directory(self):
+        args = self.prepare_live_template()
+        marker = self.ns["marker"].read_bytes()
+        mounts = self.containers["analyzer-1"]["Mounts"]
+        mounts.append({"Type": "bind", "Source": str(self.scratch), "Destination": "/scratch", "RW": True})
+        with self.assertRaisesRegex(self.refused, "overbroad_analyzer_mount"):
+            self.ns["locked"]("enable-rolling", args)
+        mounts.pop()
+        self.scratch.rename(self.base / "other")
+        self.scratch.mkdir(mode=0o700)
+        with self.assertRaisesRegex(self.refused, "directory_identity_mismatch"):
+            self.ns["locked"]("enable-rolling", args)
+        self.assertEqual(self.ns["marker"].read_bytes(), marker)
+        self.assertFalse(self.events)
+
+    def test_live_template_resume_each_publication_and_refuse_changed_inputs(self):
+        for phase in ("journal", "deploy", "compose.rolling.yaml", "session-manifest.json", "receipt"):
+            with self.subTest(phase=phase):
+                self.setUp()
+                args = self.prepare_live_template()
+                marker = self.ns["marker"]
+                write = self.ns["write"]
+
+                def crash_after_write(path, data, **kwargs):
+                    write(path, data, **kwargs)
+                    step = path.name
+                    if path == marker:
+                        step = "journal" if "pending_rolling_enable" in json.loads(data) else "receipt"
+                    if step == phase:
+                        raise OSError("interrupted")
+
+                with patch.dict(self.ns, write=crash_after_write), self.assertRaisesRegex(OSError, "interrupted"):
+                    self.ns["locked"]("enable-rolling", args)
+                if phase != "receipt":
+                    reg = json.loads(marker.read_bytes())
+                    self.assertEqual(reg["pending_rolling_enable"]["from_rolling_compose_sha256"],
+                                     self.ns["PRE_SUPERVISOR_SCRATCH_SHA256"])
+                    with self.assertRaisesRegex(self.refused, "rolling_enable_incomplete"):
+                        self.ns["locked"]("state", args)
+                    reg["pending_rolling_enable"]["from_rolling_compose_sha256"] = "0" * 64
+                    original_marker = marker.read_bytes()
+                    marker.write_text(json.dumps(reg))
+                    with self.assertRaisesRegex(self.refused, "rolling_enable_conflict"):
+                        self.ns["locked"]("enable-rolling", args)
+                    marker.write_bytes(original_marker)
+                self.ns["locked"]("enable-rolling", args)
+                self.assertNotIn("pending_rolling_enable", json.loads(marker.read_bytes()))
+                self.assertEqual(self.ns["sha256_file"](self.root / "deploy"), args.to_deploy_sha256)
+                self.assertTrue(self.ns["is_rolling_stack"]())
+                self.assertTrue(all(event[0] == "host-status" for event in self.events))
+
+    def test_live_template_refuses_other_versions_and_unproven_writer(self):
+        args = self.prepare_live_template()
+        installed = self.root / "compose.rolling.yaml"
+        candidate = self.ns["SCRIPT"].with_name("compose.rolling.yaml")
+        marker = self.ns["marker"].read_bytes()
+        session = self.root / "session-manifest.json"
+        before = session.read_bytes()
+        old, new = installed.read_bytes(), candidate.read_bytes()
+        # A matching, locally recalculated digest cannot authorize another
+        # source version, an extra edit, or a pre-replaced template.
+        self.containers.pop("analyzer-1")
+        for source, target, saved in [
+            (old, new + b"# another change\n", old),
+            (old + b"# previous version\n", new + b"# previous version\n", old + b"# previous version\n"),
+            (old + b"# another source\n", new, old + b"# another source\n"),
+            (new, new, old),
+            (new, new, new),
+            (old, old, old),
+        ]:
+            installed.write_bytes(source)
+            candidate.write_bytes(target)
+            args.to_rolling_compose_sha256 = hashlib.sha256(target).hexdigest()
+            session.write_text(json.dumps(dict(json.loads(before), rolling_compose_sha256=hashlib.sha256(saved).hexdigest())))
+            with self.assertRaisesRegex(self.refused, "containers_still_running"):
+                self.ns["locked"]("enable-rolling", args)
+            self.assertEqual(installed.read_bytes(), source)
+            self.assertEqual(self.ns["marker"].read_bytes(), marker)
+        installed.write_bytes(old)
+        candidate.write_bytes(new)
+        args.to_rolling_compose_sha256 = hashlib.sha256(new).hexdigest()
+        session.write_bytes(before)
+        self.slot_meta["test-nas-blue-1"]["holds_root_lock"] = False
+        with self.assertRaisesRegex(self.refused, "active_slot_not_writer"):
+            self.ns["locked"]("enable-rolling", args)
+        self.assertEqual(self.ns["marker"].read_bytes(), marker)
+        self.assertEqual(installed.read_bytes(), old)
+
+    def test_worker_supervisor_rejects_missing_foreign_readonly_or_auto_created_scratch(self):
+        for fault, mutate in {
+            "missing": lambda c: c["Mounts"].clear(),
+            "duplicate": lambda c: c["Mounts"].extend(c["Mounts"]),
+            "volume": lambda c: c["Mounts"][0].update(Type="volume"),
+            "wrong": lambda c: c["Mounts"][0].update(Source=str(self.volume)),
+            "readonly": lambda c: c["Mounts"][0].update(RW=False),
+            "no_spec": lambda c: c["HostConfig"]["Mounts"].clear(),
+            "spec_source": lambda c: c["HostConfig"]["Mounts"][0].update(Source=str(self.volume)),
+            "spec_readonly": lambda c: c["HostConfig"]["Mounts"][0].update(ReadOnly=True),
+            "create": lambda c: c["HostConfig"]["Mounts"][0].update(BindOptions={"CreateMountpoint": True}),
+            "permission": lambda c: None,
+        }.items():
+            with self.subTest(fault=fault):
+                self.events.clear()
+                self.faults = {"scratch_fault": mutate, "scratch_denied": fault == "permission"}
+                with self.assertRaisesRegex(self.refused, "worker_supervisor_scratch_"):
+                    self.ns["worker_supervisor_upgrade"](self.sup_img2, "/slots/worker-supervisor-v2.sock")
+                self.assertFalse(any(ev[0] == "worker-supervisor-switch" for ev in self.events))
+                self.assertNotIn("test-worker-supervisor-next-1", self.containers)
+                self.assertEqual(self.ns["read_committed_slot"]()["active_supervisor"], "worker-supervisor")
+                self.assertEqual(self.sup_transfers["test-worker-supervisor-1"], [2, 1, 0])
+                for cid in ("test-worker-supervisor-1", "test-nas-blue-1", "analyzer-1"):
+                    self.assertTrue(self.containers[cid]["State"]["Running"])
+
+    def test_worker_supervisor_checks_scratch_before_reconciling_a_lost_reply(self):
+        self.faults = {"fail_supervisor_switch_ambiguous_host_unreachable": True}
+        sock = "/slots/worker-supervisor-v2.sock"
+        with self.assertRaisesRegex(self.refused, "worker_supervisor_switch_ambiguous"):
+            self.ns["worker_supervisor_upgrade"](self.sup_img2, sock)
+        self.faults.clear()
+        self.events.clear()
+        self.containers["test-worker-supervisor-next-1"]["Mounts"].clear()
+        with self.assertRaisesRegex(self.refused, "worker_supervisor_scratch_mismatch"):
+            self.ns["worker_supervisor_upgrade"](self.sup_img2, sock)
+        self.assertEqual(self.active_sup_socket, sock)
+        self.assertEqual(self.ns["read_committed_slot"]()["active_supervisor"], "worker-supervisor")
+        self.assertFalse(any(ev[0] in ("stop", "rm", "compose", "worker-supervisor-switch") for ev in self.events))
+
     def test_worker_supervisor_upgrade_persists_socket_across_deploy_rollback_and_second_upgrade(self):
         analyzer_before = json.loads(json.dumps(self.containers["analyzer-1"]))
         # 1. First supervisor upgrade: worker-supervisor -> worker-supervisor-next.
@@ -2350,6 +2579,9 @@ class RollingHostUpgrade(unittest.TestCase):
         self.assertEqual(self.ns["facts"]["upgraded"], "worker-supervisor")
         self.assertEqual(self.ns["facts"]["active_supervisor"], "worker-supervisor-next")
         self.assertEqual(self.active_sup_socket, "/slots/worker-supervisor-v2.sock")
+        self.assertTrue(self.ns["facts"]["supervisor_scratch_verified"])
+        self.assertLess(self.events.index(("scratch-check", "test-worker-supervisor-next-1")),
+                        next(i for i, ev in enumerate(self.events) if ev[0] == "worker-supervisor-switch"))
         self.assertTrue(self.ns["facts"]["old_drained"])
         self.assertTrue(self.ns["facts"]["old_stopped"])
         self.assertFalse(self.containers["test-worker-supervisor-1"]["State"]["Running"])
@@ -2386,6 +2618,7 @@ class RollingHostUpgrade(unittest.TestCase):
             target_image=self.sup_img3, new_socket="/slots/worker-supervisor-v3.sock", expected_revision=self.rev_c)
         self.assertEqual(self.ns["facts"]["active_supervisor"], "worker-supervisor")
         self.assertEqual(self.ns["facts"]["old_service"], "worker-supervisor-next")
+        self.assertIn(("scratch-check", "test-worker-supervisor-1"), self.events)
         self.assertFalse(self.containers["test-worker-supervisor-next-1"]["State"]["Running"])
         self.assertTrue(self.containers["test-worker-supervisor-1"]["State"]["Running"])
         self.assertEqual(self.ns["read_committed_slot"]()["active_supervisor"], "worker-supervisor")

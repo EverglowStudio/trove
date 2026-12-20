@@ -120,6 +120,11 @@ x-worker-supervisor-common: &worker-supervisor-common
       bind:
         create_host_path: false
     - type: bind
+      source: ${SCRATCH_ROOT:?dedicated scratch directory required}
+      target: /scratch
+      bind:
+        create_host_path: false
+    - type: bind
       source: ${CONFIG_ROOT:?private configuration required}
       target: /config
       read_only: true

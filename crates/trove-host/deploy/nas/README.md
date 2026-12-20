@@ -188,6 +188,47 @@ into existing release `.env` files before replacing `compose.yaml`, and updates
 the session manifest and project registry so that a failed subsequent activation
 can roll back to the previous release cleanly.
 
+### Add scratch to an active rolling supervisor
+
+Both supervisor services inherit the same writable `/scratch` bind as the host
+slots. Compose must use the registered `SCRATCH_ROOT` with
+`create_host_path: false`. The live exception in `enable-rolling` accepts only
+the pinned template pair differing by this one bind. First installation, other
+template versions, and unrelated script updates still require a cold window.
+
+Run the preview with the approved revision's deployment bundle. Check
+`live_supervisor_scratch`, `active_slot`, the verified analyzer if present,
+`from_rolling_compose_sha256`, `rolling_compose_sha256`, `from_deploy_sha256`
+and `candidate_deploy`. After approval, use the same bundle and the original
+`from_deploy_sha256` for apply and any interrupted retry.
+
+```sh
+just trove-nas enable-rolling --root "$root" --project "$project" --manifest "$bundle" --dry-run
+just trove-nas enable-rolling --root "$root" --project "$project" --manifest "$bundle" \
+  --from-deploy-sha256 "$original_deploy_sha" --apply
+```
+
+This updates the deployment script, template and receipts without recreating
+containers or editing release env files. The active host must still hold the
+writer lock and match the committed slot and supervisor. A pending update
+blocks other actions until the same operation completes.
+
+Upgrade the supervisor separately using an approved image and a fresh socket.
+Keep the socket value for reconciliation if the switch reply is lost.
+
+```sh
+just trove-nas worker-supervisor-upgrade --root "$root" --project "$project" \
+  --image "$supervisor_image" --supervisor-socket "$next_socket"
+```
+
+The upgrade checks the installed template, directory identity, Docker bind
+specification, effective mount and write access as the container user before
+switching. Check `supervisor_scratch_verified`, `old_drained` and `old_stopped`.
+New transfers use the selected supervisor. In-flight work stays on the old
+supervisor until it drains. A drain timeout leaves that supervisor running.
+
+### Release pruning
+
 `prune` previews changes by default. It protects the current and previous
 releases plus the newest `--keep` release files, ordered by modification time.
 It checks retained release references, bind paths, containers in every state
