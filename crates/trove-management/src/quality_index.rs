@@ -1,0 +1,374 @@
+//! Offline, per-member quality inventory. Authorization and execution belong to the scheduler.
+
+mod evidence;
+#[cfg(test)]
+mod tests;
+
+use crate::{Error, ManagementStore, Result, recently_deleted::ownership::edge_variant_key, store};
+use serde_json::Value;
+use trove_core::library::{
+    Item, ItemContentKind, ItemEdge, ItemFilter, ItemList, ItemProperties, ItemPropertyFilter,
+    ItemPropertyOperator, ItemQuery, ItemQueryScope, ItemScalar, Library,
+    catalog::{
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, EXTERNAL_ID_PROPERTY, ExternalId, FILE_TYPE,
+        SOURCE_PROPERTY, WORK_ARTIFACT_RELATION, WORK_TYPE, facts,
+        identity::{self, AccountScope, MemberIdentity},
+    },
+};
+use weft_core::items::ItemFile;
+
+pub(crate) use evidence::{Evidence, EvidenceRow};
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Candidate {
+    pub provider: String,
+    pub work_key: String,
+    pub member_key: String,
+    pub source_url: String,
+    pub revision: Option<String>,
+    pub file_id: String,
+    pub file: ItemFile,
+    pub subscription_id: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Page {
+    pub candidates: Vec<Candidate>,
+    pub satisfied: u64,
+    pub verified: u64,
+    pub unknown: u64,
+    pub unlocated: u64,
+    pub excluded: u64,
+    pub next: Option<String>,
+}
+
+enum Status {
+    Upgrade(Candidate),
+    Satisfied,
+    Verified,
+    Unknown,
+    Unlocated,
+    Excluded,
+}
+
+fn catalog(error: weft_core::ConnectError) -> Error {
+    Error::Catalog(error.into())
+}
+
+fn exact(key: &str, value: &str) -> ItemPropertyFilter {
+    ItemPropertyFilter {
+        path: vec![key.into()],
+        operator: ItemPropertyOperator::Eq,
+        value: ItemScalar::String(value.into()),
+    }
+}
+
+async fn query(
+    library: &Library,
+    scope: ItemQueryScope,
+    kind: &str,
+    properties: Vec<ItemPropertyFilter>,
+    after: &str,
+    limit: u32,
+) -> Result<ItemList> {
+    library
+        .query(
+            ItemQuery {
+                scope,
+                predicate: ItemFilter {
+                    types: vec![kind.into()],
+                    properties,
+                }
+                .into(),
+                order: vec![],
+            },
+            after.into(),
+            limit,
+        )
+        .await
+        .map_err(catalog)
+}
+
+/// The cursor belongs to the provider's Artifact query. Neither a long Work nor
+/// a member with several representations can straddle a page boundary.
+pub(crate) async fn scan(
+    library: &Library,
+    store: &ManagementStore,
+    provider: &str,
+    after: &str,
+    limit: u32,
+    evidence: &Evidence,
+) -> Result<Page> {
+    let slug = identity::canonical_provider_slug(provider).map_err(catalog)?;
+    let artifacts = query(
+        library,
+        ItemQueryScope::All,
+        ARTIFACT_TYPE,
+        vec![
+            exact(facts::SOURCE_PROVIDER, &slug),
+            exact(facts::MEDIA_ROLE, "primary"),
+            exact(facts::MEDIA_KIND, "image"),
+        ],
+        after,
+        limit,
+    )
+    .await?;
+    let mut page = Page {
+        next: artifacts.has_more.then_some(artifacts.through),
+        ..Page::default()
+    };
+    for entry in artifacts.entries {
+        match classify(library, store, provider, &entry.item.id, evidence).await? {
+            Status::Upgrade(candidate) => page.candidates.push(candidate),
+            Status::Satisfied => page.satisfied += 1,
+            Status::Verified => page.verified += 1,
+            Status::Unknown => page.unknown += 1,
+            Status::Unlocated => page.unlocated += 1,
+            Status::Excluded => page.excluded += 1,
+        }
+    }
+    Ok(page)
+}
+
+/// Re-read the live graph, suppression and provenance before dispatch. A race
+/// with any graph publication invalidates this read, including a concurrent delete.
+pub(crate) async fn recheck(
+    library: &Library,
+    store: &ManagementStore,
+    candidate: &Candidate,
+    evidence: &Evidence,
+) -> Result<bool> {
+    let before = library.state().await.map_err(catalog)?;
+    let member = member_id(
+        &candidate.provider,
+        &candidate.work_key,
+        &candidate.member_key,
+    )?;
+    let entries = library
+        .catalog()
+        .lookup(Some(ARTIFACT_TYPE.into()), member, String::new(), 2)
+        .await
+        .map_err(catalog)?;
+    let [entry] = entries.entries.as_slice() else {
+        return Ok(false);
+    };
+    let status = classify(
+        library,
+        store,
+        &candidate.provider,
+        &entry.item.id,
+        evidence,
+    )
+    .await?;
+    if !matches!(status, Status::Upgrade(current) if &current == candidate) {
+        return Ok(false);
+    }
+    let after = library.state().await.map_err(catalog)?;
+    Ok(before.epoch == after.epoch && before.change_head == after.change_head)
+}
+
+fn external(provider: &str, value: &str) -> Result<ExternalId> {
+    Ok(ExternalId {
+        namespace: identity::canonical_entity_namespace(provider, &AccountScope::Shared)
+            .map_err(catalog)?,
+        value: value.to_owned(),
+    })
+}
+
+fn member_id(provider: &str, work: &str, media: &str) -> Result<ExternalId> {
+    MemberIdentity::platform(
+        provider,
+        AccountScope::Shared,
+        external(provider, work)?,
+        external(provider, media)?,
+    )
+    .external_id()
+    .map_err(catalog)
+}
+
+fn text<'a>(properties: &'a ItemProperties, key: &str) -> Option<&'a str> {
+    properties.get(key)?.as_str()
+}
+
+fn quality<'a>(edge: &'a ItemEdge, key: &str) -> Option<&'a str> {
+    edge.properties.get(facts::EXT_PROPERTY)?.get(key)?.as_str()
+}
+
+struct Member<'a> {
+    provider: &'a str,
+    work: &'a str,
+    media: &'a str,
+    ordinal: u64,
+    id: ExternalId,
+    key: String,
+}
+
+impl<'a> Member<'a> {
+    fn read(provider: &'a str, artifact: &'a Item) -> Option<Self> {
+        let props = &artifact.properties;
+        let facts = props.get(facts::PRESENTATION_FACTS)?;
+        let work = facts.get("provider_work_id")?.as_str()?;
+        let media = facts.get("provider_file_id")?.as_str()?;
+        let ordinal = props
+            .get(facts::PAGE_ORDINAL)?
+            .as_u64()
+            .filter(|v| *v > 0)?;
+        // A provider may use an opaque media ID. For a numbered external
+        // page identity, never substitute the local order of an imported volume.
+        if let Some((owner, number)) = media.rsplit_once(":page:")
+            && (owner != work || number.parse::<u64>().ok() != Some(ordinal))
+        {
+            return None;
+        }
+        let id = member_id(provider, work, media).ok()?;
+        let key = id.key().ok()?;
+        if text(props, EXTERNAL_ID_PROPERTY) != Some(&key)
+            || text(props, facts::SOURCE_KEY) != Some(&key)
+            || !identity::providers_equivalent(provider, text(props, facts::SOURCE_PROVIDER)?)
+            || text(props, facts::MEDIA_ROLE) != Some("primary")
+            || text(props, facts::MEDIA_KIND) != Some("image")
+        {
+            return None;
+        }
+        Some(Self {
+            provider,
+            work,
+            media,
+            ordinal,
+            id,
+            key,
+        })
+    }
+
+    fn matches(&self, edge: &ItemEdge) -> bool {
+        let props = &edge.properties;
+        let Some(presentation) = props.get(facts::PRESENTATION_FACTS) else {
+            return false;
+        };
+        presentation.get("provider_work_id").and_then(Value::as_str) == Some(self.work)
+            && presentation.get("provider_file_id").and_then(Value::as_str) == Some(self.media)
+            && props.get(facts::PAGE_ORDINAL).and_then(Value::as_u64) == Some(self.ordinal)
+            && text(props, facts::MEDIA_KIND) == Some("image")
+            && text(props, facts::MEDIA_ROLE) == Some("primary")
+    }
+}
+
+async fn classify(
+    library: &Library,
+    store: &ManagementStore,
+    provider: &str,
+    artifact_id: &str,
+    evidence: &Evidence,
+) -> Result<Status> {
+    let artifact = library.get(artifact_id.to_owned()).await.map_err(catalog)?;
+    if !artifact.summary.alive {
+        return Ok(Status::Excluded);
+    }
+    let Some(member) = Member::read(provider, &artifact) else {
+        return Ok(Status::Unknown);
+    };
+    let work_id = external(provider, member.work)?.key().map_err(catalog)?;
+    let parents = query(
+        library,
+        ItemQueryScope::Parents {
+            child: artifact_id.to_owned(),
+            relation: WORK_ARTIFACT_RELATION.into(),
+        },
+        WORK_TYPE,
+        vec![exact(EXTERNAL_ID_PROPERTY, &work_id)],
+        "",
+        2,
+    )
+    .await?;
+    let Some(parent) = parents.entries.first() else {
+        return Ok(Status::Excluded);
+    };
+    if parents.entries.iter().any(|e| e.item.id != parent.item.id) || parents.has_more {
+        return Ok(Status::Unknown);
+    }
+    let work = library.get(parent.item.id.clone()).await.map_err(catalog)?;
+    if !work.summary.alive
+        || !text(&work.properties, facts::SOURCE_PROVIDER)
+            .is_some_and(|p| identity::providers_equivalent(p, provider))
+    {
+        return Ok(Status::Excluded);
+    }
+    let bindings = query(
+        library,
+        ItemQueryScope::Children {
+            parent: artifact_id.to_owned(),
+            relation: ARTIFACT_FILE_RELATION.into(),
+        },
+        FILE_TYPE,
+        vec![],
+        "",
+        store::MAX_PAGE,
+    )
+    .await?;
+    if bindings.has_more {
+        return Ok(Status::Unknown);
+    }
+    let mut result = Status::Excluded;
+    let mut preferred = false;
+    for binding in bindings.entries {
+        let Some(edge) = binding.edge else { continue };
+        let Some(file) = binding.item.file else {
+            continue;
+        };
+        if !edge.alive
+            || !edge.visible
+            || !binding.item.alive
+            || binding.item.kind != ItemContentKind::File
+            || file.size == 0
+        {
+            continue;
+        }
+        let variant = edge_variant_key(&edge);
+        let Ok(claim) = identity::file_external_id(&member.id, variant).and_then(|id| id.key())
+        else {
+            return Ok(Status::Unknown);
+        };
+        let item = library
+            .get(binding.item.id.clone())
+            .await
+            .map_err(catalog)?;
+        if !item.summary.alive
+            || item.summary.file.as_ref() != Some(&file)
+            || text(&item.properties, EXTERNAL_ID_PROPERTY) != Some(&claim)
+        {
+            return Ok(Status::Unknown);
+        }
+        let local = evidence.lookup(&member, &file.hash);
+        if text(&edge.properties, SOURCE_PROPERTY).is_some_and(identity::is_local_provider)
+            || local.is_some_and(EvidenceRow::archive)
+        {
+            return Ok(Status::Satisfied);
+        }
+        if !member.matches(&edge) {
+            return Ok(Status::Unknown);
+        }
+        let quality_mark = quality(&edge, "quality");
+        if quality_mark == Some("verified") {
+            return Ok(Status::Verified);
+        }
+        if variant == "source" {
+            // A reserved target slot without proof cannot be overwritten.
+            return Ok(Status::Unknown);
+        }
+        let is_preferred = edge
+            .properties
+            .get(facts::IS_PREFERRED)
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !is_preferred {
+            continue;
+        }
+        if preferred {
+            return Ok(Status::Unknown);
+        }
+        preferred = true;
+        result =
+            evidence::classify_source(library, store, &member, &work, &edge, file, local).await?;
+    }
+    Ok(result)
+}

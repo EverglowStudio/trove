@@ -42,6 +42,8 @@ pub mod placement;
 #[cfg(unix)]
 pub mod progress_meter;
 #[cfg(unix)]
+pub(crate) mod quality_index;
+#[cfg(unix)]
 pub mod query;
 #[cfg(unix)]
 pub mod recently_deleted;
