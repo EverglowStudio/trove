@@ -17,7 +17,7 @@ use trove_core::library::{
 };
 use weft_core::items::ItemFile;
 
-pub(crate) use evidence::{Evidence, EvidenceRow};
+pub(crate) use evidence::{Evidence, EvidenceRow, Origin};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Candidate {
@@ -43,7 +43,7 @@ pub(crate) struct Page {
 }
 
 enum Status {
-    Upgrade(Candidate),
+    Upgrade(Box<Candidate>),
     Satisfied,
     Verified,
     Unknown,
@@ -119,7 +119,7 @@ pub(crate) async fn scan(
     };
     for entry in artifacts.entries {
         match classify(library, store, provider, &entry.item.id, evidence).await? {
-            Status::Upgrade(candidate) => page.candidates.push(candidate),
+            Status::Upgrade(candidate) => page.candidates.push(*candidate),
             Status::Satisfied => page.satisfied += 1,
             Status::Verified => page.verified += 1,
             Status::Unknown => page.unknown += 1,
@@ -160,7 +160,7 @@ pub(crate) async fn recheck(
         evidence,
     )
     .await?;
-    if !matches!(status, Status::Upgrade(current) if &current == candidate) {
+    if !matches!(status, Status::Upgrade(current) if current.as_ref() == candidate) {
         return Ok(false);
     }
     let after = library.state().await.map_err(catalog)?;
@@ -215,7 +215,10 @@ impl<'a> Member<'a> {
             .filter(|v| *v > 0)?;
         // A provider may use an opaque media ID. For a numbered external
         // page identity, never substitute the local order of an imported volume.
-        if let Some((owner, number)) = media.rsplit_once(":page:")
+        let numbered = media
+            .rsplit_once(":page:")
+            .or_else(|| media.strip_prefix("page:").map(|page| (work, page)));
+        if let Some((owner, number)) = numbered
             && (owner != work || number.parse::<u64>().ok() != Some(ordinal))
         {
             return None;
@@ -253,6 +256,15 @@ impl<'a> Member<'a> {
     }
 }
 
+async fn unique(library: &Library, ty: &str, external: ExternalId, id: &str) -> Result<bool> {
+    let result = library
+        .catalog()
+        .lookup(Some(ty.into()), external, String::new(), 2)
+        .await
+        .map_err(catalog)?;
+    Ok(matches!(result.entries.as_slice(), [entry] if entry.item.id == id && entry.item.alive))
+}
+
 async fn classify(
     library: &Library,
     store: &ManagementStore,
@@ -267,7 +279,6 @@ async fn classify(
     let Some(member) = Member::read(provider, &artifact) else {
         return Ok(Status::Unknown);
     };
-    let work_id = external(provider, member.work)?.key().map_err(catalog)?;
     let parents = query(
         library,
         ItemQueryScope::Parents {
@@ -275,15 +286,22 @@ async fn classify(
             relation: WORK_ARTIFACT_RELATION.into(),
         },
         WORK_TYPE,
-        vec![exact(EXTERNAL_ID_PROPERTY, &work_id)],
+        vec![],
         "",
         2,
     )
     .await?;
-    let Some(parent) = parents.entries.first() else {
+    let [parent] = parents.entries.as_slice() else {
         return Ok(Status::Excluded);
     };
-    if parents.entries.iter().any(|e| e.item.id != parent.item.id) || parents.has_more {
+    let expected_work = external(provider, member.work)?;
+    if !parent.edge.as_ref().is_some_and(|e| {
+        e.alive
+            && e.visible
+            && text(&e.properties, SOURCE_PROPERTY)
+                .is_some_and(|p| identity::providers_equivalent(p, provider))
+    }) || !unique(library, WORK_TYPE, expected_work, &parent.item.id).await?
+    {
         return Ok(Status::Unknown);
     }
     let work = library.get(parent.item.id.clone()).await.map_err(catalog)?;
@@ -308,8 +326,7 @@ async fn classify(
     if bindings.has_more {
         return Ok(Status::Unknown);
     }
-    let mut result = Status::Excluded;
-    let mut preferred = false;
+    let mut live = Vec::new();
     for binding in bindings.entries {
         let Some(edge) = binding.edge else { continue };
         let Some(file) = binding.item.file else {
@@ -323,52 +340,66 @@ async fn classify(
         {
             continue;
         }
+        let preferred = edge
+            .properties
+            .get(facts::IS_PREFERRED)
+            .and_then(Value::as_bool)
+            == Some(true);
         let variant = edge_variant_key(&edge);
-        let Ok(claim) = identity::file_external_id(&member.id, variant).and_then(|id| id.key())
-        else {
+        if !preferred
+            && variant != "source"
+            && text(&edge.properties, facts::MEDIA_ROLE) != Some("primary")
+        {
+            continue;
+        }
+        let Ok(claim) = identity::file_external_id(&member.id, variant) else {
             return Ok(Status::Unknown);
         };
-        let item = library
-            .get(binding.item.id.clone())
-            .await
-            .map_err(catalog)?;
-        if !item.summary.alive
-            || item.summary.file.as_ref() != Some(&file)
-            || text(&item.properties, EXTERNAL_ID_PROPERTY) != Some(&claim)
-        {
+        let file_key = claim.key().map_err(catalog)?;
+        if !unique(library, FILE_TYPE, claim, &binding.item.id).await? {
             return Ok(Status::Unknown);
         }
         let local = evidence.lookup(&member, &file.hash);
         if text(&edge.properties, SOURCE_PROPERTY).is_some_and(identity::is_local_provider)
-            || local.is_some_and(EvidenceRow::archive)
+            || local.is_some_and(|row| row.origin == Origin::Archive)
         {
             return Ok(Status::Satisfied);
         }
         if !member.matches(&edge) {
             return Ok(Status::Unknown);
         }
-        let quality_mark = quality(&edge, "quality");
-        if quality_mark == Some("verified") {
+        if quality(&edge, "quality") == Some("verified") {
             return Ok(Status::Verified);
         }
-        if variant == "source" {
-            // A reserved target slot without proof cannot be overwritten.
+        let source = text(&edge.properties, facts::SOURCE_KEY);
+        if source != Some(&member.key) && source != Some(&file_key) {
             return Ok(Status::Unknown);
         }
-        let is_preferred = edge
-            .properties
-            .get(facts::IS_PREFERRED)
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if !is_preferred {
-            continue;
-        }
-        if preferred {
-            return Ok(Status::Unknown);
-        }
-        preferred = true;
-        result =
-            evidence::classify_source(library, store, &member, &work, &edge, file, local).await?;
+        live.push((edge, file, local, preferred));
     }
-    Ok(result)
+    // A purchase can only target a unique primary page and an unambiguous
+    // original File claim. An additional live page needs reconciliation first.
+    if live.is_empty() {
+        return Ok(Status::Excluded);
+    }
+    let [(edge, file, local, true)] = live.as_slice() else {
+        return Ok(Status::Unknown);
+    };
+
+    let parents = query(
+        library,
+        ItemQueryScope::Parents {
+            child: edge.child.clone(),
+            relation: ARTIFACT_FILE_RELATION.into(),
+        },
+        ARTIFACT_TYPE,
+        vec![],
+        "",
+        2,
+    )
+    .await?;
+    if !matches!(parents.entries.as_slice(), [entry] if entry.item.id == artifact_id) {
+        return Ok(Status::Unknown);
+    }
+    evidence::classify_source(library, store, &member, &work, edge, file.clone(), *local).await
 }

@@ -231,10 +231,16 @@ pub(super) async fn classify_source(
     if proof.excluded {
         return Ok(Status::Excluded);
     }
-    if !matches!(variant, facts::DEFAULT_VARIANT_KEY | "resized")
+    let ext = edge.properties.get(facts::EXT_PROPERTY);
+    let direct = variant == "resized"
+        && quality(edge, "quality") == Some("direct")
+        && quality(edge, "quality_revision").is_some();
+    let legacy = variant == facts::DEFAULT_VARIANT_KEY
+        && ext.is_none_or(|e| e.get("quality").is_none() && e.get("quality_revision").is_none())
+        && (proof.direct || local.is_some());
+    if !(direct || legacy)
         || !text(&edge.properties, SOURCE_PROPERTY)
             .is_some_and(|p| identity::providers_equivalent(p, member.provider))
-        || !(proof.direct || local.is_some() || quality(edge, "quality") == Some("direct"))
     {
         return Ok(Status::Unknown);
     }
@@ -251,7 +257,7 @@ pub(super) async fn classify_source(
         .is_some_and(|(a, b)| a != b)
         || revision.is_some_and(|r| {
             r.trim().is_empty()
-                || r.len() > 2048
+                || r.len() > 4096
                 || facts::validate_replay_public_text(r, "quality revision").is_err()
         })
     {
@@ -264,7 +270,7 @@ pub(super) async fn classify_source(
     else {
         return Ok(Status::Unlocated);
     };
-    Ok(Status::Upgrade(Candidate {
+    Ok(Status::Upgrade(Box::new(Candidate {
         provider: member.provider.to_owned(),
         work_key: member.work.to_owned(),
         member_key: member.media.to_owned(),
@@ -273,5 +279,5 @@ pub(super) async fn classify_source(
         file_id: edge.child.clone(),
         file,
         subscription_id: proof.subscription_id,
-    }))
+    })))
 }
