@@ -80,6 +80,10 @@ fn open(path: &Path, rolling_prefix: Option<&str>) -> Result<Option<Segment>> {
         result => result?,
     };
     let meta = file.metadata()?;
+    // A multiply linked segment cannot be attributed to just this rolling slot.
+    if rolling_prefix.is_some() && meta.nlink() != 1 {
+        return Ok(None);
+    }
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return Err(Error::LogCorrupt);
     }

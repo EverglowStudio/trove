@@ -150,14 +150,31 @@ async fn rolling_logs_follow_only_the_bound_writer_across_rotation_and_slot_chan
             assert_eq!(&actual, expected);
         }
         drop(stream);
-        // Reuse the previous inode under a retained name: slot, not inode
-        // churn, must be enough to expire the old cursor.
+        // The same job has records in both slots. An extra name for the old
+        // writer's inode must not expose its records, even to an uncursored read.
         if let Some((prior, _)) = previous.last() {
             std::fs::hard_link(
                 logs.join(format!("{prior}.2.jsonl")),
                 logs.join(format!("{prefix}.4.jsonl")),
             )
             .unwrap();
+            let page = management.query_logs(request(String::new())).await.unwrap();
+            assert_eq!(page.entries, first.entries);
+            assert_eq!(page.next, first.next);
+            let end = management.query_logs(request(page.next)).await.unwrap();
+            assert_eq!(end.entries, last.entries);
+            assert!(end.next.is_empty());
+            for tail_filter in [None, Some(filter.clone())] {
+                let tail = management
+                    .query_logs(QueryLogsRequest {
+                        tail: true,
+                        filter: tail_filter.into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(tail.entries, cached.entries);
+            }
         }
         for (_, cursor) in &previous {
             assert!(matches!(
