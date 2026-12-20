@@ -1000,6 +1000,8 @@ def check_cold_services_stopped(selected, *, allow_recovery_services=()):
 
 
 def live_template_owner(selected, values):
+    check(object_identity(scratch_root) == session["created_dirs"]["scratch"], "directory_identity_mismatch")
+    verify_scratch_ownership(scratch_root, *recorded_owner(values))
     check(read_ingress_handoff() is None, "ingress_handoff_pending")
     slot, host = resolve_active_slot(selected)
     legacy = service_container(selected, "nas")
@@ -5497,7 +5499,7 @@ def ingress_upgrade(target_image=None, drain_timeout=DEFAULT_DRAIN_TIMEOUT, expe
             facts.setdefault("warnings", []).append("outgoing_ingress_drain_deferred")
 
 
-def verify_supervisor_scratch(supervisor, expected_identity):
+def verify_supervisor_scratch(supervisor, expected_identity, owner):
     error = "worker_supervisor_scratch_mismatch"
     actual = inspect_host(supervisor)
     check(actual["State"]["Running"] and actual["Image"] == supervisor["Image"], error)
@@ -5513,11 +5515,32 @@ def verify_supervisor_scratch(supervisor, expected_identity):
           and mount.get("RW") is True and spec.get("ReadOnly", False) is False
           and (spec.get("BindOptions") or {}).get("CreateMountpoint", False) is False
           and object_identity(scratch_root) == expected_identity, error)
+    verify_scratch_ownership(scratch_root, *owner)
     try:
         docker("exec", actual["Id"], "/bin/sh", "-ec",
                "test -d /scratch && test -w /scratch && test -x /scratch", timeout=5)
     except (OSError, subprocess.SubprocessError):
         raise Refused("worker_supervisor_scratch_not_writable") from None
+    return actual
+
+
+def supervisor_command(sock):
+    return ["--config", "/config/nas.json", "worker-supervisor", "--socket", sock]
+
+
+def supervisor_container_socket(actual, service):
+    cmd = (actual.get("Config") or {}).get("Cmd")
+    check(actual["State"]["Running"] and labels(actual).get("com.docker.compose.service") == service
+          and isinstance(cmd, list) and cmd and cmd == supervisor_command(cmd[-1]), "invalid_supervisor_socket")
+    return validate_supervisor_socket(cmd[-1])
+
+
+def ensure_supervisor_restart(supervisor):
+    if restart_policy(supervisor) != "unless-stopped":
+        update_policy(supervisor["Id"], "unless-stopped", 5)
+    actual = inspect_host(supervisor)
+    check(actual["State"]["Running"] and restart_policy(actual) == "unless-stopped",
+          "startup_restart_policy_mismatch")
 
 
 def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=DEFAULT_DRAIN_TIMEOUT,
@@ -5536,6 +5559,8 @@ def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=
     guard_tree(scratch_root)
     scratch_identity = session["created_dirs"]["scratch"] if session else object_identity(scratch_root)
     check(object_identity(scratch_root) == scratch_identity, "directory_identity_mismatch")
+    scratch_owner = recorded_owner(values)
+    verify_scratch_ownership(scratch_root, *scratch_owner)
     img = verify_coordinator_image(target_image or values.get("WORKER_SUPERVISOR_IMAGE") or values["NAS_IMAGE"],
                                    expected_revision=expected_revision)
     sock = validate_supervisor_socket(new_socket or f"/slots/worker-supervisor-{uuid.uuid4().hex[:8]}.sock")
@@ -5551,6 +5576,7 @@ def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=
         # Consult authoritative active_supervisor_socket from host-status before touching any
         # running supervisor container (protects against retrying after an ambiguous switch!).
         reconciled_existing = False
+        drain_socket_args = ()
         existing_next = service_container(selected, next_svc)
         try:
             active_host_status = validate_host_status(
@@ -5569,7 +5595,39 @@ def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=
                 raise Refused("worker_supervisor_switch_ambiguous") from None
             live_sup_sock = None
 
-        if live_sup_sock is not None and live_sup_sock != old_sock:
+        if sock == old_sock:
+            # The switch and committed slot can both precede a failed policy
+            # update or drain. Prove which process owns each socket before
+            # resuming that handoff, without recreating either supervisor.
+            committed = read_committed_slot()
+            check(committed and committed["active_supervisor"] == old_svc
+                  and committed["active_supervisor_socket"] == live_sup_sock == sock
+                  and committed["active_supervisor_image"] == old_sup["Image"] == img,
+                  "invalid_supervisor_socket")
+            host = inspect_host(active_host)
+            check(committed["active_slot"] == active_slot_pointer() == slot
+                  and labels(host).get("com.docker.compose.service") == slot_service(slot)
+                  and host["State"]["Running"] and host["Image"] == active_host["Image"] == values["NAS_IMAGE"]
+                  and active_host_status["role"] == "active" and active_host_status["holds_root_lock"],
+                  "active_slot_not_writer")
+            actual = verify_supervisor_scratch(old_sup, scratch_identity, scratch_owner)
+            check(supervisor_container_socket(actual, old_svc) == sock, "invalid_supervisor_socket")
+            ready = validate_transfer_status(
+                rollout_exec(actual["Id"], "transfer-status", "--supervisor-socket", sock, timeout=5))
+            check(ready.get("healthy") is True and not ready.get("draining"), "worker_supervisor_warmup_failed")
+            next_svc, next_sup, old_svc, old_sup = old_svc, actual, next_svc, existing_next
+            if old_sup and old_sup["State"]["Running"]:
+                old_sock = supervisor_container_socket(inspect_host(old_sup), old_svc)
+                check(old_sock != sock, "invalid_supervisor_socket")
+                drain_socket_args = ("--supervisor-socket", old_sock)
+            ensure_supervisor_restart(next_sup)
+            facts["supervisor_switch_reconciled"] = True
+            if drain_socket_args:
+                draining = validate_transfer_status(rollout_exec(
+                    old_sup["Id"], "worker-supervisor-drain", *drain_socket_args, timeout=5))
+                check(draining.get("draining") is True, "worker_supervisor_drain_failed")
+            reconciled_existing = True
+        elif live_sup_sock is not None and live_sup_sock != old_sock:
             if not (existing_next and existing_next["State"]["Running"]):
                 facts.update(
                     upgraded="worker-supervisor",
@@ -5578,13 +5636,13 @@ def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=
                     old_container=old_sup["Id"],
                 )
                 raise Refused("worker_supervisor_switch_ambiguous")
-            verify_supervisor_scratch(existing_next, scratch_identity)
+            actual = verify_supervisor_scratch(existing_next, scratch_identity, scratch_owner)
+            check(supervisor_container_socket(actual, next_svc) == live_sup_sock
+                  and (live_sup_sock != sock or actual["Image"] == img), "invalid_supervisor_socket")
             write_committed_slot(build_committed_slot(
                 values, active_slot=slot, active_supervisor=next_svc,
                 active_supervisor_socket=live_sup_sock, active_supervisor_image=existing_next["Image"]))
-            update_policy(existing_next["Id"], "unless-stopped", 5)
-            check(restart_policy(inspect_host(existing_next, timeout=5)) == "unless-stopped",
-                  "startup_restart_policy_mismatch")
+            ensure_supervisor_restart(actual)
             facts["supervisor_switch_reconciled"] = True
             if live_sup_sock == sock and existing_next["Image"] == img:
                 with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
@@ -5624,7 +5682,7 @@ def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=
                     active_supervisor_socket=old_sock, active_supervisor_image=old_sup["Image"]))
             override = {"services": {next_svc: {
                 "image": img, "restart": "no",
-                "command": ["--config", "/config/nas.json", "worker-supervisor", "--socket", sock],
+                "command": supervisor_command(sock),
             }}}
             next_sup = None
             switch_attempted = False
@@ -5640,7 +5698,7 @@ def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=
                 ready = validate_transfer_status(
                     rollout_exec(next_sup["Id"], "transfer-status", timeout=min(10, time_left(deadline, "worker_supervisor_warmup_failed"))))
                 check(ready.get("healthy") is not False, "worker_supervisor_warmup_failed")
-                verify_supervisor_scratch(next_sup, scratch_identity)
+                verify_supervisor_scratch(next_sup, scratch_identity, scratch_owner)
 
                 switch_attempted = True
                 switch_err = None
@@ -5691,9 +5749,7 @@ def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=
                 write_committed_slot(build_committed_slot(
                     values, active_slot=slot, active_supervisor=next_svc,
                     active_supervisor_socket=sock, active_supervisor_image=img))
-                update_policy(next_sup["Id"], "unless-stopped", 5)
-                check(restart_policy(inspect_host(next_sup, timeout=5)) == "unless-stopped",
-                      "startup_restart_policy_mismatch")
+                ensure_supervisor_restart(next_sup)
             except BaseException:
                 if next_sup is not None and not switched_ok and not switch_attempted:
                     cleanup_candidate_container(next_sup["Id"])
@@ -5710,35 +5766,34 @@ def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=
         # Poll old supervisor transfer-status until active_transfers == 0 before stopping it.
         drain_deadline = time.monotonic() + drain_timeout
         remaining = None
-        while True:
+        while old_sup and old_sup["State"]["Running"]:
             rem_s = drain_deadline - time.monotonic()
             if rem_s <= 0:
                 facts.update(upgraded="worker-supervisor", old_service=old_svc, active_supervisor=next_svc,
                              old_container=old_sup["Id"], new_container=next_sup["Id"],
                              new_socket=sock, old_drained=False, remaining_transfers=remaining)
                 raise Refused("worker_supervisor_drain_timeout")
-            st = validate_transfer_status(rollout_exec(old_sup["Id"], "transfer-status", timeout=min(5, rem_s)))
+            st = validate_transfer_status(rollout_exec(
+                old_sup["Id"], "transfer-status", *drain_socket_args, timeout=min(5, rem_s)))
             remaining = st["active_transfers"]
             if remaining == 0:
+                # Re-confirm zero active transfers before stop.
+                final_st = validate_transfer_status(rollout_exec(
+                    old_sup["Id"], "transfer-status", *drain_socket_args, timeout=5))
+                check(final_st["active_transfers"] == 0, "worker_supervisor_drain_timeout")
+                if drain_socket_args:
+                    check(supervisor_container_socket(inspect_host(old_sup), old_svc) == old_sock,
+                          "invalid_supervisor_socket")
+                update_policy(old_sup["Id"], "no", 5)
+                docker("stop", "-t", str(DRAIN_GRACE), old_sup["Id"], timeout=DRAIN_GRACE + 10)
                 break
-            rem_s = drain_deadline - time.monotonic()
-            if rem_s <= 0:
-                facts.update(upgraded="worker-supervisor", old_service=old_svc, active_supervisor=next_svc,
-                             old_container=old_sup["Id"], new_container=next_sup["Id"],
-                             new_socket=sock, old_drained=False, remaining_transfers=remaining)
-                raise Refused("worker_supervisor_drain_timeout")
-            time.sleep(min(0.5, rem_s))
-        # Re-confirm zero active transfers before stop.
-        final_st = validate_transfer_status(rollout_exec(old_sup["Id"], "transfer-status", timeout=5))
-        check(final_st["active_transfers"] == 0, "worker_supervisor_drain_timeout")
-        update_policy(old_sup["Id"], "no", 5)
-        docker("stop", "-t", str(DRAIN_GRACE), old_sup["Id"], timeout=DRAIN_GRACE + 10)
+            time.sleep(min(0.5, max(0, drain_deadline - time.monotonic())))
         _, final_analyzers = rolling_containers()
         verify_analyzers_unchanged(before_analyzers, final_analyzers)
         record_analyzer_facts(final_analyzers)
         facts.update(
             upgraded="worker-supervisor", old_service=old_svc, active_supervisor=next_svc,
-            old_container=old_sup["Id"], new_container=next_sup["Id"],
+            old_container=old_sup["Id"] if old_sup else None, new_container=next_sup["Id"],
             new_socket=sock, image=img, active_slot=slot, old_drained=True, old_stopped=True,
             supervisor_scratch_verified=True,
         )

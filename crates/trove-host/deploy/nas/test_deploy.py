@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1532,6 +1533,8 @@ class RollingHostUpgrade(unittest.TestCase):
                 ],
             },
         }
+        self.containers["test-worker-supervisor-1"]["Config"]["Cmd"] = [
+            "--config", "/config/nas.json", "worker-supervisor", "--socket", self.active_sup_socket]
         self.slot_meta = {
             "test-nas-blue-1": {
                 "slot": "blue", "role": "active", "standby_ready": True, "holds_root_lock": True,
@@ -1589,7 +1592,7 @@ class RollingHostUpgrade(unittest.TestCase):
             "Mounts": mounts,
         }
 
-    def write_release(self, name, nas_image, base=None):
+    def write_release(self, name, nas_image, base=None, owner=None):
         lines = [
             "COMPOSE_PROJECT_NAME=test", f"NAS_IMAGE={nas_image}", f"PG_IMAGE={self.pg_img}",
             f"INGRESS_IMAGE={nas_image}", f"WORKER_SUPERVISOR_IMAGE={nas_image}",
@@ -1602,6 +1605,8 @@ class RollingHostUpgrade(unittest.TestCase):
         ]
         if base:
             lines.append(f"BASE_RELEASE={base}")
+        if owner:
+            lines.extend([f"TROVE_UID={owner[0]}", f"TROVE_GID={owner[1]}"])
         ep = self.root / "releases" / f"{name}.env"
         ep.write_text("\n".join(lines) + "\n")
         ep.chmod(0o400)
@@ -1718,6 +1723,7 @@ class RollingHostUpgrade(unittest.TestCase):
                 self.slot_health_ports[cid] = listen
                 self.slot_health_envs[cid] = dict(svc_cfg.get("environment") or {})
             self.containers[cid] = self._mk_container(cid, svc, img, restart=restart)
+            self.containers[cid]["Config"]["Cmd"] = svc_cfg.get("command")
             if svc in ("worker-supervisor", "worker-supervisor-next") and "scratch_fault" in self.faults:
                 self.faults["scratch_fault"](self.containers[cid])
             self.networks[0]["Containers"][cid] = {}
@@ -2007,7 +2013,8 @@ class RollingHostUpgrade(unittest.TestCase):
             if cmd == "transfer-status":
                 queue = self.sup_transfers.get(cid, [0])
                 rem = queue.pop(0) if len(queue) > 1 else queue[0]
-                return json.dumps({"active_transfers": rem, "healthy": True}).encode()
+                return json.dumps({"active_transfers": rem, "healthy": True,
+                                   "draining": self.sup_draining.get(cid, False)}).encode()
             if cmd == "worker-supervisor-switch":
                 if self.faults.get("fail_supervisor_switch_before_commit"):
                     raise subprocess.TimeoutExpired(args, timeout or 30)
@@ -2457,6 +2464,64 @@ class RollingHostUpgrade(unittest.TestCase):
             self.ns["locked"]("enable-rolling", args)
         self.assertEqual(self.ns["marker"].read_bytes(), marker)
         self.assertFalse(self.events)
+
+    def scratch_ownership_fault(self, fault, *, after_start=False):
+        original = Path.lstat
+        info = self.scratch.lstat()
+        self.write_release("private", self.img_a, owner=(info.st_uid, info.st_gid))
+        (self.root / "current").write_text("private\n")
+        drift = False
+
+        def change(*_):
+            nonlocal drift
+            drift = True
+            if fault == "mode":
+                self.scratch.chmod(0o755)
+
+        def lstat(path):
+            result = original(path)
+            if drift and path == self.scratch and fault != "mode":
+                # Simulate ownership changes without chown or a new inode.
+                fields = list(result)
+                fields[stat.ST_UID if fault == "owner" else stat.ST_GID] += 1
+                return os.stat_result(fields)
+            return result
+
+        if after_start:
+            self.faults["scratch_fault"] = change
+        else:
+            change()
+        return patch.object(Path, "lstat", lstat)
+
+    def test_live_template_refuses_same_inode_scratch_ownership_drift(self):
+        for fault in ("mode", "owner", "group"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                args = self.prepare_live_template()
+                files = (self.ns["marker"], self.root / "deploy", self.root / "compose.rolling.yaml",
+                         self.root / "session-manifest.json")
+                before = [p.read_bytes() for p in files]
+                with self.scratch_ownership_fault(fault):
+                    for apply in (False, True):
+                        args.apply = apply
+                        with self.assertRaisesRegex(self.refused, "invalid_scratch_ownership"):
+                            self.ns["locked"]("enable-rolling", args)
+                self.assertEqual([p.read_bytes() for p in files], before)
+                self.assertFalse(self.events)
+
+    def test_worker_supervisor_refuses_same_inode_scratch_ownership_drift_before_and_after_start(self):
+        for fault in ("mode", "owner", "group"):
+            for after_start in (False, True):
+                with self.subTest(fault=fault, after_start=after_start):
+                    self.setUp()
+                    original = self.active_sup_socket
+                    with self.scratch_ownership_fault(fault, after_start=after_start):
+                        with self.assertRaisesRegex(self.refused, "invalid_scratch_ownership"):
+                            self.ns["worker_supervisor_upgrade"](self.sup_img2, "/slots/worker-supervisor-v2.sock")
+                    self.assertEqual(bool(self.compose_starts), after_start)
+                    self.assertNotIn("test-worker-supervisor-next-1", self.containers)
+                    self.assertEqual(self.active_sup_socket, original)
+                    self.assertEqual(self.sup_transfers["test-worker-supervisor-1"], [2, 1, 0])
 
     def test_live_template_resume_each_publication_and_refuse_changed_inputs(self):
         for phase in ("journal", "deploy", "compose.rolling.yaml", "session-manifest.json", "receipt"):
@@ -2990,26 +3055,155 @@ class RollingHostUpgrade(unittest.TestCase):
         self.assertTrue(self.ns["facts"]["old_slot_stopped"])
         self.assertFalse(self.ns["facts"]["old_slot_draining"])
 
-    def test_worker_supervisor_upgrade_post_switch_update_failure_preserves_active_and_retry_refuses_busy_slot(self):
-        # Scenario (a): update_policy fails right AFTER worker-supervisor-switch succeeded!
+    def commit_supervisor_before_policy_failure(self):
+        sock = "/slots/worker-supervisor-v2.sock"
         self.faults = {"fail_update_policy_cid": "test-worker-supervisor-next-1"}
         self.events.clear()
         self.ns["facts"].clear()
         with self.assertRaisesRegex(self.refused, "startup_restart_policy_mismatch"):
             self.ns["worker_supervisor_upgrade"](
-                target_image=self.sup_img2, new_socket="/slots/worker-supervisor-v2.sock", expected_revision=self.rev_b)
+                target_image=self.sup_img2, new_socket=sock, expected_revision=self.rev_b)
         # Newly active supervisor MUST NOT be stopped or deleted, and committed-slot.json MUST be persisted!
         self.assertNotIn(("stop", "test-worker-supervisor-next-1"), self.events)
         self.assertNotIn(("rm", "test-worker-supervisor-next-1"), self.events)
         self.assertTrue(self.containers["test-worker-supervisor-next-1"]["State"]["Running"])
         committed = self.ns["read_committed_slot"]()
         self.assertEqual(committed["active_supervisor"], "worker-supervisor-next")
-        self.assertEqual(committed["active_supervisor_socket"], "/slots/worker-supervisor-v2.sock")
+        self.assertEqual(committed["active_supervisor_socket"], sock)
         self.assertEqual(committed["active_supervisor_image"], self.sup_img2)
+        self.faults.clear()
+        self.events.clear()
+        self.ns["facts"].clear()
+        return sock
 
-        # Scenario (b): After drain timeout leaves old supervisor running with active_transfers > 0,
+    def test_worker_supervisor_same_socket_restores_policy_and_resumes_drain_until_stopped(self):
+        old, active = "test-worker-supervisor-1", "test-worker-supervisor-next-1"
+        old_sock = self.active_sup_socket
+        # The outgoing supervisor can still be running the pre-bind template.
+        self.containers[old]["Mounts"].clear()
+        self.containers[old]["HostConfig"]["Mounts"].clear()
+        sock = self.commit_supervisor_before_policy_failure()
+        record = self.ns["committed_slot_path"]()
+        before = (record.stat().st_ino, record.read_bytes())
+        preserved = {cid: json.loads(json.dumps(self.containers[cid]))
+                     for cid in ("test-nas-blue-1", "test-pg-1", "test-ingress-1", "analyzer-1")}
+        upgrade = self.ns["worker_supervisor_upgrade"]
+        self.sup_transfers[old] = [2]
+        self.sup_transfers[active] = [1]
+        self.faults["fail_update_policy_cid"] = active
+        with self.assertRaisesRegex(self.refused, "startup_restart_policy_mismatch"):
+            upgrade(self.sup_img2, sock)
+        self.assertNotIn(old, self.sup_draining)
+        self.faults.clear()
+        with self.assertRaisesRegex(self.refused, "worker_supervisor_drain_timeout"):
+            upgrade(self.sup_img2, sock, drain_timeout=1)
+        self.assertEqual(self.ns["facts"]["remaining_transfers"], 2)
+        self.assertFalse(self.ns["facts"]["old_drained"])
+        self.assertTrue(self.containers[old]["State"]["Running"])
+        self.assertEqual(self.ns["restart_policy"](self.containers[active]), "unless-stopped")
+        self.assertLess(self.events.index(("update", active, "unless-stopped")),
+                        self.events.index(("worker-supervisor-drain", old, "--supervisor-socket", old_sock)))
+        self.assertFalse(any(ev[0] in ("stop", "rm", "compose", "worker-supervisor-switch") for ev in self.events))
+
+        self.events.clear()
+        self.sup_transfers[old] = [1, 0, 0]
+        upgrade(self.sup_img2, sock)
+        self.assertTrue(self.ns["facts"]["supervisor_switch_reconciled"])
+        self.assertEqual(self.ns["facts"]["active_supervisor"], "worker-supervisor-next")
+        self.assertEqual(self.ns["facts"]["old_container"], old)
+        self.assertFalse(self.containers[old]["State"]["Running"])
+        self.assertEqual(self.sup_transfers[old], [0])
+        self.assertTrue(all(ev[2:] == ("--supervisor-socket", old_sock) for ev in self.events
+                            if ev[:2] == ("transfer-status", old)))
+        self.assertEqual([ev for ev in self.events if ev[0] in ("stop", "rm", "compose", "worker-supervisor-switch")],
+                         [("stop", old)])
+        for removed in (False, True):
+            if removed:
+                self.containers.pop(old)
+                self.networks[0]["Containers"].pop(old)
+            self.events.clear()
+            upgrade(self.sup_img2, sock)
+            self.assertTrue(self.ns["facts"]["old_stopped"] and self.ns["facts"]["supervisor_scratch_verified"])
+            self.assertFalse(any(ev[1] == old or ev[0] in ("update", "compose", "stop", "rm", "worker-supervisor-switch")
+                                 for ev in self.events))
+        self.assertTrue(self.containers[active]["State"]["Running"])
+        self.assertEqual((record.stat().st_ino, record.read_bytes()), before)
+        self.assertEqual({cid: self.containers[cid] for cid in preserved}, preserved)
+
+    def test_worker_supervisor_same_socket_refuses_unproven_owner_or_mismatched_target(self):
+        active = "test-worker-supervisor-next-1"
+        old = "test-worker-supervisor-1"
+        sock = self.commit_supervisor_before_policy_failure()
+        committed = self.ns["read_committed_slot"]()
+        for fault, mutate in {
+            "host socket": lambda: patch.object(self, "active_sup_socket", "/slots/worker-supervisor-other.sock"),
+            "missing socket": lambda: patch.dict(self.faults, omit_active_supervisor_socket=True),
+            "writer": lambda: patch.dict(self.slot_meta["test-nas-blue-1"], holds_root_lock=False),
+            "role": lambda: patch.dict(self.slot_meta["test-nas-blue-1"], role="demoted"),
+            "host image": lambda: patch.dict(self.containers["test-nas-blue-1"], Image=self.img_b),
+            "requested image": lambda: patch.object(self, "sup_img2", self.sup_img3),
+            "running image": lambda: patch.dict(self.containers[active], Image=self.sup_img3),
+            "active command": lambda: patch.dict(self.containers[active]["Config"], Cmd=self.containers[old]["Config"]["Cmd"]),
+            "shared socket": lambda: patch.dict(self.containers[old]["Config"], Cmd=self.containers[active]["Config"]["Cmd"]),
+            "scratch": lambda: patch.dict(self.containers[active], Mounts=[]),
+            "permission": lambda: patch.dict(self.faults, scratch_denied=True),
+            "draining": lambda: patch.dict(self.sup_draining, {active: True}),
+        }.items():
+            with self.subTest(fault=fault), mutate():
+                with self.assertRaises(self.refused):
+                    self.ns["worker_supervisor_upgrade"](self.sup_img2, sock)
+                self.assertEqual(self.ns["read_committed_slot"](), committed)
+                self.assertEqual(self.ns["restart_policy"](self.containers[active]), "no")
+                self.assertEqual(self.sup_transfers[old], [2, 1, 0])
+                self.assertTrue(all(ev[0] in ("host-status", "scratch-check", "transfer-status") for ev in self.events))
+
+    def test_worker_supervisor_same_socket_rechecks_container_identity_before_recovery(self):
+        sock = self.commit_supervisor_before_policy_failure()
+        active = "test-worker-supervisor-next-1"
+        old = "test-worker-supervisor-1"
+        for cid in ("test-nas-blue-1", active, old):
+            with self.subTest(cid=cid):
+                def changed_container(*args, **kwargs):
+                    result = self.fake_docker(*args, **kwargs)
+                    if args == ("container", "inspect", cid):
+                        item, = json.loads(result)
+                        item["State"]["StartedAt"] = "restarted"
+                        return json.dumps([item]).encode()
+                    return result
+
+                with patch.dict(self.ns, docker=changed_container), self.assertRaisesRegex(self.refused, "drain_host_changed"):
+                    self.ns["worker_supervisor_upgrade"](self.sup_img2, sock)
+                self.assertEqual(self.ns["restart_policy"](self.containers[active]), "no")
+                self.assertNotIn(old, self.sup_draining)
+                self.assertTrue(self.containers[old]["State"]["Running"])
+
+    def test_worker_supervisor_reverse_switch_retries_only_after_confirmed_zero(self):
+        upgrade = self.ns["worker_supervisor_upgrade"]
+        old, active = "test-worker-supervisor-next-1", "test-worker-supervisor-1"
+        old_sock, sock = "/slots/worker-supervisor-v2.sock", "/slots/worker-supervisor-v3.sock"
+        upgrade(self.sup_img2, old_sock)
+        self.faults["fail_update_policy_cid"] = active
+        with self.assertRaisesRegex(self.refused, "startup_restart_policy_mismatch"):
+            upgrade(self.sup_img3, sock)
+        self.faults.clear()
+        self.events.clear()
+        self.sup_transfers[old] = [0, 1]
+        with self.assertRaisesRegex(self.refused, "worker_supervisor_drain_timeout"):
+            upgrade(self.sup_img3, sock)
+        self.assertTrue(self.containers[old]["State"]["Running"])
+        self.assertEqual(self.ns["restart_policy"](self.containers[active]), "unless-stopped")
+        self.assertIn(("worker-supervisor-drain", old, "--supervisor-socket", old_sock), self.events)
+        self.sup_transfers[old] = [0]
+        upgrade(self.sup_img3, sock)
+        self.assertEqual(self.ns["facts"]["active_supervisor"], "worker-supervisor")
+        self.assertEqual(self.active_sup_socket, sock)
+        self.assertTrue(self.containers[active]["State"]["Running"])
+        self.assertFalse(self.containers[old]["State"]["Running"])
+        self.assertFalse(any(ev[0] in ("compose", "rm", "worker-supervisor-switch") for ev in self.events))
+
+    def test_worker_supervisor_upgrade_retry_with_new_socket_refuses_busy_slot(self):
+        # After drain timeout leaves old supervisor running with active_transfers > 0,
         # retry MUST refuse with worker_supervisor_slot_busy without calling compose --force-recreate!
-        self.setUp()
         self.sup_transfers["test-worker-supervisor-1"] = [1]
         with self.assertRaisesRegex(self.refused, "worker_supervisor_drain_timeout"):
             self.ns["worker_supervisor_upgrade"](

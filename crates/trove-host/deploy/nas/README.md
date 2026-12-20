@@ -210,22 +210,32 @@ just trove-nas enable-rolling --root "$root" --project "$project" --manifest "$b
 
 This updates the deployment script, template and receipts without recreating
 containers or editing release env files. The active host must still hold the
-writer lock and match the committed slot and supervisor. A pending update
-blocks other actions until the same operation completes.
+writer lock and match the committed slot and supervisor. Preview and apply
+both verify the registered scratch directory's identity, mode `0700` and NAS
+ownership from the current release. A pending update blocks other actions
+until the same operation completes.
 
 Upgrade the supervisor separately using an approved image and a fresh socket.
-Keep the socket value for reconciliation if the switch reply is lost.
+Keep the image digest and socket value for retries.
 
 ```sh
 just trove-nas worker-supervisor-upgrade --root "$root" --project "$project" \
   --image "$supervisor_image" --supervisor-socket "$next_socket"
 ```
 
-The upgrade checks the installed template, directory identity, Docker bind
-specification, effective mount and write access as the container user before
-switching. Check `supervisor_scratch_verified`, `old_drained` and `old_stopped`.
+The upgrade rechecks scratch ownership and permissions before startup and
+before switching. It also verifies the installed template, directory identity,
+Docker bind specification, effective mount and write access as the container
+user. Check `supervisor_scratch_verified`, `old_drained` and `old_stopped`.
 New transfers use the selected supervisor. In-flight work stays on the old
 supervisor until it drains. A drain timeout leaves that supervisor running.
+
+If the switch reply is lost, the restart policy update fails or the drain
+times out, repeat the command with the same image and socket. Once the switch
+is committed, the retry verifies the writer, running supervisor, socket and
+scratch bind, restores `unless-stopped` if needed and resumes the old drain.
+It never recreates either supervisor or repeats the switch. A stopped or
+absent old supervisor needs no further work.
 
 ### Release pruning
 
