@@ -1,3 +1,5 @@
+mod publications;
+
 use super::*;
 use serde_json::json;
 use trove_core::library::{ItemMutation, ItemRef};
@@ -111,8 +113,8 @@ fn direct(ordinal: u64) -> Value {
 async fn pages_live_members_and_rechecks_same_hash_verification_and_deletion() {
     let f = Fixture::new().await;
     let empty = Evidence::default();
-    let id = f.publish(b"page 23", direct(23)).await;
-    let other = f.publish(b"page 34", direct(34)).await;
+    let id = f.managed(b"page 23", direct(23)).await.item_id;
+    let other = f.managed(b"page 34", direct(34)).await.item_id;
     let first = scan(&f.library, &f.store, PROVIDER, "", 1, &empty)
         .await
         .unwrap();
@@ -199,7 +201,7 @@ async fn original_is_not_proof_and_reconciliation_is_bound_to_the_exact_page_and
     f.publish(b"same bytes", page(6)).await;
     let mut mismatch = direct(47);
     mismatch["media"]["page_ordinal"] = json!(1);
-    f.publish(b"volume", mismatch).await;
+    f.managed(b"volume", mismatch).await;
     assert_eq!(f.scan(&Evidence::default()).await.unknown, 3);
     let eligible = row(5, b"same bytes", "direct");
     let wrong = row(6, b"stale", "direct");
@@ -221,70 +223,18 @@ async fn original_is_not_proof_and_reconciliation_is_bound_to_the_exact_page_and
 
 #[tokio::test]
 async fn legacy_receipt_proves_only_the_projected_file_and_archive_wins_across_versions() {
-    use weft_ingest::jobs::{JobStore, SourceTarget, SubmitJob, publish_job_target};
-
     let f = Fixture::new().await;
     let empty = Evidence::default();
-    let jobs = JobStore::new(&f.platform);
-    let file = f.file(b"legacy direct").await;
-    let request = SubmitJob {
-        key: store::job_key(&uuid::Uuid::now_v7().to_string()).unwrap(),
-        publication_scope: "single-page".into(),
-        target_node: f.platform.identity().await.unwrap(),
-        plugin_id: PROVIDER.into(),
-        artifact: "v1".into(),
-        space: f.library.space(),
-        parent_item_id: None,
-        source: WORK.into(),
-        incremental: None,
-        expected_root: None,
-        name: "page.jpg".into(),
-        max_file_bytes: 1024,
-    };
-    jobs.submit(request.clone()).await.unwrap();
-    let claim = jobs
-        .claim(&request.key, &request.target_node, "fixture", 60_000)
-        .await
-        .unwrap();
     let envelope = page(7);
-    let key = jobs
-        .record_root(
-            &claim,
-            SourceTarget {
-                id: "selected-page".into(),
-                name: request.name.clone(),
-                version: "v1".into(),
-                size: Some(file.size),
-                directory: false,
-                public_metadata: serde_json::to_vec(&envelope).unwrap(),
-            },
-        )
-        .await
-        .unwrap()
-        .key;
-    let stage = format!("{}.part", uuid::Uuid::now_v7());
-    jobs.pin_publication(&claim, &key).await.unwrap();
-    jobs.start_staging(&claim, &key, &stage).await.unwrap();
-    jobs.progress(&claim, &key, &stage, file.size)
-        .await
-        .unwrap();
-    jobs.prepare(&claim, &key, Some(file.clone()))
-        .await
-        .unwrap();
-    jobs.sealed(&claim, &key, &file.hash, file.size)
-        .await
-        .unwrap();
-    let receipt = publish_job_target(&f.platform, &claim, &key).await.unwrap();
-    jobs.complete(&claim).await.unwrap();
-    f.project(&receipt.object.item_id, &envelope).await;
-    jobs.mark_projected(&request.key, &key).await.unwrap();
+    let object = f.managed(b"legacy direct", envelope.clone()).await;
     f.publish(b"legacy direct", page(8)).await;
     let page = f.scan(&empty).await;
     assert_eq!(page.unknown, 1);
     let [candidate] = page.candidates.as_slice() else {
         panic!("{page:?}")
     };
-    assert_eq!(candidate.file_id, receipt.object.item_id);
+    assert_eq!(candidate.file_id, object.item_id);
+    assert_eq!(candidate.subscription_id, None);
     assert_eq!(candidate.revision, None);
     assert_eq!(candidate.member_key, "book-18:page:7");
     assert!(f.current(candidate, &empty).await);
@@ -296,6 +246,7 @@ async fn legacy_receipt_proves_only_the_projected_file_and_archive_wins_across_v
     let proof = [row(7, b"local archive", "archive")].into_iter().collect();
     let page = f.scan(&proof).await;
     assert_eq!(page.satisfied, 1);
+    assert_eq!(page.local.len(), 1);
     assert!(page.candidates.is_empty());
     assert!(!f.current(candidate, &proof).await);
 }

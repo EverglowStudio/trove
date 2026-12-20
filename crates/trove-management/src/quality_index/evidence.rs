@@ -1,12 +1,11 @@
 //! Public binding facts and exact current-byte provenance. An offline version
 //! pin can seed the publication ledger, so a ledger object alone is insufficient.
 
+mod receipts;
+
 use super::*;
-use crate::store::{binding_projection, entities::binding, subscriptions};
-use sea_orm::EntityTrait;
+use crate::store::subscriptions;
 use std::collections::HashMap;
-use trove_core::library::catalog::projection::PublicationMetadata;
-use weft_ingest::jobs::{JobError, JobRecord, JobStore};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,87 +84,6 @@ impl Evidence {
     }
 }
 
-#[derive(Default)]
-struct Provenance {
-    direct: bool,
-    other: bool,
-    subscription_id: Option<String>,
-    source_url: Option<String>,
-    excluded: bool,
-}
-
-/// A matching receipt must describe this very projection, not a different
-/// member which happens to have the same bytes or an earlier File version.
-async fn receipts(
-    library: &Library,
-    store: &ManagementStore,
-    member: &Member<'_>,
-    edge: &ItemEdge,
-    file: &ItemFile,
-) -> Result<Option<Provenance>> {
-    let space = library.space();
-    let tx = store.begin().await?;
-    let result = async {
-        let jobs = match JobStore::file_obligations_in_transaction(&tx, &file.hash, store::MAX_PAGE).await {
-            Ok(jobs) => jobs,
-            Err(JobError::Capacity) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let mut proof = Provenance::default();
-        for publication in jobs.publications {
-            let object = &publication.object;
-            if publication.space != space || object.item_id != edge.child
-                || object.file.as_ref() != Some(file)
-            {
-                continue;
-            }
-            if !identity::providers_equivalent(&publication.plugin_id, member.provider) {
-                proof.other = true;
-                continue;
-            }
-            for target in &jobs.targets {
-                if target.space != space
-                    || target.plugin_id != publication.plugin_id
-                    || !target.target.publication.as_ref().is_some_and(|r| &r.object == object)
-                {
-                    continue;
-                }
-                proof.excluded |= target.target.excluded;
-                let Ok(metadata) = PublicationMetadata::parse(&target.target.source.public_metadata) else {
-                    continue;
-                };
-                if metadata.member_external_id(member.provider).ok().as_ref() != Some(&member.id)
-                    || metadata.variant_key() != edge_variant_key(edge)
-                {
-                    continue;
-                }
-                proof.direct = true;
-                if let Ok(envelope) = serde_json::from_slice::<Value>(&target.target.source.public_metadata) {
-                    proof.source_url = envelope.pointer("/work/source_url").and_then(Value::as_str).map(str::to_owned);
-                }
-                let command = &target.job.key().command_id;
-                let binding = binding::Entity::find_by_id(command.clone()).one(&tx).await?
-                    .as_ref().map(binding_projection::decode).transpose()?;
-                if let Some(binding) = binding.filter(|b| b.request.incremental.is_some()) {
-                    if binding.request.key != *target.job.key()
-                        || binding.request.publication_scope != target.publication_scope
-                        || binding.request.space != space
-                        || binding.request.plugin_id != target.plugin_id
-                    {
-                        return Ok(None);
-                    }
-                    proof.subscription_id = Some(binding.source_id);
-                } else if matches!(&target.job, JobRecord::Full(job) if job.request.incremental.is_some()) {
-                    // Never downgrade an orphaned subscription to an unscoped import.
-                    proof.excluded = true;
-                }
-            }
-        }
-        Ok(Some(proof))
-    }.await;
-    store::finish(tx, result).await
-}
-
 pub(super) async fn allowed(
     library: &Library,
     store: &ManagementStore,
@@ -178,6 +96,7 @@ pub(super) async fn allowed(
         Err(e) => return Err(catalog(e)),
     };
     if !draft.config.enabled
+        || draft.config.execution_node_id != store.node_id
         || !identity::providers_equivalent(&draft.source_provider, member.provider)
     {
         return Ok(false);
@@ -222,12 +141,9 @@ pub(super) async fn classify_source(
             return Ok(Status::Excluded);
         }
     }
-    let Some(proof) = receipts(library, store, member, edge, &file).await? else {
+    let Some(proof) = receipts::lookup(library, store, member, edge, &file, local).await? else {
         return Ok(Status::Unknown);
     };
-    if proof.other {
-        return Ok(Status::Satisfied);
-    }
     if proof.excluded {
         return Ok(Status::Excluded);
     }
@@ -236,8 +152,7 @@ pub(super) async fn classify_source(
         && quality(edge, "quality") == Some("direct")
         && quality(edge, "quality_revision").is_some();
     let legacy = variant == facts::DEFAULT_VARIANT_KEY
-        && ext.is_none_or(|e| e.get("quality").is_none() && e.get("quality_revision").is_none())
-        && (proof.direct || local.is_some());
+        && ext.is_none_or(|e| e.get("quality").is_none() && e.get("quality_revision").is_none());
     if !(direct || legacy)
         || !text(&edge.properties, SOURCE_PROPERTY)
             .is_some_and(|p| identity::providers_equivalent(p, member.provider))
