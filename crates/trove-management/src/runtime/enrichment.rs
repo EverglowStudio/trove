@@ -576,10 +576,12 @@ impl Management {
         store::known_fields(&request)?;
         store::text(&request.workspace_id, 256)?;
         require_scope(scope, &request.workspace_id)?;
-        let gen_guard = if request.dry_run {
-            None
+        let (gen_guard, _work) = if request.dry_run {
+            (None, None)
         } else {
-            Some(self.acquire_owner_generation_guard()?)
+            let gen_guard = self.acquire_owner_generation_guard()?;
+            let work = self.admit_work()?;
+            (Some(gen_guard), Some(work))
         };
         store::uuid(&request.item_id)?;
         if (request.force_locked || !request.unlock_fields.is_empty()) && !allow_lock_override {
@@ -746,6 +748,24 @@ impl Management {
             });
         }
 
+        let touches_conflict_fields = !request.dry_run
+            && (request.body_text.is_some()
+                || request.retire_body
+                || request.body_format.is_some()
+                || request.summary.is_some()
+                || !request.lock_fields.is_empty()
+                || !request.unlock_fields.is_empty()
+                || request.force_locked);
+        let projection_lock =
+            touches_conflict_fields.then(|| self.projection_lock(&request.workspace_id));
+        let projection_guard = match &projection_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        if let Some(guard) = gen_guard.as_ref() {
+            guard.verify_local_active(&self.store.writer_fence)?;
+        }
+
         let library = self.store.library(&request.workspace_id)?;
         let catalog = library.catalog();
         let observed_version = library.state().await.map_err(catalog_err)?.applied_version;
@@ -823,15 +843,23 @@ impl Management {
             let final_version = if request.dry_run || !changed {
                 observed_version
             } else {
+                if let Some(guard) = gen_guard.as_ref() {
+                    guard.verify_local_active(&self.store.writer_fence)?;
+                }
                 let payload = serde_json::to_vec(&(&observed_version, &request.item_id, &ext_muts))
                     .map_err(|_| Error::Schema)?;
                 let cmd = format!("trove:catalog:item-ext-patch:{}", blake3::hash(&payload));
-                library
-                    .apply(cmd, Some(observed_version), ext_muts)
-                    .await
-                    .map_err(catalog_err)?
-                    .state
-                    .applied_version
+                match library.apply(cmd, Some(observed_version), ext_muts).await {
+                    Ok(receipt) => receipt.state.applied_version,
+                    Err(err) => {
+                        if err.code == connectrpc::ErrorCode::FailedPrecondition
+                            && self.store.verify_sidecar_writable().await.is_err()
+                        {
+                            return Err(Error::Fenced);
+                        }
+                        return Err(catalog_err(err));
+                    }
+                }
             };
             return Ok(PatchCatalogMetadataResponse {
                 item_id: request.item_id,
@@ -1003,6 +1031,7 @@ impl Management {
             }
         };
 
+        let mut affected_to_wake = Vec::new();
         if lock_fields_requested || unlock_body_requested {
             let item_work_key = item
                 .properties
@@ -1064,10 +1093,15 @@ impl Management {
                             )
                             .await?
                     {
-                        self.wake_after_body_conflict_resolution(&affected).await;
+                        affected_to_wake.extend(affected);
                     }
                 }
             }
+        }
+        drop(projection_guard);
+        if !affected_to_wake.is_empty() {
+            self.wake_after_body_conflict_resolution(&affected_to_wake)
+                .await;
         }
 
         let mut applied_fields = patch_result.applied_fields;

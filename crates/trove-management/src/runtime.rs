@@ -94,6 +94,10 @@ pub(crate) struct ActiveLoops {
     pub(crate) maintenance: Option<Completion<()>>,
     pub(crate) residency: Option<Completion<()>>,
     pub(crate) scheduler: Option<(String, Completion<()>)>,
+    /// Timed-out loop handles retained across bounded handoff waits so later
+    /// lifecycle drains (`demote_owner`/`activate_owner`/`resume_from_handoff`/`close`)
+    /// always join every previous loop before discarding its handle.
+    pub(crate) draining: Vec<Completion<()>>,
 }
 
 /// Summary returned by [`Management::prepare_handoff`].
@@ -542,6 +546,8 @@ pub struct Management {
     pub(crate) retry_after_bind_hook: Arc<Mutex<Option<AsyncTestHook>>>,
     #[cfg(test)]
     pub(crate) start_before_remember_hook: Arc<Mutex<Option<AsyncTestHook>>>,
+    #[cfg(test)]
+    pub(crate) start_before_insert_hook: Arc<Mutex<Option<AsyncTestHook>>>,
     #[cfg(test)]
     pub(crate) version_commit_hook: Mutex<Option<VersionCommitHook>>,
     #[cfg(test)]
@@ -1162,6 +1168,8 @@ impl Management {
             #[cfg(test)]
             start_before_remember_hook: Default::default(),
             #[cfg(test)]
+            start_before_insert_hook: Default::default(),
+            #[cfg(test)]
             version_commit_hook: Mutex::new(None),
             #[cfg(test)]
             prepare_handoff_fail_once: Mutex::new(None),
@@ -1274,22 +1282,36 @@ impl Management {
             loops.inventory,
             loops.maintenance,
             loops.scheduler.map(|(_, task)| task),
-        ];
-        let mut all_joined = true;
-        for task in tasks.into_iter().flatten() {
+        ]
+        .into_iter()
+        .flatten()
+        .chain(loops.draining);
+        let mut timed_out = Vec::new();
+        for task in tasks {
+            if task.completed().is_some() {
+                self.join_owned(task).await;
+                continue;
+            }
             let joined = match deadline {
-                Some(at) => match tokio::time::timeout_at(at, self.join_owned(task)).await {
-                    Ok(()) => true,
-                    Err(_) => false,
-                },
+                Some(at) => tokio::time::timeout_at(at, self.join_owned(task.clone()))
+                    .await
+                    .is_ok(),
                 None => {
-                    self.join_owned(task).await;
+                    self.join_owned(task.clone()).await;
                     true
                 }
             };
             if !joined {
-                all_joined = false;
+                timed_out.push(task);
             }
+        }
+        let all_joined = timed_out.is_empty();
+        if !timed_out.is_empty() {
+            self.active_loops
+                .lock()
+                .expect("management active loops")
+                .draining
+                .extend(timed_out);
         }
         all_joined
     }
@@ -2851,6 +2873,12 @@ impl Management {
         if let Some(conflict_id) = expected_conflict_id {
             store::uuid(conflict_id)?;
         }
+        // Serialize conflict resolution against concurrent resolutions, conflict-affecting
+        // catalog patches, and workspace projections. Acquired strictly AFTER `gen_guard`
+        // and `_work` to preserve lock ordering.
+        let projection_lock = self.projection_lock(workspace_id);
+        let projection_guard = projection_lock.lock().await;
+        gen_guard.verify_local_active(&self.store.writer_fence)?;
         let fence = self
             .store
             .work_body_conflict_fence(workspace_id, work_key)
@@ -2970,6 +2998,7 @@ impl Management {
             .clear_work_body_conflict_atomically(workspace_id, work_key, &fence.conflict_id)
             .await?
             .ok_or(Error::Conflict)?;
+        drop(projection_guard);
         self.wake_after_body_conflict_resolution(&affected).await;
         Ok(affected)
     }
@@ -3457,7 +3486,7 @@ impl Management {
             });
         }
         let start_result = self
-            .start_prepared_retry(&target_command_id, &target_binding, prepared)
+            .start_prepared_retry(&target_command_id, &target_binding, prepared, &gen_guard)
             .await;
         match start_result {
             Ok(execution) => Ok((target_command_id.clone(), execution)),
@@ -3521,7 +3550,7 @@ impl Management {
         }
         gen_guard.verify_local_active(&self.store.writer_fence)?;
         let execution = self
-            .start_prepared_retry(replacement_id, &replacement, prepared)
+            .start_prepared_retry(replacement_id, &replacement, prepared, gen_guard)
             .await?;
         Ok((replacement_id.to_owned(), execution))
     }
@@ -3531,6 +3560,7 @@ impl Management {
         target_command_id: &str,
         target_binding: &Binding,
         prepared: PreparedRetry,
+        gen_guard: &lifecycle::OwnerGenerationGuard,
     ) -> Result<Execution> {
         match prepared {
             PreparedRetry::Capture {
@@ -3552,13 +3582,22 @@ impl Management {
                     None,
                     Some(target_binding.clone()),
                     None,
+                    Some(gen_guard),
                 )
                 .await
             }
             PreparedRetry::Selectors { mut start } => {
                 start.command_id = target_command_id.to_owned();
-                self.start_file(start, None, Some(target_binding.clone()), None)
-                    .await
+                self.start_file_with_capture(
+                    start,
+                    None,
+                    None,
+                    None,
+                    Some(target_binding.clone()),
+                    None,
+                    Some(gen_guard),
+                )
+                .await
             }
         }
     }

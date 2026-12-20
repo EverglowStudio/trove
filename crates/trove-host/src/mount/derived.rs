@@ -1448,8 +1448,14 @@ impl DerivedNamespace for Namespace {
                 && let Some(slot) = &self.file_http
                 && let Ok(guard) = slot.lock()
                 && let Some(file_http) = guard.as_ref()
+                && let Err(error) = file_http.revoke_hash(&file.hash)
             {
-                file_http.revoke_hash(&file.hash);
+                tracing::warn!(
+                    target: "trove_host::mount",
+                    %error,
+                    hash = %file.hash,
+                    "failed to revoke local FileHttp hash after mount delete"
+                );
             }
             self.recent_changes.notify_one();
             Ok(format!("trove:trash:{}:delete", key.trash_id))

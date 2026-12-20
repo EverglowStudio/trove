@@ -382,7 +382,13 @@ impl TroveHost {
             .as_ref()
         {
             for scope in &scopes {
-                file_http.revoke_scope(scope);
+                if let Err(error) = file_http.revoke_scope(scope) {
+                    tracing::warn!(
+                        target: "trove_host",
+                        %error,
+                        "failed to revoke local FileHttp scope"
+                    );
+                }
             }
         }
         true
@@ -399,9 +405,22 @@ impl TroveHost {
             .as_ref()
         {
             for scope in &scopes {
-                file_http.revoke_scope(scope);
+                if let Err(error) = file_http.revoke_scope(scope) {
+                    tracing::warn!(
+                        target: "trove_host",
+                        %error,
+                        "failed to revoke local FileHttp grant scope"
+                    );
+                }
             }
-            file_http.revoke_scope(workspace_id);
+            if let Err(error) = file_http.revoke_scope(workspace_id) {
+                tracing::warn!(
+                    target: "trove_host",
+                    %error,
+                    workspace_id,
+                    "failed to revoke local FileHttp workspace scope"
+                );
+            }
         }
         revoked_grants
     }
@@ -414,8 +433,14 @@ impl TroveHost {
             .lock()
             .expect("Trove host file_http")
             .as_ref()
+            && let Err(error) = file_http.revoke_hash(hash)
         {
-            file_http.revoke_hash(hash);
+            tracing::warn!(
+                target: "trove_host",
+                %error,
+                hash,
+                "failed to revoke local FileHttp hash"
+            );
         }
     }
 

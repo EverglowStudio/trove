@@ -2984,3 +2984,597 @@ async fn pg_rolling_lifecycle_body_conflict_fencing() {
         std::panic::resume_unwind(payload);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p0_2_concurrent_body_conflict_resolutions_serialize_without_unlocking_user_body() {
+    use trove_core::library::catalog::facts;
+
+    let dir = tempfile::Builder::new()
+        .prefix("p0-2-concurrent-conflict-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let url = format!("sqlite:{}", dir.path().join("p0-2.db").display());
+    let fix = setup_scenario_fixture(
+        &url,
+        dir.path(),
+        ProjectionMode::OrdinaryFile,
+        FaultScenario::AfterCommitInterrupt,
+    )
+    .await;
+    let fix_patch_race = setup_scenario_fixture(
+        &url,
+        dir.path(),
+        ProjectionMode::OrdinaryFile,
+        FaultScenario::AfterCommitInterrupt,
+    )
+    .await;
+
+    let owner = Owner::open(&url).await.unwrap();
+    let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+    let mut store = ManagementStore::open(&platform).await.unwrap();
+    store.attach_owner(&owner);
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(dir.path().join("cas-p0-2")).unwrap(),
+    ));
+    let host = Arc::new(weft_plugin_host::Host::new());
+    let ingest = Arc::new(
+        IngestRuntime::open(
+            platform.clone(),
+            files.clone(),
+            dir.path().join("staging-p0-2"),
+            Config {
+                provider_capacity: host.capacity(),
+                lease_ms: 3000,
+                call_timeout: Duration::from_secs(15),
+                max_staging_bytes: 4 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let logging = Arc::new(Logging::open(dir.path().join("logs-p0-2"), "info").unwrap());
+    let management = Management::new(
+        store.clone(),
+        platform.clone(),
+        ingest.clone(),
+        host.clone(),
+        None,
+        logging.clone(),
+    );
+    let jobs = JobStore::new(&platform);
+    let stop = CancellationToken::new();
+
+    for f in [&fix, &fix_patch_race] {
+        let lib = store.library(&f.workspace).unwrap();
+        let err = Box::pin(
+            Publications::new(&store, &platform, None)
+                .drain_with_retry(&lib, &jobs, &f.req, &stop),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ProjectionFailure::BodyConflict(_)));
+    }
+    let fence1 = store
+        .work_body_conflict_fence(&fix.workspace, &fix.work_key)
+        .await
+        .unwrap()
+        .expect("active fence C1");
+
+    // 1. Serialize concurrent `KeepUserBody` and `AcceptProviderBody { unlock_locked_fields: true }`
+    //    for the same conflict ID using the workspace projection mutex:
+    //    `KeepUserBody` acquires the FIFO mutex first, locks `["body", "summary"]`, and clears C1;
+    //    `AcceptProviderBody` enters second, observes C1 gone, and fails WITHOUT unlocking user fields!
+    let held_lock = management.projection_lock(&fix.workspace).lock_owned().await;
+    let keep_task = {
+        let mgmt = management.clone();
+        let ws = fix.workspace.clone();
+        let wk = fix.work_key.clone();
+        let cid = fence1.conflict_id.clone();
+        let wid = fix.work_id.clone();
+        tokio::spawn(async move {
+            mgmt.resolve_work_body_conflict(
+                &ws,
+                &wk,
+                Some(&cid),
+                WorkBodyConflictResolution::KeepUserBody { work_item_id: wid },
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let accept_task = {
+        let mgmt = management.clone();
+        let ws = fix.workspace.clone();
+        let wk = fix.work_key.clone();
+        let cid = fence1.conflict_id.clone();
+        tokio::spawn(async move {
+            mgmt.resolve_work_body_conflict(
+                &ws,
+                &wk,
+                Some(&cid),
+                WorkBodyConflictResolution::AcceptProviderBody {
+                    unlock_locked_fields: true,
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    drop(held_lock);
+
+    let keep_res = keep_task.await.unwrap();
+    let accept_res = accept_task.await.unwrap();
+    assert!(keep_res.is_ok(), "KeepUserBody must win cleanly: {keep_res:?}");
+    assert!(
+        matches!(accept_res, Err(Error::NotFound | Error::Conflict)),
+        "losing concurrent AcceptProviderBody must fail cleanly, got {accept_res:?}"
+    );
+
+    let lib = store.library(&fix.workspace).unwrap();
+    let work_item = lib.catalog().get(fix.work_id.clone()).await.unwrap();
+    let locked = facts::read_locked_fields(&work_item);
+    assert!(
+        facts::is_field_locked(&locked, "body") && facts::is_field_locked(&locked, "summary"),
+        "losing AcceptProviderBody must NEVER unlock user-protected body/summary; locked={locked:?}"
+    );
+    assert_user_content_intact(&lib, &fix).await;
+
+    // 2. Stale `AcceptProviderBody { unlock_locked_fields: true }` targeting an older conflict_id
+    //    when a newer conflict generation C2 is active MUST fail with `Error::Conflict`
+    //    WITHOUT unlocking user-protected fields!
+    let newer_conflict_id = new_id();
+    let newer_state = TargetProjectionBodyState {
+        version: 1,
+        workspace_id: fix.workspace.clone(),
+        command_id: fix.req.key.command_id.clone(),
+        target_key: fix.key_a.clone(),
+        work_key: fix.work_key.clone(),
+        baseline: trove_core::library::catalog::projection::ObservedWorkBodyBaseline {
+            work_id: Some(fix.work_id.clone()),
+            initial_summary_hash: None,
+            initial_body_item_id: None,
+            initial_body_version: None,
+            initial_body_text_hash: None,
+            created_body_item_id: None,
+            expected_provider_summary_hash: None,
+            expected_provider_body_hash: None,
+        },
+        conflicted: true,
+    };
+    let newer_fence = crate::store::records::WorkBodyConflictFence {
+        version: 1,
+        conflict_id: newer_conflict_id.clone(),
+        workspace_id: fix.workspace.clone(),
+        work_key: fix.work_key.clone(),
+        work_item_id: Some(fix.work_id.clone()),
+        command_id: fix.req.key.command_id.clone(),
+        target_key: fix.key_a.clone(),
+        blocked_commands: Vec::new(),
+    };
+    store
+        .save_target_body_conflict_atomically(&newer_state, &newer_fence)
+        .await
+        .unwrap();
+    let stale_err = management
+        .resolve_work_body_conflict(
+            &fix.workspace,
+            &fix.work_key,
+            Some(&fence1.conflict_id),
+            WorkBodyConflictResolution::AcceptProviderBody {
+                unlock_locked_fields: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, Error::Conflict),
+        "stale conflict ID against newer conflict generation must return Error::Conflict, got {stale_err:?}"
+    );
+    let work_item_after = lib.catalog().get(fix.work_id.clone()).await.unwrap();
+    let locked_after = facts::read_locked_fields(&work_item_after);
+    assert!(
+        facts::is_field_locked(&locked_after, "body")
+            && facts::is_field_locked(&locked_after, "summary"),
+        "stale resolution returning Conflict must NEVER unlock body/summary; locked={locked_after:?}"
+    );
+
+    // 3. Concurrent conflict-affecting `rpc_patch_catalog_metadata(lock_fields)` and
+    //    `resolve_work_body_conflict(AcceptProviderBody { unlock_locked_fields: true })`
+    //    serialize on the exact same workspace projection mutex so user locks survive intact.
+    let fence2 = store
+        .work_body_conflict_fence(&fix_patch_race.workspace, &fix_patch_race.work_key)
+        .await
+        .unwrap()
+        .expect("active fence C2");
+    let held_lock2 = management
+        .projection_lock(&fix_patch_race.workspace)
+        .lock_owned()
+        .await;
+    let patch_task = {
+        let mgmt = management.clone();
+        let ws = fix_patch_race.workspace.clone();
+        let wid = fix_patch_race.work_id.clone();
+        tokio::spawn(async move {
+            mgmt.rpc_patch_catalog_metadata(
+                None,
+                PatchCatalogMetadataRequest {
+                    workspace_id: ws,
+                    item_id: wid,
+                    lock_fields: vec!["body".into(), "summary".into()],
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let accept_task2 = {
+        let mgmt = management.clone();
+        let ws = fix_patch_race.workspace.clone();
+        let wk = fix_patch_race.work_key.clone();
+        let cid = fence2.conflict_id.clone();
+        tokio::spawn(async move {
+            mgmt.resolve_work_body_conflict(
+                &ws,
+                &wk,
+                Some(&cid),
+                WorkBodyConflictResolution::AcceptProviderBody {
+                    unlock_locked_fields: true,
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    drop(held_lock2);
+
+    patch_task.await.unwrap().unwrap();
+    assert!(matches!(
+        accept_task2.await.unwrap(),
+        Err(Error::NotFound | Error::Conflict)
+    ));
+    let lib2 = store.library(&fix_patch_race.workspace).unwrap();
+    let item2 = lib2
+        .catalog()
+        .get(fix_patch_race.work_id.clone())
+        .await
+        .unwrap();
+    let locked2 = facts::read_locked_fields(&item2);
+    assert!(
+        facts::is_field_locked(&locked2, "body") && facts::is_field_locked(&locked2, "summary"),
+        "concurrent rpc_patch_catalog_metadata lock must not be undone by stale AcceptProviderBody"
+    );
+
+    let _ = management.close().await;
+    drop((management, jobs, store, ingest));
+    let _ = host.close().await;
+    let _ = logging.close().await;
+    let _ = Arc::try_unwrap(files).ok().unwrap().close().await;
+    let _ = owner.close().await;
+    let _ = Arc::try_unwrap(platform).ok().unwrap().close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p1_5_patch_catalog_metadata_respects_management_drain_admission() {
+    use trove_core::library::{ItemContentKind, ItemMutation};
+
+    let dir = tempfile::Builder::new()
+        .prefix("p1-5-patch-drain-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let url = format!("sqlite:{}", dir.path().join("p1-5.db").display());
+    let fix = setup_scenario_fixture(
+        &url,
+        dir.path(),
+        ProjectionMode::OrdinaryFile,
+        FaultScenario::AfterCommitInterrupt,
+    )
+    .await;
+
+    let owner = Owner::open(&url).await.unwrap();
+    let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+    let mut store = ManagementStore::open(&platform).await.unwrap();
+    store.attach_owner(&owner);
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(dir.path().join("cas-p1-5")).unwrap(),
+    ));
+    let host = Arc::new(weft_plugin_host::Host::new());
+    let ingest = Arc::new(
+        IngestRuntime::open(
+            platform.clone(),
+            files.clone(),
+            dir.path().join("staging-p1-5"),
+            Config {
+                provider_capacity: host.capacity(),
+                lease_ms: 3000,
+                call_timeout: Duration::from_secs(15),
+                max_staging_bytes: 4 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let logging = Arc::new(Logging::open(dir.path().join("logs-p1-5"), "info").unwrap());
+    let management = Management::new(
+        store.clone(),
+        platform.clone(),
+        ingest.clone(),
+        host.clone(),
+        None,
+        logging.clone(),
+    );
+
+    // Create a live non-work catalog item (Tag) so the non-work extension-patch branch is covered.
+    let lib = store.library(&fix.workspace).unwrap();
+    let created = lib
+        .apply(
+            format!("test:create-tag:{}", new_id()),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "tag".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![
+                    trove_core::library::catalog::CATALOG_TYPE.into(),
+                    trove_core::library::catalog::TAG_TYPE.into(),
+                ],
+                title: "test-tag".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let tag_id = created.created_items["tag"].clone();
+
+    // 1. Start an in-flight mutating work PatchCatalogMetadata blocked on projection_lock.
+    let held_lock = management.projection_lock(&fix.workspace).lock_owned().await;
+    let in_flight_patch = {
+        let mgmt = management.clone();
+        let ws = fix.workspace.clone();
+        let wid = fix.work_id.clone();
+        tokio::spawn(async move {
+            mgmt.rpc_patch_catalog_metadata(
+                None,
+                PatchCatalogMetadataRequest {
+                    workspace_id: ws,
+                    item_id: wid,
+                    summary: Some("In-Flight Drain Summary".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+        })
+    };
+
+    // Wait until the in-flight patch has acquired its `admit_work()` token.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if management
+                .admission
+                .lock()
+                .expect("management admission")
+                .work
+                .len()
+                > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("in-flight PatchCatalogMetadata must hold admit_work() token");
+
+    // 2. `begin_drain` must observe active > 0, and `seal_drain` MUST fail while patch is in-flight!
+    let drain = management.begin_drain(15_000).await.unwrap();
+    assert!(
+        drain.active > 0 && !drain.ready,
+        "drain must see in-flight PatchCatalogMetadata as active: {drain:?}"
+    );
+    assert!(
+        matches!(
+            management.seal_drain(drain.token.clone()).await,
+            Err(Error::Conflict)
+        ),
+        "seal_drain must wait while mutating PatchCatalogMetadata is in-flight"
+    );
+
+    // 3. New mutating PatchCatalogMetadata calls (BOTH work AND non-work extension patch)
+    //    MUST be rejected with `Error::Conflict` after `begin_drain`!
+    let rejected_work = management
+        .rpc_patch_catalog_metadata(
+            None,
+            PatchCatalogMetadataRequest {
+                workspace_id: fix.workspace.clone(),
+                item_id: fix.work_id.clone(),
+                title: Some("Blocked During Drain".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rejected_work, Error::Conflict),
+        "work PatchCatalogMetadata during drain must fail with Conflict, got {rejected_work:?}"
+    );
+
+    let rejected_non_work = management
+        .rpc_patch_catalog_metadata(
+            None,
+            PatchCatalogMetadataRequest {
+                workspace_id: fix.workspace.clone(),
+                item_id: tag_id.clone(),
+                ext_set_json: Some(br#"{"drain_blocked":true}"#.to_vec()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rejected_non_work, Error::Conflict),
+        "non-work ext PatchCatalogMetadata during drain must fail with Conflict, got {rejected_non_work:?}"
+    );
+
+    // Verify non-work item remained untouched.
+    let tag_item = lib.catalog().get(tag_id.clone()).await.unwrap();
+    assert!(
+        tag_item
+            .properties
+            .get(trove_core::library::catalog::facts::EXT_PROPERTY)
+            .is_none(),
+        "rejected non-work ext patch during drain must make zero mutations"
+    );
+
+    // 4. Release the in-flight patch: it completes cleanly, and `seal_drain` then succeeds!
+    drop(held_lock);
+    let completed = in_flight_patch.await.unwrap().unwrap();
+    assert!(completed.changed);
+
+    // Confirm queued/active reaches 0 (the scenario fixture had an already-completed job, so
+    // `drain_status` must report ready == true now that the in-flight work token dropped).
+    let status = management.drain_status(drain.token.clone()).await.unwrap();
+    assert_eq!(status.active, 0, "active work must return to 0 after patch finishes");
+    assert!(status.ready, "drain must be ready after patch completes: {status:?}");
+    let sealed = management.seal_drain(drain.token).await.unwrap();
+    assert!(sealed.ready);
+
+    let _ = management.close().await;
+    drop((management, store, ingest));
+    let _ = host.close().await;
+    let _ = logging.close().await;
+    let _ = Arc::try_unwrap(files).ok().unwrap().close().await;
+    let _ = owner.close().await;
+    let _ = Arc::try_unwrap(platform).ok().unwrap().close().await;
+}
+
+#[tokio::test]
+async fn p1_6_publications_observe_stops_draining_immediately_after_fenced_error() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::Builder::new()
+        .prefix("p1-6-observe-fenced-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let url = format!("sqlite:{}", dir.path().join("p1-6.db").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+    let mut store = ManagementStore::open(&platform).await.unwrap();
+    store.attach_owner(&owner);
+    let library = store.library("ws-p1-6").unwrap();
+    library.catalog().initialize().await.unwrap();
+    let jobs = JobStore::new(&platform);
+
+    // Fence the ManagementStore so `Publications::drain` immediately returns `Error::Fenced`.
+    store.set_writer_fence(weft_storage::WriterFence::ReadOnly);
+
+    let req = SubmitJob {
+        key: JobKey {
+            namespace: "trove".into(),
+            command_id: new_id(),
+        },
+        publication_scope: "p1-6-scope".into(),
+        target_node: platform.identity().await.unwrap(),
+        plugin_id: "trove.alpha".into(),
+        artifact: "v1".into(),
+        space: library.space(),
+        parent_item_id: None,
+        source: "root".into(),
+        incremental: None,
+        expected_root: None,
+        name: "fenced-observe".into(),
+        max_file_bytes: 1024 * 1024,
+    };
+
+    let progress = super::progress::ProgressState::new(&req.key, &req.target_node);
+    let stream = progress.consumer();
+    let (complete_tx, complete_rx) = oneshot::channel::<u32>();
+
+    let mut publications = Publications::new(&store, &platform, None);
+    let attempts = publications.drain_attempts_counter();
+
+    tokio::time::pause();
+
+    let req_for_progress = req.clone();
+    let observe_task = tokio::spawn(async move {
+        publications
+            .observe(
+                stream,
+                async move { complete_rx.await.unwrap() },
+                &library,
+                &jobs,
+                &req,
+            )
+            .await
+    });
+
+    // Helper to push a progress frame with a given `targets_done`.
+    let push_targets = |done: u64| {
+        let snap = weft_ingest::JobSnapshot {
+            request: req_for_progress.clone(),
+            request_digest: String::new(),
+            state: weft_ingest::JobState::Running,
+            paused_by_user: false,
+            attempt: 1,
+            worker_id: None,
+            lease_until_ms: None,
+            revision: done + 1,
+            root_target: None,
+            candidate_checkpoint: None,
+            confirmed_skips: 0,
+            skip_counts: Default::default(),
+            targets: done,
+            placements: 0,
+            published_files: done,
+            published_bytes: done * 10,
+            failure: None,
+        };
+        progress.restore(
+            &JobRecord::Full(Box::new(snap)),
+            &weft_ingest::jobs::JobTransfer::default(),
+        );
+    };
+
+    // First progress event triggers drain #1, which immediately hits `Error::Fenced`.
+    push_targets(1);
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+        if attempts.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+    }
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "initial progress update must trigger exactly 1 drain attempt"
+    );
+
+    // Subsequent progress updates AND >10s of timer ticks MUST trigger ZERO additional drains!
+    push_targets(2);
+    push_targets(3);
+    push_targets(4);
+    for _ in 0..6 {
+        tokio::time::advance(Duration::from_secs(3)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "observe() must issue ZERO further drain attempts after hitting Error::Fenced"
+    );
+
+    // Completing the underlying execution resolves `observe()` immediately.
+    complete_tx.send(777).unwrap();
+    let result = observe_task.await.unwrap();
+    assert_eq!(result, 777);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    drop((store,));
+    let _ = owner.close().await;
+    let _ = Arc::try_unwrap(platform).ok().unwrap().close().await;
+}

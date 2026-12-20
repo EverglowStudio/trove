@@ -110,10 +110,11 @@ impl Management {
         binding: Option<Binding>,
         dispatched: Option<DispatchedJob>,
     ) -> Result<Execution> {
-        self.start_file_with_capture(request, None, None, processor, binding, dispatched)
+        self.start_file_with_capture(request, None, None, processor, binding, dispatched, None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_file_with_capture(
         &self,
         mut request: Start,
@@ -125,6 +126,7 @@ impl Management {
         )>,
         binding: Option<Binding>,
         dispatched: Option<DispatchedJob>,
+        gen_guard: Option<&lifecycle::OwnerGenerationGuard>,
     ) -> Result<Execution> {
         store::uuid(&request.command_id)?;
         if request.anonymous == request.account_id.is_some() {
@@ -315,10 +317,27 @@ impl Management {
             check_download(&self.download_admission).await
         };
         let (saved, persisted) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        {
+            let before_insert_hook = self
+                .start_before_insert_hook
+                .lock()
+                .expect("start_before_insert_hook")
+                .clone();
+            if let Some(hook) = before_insert_hook {
+                hook().await;
+            }
+        }
         let execution = {
             let mut admission = self.admission.lock().expect("management admission");
             if admission.closed {
                 return Err(Error::Closed);
+            }
+            if let Some(guard) = gen_guard {
+                guard.verify_local_active(&self.store.writer_fence)?;
+                admission.require_open()?;
+            } else if admission.paused {
+                return Err(Error::Conflict);
             }
             if let Some(active) = admission.executions.get(&request.command_id)
                 && active.done.completed().is_none()
@@ -815,8 +834,10 @@ async fn run(
             }
             JobRecord::Full(record)
                 if captured.replay_retry
-                    && record.state == JobState::Failed
-                    && record.attempt >= 1 =>
+                    && ((record.state == JobState::Failed && record.attempt >= 1)
+                        || (record.state == JobState::Paused
+                            && !record.paused_by_user
+                            && record.attempt >= 1)) =>
             {
                 true
             }

@@ -114,6 +114,33 @@ impl Rpc {
         Ok(())
     }
 
+    fn effective_workspace_scope(&self) -> std::result::Result<Option<TrashScope>, ConnectError> {
+        if self.local_admin {
+            return Ok(None);
+        }
+        if let (Some(workspace), Some(trash)) = (&self.workspace_scope, &self.trash_scope)
+            && trash.workspace_id() != workspace
+        {
+            return Err(ConnectError::permission_denied(
+                "workspace scope mismatch",
+            ));
+        }
+        if let Some(scope) = &self.trash_scope {
+            return Ok(Some(scope.clone()));
+        }
+        if let Some(workspace) = &self.workspace_scope {
+            if workspace.is_empty() {
+                return Err(ConnectError::permission_denied(
+                    "workspace scope required",
+                ));
+            }
+            return TrashScope::library_owner(workspace)
+                .map(Some)
+                .map_err(|_| ConnectError::permission_denied("workspace scope required"));
+        }
+        Ok(None)
+    }
+
     fn require_subscription_run_authority(
         &self,
         context: &RequestContext,
@@ -214,6 +241,23 @@ macro_rules! unary {
     };
 }
 macro_rules! scoped_unary {
+    ($method:ident, $request:ty, $response:ty, $handler:ident, $workspace_field:ident) => {
+        async fn $method<'a>(
+            &'a self,
+            context: RequestContext,
+            request: ServiceRequest<'_, $request>,
+        ) -> ServiceResult<impl Encodable<$response> + Send + use<'a>> {
+            (self.authorize)(&context)?;
+            let request = request.to_owned_message();
+            self.require_workspace(&request.$workspace_field)?;
+            let scope = self.effective_workspace_scope()?;
+            let management = self.management.clone();
+            self.finish(stringify!($method), async move {
+                management.$handler(scope.as_ref(), request).await
+            })
+            .await
+        }
+    };
     ($method:ident, $request:ty, $response:ty, $handler:ident) => {
         async fn $method<'a>(
             &'a self,
@@ -222,7 +266,7 @@ macro_rules! scoped_unary {
         ) -> ServiceResult<impl Encodable<$response> + Send + use<'a>> {
             (self.authorize)(&context)?;
             let request = request.to_owned_message();
-            let scope = self.trash_scope.clone();
+            let scope = self.effective_workspace_scope()?;
             let management = self.management.clone();
             self.finish(stringify!($method), async move {
                 management.$handler(scope.as_ref(), request).await
@@ -1523,13 +1567,15 @@ impl ManagementService for Rpc {
         promote_local_member,
         PromoteLocalMemberRequest,
         PromoteLocalMemberResponse,
-        rpc_promote_local_member
+        rpc_promote_local_member,
+        workspace_id
     );
     scoped_unary!(
         promote_work,
         PromoteWorkRequest,
         PromoteWorkResponse,
-        rpc_promote_work
+        rpc_promote_work,
+        workspace_id
     );
     async fn patch_catalog_metadata<'a>(
         &'a self,
@@ -1538,7 +1584,8 @@ impl ManagementService for Rpc {
     ) -> ServiceResult<impl Encodable<PatchCatalogMetadataResponse> + Send + use<'a>> {
         (self.authorize)(&context)?;
         let request = request.to_owned_message();
-        let scope = self.trash_scope.clone();
+        self.require_workspace(&request.workspace_id)?;
+        let scope = self.effective_workspace_scope()?;
         let management = self.management.clone();
         let allow_lock_override = self.local_admin || self.allow_lock_override;
         self.finish("patch_catalog_metadata", async move {
@@ -1552,7 +1599,8 @@ impl ManagementService for Rpc {
         enrich_scan,
         EnrichScanRequest,
         EnrichScanResponse,
-        rpc_enrich_scan
+        rpc_enrich_scan,
+        workspace_id
     );
     scoped_unary!(
         enrich_fetch,
@@ -1594,49 +1642,57 @@ impl ManagementService for Rpc {
         link_person_identity,
         LinkPersonIdentityRequest,
         PersonMutationResponse,
-        rpc_link_person_identity
+        rpc_link_person_identity,
+        workspace_id
     );
     scoped_unary!(
         unlink_person_identity,
         UnlinkPersonIdentityRequest,
         PersonMutationResponse,
-        rpc_unlink_person_identity
+        rpc_unlink_person_identity,
+        workspace_id
     );
     scoped_unary!(
         merge_persons,
         MergePersonsRequest,
         PersonMutationResponse,
-        rpc_merge_persons
+        rpc_merge_persons,
+        workspace_id
     );
     scoped_unary!(
         set_tag_alias,
         SetTagAliasRequest,
         TagTaxonomyMutationResponse,
-        rpc_set_tag_alias
+        rpc_set_tag_alias,
+        workspace_id
     );
     scoped_unary!(
         remove_tag_alias,
         RemoveTagAliasRequest,
         TagTaxonomyMutationResponse,
-        rpc_remove_tag_alias
+        rpc_remove_tag_alias,
+        workspace_id
     );
     scoped_unary!(
         set_tag_parent,
         SetTagParentRequest,
         TagTaxonomyMutationResponse,
-        rpc_set_tag_parent
+        rpc_set_tag_parent,
+        workspace_id
     );
     scoped_unary!(
         remove_tag_parent,
         RemoveTagParentRequest,
         TagTaxonomyMutationResponse,
-        rpc_remove_tag_parent
+        rpc_remove_tag_parent,
+        workspace_id
     );
     scoped_unary!(
         list_tag_taxonomy_conflicts,
         ListTagTaxonomyConflictsRequest,
         ListTagTaxonomyConflictsResponse,
-        rpc_list_tag_taxonomy_conflicts
+        rpc_list_tag_taxonomy_conflicts,
+        workspace_id
     );
 }
 

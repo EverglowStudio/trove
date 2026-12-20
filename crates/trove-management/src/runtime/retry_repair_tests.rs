@@ -2439,3 +2439,1019 @@ async fn rolling_fencing_retry_standby_handoff_no_third_command_and_secret_free(
     let _ = Arc::try_unwrap(platform_a).ok().unwrap().close().await;
     let _ = Arc::try_unwrap(platform_b).ok().unwrap().close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p0_1_workspace_scope_only_rejects_cross_workspace_patch_catalog_metadata_and_scoped_unary_rpcs()
+{
+    use crate::api::ManagementService as _;
+    use buffa::Message as _;
+    use connectrpc::{ErrorCode, HasMessageView as _, RequestContext, ServiceRequest};
+    use tokio_util::bytes::Bytes;
+    use trove_core::library::catalog::projection::PublicationMetadata;
+
+    let root = tempfile::Builder::new()
+        .prefix("p0-1-ws-scope-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let db_url = format!("sqlite:{}", root.path().join("data.db").display());
+    let cas_dir = root.path().join("cas");
+    let h = MiniHarness::open_with_db(db_url, cas_dir).await;
+
+    let lib_a = h.management.store.library("ws-a").unwrap();
+    let lib_b = h.management.store.library("ws-b").unwrap();
+    lib_a.catalog().initialize().await.unwrap();
+    lib_b.catalog().initialize().await.unwrap();
+
+    let seed_meta = serde_json::to_vec(&serde_json::json!({
+        "work": {
+            "external_id": { "namespace": "trove.alpha", "value": "work-b-1" },
+            "title": "Original B Title",
+            "summary": "Original B Summary",
+            "body": "Original B Body",
+            "body_format": "markdown"
+        }
+    }))
+    .unwrap();
+    let parsed_meta = PublicationMetadata::parse(&seed_meta).unwrap();
+    let work_b_id = Box::pin(lib_b.catalog().project_work_metadata(
+        "trove.alpha",
+        None,
+        None,
+        &parsed_meta,
+    ))
+    .await
+    .unwrap();
+    let before_version = lib_b.state().await.unwrap().applied_version;
+    let before_item = lib_b.catalog().get(work_b_id.clone()).await.unwrap();
+
+    // Create an enrichment run owned by ws-b so run_id-bearing RPCs are also tested.
+    let ws_b_scan = h
+        .management
+        .rpc_enrich_scan(
+            None,
+            EnrichScanRequest {
+                workspace_id: "ws-b".into(),
+                work_ids: vec![work_b_id.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run_b_id = ws_b_scan.run_id;
+
+    // Configure Rpc ONLY with `.with_workspace_scope("ws-a")` (NO `with_trash_scope`,
+    // NOT `local_admin`, and even with lock override allowed to prove it cannot bypass scope).
+    let allow: crate::rpc::Authorizer = Arc::new(|_| Ok(()));
+    let rpc = crate::rpc::Rpc::new(h.management.clone(), allow)
+        .with_workspace_scope("ws-a")
+        .with_lock_override_allowed(true);
+
+    // 1. PatchCatalogMetadata targeting ws-b MUST fail with PermissionDenied.
+    let patch_req = PatchCatalogMetadataRequest {
+        workspace_id: "ws-b".into(),
+        item_id: work_b_id.clone(),
+        title: Some("Hijacked Title".into()),
+        summary: Some("Hijacked Summary".into()),
+        body_text: Some("Hijacked Body".into()),
+        lock_fields: vec!["body".into()],
+        ..Default::default()
+    };
+    let patch_bytes = Bytes::from(patch_req.encode_to_vec());
+    let patch_view = PatchCatalogMetadataRequest::decode_view(&patch_bytes).unwrap();
+    let err = rpc
+        .patch_catalog_metadata(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&patch_view, &patch_bytes),
+        )
+        .await
+        .err()
+        .expect("cross-workspace PatchCatalogMetadata must fail closed");
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+    // 2. Every workspace-bearing `scoped_unary!` RPC targeting ws-b MUST fail with PermissionDenied.
+    let promote_local_req = PromoteLocalMemberRequest {
+        workspace_id: "ws-b".into(),
+        source_artifact_id: new_id(),
+        provider: "trove.alpha".into(),
+        metadata_json: b"{}".to_vec(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(promote_local_req.encode_to_vec());
+    let view = PromoteLocalMemberRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.promote_local_member(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let promote_work_req = PromoteWorkRequest {
+        workspace_id: "ws-b".into(),
+        source_work_id: work_b_id.clone(),
+        provider: "trove.alpha".into(),
+        target_work_external_id: "target-1".into(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(promote_work_req.encode_to_vec());
+    let view = PromoteWorkRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.promote_work(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let scan_req = EnrichScanRequest {
+        workspace_id: "ws-b".into(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(scan_req.encode_to_vec());
+    let view = EnrichScanRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.enrich_scan(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let link_person_req = LinkPersonIdentityRequest {
+        workspace_id: "ws-b".into(),
+        person_id: new_id(),
+        identity_id: new_id(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(link_person_req.encode_to_vec());
+    let view = LinkPersonIdentityRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.link_person_identity(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let unlink_person_req = UnlinkPersonIdentityRequest {
+        workspace_id: "ws-b".into(),
+        person_id: new_id(),
+        identity_id: new_id(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(unlink_person_req.encode_to_vec());
+    let view = UnlinkPersonIdentityRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.unlink_person_identity(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let merge_persons_req = MergePersonsRequest {
+        workspace_id: "ws-b".into(),
+        source_person_id: new_id(),
+        target_person_id: new_id(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(merge_persons_req.encode_to_vec());
+    let view = MergePersonsRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.merge_persons(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let set_alias_req = SetTagAliasRequest {
+        workspace_id: "ws-b".into(),
+        alias_tag_id: new_id(),
+        canonical_tag_id: new_id(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(set_alias_req.encode_to_vec());
+    let view = SetTagAliasRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.set_tag_alias(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let remove_alias_req = RemoveTagAliasRequest {
+        workspace_id: "ws-b".into(),
+        alias_tag_id: new_id(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(remove_alias_req.encode_to_vec());
+    let view = RemoveTagAliasRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.remove_tag_alias(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let set_parent_req = SetTagParentRequest {
+        workspace_id: "ws-b".into(),
+        child_tag_id: new_id(),
+        parent_tag_id: new_id(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(set_parent_req.encode_to_vec());
+    let view = SetTagParentRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.set_tag_parent(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let remove_parent_req = RemoveTagParentRequest {
+        workspace_id: "ws-b".into(),
+        child_tag_id: new_id(),
+        parent_tag_id: new_id(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(remove_parent_req.encode_to_vec());
+    let view = RemoveTagParentRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.remove_tag_parent(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let list_conflicts_req = ListTagTaxonomyConflictsRequest {
+        workspace_id: "ws-b".into(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(list_conflicts_req.encode_to_vec());
+    let view = ListTagTaxonomyConflictsRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.list_tag_taxonomy_conflicts(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 3. Run-id-bearing `scoped_unary!` RPCs must also enforce workspace_scope (hidden NotFound).
+    let status_req = EnrichStatusRequest {
+        run_id: run_b_id.clone(),
+        ..Default::default()
+    };
+    let bytes = Bytes::from(status_req.encode_to_vec());
+    let view = EnrichStatusRequest::decode_view(&bytes).unwrap();
+    assert_eq!(
+        rpc.enrich_status(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &bytes),
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::NotFound
+    );
+
+    // 4. Verify ZERO catalog mutations occurred in ws-b.
+    let after_version = lib_b.state().await.unwrap().applied_version;
+    let after_item = lib_b.catalog().get(work_b_id).await.unwrap();
+    assert_eq!(
+        after_version, before_version,
+        "ws-b catalog graph version must not change on rejected cross-workspace RPCs"
+    );
+    assert_eq!(after_item.properties, before_item.properties);
+
+    drop((rpc, lib_a, lib_b));
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p1_3_retry_execution_rejected_when_handoff_pauses_admission_before_worker_insert() {
+    let root = tempfile::Builder::new()
+        .prefix("p1-3-retry-pause-insert-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let db_url = format!("sqlite:{}", root.path().join("data.db").display());
+    let cas_dir = root.path().join("cas");
+    let h = MiniHarness::open_with_db(db_url, cas_dir).await;
+
+    let attempts_v1 = Arc::new(AtomicUsize::new(0));
+    let srv_v1 = RegisteredPluginServer::start(
+        &h,
+        "trove.browser",
+        "v1",
+        TogglePlugin {
+            artifact: "v1".into(),
+            fail_reads: Arc::new(AtomicBool::new(true)),
+            read_attempts: attempts_v1.clone(),
+        },
+    )
+    .await;
+
+    let cap_a = public_capture("p1-3-handoff");
+    let (_, cmd_a) = submit_and_fail_capture(&h, "ws-p1-3", &cap_a, "v1").await;
+    let cap_a2 = public_capture("p1-3-paused-only");
+    let (_, cmd_a2) = submit_and_fail_capture(&h, "ws-p1-3", &cap_a2, "v1").await;
+
+    srv_v1.stop(&h, "trove.browser").await;
+    let attempts_v2 = Arc::new(AtomicUsize::new(0));
+    let srv_v2 = RegisteredPluginServer::start(
+        &h,
+        "trove.browser",
+        "v2",
+        TogglePlugin {
+            artifact: "v2".into(),
+            fail_reads: Arc::new(AtomicBool::new(false)),
+            read_attempts: attempts_v2.clone(),
+        },
+    )
+    .await;
+
+    // Case A: `prepare_handoff` pauses admission AND transitions `owner_gate` AFTER
+    // retry preparation passed `retry_job`'s pre-start check, RIGHT BEFORE worker insertion.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *h.management
+        .start_before_insert_hook
+        .lock()
+        .expect("start_before_insert_hook") = Some({
+        let entered = entered.clone();
+        let release = release.clone();
+        Arc::new(move || {
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+            })
+        })
+    });
+
+    let mgmt_retry = h.management.clone();
+    let cmd_a_retry = cmd_a.clone();
+    let retry_task = tokio::spawn(async move {
+        mgmt_retry
+            .retry_job(RetryJobRequest {
+                command_id: cmd_a_retry,
+                return_on_admission: true,
+                ..Default::default()
+            })
+            .await
+    });
+    entered.notified().await;
+
+    let cmd_b = h
+        .management
+        .store
+        .binding(&cmd_a)
+        .await
+        .unwrap()
+        .replaced_by_command_id
+        .expect("replacement B must already be bound before start_before_insert_hook");
+
+    let mgmt_handoff = h.management.clone();
+    let mut handoff_task = tokio::spawn(async move { mgmt_handoff.prepare_handoff(5_000).await });
+    // Wait until prepare_handoff has paused admission and taken its execution snapshot.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if h.management
+                .admission
+                .lock()
+                .expect("management admission")
+                .paused
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("prepare_handoff must pause admission");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut handoff_task)
+            .await
+            .is_err(),
+        "prepare_handoff must wait for in-flight retry_job's OwnerGenerationGuard"
+    );
+
+    // Release retry execution right before `admission.lock()`: MUST reject cleanly!
+    release.notify_one();
+    let retry_err = retry_task
+        .await
+        .unwrap()
+        .err()
+        .expect("retry execution must be rejected once handoff paused admission");
+    assert!(
+        matches!(retry_err, Error::Fenced),
+        "expected Error::Fenced on handoff during worker insert, got {retry_err:?}"
+    );
+    let summary = handoff_task.await.unwrap().unwrap();
+    assert!(summary.drained_cleanly);
+    assert!(
+        !h.management
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .contains_key(&cmd_b),
+        "rejected retry must NEVER insert an execution into admission.executions"
+    );
+    assert_eq!(attempts_v2.load(Ordering::SeqCst), 0);
+
+    // Replacement B MUST remain preserved as `Pending (attempt == 0)` (NOT compensated!).
+    let binding_a = h.management.store.binding(&cmd_a).await.unwrap();
+    assert_eq!(
+        binding_a.replaced_by_command_id.as_deref(),
+        Some(cmd_b.as_str())
+    );
+    let binding_b = h.management.store.binding(&cmd_b).await.unwrap();
+    let JobRecord::Full(snap_b) = h
+        .ingest
+        .jobs()
+        .query(&binding_b.request.key)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Full snapshot for replacement B");
+    };
+    assert_eq!(snap_b.state, JobState::Pending);
+    assert_eq!(snap_b.attempt, 0);
+
+    // Resume from handoff cleanly before Case B.
+    *h.management
+        .start_before_insert_hook
+        .lock()
+        .expect("start_before_insert_hook") = None;
+    h.management.resume_from_handoff("ws-p1-3").await.unwrap();
+    // Wait for resumed recovery to complete B so B doesn't interfere with Case B assertions.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if h.management.job(&cmd_b).await.unwrap().state == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("resumed owner recovers preserved B");
+    let attempts_before_case_b = attempts_v2.load(Ordering::SeqCst);
+
+    // Case B: Pure `admission.paused = true` right before worker insertion (while generation
+    // is still active) MUST ALSO reject via `admission.require_open()?` and preserve B2!
+    *h.management
+        .start_before_insert_hook
+        .lock()
+        .expect("start_before_insert_hook") = Some({
+        let mgmt = h.management.clone();
+        Arc::new(move || {
+            let mgmt = mgmt.clone();
+            Box::pin(async move {
+                mgmt.admission.lock().expect("management admission").paused = true;
+            })
+        })
+    });
+    let err_b = h
+        .management
+        .retry_job(RetryJobRequest {
+            command_id: cmd_a2.clone(),
+            return_on_admission: true,
+            ..Default::default()
+        })
+        .await
+        .err()
+        .expect("paused admission right before insert must reject execution start");
+    assert!(
+        matches!(err_b, Error::Conflict),
+        "expected Error::Conflict from admission.require_open(), got {err_b:?}"
+    );
+    let cmd_b2 = h
+        .management
+        .store
+        .binding(&cmd_a2)
+        .await
+        .unwrap()
+        .replaced_by_command_id
+        .expect("replacement B2 must remain preserved when admission is paused");
+    assert!(
+        !h.management
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .contains_key(&cmd_b2),
+        "paused admission must never insert execution for B2"
+    );
+    assert_eq!(attempts_v2.load(Ordering::SeqCst), attempts_before_case_b);
+    let binding_b2 = h.management.store.binding(&cmd_b2).await.unwrap();
+    let JobRecord::Full(snap_b2) = h
+        .ingest
+        .jobs()
+        .query(&binding_b2.request.key)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Full snapshot for replacement B2");
+    };
+    assert_eq!(snap_b2.state, JobState::Pending);
+    assert_eq!(snap_b2.attempt, 0);
+
+    *h.management
+        .start_before_insert_hook
+        .lock()
+        .expect("start_before_insert_hook") = None;
+    srv_v2.stop(&h, "trove.browser").await;
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p1_4_claimed_capture_replacement_paused_by_handoff_recovers_without_third_command() {
+    use std::collections::BTreeSet;
+    use weft_storage::WriterFence;
+
+    async fn set_owner_fence(owner: &Owner, fence: WriterFence) {
+        owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    store.set_writer_fence(fence);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    struct GatedCapturePlugin {
+        artifact: String,
+        gate_first_read: Arc<AtomicBool>,
+        read_entered: Arc<Notify>,
+        read_release: Arc<Notify>,
+        read_attempts: Arc<AtomicUsize>,
+    }
+
+    impl Plugin for GatedCapturePlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                plugin_id: "trove.browser".into(),
+                artifact: self.artifact.clone(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            }
+        }
+
+        async fn discover_stream(
+            &self,
+            call: Call,
+            request: DiscoverRequest,
+        ) -> std::result::Result<DiscoveryStream, ConnectError> {
+            Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(Target {
+                    id: request.target,
+                    display_name: "sample.bin".into(),
+                    version: "v1".into(),
+                    directory: false,
+                    size: Some(BODY.len() as u64),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })])))
+        }
+
+        async fn read(
+            &self,
+            call: Call,
+            _request: ReadRequest,
+        ) -> std::result::Result<PluginStream, ConnectError> {
+            let n = self.read_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            let gate = self.gate_first_read.load(Ordering::SeqCst) && n == 1;
+            let entered = self.read_entered.clone();
+            let release = self.read_release.clone();
+            Ok(Box::pin(async_stream::try_stream! {
+                if gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                yield ReadFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    sequence: 1,
+                    offset: 0,
+                    data: BODY.to_vec(),
+                    ..Default::default()
+                };
+                yield ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 2,
+                    offset: BODY.len() as u64,
+                    complete: true,
+                    ..Default::default()
+                };
+            }))
+        }
+    }
+
+    let dir = tempfile::Builder::new()
+        .prefix("p1-4-claimed-capture-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let db_url = format!("sqlite:{}", dir.path().join("data.db").display());
+    let cas_dir = dir.path().join("cas");
+    let logs_a = dir.path().join("logs-a");
+    let logs_b = dir.path().join("logs-b");
+    let ws = "ws-p1-4-capture";
+
+    // 1. Open Host A at epoch 2.
+    let platform_a = Arc::new(Store::open(&db_url).await.unwrap());
+    let epoch_a = platform_a
+        .promote_writer_epoch(None, "host-a")
+        .await
+        .unwrap();
+    let owner_a = Owner::open(&db_url).await.unwrap();
+    set_owner_fence(
+        &owner_a,
+        WriterFence::Active {
+            epoch: epoch_a,
+            holder_id: "host-a".into(),
+        },
+    )
+    .await;
+    let mut store_a = ManagementStore::open(&platform_a).await.unwrap();
+    store_a.attach_owner(&owner_a);
+    store_a.attach_host_operations(logs_a.clone(), cas_dir.clone());
+    let host_a = Arc::new(Host::new());
+    let routes_a = weft_route::attach_routes(&owner_a, None, host_a.capacity())
+        .await
+        .unwrap();
+    let files_a = Arc::new(ManagedFiles::new(FileStore::open(&cas_dir).unwrap()));
+    let ingest_a = Arc::new(
+        IngestRuntime::open(
+            platform_a.clone(),
+            files_a.clone(),
+            dir.path().join("staging-a"),
+            Config {
+                provider_capacity: host_a.capacity(),
+                lease_ms: 30_000,
+                call_timeout: Duration::from_secs(15),
+                max_staging_bytes: 4 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let logging_a = Arc::new(Logging::open(logs_a.clone(), "info").unwrap());
+    let mgmt_a = Management::new(
+        store_a.clone(),
+        platform_a.clone(),
+        ingest_a.clone(),
+        host_a.clone(),
+        Some(routes_a.clone()),
+        logging_a.clone(),
+    );
+
+    // Fail capture A on v1 so it retains a validated durable `capture_replay`.
+    let sock_v1 = dir.path().join("v1.sock");
+    let listener_v1 = UnixListener::bind(&sock_v1).unwrap();
+    let stop_v1 = CancellationToken::new();
+    let server_v1 = Server::new(TogglePlugin {
+        artifact: "v1".into(),
+        fail_reads: Arc::new(AtomicBool::new(true)),
+        read_attempts: Arc::new(AtomicUsize::new(0)),
+    })
+    .unwrap();
+    let task_v1 = tokio::spawn({
+        let stop = stop_v1.clone();
+        async move { server_v1.serve(listener_v1, stop).await }
+    });
+    mgmt_a
+        .register(
+            Registration {
+                plugin_id: "trove.browser".into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_v1),
+                startup_timeout: Duration::from_secs(10),
+                shutdown_timeout: Duration::from_secs(5),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let cap = public_capture("p1-4-claimed-item");
+    let src = Source {
+        id: new_id(),
+        workspace_id: ws.into(),
+        provider: "trove.browser".into(),
+        remote_id: media_id(&cap, &cap.media[0]).unwrap(),
+        label: "Claimed Capture Source".into(),
+        entry_name: cap.media[0].display_name.clone(),
+        execution_node_id: platform_a.identity().await.unwrap(),
+        enabled: true,
+        ..Default::default()
+    };
+    mgmt_a
+        .store
+        .mutate(Mutation {
+            command_id: new_id(),
+            record: Some(Record {
+                value: Some(record::Value::Source(src.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cmd_a = new_id();
+    mgmt_a
+        .submit(Submit {
+            command_id: cmd_a.clone(),
+            source_id: src.id.clone(),
+            artifact: "v1".into(),
+            max_file_bytes: 1024 * 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let exec_a = mgmt_a
+        .start(Start {
+            command_id: cmd_a.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Direct(true)),
+                ..Default::default()
+            })
+            .into(),
+            captured_file: Some(CapturedFileInput {
+                capture_v1_json: serde_json::to_vec(&cap).unwrap(),
+                media_id: media_id(&cap, &cap.media[0]).unwrap(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(exec_a.wait().await.is_err());
+    assert_eq!(mgmt_a.job(&cmd_a).await.unwrap().state, "failed");
+
+    // 2. Upgrade Host A to v2 (with gated first read), start `retry_job(cmd_a)` so
+    //    replacement B is bound AND claimed (`attempt == 1`) mid-read.
+    let _ = mgmt_a.remove_plugin("trove.browser").await;
+    stop_v1.cancel();
+    let _ = task_v1.await;
+
+    let read_entered = Arc::new(Notify::new());
+    let read_release = Arc::new(Notify::new());
+    let gate_first_read = Arc::new(AtomicBool::new(true));
+    let attempts_v2 = Arc::new(AtomicUsize::new(0));
+    let sock_v2 = dir.path().join("v2.sock");
+    let listener_v2 = UnixListener::bind(&sock_v2).unwrap();
+    let stop_v2 = CancellationToken::new();
+    let server_v2 = Server::new(GatedCapturePlugin {
+        artifact: "v2".into(),
+        gate_first_read: gate_first_read.clone(),
+        read_entered: read_entered.clone(),
+        read_release: read_release.clone(),
+        read_attempts: attempts_v2.clone(),
+    })
+    .unwrap();
+    let task_v2 = tokio::spawn({
+        let stop = stop_v2.clone();
+        async move { server_v2.serve(listener_v2, stop).await }
+    });
+    mgmt_a
+        .register(
+            Registration {
+                plugin_id: "trove.browser".into(),
+                artifact: "v2".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_v2.clone()),
+                startup_timeout: Duration::from_secs(10),
+                shutdown_timeout: Duration::from_secs(5),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (cmd_b, _exec_b) = mgmt_a
+        .retry_job(RetryJobRequest {
+            command_id: cmd_a.clone(),
+            return_on_admission: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), read_entered.notified())
+        .await
+        .expect("replacement B must be claimed and enter read()");
+
+    // 3. Rolling handoff on Host A pauses claimed replacement B (`Paused`, `!paused_by_user`, `attempt == 1`).
+    let handoff = mgmt_a.prepare_handoff(5_000).await.unwrap();
+    assert!(handoff.drained_cleanly);
+    read_release.notify_waiters();
+    gate_first_read.store(false, Ordering::SeqCst);
+
+    let binding_b = mgmt_a.store.binding(&cmd_b).await.unwrap();
+    let JobRecord::Full(snap_b) = ingest_a
+        .jobs()
+        .query(&binding_b.request.key)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Full snapshot for claimed replacement B");
+    };
+    assert_eq!(
+        snap_b.state,
+        JobState::Paused,
+        "rolling handoff must pause claimed capture replacement B"
+    );
+    assert!(!snap_b.paused_by_user);
+    assert!(
+        snap_b.attempt >= 1,
+        "replacement B must already have been claimed (attempt >= 1), got {}",
+        snap_b.attempt
+    );
+
+    // 4. Open Host B in standby, promote to epoch 3, register v2, and verify Host B
+    //    recovers and completes replacement B by reusing B (NEVER creating a 3rd command C).
+    let platform_b = Arc::new(Store::open(&db_url).await.unwrap());
+    platform_b.set_writer_fence(WriterFence::ReadOnly);
+    let owner_b = Owner::open(&db_url).await.unwrap();
+    set_owner_fence(&owner_b, WriterFence::ReadOnly).await;
+    let mut store_b = ManagementStore::open_standby(platform_b.clone(), 64)
+        .await
+        .unwrap();
+    store_b.attach_owner(&owner_b);
+    store_b.attach_host_operations(logs_b.clone(), cas_dir.clone());
+    let host_b = Arc::new(Host::new());
+    let files_b = Arc::new(ManagedFiles::new(FileStore::open(&cas_dir).unwrap()));
+    let ingest_b = Arc::new(
+        IngestRuntime::open_standby(
+            platform_b.clone(),
+            files_b.clone(),
+            dir.path().join("staging-b"),
+            Config {
+                provider_capacity: host_b.capacity(),
+                lease_ms: 30_000,
+                call_timeout: Duration::from_secs(15),
+                max_staging_bytes: 4 * 1024 * 1024,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let logging_b = Arc::new(Logging::open(logs_b.clone(), "info").unwrap());
+    let mgmt_b = Management::new_standby(
+        store_b.clone(),
+        platform_b.clone(),
+        ingest_b.clone(),
+        host_b.clone(),
+        None,
+        logging_b.clone(),
+        None,
+        None,
+    );
+
+    let epoch_b = platform_b
+        .promote_writer_epoch(Some(epoch_a), "host-b")
+        .await
+        .unwrap();
+    set_owner_fence(
+        &owner_b,
+        WriterFence::Active {
+            epoch: epoch_b,
+            holder_id: "host-b".into(),
+        },
+    )
+    .await;
+    let routes_b = weft_route::attach_routes(&owner_b, None, host_b.capacity())
+        .await
+        .unwrap();
+    mgmt_b.attach_routes(routes_b.clone()).unwrap();
+    ingest_b
+        .activate_writer(&BTreeSet::new(), &BTreeSet::new())
+        .await
+        .unwrap();
+    mgmt_b
+        .activate_owner(ws, u64::try_from(epoch_b).unwrap(), &BTreeSet::new())
+        .await
+        .unwrap();
+    mgmt_b
+        .register(
+            Registration {
+                plugin_id: "trove.browser".into(),
+                artifact: "v2".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_v2),
+                startup_timeout: Duration::from_secs(10),
+                shutdown_timeout: Duration::from_secs(5),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let done_b = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let job = mgmt_b.job(&cmd_b).await.unwrap();
+            if job.state == "completed" {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Host B must recover and complete handoff-paused capture replacement B");
+    assert_eq!(done_b.published_files, 1);
+    assert_eq!(done_b.replaces_command_id.as_deref(), Some(cmd_a.as_str()));
+    assert!(
+        done_b.attempt.unwrap_or(0) >= 2,
+        "recovered replacement B must advance to attempt >= 2, got {:?}",
+        done_b.attempt
+    );
+
+    let all_ids = mgmt_b.store.binding_ids("", 100).await.unwrap();
+    assert_eq!(
+        all_ids.len(),
+        2,
+        "recovery must reuse replacement B without creating a 3rd command C; got {all_ids:?}"
+    );
+    assert!(all_ids.contains(&cmd_a) && all_ids.contains(&cmd_b));
+
+    let _ = mgmt_a.demote_owner().await;
+    let _ = mgmt_a.close().await;
+    let _ = mgmt_b.close().await;
+    stop_v2.cancel();
+    let _ = task_v2.await;
+    let _ = host_a.close().await;
+    let _ = host_b.close().await;
+    let _ = routes_a.close().await;
+    let _ = routes_b.close().await;
+    let _ = owner_a.close().await;
+    let _ = owner_b.close().await;
+    let _ = files_a.close().await;
+    let _ = files_b.close().await;
+    let _ = logging_a.close().await;
+    let _ = logging_b.close().await;
+    drop((mgmt_a, mgmt_b, ingest_a, ingest_b, store_a, store_b));
+    let _ = Arc::try_unwrap(platform_a).ok().unwrap().close().await;
+    let _ = Arc::try_unwrap(platform_b).ok().unwrap().close().await;
+}

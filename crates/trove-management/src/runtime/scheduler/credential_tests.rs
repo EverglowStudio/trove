@@ -290,20 +290,37 @@ async fn credential_history_pairs_in_both_orders_past_a_waiting_manual_window() 
         } else {
             (&due.item_id, &page.subscription_item_id)
         };
+        let epoch_stop = m.current_active_token();
         let a = m
-            .prepare_subscription_check(SPACE, &library, first, false, &mut scan, None)
+            .prepare_subscription_check(SPACE, &library, first, false, &mut scan, None, &epoch_stop)
             .await
             .unwrap()
             .unwrap();
         assert!(
-            m.prepare_subscription_check(SPACE, &library, &key.item_id, false, &mut scan, None)
-                .await
-                .unwrap()
-                .is_none()
+            m.prepare_subscription_check(
+                SPACE,
+                &library,
+                &key.item_id,
+                false,
+                &mut scan,
+                None,
+                &epoch_stop
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
         assert!(scan.deferred(&account, a.account_guard.as_ref().unwrap().kind));
         let b = m
-            .prepare_subscription_check(SPACE, &library, second, false, &mut scan, None)
+            .prepare_subscription_check(
+                SPACE,
+                &library,
+                second,
+                false,
+                &mut scan,
+                None,
+                &epoch_stop,
+            )
             .await
             .unwrap()
             .unwrap();

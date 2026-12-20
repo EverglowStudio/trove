@@ -121,6 +121,8 @@ pub(in crate::runtime) struct Publications {
     // Exact count of targets transitioned from `projected = false` to `projected = true`
     // by this `Publications` consumer while holding the projection lock.
     confirmed_projected: u64,
+    #[cfg(test)]
+    drain_attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Publications {
@@ -153,7 +155,16 @@ impl Publications {
             fenced_works: BTreeSet::new(),
             known_work_baselines: BTreeMap::new(),
             confirmed_projected: 0,
+            #[cfg(test)]
+            drain_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn drain_attempts_counter(
+        &self,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.drain_attempts.clone()
     }
 
     pub(in crate::runtime) fn confirmed_projected(&self) -> u64 {
@@ -238,7 +249,11 @@ impl Publications {
             tokio::select! { biased;
                 result = &mut complete => return result,
                 outcome = Box::pin(self.drain(library, jobs, request)) => {
-                    retry = matches!(outcome, Err(ProjectionFailure::Retry(_)));
+                    match outcome {
+                        Err(failure) if failure.is_fenced() => return complete.await,
+                        Err(ProjectionFailure::Retry(_)) => retry = true,
+                        _ => retry = false,
+                    }
                 }
             }
             timer.reset();
@@ -251,6 +266,9 @@ impl Publications {
         jobs: &JobStore,
         request: &SubmitJob,
     ) -> std::result::Result<(), ProjectionFailure> {
+        #[cfg(test)]
+        self.drain_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if matches!(
             self.management.writer_fence(),
             weft_storage::WriterFence::ReadOnly

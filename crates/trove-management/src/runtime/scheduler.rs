@@ -364,6 +364,14 @@ impl ProjectionFailure {
             Self::InvalidEnvelope(error) | Self::BodyConflict(error) | Self::Retry(error) => error,
         }
     }
+
+    pub(super) fn is_fenced(&self) -> bool {
+        match self {
+            Self::InvalidEnvelope(error) | Self::BodyConflict(error) | Self::Retry(error) => {
+                error.is_fenced()
+            }
+        }
+    }
 }
 
 impl<E: Into<Error>> From<E> for ProjectionFailure {
@@ -645,6 +653,7 @@ impl Management {
                                         provider.is_some(),
                                         &mut admissions,
                                         reservation,
+                                        &stop,
                                     )
                                     .await
                                 {
@@ -653,13 +662,18 @@ impl Management {
                                         let manager = manager.clone();
                                         let library = library.clone();
                                         let dispatch = manager.dispatch();
+                                        let epoch_stop = stop.clone();
                                         if let Some(p) = provider {
                                             admissions.history_providers.insert(p);
                                         }
                                         pending.spawn(
                                             async move {
                                                 let result = manager
-                                                    .execute_subscription_check(&library, prepared)
+                                                    .execute_subscription_check(
+                                                        &library,
+                                                        prepared,
+                                                        &epoch_stop,
+                                                    )
                                                     .await;
                                                 (id, result)
                                             }
@@ -1155,6 +1169,7 @@ impl Management {
         history: bool,
     ) -> Result<()> {
         let library = self.store.library(workspace)?;
+        let epoch_stop = self.current_active_token();
         let mut probes = history::Probes::default();
         let mut turns = history::Turns::default();
         let mut reservation = None;
@@ -1167,14 +1182,17 @@ impl Management {
                     history,
                     &mut AdmissionScan::new(&mut probes, &mut turns),
                     reservation,
+                    &epoch_stop,
                 )
                 .await?
             {
-                let _ = self.execute_subscription_check(&library, prepared).await?;
+                let _ = self
+                    .execute_subscription_check(&library, prepared, &epoch_stop)
+                    .await?;
                 break;
             }
             reservation = tokio::select! {
-                _ = self.stop.cancelled() => break,
+                _ = epoch_stop.cancelled() => break,
                 ready = probes.next() => match ready {
                     Some(ready) => Some(ready),
                     None => break,
@@ -1184,6 +1202,7 @@ impl Management {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_subscription_check(
         &self,
         workspace: &str,
@@ -1192,6 +1211,7 @@ impl Management {
         history: bool,
         admissions: &mut AdmissionScan<'_>,
         reservation: Option<history::Reserved>,
+        epoch_stop: &CancellationToken,
     ) -> Result<Option<PreparedCheck>> {
         let (reclaim_abandoned, prepared_result) = {
             let _gate = self.store.subscription_gate.lock().await;
@@ -1487,7 +1507,9 @@ impl Management {
                         return Ok(None);
                     }
                     if let Some((request, admission)) = probe {
-                        admissions.probes.start(request, admission.clone(), self.stop.clone());
+                        admissions
+                            .probes
+                            .start(request, admission.clone(), epoch_stop.clone());
                         return Ok(None);
                     }
                 }
@@ -1574,6 +1596,7 @@ impl Management {
         &self,
         library: &trove_core::library::Library,
         prepared: PreparedCheck,
+        epoch_stop: &CancellationToken,
     ) -> Result<CheckOutcome> {
         let PreparedCheck {
             recovered,
@@ -1611,7 +1634,7 @@ impl Management {
                     retry_after_ms: 0,
                     paused_credential_revision: None,
                 },
-                Err(e) if self.stop.is_cancelled() => {
+                Err(e) if epoch_stop.is_cancelled() => {
                     if let Some(guard) = account_guard.as_mut() {
                         guard.suppress_wake();
                     }
@@ -1691,7 +1714,7 @@ impl Management {
                 && !deleted
                 && should_run_local_job(&run, job, &self.store.node_id)
             {
-                if self.stop.is_cancelled() {
+                if epoch_stop.is_cancelled() {
                     if let Some(guard) = account_guard.as_mut() {
                         guard.suppress_wake();
                     }
@@ -1911,7 +1934,7 @@ impl Management {
                 Ok(())
             } else if settling {
                 publications
-                    .drain_with_retry(library, self.ingest.jobs(), &job.request, &self.stop)
+                    .drain_with_retry(library, self.ingest.jobs(), &job.request, epoch_stop)
                     .await
             } else {
                 publications
@@ -1933,7 +1956,7 @@ impl Management {
                     }
                     ProjectionFailure::Retry(error) => (error, false, None),
                 };
-                if error.is_fenced() {
+                if error.is_fenced() || epoch_stop.is_cancelled() {
                     if let Some(guard) = account_guard.as_mut() {
                         guard.suppress_wake();
                     }
@@ -2720,5 +2743,241 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), notified)
             .await
             .expect("dropping guard with waiters must notify schedule_changed immediately");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn p1_7_epoch_cancel_aborts_settlement_projection_backoff_and_retains_timed_out_loop_handles()
+    {
+        use trove_core::library::{ItemFile, ItemMutation, ItemRef};
+        use weft_ingest::jobs::{DiscoveryPage, SourceTarget, publish_job_target};
+
+        // Part A: Epoch cancellation aborts settlement `drain_with_retry` backoff immediately
+        // while process-lifetime `m.stop` remains uncancelled!
+        let now = 1_700_000_000_000;
+        let host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+        let m = &host.management;
+        let draft = base_draft(&m.store.node_id, "fixture", "creator/backoff", None);
+        let entry = m
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: "space".into(),
+                command_id: uuid::Uuid::now_v7().to_string(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let key = entry.key.into_option().unwrap();
+        let library = m.store.library("space").unwrap();
+        let item = library
+            .catalog()
+            .subscription(key.item_id.clone())
+            .await
+            .unwrap();
+        let run = m
+            .store
+            .admit_subscription("space", &item, "v1", None, None, now)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Publish one target file and complete the ingest job, then tombstone the File item
+        // so settlement projection hits a transient retryable error (`publication requires a
+        // live File item`), entering `drain_with_retry`'s 200ms..2000ms (~7s total) backoff.
+        let jobs = m.ingest.jobs();
+        let job_key = store::job_key(&run.command_id).unwrap();
+        let claim = jobs
+            .claim(&job_key, &m.store.node_id, "worker", 60_000)
+            .await
+            .unwrap();
+        let root_target = jobs
+            .record_root(
+                &claim,
+                SourceTarget {
+                    id: "creator/backoff".into(),
+                    name: "creator".into(),
+                    version: "v1".into(),
+                    size: None,
+                    directory: true,
+                    public_metadata: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&claim, &root_target.key)
+            .await
+            .unwrap();
+        jobs.prepare(&claim, &root_target.key, None).await.unwrap();
+        publish_job_target(&m.platform, &claim, &root_target.key)
+            .await
+            .unwrap();
+        let meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "fixture", "value": "work-backoff-1" },
+                "title": "Backoff Work"
+            },
+            "media": {
+                "external_id": { "namespace": "fixture", "value": "media-backoff-1" },
+                "name": "a.bin",
+                "kind": "image",
+                "mime": "application/octet-stream"
+            }
+        }))
+        .unwrap();
+        let targets = [SourceTarget {
+            id: "child-1".into(),
+            name: "a.bin".into(),
+            version: "v1".into(),
+            size: Some(4),
+            directory: false,
+            public_metadata: meta,
+        }];
+        let child = jobs
+            .record_page(
+                &claim,
+                &root_target.key,
+                &[],
+                DiscoveryPage {
+                    targets: &targets,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let file = ItemFile {
+            hash: blake3::hash(b"data").to_hex().to_string(),
+            size: 4,
+            media_type: "application/octet-stream".into(),
+        };
+        let stage = format!("{}.part", uuid::Uuid::now_v7());
+        jobs.pin_publication(&claim, &child.key).await.unwrap();
+        jobs.start_staging(&claim, &child.key, &stage)
+            .await
+            .unwrap();
+        jobs.progress(&claim, &child.key, &stage, file.size)
+            .await
+            .unwrap();
+        jobs.prepare(&claim, &child.key, Some(file.clone()))
+            .await
+            .unwrap();
+        jobs.sealed(&claim, &child.key, &file.hash, file.size)
+            .await
+            .unwrap();
+        let published = publish_job_target(&m.platform, &claim, &child.key)
+            .await
+            .unwrap();
+        let published_file_id = published.object.item_id.clone();
+        library
+            .apply(
+                format!("test:tombstone-file:{}", uuid::Uuid::now_v7()),
+                None,
+                vec![ItemMutation::Delete {
+                    item: ItemRef::Id(published_file_id),
+                }],
+            )
+            .await
+            .unwrap();
+        jobs.complete(&claim).await.unwrap();
+
+        // Prepare settlement execution under a dedicated `epoch_stop` child token.
+        let epoch_stop = m.stop.child_token();
+        let mut probes = history::Probes::default();
+        let mut turns = history::Turns::default();
+        let mut scan = AdmissionScan::new(&mut probes, &mut turns);
+        let prepared = m
+            .prepare_subscription_check(
+                "space",
+                &library,
+                &key.item_id,
+                false,
+                &mut scan,
+                None,
+                &epoch_stop,
+            )
+            .await
+            .unwrap()
+            .expect("settling run must prepare");
+
+        let cancel_handle = epoch_stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_handle.cancel();
+        });
+
+        let started = tokio::time::Instant::now();
+        let outcome = m
+            .execute_subscription_check(&library, prepared, &epoch_stop)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(outcome, CheckOutcome::Pending),
+            "epoch-cancelled settlement backoff must yield CheckOutcome::Pending"
+        );
+        assert!(
+            !m.stop.is_cancelled(),
+            "process-lifetime m.stop must remain uncancelled during epoch cancellation"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "epoch cancellation must abort settlement backoff immediately (took {elapsed:?}, full retry is ~7s)"
+        );
+
+        // Part B: Timed-out loop handles in `stop_active_loops` are retained in
+        // `active_loops.draining` and joined on subsequent lifecycle drain (`demote_owner`).
+        let (finish_slow, slow_loop) =
+            Owned::channel(weft_core::CancellationToken::new(), completion_lost);
+        m.active_loops
+            .lock()
+            .expect("management active loops")
+            .maintenance = Some(slow_loop);
+
+        let all_joined = m
+            .stop_active_loops(Some(
+                tokio::time::Instant::now() + Duration::from_millis(30),
+            ))
+            .await;
+        assert!(
+            !all_joined,
+            "stop_active_loops with short deadline must report timeout while slow loop runs"
+        );
+        assert_eq!(
+            m.active_loops
+                .lock()
+                .expect("management active loops")
+                .draining
+                .len(),
+            1,
+            "timed-out loop handle must be retained in active_loops.draining"
+        );
+
+        let mgmt_demote = m.clone();
+        let mut demote_task = tokio::spawn(async move { mgmt_demote.demote_owner().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut demote_task)
+                .await
+                .is_err(),
+            "subsequent demote_owner must block until retained timed-out loop finishes"
+        );
+
+        finish_slow.finish(Ok(()));
+        tokio::time::timeout(Duration::from_secs(5), demote_task)
+            .await
+            .expect("demote_owner finishes once retained loop completes")
+            .unwrap()
+            .unwrap();
+        assert!(
+            m.active_loops
+                .lock()
+                .expect("management active loops")
+                .draining
+                .is_empty(),
+            "draining loop list must be empty after lifecycle drain joins retained handles"
+        );
+
+        let _ = host.close().await;
     }
 }

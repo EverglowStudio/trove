@@ -271,8 +271,10 @@ async fn dispatch(
         return Ok(did_work);
     }
     let replay_capture = if binding.recovery_start.is_none()
-        && snapshot.state == JobState::Pending
-        && snapshot.attempt == 0
+        && ((snapshot.state == JobState::Pending && snapshot.attempt == 0)
+            || (snapshot.state == JobState::Paused
+                && !snapshot.paused_by_user
+                && snapshot.attempt >= 1))
     {
         binding.capture_replay.as_ref()
     } else {
@@ -318,6 +320,7 @@ async fn dispatch(
                     previous,
                     scratch: None,
                 }),
+                None,
             )
             .await
         {
