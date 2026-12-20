@@ -1425,7 +1425,12 @@ class RollingHostUpgrade(unittest.TestCase):
         (self.root / "config/nas.json").write_text('{"plugins_file":"/plugins/plugins.json"}')
         compose_rolling = Path(__file__).with_name("compose.rolling.yaml").read_bytes()
         (self.root / "compose.rolling.yaml").write_bytes(compose_rolling)
+        (self.root / "compose.rolling.yaml").chmod(0o600)
         (self.root / "compose.yaml").write_bytes(Path(__file__).with_name("compose.yaml").read_bytes())
+        (self.root / "compose.yaml").chmod(0o600)
+        marker_path = self.registry / "trove-nas-project.test.json"
+        marker_path.write_text(json.dumps({"root": str(self.root), "rolling": True}))
+        marker_path.chmod(0o600)
 
         self.pg_img = "sha256:" + "1" * 64
         self.img_a = "sha256:" + "a" * 64
@@ -1547,7 +1552,10 @@ class RollingHostUpgrade(unittest.TestCase):
                          scratch_root=str(self.scratch), session="sess-roll", ephemeral=False,
                          rolling=True, rolling_compose_sha256=hashlib.sha256(compose_rolling).hexdigest(),
                          compose_sha256=hashlib.sha256((self.root / "compose.yaml").read_bytes()).hexdigest(),
-                         created_dirs={"scratch": self.scratch.stat().st_ino}),
+                         created_dirs={"scratch": self.scratch.stat().st_ino,
+                                       "slots": (self.root / "slots").stat().st_ino,
+                                       "client-sockets": (self.root / "client-sockets").stat().st_ino,
+                                       "analyzer-sockets": (self.root / "analyzer-sockets").stat().st_ino}),
             object_identity=lambda p: p.stat().st_ino,
             read_mounts=lambda: [],
             guard_tree=lambda p: None,
@@ -3191,3 +3199,875 @@ class RollingHostUpgrade(unittest.TestCase):
         self.assertFalse(self.ingress_held)
         self.assertTrue(self.ns["facts"]["old_slot_preserved"])
         self.assertFalse(self.ns["facts"]["ingress_hold_retained"])
+
+
+class LegacyToRollingTransition(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "stack"
+        self.registry = self.base / "registry"
+        self.registry.mkdir(mode=0o700)
+        self.src_dir = self.base / "candidate"
+        self.src_dir.mkdir(mode=0o700)
+        self.deploy_src = Path(__file__).with_name("deploy")
+        self.compose_src = Path(__file__).with_name("compose.yaml")
+        self.rolling_compose_src = Path(__file__).with_name("compose.rolling.yaml")
+        self.candidate_deploy_bytes = self.deploy_src.read_bytes()
+        self.candidate_rolling_bytes = self.rolling_compose_src.read_bytes()
+        self.compose_bytes = self.compose_src.read_bytes()
+        (self.src_dir / "deploy").write_bytes(self.candidate_deploy_bytes)
+        (self.src_dir / "deploy").chmod(0o700)
+        (self.src_dir / "compose.yaml").write_bytes(self.compose_bytes)
+        (self.src_dir / "compose.rolling.yaml").write_bytes(self.candidate_rolling_bytes)
+
+        self.root.mkdir(mode=0o700)
+        self.volume = self.root / "volume"
+        self.scratch = self.root / "remux-scratch"
+        for name in ("pg", "volume", "remux-scratch", "config", "plugins", "input", "releases"):
+            (self.root / name).mkdir(mode=0o700)
+        (self.root / "plugins/versions").mkdir(mode=0o700)
+        (self.root / "plugins/plugins.json").write_text('{"plugins":[]}')
+        (self.root / "plugins/plugins.json").chmod(0o400)
+        (self.root / "config/nas.json").write_text(json.dumps({
+            "workspace_id": "vnext-cand",
+            "volume": {"id": "91265068-371c-4acd-9c58-0ba298732d35"},
+            "plugins_file": "/plugins/plugins.json",
+        }))
+
+        self.legacy_img = "sha256:" + "1" * 64
+        self.v8_img_a = "sha256:" + "2" * 64
+        self.v8_img_b = "sha256:" + "3" * 64
+        self.pg_img = "sha256:" + "4" * 64
+        self.rev_a = "a" * 40
+        self.rev_b = "b" * 40
+        self.images = {
+            self.v8_img_a: {"Id": self.v8_img_a, "Os": "linux", "Architecture": "amd64",
+                            "Config": {"User": "", "Labels": {"io.frain.trove.nas.managed": "true",
+                                                              "io.frain.trove.nas.revision": self.rev_a}}},
+            self.v8_img_b: {"Id": self.v8_img_b, "Os": "linux", "Architecture": "amd64",
+                            "Config": {"User": "", "Labels": {"io.frain.trove.nas.managed": "true",
+                                                              "io.frain.trove.nas.revision": self.rev_b}}},
+            self.pg_img: {"Id": self.pg_img, "Os": "linux", "Architecture": "amd64",
+                          "Config": {"User": "", "Labels": {}}},
+        }
+
+        self.session_id = "faa1418e-1111-4111-8111-111111111111"
+        self.write_legacy_release("finish17-legacy", self.legacy_img)
+        self.write_legacy_release("outage19-legacy", self.legacy_img)
+        (self.root / "previous").write_text("finish17-legacy\n")
+        (self.root / "current").write_text("outage19-legacy\n")
+
+        (self.root / "compose.yaml").write_bytes(self.compose_bytes)
+        (self.root / "compose.yaml").chmod(0o600)
+        self.legacy_deploy_bytes = self.candidate_deploy_bytes + b"\n# legacy-dec19\n"
+        (self.root / "deploy").write_bytes(self.legacy_deploy_bytes)
+        (self.root / "deploy").chmod(0o700)
+        self.legacy_deploy_sha = hashlib.sha256(self.legacy_deploy_bytes).hexdigest()
+        self.candidate_deploy_sha = hashlib.sha256(self.candidate_deploy_bytes).hexdigest()
+        self.candidate_rolling_sha = hashlib.sha256(self.candidate_rolling_bytes).hexdigest()
+        self.compose_sha = hashlib.sha256(self.compose_bytes).hexdigest()
+
+        self.uuid = "22222222-2222-4222-8222-222222222222"
+        self.created_dirs = {
+            ".": [self.uuid, self.root.lstat().st_ino],
+            "pg": [self.uuid, (self.root / "pg").lstat().st_ino],
+            "volume": [self.uuid, self.volume.lstat().st_ino],
+            "scratch": [self.uuid, self.scratch.lstat().st_ino],
+            "config": [self.uuid, (self.root / "config").lstat().st_ino],
+            "plugins": [self.uuid, (self.root / "plugins").lstat().st_ino],
+            "input": [self.uuid, (self.root / "input").lstat().st_ino],
+            "releases": [self.uuid, (self.root / "releases").lstat().st_ino],
+        }
+        self.session = {
+            "project": "cand",
+            "root": str(self.root),
+            "volume_root": str(self.volume),
+            "scratch_root": str(self.scratch),
+            "session": self.session_id,
+            "ephemeral": False,
+            "admission_started": True,
+            "created_dirs": dict(self.created_dirs),
+            "imported_images": {},
+            "compose_sha256": self.compose_sha,
+            "drained_stop": {"session": self.session_id, "release": "outage19-legacy", "containers": []},
+        }
+        (self.root / "session-manifest.json").write_text(json.dumps(self.session))
+        (self.root / "session-manifest.json").chmod(0o600)
+
+        self.marker = self.registry / "trove-nas-project.cand.json"
+        self.reg = {
+            "root": str(self.root),
+            "volume_root": str(self.volume),
+            "scratch_root": str(self.scratch),
+            "root_identity": self.created_dirs["."],
+            "volume_identity": self.created_dirs["volume"],
+            "scratch_identity": self.created_dirs["scratch"],
+            "deploy_sha256": self.legacy_deploy_sha,
+        }
+        self.marker.write_text(json.dumps(self.reg))
+        self.marker.chmod(0o600)
+
+        self.managed_labels = {
+            "io.frain.trove.nas.managed": "true",
+            "io.frain.trove.nas.project": "cand",
+            "io.frain.trove.nas.session": self.session_id,
+            "io.frain.trove.nas.ephemeral": "false",
+            "com.docker.compose.project": "cand",
+        }
+        self.clock = 0.0
+        self.epoch = 0
+        self.lock_holder = None
+        self.db_holder = None
+        self.ingress_slot = None
+        self.ingress_held = False
+        self.next_inst = 1
+        self.events = []
+        self.faults = {}
+        self.slot_meta = {}
+        self.containers = {
+            "cand-pg-1": self._mk_container("cand-pg-1", "pg", self.pg_img, running=True),
+            "cand-nas-1": self._mk_container("cand-nas-1", "nas", self.legacy_img, running=False),
+        }
+        self.networks = [{
+            "Id": "cand_default", "Name": "cand_default", "Labels": dict(self.managed_labels),
+            "Containers": {"cand-pg-1": {}, "cand-nas-1": {}},
+        }]
+
+        self.ns = deploy_namespace()
+        self.ns.update(
+            SCRIPT=self.src_dir / "deploy",
+            root=self.root,
+            volume_root=self.volume,
+            scratch_root=self.scratch,
+            project="cand",
+            registry=self.registry,
+            marker=self.marker,
+            session=self.session,
+            object_identity=lambda p: [self.uuid, p.lstat().st_ino],
+            read_mounts=lambda: [],
+            guard_tree=lambda p: None,
+            available_bytes=lambda p: self.ns["SCRATCH_MIN_FREE_BYTES"],
+            resolve_db_volume_shared_path=lambda *a: None,
+            docker=self.fake_docker,
+            resources=lambda deadline=None: (list(self.containers.values()), list(self.networks)),
+            time=SimpleNamespace(monotonic=lambda: self.clock, sleep=self._advance),
+            facts={},
+        )
+        self.refused = self.ns["Refused"]
+
+    def _advance(self, seconds):
+        self.clock += max(0.0, seconds)
+
+    def _mk_container(self, cid, service, image, *, running=True, restart="unless-stopped"):
+        mounts = []
+        if service in ("nas", "nas-blue", "nas-green"):
+            mounts.append({"Type": "bind", "Source": str(self.root / "plugins"), "Destination": "/plugins", "RW": False})
+        return {
+            "Id": cid, "Name": "/" + cid, "Image": image,
+            "Config": {"Labels": {**self.managed_labels, "com.docker.compose.service": service}},
+            "HostConfig": {"RestartPolicy": {"Name": restart}},
+            "State": {"Running": running, "Status": "running" if running else "exited",
+                      "StartedAt": f"t-{self.clock}-{cid}", "ExitCode": 0},
+            "Mounts": mounts,
+        }
+
+    def write_legacy_release(self, name, nas_image):
+        (self.root / "releases" / name).mkdir(mode=0o700, exist_ok=True)
+        lines = [
+            "COMPOSE_PROJECT_NAME=cand", f"NAS_IMAGE={nas_image}", f"PG_IMAGE={self.pg_img}",
+            f"PG_ROOT={self.root}/pg", f"VOLUME_ROOT={self.volume}", f"SCRATCH_ROOT={self.scratch}",
+            f"CONFIG_ROOT={self.root}/config", f"PLUGIN_ROOT={self.root}/plugins", f"INPUT_ROOT={self.root}/input",
+            "LAN_IP=127.0.0.1", "LAN_PORT=8787", "TROVE_EPHEMERAL=false",
+            f"TROVE_SESSION_ID={self.session_id}", "VERIFY_PLUGINS_MANIFEST=true",
+        ]
+        ep = self.root / "releases" / f"{name}.env"
+        ep.write_text("\n".join(lines) + "\n")
+        ep.chmod(0o400)
+
+    def write_rolling_release(self, name, nas_image, base=None):
+        (self.root / "releases" / name).mkdir(mode=0o700, exist_ok=True)
+        lines = [
+            "COMPOSE_PROJECT_NAME=cand", f"NAS_IMAGE={nas_image}", f"PG_IMAGE={self.pg_img}",
+            f"INGRESS_IMAGE={nas_image}", f"WORKER_SUPERVISOR_IMAGE={nas_image}",
+            f"PG_ROOT={self.root}/pg", f"VOLUME_ROOT={self.volume}", f"SCRATCH_ROOT={self.scratch}",
+            f"CONFIG_ROOT={self.root}/config", f"PLUGIN_ROOT={self.root}/plugins", f"INPUT_ROOT={self.root}/input",
+            f"SLOTS_ROOT={self.root}/slots", f"CLIENT_SOCKETS_ROOT={self.root}/client-sockets",
+            f"ANALYZER_SOCKETS_ROOT={self.root}/analyzer-sockets",
+            "LAN_IP=127.0.0.1", "LAN_PORT=8787", "TROVE_EPHEMERAL=false",
+            f"TROVE_SESSION_ID={self.session_id}", "VERIFY_PLUGINS_MANIFEST=true",
+        ]
+        if base:
+            lines.append(f"BASE_RELEASE={base}")
+        ep = self.root / "releases" / f"{name}.env"
+        ep.write_text("\n".join(lines) + "\n")
+        ep.chmod(0o400)
+
+    def _enable_args(self, **overrides):
+        base = dict(
+            project="cand", session=None, analyzer_image=None, release=None, plugins_only=False,
+            apply=False, dry_run=False, from_deploy_sha256=None,
+            to_deploy_sha256=self.candidate_deploy_sha,
+            to_rolling_compose_sha256=self.candidate_rolling_sha,
+            drain_timeout=30, keep=2, rolling=False,
+        )
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    def fake_docker(self, *args, stdin=None, timeout=None):
+        if args[:2] == ("image", "ls"):
+            return ("\n".join(self.images) + "\n").encode()
+        if args[:2] == ("image", "inspect"):
+            img = args[-1]
+            if img not in self.images:
+                raise subprocess.CalledProcessError(1, args)
+            if "--format" in args:
+                return (img + "\n").encode()
+            return json.dumps([self.images[img]]).encode()
+        if args[:2] == ("container", "inspect"):
+            return json.dumps([self.containers[cid] for cid in args[2:]]).encode()
+        if args[0] == "update":
+            policy = args[1].removeprefix("--restart=")
+            cid = args[2]
+            if self.faults.get("fail_update_cid") == cid:
+                self.events.append(("update-failed", cid, policy))
+                raise subprocess.CalledProcessError(1, args)
+            self.containers[cid]["HostConfig"]["RestartPolicy"]["Name"] = policy
+            self.events.append(("update", cid, policy))
+            return cid.encode()
+        if args[0] == "stop":
+            cid = args[-1]
+            self.containers[cid]["State"].update(Running=False, Status="exited", ExitCode=0)
+            if cid in self.slot_meta:
+                self.slot_meta[cid]["holds_root_lock"] = False
+                if self.lock_holder == self.slot_meta[cid]["instance_id"]:
+                    self.lock_holder = None
+            self.events.append(("stop", cid))
+            return cid.encode()
+        if args[0] == "rm":
+            cid = args[-1]
+            if self.faults.get("fail_rm_cid") == cid:
+                self.events.append(("rm-failed", cid))
+                raise subprocess.CalledProcessError(1, args)
+            self.containers.pop(cid, None)
+            self.slot_meta.pop(cid, None)
+            self.networks[0]["Containers"].pop(cid, None)
+            self.events.append(("rm", cid))
+            return cid.encode()
+        if args[0] == "compose":
+            env_path = Path(args[args.index("--env-file") + 1])
+            vals = dict(line.split("=", 1) for line in env_path.read_text().splitlines())
+            compose_path = Path(args[args.index("-f") + 1])
+            if args[-2:] == ("config", "--images"):
+                return f"{vals['PG_IMAGE']}\n{vals['NAS_IMAGE']}\n".encode()
+            assert compose_path.name == "compose.rolling.yaml"
+            if "stop" in args:
+                self.events.append(("compose-stop", env_path.stem))
+                for cid, c in self.containers.items():
+                    c["State"].update(Running=False, Status="exited", ExitCode=0)
+                    if cid in self.slot_meta:
+                        self.slot_meta[cid]["holds_root_lock"] = False
+                self.lock_holder = None
+                return b"stopped"
+            override = json.loads(stdin.decode()) if stdin else {}
+            profiles = [args[i + 1] for i, tok in enumerate(args) if tok == "--profile"]
+            if "--no-deps" in args:
+                svcs = [args[-1]]
+            else:
+                slot = profiles[0] if profiles else "blue"
+                svcs = ["pg", "ingress-net", "worker-net", "worker-supervisor", "ingress", f"nas-{slot}"]
+            for svc in svcs:
+                svc_cfg = (override.get("services") or {}).get(svc, {})
+                img = svc_cfg.get("image") or (vals["PG_IMAGE"] if svc == "pg" else vals["NAS_IMAGE"])
+                restart = svc_cfg.get("restart", "unless-stopped")
+                cid = f"cand-{svc}-1"
+                self.containers[cid] = self._mk_container(cid, svc, img, running=True, restart=restart)
+                self.networks[0]["Containers"][cid] = {}
+                if svc in ("nas-blue", "nas-green"):
+                    slot = svc.removeprefix("nas-")
+                    standby = "--standby" in (svc_cfg.get("command") or [])
+                    self.next_inst += 1
+                    inst_id = f"inst-{slot}-{self.next_inst}"
+                    if not standby:
+                        self.epoch += 1
+                        self.lock_holder = inst_id
+                        self.db_holder = inst_id
+                        self.ingress_slot = slot
+                    self.slot_meta[cid] = {
+                        "slot": slot, "role": "standby" if standby else "active",
+                        "standby_ready": True, "holds_root_lock": not standby,
+                        "writer_epoch": self.epoch, "instance_id": inst_id,
+                        "build_digest": img[-12:], "pid": 1,
+                        "inflight_requests": 0, "active_connections": 0,
+                        "active_supervisor_socket": "/slots/worker-supervisor.sock",
+                    }
+                self.events.append(("compose-up", svc))
+            return b"ok"
+        if args[0] == "exec":
+            cid = args[1]
+            if args[2] == "/usr/local/bin/trove-healthcheck":
+                if self.faults.get("fail_healthcheck_once"):
+                    self.faults["fail_healthcheck_once"] = False
+                    raise subprocess.CalledProcessError(1, args)
+                return b""
+            if args[2] == "trove":
+                return json.dumps({"plugins": []}).encode()
+            cmd, rest = args[6], args[7:]
+            self.events.append((cmd, cid, *rest))
+            if cmd == "plugin-status":
+                return json.dumps({"versions": [], "retired": ""}).encode()
+            if cmd == "transfer-status":
+                return json.dumps({"active_transfers": 0, "healthy": True}).encode()
+            if cmd == "worker-supervisor-drain":
+                return json.dumps({"active_transfers": 0, "draining": True}).encode()
+            if cmd == "worker-supervisor-resume":
+                return json.dumps({"active_transfers": 0, "draining": False}).encode()
+            if cmd == "drain-begin":
+                return json.dumps({"token": "tok-cand", "active": 0, "queued": 0, "routes": 0,
+                                   "ready": True, "remaining_ms": int(rest[0])}).encode()
+            if cmd == "drain-status":
+                return json.dumps({"token": "tok-cand", "active": 0, "queued": 0, "routes": 0,
+                                   "ready": True, "remaining_ms": 30000}).encode()
+            if cmd == "drain-resume":
+                return json.dumps({"token": rest[0], "resumed": True}).encode()
+            if cmd == "host-epoch":
+                return json.dumps({"writer_epoch": self.epoch, "writer_holder_id": self.db_holder}).encode()
+            if cmd == "host-status":
+                return json.dumps(dict(self.slot_meta[cid])).encode()
+            if cmd == "host-handoff-prepare":
+                meta = self.slot_meta[cid]
+                meta["role"] = "demoted"
+                meta["holds_root_lock"] = False
+                self.lock_holder = None
+                return json.dumps(meta).encode()
+            if cmd == "host-promote":
+                exp = int(rest[rest.index("--expected-prev-epoch") + 1])
+                self.assertEqual(exp, self.epoch)
+                self.assertIsNone(self.lock_holder)
+                meta = self.slot_meta[cid]
+                self.epoch += 1
+                meta["role"] = "active"
+                meta["holds_root_lock"] = True
+                meta["writer_epoch"] = self.epoch
+                self.lock_holder = meta["instance_id"]
+                self.db_holder = meta["instance_id"]
+                return json.dumps(meta).encode()
+            if cmd == "ingress-hold":
+                self.ingress_held = True
+                return json.dumps({"held": True, "max_ms": int(rest[1])}).encode()
+            if cmd == "ingress-switch":
+                self.ingress_slot = rest[0]
+                self.ingress_held = False
+                return json.dumps({"active_slot": self.ingress_slot, "switched": True}).encode()
+        raise AssertionError(f"unexpected docker call: {args}")
+
+    def test_enable_rolling_dry_run_apply_idempotent_and_validation(self):
+        # Dry-run rejects wrong checksums or tampered files before touching anything.
+        with self.assertRaisesRegex(self.refused, "wrong_installed_deploy"):
+            self.ns["locked"]("enable-rolling", self._enable_args(from_deploy_sha256="0" * 64))
+        with self.assertRaisesRegex(self.refused, "candidate_deploy_changed"):
+            self.ns["locked"]("enable-rolling", self._enable_args(to_deploy_sha256="0" * 64))
+        with self.assertRaisesRegex(self.refused, "candidate_rolling_compose_changed"):
+            self.ns["locked"]("enable-rolling", self._enable_args(to_rolling_compose_sha256="0" * 64))
+
+        # Pending image is reported without mutating session-manifest.json on --dry-run!
+        pending_img = "sha256:" + "9" * 64
+        self.session["pending_image"] = pending_img
+        (self.root / "session-manifest.json").write_text(json.dumps(self.session))
+        before_session = (self.root / "session-manifest.json").read_bytes()
+        before_reg = self.marker.read_bytes()
+
+        self.ns["facts"].clear()
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            dry_run=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.assertTrue(self.ns["facts"]["dry_run"])
+        self.assertFalse(self.ns["facts"]["rolling_enabled"])
+        self.assertEqual(self.ns["facts"]["created_dirs"], ["slots", "client-sockets", "analyzer-sockets"])
+        self.assertEqual(self.ns["facts"]["legacy_pre_rolling_release"], "outage19-legacy")
+        self.assertEqual(self.ns["facts"]["pending_image_recovery"], pending_img)
+        self.assertEqual((self.root / "session-manifest.json").read_bytes(), before_session)
+        self.assertEqual(self.marker.read_bytes(), before_reg)
+        self.assertFalse((self.root / "compose.rolling.yaml").exists())
+        for name in ("slots", "client-sockets", "analyzer-sockets"):
+            self.assertFalse((self.root / name).exists())
+
+        # --apply installs compose.rolling.yaml, updates deploy & marker, creates ROLLING_BINDS, preserves legacy files!
+        self.ns["facts"].clear()
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.assertFalse(self.ns["facts"]["dry_run"])
+        self.assertTrue(self.ns["facts"]["rolling_enabled"])
+        self.assertEqual(self.ns["facts"]["rolling_compose_sha256"], self.candidate_rolling_sha)
+        self.assertEqual(self.ns["facts"]["installed_deploy"], self.candidate_deploy_sha)
+        self.assertEqual(self.ns["facts"]["created_dirs"], ["slots", "client-sockets", "analyzer-sockets"])
+        self.assertEqual(self.ns["facts"]["legacy_pre_rolling_release"], "outage19-legacy")
+
+        self.assertEqual((self.root / "compose.rolling.yaml").read_bytes(), self.candidate_rolling_bytes)
+        self.assertEqual((self.root / "compose.rolling.yaml").lstat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.root / "deploy").read_bytes(), self.candidate_deploy_bytes)
+        self.assertEqual((self.root / "deploy").lstat().st_mode & 0o777, 0o700)
+        # Old compose.yaml and legacy release .env files are preserved intact!
+        self.assertEqual((self.root / "compose.yaml").read_bytes(), self.compose_bytes)
+        self.assertTrue((self.root / "releases/outage19-legacy.env").is_file())
+        self.assertTrue((self.root / "releases/finish17-legacy.env").is_file())
+
+        saved_session = json.loads((self.root / "session-manifest.json").read_text())
+        self.assertTrue(saved_session["rolling"])
+        self.assertEqual(saved_session["rolling_compose_sha256"], self.candidate_rolling_sha)
+        self.assertEqual(saved_session["legacy_pre_rolling_release"], "outage19-legacy")
+        self.assertNotIn("pending_image", saved_session)
+        for name in ("slots", "client-sockets", "analyzer-sockets"):
+            d = self.root / name
+            self.assertTrue(d.is_dir())
+            self.assertEqual(d.lstat().st_mode & 0o777, 0o700)
+            self.assertEqual(saved_session["created_dirs"][name], [self.uuid, d.lstat().st_ino])
+
+        saved_reg = json.loads(self.marker.read_text())
+        self.assertEqual(saved_reg["deploy_sha256"], self.candidate_deploy_sha)
+        self.assertTrue(saved_reg["rolling"])
+        self.assertNotIn("pending_rolling_enable", saved_reg)
+
+        # Idempotent re-run of enable-rolling --apply succeeds cleanly with zero dir creations.
+        self.ns["facts"].clear()
+        self.ns["locked"]("enable-rolling", self._enable_args(apply=True))
+        self.assertTrue(self.ns["facts"]["rolling_enabled"])
+        self.assertTrue(self.ns["facts"]["already_enabled"])
+        self.assertEqual(self.ns["facts"]["created_dirs"], [])
+        self.assertEqual(self.ns["facts"]["legacy_pre_rolling_release"], "outage19-legacy")
+
+        # Replacing one of ROLLING_BINDS with a different inode fails object_identity verification!
+        (self.root / "slots").rmdir()
+        (self.root / "slots").mkdir(mode=0o700)
+        with self.assertRaisesRegex(self.refused, "directory_identity_mismatch"):
+            self.ns["locked"]("enable-rolling", self._enable_args(apply=True))
+
+    def test_enable_rolling_refuses_running_containers_and_recovers_after_crashes(self):
+        # Running legacy nas MUST be refused on both dry-run and apply!
+        self.containers["cand-nas-1"]["State"].update(Running=True, Status="running")
+        for apply in (False, True):
+            with self.subTest(apply=apply), self.assertRaisesRegex(self.refused, "containers_still_running"):
+                self.ns["locked"]("enable-rolling", self._enable_args(apply=apply))
+        self.containers["cand-nas-1"]["State"].update(Running=False, Status="exited")
+
+        # Running rolling services (nas-blue / ingress / worker-supervisor) are ALSO refused!
+        for svc in ("nas-blue", "nas-green", "ingress", "worker-supervisor"):
+            cid = f"cand-{svc}-1"
+            self.containers[cid] = self._mk_container(cid, svc, self.v8_img_a, running=True)
+            self.networks[0]["Containers"][cid] = {}
+            with self.subTest(svc=svc), self.assertRaisesRegex(self.refused, "containers_still_running"):
+                self.ns["locked"]("enable-rolling", self._enable_args(apply=True))
+            self.containers.pop(cid)
+            self.networks[0]["Containers"].pop(cid, None)
+
+        # Both stopped pg and running pg are allowed during cold maintenance window.
+        self.containers["cand-pg-1"]["State"].update(Running=False, Status="exited")
+        self.ns["facts"].clear()
+        self.ns["locked"]("enable-rolling", self._enable_args(dry_run=True))
+        self.assertEqual(self.ns["facts"]["created_dirs"], ["slots", "client-sockets", "analyzer-sockets"])
+
+        # Crash Cut Point 1: interrupted after pending_rolling_enable + slots (recorded) + client-sockets (unrecorded).
+        (self.root / "slots").mkdir(mode=0o700)
+        (self.root / "client-sockets").mkdir(mode=0o700)
+        reg_cut1 = dict(self.reg, pending_rolling_enable={
+            "to_deploy_sha256": self.candidate_deploy_sha,
+            "to_rolling_compose_sha256": self.candidate_rolling_sha,
+            "from_deploy_sha256": self.legacy_deploy_sha,
+            "dir_identities": {"slots": [self.uuid, (self.root / "slots").lstat().st_ino]},
+        })
+        self.marker.write_text(json.dumps(reg_cut1))
+        # Normal actions refuse until enable-rolling finishes; mismatched candidate refuses with conflict.
+        with self.assertRaisesRegex(self.refused, "rolling_enable_incomplete"):
+            self.ns["locked"]("state", self._enable_args())
+        self.marker.write_text(json.dumps(dict(self.reg, pending_rolling_enable=dict(
+            reg_cut1["pending_rolling_enable"], to_deploy_sha256="0" * 64))))
+        with self.assertRaisesRegex(self.refused, "rolling_enable_conflict"):
+            self.ns["locked"]("enable-rolling", self._enable_args(apply=True))
+        self.marker.write_text(json.dumps(reg_cut1))
+        # Dry-run on Cut Point 1 reports resuming_enable=True without mutating session!
+        self.ns["facts"].clear()
+        self.ns["locked"]("enable-rolling", self._enable_args(dry_run=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.assertTrue(self.ns["facts"]["resuming_enable"])
+        self.assertEqual(self.ns["facts"]["created_dirs"], ["analyzer-sockets"])
+        self.assertFalse((self.root / "analyzer-sockets").exists())
+        # Resume Cut Point 1 with --apply completes cleanly!
+        self.ns["facts"].clear()
+        self.ns["locked"]("enable-rolling", self._enable_args(apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.assertTrue(self.ns["facts"]["resuming_enable"])
+        self.assertTrue(self.ns["facts"]["rolling_enabled"])
+        self.assertTrue((self.root / "analyzer-sockets").is_dir())
+        self.assertNotIn("pending_rolling_enable", json.loads(self.marker.read_text()))
+
+        # Crash Cut Point 2: interrupted AFTER writing compose.rolling.yaml, deploy & session, BEFORE updating marker!
+        reg_cut2 = dict(self.reg, pending_rolling_enable={
+            "to_deploy_sha256": self.candidate_deploy_sha,
+            "to_rolling_compose_sha256": self.candidate_rolling_sha,
+            "from_deploy_sha256": self.legacy_deploy_sha,
+            "dir_identities": {
+                name: [self.uuid, (self.root / name).lstat().st_ino]
+                for name in ("slots", "client-sockets", "analyzer-sockets")
+            },
+        })
+        self.marker.write_text(json.dumps(reg_cut2))
+        self.ns["facts"].clear()
+        self.ns["locked"]("enable-rolling", self._enable_args(apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.assertTrue(self.ns["facts"]["rolling_enabled"])
+        self.assertEqual(json.loads(self.marker.read_text())["deploy_sha256"], self.candidate_deploy_sha)
+        self.assertNotIn("pending_rolling_enable", json.loads(self.marker.read_text()))
+
+    def test_cold_first_slot_boot_rollback_boundary_and_subsequent_rolling_lifecycle(self):
+        # Note: self.legacy_img is intentionally NOT in self.images, proving cold first boot never calls
+        # prepare_release() on the legacy single-container 'current' release!
+        self.assertNotIn(self.legacy_img, self.images)
+        self.ns["locked"]("enable-rolling", self._enable_args(apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+
+        # state reports rolling=True and active_slot=None prior to cold first boot.
+        self.ns["facts"].clear()
+        self.ns["locked"]("state", self._enable_args())
+        self.assertTrue(self.ns["facts"]["rolling"])
+        self.assertIsNone(self.ns["facts"]["active_slot"])
+        self.assertEqual(self.ns["facts"]["current"], "outage19-legacy")
+
+        # Stage v8 rolling release r_v8_1 (base = outage19-legacy).
+        self.write_rolling_release("r_v8_1", self.v8_img_a, base="outage19-legacy")
+
+        # Cold first-slot boot MUST refuse if legacy nas (or any host/ingress/supervisor) is still running!
+        self.containers["cand-nas-1"]["State"].update(Running=True, Status="running")
+        with self.assertRaisesRegex(self.refused, "containers_still_running"):
+            self.ns["rolling_deploy"]("r_v8_1")
+        self.containers["cand-nas-1"]["State"].update(Running=False, Status="exited")
+
+        # Execute cold first-slot boot after enable-rolling!
+        self.ns["facts"].clear()
+        self.events.clear()
+        self.ns["rolling_deploy"]("r_v8_1")
+        self.assertTrue(self.ns["facts"]["cold_transition"])
+        self.assertEqual(self.ns["facts"]["legacy_previous_release"], "outage19-legacy")
+        self.assertEqual(self.ns["facts"]["active_slot"], "blue")
+        self.assertEqual(self.ns["facts"]["release"], "r_v8_1")
+        self.assertEqual(self.ns["facts"]["removed_legacy_nas"], "cand-nas-1")
+        self.assertNotIn("cand-nas-1", self.containers)
+        self.assertEqual(self.ns["pointer"]("current"), "r_v8_1")
+        self.assertEqual(self.ns["active_slot_pointer"](), "blue")
+        self.assertEqual(self.ns["read_committed_slot"]()["active_slot"], "blue")
+        self.assertTrue(self.containers["cand-nas-blue-1"]["State"]["Running"])
+        self.assertTrue(self.containers["cand-ingress-1"]["State"]["Running"])
+        self.assertTrue(self.containers["cand-worker-supervisor-1"]["State"]["Running"])
+        self.assertNotIn("drained_stop", json.loads((self.root / "session-manifest.json").read_text()))
+
+        # CRITICAL ROLLBACK BOUNDARY: legacy 'previous' was cleared and rolling-rollback to v7 is refused!
+        self.assertIsNone(self.ns["pointer"]("previous"))
+        self.assertFalse((self.root / "previous").exists())
+        with self.assertRaisesRegex(self.refused, "missing_previous_release"):
+            self.ns["rolling_rollback"]()
+
+        # Even if 'previous' is manually pointed back to a legacy single-container .env (no SLOTS_ROOT),
+        # rolling_rollback strictly refuses with legacy_release_rollback_refused!
+        (self.root / "previous").write_text("outage19-legacy\n")
+        with self.assertRaisesRegex(self.refused, "legacy_release_rollback_refused"):
+            self.ns["rolling_rollback"]()
+        (self.root / "previous").unlink()
+
+        # Subsequent live rolling deploy (blue -> green) and rolling rollback (green -> blue) work seamlessly!
+        self.write_rolling_release("r_v8_2", self.v8_img_b, base="r_v8_1")
+        self.ns["facts"].clear()
+        self.ns["rolling_deploy"]("r_v8_2")
+        self.assertEqual(self.ns["facts"]["active_slot"], "green")
+        self.assertEqual(self.ns["facts"]["writer_epoch"], 2)
+        self.assertEqual(self.ns["pointer"]("current"), "r_v8_2")
+        self.assertEqual(self.ns["pointer"]("previous"), "r_v8_1")
+        self.assertEqual(self.ns["active_slot_pointer"](), "green")
+        self.assertEqual(self.ns["read_committed_slot"]()["active_slot"], "green")
+
+        self.ns["facts"].clear()
+        self.ns["rolling_rollback"]()
+        self.assertEqual(self.ns["facts"]["active_slot"], "blue")
+        self.assertEqual(self.ns["facts"]["writer_epoch"], 3)
+        self.assertEqual(self.ns["pointer"]("current"), "r_v8_1")
+        self.assertEqual(self.ns["active_slot_pointer"](), "blue")
+        self.assertEqual(self.ns["read_committed_slot"]()["active_slot"], "blue")
+
+    def test_enable_rolling_resume_mkdir_failure_never_strands_fences_early_and_fsyncs(self):
+        # P1 #1 & #2: Fresh run failing on 2nd mkdir fences root/deploy BEFORE 1st mkdir,
+        # fsyncs each created dir & root BEFORE journaling, and rolls back journal before deleting dir!
+        real_mkdir = self.ns["mkdir_private"]
+        real_fsync = os.fsync
+        fsync_inodes = []
+        observed_deploy_at_first_mkdir = []
+
+        def tracked_fsync(fd):
+            fsync_inodes.append(os.fstat(fd).st_ino)
+            return real_fsync(fd)
+
+        def fail_second_mkdir(path):
+            if path.name == "slots":
+                observed_deploy_at_first_mkdir.append((self.root / "deploy").read_bytes())
+                return real_mkdir(path)
+            if path.name == "client-sockets":
+                raise OSError("injected_mkdir_failure")
+            return real_mkdir(path)
+
+        with patch.object(os, "fsync", side_effect=tracked_fsync), \
+             patch.dict(self.ns, mkdir_private=fail_second_mkdir):
+            with self.assertRaisesRegex(OSError, "injected_mkdir_failure"):
+                self.ns["locked"]("enable-rolling", self._enable_args(
+                    apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        # P1 #2: root/deploy was ALREADY fenced with candidate_deploy_bytes before 1st mkdir ran!
+        self.assertEqual(observed_deploy_at_first_mkdir, [self.candidate_deploy_bytes])
+        # Fresh rollback cleanly removed slots, restored legacy deploy, and cleared pending_rolling_enable.
+        self.assertFalse((self.root / "slots").exists())
+        self.assertEqual((self.root / "deploy").read_bytes(), self.legacy_deploy_bytes)
+        self.assertNotIn("pending_rolling_enable", json.loads(self.marker.read_text()))
+
+        # P1 #1: Resumed run where slots is ALREADY journaled, client-sockets is created & journaled,
+        # and analyzer-sockets mkdir fails -> MUST NOT delete slots or client-sockets and MUST NOT strand!
+        (self.root / "slots").mkdir(mode=0o700)
+        slots_ino = (self.root / "slots").lstat().st_ino
+        reg_resume = dict(self.reg, pending_rolling_enable={
+            "to_deploy_sha256": self.candidate_deploy_sha,
+            "to_rolling_compose_sha256": self.candidate_rolling_sha,
+            "from_deploy_sha256": self.legacy_deploy_sha,
+            "dir_identities": {"slots": [self.uuid, slots_ino]},
+        })
+        self.marker.write_text(json.dumps(reg_resume))
+        fsync_inodes.clear()
+
+        def fail_third_mkdir(path):
+            if path.name == "analyzer-sockets":
+                raise OSError("injected_resume_mkdir_failure")
+            return real_mkdir(path)
+
+        with patch.object(os, "fsync", side_effect=tracked_fsync), \
+             patch.dict(self.ns, mkdir_private=fail_third_mkdir):
+            with self.assertRaisesRegex(OSError, "injected_resume_mkdir_failure"):
+                self.ns["locked"]("enable-rolling", self._enable_args(
+                    apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        # Both journaled dirs MUST remain intact and match marker dir_identities; root/deploy stays fenced!
+        self.assertTrue((self.root / "slots").is_dir())
+        self.assertTrue((self.root / "client-sockets").is_dir())
+        cs_ino = (self.root / "client-sockets").lstat().st_ino
+        self.assertIn(cs_ino, fsync_inodes)
+        self.assertIn(self.root.lstat().st_ino, fsync_inodes)
+        mid_reg = json.loads(self.marker.read_text())
+        self.assertEqual(mid_reg["pending_rolling_enable"]["dir_identities"]["slots"], [self.uuid, slots_ino])
+        self.assertEqual(mid_reg["pending_rolling_enable"]["dir_identities"]["client-sockets"], [self.uuid, cs_ino])
+        self.assertEqual((self.root / "deploy").read_bytes(), self.candidate_deploy_bytes)
+        # Normal actions are fenced while pending_rolling_enable is active.
+        with self.assertRaisesRegex(self.refused, "rolling_enable_incomplete"):
+            self.ns["locked"]("state", self._enable_args())
+        # Retry completes cleanly with zero stranding!
+        self.ns["facts"].clear()
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.assertTrue(self.ns["facts"]["rolling_enabled"])
+        self.assertTrue(self.ns["facts"]["resuming_enable"])
+        self.assertEqual(self.ns["facts"]["created_dirs"], ["analyzer-sockets"])
+        self.assertNotIn("pending_rolling_enable", json.loads(self.marker.read_text()))
+
+    def test_from_deploy_sha256_strict_binding_and_completed_retry_receipt(self):
+        # P1 #3: NEVER accept --from-deploy-sha256 == candidate_deploy when installed & registered is legacy!
+        for apply in (False, True):
+            with self.subTest(apply=apply), self.assertRaisesRegex(self.refused, "wrong_installed_deploy"):
+                self.ns["locked"]("enable-rolling", self._enable_args(
+                    apply=apply, from_deploy_sha256=self.candidate_deploy_sha))
+        # Also reject unrelated digest.
+        with self.assertRaisesRegex(self.refused, "wrong_installed_deploy"):
+            self.ns["locked"]("enable-rolling", self._enable_args(
+                apply=True, from_deploy_sha256="f" * 64))
+
+        # Apply with the genuine legacy source digest succeeds and writes transition receipt.
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        saved_reg = json.loads(self.marker.read_text())
+        self.assertEqual(saved_reg["rolling_enable_receipt"], {
+            "from_deploy_sha256": self.legacy_deploy_sha,
+            "to_deploy_sha256": self.candidate_deploy_sha,
+            "to_rolling_compose_sha256": self.candidate_rolling_sha,
+        })
+        saved_session = json.loads((self.root / "session-manifest.json").read_text())
+        self.assertEqual(saved_session["legacy_from_deploy_sha256"], self.legacy_deploy_sha)
+
+        # Unacknowledged completed transition retry with ORIGINAL --from-deploy-sha256 succeeds idempotently!
+        self.ns["facts"].clear()
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.assertTrue(self.ns["facts"]["rolling_enabled"])
+        self.assertTrue(self.ns["facts"]["already_enabled"])
+        self.assertEqual(self.ns["facts"]["created_dirs"], [])
+        # Retry with candidate_deploy_sha also succeeds; unrelated digest is still rejected!
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            apply=True, from_deploy_sha256=self.candidate_deploy_sha))
+        with self.assertRaisesRegex(self.refused, "wrong_installed_deploy"):
+            self.ns["locked"]("enable-rolling", self._enable_args(
+                apply=True, from_deploy_sha256="f" * 64))
+
+    def test_stray_compose_rolling_yaml_rejected_on_registered_legacy_root(self):
+        # P1 #4: Planting a stray compose.rolling.yaml on a registered legacy root MUST NOT enable rolling!
+        (self.root / "compose.rolling.yaml").write_bytes(self.candidate_rolling_bytes)
+        (self.root / "compose.rolling.yaml").chmod(0o600)
+        self.assertFalse(self.ns["is_rolling_stack"]())
+        self.ns["facts"].clear()
+        self.ns["locked"]("state", self._enable_args())
+        self.assertNotIn("rolling", self.ns["facts"])
+        self.write_rolling_release("r_stray", self.v8_img_a, base="outage19-legacy")
+        with self.assertRaisesRegex(self.refused, "rolling_compose_required"):
+            self.ns["rolling_deploy"]("r_stray")
+        with self.assertRaisesRegex(self.refused, "rolling_compose_required"):
+            self.ns["compose_rolling"]("r_stray", "ps")
+
+        # Unmanaged (session=None) stack still detects compose.rolling.yaml via file presence.
+        saved_session = self.ns["session"]
+        try:
+            self.ns["session"] = None
+            self.assertTrue(self.ns["is_rolling_stack"]())
+        finally:
+            self.ns["session"] = saved_session
+
+        # Registered rolling stack fails closed if registry rolling flag or compose hash is tampered!
+        (self.root / "compose.rolling.yaml").unlink()
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.assertTrue(self.ns["is_rolling_stack"]())
+        reg_doc = json.loads(self.marker.read_text())
+        reg_doc.pop("rolling")
+        self.marker.write_text(json.dumps(reg_doc))
+        with self.assertRaisesRegex(self.refused, "rolling_state_mismatch"):
+            self.ns["is_rolling_stack"]()
+        reg_doc["rolling"] = True
+        self.marker.write_text(json.dumps(reg_doc))
+        (self.root / "compose.rolling.yaml").write_bytes(self.candidate_rolling_bytes + b"\n# tampered\n")
+        with self.assertRaisesRegex(self.refused, "compose_file_changed"):
+            self.ns["is_rolling_stack"]()
+
+    def test_failed_cold_boot_recovers_via_same_candidate_retry_and_controlled_stop(self):
+        # P1 #5: Failed cold first-slot boot after compose up persists pending-cold-start.json and
+        # recovers cleanly via EITHER (a) same-candidate retry OR (b) controlled stop!
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.write_rolling_release("r_v8_1", self.v8_img_a, base="outage19-legacy")
+        self.write_rolling_release("r_v8_2", self.v8_img_b, base="outage19-legacy")
+
+        # (a) Inject post-start verification failure (healthcheck fails after compose up started rolling stack).
+        self.faults = {"fail_healthcheck_once": True}
+        with self.assertRaisesRegex(self.refused, "candidate_healthcheck_failed"):
+            self.ns["rolling_deploy"]("r_v8_1")
+        self.assertTrue((self.root / "pending-cold-start.json").is_file())
+        self.assertEqual(self.ns["pointer"]("current"), "outage19-legacy")
+        self.assertIsNone(self.ns["active_slot_pointer"]())
+        self.assertTrue(self.containers["cand-nas-blue-1"]["State"]["Running"])
+        # state surfaces pending_cold_start; unrelated candidate & rollback are refused.
+        self.ns["facts"].clear()
+        self.ns["locked"]("state", self._enable_args())
+        self.assertEqual(self.ns["facts"]["pending_cold_start"], "r_v8_1")
+        with self.assertRaisesRegex(self.refused, "cold_start_recovery_required"):
+            self.ns["rolling_deploy"]("r_v8_2")
+        with self.assertRaisesRegex(self.refused, "cold_start_recovery_required"):
+            self.ns["rolling_rollback"]()
+
+        # Retry with the SAME candidate r_v8_1 cleans up incomplete boot and completes cleanly!
+        self.ns["facts"].clear()
+        self.ns["rolling_deploy"]("r_v8_1")
+        self.assertTrue(self.ns["facts"]["resumed_cold_start"])
+        self.assertEqual(self.ns["facts"]["active_slot"], "blue")
+        self.assertEqual(self.ns["pointer"]("current"), "r_v8_1")
+        self.assertIsNone(self.ns["pointer"]("previous"))
+        self.assertFalse((self.root / "pending-cold-start.json").exists())
+
+        # (b) Controlled stop recovery from a failed cold boot (current still legacy, pending-cold-start active).
+        self.setUp()
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.write_rolling_release("r_v8_1", self.v8_img_a, base="outage19-legacy")
+        self.write_rolling_release("r_v8_2", self.v8_img_b, base="outage19-legacy")
+        self.faults = {"fail_healthcheck_once": True}
+        with self.assertRaisesRegex(self.refused, "candidate_healthcheck_failed"):
+            self.ns["rolling_deploy"]("r_v8_1")
+        self.assertTrue((self.root / "pending-cold-start.json").is_file())
+        self.events.clear()
+        self.ns["facts"].clear()
+        self.ns["locked"]("stop", self._enable_args())
+        self.assertIn(("compose-stop", "r_v8_1"), self.events)
+        self.assertEqual(self.ns["facts"]["cleared_pending_cold_start"], "r_v8_1")
+        self.assertFalse((self.root / "pending-cold-start.json").exists())
+        # After clean stop, a fresh cold deploy with a NEW candidate release r_v8_2 succeeds!
+        self.ns["facts"].clear()
+        self.ns["rolling_deploy"]("r_v8_2")
+        self.assertEqual(self.ns["pointer"]("current"), "r_v8_2")
+        self.assertEqual(self.ns["active_slot_pointer"](), "blue")
+
+    def test_cold_boot_fails_closed_on_legacy_nas_cleanup_failure_and_checks_net_helpers(self):
+        # P1 #6 & #8: Fail closed if legacy nas update/rm fails, BEFORE starting nas-blue;
+        # and reject running ingress-net / worker-net in BOTH enable-rolling and cold rolling_deploy!
+        for net_svc in ("ingress-net", "worker-net"):
+            cid = f"cand-{net_svc}-1"
+            self.containers[cid] = self._mk_container(cid, net_svc, self.v8_img_a, running=True)
+            self.networks[0]["Containers"][cid] = {}
+            with self.subTest(enable_net=net_svc), self.assertRaisesRegex(self.refused, "containers_still_running"):
+                self.ns["locked"]("enable-rolling", self._enable_args(apply=True))
+            self.containers.pop(cid)
+            self.networks[0]["Containers"].pop(cid, None)
+
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.write_rolling_release("r_v8_1", self.v8_img_a, base="outage19-legacy")
+
+        # P1 #8: Fresh cold rolling_deploy refuses running ingress-net / worker-net!
+        for net_svc in ("ingress-net", "worker-net"):
+            cid = f"cand-{net_svc}-1"
+            self.containers[cid] = self._mk_container(cid, net_svc, self.v8_img_a, running=True)
+            self.networks[0]["Containers"][cid] = {}
+            with self.subTest(deploy_net=net_svc), self.assertRaisesRegex(self.refused, "containers_still_running"):
+                self.ns["rolling_deploy"]("r_v8_1")
+            self.containers.pop(cid)
+            self.networks[0]["Containers"].pop(cid, None)
+
+        # P1 #6: docker update --restart=no failure -> fails closed BEFORE starting nas-blue!
+        self.faults = {"fail_update_cid": "cand-nas-1"}
+        self.events.clear()
+        with self.assertRaisesRegex(self.refused, "legacy_nas_cleanup_failed"):
+            self.ns["rolling_deploy"]("r_v8_1")
+        self.assertFalse(any(ev[0] == "compose-up" for ev in self.events))
+        self.assertFalse((self.root / "pending-cold-start.json").exists())
+
+        # P1 #6: docker rm failure -> fails closed BEFORE starting nas-blue!
+        self.faults = {"fail_rm_cid": "cand-nas-1"}
+        self.events.clear()
+        with self.assertRaisesRegex(self.refused, "legacy_nas_cleanup_failed"):
+            self.ns["rolling_deploy"]("r_v8_1")
+        self.assertFalse(any(ev[0] == "compose-up" for ev in self.events))
+        self.assertFalse((self.root / "pending-cold-start.json").exists())
+
+        # Clean run disables restart policy and removes legacy nas STRICTLY BEFORE starting nas-blue!
+        self.faults.clear()
+        self.events.clear()
+        self.ns["rolling_deploy"]("r_v8_1")
+        upd_idx = next(i for i, ev in enumerate(self.events) if ev == ("update", "cand-nas-1", "no"))
+        rm_idx = next(i for i, ev in enumerate(self.events) if ev == ("rm", "cand-nas-1"))
+        up_idx = next(i for i, ev in enumerate(self.events) if ev == ("compose-up", "nas-blue"))
+        self.assertLess(upd_idx, rm_idx)
+        self.assertLess(rm_idx, up_idx)
+
+    def test_plain_deploy_and_rollback_prohibited_once_rolling_enabled(self):
+        # P1 #7: Immediately after enable-rolling (cold window, active_slot is still None),
+        # plain `deploy` and plain `rollback` MUST NOT invoke legacy activate()!
+        self.ns["locked"]("enable-rolling", self._enable_args(
+            apply=True, from_deploy_sha256=self.legacy_deploy_sha))
+        self.write_rolling_release("r_v8_1", self.v8_img_a, base="outage19-legacy")
+
+        with patch.dict(self.ns, activate=lambda *a, **kw: self.fail("legacy activate() must never run")):
+            with self.assertRaisesRegex(self.refused, "legacy_release_rollback_refused"):
+                self.ns["locked"]("rollback", self._enable_args())
+            with self.assertRaisesRegex(self.refused, "rolling_deploy_required"):
+                self.ns["locked"]("deploy", self._enable_args(release="r_v8_1", rolling=False))
+
+            # Cold first-slot boot via deploy --rolling works cleanly.
+            self.ns["locked"]("deploy", self._enable_args(release="r_v8_1", rolling=True))
+            self.assertEqual(self.ns["active_slot_pointer"](), "blue")
+            self.assertIsNone(self.ns["pointer"]("previous"))
+
+            # After cold boot (previous is None), plain rollback fails cleanly with missing_previous_release
+            # and plain deploy still refuses with rolling_deploy_required.
+            with self.assertRaisesRegex(self.refused, "missing_previous_release"):
+                self.ns["locked"]("rollback", self._enable_args())
+            with self.assertRaisesRegex(self.refused, "rolling_deploy_required"):
+                self.ns["locked"]("deploy", self._enable_args(release="r_v8_1", rolling=False))

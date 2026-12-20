@@ -57,6 +57,8 @@ ROLLBACK_TIMEOUT = 60
 DRAIN_GRACE = 30
 MAX_INGRESS_HOLD_MS = 180_000
 PENDING_ROLLBACK = "pending-rollback.json"
+PENDING_COLD_START = "pending-cold-start.json"
+COLD_BOOT_RECOVERY_SERVICES = ("ingress-net", "worker-net", "worker-supervisor", "ingress", "nas-blue")
 ACTIVE_SLOT_FILE = "active_slot"
 COMMITTED_SLOT_FILE = "committed-slot.json"
 ANALYZER_CONFIG = "analyzer.json"
@@ -979,6 +981,382 @@ def upgrade_layout(args, reg, releases):
                  previous_deploy=installed_deploy, installed_deploy=candidate_deploy,
                  previous_compose=installed_compose, installed_compose=candidate_compose,
                  already_registered=already_registered, resuming_upgrade=pending is not None and not created_scratch)
+
+
+def check_cold_services_stopped(selected, *, allow_recovery_services=()):
+    for item in selected:
+        svc = labels(item).get("com.docker.compose.service")
+        check(svc in (*ROLLING_SERVICES, "nas"), "unexpected_service_state")
+        if svc in allow_recovery_services:
+            continue
+        check(not item["State"].get("Restarting"), "unexpected_service_state")
+        if svc == "pg":
+            continue
+        check(not item["State"].get("Running"), "containers_still_running")
+
+
+def enable_rolling(args, reg, releases):
+    check(bool(session), "unowned_project")
+    check(not pending_rollback(), "rollback_required")
+    check(not read_pending_cold_start(), "cold_start_recovery_required")
+    check(scratch_root is not None, "scratch_layout_required")
+    check(history_binding(root) is None, "history_adoption_active")
+
+    deploy_bytes = SCRIPT.read_bytes()
+    candidate_deploy = hashlib.sha256(deploy_bytes).hexdigest()
+    if args.to_deploy_sha256 is not None:
+        check(bool(re.fullmatch(r"[0-9a-f]{64}", args.to_deploy_sha256))
+              and candidate_deploy == args.to_deploy_sha256, "candidate_deploy_changed")
+    if args.from_deploy_sha256 is not None:
+        check(bool(re.fullmatch(r"[0-9a-f]{64}", args.from_deploy_sha256)), "invalid_deploy_checksum")
+
+    rolling_src = SCRIPT.with_name("compose.rolling.yaml")
+    check(rolling_src.is_file() and not rolling_src.is_symlink(), "missing_candidate_rolling_compose")
+    rolling_bytes = rolling_src.read_bytes()
+    candidate_rolling_compose = hashlib.sha256(rolling_bytes).hexdigest()
+    check(all(token in rolling_bytes for token in (
+        b"nas-blue:", b"nas-green:", b"ingress:", b"ingress-net:",
+        b"worker-net:", b"worker-supervisor:",
+        b"${SLOTS_ROOT", b"${CLIENT_SOCKETS_ROOT", b"${ANALYZER_SOCKETS_ROOT",
+    )), "invalid_candidate_rolling_compose")
+    if args.to_rolling_compose_sha256 is not None:
+        check(bool(re.fullmatch(r"[0-9a-f]{64}", args.to_rolling_compose_sha256))
+              and candidate_rolling_compose == args.to_rolling_compose_sha256,
+              "candidate_rolling_compose_changed")
+
+    pending = reg.get("pending_rolling_enable")
+    if pending is not None:
+        check(isinstance(pending, dict)
+              and set(pending) == {"to_deploy_sha256", "to_rolling_compose_sha256",
+                                   "from_deploy_sha256", "dir_identities"},
+              "rolling_enable_conflict")
+        check(pending["to_deploy_sha256"] == candidate_deploy
+              and pending["to_rolling_compose_sha256"] == candidate_rolling_compose
+              and isinstance(pending["from_deploy_sha256"], str)
+              and bool(re.fullmatch(r"[0-9a-f]{64}", pending["from_deploy_sha256"]))
+              and isinstance(pending["dir_identities"], dict)
+              and set(pending["dir_identities"]) <= set(ROLLING_BINDS),
+              "rolling_enable_conflict")
+
+    already_enabled = bool(session.get("rolling"))
+    recorded_deploy = reg.get("deploy_sha256")
+    check(isinstance(recorded_deploy, str) and bool(re.fullmatch(r"[0-9a-f]{64}", recorded_deploy)),
+          "wrong_installed_deploy")
+
+    receipt = reg.get("rolling_enable_receipt")
+    receipt_from = None
+    if receipt is not None:
+        check(isinstance(receipt, dict)
+              and set(receipt) == {"from_deploy_sha256", "to_deploy_sha256", "to_rolling_compose_sha256"}
+              and all(isinstance(receipt[k], str) and bool(re.fullmatch(r"[0-9a-f]{64}", receipt[k])) for k in receipt),
+              "invalid_rolling_enable_receipt")
+        if (already_enabled and pending is None
+                and receipt["to_deploy_sha256"] == candidate_deploy
+                and receipt["to_rolling_compose_sha256"] == candidate_rolling_compose
+                and recorded_deploy == candidate_deploy
+                and session.get("rolling_compose_sha256") == candidate_rolling_compose):
+            receipt_from = receipt["from_deploy_sha256"]
+
+    deploy_file = root / "deploy"
+    dinfo = deploy_file.lstat()
+    check(stat.S_ISREG(dinfo.st_mode) and dinfo.st_uid == os.getuid() and not dinfo.st_mode & 0o077,
+          "wrong_installed_deploy")
+    installed_deploy_bytes = deploy_file.read_bytes()
+    installed_deploy = hashlib.sha256(installed_deploy_bytes).hexdigest()
+
+    if pending is not None:
+        expected_from = pending["from_deploy_sha256"]
+        check(recorded_deploy == expected_from, "wrong_installed_deploy")
+        check(installed_deploy in (expected_from, candidate_deploy), "wrong_installed_deploy")
+        if args.from_deploy_sha256 is not None:
+            check(args.from_deploy_sha256 == expected_from, "wrong_installed_deploy")
+    else:
+        check(installed_deploy == recorded_deploy, "wrong_installed_deploy")
+        if args.from_deploy_sha256 is not None:
+            allowed_from = {recorded_deploy}
+            if receipt_from is not None:
+                allowed_from.add(receipt_from)
+            check(args.from_deploy_sha256 in allowed_from, "wrong_installed_deploy")
+
+    compose_file = root / "compose.yaml"
+    cinfo = compose_file.lstat()
+    check(stat.S_ISREG(cinfo.st_mode) and cinfo.st_uid == os.getuid() and not cinfo.st_mode & 0o077,
+          "compose_file_changed")
+    check(hashlib.sha256(compose_file.read_bytes()).hexdigest() == session["compose_sha256"],
+          "compose_file_changed")
+
+    rolling_file = root / "compose.rolling.yaml"
+    installed_rolling_compose = None
+    if rolling_file.exists() or rolling_file.is_symlink():
+        rinfo = rolling_file.lstat()
+        check(stat.S_ISREG(rinfo.st_mode) and rinfo.st_uid == os.getuid() and not rinfo.st_mode & 0o077,
+              "compose_file_changed")
+        installed_rolling_compose = hashlib.sha256(rolling_file.read_bytes()).hexdigest()
+        valid_rolling = {candidate_rolling_compose}
+        if session.get("rolling_compose_sha256"):
+            valid_rolling.add(session["rolling_compose_sha256"])
+        check(installed_rolling_compose in valid_rolling, "compose_file_changed")
+    elif already_enabled:
+        raise Refused("compose_file_changed")
+
+    # Cold maintenance window required: refuse ANY running non-PostgreSQL scoped container
+    # (including legacy nas, slots, ingress, worker-supervisor, ingress-net, worker-net).
+    containers, networks = resources()
+    with managed_analyzer_policy(False):
+        assert_ownership(containers, networks)
+    selected = [c for c in containers if scoped(c)]
+    check_cold_services_stopped(selected)
+
+    for vals in releases.values():
+        check(safe_root(vals["PG_ROOT"]) == root / "pg" and safe_root(vals["VOLUME_ROOT"]) == volume_root
+              and safe_root(vals["CONFIG_ROOT"]) == root / "config" and safe_root(vals["INPUT_ROOT"]) == root / "input",
+              "foreign_release_bind")
+
+    nas_uid = nas_gid = None
+    current = pointer("current")
+    if current:
+        cur_vals = releases[env_path(current)]
+        if cur_vals.get("TROVE_UID") is not None and cur_vals.get("TROVE_GID") is not None:
+            nas_uid, nas_gid = int(cur_vals["TROVE_UID"]), int(cur_vals["TROVE_GID"])
+        else:
+            with contextlib.suppress(subprocess.CalledProcessError):
+                nas_uid, nas_gid = resolve_nas_ugid(cur_vals["NAS_IMAGE"])
+    if nas_uid is not None:
+        check_nonroot_history_compatible()
+
+    expected_uid = nas_uid if nas_uid is not None else os.geteuid()
+    pending_ids = pending["dir_identities"] if pending is not None else {}
+    dir_states = {}
+    for name in ROLLING_BINDS:
+        target = root / name
+        guard_tree(target)
+        if already_enabled:
+            check(target.is_dir() and not target.is_symlink(), "directory_identity_mismatch")
+            expected_id = session["created_dirs"][name]
+            check(object_identity(target) == expected_id, "directory_identity_mismatch")
+            if name in pending_ids:
+                check(pending_ids[name] == expected_id, "directory_identity_mismatch")
+            st = target.lstat()
+            check(stat.S_IMODE(st.st_mode) == 0o700 and st.st_uid == expected_uid
+                  and (nas_gid is None or st.st_gid == nas_gid), "invalid_rolling_directory")
+            dir_states[name] = ("existing", expected_id)
+        elif name in pending_ids:
+            check(target.is_dir() and not target.is_symlink(), "directory_identity_mismatch")
+            check(object_identity(target) == pending_ids[name], "directory_identity_mismatch")
+            st = target.lstat()
+            check(stat.S_IMODE(st.st_mode) == 0o700
+                  and st.st_uid in ({os.geteuid()} | ({nas_uid} if nas_uid is not None else set())),
+                  "invalid_rolling_directory")
+            dir_states[name] = ("existing", pending_ids[name])
+        elif target.exists() or target.is_symlink():
+            check(pending is not None and not target.is_symlink() and target.is_dir(), "rolling_directory_exists")
+            st = target.lstat()
+            check(stat.S_IMODE(st.st_mode) == 0o700
+                  and st.st_uid in ({os.geteuid()} | ({nas_uid} if nas_uid is not None else set()))
+                  and not any(target.iterdir()), "rolling_directory_exists")
+            dir_states[name] = ("resume_unrecorded", object_identity(target))
+        else:
+            dir_states[name] = ("create", None)
+
+    legacy_pre_rolling = session.get("legacy_pre_rolling_release")
+    if legacy_pre_rolling is None and active_slot_pointer() is None and read_committed_slot() is None:
+        legacy_pre_rolling = current
+
+    if not args.apply:
+        planned_dirs = [name for name, (kind, _) in dir_states.items() if kind == "create"]
+        facts.update(
+            dry_run=True,
+            rolling_enabled=already_enabled,
+            already_enabled=already_enabled,
+            resuming_enable=pending is not None,
+            rolling_compose_sha256=candidate_rolling_compose,
+            previous_deploy=installed_deploy,
+            installed_deploy=installed_deploy,
+            candidate_deploy=candidate_deploy,
+            created_dirs=planned_dirs,
+            legacy_pre_rolling_release=legacy_pre_rolling,
+        )
+        return
+
+    needs_mutation = (
+        not already_enabled
+        or pending is not None
+        or installed_rolling_compose != candidate_rolling_compose
+        or session.get("rolling_compose_sha256") != candidate_rolling_compose
+        or installed_deploy != candidate_deploy
+        or recorded_deploy != candidate_deploy
+        or reg.get("rolling") is not True
+        or (legacy_pre_rolling is not None and session.get("legacy_pre_rolling_release") != legacy_pre_rolling)
+        or bool(session.get("pending_image"))
+    )
+    if not needs_mutation:
+        facts.update(
+            dry_run=False,
+            rolling_enabled=True,
+            already_enabled=True,
+            resuming_enable=False,
+            rolling_compose_sha256=candidate_rolling_compose,
+            previous_deploy=installed_deploy,
+            installed_deploy=installed_deploy,
+            candidate_deploy=candidate_deploy,
+            created_dirs=[],
+            legacy_pre_rolling_release=legacy_pre_rolling,
+        )
+        return
+
+    resuming = pending is not None
+    if pending is None:
+        pending = dict(
+            to_deploy_sha256=candidate_deploy,
+            to_rolling_compose_sha256=candidate_rolling_compose,
+            from_deploy_sha256=recorded_deploy,
+            dir_identities={name: ident for name, (kind, ident) in dir_states.items() if ident is not None},
+        )
+        reg["pending_rolling_enable"] = pending
+        write(marker, json.dumps(reg), replace=True)
+        with history_dir(registry) as reg_fd:
+            os.fsync(reg_fd)
+
+    created_now = []
+    created_names = []
+    fenced_deploy = False
+    mutated_stack = False
+    final_dir_ids = {}
+    try:
+        # Fence the installed execution path BEFORE publishing any intermediate layout changes
+        # so even direct local invocation of ./deploy enforces pending_rolling_enable!
+        if installed_deploy != candidate_deploy:
+            write(deploy_file, deploy_bytes, replace=True, mode=0o700)
+            with history_dir(root) as root_fd:
+                os.fsync(root_fd)
+            fenced_deploy = True
+
+        for name in ROLLING_BINDS:
+            target = root / name
+            kind, ident = dir_states[name]
+            if kind == "create":
+                mkdir_private(target)
+                st = target.lstat()
+                dstat = (st.st_dev, st.st_ino)
+                created_now.append([target, None, dstat, False])
+                created_names.append(name)
+                ident = object_identity(target)
+                created_now[-1][1] = ident
+                if nas_uid is not None:
+                    chown_private_tree(target, nas_uid, nas_gid)
+                    os.chmod(target, 0o700)
+            elif nas_uid is not None:
+                st = target.lstat()
+                if (st.st_uid, st.st_gid) != (nas_uid, nas_gid):
+                    chown_private_tree(target, nas_uid, nas_gid)
+                    os.chmod(target, 0o700)
+            # Durably fsync BOTH the directory and parent root BEFORE recording its identity in the journal.
+            if kind in ("create", "resume_unrecorded"):
+                with history_dir(target) as tfd:
+                    os.fsync(tfd)
+                with history_dir(root) as root_fd:
+                    os.fsync(root_fd)
+            final_dir_ids[name] = ident
+            if pending["dir_identities"].get(name) != ident:
+                pending["dir_identities"][name] = ident
+                reg["pending_rolling_enable"] = pending
+                write(marker, json.dumps(reg), replace=True)
+                with history_dir(registry) as reg_fd:
+                    os.fsync(reg_fd)
+                if kind == "create":
+                    created_now[-1][3] = True
+
+        if installed_rolling_compose != candidate_rolling_compose:
+            mutated_stack = True
+            write(rolling_file, rolling_bytes, replace=True, mode=0o600)
+            with history_dir(root) as root_fd:
+                os.fsync(root_fd)
+
+        session["rolling"] = True
+        session["rolling_compose_sha256"] = candidate_rolling_compose
+        for name, ident in final_dir_ids.items():
+            session["created_dirs"][name] = ident
+        if legacy_pre_rolling is not None and "legacy_pre_rolling_release" not in session:
+            session["legacy_pre_rolling_release"] = legacy_pre_rolling
+        if "legacy_from_deploy_sha256" not in session:
+            session["legacy_from_deploy_sha256"] = pending["from_deploy_sha256"]
+        session.pop("pending_image", None)
+        mutated_stack = True
+        save_session()
+
+        reg["rolling"] = True
+        reg["deploy_sha256"] = candidate_deploy
+        reg["rolling_enable_receipt"] = {
+            "from_deploy_sha256": pending["from_deploy_sha256"],
+            "to_deploy_sha256": candidate_deploy,
+            "to_rolling_compose_sha256": candidate_rolling_compose,
+        }
+        reg.pop("pending_rolling_enable", None)
+        write(marker, json.dumps(reg), replace=True)
+        with history_dir(registry) as reg_fd:
+            os.fsync(reg_fd)
+    except Exception:
+        if not mutated_stack and not session.get("rolling"):
+            cleanup = {}
+            all_cleaned = True
+            # Always clean up any directory created right before failure (not yet journaled).
+            for target, ident, dstat, journaled in reversed(created_now):
+                if not journaled:
+                    cleaned = _cleanup_created(target, ident, dstat)
+                    cleanup[target.name] = cleaned
+                    all_cleaned = all_cleaned and cleaned
+            # Never delete already-journaled directories during resume; on a fresh failed run,
+            # remove each directory from the journal BEFORE deleting it so journal and disk
+            # can never disagree if interrupted mid-cleanup.
+            if not resuming:
+                for target, ident, dstat, journaled in reversed(created_now):
+                    if not journaled:
+                        continue
+                    try:
+                        pending["dir_identities"].pop(target.name, None)
+                        reg["pending_rolling_enable"] = pending
+                        write(marker, json.dumps(reg), replace=True)
+                        with history_dir(registry) as reg_fd:
+                            os.fsync(reg_fd)
+                    except Exception:
+                        all_cleaned = False
+                        continue
+                    cleaned = _cleanup_created(target, ident, dstat)
+                    cleanup[target.name] = cleaned
+                    all_cleaned = all_cleaned and cleaned
+                if cleanup:
+                    facts["enable_rolling_cleanup"] = cleanup
+                if all_cleaned and not pending["dir_identities"] and "pending_rolling_enable" in reg:
+                    restored_deploy = True
+                    if fenced_deploy:
+                        try:
+                            write(deploy_file, installed_deploy_bytes, replace=True, mode=0o700)
+                            with history_dir(root) as root_fd:
+                                os.fsync(root_fd)
+                        except Exception:
+                            restored_deploy = False
+                    if restored_deploy:
+                        with contextlib.suppress(Exception):
+                            reg.pop("pending_rolling_enable", None)
+                            write(marker, json.dumps(reg), replace=True)
+                            with history_dir(registry) as reg_fd:
+                                os.fsync(reg_fd)
+            elif cleanup:
+                facts["enable_rolling_cleanup"] = cleanup
+        raise
+
+    facts.update(
+        dry_run=False,
+        rolling_enabled=True,
+        already_enabled=already_enabled,
+        resuming_enable=resuming,
+        rolling_compose_sha256=candidate_rolling_compose,
+        previous_deploy=installed_deploy,
+        installed_deploy=candidate_deploy,
+        candidate_deploy=candidate_deploy,
+        created_dirs=created_names,
+        legacy_pre_rolling_release=session.get("legacy_pre_rolling_release"),
+    )
 
 
 def history_binding(project_root):
@@ -1920,6 +2298,8 @@ def prune(keep, apply):
     protected = {pointer("current"), pointer("previous")} - {None}
     if pending := pending_rollback():
         protected.add(pending["candidate"])
+    if cold := read_pending_cold_start():
+        protected.add(cold["release"])
     for item in protected:
         read_env(env_path(item))
     expired = [p for p in entries[keep:] if p.stem not in protected]
@@ -2328,6 +2708,8 @@ def install_plugins(bundle, rows, directory, release, owner):
 
 def stage(release, bundle):
     check(not pending_rollback(), "rollback_required")
+    if cold := read_pending_cold_start():
+        check(release == cold["release"], "cold_start_recovery_required")
     current = pointer("current")
     request = json.loads((bundle / "request.json").read_text())
     check(request.get("kind") == "host" and request.get("nas_image") and not request.get("replace_manifest"),
@@ -2960,22 +3342,35 @@ def stop_pg(release):
 def drain_stop(timeout=DEFAULT_DRAIN_TIMEOUT):
     with managed_analyzer_policy(False):
         current = pointer("current")
-        check(current is not None, "missing_session_release")
+        rolling_mode = bool(session and session.get("rolling"))
+        cold_intent = read_pending_cold_start() if rolling_mode else None
+        stop_release = cold_intent["release"] if cold_intent is not None else current
+        check(stop_release is not None, "missing_session_release")
         selected = owned_containers()
-        if session and session.get("rolling"):
+        if rolling_mode:
+            if cold_intent is not None and not any(c["State"]["Running"] for c in selected):
+                clear_pending_cold_start()
+                facts.update(stopped=len(selected), drained=True, cleared_pending_cold_start=cold_intent["release"])
+                return
             check(any(c["State"]["Running"] for c in selected), "already_stopped")
             deadline = time.monotonic() + timeout
             active_host = active_status = None
             for slot in SLOTS:
-                host = service_container(selected, slot_service(slot))
+                host = next((c for c in selected if labels(c).get("com.docker.compose.service") == slot_service(slot)), None)
                 if host and host["State"]["Running"]:
-                    st = validate_host_status(
-                        rollout_exec(host["Id"], "host-status", timeout=min(timeout, HANDOFF_TIMEOUT)), slot)
+                    try:
+                        st = validate_host_status(
+                            rollout_exec(host["Id"], "host-status", timeout=min(timeout, HANDOFF_TIMEOUT)), slot)
+                    except (OSError, subprocess.SubprocessError, Refused):
+                        if cold_intent is not None:
+                            continue
+                        raise
                     if st["role"] == "active" and st["holds_root_lock"]:
                         check(active_host is None, "ambiguous_host")
                         active_host, active_status = host, st
             supervisors = [c for svc in SUPERVISOR_SERVICES
-                           if (c := service_container(selected, svc)) and c["State"]["Running"]]
+                           if (c := next((x for x in selected if labels(x).get("com.docker.compose.service") == svc), None))
+                           and c["State"]["Running"]]
             drain_token = None
             demoted = False
             drained_supervisors = []
@@ -3058,11 +3453,14 @@ def drain_stop(timeout=DEFAULT_DRAIN_TIMEOUT):
                 if isinstance(error, subprocess.TimeoutExpired):
                     raise Refused("drain_timeout") from None
                 raise
-            compose_rolling(current, "stop", profiles=(*SLOTS, "ingress-upgrade", "supervisor-upgrade"))
+            compose_rolling(stop_release, "stop", profiles=(*SLOTS, "ingress-upgrade", "supervisor-upgrade"))
             stopped = owned_containers()
             check(stopped and not any(c["State"]["Running"] for c in stopped), "containers_still_running")
+            if cold_intent is not None:
+                clear_pending_cold_start()
+                facts["cleared_pending_cold_start"] = cold_intent["release"]
             session.pop("sealed_host", None)
-            session["drained_stop"] = dict(session=session["session"], release=current, containers=stop_signature(stopped))
+            session["drained_stop"] = dict(session=session["session"], release=stop_release, containers=stop_signature(stopped))
             save_session()
             facts.update(stopped=len(stopped), drained=True)
             return
@@ -3106,7 +3504,7 @@ def teardown(abort, args):
         allowed = {*root_bind_names, "deploy", "compose.yaml", "session-manifest.json", ".deploy.lock", "current", "previous",
                    PENDING_ROLLBACK}
         if rolling_mode:
-            allowed.update(("compose.rolling.yaml", ACTIVE_SLOT_FILE))
+            allowed.update(("compose.rolling.yaml", ACTIVE_SLOT_FILE, PENDING_COLD_START))
         check(all(path.name in allowed for path in root.iterdir()), "unknown_session_files")
         containers, networks = resources()
         assert_ownership(containers, networks)
@@ -3118,6 +3516,8 @@ def teardown(abort, args):
         release = current or next((p.stem for p in active_envs), None)
         if pending := pending_rollback():
             release = pending["candidate"]
+        elif rolling_mode and (cold := read_pending_cold_start()):
+            release = cold["release"]
         if rolling_mode:
             if any(c["State"]["Running"] for c in selected):
                 if abort:
@@ -3171,7 +3571,69 @@ def teardown(abort, args):
 
 
 def is_rolling_stack():
-    return bool((session and session.get("rolling")) or (root / "compose.rolling.yaml").is_file())
+    if not session:
+        # Bare file presence is permitted ONLY for unmanaged (sessionless) installations.
+        path = root / "compose.rolling.yaml"
+        return path.is_file() and not path.is_symlink()
+    if session.get("rolling") is not True:
+        return False
+    check(marker is not None and marker.is_file() and not marker.is_symlink(), "wrong_project_root")
+    reg_doc = json.loads(marker.read_text())
+    check(reg_doc.get("rolling") is True, "rolling_state_mismatch")
+    expected_sha = session.get("rolling_compose_sha256")
+    check(isinstance(expected_sha, str) and bool(re.fullmatch(r"[0-9a-f]{64}", expected_sha)),
+          "compose_file_changed")
+    compose_path = root / "compose.rolling.yaml"
+    check(compose_path.exists() and not compose_path.is_symlink(), "compose_file_changed")
+    rinfo = compose_path.lstat()
+    check(stat.S_ISREG(rinfo.st_mode) and rinfo.st_uid == os.getuid() and not rinfo.st_mode & 0o077,
+          "compose_file_changed")
+    check(hashlib.sha256(compose_path.read_bytes()).hexdigest() == expected_sha,
+          "compose_file_changed")
+    owned = session.get("created_dirs")
+    check(isinstance(owned, dict) and all(name in owned for name in ROLLING_BINDS),
+          "unexpected_session_directories")
+    for name in ROLLING_BINDS:
+        target = root / name
+        check(target.is_dir() and not target.is_symlink()
+              and object_identity(target) == owned[name], "directory_identity_mismatch")
+    return True
+
+
+def read_pending_cold_start():
+    path = root / PENDING_COLD_START
+    check(not path.is_symlink(), "invalid_pending_cold_start")
+    if not path.exists():
+        return None
+    info = path.lstat()
+    check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+          "invalid_pending_cold_start")
+    data = json.loads(path.read_bytes())
+    check(isinstance(data, dict)
+          and set(data) == {"session", "release", "release_env", "base", "slot", "nas_image"}
+          and data["session"] == (session["session"] if session else None)
+          and data["slot"] in SLOTS
+          and isinstance(data["release"], str) and release_id(data["release"]) == data["release"]
+          and (data["base"] is None or (isinstance(data["base"], str) and release_id(data["base"]) == data["base"]))
+          and data["release_env"] == sha256_file(env_path(data["release"]))
+          and image_id(data["nas_image"]) == data["nas_image"]
+          and pointer("current") == data["base"],
+          "invalid_pending_cold_start")
+    return data
+
+
+def write_pending_cold_start(data):
+    write(root / PENDING_COLD_START, json.dumps(data, sort_keys=True) + "\n", replace=True)
+    with history_dir(root) as fd:
+        os.fsync(fd)
+
+
+def clear_pending_cold_start():
+    path = root / PENDING_COLD_START
+    if path.exists():
+        path.unlink()
+        with history_dir(root) as fd:
+            os.fsync(fd)
 
 
 def active_slot_pointer():
@@ -3716,9 +4178,11 @@ def compose_rolling(release, *args, deadline=None, override=None, profiles=(), e
     values = read_env(path)
     check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
     compose_path = root / "compose.rolling.yaml"
+    if session:
+        check(is_rolling_stack(), "rolling_compose_required")
     check(compose_path.is_file() and not compose_path.is_symlink(), "rolling_compose_required")
     compose_bytes = compose_path.read_bytes()
-    if session and session.get("rolling_compose_sha256"):
+    if session:
         check(hashlib.sha256(compose_bytes).hexdigest() == session["rolling_compose_sha256"], "compose_file_changed")
     bind_keys = ("PG_ROOT", "CONFIG_ROOT", "INPUT_ROOT", "PLUGIN_ROOT", "VOLUME_ROOT",
                  "SCRATCH_ROOT", "SLOTS_ROOT", "CLIENT_SOCKETS_ROOT", "ANALYZER_SOCKETS_ROOT")
@@ -4154,33 +4618,104 @@ def drain_old_slot_and_stop(old_host, old_slot):
     }
 
 
+def is_rolling_release_env(values):
+    return all(bool(values.get(key)) for key in ("SLOTS_ROOT", "CLIENT_SOCKETS_ROOT", "ANALYZER_SOCKETS_ROOT"))
+
+
 def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
     check(not pending_rollback(), "rollback_required")
     check(is_rolling_stack(), "rolling_compose_required")
     old = pointer("current")
     previous = pointer("previous")
+    active_slot = active_slot_pointer()
+    committed_slot = read_committed_slot()
+    cold_first_boot = old is None or (active_slot is None and committed_slot is None)
+    if rollback:
+        check(not cold_first_boot, "rolling_not_initialized")
     values = read_env(env_path(release))
+    check(is_rolling_release_env(values), "legacy_release_rollback_refused" if rollback else "missing_release_bind")
     base = values.get("BASE_RELEASE")
     if not rollback and old != release and base is not None:
         check((old or "") == base, "current_release_changed")
     prepared = prepare_release(release, values)
     target_owner = prepared[2]
-    original = prepare_release(old, read_env(env_path(old))) if old else prepared
-    if old and session and original[2] != target_owner:
-        with managed_analyzer_policy(False):
-            assert_ownership(*resources())
-        raise Refused("rolling_owner_change_unsupported")
-    owner = original[2] if (old and session) else target_owner
+    if cold_first_boot:
+        original = prepared
+        owner = target_owner
+    else:
+        original = prepare_release(old, read_env(env_path(old)))
+        if session and original[2] != target_owner:
+            with managed_analyzer_policy(False):
+                assert_ownership(*resources())
+            raise Refused("rolling_owner_change_unsupported")
+        owner = original[2] if session else target_owner
     check_release_scratch(values, owner, check_space=not rollback)
 
     with managed_analyzer_policy(True):
         selected, before_analyzers = rolling_containers()
         record_analyzer_facts(before_analyzers)
 
-        # Initial start on an empty rolling stack: start pg, ingress-net, worker-net, worker-supervisor, nas-blue, ingress.
-        if old is None:
+        # Initial start on an empty rolling stack OR cold first-slot boot after `enable-rolling`
+        # on an existing stopped legacy single-container root.
+        if cold_first_boot:
+            cold_intent = read_pending_cold_start()
+            resuming_cold_start = cold_intent is not None
+            if resuming_cold_start:
+                check(release == cold_intent["release"]
+                      and cold_intent["nas_image"] == values["NAS_IMAGE"]
+                      and cold_intent["release_env"] == sha256_file(env_path(release)),
+                      "cold_start_recovery_required")
+                check_cold_services_stopped(selected, allow_recovery_services=COLD_BOOT_RECOVERY_SERVICES)
+            else:
+                check_cold_services_stopped(selected)
+
+            # Fail-closed prevention of legacy single-container reboot revival BEFORE starting nas-blue:
+            # disable restart policy, verify, remove stopped legacy nas container, and confirm absence.
+            legacy_nas = service_container(selected, "nas")
+            if legacy_nas is not None:
+                check(not legacy_nas["State"].get("Running") and not legacy_nas["State"].get("Restarting"),
+                      "containers_still_running")
+                try:
+                    docker("update", "--restart=no", legacy_nas["Id"], timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    raise Refused("legacy_nas_cleanup_failed") from None
+                try:
+                    inspected_legacy = inspect_host(legacy_nas, timeout=10)
+                except (OSError, subprocess.SubprocessError, Refused):
+                    raise Refused("legacy_nas_cleanup_failed") from None
+                check(not inspected_legacy["State"].get("Running")
+                      and not inspected_legacy["State"].get("Restarting")
+                      and restart_policy(inspected_legacy) == "no",
+                      "legacy_nas_cleanup_failed")
+                try:
+                    docker("rm", legacy_nas["Id"], timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    raise Refused("legacy_nas_cleanup_failed") from None
+                selected, post_legacy_analyzers = rolling_containers()
+                verify_analyzers_unchanged(before_analyzers, post_legacy_analyzers)
+                check(service_container(selected, "nas") is None, "legacy_nas_cleanup_failed")
+                facts["removed_legacy_nas"] = legacy_nas["Id"]
+
+            if resuming_cold_start:
+                for svc in ("nas-blue", "ingress", "worker-supervisor", "ingress-net", "worker-net"):
+                    leftover = next((c for c in selected if labels(c).get("com.docker.compose.service") == svc), None)
+                    if leftover is not None:
+                        cleanup_candidate_container(leftover["Id"])
+                selected, post_clean_analyzers = rolling_containers()
+                verify_analyzers_unchanged(before_analyzers, post_clean_analyzers)
+                check_cold_services_stopped(selected)
+
             init_slot = "blue"
             deadline = time.monotonic() + WARMUP_TIMEOUT
+            if not resuming_cold_start:
+                write_pending_cold_start({
+                    "session": session["session"] if session else None,
+                    "release": release,
+                    "release_env": sha256_file(env_path(release)),
+                    "base": old,
+                    "slot": init_slot,
+                    "nas_image": values["NAS_IMAGE"],
+                })
             if session:
                 session["admission_started"] = True
                 save_session()
@@ -4192,12 +4727,15 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT)
                                        "TROVE_INGRESS_HEALTH_LISTEN": ing_listen})
             sel, post_analyzers = rolling_containers(deadline)
             verify_analyzers_unchanged(before_analyzers, post_analyzers)
+            check(service_container(sel, "nas") is None, "legacy_nas_cleanup_failed")
+            pg_host = service_container(sel, "pg")
             host = service_container(sel, slot_service(init_slot))
             ingress_net = service_container(sel, "ingress-net")
             worker_net = service_container(sel, "worker-net")
             ingress = service_container(sel, "ingress")
             sup = service_container(sel, "worker-supervisor")
-            check(host and host["State"]["Running"] and ingress and ingress["State"]["Running"]
+            check(pg_host and pg_host["State"]["Running"]
+                  and host and host["State"]["Running"] and ingress and ingress["State"]["Running"]
                   and ingress_net and ingress_net["State"]["Running"]
                   and worker_net and worker_net["State"]["Running"]
                   and sup and sup["State"]["Running"], "unexpected_service_state")
@@ -4207,6 +4745,10 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT)
                 None, values, prepared[1], deadline,
             )
             write(root / "current", release + "\n", replace=True)
+            # Critical rollback boundary: clear any legacy single-container 'previous' pointer
+            # and never set 'previous' to a pre-rolling legacy release.
+            if (root / "previous").exists():
+                (root / "previous").unlink()
             write(root / ACTIVE_SLOT_FILE, init_slot + "\n", replace=True)
             write_committed_slot(build_committed_slot(
                 values, active_slot=init_slot, active_ingress="ingress",
@@ -4214,13 +4756,20 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT)
                 active_ingress_image=image_id(values.get("INGRESS_IMAGE") or values["NAS_IMAGE"]),
                 active_supervisor_image=image_id(values.get("WORKER_SUPERVISOR_IMAGE") or values["NAS_IMAGE"]),
             ))
+            clear_pending_cold_start()
             with history_dir(root) as fd:
                 os.fsync(fd)
+            if session and ("drained_stop" in session or "sealed_host" in session):
+                session.pop("drained_stop", None)
+                session.pop("sealed_host", None)
+                save_session()
             facts.update(
                 release=release, active_slot=init_slot, writer_epoch=post["writer_epoch"],
                 build_digest=post["build_digest"], pid=post["pid"], instance_id=post["instance_id"],
                 container_id=host["Id"], nas_image=values["NAS_IMAGE"], rolled_back=False,
                 companions=active_companions, transfers=transfers,
+                **({"resumed_cold_start": True} if resuming_cold_start else {}),
+                **({"cold_transition": True, "legacy_previous_release": old} if old is not None else {}),
             )
             return
 
@@ -4506,14 +5055,18 @@ def rolling_rollback(drain_timeout=DEFAULT_DRAIN_TIMEOUT):
             )
             facts["release"] = old_release
             return
+    check(not read_pending_cold_start(), "cold_start_recovery_required")
     target = pointer("previous")
     check(target is not None, "missing_previous_release")
+    check(is_rolling_release_env(read_env(env_path(target))), "legacy_release_rollback_refused")
+    check(active_slot_pointer() is not None or read_committed_slot() is not None, "no_rolling_rollback_target")
     rolling_deploy(target, rollback=True, drain_timeout=drain_timeout)
 
 
 def ingress_upgrade(target_image=None, drain_timeout=DEFAULT_DRAIN_TIMEOUT, expected_revision=None):
     check(is_rolling_stack(), "rolling_compose_required")
     check(not pending_rollback(), "rollback_required")
+    check(not read_pending_cold_start(), "cold_start_recovery_required")
     current = pointer("current")
     check(current is not None, "missing_session_release")
     values = read_env(env_path(current))
@@ -4879,6 +5432,7 @@ def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=
                               expected_revision=None):
     check(is_rolling_stack(), "rolling_compose_required")
     check(not pending_rollback(), "rollback_required")
+    check(not read_pending_cold_start(), "cold_start_recovery_required")
     current = pointer("current")
     check(current is not None, "missing_session_release")
     values = read_env(env_path(current))
@@ -5187,15 +5741,19 @@ def locked(action, args):
             check("scratch_root" not in reg and "scratch_identity" not in reg, "wrong_project_root")
         if reg.get("pending_layout_upgrade") and action != "upgrade-layout":
             raise Refused("layout_upgrade_incomplete")
+        if reg.get("pending_rolling_enable") and action != "enable-rolling":
+            raise Refused("rolling_enable_incomplete")
+        if action != "enable-rolling":
+            check(bool(reg.get("rolling")) == bool(session.get("rolling")), "rolling_state_mismatch")
         plugins_only = action.startswith(("plugin-", "executor-")) or (action == "state" and args.plugins_only)
         allow_analyzer = non_destructive_host and not plugins_only
         verified_analyzers = assert_ownership(*resources(), plugins_only=plugins_only, allow_analyzer=allow_analyzer) or []
         if allow_analyzer:
             record_analyzer_facts(verified_analyzers)
-        if action in ("install-deploy", "upgrade-layout"):
+        if action in ("install-deploy", "upgrade-layout", "enable-rolling"):
             # Even pending image recovery must leave an incompatible installation untouched.
             releases = rollout_releases()
-        is_read_only = plugins_only or action in ("state", "upgrade-layout", "profile-material") or (
+        is_read_only = plugins_only or action in ("state", "upgrade-layout", "enable-rolling", "profile-material") or (
             action in ("prune", "install-deploy", "history-input") and not args.apply)
         if session.get("pending_image"):
             check(session["pending_image"] not in image_ids(), "image_import_unconfirmed")
@@ -5206,9 +5764,9 @@ def locked(action, args):
                 save_session()
     with managed_analyzer_policy(non_destructive_host and not (action == "state" and args.plugins_only)):
         if action in ("deploy", "rollback", "init"):
-            values = read_env(env_path(release))
-            check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
             if action == "init":
+                values = read_env(env_path(release))
+                check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
                 with managed_analyzer_policy(False):
                     check(pointer("current") is None, "already_initialized")
                     valid_images(release)
@@ -5230,12 +5788,23 @@ def locked(action, args):
                                                  extra_binds=values)
                     compose(release, "up", "--wait", "--wait-timeout", "90", "pg")
                     compose(release, "run", "--rm", "--no-deps", "nas", "--config", "/config/nas.json", "init")
-            elif args.rolling or (is_rolling_stack() and (action == "rollback" and (active_slot_pointer() or (pending_rollback() or {}).get("mode") == "rolling"))):
+            elif is_rolling_stack():
+                # Once an installation is enabled for rolling mode, legacy single-container
+                # activate() is strictly prohibited for BOTH deploy and rollback (even before
+                # the first cold slot boot creates active_slot).
                 if action == "rollback":
                     rolling_rollback(drain_timeout=args.drain_timeout)
                 else:
+                    check(args.rolling, "rolling_deploy_required")
+                    values = read_env(env_path(release))
+                    check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
                     rolling_deploy(release, rollback=False, drain_timeout=args.drain_timeout)
+            elif args.rolling:
+                raise Refused("rolling_compose_required")
             else:
+                check(release is not None, "missing_previous_release" if action == "rollback" else "invalid_release")
+                values = read_env(env_path(release))
+                check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
                 activate(release, rollback=action == "rollback", drain_timeout=args.drain_timeout)
         elif action in ("rolling-deploy", "host-rollout"):
             values = read_env(env_path(release))
@@ -5260,6 +5829,8 @@ def locked(action, args):
                 return
             if pending := pending_rollback():
                 facts["pending_rollback"] = pending["candidate"]
+            if cold := read_pending_cold_start():
+                facts["pending_cold_start"] = cold["release"]
             facts.update(host_drain=True, pg_image=values.get("PG_IMAGE"),
                          lan_ip=values.get("LAN_IP"), lan_port=values.get("LAN_PORT"), ephemeral=session["ephemeral"],
                          volume_root=str(volume_root),
@@ -5281,6 +5852,8 @@ def locked(action, args):
             install_deploy(args, reg)
         elif action == "upgrade-layout":
             upgrade_layout(args, reg, releases)
+        elif action == "enable-rolling":
+            enable_rolling(args, reg, releases)
         elif action == "import-image":
             import_image(args.release)
         elif action == "stage":
@@ -5329,12 +5902,12 @@ def locked(action, args):
 
 def main():
     global root, registry, project, NULL, env_scratch_root
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("action", choices=["bootstrap", "state", "stage", "import-image", "init", "deploy",
                                            "rollback", "stop", "prune", "ephemeral-down", "abort", "profile-material",
                                            "plugin-stage", "plugin-activate", "plugin-status", "plugin-select", "plugin-retire",
                                            "executor-update", "executor-status", "executor-select", "executor-retire",
-                                           "history-input", "install-deploy", "upgrade-layout",
+                                           "history-input", "install-deploy", "upgrade-layout", "enable-rolling",
                                            "rolling-deploy", "rolling-rollback", "host-rollout",
                                            "ingress-upgrade", "worker-supervisor-upgrade"])
     parser.add_argument("release", nargs="?")
@@ -5353,6 +5926,7 @@ def main():
     parser.add_argument("--from-deploy-sha256")
     parser.add_argument("--to-deploy-sha256")
     parser.add_argument("--to-compose-sha256")
+    parser.add_argument("--to-rolling-compose-sha256")
     parser.add_argument("--session")
     parser.add_argument("--ephemeral", action="store_true")
     parser.add_argument("--rolling", action="store_true")
@@ -5384,7 +5958,7 @@ def main():
             check(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_lock")
             subprocess.run(["flock", "-n", str(fd)], pass_fds=(fd,), check=True)
         _acquire_lock(registry / "trove-nas-deploy.lock")
-        if args.action == "upgrade-layout":
+        if args.action in ("upgrade-layout", "enable-rolling"):
             check(project is not None, "unregistered_or_changed_installation")
             mpath = registry / ("trove-nas-project." + project + ".json")
             check(mpath.is_file() and not mpath.is_symlink(), "unregistered_or_changed_installation")
