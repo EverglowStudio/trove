@@ -266,11 +266,10 @@ impl TaggedBinding {
         if !has_only_role(&file, ItemContentKind::File, FILE_TYPE) {
             return Ok(false);
         }
-        // added_edges deduplicates endpoint pairs, so the updated Tag's one
-        // Work/Tag pair can include several assertions added in this batch.
-        // The date view ignores tagged edges, so their count is immaterial.
-        // The Tag must have no placement role or display refs and we refresh
-        // each affected branch. A full page cannot rule out a hidden edge.
+        // added_edges deduplicates endpoint pairs. An existing Tag can have
+        // several assertions from this or earlier batches even if untouched.
+        // The date view ignores this relation. Charge every assertion to the
+        // shared edge budget and reject a full page that could hide more.
         let tag_edges = self
             .tags
             .iter()
@@ -279,7 +278,7 @@ impl TaggedBinding {
             (&self.work, WORK_ARTIFACT_RELATION, &self.artifact),
             (&self.artifact, ARTIFACT_FILE_RELATION, &self.file),
         ]) {
-            let parallel = self.change == TagChange::Updated && relation == WORK_TAG_RELATION;
+            let parallel = self.change != TagChange::Created && relation == WORK_TAG_RELATION;
             let limit = if parallel { MAX_ITEM_PAGE } else { 2 };
             let edges =
                 publication_edges_between(tx, space, parent, relation, child, None, limit).await?;

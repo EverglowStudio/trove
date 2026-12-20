@@ -560,7 +560,7 @@ async fn tagged_resync_counts_all_endpoints_towards_the_member_limit() {
 
 #[tokio::test]
 async fn tagged_resync_charges_display_references_to_the_same_edge_limit() {
-    // All IDs fit. The fourth in-scope reference takes the edge count over.
+    // All IDs fit. Member edges, tag assertions and display references share one cap.
     check_retained_limit(MAX_CHANGE_SUMMARY_IDS - 3, 4).await;
 }
 
@@ -603,13 +603,15 @@ async fn check_retained_limit(members: usize, references: usize) {
 async fn tagged_resync_rejects_hidden_parallel_and_other_edges() {
     enum Edit {
         HideBinding,
-        ParallelTag,
+        HiddenParallelTag,
+        FullTagPage,
         ArtifactTag,
         OtherRelation,
     }
     for edit in [
         Edit::HideBinding,
-        Edit::ParallelTag,
+        Edit::HiddenParallelTag,
+        Edit::FullTagPage,
         Edit::ArtifactTag,
         Edit::OtherRelation,
     ] {
@@ -618,14 +620,32 @@ async fn tagged_resync_rejects_hidden_parallel_and_other_edges() {
         let mut changes = resync(&work, &artifact, &binding, &f.tag);
         match edit {
             Edit::HideBinding => changes.push(ItemMutation::Unlink { edge_id: binding }),
-            Edit::ParallelTag => {
-                // Distinct assertions with identical endpoints collapse in added_edges.
-                let mut second = changes.last().unwrap().clone();
-                let ItemMutation::Link { temp_id, .. } = &mut second else {
-                    unreachable!()
-                };
-                *temp_id = "parallel".into();
-                changes.push(second);
+            Edit::HiddenParallelTag => {
+                let prior = f
+                    .library
+                    .apply(id(), None, vec![changes.last().unwrap().clone()])
+                    .await
+                    .unwrap();
+                generation::install_generation(
+                    &f.catalog,
+                    f.mount.prepare_derived(f.request.clone()).await.unwrap(),
+                    Some(f.root.stamp()),
+                )
+                .await;
+                changes.push(ItemMutation::Unlink {
+                    edge_id: prior.created_edges["tag"].clone(),
+                });
+            }
+            Edit::FullTagPage => {
+                let link = changes.last().unwrap().clone();
+                for i in 1..weft_storage::items::MAX_ITEM_PAGE {
+                    let mut parallel = link.clone();
+                    let ItemMutation::Link { temp_id, .. } = &mut parallel else {
+                        unreachable!()
+                    };
+                    *temp_id = format!("parallel-{i}");
+                    changes.push(parallel);
+                }
             }
             Edit::ArtifactTag => {
                 let Some(ItemMutation::Link { parent, .. }) = changes.last_mut() else {
