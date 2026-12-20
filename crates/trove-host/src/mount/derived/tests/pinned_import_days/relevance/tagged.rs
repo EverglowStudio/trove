@@ -9,6 +9,7 @@ use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
 use weft_storage::items::{ItemChangeDelta, ItemChangeSummary, MAX_CHANGE_SUMMARY_IDS};
 
 mod created;
+mod scope;
 mod updated;
 
 fn resync(work: &str, artifact: &str, binding: &str, tag: &str) -> Vec<ItemMutation> {
