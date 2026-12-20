@@ -50,7 +50,7 @@ pub const PUBLICATION_PROVIDER: &str = "trove:publication_provider";
 const LOCAL_IMPORT_PROVIDER: &str = identity::LOCAL_IMPORT_PLUGIN_ID;
 const MAX_PUBLIC_METADATA_BYTES: usize = 1024 * 1024; // Weft target control message limit.
 pub const WORK_BODY_TEMP_ID: &str = "work-body";
-const MAX_PROJECTION_CAS_RETRIES: usize = 8;
+pub const MAX_PROJECTION_CAS_RETRIES: usize = 8;
 
 const BODY_CONFLICT_NEWLY_CREATED: &str = "newly created work body was concurrently modified";
 const BODY_CONFLICT_LOCKED: &str =

@@ -62,7 +62,7 @@ pub(super) async fn run(
                 match command {
                     Command::Submit(input, reply, _work) => {
                         let result = async {
-                            let frozen_view = resolve_submit_frozen_view(&manager, &input).await;
+                            let frozen_view = manager.resolve_submit_frozen_view(&input).await;
                             let (binding, record) = manager
                                 .store
                                 .bind_job_with_frozen_view(input, frozen_view)
@@ -428,44 +428,46 @@ async fn dispatch(
     }
 }
 
-async fn resolve_submit_frozen_view(
-    manager: &Management,
-    submit: &Submit,
-) -> Option<(String, Option<ProviderViewSpec>)> {
-    let record = manager
-        .store
-        .get(Key {
-            kind: "source".into(),
-            id: submit.source_id.clone(),
-            ..Default::default()
-        })
-        .await
-        .ok()?;
-    let record::Value::Source(source) = record.value? else {
-        return None;
-    };
-    if source.provider == "weft.local-import" {
-        let artifact = if !submit.artifact.is_empty() {
-            submit.artifact.clone()
-        } else {
-            let plugins = manager.plugins.lock().await;
-            plugins
-                .current
-                .get(&source.provider)
-                .map(|r| r.handle.manifest().artifact.clone())?
+impl Management {
+    pub(crate) async fn resolve_submit_frozen_view(
+        &self,
+        submit: &Submit,
+    ) -> Option<(String, Option<ProviderViewSpec>)> {
+        let record = self
+            .store
+            .get(Key {
+                kind: "source".into(),
+                id: submit.source_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .ok()?;
+        let record::Value::Source(source) = record.value? else {
+            return None;
         };
-        return Some((artifact, None));
+        if source.provider == "weft.local-import" {
+            let artifact = if !submit.artifact.is_empty() {
+                submit.artifact.clone()
+            } else {
+                let plugins = self.plugins.lock().await;
+                plugins
+                    .current
+                    .get(&source.provider)
+                    .map(|r| r.handle.manifest().artifact.clone())?
+            };
+            return Some((artifact, None));
+        }
+        let plugins = self.plugins.lock().await;
+        let registered = if !submit.artifact.is_empty() {
+            plugins.version(&source.provider, &submit.artifact)?
+        } else {
+            plugins.current.get(&source.provider)?
+        };
+        Some((
+            registered.handle.manifest().artifact.clone(),
+            registered.metadata.view.clone(),
+        ))
     }
-    let plugins = manager.plugins.lock().await;
-    let registered = if !submit.artifact.is_empty() {
-        plugins.version(&source.provider, &submit.artifact)?
-    } else {
-        plugins.current.get(&source.provider)?
-    };
-    Some((
-        registered.handle.manifest().artifact.clone(),
-        registered.metadata.view.clone(),
-    ))
 }
 
 #[cfg(test)]

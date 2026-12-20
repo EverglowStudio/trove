@@ -122,6 +122,8 @@ async fn consecutive_version_changes_bound_both_optimistic_writes_and_no_op_repl
         let start = before.change_head;
         let writer = library.clone();
         let published = file.clone();
+        let max_attempts =
+            trove_core::library::catalog::projection::MAX_PROJECTION_CAS_RETRIES as u64 + 1;
         let router = router(&owner).route(
             "weft.items.v1.ItemService",
             "Get",
@@ -132,9 +134,9 @@ async fn consecutive_version_changes_bound_both_optimistic_writes_and_no_op_repl
                     if request.id == published {
                         // Race the projection after it has captured its version, including on replay.
                         let head = writer.state().await?.change_head;
-                        if head >= start + 2 {
+                        if head >= start + max_attempts {
                             return Err(ConnectError::failed_precondition(
-                                "unexpected third projection attempt",
+                                "unexpected projection attempt beyond retry bound",
                             ));
                         }
                         writer
@@ -160,7 +162,7 @@ async fn consecutive_version_changes_bound_both_optimistic_writes_and_no_op_repl
             ErrorCode::Aborted
         );
         let after = library.state().await.unwrap();
-        assert_eq!(after.change_head, start + 2);
+        assert_eq!(after.change_head, start + max_attempts);
         assert_eq!(
             (after.item_count, after.edge_count),
             (before.item_count, before.edge_count)

@@ -36,9 +36,11 @@ impl Management {
             return Err(Error::Closed);
         }
         let intent = intent.canonical()?;
+        let submit = intent.submit();
+        let frozen_view = self.resolve_submit_frozen_view(&submit).await;
         let binding = self
             .store
-            .bind_file_job(intent.submit(), Some(intent))
+            .bind_file_job_with_frozen_view(submit, Some(intent), frozen_view)
             .await?;
         binding.placement.ok_or(Error::Schema)
     }

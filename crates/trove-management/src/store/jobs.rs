@@ -819,12 +819,23 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn bind_file_job(
         &self,
         submit: Submit,
         placement: Option<crate::placement::PlacementIntent>,
     ) -> Result<Binding> {
-        self.bind_submission(submit, placement, None, None, None, None)
+        self.bind_file_job_with_frozen_view(submit, placement, None)
+            .await
+    }
+
+    pub(crate) async fn bind_file_job_with_frozen_view(
+        &self,
+        submit: Submit,
+        placement: Option<crate::placement::PlacementIntent>,
+        frozen_view: Option<(String, Option<trove_core::library::views::ProviderViewSpec>)>,
+    ) -> Result<Binding> {
+        self.bind_submission(submit, placement, None, None, frozen_view, None)
             .await
             .map(|(binding, _)| binding)
     }
