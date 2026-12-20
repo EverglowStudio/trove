@@ -1917,22 +1917,14 @@ pub fn app_builtin_views_with_refs(
                 source: ViewSource::Similar,
                 query: AppViewQuery {
                     predicate: None,
-                    groups: vec![
-                        "similarity".into(),
-                        "savingsBand".into(),
-                        "cluster".into(),
-                    ],
+                    groups: vec!["similarity".into(), "savingsBand".into(), "cluster".into()],
                     orders: vec![
                         ScopedOrder::field(
                             std::iter::empty::<&str>(),
                             "tierOrder",
                             OrderDirection::Asc,
                         ),
-                        ScopedOrder::field(
-                            ["similarity"],
-                            "savingsBandOrder",
-                            OrderDirection::Asc,
-                        ),
+                        ScopedOrder::field(["similarity"], "savingsBandOrder", OrderDirection::Asc),
                         ScopedOrder::random(["similarity", "savingsBand"], similar_seed),
                         ScopedOrder::field(
                             ["similarity", "savingsBand", "cluster"],
@@ -1973,14 +1965,21 @@ pub fn app_builtin_views_with_refs(
 
 /// Built-in app view presets with a freshly generated persisted random seed for `similar`.
 pub fn app_builtin_views() -> Vec<AppBuiltinViewPreset> {
-    app_builtin_views_with_refs(&AppBuiltinMountRefs::default(), engine::generate_random_seed())
+    app_builtin_views_with_refs(
+        &AppBuiltinMountRefs::default(),
+        engine::generate_random_seed(),
+    )
 }
 
 #[test]
 fn app_builtin_views_all_validate_and_hide_objects() {
     let presets = app_builtin_views();
     assert_eq!(presets.len(), 7);
-    assert!(!presets.iter().any(|p| p.id == "_objects" || p.spec.name == "_objects"));
+    assert!(
+        !presets
+            .iter()
+            .any(|p| p.id == "_objects" || p.spec.name == "_objects")
+    );
     for preset in &presets {
         preset
             .spec

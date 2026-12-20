@@ -72,12 +72,10 @@ impl ResolvedPairedEndpoint {
                 &self.trusted_cert_pem,
                 &self.bearer_token,
             ),
-            PairingRoute::SshLoopback => {
-                weft_core::client::Client::authenticated_loopback(
-                    &self.base_url,
-                    &self.bearer_token,
-                )
-            }
+            PairingRoute::SshLoopback => weft_core::client::Client::authenticated_loopback(
+                &self.base_url,
+                &self.bearer_token,
+            ),
         }
     }
 }
@@ -170,19 +168,20 @@ fn local_daemon_control_router(
         .route(
             LOCAL_CONTROL_SERVICE,
             ISSUE_FILE_GRANT_METHOD,
-            connectrpc::handler_fn(
-                move |context: RequestContext, req: PrivateAccountInput| {
-                    let file_grants = file_grants.clone();
-                    let closing = grant_closing.clone();
-                    let stop = grant_stop.clone();
-                    async move {
-                        require_direct_local_uds(&context, &closing, &stop)?;
-                        let input: IssueFileGrantRequest =
-                            serde_json::from_slice(&req.private_json).map_err(|_| {
-                                ConnectError::invalid_argument("invalid file grant request")
-                            })?;
-                        let grant_token = file_grants.issue(&input.workspace_id).map_err(|err| {
-                            match err {
+            connectrpc::handler_fn(move |context: RequestContext, req: PrivateAccountInput| {
+                let file_grants = file_grants.clone();
+                let closing = grant_closing.clone();
+                let stop = grant_stop.clone();
+                async move {
+                    require_direct_local_uds(&context, &closing, &stop)?;
+                    let input: IssueFileGrantRequest = serde_json::from_slice(&req.private_json)
+                        .map_err(|_| {
+                            ConnectError::invalid_argument("invalid file grant request")
+                        })?;
+                    let grant_token =
+                        file_grants
+                            .issue(&input.workspace_id)
+                            .map_err(|err| match err {
                                 Error::Invalid("file workspace grant capacity reached") => {
                                     ConnectError::resource_exhausted(
                                         "file workspace grant capacity reached",
@@ -190,21 +189,19 @@ fn local_daemon_control_router(
                                 }
                                 Error::Invalid(msg) => ConnectError::invalid_argument(msg),
                                 _ => ConnectError::internal("failed to issue file workspace grant"),
-                            }
+                            })?;
+                    let private_json = serde_json::to_vec(&IssueFileGrantResponse { grant_token })
+                        .map_err(|_| {
+                            ConnectError::internal("failed to encode file grant response")
                         })?;
-                        let private_json =
-                            serde_json::to_vec(&IssueFileGrantResponse { grant_token }).map_err(
-                                |_| ConnectError::internal("failed to encode file grant response"),
-                            )?;
-                        let result: ServiceResult<PrivateAccountOutput> =
-                            Ok(Response::new(PrivateAccountOutput {
-                                private_json,
-                                ..Default::default()
-                            }));
-                        result
-                    }
-                },
-            ),
+                    let result: ServiceResult<PrivateAccountOutput> =
+                        Ok(Response::new(PrivateAccountOutput {
+                            private_json,
+                            ..Default::default()
+                        }));
+                    result
+                }
+            }),
         )
         .with_route_limits(ISSUE_FILE_GRANT_PATH, route_limits());
 
@@ -212,46 +209,42 @@ fn local_daemon_control_router(
         .route(
             LOCAL_CONTROL_SERVICE,
             RESOLVE_PAIRED_ENDPOINT_METHOD,
-            connectrpc::handler_fn(
-                move |context: RequestContext, req: PrivateAccountInput| {
-                    let owner = owner.clone();
-                    let closing = closing.clone();
-                    let stop = stop.clone();
-                    async move {
-                        require_direct_local_uds(&context, &closing, &stop)?;
-                        let input: ResolvePairedEndpointRequest =
-                            serde_json::from_slice(&req.private_json).map_err(|_| {
-                                ConnectError::invalid_argument("invalid paired endpoint request")
-                            })?;
-                        validate_workspace_id(&input.workspace_id).map_err(|_| {
-                            ConnectError::invalid_argument("invalid workspace identifier")
+            connectrpc::handler_fn(move |context: RequestContext, req: PrivateAccountInput| {
+                let owner = owner.clone();
+                let closing = closing.clone();
+                let stop = stop.clone();
+                async move {
+                    require_direct_local_uds(&context, &closing, &stop)?;
+                    let input: ResolvePairedEndpointRequest =
+                        serde_json::from_slice(&req.private_json).map_err(|_| {
+                            ConnectError::invalid_argument("invalid paired endpoint request")
                         })?;
-                        if input.pairing_id.is_empty() || input.pairing_id.len() > 128 {
-                            return Err(ConnectError::invalid_argument(
-                                "invalid pairing identifier",
-                            ));
-                        }
-                        let record = owner
-                            .paired_record("trove", &input.workspace_id, &input.pairing_id)
-                            .await?;
-                        let private_json = serde_json::to_vec(&ResolvePairedEndpointResponse {
-                            route: record.route.into(),
-                            base_url: record.base_url,
-                            trusted_cert_pem: record.trusted_cert_pem,
-                            bearer_token: record.bearer_token,
-                        })
-                        .map_err(|_| {
-                            ConnectError::internal("failed to encode paired endpoint response")
-                        })?;
-                        let result: ServiceResult<PrivateAccountOutput> =
-                            Ok(Response::new(PrivateAccountOutput {
-                                private_json,
-                                ..Default::default()
-                            }));
-                        result
+                    validate_workspace_id(&input.workspace_id).map_err(|_| {
+                        ConnectError::invalid_argument("invalid workspace identifier")
+                    })?;
+                    if input.pairing_id.is_empty() || input.pairing_id.len() > 128 {
+                        return Err(ConnectError::invalid_argument("invalid pairing identifier"));
                     }
-                },
-            ),
+                    let record = owner
+                        .paired_record("trove", &input.workspace_id, &input.pairing_id)
+                        .await?;
+                    let private_json = serde_json::to_vec(&ResolvePairedEndpointResponse {
+                        route: record.route.into(),
+                        base_url: record.base_url,
+                        trusted_cert_pem: record.trusted_cert_pem,
+                        bearer_token: record.bearer_token,
+                    })
+                    .map_err(|_| {
+                        ConnectError::internal("failed to encode paired endpoint response")
+                    })?;
+                    let result: ServiceResult<PrivateAccountOutput> =
+                        Ok(Response::new(PrivateAccountOutput {
+                            private_json,
+                            ..Default::default()
+                        }));
+                    result
+                }
+            }),
         )
         .with_route_limits(RESOLVE_PAIRED_ENDPOINT_PATH, route_limits())
 }
@@ -777,12 +770,8 @@ pub fn platform_router_for_workspace(
 ) -> connectrpc::Router {
     use trove_core::library::{catalog::search::SearchService, views::ViewQueryService};
     let workspace_id = workspace_id.into();
-    let handler = weft_core::rpc::Handler::for_workspace(
-        owner.clone(),
-        false,
-        "trove",
-        workspace_id.clone(),
-    );
+    let handler =
+        weft_core::rpc::Handler::for_workspace(owner.clone(), false, "trove", workspace_id.clone());
     let router = weft_route::register(handler.clone(), weft_core::rpc::router(handler));
     let router = weft_account_private::PrivateService::register(owner.clone(), authorize, router);
     if workspace_id.is_empty() {
@@ -921,9 +910,9 @@ fn authorize_workspace_grant(
     let grant_token = raw_grant
         .to_str()
         .map_err(|_| ConnectError::permission_denied("invalid x-trove-file-grant header"))?;
-    let (trusted_workspace, bound_scope) = grants
-        .resolve_token(grant_token)
-        .ok_or_else(|| ConnectError::permission_denied("unknown or revoked file workspace grant"))?;
+    let (trusted_workspace, bound_scope) = grants.resolve_token(grant_token).ok_or_else(|| {
+        ConnectError::permission_denied("unknown or revoked file workspace grant")
+    })?;
 
     let mut workspace_values = headers.get_all(WORKSPACE_HEADER).iter();
     if let Some(raw_workspace) = workspace_values.next() {

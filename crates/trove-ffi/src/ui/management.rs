@@ -59,13 +59,18 @@ impl LivePairingManagementBackend {
 }
 
 async fn verify_pairing_connect_error(library: &TroveLibrary) -> Result<(), ConnectError> {
-    library.verify_pairing_live().await.map_err(|err| match err {
-        LibraryError::PermissionDenied => {
-            ConnectError::permission_denied("local daemon pairing disabled or revoked")
-        }
-        LibraryError::Closed => ConnectError::failed_precondition("paired library session closed"),
-        other => ConnectError::unavailable(other.to_string()),
-    })
+    library
+        .verify_pairing_live()
+        .await
+        .map_err(|err| match err {
+            LibraryError::PermissionDenied => {
+                ConnectError::permission_denied("local daemon pairing disabled or revoked")
+            }
+            LibraryError::Closed => {
+                ConnectError::failed_precondition("paired library session closed")
+            }
+            other => ConnectError::unavailable(other.to_string()),
+        })
 }
 
 impl ManagementBackend for LivePairingManagementBackend {
@@ -246,7 +251,10 @@ impl ManagementBackend for LivePairingManagementBackend {
         })
     }
 
-    fn list_job_results(&self, req: MappingPage) -> BoxFuture<'_, Result<JobResults, ConnectError>> {
+    fn list_job_results(
+        &self,
+        req: MappingPage,
+    ) -> BoxFuture<'_, Result<JobResults, ConnectError>> {
         Box::pin(async move {
             self.ensure_pairing_active().await?;
             ManagementBackend::list_job_results(self.inner.as_ref(), req).await
@@ -263,8 +271,8 @@ impl ManagementBackend for LivePairingManagementBackend {
             let inner_stream =
                 ManagementBackend::watch_job_progress(self.inner.as_ref(), req).await?;
             let paired_library = self.paired_library.clone();
-            let guarded: BoxStream<'static, Result<JobProgress, ConnectError>> = Box::pin(
-                stream::unfold(
+            let guarded: BoxStream<'static, Result<JobProgress, ConnectError>> =
+                Box::pin(stream::unfold(
                     (inner_stream, paired_library, false),
                     |(mut s, paired_lib, done)| async move {
                         if done {
@@ -288,8 +296,7 @@ impl ManagementBackend for LivePairingManagementBackend {
                             None => None,
                         }
                     },
-                ),
-            );
+                ));
             Ok(guarded)
         })
     }
@@ -641,9 +648,7 @@ impl ManagementInner {
 
                 if let Some(update) = update {
                     let published = {
-                        let mut guard = pump_publish
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner());
+                        let mut guard = pump_publish.lock().unwrap_or_else(|err| err.into_inner());
                         match guard.apply_domain(update) {
                             Ok(Some((envelope, fact))) => {
                                 // Send into the watch channel INSIDE the lock so published
@@ -803,7 +808,9 @@ impl ManagementInner {
         run_command_id: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         if run_command_id.trim().is_empty() {
-            return Err(UiFfiError::invalid_input("run_command_id must be non-empty"));
+            return Err(UiFfiError::invalid_input(
+                "run_command_id must be non-empty",
+            ));
         }
         self.dispatch_activity(ActivityIntent::PauseJob { run_command_id })
             .await
@@ -814,7 +821,9 @@ impl ManagementInner {
         run_command_id: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         if run_command_id.trim().is_empty() {
-            return Err(UiFfiError::invalid_input("run_command_id must be non-empty"));
+            return Err(UiFfiError::invalid_input(
+                "run_command_id must be non-empty",
+            ));
         }
         self.dispatch_activity(ActivityIntent::ResumeJob { run_command_id })
             .await
@@ -825,7 +834,9 @@ impl ManagementInner {
         run_command_id: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         if run_command_id.trim().is_empty() {
-            return Err(UiFfiError::invalid_input("run_command_id must be non-empty"));
+            return Err(UiFfiError::invalid_input(
+                "run_command_id must be non-empty",
+            ));
         }
         self.dispatch_activity(ActivityIntent::CancelJob { run_command_id })
             .await
@@ -1052,11 +1063,7 @@ mod tests {
     use rust_state::Feature;
     use trove_ui::{ActivitySession, RouteOps, SubscriptionOps};
 
-    fn initial_views() -> (
-        SubscriptionOpsSnapshot,
-        RouteOpsSnapshot,
-        ActivitySnapshot,
-    ) {
+    fn initial_views() -> (SubscriptionOpsSnapshot, RouteOpsSnapshot, ActivitySnapshot) {
         (
             SubscriptionOps::new("node-1", "ws-1").view(),
             RouteOps::new("node-1").view(),

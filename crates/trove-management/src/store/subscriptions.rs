@@ -1064,8 +1064,10 @@ impl ManagementStore {
                 JoinType::InnerJoin,
                 runs::Entity,
                 "r",
-                Expr::col(("r", "command_id"))
-                    .eq(Expr::SubQuery(None, Box::new(latest_settled_subquery.into()))),
+                Expr::col(("r", "command_id")).eq(Expr::SubQuery(
+                    None,
+                    Box::new(latest_settled_subquery.into()),
+                )),
             )
             .join_as(JoinType::LeftJoin, rows::Entity, "k", skip_join())
             .join_as(

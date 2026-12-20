@@ -1347,10 +1347,12 @@ impl ManagementStore {
         if has_catalog {
             actionable = actionable.add(
                 Cond::all()
-                    .add(
-                        Expr::col(("j", "state"))
-                            .is_in(["completed", "cancelled", "failed", "paused"]),
-                    )
+                    .add(Expr::col(("j", "state")).is_in([
+                        "completed",
+                        "cancelled",
+                        "failed",
+                        "paused",
+                    ]))
                     .add(Expr::exists(pending_target_subquery())),
             );
         }

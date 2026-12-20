@@ -115,10 +115,9 @@ impl CommandPersistenceStore for JsonFileCommandStore {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unresolved_commands.json");
-        let tmp_path = self.path.with_file_name(format!(
-            ".{file_name}.{}.tmp",
-            uuid::Uuid::now_v7()
-        ));
+        let tmp_path = self
+            .path
+            .with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::now_v7()));
         std::fs::write(&tmp_path, payload).map_err(|err| {
             UiError::new(
                 UiErrorCode::Internal,
@@ -172,15 +171,8 @@ pub fn canonical_category_for_action_key(action_key: &str) -> Option<ActionCateg
         | "subscription.viewRuns" => Some(ActionCategory::ReadNav),
 
         // Library & view write actions (NEVER ReadNav)
-        "work.rate"
-        | "work.clearRating"
-        | "work.clear_rating"
-        | "work.undoRating"
-        | "work.undo_rating"
-        | "rate_work"
-        | "view.save"
-        | "view.write"
-        | "view.delete"
+        "work.rate" | "work.clearRating" | "work.clear_rating" | "work.undoRating"
+        | "work.undo_rating" | "rate_work" | "view.save" | "view.write" | "view.delete"
         | "view.rerandomize" => Some(ActionCategory::WorkWrite),
 
         // Management configuration writes
@@ -428,9 +420,7 @@ pub enum ActionIntent {
     /// Enforce or lift a read-only ceiling at the Rust `ActionCenter` boundary.
     /// When `true`, all mutating commands are rejected with `UiErrorCode::PermissionDenied`
     /// before emitting any `ActionWork`.
-    SetReadOnlyCeiling {
-        read_only: bool,
-    },
+    SetReadOnlyCeiling { read_only: bool },
     /// Submit a generic typed command with an explicit UUIDv7 `command_id`.
     /// Duplicate clicks while an identical pending/queued command exists are deduplicated idempotently!
     Dispatch {
@@ -457,16 +447,12 @@ pub enum ActionIntent {
         undo_token: UndoToken,
     },
     /// Mark all currently pending commands as `UnknownAwaitingReconcile` on transport disconnect/timeout.
-    ConnectionInterrupted {
-        reason: String,
-    },
+    ConnectionInterrupted { reason: String },
     /// Reconcile all `UnknownAwaitingReconcile` commands by their original `command_id` on reconnect.
     /// Non-reconcilable commands stay `UnknownAwaitingReconcile` and NEVER fabricate a retry!
     ReconcilePending,
     /// Dismiss a settled (Succeeded / Failed) command from the activity log.
-    DismissSettled {
-        command_id: String,
-    },
+    DismissSettled { command_id: String },
     /// Gracefully close the UI handle without cancelling durable backend execution;
     /// persists unresolved command IDs for restart recovery.
     Close,
@@ -532,16 +518,24 @@ pub enum ActionReply {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReconcileOutcome {
-    ConfirmedSucceeded { receipt: Box<CommandReceipt> },
+    ConfirmedSucceeded {
+        receipt: Box<CommandReceipt>,
+    },
     ConfirmedNotApplied,
-    ConfirmedFailed { error: UiError },
-    Conflict { error: UiError },
+    ConfirmedFailed {
+        error: UiError,
+    },
+    Conflict {
+        error: UiError,
+    },
     NotFoundOnServer,
     StillPending,
     /// Transient transport/timeout/unavailable failure during reconciliation.
     /// Keeps the command in `UnknownAwaitingReconcile`, preserves the original `command_id`,
     /// and retains the per-entity serialization lock until reconciliation succeeds.
-    Unknown { reason: String },
+    Unknown {
+        reason: String,
+    },
 }
 
 /// Business facts emitted by `ActionCenter`.
@@ -734,11 +728,7 @@ impl ActionCenter {
         None
     }
 
-    fn enqueue_or_start(
-        &mut self,
-        record: ActionRecord,
-        cx: &mut Context<ActionWork, ActionFact>,
-    ) {
+    fn enqueue_or_start(&mut self, record: ActionRecord, cx: &mut Context<ActionWork, ActionFact>) {
         if self.commands.contains_key(&record.command_id) {
             cx.fact(ActionFact::DuplicateDeduplicated {
                 existing_command_id: record.command_id,
@@ -827,7 +817,11 @@ impl ActionCenter {
         }
     }
 
-    fn start_command(&mut self, command_id: &str, cx: &mut Context<ActionWork, ActionFact>) -> bool {
+    fn start_command(
+        &mut self,
+        command_id: &str,
+        cx: &mut Context<ActionWork, ActionFact>,
+    ) -> bool {
         let Some((category, action_key, is_queued)) = self.commands.get(command_id).map(|rec| {
             (
                 rec.category,
@@ -868,7 +862,8 @@ impl ActionCenter {
             .insert(entity_id, command_id.to_owned());
 
         let work = if is_rating_action_key(&rec.action_key) {
-            let patch = parse_rating_patch_from_params(&rec.frozen.params).unwrap_or(RatingPatch::Keep);
+            let patch =
+                parse_rating_patch_from_params(&rec.frozen.params).unwrap_or(RatingPatch::Keep);
             ActionWork::ExecuteWorkRating {
                 command_id: rec.command_id.clone(),
                 work_id: rec.target_entity_id.clone(),
@@ -1383,9 +1378,8 @@ impl Feature for ActionCenter {
                 } => {
                     let orig_id = undo_token.original_command_id.trim();
                     if orig_id.is_empty() {
-                        let error = UiError::invalid_argument(
-                            "undo token missing original_command_id",
-                        );
+                        let error =
+                            UiError::invalid_argument("undo token missing original_command_id");
                         let now = cx.now_ms();
                         self.commands.insert(
                             new_command_id.clone(),
@@ -1575,28 +1569,35 @@ impl Feature for ActionCenter {
                     }
                 }
                 ActionIntent::ReconcilePending => {
-                    let to_reconcile: Vec<(String, ActionCategory, String, String, FrozenActionTarget)> =
-                        self.commands
-                            .values()
-                            .filter(|rec| {
-                                rec.idempotent_reconcilable
-                                    && matches!(
-                                        rec.status,
-                                        CommandStatus::UnknownAwaitingReconcile { .. }
-                                    )
-                            })
-                            .map(|rec| {
-                                (
-                                    rec.command_id.clone(),
-                                    rec.category,
-                                    rec.action_key.clone(),
-                                    rec.target_entity_id.clone(),
-                                    rec.frozen.clone(),
+                    let to_reconcile: Vec<(
+                        String,
+                        ActionCategory,
+                        String,
+                        String,
+                        FrozenActionTarget,
+                    )> = self
+                        .commands
+                        .values()
+                        .filter(|rec| {
+                            rec.idempotent_reconcilable
+                                && matches!(
+                                    rec.status,
+                                    CommandStatus::UnknownAwaitingReconcile { .. }
                                 )
-                            })
-                            .collect();
+                        })
+                        .map(|rec| {
+                            (
+                                rec.command_id.clone(),
+                                rec.category,
+                                rec.action_key.clone(),
+                                rec.target_entity_id.clone(),
+                                rec.frozen.clone(),
+                            )
+                        })
+                        .collect();
                     // Never fabricate a retry for non-reconcilable commands!
-                    for (command_id, category, action_key, target_entity_id, frozen) in to_reconcile {
+                    for (command_id, category, action_key, target_entity_id, frozen) in to_reconcile
+                    {
                         if self.reconcile_tasks.contains_key(&command_id) {
                             continue;
                         }

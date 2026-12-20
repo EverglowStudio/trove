@@ -115,10 +115,7 @@ impl Services {
         if let Some(rolling) = &self.rolling {
             rolling.current_management()
         } else {
-            self.management
-                .as_ref()
-                .expect("opened Management")
-                .clone()
+            self.management.as_ref().expect("opened Management").clone()
         }
     }
 }
@@ -331,9 +328,7 @@ impl Services {
                 .await
                 .map_err(Error::from)?;
         } else if rolling_host::should_self_promote_from_committed_slot(
-            &slots_dir,
-            &slot_name,
-            &data_root,
+            &slots_dir, &slot_name, &data_root,
         )
         .await?
         {

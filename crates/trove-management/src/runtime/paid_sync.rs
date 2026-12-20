@@ -251,12 +251,13 @@ impl Management {
         // (remote `"memberships"` collection + distinct plan format; follow-only collections never qualify).
         let handle = self.ensure_healthy_plugin(&request.provider).await?;
         let describe_attempt = weft_plugin_host::Attempt::new(Uuid::now_v7().to_string(), 1)?;
-        let client =
-            trove_integration_sdk::Client::attach(handle, &describe_attempt, Duration::from_secs(10))
-                .await
-                .map_err(|_| {
-                    failed_precondition("provider does not support paid subscription sync")
-                })?;
+        let client = trove_integration_sdk::Client::attach(
+            handle,
+            &describe_attempt,
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|_| failed_precondition("provider does not support paid subscription sync"))?;
         if !supports_paid_membership_inventory(client.descriptor()) {
             return Err(failed_precondition(
                 "provider does not declare paid-membership inventory capability",
@@ -375,10 +376,7 @@ impl Management {
             if membership.paid != Some(true) || membership.state != p::MembershipState::Active {
                 continue;
             }
-            if membership
-                .expires_at_ms
-                .is_some_and(|exp| exp <= now_ms)
-            {
+            if membership.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
                 continue;
             }
             let target_key = membership.key.target.key.clone();
@@ -386,7 +384,10 @@ impl Management {
                 .target_display_name
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .or(membership.target_handle.as_deref().filter(|s| !s.is_empty()))
+                .or(membership
+                    .target_handle
+                    .as_deref()
+                    .filter(|s| !s.is_empty()))
                 .unwrap_or(&target_key)
                 .to_owned();
             let entry = paid_targets
@@ -424,8 +425,7 @@ impl Management {
                     Err(err) => return Err(super::subscriptions::catalog_error(err)),
                 };
                 for item in page.entries {
-                    existing_by_external_id
-                        .insert(ExternalIdentityKey::from_item(&item), item);
+                    existing_by_external_id.insert(ExternalIdentityKey::from_item(&item), item);
                 }
                 if !page.has_more {
                     break;
@@ -450,7 +450,8 @@ impl Management {
                 let same_kind = existing.subscription.kind == subscription_kind;
                 let item_account = existing.subscription.config.account_ref.as_deref();
                 let same_account = item_account == Some(request.account_id.as_str());
-                let same_node = existing.subscription.config.execution_node_id == self.store.node_id;
+                let same_node =
+                    existing.subscription.config.execution_node_id == self.store.node_id;
                 if same_provider && same_kind && same_account && same_node {
                     existing_count += 1;
                     items.push(PersistedPaidSyncPreviewItem {
@@ -626,21 +627,22 @@ impl Management {
                 "pause_missing withheld: {indeterminate_count} indeterminate membership row(s) skipped (unknown paid status or membership state)"
             ));
         }
-        let incomplete_reason = (!snapshot_complete).then(|| match (batch.complete, indeterminate_count > 0) {
-            (false, true) => {
-                let batch_reason = batch
+        let incomplete_reason =
+            (!snapshot_complete).then(|| match (batch.complete, indeterminate_count > 0) {
+                (false, true) => {
+                    let batch_reason = batch
+                        .failure
+                        .clone()
+                        .unwrap_or_else(|| "inventory_snapshot_incomplete".to_owned());
+                    format!("{batch_reason};indeterminate_membership_rows")
+                }
+                (false, false) => batch
                     .failure
                     .clone()
-                    .unwrap_or_else(|| "inventory_snapshot_incomplete".to_owned());
-                format!("{batch_reason};indeterminate_membership_rows")
-            }
-            (false, false) => batch
-                .failure
-                .clone()
-                .unwrap_or_else(|| "inventory_snapshot_incomplete".to_owned()),
-            (true, true) => "indeterminate_membership_rows".to_owned(),
-            (true, false) => unreachable!(),
-        });
+                    .unwrap_or_else(|| "inventory_snapshot_incomplete".to_owned()),
+                (true, true) => "indeterminate_membership_rows".to_owned(),
+                (true, false) => unreachable!(),
+            });
 
         let persisted = PersistedPaidSyncPreview {
             version: crate::store::records::PAID_SYNC_PREVIEW_VERSION,
@@ -723,7 +725,11 @@ impl Management {
 
         // Fast-path replay/conflict check BEFORE waiting on an in-flight command lock so
         // conflicting payloads fail immediately and already-finalized commands replay cleanly.
-        if let Some(saved) = self.store.read_paid_sync_receipt(&request.command_id).await? {
+        if let Some(saved) = self
+            .store
+            .read_paid_sync_receipt(&request.command_id)
+            .await?
+        {
             if saved.request_digest != digest {
                 return Err(Error::Conflict);
             }
@@ -740,7 +746,10 @@ impl Management {
         let cmd_lock = self.store.paid_sync_command_lock(&request.command_id);
         let _cmd_guard = cmd_lock.lock().await;
 
-        let prior_state = self.store.read_paid_sync_receipt(&request.command_id).await?;
+        let prior_state = self
+            .store
+            .read_paid_sync_receipt(&request.command_id)
+            .await?;
         let already_reserved = match prior_state {
             Some(saved) => {
                 if saved.request_digest != digest {
@@ -782,9 +791,7 @@ impl Management {
             return Err(failed_precondition("rule version mismatch"));
         }
         if request.expect_complete != preview.complete {
-            return Err(failed_precondition(
-                "completeness expectation mismatch",
-            ));
+            return Err(failed_precondition("completeness expectation mismatch"));
         }
         if preview.collection != PAID_MEMBERSHIP_COLLECTION {
             return Err(failed_precondition(
@@ -1020,7 +1027,8 @@ impl Management {
                                         && sub.subscription.kind == preview.subscription_kind
                                         && sub.subscription.external_id.namespace
                                             == preview.identity_namespace
-                                        && sub.subscription.external_id.value == item.target_key
+                                        && sub.subscription.external_id.value
+                                            == item.target_key
                                         && sub.subscription.config.account_ref.as_deref()
                                             == Some(preview.account_id.as_str())
                                         && sub.subscription.config.execution_node_id
@@ -1443,7 +1451,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let url = format!("sqlite:{}", root.path().join("paid-sync.db").display());
         let platform = weft_storage::Store::open(&url).await.unwrap();
-        let store = crate::store::ManagementStore::open(&platform).await.unwrap();
+        let store = crate::store::ManagementStore::open(&platform)
+            .await
+            .unwrap();
 
         let cmd = Uuid::now_v7().to_string();
         let digest = "a".repeat(64);
@@ -1501,11 +1511,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store
-                .update_paid_sync_progress(
-                    &cmd,
-                    &conflicting_digest,
-                    std::slice::from_ref(&item_0)
-                )
+                .update_paid_sync_progress(&cmd, &conflicting_digest, std::slice::from_ref(&item_0))
                 .await,
             Err(Error::Conflict)
         ));
@@ -1626,14 +1632,8 @@ mod tests {
             .unwrap(),
         );
         let logging = Arc::new(weft_host_logging::Logging::open(&logs, "info").unwrap());
-        let management = Management::new(
-            store.clone(),
-            platform.clone(),
-            ingest,
-            host,
-            None,
-            logging,
-        );
+        let management =
+            Management::new(store.clone(), platform.clone(), ingest, host, None, logging);
         let node_id = platform.identity().await.unwrap();
         let workspace_id = "ws-resume";
         let provider = "synthetic-paid";
@@ -1899,7 +1899,11 @@ mod tests {
                 .unwrap()
         );
         let page = catalog.subscription_page(String::new(), 20).await.unwrap();
-        assert_eq!(page.entries.len(), 3, "zero duplicate subscriptions created on resume");
+        assert_eq!(
+            page.entries.len(),
+            3,
+            "zero duplicate subscriptions created on resume"
+        );
         assert!(
             !catalog
                 .subscription(sub_to_pause.item_id)

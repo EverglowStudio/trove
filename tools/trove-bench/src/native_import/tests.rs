@@ -28,8 +28,8 @@ use trove_core::library::{
     ItemQueryScope, Library,
     catalog::search::SearchRequest,
     views::{
-        DirectoryKey, ViewEntry, ViewLookupRequest, ViewPageRequest, ViewTarget, presets,
-        ViewRecord,
+        DirectoryKey, ViewEntry, ViewLookupRequest, ViewPageRequest, ViewRecord, ViewTarget,
+        presets,
     },
 };
 use weft_core::service::Owner;
@@ -484,7 +484,11 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
 
     // 1. Verify `date-type`: mtime_ns ordering, UTC+8 [yy-mm-dd HH.MM], LocalDateTime literal, 245B full-title, preferred variant.
     let dt_id = &views[presets::DATE_TYPE_VIEW].item_id;
-    let dt_plan = library.view_store().open_mount(dt_id.clone()).await.unwrap();
+    let dt_plan = library
+        .view_store()
+        .open_mount(dt_id.clone())
+        .await
+        .unwrap();
     let dt_days = list_view_dir(&library, dt_id, &dt_plan.root).await;
     let day_mtimes: BTreeMap<String, i64> = dt_days
         .iter()
@@ -556,7 +560,11 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
 
     // 2. Verify `native`: Provider A (CreatorWorks), Provider B (SourceTree), local (SourceTree).
     let nv_id = &views[presets::NATIVE_VIEW].item_id;
-    let nv_plan = library.view_store().open_mount(nv_id.clone()).await.unwrap();
+    let nv_plan = library
+        .view_store()
+        .open_mount(nv_id.clone())
+        .await
+        .unwrap();
     let nv_roots: BTreeSet<String> = list_view_dir(&library, nv_id, &nv_plan.root)
         .await
         .into_iter()
@@ -608,7 +616,11 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
 
     // 4. Verify `_objects` contains ALL 6 distinct `trove:file` objects (including both variants).
     let obj_id = &views[OBJECTS_VIEW_ID].item_id;
-    let obj_plan = library.view_store().open_mount(obj_id.clone()).await.unwrap();
+    let obj_plan = library
+        .view_store()
+        .open_mount(obj_id.clone())
+        .await
+        .unwrap();
     let obj_entries = list_view_dir(&library, obj_id, &obj_plan.root).await;
     assert_eq!(obj_entries.len(), 6);
     let obj_hashes: BTreeSet<String> = obj_entries.iter().map(|e| e.name.clone()).collect();
@@ -618,7 +630,11 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
 
     // 5. Verify `rated` includes only rated works (Work 1 & Work 4).
     let rated_id = &views[RATED_VIEW_ID].item_id;
-    let rated_plan = library.view_store().open_mount(rated_id.clone()).await.unwrap();
+    let rated_plan = library
+        .view_store()
+        .open_mount(rated_id.clone())
+        .await
+        .unwrap();
     let rated_entries = list_view_dir(&library, rated_id, &rated_plan.root).await;
     assert_eq!(rated_entries.len(), 2);
 
@@ -8456,14 +8472,10 @@ async fn exercise_save_daily_views_safety() {
         .await
         .unwrap();
 
-    let occ_err = apply_daily_views_from_snapshot(
-        &library,
-        snapshot,
-        &extra_providers,
-        Some(&mut owned_ids),
-    )
-    .await
-    .expect_err("stale expected_version must be rejected on concurrent edit");
+    let occ_err =
+        apply_daily_views_from_snapshot(&library, snapshot, &extra_providers, Some(&mut owned_ids))
+            .await
+            .expect_err("stale expected_version must be rejected on concurrent edit");
     assert!(
         !occ_err.to_string().is_empty(),
         "expected non-empty OCC error"

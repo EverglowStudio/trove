@@ -187,13 +187,15 @@ impl ObservationGuard {
 
     fn accept(&mut self, incoming: &ObservationWatermark) -> bool {
         // 1. Strictly reject any frame from a retired observation identity!
-        if !incoming.observation_id.is_empty() && self.retired_ids.contains(&incoming.observation_id)
+        if !incoming.observation_id.is_empty()
+            && self.retired_ids.contains(&incoming.observation_id)
         {
             return false;
         }
         // 2. Every observation identity is bound to a single `(generation, attempt)` and can never migrate!
         if !incoming.observation_id.is_empty()
-            && let Some(&(bound_gen, bound_attempt)) = self.id_bindings.get(&incoming.observation_id)
+            && let Some(&(bound_gen, bound_attempt)) =
+                self.id_bindings.get(&incoming.observation_id)
             && (bound_gen != incoming.generation || bound_attempt != incoming.attempt)
         {
             return false;
@@ -209,7 +211,11 @@ impl ObservationGuard {
                 {
                     self.retire_id(&current.observation_id);
                 }
-                self.bind_id(&incoming.observation_id, incoming.generation, incoming.attempt);
+                self.bind_id(
+                    &incoming.observation_id,
+                    incoming.generation,
+                    incoming.attempt,
+                );
                 self.active = Some(incoming.clone());
                 return true;
             }
@@ -222,7 +228,11 @@ impl ObservationGuard {
                 {
                     self.retire_id(&current.observation_id);
                 }
-                self.bind_id(&incoming.observation_id, incoming.generation, incoming.attempt);
+                self.bind_id(
+                    &incoming.observation_id,
+                    incoming.generation,
+                    incoming.attempt,
+                );
                 self.active = Some(incoming.clone());
                 return true;
             }
@@ -241,12 +251,20 @@ impl ObservationGuard {
             if !current.observation_id.is_empty() {
                 self.retire_id(&current.observation_id);
             }
-            self.bind_id(&incoming.observation_id, incoming.generation, incoming.attempt);
+            self.bind_id(
+                &incoming.observation_id,
+                incoming.generation,
+                incoming.attempt,
+            );
             self.active = Some(incoming.clone());
             return true;
         }
 
-        self.bind_id(&incoming.observation_id, incoming.generation, incoming.attempt);
+        self.bind_id(
+            &incoming.observation_id,
+            incoming.generation,
+            incoming.attempt,
+        );
         self.active = Some(incoming.clone());
         true
     }
@@ -622,8 +640,11 @@ impl ViewThisBatchState {
 
     pub fn imported_file_count(&self) -> usize {
         if self.has_authoritative_summary {
-            usize::try_from(self.imported_file_total.max(self.imported_file_ids.len() as u64))
-                .unwrap_or(usize::MAX)
+            usize::try_from(
+                self.imported_file_total
+                    .max(self.imported_file_ids.len() as u64),
+            )
+            .unwrap_or(usize::MAX)
         } else {
             self.imported_file_ids.len()
         }
@@ -631,8 +652,11 @@ impl ViewThisBatchState {
 
     pub fn imported_work_count(&self) -> usize {
         if self.has_authoritative_summary {
-            usize::try_from(self.imported_work_total.max(self.imported_work_ids.len() as u64))
-                .unwrap_or(usize::MAX)
+            usize::try_from(
+                self.imported_work_total
+                    .max(self.imported_work_ids.len() as u64),
+            )
+            .unwrap_or(usize::MAX)
         } else {
             self.imported_work_ids.len()
         }
@@ -810,10 +834,7 @@ impl ViewThisBatchState {
     }
 
     /// Re-verify local replica visibility for previously lagging/unowned file IDs after sync catches up.
-    pub fn apply_local_recheck(
-        &mut self,
-        visible_file_to_works: &BTreeMap<String, Vec<String>>,
-    ) {
+    pub fn apply_local_recheck(&mut self, visible_file_to_works: &BTreeMap<String, Vec<String>>) {
         let mut work_set: BTreeSet<String> = self.imported_work_ids.iter().cloned().collect();
         let mut still_lagging = Vec::new();
         let mut unowned = Vec::new();
@@ -1399,7 +1420,11 @@ impl ActivitySession {
             .insert(run_command_id.to_owned(), id);
     }
 
-    fn mark_job_stale(&mut self, key: &JobObservationKey, cx: &mut Context<ActivityWork, ActivityFact>) {
+    fn mark_job_stale(
+        &mut self,
+        key: &JobObservationKey,
+        cx: &mut Context<ActivityWork, ActivityFact>,
+    ) {
         if let Some(job) = self.jobs.get_mut(&key.run_command_id)
             && !job.progress.state.is_terminal()
             && !job.progress.observation_stale
@@ -1571,9 +1596,7 @@ impl Feature for ActivitySession {
                     } else {
                         false
                     };
-                    if should_stop
-                        && let Some(entry) = self.observations.remove(key)
-                    {
+                    if should_stop && let Some(entry) = self.observations.remove(key) {
                         if let Some(tid) = entry.watch_task {
                             cx.cancel(tid);
                         }
@@ -1653,7 +1676,8 @@ impl Feature for ActivitySession {
                         let zero_rate = next_progress
                             .rate_per_sec
                             .is_none_or(|r| !r.is_finite() || r <= 0.0);
-                        let no_delta = prev_completed.is_some_and(|prev| prev == next_progress.completed);
+                        let no_delta =
+                            prev_completed.is_some_and(|prev| prev == next_progress.completed);
                         if zero_rate && no_delta {
                             next_progress.eta_seconds = None;
                             if matches!(
@@ -1747,11 +1771,7 @@ impl Feature for ActivitySession {
                         }
                         self.dirty_targets_jobs.insert(key.run_command_id.clone());
                         if job_expanded {
-                            self.dispatch_target_reconcile(
-                                &key.run_command_id,
-                                String::new(),
-                                cx,
-                            );
+                            self.dispatch_target_reconcile(&key.run_command_id, String::new(), cx);
                         }
                     }
 
@@ -1804,24 +1824,25 @@ impl Feature for ActivitySession {
                         .jobs
                         .get(&key.run_command_id)
                         .is_some_and(|j| j.progress.state.is_active());
-                    let already_finished = self.observations.get(key).is_some_and(|obs| {
-                        matches!(
-                            obs.last_completed_status,
-                            Some(ObservationLifecycleStatus::Completed)
-                        ) || (!job_is_active
-                            && matches!(
+                    let already_finished =
+                        self.observations.get(key).is_some_and(|obs| {
+                            matches!(
                                 obs.last_completed_status,
-                                Some(ObservationLifecycleStatus::InactiveUnobserved)
-                            ))
-                    }) || self.jobs.get(&key.run_command_id).is_some_and(|j| {
-                        j.progress.state.is_terminal()
-                            || j.progress.observation_status
-                                == ObservationLifecycleStatus::Completed
-                            || (!j.progress.state.is_active()
-                                && j.progress.state != ObservedJobState::Unobserved
-                                && j.progress.observation_status
-                                    == ObservationLifecycleStatus::InactiveUnobserved)
-                    });
+                                Some(ObservationLifecycleStatus::Completed)
+                            ) || (!job_is_active
+                                && matches!(
+                                    obs.last_completed_status,
+                                    Some(ObservationLifecycleStatus::InactiveUnobserved)
+                                ))
+                        }) || self.jobs.get(&key.run_command_id).is_some_and(|j| {
+                            j.progress.state.is_terminal()
+                                || j.progress.observation_status
+                                    == ObservationLifecycleStatus::Completed
+                                || (!j.progress.state.is_active()
+                                    && j.progress.state != ObservedJobState::Unobserved
+                                    && j.progress.observation_status
+                                        == ObservationLifecycleStatus::InactiveUnobserved)
+                        });
                     if already_finished {
                         if let Some(obs) = self.observations.get_mut(key) {
                             obs.watch_task = None;
@@ -1857,13 +1878,14 @@ impl Feature for ActivitySession {
                             if entry.last_completed_status.is_some() {
                                 return None;
                             }
-                            let by_disconnect = entry
-                                .disconnected_at_ms
-                                .is_some_and(|t| now.saturating_sub(t) >= OBSERVATION_STALE_AFTER_MS);
+                            let by_disconnect = entry.disconnected_at_ms.is_some_and(|t| {
+                                now.saturating_sub(t) >= OBSERVATION_STALE_AFTER_MS
+                            });
                             let by_silence = self.jobs.get(&key.run_command_id).is_some_and(|j| {
-                                let last_sample = entry
-                                    .last_frame_received_at_ms
-                                    .or_else(|| (j.progress.last_sample_at_ms > 0).then_some(j.progress.last_sample_at_ms));
+                                let last_sample = entry.last_frame_received_at_ms.or_else(|| {
+                                    (j.progress.last_sample_at_ms > 0)
+                                        .then_some(j.progress.last_sample_at_ms)
+                                });
                                 j.progress.state.is_active()
                                     && j.progress.observation_status
                                         == ObservationLifecycleStatus::Live
@@ -1985,7 +2007,8 @@ impl Feature for ActivitySession {
                     }
                 }
                 ActivityIntent::OpenViewThisBatch { run_command_id } => {
-                    self.view_this_batch = Some(ViewThisBatchState::loading(run_command_id.clone()));
+                    self.view_this_batch =
+                        Some(ViewThisBatchState::loading(run_command_id.clone()));
                     cx.run(ActivityWork::ListJobResults {
                         workspace_id: self.workspace_id.clone(),
                         run_command_id: run_command_id.clone(),
@@ -2068,12 +2091,13 @@ impl Feature for ActivitySession {
                     if self.pending_focus_job_id.as_deref() == Some(loaded_id.as_str()) {
                         self.pending_focus_job_id = None;
                         let durable_not_loaded = !self.durable_targets_loaded.contains(&loaded_id);
-                        let should_load_targets = if let Some(stored) = self.jobs.get_mut(&loaded_id) {
-                            stored.expanded = true;
-                            durable_not_loaded || stored.targets.is_empty()
-                        } else {
-                            false
-                        };
+                        let should_load_targets =
+                            if let Some(stored) = self.jobs.get_mut(&loaded_id) {
+                                stored.expanded = true;
+                                durable_not_loaded || stored.targets.is_empty()
+                            } else {
+                                false
+                            };
                         if should_load_targets {
                             self.dispatch_target_reconcile(&loaded_id, String::new(), cx);
                         }
@@ -2125,10 +2149,7 @@ impl Feature for ActivitySession {
                     for target in targets {
                         self.merge_durable_target(run_command_id, target.clone());
                     }
-                    let next_cursor = next_target_key
-                        .as_ref()
-                        .filter(|c| !c.is_empty())
-                        .cloned();
+                    let next_cursor = next_target_key.as_ref().filter(|c| !c.is_empty()).cloned();
                     let expanded = if let Some(job) = self.jobs.get_mut(run_command_id) {
                         job.next_target_cursor = next_cursor.clone();
                         job.has_more_targets = next_cursor.is_some();

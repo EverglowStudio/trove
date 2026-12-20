@@ -95,7 +95,9 @@ pub struct RollingOptions {
 impl RollingOptions {
     pub fn validate(&self) -> Result<()> {
         if !matches!(self.slot.as_str(), "blue" | "green" | "primary") {
-            return Err(Error::Invalid("rolling slot must be blue, green, or primary"));
+            return Err(Error::Invalid(
+                "rolling slot must be blue, green, or primary",
+            ));
         }
         if !self.slots_dir.is_absolute() {
             return Err(Error::Invalid("rolling slots_dir must be absolute"));
@@ -257,14 +259,11 @@ impl HandoffJournal {
     }
 
     fn find(data_root: &Path, job_key: &JobKey, attempt: u64) -> Option<HandoffJournalEntry> {
-        Self::load(data_root)
-            .entries
-            .into_iter()
-            .find(|e| {
-                e.namespace == job_key.namespace
-                    && e.command_id == job_key.command_id
-                    && e.attempt == attempt
-            })
+        Self::load(data_root).entries.into_iter().find(|e| {
+            e.namespace == job_key.namespace
+                && e.command_id == job_key.command_id
+                && e.attempt == attempt
+        })
     }
 }
 
@@ -359,8 +358,8 @@ pub(super) async fn should_self_promote_from_committed_slot(
         if !meta.is_file() || meta.file_type().is_symlink() {
             return Ok(false);
         }
-        let bytes = fs::read(&committed_path)
-            .map_err(|err| Error::io("read committed-slot.json", err))?;
+        let bytes =
+            fs::read(&committed_path).map_err(|err| Error::io("read committed-slot.json", err))?;
         let Ok(committed) = serde_json::from_slice::<CommittedSlotFile>(&bytes) else {
             return Ok(false);
         };
@@ -475,7 +474,9 @@ impl Drop for PromoteGuard {
         }
         // Synchronously fence platform & CAS and release host.lock immediately so
         // cancellation or early `?` returns never leak the exclusive file lock.
-        self.controller.platform.set_writer_fence(WriterFence::ReadOnly);
+        self.controller
+            .platform
+            .set_writer_fence(WriterFence::ReadOnly);
         self.controller
             .file_store
             .set_writer_fence(FileWriterFence::ReadOnly);
@@ -696,13 +697,10 @@ impl RollingController {
             .await?,
         );
 
-        let worker_supervisor_socket = Arc::new(RwLock::new(
-            options.worker_supervisor_socket.clone(),
-        ));
-        let route_launcher: Option<Arc<dyn weft_route::RouteEngineLauncher>> = options
-            .worker_supervisor_socket
-            .is_some()
-            .then(|| {
+        let worker_supervisor_socket =
+            Arc::new(RwLock::new(options.worker_supervisor_socket.clone()));
+        let route_launcher: Option<Arc<dyn weft_route::RouteEngineLauncher>> =
+            options.worker_supervisor_socket.is_some().then(|| {
                 Arc::new(SupervisorRouteEngineLauncher::new(
                     worker_supervisor_socket.clone(),
                 )) as Arc<dyn weft_route::RouteEngineLauncher>
@@ -1036,7 +1034,9 @@ impl RollingController {
         let sock = self.layout.root.join("policy-bridge.sock");
         let stop = self.process_stop.child_token();
         let task = PolicyBridgeServer::bind(&sock, self.clone(), stop.clone()).map_err(|err| {
-            ConnectError::failed_precondition(format!("bind root policy-bridge socket failed: {err}"))
+            ConnectError::failed_precondition(format!(
+                "bind root policy-bridge socket failed: {err}"
+            ))
         })?;
         act.root_policy_bridge = Some((stop, task));
         Ok(())
@@ -1072,7 +1072,12 @@ impl RollingController {
             .insert(tracked.transfer_id.clone(), tracked);
     }
 
-    fn register_spawning_transfer(&self, spec: &TransferSpec, target_key: &str, socket_path: &Path) {
+    fn register_spawning_transfer(
+        &self,
+        spec: &TransferSpec,
+        target_key: &str,
+        socket_path: &Path,
+    ) {
         let tracked = TrackedTransfer {
             transfer_id: spec.transfer_id.clone(),
             job_key: JobKey {
@@ -1307,12 +1312,9 @@ impl RollingController {
             let mut client = WorkerSupervisorClient::connect(&sup_sock)
                 .await
                 .map_err(|e| Error::Connect(Arc::new(ConnectError::unavailable(e.to_string()))))?;
-            let spawned = client
-                .spawn_transfer(spec.clone())
-                .await
-                .map_err(|e| {
-                    Error::Connect(Arc::new(ConnectError::failed_precondition(e.to_string())))
-                })?;
+            let spawned = client.spawn_transfer(spec.clone()).await.map_err(|e| {
+                Error::Connect(Arc::new(ConnectError::failed_precondition(e.to_string())))
+            })?;
             Ok(spawned.socket_path)
         } else {
             TransferWorker::spawn_detached(spec)
@@ -1371,7 +1373,10 @@ impl RollingController {
         ))
     }
 
-    async fn resolve_executor_binary(&self, executor: &str) -> weft_ingest::Result<Option<PathBuf>> {
+    async fn resolve_executor_binary(
+        &self,
+        executor: &str,
+    ) -> weft_ingest::Result<Option<PathBuf>> {
         if executor == "builtin" {
             return Ok(None);
         }
@@ -1392,8 +1397,7 @@ impl RollingController {
 
     async fn fence_all_readonly(&self) {
         self.platform.set_writer_fence(WriterFence::ReadOnly);
-        self.file_store
-            .set_writer_fence(FileWriterFence::ReadOnly);
+        self.file_store.set_writer_fence(FileWriterFence::ReadOnly);
         let _ = self
             .owner
             .storage(|store| {
@@ -1543,16 +1547,17 @@ impl RollingController {
         // Step 4: Atomically advance CAS `<cas_root>/writer.epoch`.
         let cas_store = self.file_store.clone();
         let holder = self.instance_id.clone();
-        let cas_advance = tokio::task::spawn_blocking(move || match cas_store.read_writer_epoch() {
-            Ok(None) => cas_store.advance_writer_epoch(None, new_epoch, &holder),
-            Ok(Some((cas_epoch, _))) => {
-                let cas_expected = expected_prev_epoch.map(|prev| prev.min(cas_epoch));
-                cas_store.advance_writer_epoch(cas_expected, new_epoch, &holder)
-            }
-            Err(err) => Err(err),
-        })
-        .await
-        .map_err(|_| ConnectError::internal("CAS epoch advance worker failed"))?;
+        let cas_advance =
+            tokio::task::spawn_blocking(move || match cas_store.read_writer_epoch() {
+                Ok(None) => cas_store.advance_writer_epoch(None, new_epoch, &holder),
+                Ok(Some((cas_epoch, _))) => {
+                    let cas_expected = expected_prev_epoch.map(|prev| prev.min(cas_epoch));
+                    cas_store.advance_writer_epoch(cas_expected, new_epoch, &holder)
+                }
+                Err(err) => Err(err),
+            })
+            .await
+            .map_err(|_| ConnectError::internal("CAS epoch advance worker failed"))?;
         if let Err(error) = cas_advance {
             self.fence_all_readonly().await;
             return Err(match error {
@@ -1748,9 +1753,7 @@ impl RollingController {
             // P1 #9b: Always reload committed route catalog from PostgreSQL on re-promotion
             // (including when `act.ever_activated == true`) BEFORE activating Management so
             // stale in-memory route state can never overwrite another host's committed edits.
-            if !activated_fresh_routes
-                && let Some(routes) = &act.active_routes
-            {
+            if !activated_fresh_routes && let Some(routes) = &act.active_routes {
                 routes.reload_from_store().await.map_err(|e| {
                     ConnectError::failed_precondition(format!(
                         "route reload_from_store failed: {e}"
@@ -1962,7 +1965,9 @@ impl RollingController {
             for summary in status.transfers {
                 if matches!(
                     summary.state,
-                    TransferPhase::Starting | TransferPhase::Running | TransferPhase::ReadyToPublish
+                    TransferPhase::Starting
+                        | TransferPhase::Running
+                        | TransferPhase::ReadyToPublish
                 ) {
                     candidates
                         .entry(summary.transfer_id)
@@ -1999,7 +2004,9 @@ impl RollingController {
             if let Some(state) = attached
                 && matches!(
                     state.state,
-                    TransferPhase::Starting | TransferPhase::Running | TransferPhase::ReadyToPublish
+                    TransferPhase::Starting
+                        | TransferPhase::Running
+                        | TransferPhase::ReadyToPublish
                 )
             {
                 attached_raw.push(state);
@@ -2242,41 +2249,42 @@ impl RollingController {
                         // proven previous holder / worker claim holder.
                         let journal_entry =
                             HandoffJournal::find(&self.layout.root, &job_key, primary.attempt);
-                        let expected_precondition: Option<ExpectedClaimPrecondition> =
-                            if let Some(entry) = journal_entry
-                                && (entry.writer_epoch < writer_epoch
-                                    || (entry.writer_epoch == writer_epoch
-                                        && entry.worker_id == self.instance_id))
-                            {
-                                Some(ExpectedClaimPrecondition {
-                                    worker_id: entry.worker_id,
-                                    revision: entry.revision,
-                                })
-                            } else {
-                                match jobs.current_claim_snapshot(&job_key).await {
-                                    Ok(Some(snap))
-                                        if snap.attempt == primary.attempt
-                                            && (verified_prev_holder
-                                                .is_some_and(|h| h == snap.worker_id)
-                                                || (!primary.claim_worker_id.is_empty()
-                                                    && snap.worker_id
-                                                        == primary.claim_worker_id)) =>
-                                    {
-                                        Some(snap.precondition())
-                                    }
-                                    Ok(_) => None,
-                                    Err(JobError::Fenced) => {
-                                        return Err(ConnectError::failed_precondition(
-                                            "current claim snapshot fenced during transfer adoption",
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        return Err(ConnectError::unavailable(format!(
-                                            "current claim snapshot failed during transfer adoption: {err}"
-                                        )));
-                                    }
+                        let expected_precondition: Option<ExpectedClaimPrecondition> = if let Some(
+                            entry,
+                        ) =
+                            journal_entry
+                            && (entry.writer_epoch < writer_epoch
+                                || (entry.writer_epoch == writer_epoch
+                                    && entry.worker_id == self.instance_id))
+                        {
+                            Some(ExpectedClaimPrecondition {
+                                worker_id: entry.worker_id,
+                                revision: entry.revision,
+                            })
+                        } else {
+                            match jobs.current_claim_snapshot(&job_key).await {
+                                Ok(Some(snap))
+                                    if snap.attempt == primary.attempt
+                                        && (verified_prev_holder
+                                            .is_some_and(|h| h == snap.worker_id)
+                                            || (!primary.claim_worker_id.is_empty()
+                                                && snap.worker_id == primary.claim_worker_id)) =>
+                                {
+                                    Some(snap.precondition())
                                 }
-                            };
+                                Ok(_) => None,
+                                Err(JobError::Fenced) => {
+                                    return Err(ConnectError::failed_precondition(
+                                        "current claim snapshot fenced during transfer adoption",
+                                    ));
+                                }
+                                Err(err) => {
+                                    return Err(ConnectError::unavailable(format!(
+                                        "current claim snapshot failed during transfer adoption: {err}"
+                                    )));
+                                }
+                            }
+                        };
 
                         if let Some(precondition) = expected_precondition {
                             match jobs
@@ -2434,12 +2442,8 @@ impl RollingController {
         if transfer.target_key.is_empty() {
             return Ok(record.state() == JobState::Completed);
         }
-        match JobStore::target_connection(
-            self.platform.connection(),
-            job_key,
-            &transfer.target_key,
-        )
-        .await
+        match JobStore::target_connection(self.platform.connection(), job_key, &transfer.target_key)
+            .await
         {
             Ok(target) => Ok(target.item_id.is_some() || target.excluded),
             Err(JobError::Fenced) => Err(ConnectError::failed_precondition(
@@ -2611,7 +2615,8 @@ impl RollingController {
         // Hold the canonical stage lock so no detached worker can write the same
         // `.part`/`.chunks` concurrently.
         let lock_path = stage_lock_path(&self.layout.root, &req.stage_name);
-        let stage_lock = acquire_stage_lock(&lock_path).map_err(|_| weft_ingest::Error::ProviderLost)?;
+        let stage_lock =
+            acquire_stage_lock(&lock_path).map_err(|_| weft_ingest::Error::ProviderLost)?;
 
         let handle = self
             .current_management()
@@ -2752,7 +2757,10 @@ impl RollingController {
             }
         };
 
-        let cleanup_res = stream.cancel_and_wait().await.map_err(weft_ingest::Error::Provider);
+        let cleanup_res = stream
+            .cancel_and_wait()
+            .await
+            .map_err(weft_ingest::Error::Provider);
 
         if let Err(err) = stream_res {
             writer.sync_and_stop().await;
@@ -2911,7 +2919,8 @@ enum DirectWriterCommand {
 
 struct DirectStageWriter {
     tx: tokio::sync::mpsc::Sender<DirectWriterCommand>,
-    join: tokio::task::JoinHandle<weft_ingest::Result<Option<weft_ingest::disk::DetachedStagedFile>>>,
+    join:
+        tokio::task::JoinHandle<weft_ingest::Result<Option<weft_ingest::disk::DetachedStagedFile>>>,
 }
 
 impl DirectStageWriter {
@@ -2960,21 +2969,24 @@ impl DirectStageWriter {
         self.tx
             .send(DirectWriterCommand::Data(data))
             .await
-            .map_err(|_| weft_ingest::Error::Io(Arc::new(io::Error::other("direct stage writer stopped"))))
+            .map_err(|_| {
+                weft_ingest::Error::Io(Arc::new(io::Error::other("direct stage writer stopped")))
+            })
     }
 
     async fn request_sync(&self) -> weft_ingest::Result<()> {
-        self.tx
-            .send(DirectWriterCommand::Sync)
-            .await
-            .map_err(|_| weft_ingest::Error::Io(Arc::new(io::Error::other("direct stage writer stopped"))))
+        self.tx.send(DirectWriterCommand::Sync).await.map_err(|_| {
+            weft_ingest::Error::Io(Arc::new(io::Error::other("direct stage writer stopped")))
+        })
     }
 
     async fn finish(self) -> weft_ingest::Result<weft_ingest::disk::DetachedStagedFile> {
         self.tx
             .send(DirectWriterCommand::Finish)
             .await
-            .map_err(|_| weft_ingest::Error::Io(Arc::new(io::Error::other("direct stage writer stopped"))))?;
+            .map_err(|_| {
+                weft_ingest::Error::Io(Arc::new(io::Error::other("direct stage writer stopped")))
+            })?;
         drop(self.tx);
         let completed = self
             .join
@@ -2993,8 +3005,7 @@ impl DirectStageWriter {
 fn is_untrusted_ingest_error(err: &weft_ingest::Error) -> bool {
     matches!(
         err,
-        weft_ingest::Error::SourceChanged
-            | weft_ingest::Error::Job(JobError::FileSizeLimit { .. })
+        weft_ingest::Error::SourceChanged | weft_ingest::Error::Job(JobError::FileSizeLimit { .. })
     ) || matches!(
         err,
         weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(rpc))
@@ -3200,18 +3211,20 @@ impl DetachedFileReader for RollingController {
 
             // Step 2: If no surviving worker exists, resolve the pinned plugin endpoint
             // and executor binary and spawn a constrained single-target `TransferWorker`.
-            let (transfer_id, socket_path, manifest_path, mut client) =
-                if let Some(attached) = attached_worker {
-                    attached
-                } else {
-                    let endpoint = self
-                        .resolve_plugin_endpoint(&req.plugin_id, &req.artifact)
-                        .await?;
-                    let executor_binary = self.resolve_executor_binary(&executor).await?;
-                    let (child_target_key, run_kind) = match self.ingest.jobs().query(&req.job_key).await {
+            let (transfer_id, socket_path, manifest_path, mut client) = if let Some(attached) =
+                attached_worker
+            {
+                attached
+            } else {
+                let endpoint = self
+                    .resolve_plugin_endpoint(&req.plugin_id, &req.artifact)
+                    .await?;
+                let executor_binary = self.resolve_executor_binary(&executor).await?;
+                let (child_target_key, run_kind) =
+                    match self.ingest.jobs().query(&req.job_key).await {
                         Ok(JobRecord::Full(snapshot)) => {
-                            let is_root = snapshot.root_target.as_deref()
-                                == Some(req.target_key.as_str());
+                            let is_root =
+                                snapshot.root_target.as_deref() == Some(req.target_key.as_str());
                             let child = (!is_root && is_hex64(&req.target_key))
                                 .then(|| req.target_key.clone());
                             let kind = match snapshot.request.incremental {
@@ -3224,117 +3237,90 @@ impl DetachedFileReader for RollingController {
                         _ => (None, "file".to_owned()),
                     };
 
-                    let transfer_id = format!("xfer-{}", uuid::Uuid::now_v7());
-                    let call_timeout_ms =
-                        u64::try_from(self.config.ingest().call_timeout.as_millis())
-                            .unwrap_or(600_000)
-                            .max(1_000);
-                    let spec = TransferSpec {
-                        transfer_id: transfer_id.clone(),
-                        namespace: req.job_key.namespace.clone(),
-                        command_id: req.job_key.command_id.clone(),
-                        attempt: attempt_num,
-                        claim_worker_id: req.claim_worker_id.clone(),
-                        claim_token: (!req.claim_token.is_empty()).then_some(req.claim_token.clone()),
-                        plugin_id: req.plugin_id.clone(),
-                        artifact: req.artifact.clone(),
-                        executor,
-                        executor_binary,
-                        account_id,
-                        branch_id: Some(branch_id),
-                        subscription_item_id: None,
-                        run_kind,
-                        data_root: self.layout.root.clone(),
-                        cas_root: self.layout.root.join("cas"),
-                        policy_bridge_socket: Some(self.layout.root.join("policy-bridge.sock")),
-                        policy_slots_dir: Some(self.slots_dir.clone()),
-                        capacity_ledger_dir: Some(self.layout.root.clone()),
-                        capacity_limit: self.shared_capacity_limit,
-                        slot_count: 1,
-                        worker_binary: self.worker_binary.clone(),
-                        plugin: endpoint,
-                        operation: TransferOperation::DetachedRead {
-                            target_key: req.target_key.clone(),
-                            request_id,
-                            child_target_key,
-                            stage_dir: req.stage_dir.clone(),
-                            stage_name: req.stage_name.clone(),
-                            target_proto_b64: TransferSpec::encode_target(&req.target),
-                            read_start: req.read_start,
-                            expected_size: req.expected_size,
-                            max_file_bytes: req.max_file_bytes,
-                            context_b64: (!req.context.is_empty())
-                                .then(|| encode_base64(&req.context)),
-                        },
-                        owner_epoch: current_epoch,
-                        call_timeout_ms,
-                        startup_timeout_ms: 15_000,
-                        shutdown_timeout_ms: 5_000,
-                        detach_session: true,
-                    };
+                let transfer_id = format!("xfer-{}", uuid::Uuid::now_v7());
+                let call_timeout_ms = u64::try_from(self.config.ingest().call_timeout.as_millis())
+                    .unwrap_or(600_000)
+                    .max(1_000);
+                let spec = TransferSpec {
+                    transfer_id: transfer_id.clone(),
+                    namespace: req.job_key.namespace.clone(),
+                    command_id: req.job_key.command_id.clone(),
+                    attempt: attempt_num,
+                    claim_worker_id: req.claim_worker_id.clone(),
+                    claim_token: (!req.claim_token.is_empty()).then_some(req.claim_token.clone()),
+                    plugin_id: req.plugin_id.clone(),
+                    artifact: req.artifact.clone(),
+                    executor,
+                    executor_binary,
+                    account_id,
+                    branch_id: Some(branch_id),
+                    subscription_item_id: None,
+                    run_kind,
+                    data_root: self.layout.root.clone(),
+                    cas_root: self.layout.root.join("cas"),
+                    policy_bridge_socket: Some(self.layout.root.join("policy-bridge.sock")),
+                    policy_slots_dir: Some(self.slots_dir.clone()),
+                    capacity_ledger_dir: Some(self.layout.root.clone()),
+                    capacity_limit: self.shared_capacity_limit,
+                    slot_count: 1,
+                    worker_binary: self.worker_binary.clone(),
+                    plugin: endpoint,
+                    operation: TransferOperation::DetachedRead {
+                        target_key: req.target_key.clone(),
+                        request_id,
+                        child_target_key,
+                        stage_dir: req.stage_dir.clone(),
+                        stage_name: req.stage_name.clone(),
+                        target_proto_b64: TransferSpec::encode_target(&req.target),
+                        read_start: req.read_start,
+                        expected_size: req.expected_size,
+                        max_file_bytes: req.max_file_bytes,
+                        context_b64: (!req.context.is_empty()).then(|| encode_base64(&req.context)),
+                    },
+                    owner_epoch: current_epoch,
+                    call_timeout_ms,
+                    startup_timeout_ms: 15_000,
+                    shutdown_timeout_ms: 5_000,
+                    detach_session: true,
+                };
 
-                    let manifest_path = spec.manifest_path();
-                    let socket_path = self.spawn_worker_process(&spec).await.map_err(|err| {
-                        weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(Arc::new(
-                            nas_err_to_connect(err),
-                        )))
-                    })?;
-                    self.register_spawning_transfer(&spec, &req.target_key, &socket_path);
+                let manifest_path = spec.manifest_path();
+                let socket_path = self.spawn_worker_process(&spec).await.map_err(|err| {
+                    weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(Arc::new(
+                        nas_err_to_connect(err),
+                    )))
+                })?;
+                self.register_spawning_transfer(&spec, &req.target_key, &socket_path);
 
-                    let startup_deadline =
-                        Instant::now() + Duration::from_millis(spec.startup_timeout_ms);
-                    let conn = loop {
-                        if cancel_stop.is_cancelled() {
-                            let _ = self.abort_transfer(&transfer_id).await;
-                            return Err(weft_ingest::Error::Cancelled);
-                        }
-                        if handoff_stop.is_cancelled() || self.process_stop.is_cancelled() {
-                            return Err(weft_ingest::Error::HandedOff);
-                        }
-                        match TransferClient::connect(&socket_path).await {
-                            Ok(mut conn) => match conn.attach(&self.instance_id, current_epoch).await
-                            {
-                                Ok(state) => {
-                                    self.register_tracked_transfer(&state);
-                                    break conn;
-                                }
-                                Err(TransferError::Fenced { .. }) => {
-                                    return Err(if handoff_stop.is_cancelled() {
-                                        weft_ingest::Error::HandedOff
-                                    } else {
-                                        weft_ingest::Error::Fenced
-                                    });
-                                }
-                                Err(_) => {
-                                    if let Some(err) = check_terminal_read_manifest(
-                                        &manifest_path,
-                                        req.max_file_bytes,
-                                    ) {
-                                        self.remove_tracked_transfer(&transfer_id);
-                                        self.release_job_route_ref(&req.job_key, &transfer_id)
-                                            .await;
-                                        return Err(err);
-                                    }
-                                    if Instant::now() >= startup_deadline {
-                                        let _ = self.abort_transfer(&transfer_id).await;
-                                        return Err(weft_ingest::Error::Provider(
-                                            weft_plugin_host::Error::Rpc(Arc::new(
-                                                ConnectError::unavailable(
-                                                    "detached transfer worker closed before attach",
-                                                ),
-                                            )),
-                                        ));
-                                    }
-                                }
-                            },
+                let startup_deadline =
+                    Instant::now() + Duration::from_millis(spec.startup_timeout_ms);
+                let conn = loop {
+                    if cancel_stop.is_cancelled() {
+                        let _ = self.abort_transfer(&transfer_id).await;
+                        return Err(weft_ingest::Error::Cancelled);
+                    }
+                    if handoff_stop.is_cancelled() || self.process_stop.is_cancelled() {
+                        return Err(weft_ingest::Error::HandedOff);
+                    }
+                    match TransferClient::connect(&socket_path).await {
+                        Ok(mut conn) => match conn.attach(&self.instance_id, current_epoch).await {
+                            Ok(state) => {
+                                self.register_tracked_transfer(&state);
+                                break conn;
+                            }
+                            Err(TransferError::Fenced { .. }) => {
+                                return Err(if handoff_stop.is_cancelled() {
+                                    weft_ingest::Error::HandedOff
+                                } else {
+                                    weft_ingest::Error::Fenced
+                                });
+                            }
                             Err(_) => {
-                                if let Some(err) = check_terminal_read_manifest(
-                                    &manifest_path,
-                                    req.max_file_bytes,
-                                ) {
+                                if let Some(err) =
+                                    check_terminal_read_manifest(&manifest_path, req.max_file_bytes)
+                                {
                                     self.remove_tracked_transfer(&transfer_id);
-                                    self.release_job_route_ref(&req.job_key, &transfer_id)
-                                        .await;
+                                    self.release_job_route_ref(&req.job_key, &transfer_id).await;
                                     return Err(err);
                                 }
                                 if Instant::now() >= startup_deadline {
@@ -3342,26 +3328,46 @@ impl DetachedFileReader for RollingController {
                                     return Err(weft_ingest::Error::Provider(
                                         weft_plugin_host::Error::Rpc(Arc::new(
                                             ConnectError::unavailable(
-                                                "detached transfer worker failed to bind control socket",
+                                                "detached transfer worker closed before attach",
                                             ),
                                         )),
                                     ));
                                 }
                             }
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = cancel_stop.cancelled() => {
-                                let _ = self.abort_transfer(&transfer_id).await;
-                                return Err(weft_ingest::Error::Cancelled);
+                        },
+                        Err(_) => {
+                            if let Some(err) =
+                                check_terminal_read_manifest(&manifest_path, req.max_file_bytes)
+                            {
+                                self.remove_tracked_transfer(&transfer_id);
+                                self.release_job_route_ref(&req.job_key, &transfer_id).await;
+                                return Err(err);
                             }
-                            _ = handoff_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
-                            _ = self.process_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
-                            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                            if Instant::now() >= startup_deadline {
+                                let _ = self.abort_transfer(&transfer_id).await;
+                                return Err(weft_ingest::Error::Provider(
+                                    weft_plugin_host::Error::Rpc(Arc::new(
+                                        ConnectError::unavailable(
+                                            "detached transfer worker failed to bind control socket",
+                                        ),
+                                    )),
+                                ));
+                            }
                         }
-                    };
-                    (transfer_id, socket_path, manifest_path, conn)
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel_stop.cancelled() => {
+                            let _ = self.abort_transfer(&transfer_id).await;
+                            return Err(weft_ingest::Error::Cancelled);
+                        }
+                        _ = handoff_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
+                        _ = self.process_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
                 };
+                (transfer_id, socket_path, manifest_path, conn)
+            };
 
             // Step 3: Poll worker progress cleanly, forwarding live bytes to `on_bytes`
             // and honoring `cancel_stop` (BEFORE `handoff_stop`) vs `handoff_stop`.
@@ -3408,13 +3414,11 @@ impl DetachedFileReader for RollingController {
                                 continue;
                             }
                             Err(_) => {
-                                if let Some(err) = check_terminal_read_manifest(
-                                    &manifest_path,
-                                    req.max_file_bytes,
-                                ) {
+                                if let Some(err) =
+                                    check_terminal_read_manifest(&manifest_path, req.max_file_bytes)
+                                {
                                     self.remove_tracked_transfer(&transfer_id);
-                                    self.release_job_route_ref(&req.job_key, &transfer_id)
-                                        .await;
+                                    self.release_job_route_ref(&req.job_key, &transfer_id).await;
                                     return Err(err);
                                 }
                                 self.abort_transfer(&transfer_id).await?;
@@ -3657,11 +3661,9 @@ impl DetachedFileReader for RollingController {
                     }
                 }
 
-                let lock_free = stage_lock
-                    .as_deref()
-                    .is_none_or(is_stage_lock_free);
-                let socket_gone = !socket_path.exists()
-                    || TransferClient::connect(&socket_path).await.is_err();
+                let lock_free = stage_lock.as_deref().is_none_or(is_stage_lock_free);
+                let socket_gone =
+                    !socket_path.exists() || TransferClient::connect(&socket_path).await.is_err();
                 let manifest_settled = match read_manifest_state(&manifest_path) {
                     None => true,
                     Some(st) => {
@@ -3706,7 +3708,11 @@ impl DetachedFileReader for RollingController {
         })
     }
 
-    fn active_transfer_id(&self, job_key: &JobKey, target_key: &str) -> BoxFuture<'_, Option<String>> {
+    fn active_transfer_id(
+        &self,
+        job_key: &JobKey,
+        target_key: &str,
+    ) -> BoxFuture<'_, Option<String>> {
         let job_key = job_key.clone();
         let target_key = target_key.to_owned();
         Box::pin(async move {
@@ -4312,7 +4318,7 @@ mod tests {
 
     #[test]
     fn resolve_release_transfer_endpoint_decodes_trove_management_tuple_index_and_verifies_identity()
-    {
+     {
         use sha2::{Digest as _, Sha256};
 
         let dir = tempfile::tempdir().unwrap();
@@ -4332,7 +4338,11 @@ mod tests {
         let plugins_manifest = serde_json::json!({
             "plugins": []
         });
-        fs::write(&plugins_file, serde_json::to_vec(&plugins_manifest).unwrap()).unwrap();
+        fs::write(
+            &plugins_file,
+            serde_json::to_vec(&plugins_manifest).unwrap(),
+        )
+        .unwrap();
         fs::set_permissions(&plugins_file, fs::Permissions::from_mode(0o600)).unwrap();
 
         let release_manifest = serde_json::json!({
@@ -4347,7 +4357,11 @@ mod tests {
             ]
         });
         let release_file = release_dir.join("plugins.json");
-        fs::write(&release_file, serde_json::to_vec(&release_manifest).unwrap()).unwrap();
+        fs::write(
+            &release_file,
+            serde_json::to_vec(&release_manifest).unwrap(),
+        )
+        .unwrap();
         fs::set_permissions(&release_file, fs::Permissions::from_mode(0o400)).unwrap();
         fs::set_permissions(&release_dir, fs::Permissions::from_mode(0o500)).unwrap();
 
@@ -4374,7 +4388,9 @@ mod tests {
             "trove.fixture.runtime",
             "artifact-v2",
         )
-        .expect("runtime-activated release persisted in trove-management tuple format must resolve");
+        .expect(
+            "runtime-activated release persisted in trove-management tuple format must resolve",
+        );
         assert_eq!(resolved.0, "trove.fixture.runtime");
         assert_eq!(resolved.1, "artifact-v2");
         assert!(matches!(
@@ -4421,7 +4437,10 @@ mod tests {
     fn reader_gate_admits_activating_epoch_before_active_role_and_blocks_closed() {
         assert_eq!(ReaderGate::Closed.admitted_epoch(), None);
         assert_eq!(ReaderGate::Activating { epoch: 0 }.admitted_epoch(), None);
-        assert_eq!(ReaderGate::Activating { epoch: 7 }.admitted_epoch(), Some(7));
+        assert_eq!(
+            ReaderGate::Activating { epoch: 7 }.admitted_epoch(),
+            Some(7)
+        );
         assert_eq!(ReaderGate::Active { epoch: 7 }.admitted_epoch(), Some(7));
     }
 

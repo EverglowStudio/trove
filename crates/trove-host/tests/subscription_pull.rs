@@ -892,16 +892,24 @@ async fn shared_cas_subscription_pull_receiver_rejects_unauthorized_other_worksp
         .item_mark_local_ready(space_b.clone(), created_b["b"].clone())
         .await
         .unwrap();
-    assert!(!nas_owner
-        .item_has_ready_file_hash(space_a.clone(), secret_manifest.hash.clone())
-        .await
-        .unwrap());
+    assert!(
+        !nas_owner
+            .item_has_ready_file_hash(space_a.clone(), secret_manifest.hash.clone())
+            .await
+            .unwrap()
+    );
 
     // Register provider on NAS and enable direct route so scheduler emits a delegated assignment.
     let authorized_path = path.join("authorized.bin");
     std::fs::write(&authorized_path, b"legit-payload").unwrap();
-    let (plugin_stop, plugin_task) =
-        register(&manager, path.join("nas-plugin.sock"), &authorized_path, false, None).await;
+    let (plugin_stop, plugin_task) = register(
+        &manager,
+        path.join("nas-plugin.sock"),
+        &authorized_path,
+        false,
+        None,
+    )
+    .await;
     manager
         .enable_route(trove_management::api::RouteEnable {
             node_id: "direct".into(),
@@ -1012,13 +1020,17 @@ async fn shared_cas_subscription_pull_receiver_rejects_unauthorized_other_worksp
     )
     .unwrap();
     let assignment = claim(&pull).await;
-    assert!(matches!(pull.next(&assignment.proof).await.unwrap(), PullWork::Root));
+    assert!(matches!(
+        pull.next(&assignment.proof).await.unwrap(),
+        PullWork::Root
+    ));
     let root_target = source(&entry("shared-cas-attack", 0));
     pull.record(&assignment.proof, &PullUpdate::Root(root_target.clone()))
         .await
         .unwrap();
-    let PullWork::Directory { target: dir_target, .. } =
-        pull.next(&assignment.proof).await.unwrap()
+    let PullWork::Directory {
+        target: dir_target, ..
+    } = pull.next(&assignment.proof).await.unwrap()
     else {
         panic!("expected root directory work");
     };
@@ -1079,10 +1091,12 @@ async fn shared_cas_subscription_pull_receiver_rejects_unauthorized_other_worksp
             .is_none(),
         "forged shared-CAS delivery must not publish any item"
     );
-    assert!(!nas_owner
-        .item_has_ready_file_hash(space_a, secret_manifest.hash.clone())
-        .await
-        .unwrap());
+    assert!(
+        !nas_owner
+            .item_has_ready_file_hash(space_a, secret_manifest.hash.clone())
+            .await
+            .unwrap()
+    );
 
     let client_a = Client::peer(&file_url_a, &cert_pem, NAS_TOKEN_A).unwrap();
     let (ta, ca) = client_a.connection().unwrap();

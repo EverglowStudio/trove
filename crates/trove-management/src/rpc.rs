@@ -83,13 +83,9 @@ impl Rpc {
             (Some(bound), Some(req)) if !bound.is_empty() && req == bound => {
                 Ok(Some(bound.to_owned()))
             }
-            (Some(_), Some(_)) => Err(ConnectError::permission_denied(
-                "workspace scope mismatch",
-            )),
+            (Some(_), Some(_)) => Err(ConnectError::permission_denied("workspace scope mismatch")),
             (Some(bound), None) if !bound.is_empty() => Ok(Some(bound.to_owned())),
-            (Some(_), None) => Err(ConnectError::permission_denied(
-                "workspace scope required",
-            )),
+            (Some(_), None) => Err(ConnectError::permission_denied("workspace scope required")),
             (None, Some(req)) => Ok(Some(req.to_owned())),
             (None, None) => Ok(None),
         }
@@ -98,17 +94,13 @@ impl Rpc {
     fn require_workspace(&self, workspace: &str) -> std::result::Result<(), ConnectError> {
         if let Some(bound) = self.bound_workspace() {
             if bound.is_empty() {
-                return Err(ConnectError::permission_denied(
-                    "workspace scope required",
-                ));
+                return Err(ConnectError::permission_denied("workspace scope required"));
             }
             if workspace.is_empty() {
                 return Err(ConnectError::invalid_argument("workspace_id required"));
             }
             if workspace != bound {
-                return Err(ConnectError::permission_denied(
-                    "workspace scope mismatch",
-                ));
+                return Err(ConnectError::permission_denied("workspace scope mismatch"));
             }
         }
         Ok(())
@@ -121,18 +113,14 @@ impl Rpc {
         if let (Some(workspace), Some(trash)) = (&self.workspace_scope, &self.trash_scope)
             && trash.workspace_id() != workspace
         {
-            return Err(ConnectError::permission_denied(
-                "workspace scope mismatch",
-            ));
+            return Err(ConnectError::permission_denied("workspace scope mismatch"));
         }
         if let Some(scope) = &self.trash_scope {
             return Ok(Some(scope.clone()));
         }
         if let Some(workspace) = &self.workspace_scope {
             if workspace.is_empty() {
-                return Err(ConnectError::permission_denied(
-                    "workspace scope required",
-                ));
+                return Err(ConnectError::permission_denied("workspace scope required"));
             }
             return TrashScope::library_owner(workspace)
                 .map(Some)
@@ -159,7 +147,9 @@ impl Rpc {
         {
             return Ok(());
         }
-        Err(ConnectError::permission_denied("library authority required"))
+        Err(ConnectError::permission_denied(
+            "library authority required",
+        ))
     }
 
     fn trash_scope(

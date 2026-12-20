@@ -23,9 +23,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-fn deserialize_opt_ui_error_or_string<'de, D>(
-    deserializer: D,
-) -> Result<Option<UiError>, D::Error>
+fn deserialize_opt_ui_error_or_string<'de, D>(deserializer: D) -> Result<Option<UiError>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -123,7 +121,10 @@ fn same_work_member(a: &MediaOpenTarget, b: &MediaOpenTarget) -> bool {
 fn dedup_work_members(members: Vec<MediaOpenTarget>) -> Vec<MediaOpenTarget> {
     let mut out: Vec<MediaOpenTarget> = Vec::with_capacity(members.len());
     for member in members {
-        if !out.iter().any(|existing| same_work_member(existing, &member)) {
+        if !out
+            .iter()
+            .any(|existing| same_work_member(existing, &member))
+        {
             out.push(member);
         }
     }
@@ -177,9 +178,11 @@ impl MediaSequence {
         match self {
             Self::Empty => None,
             Self::Works { groups } => groups.get(group_idx)?.members.get(member_idx),
-            Self::SimilarClusters { clusters } => {
-                clusters.get(group_idx)?.members.get(member_idx).map(|m| &m.target)
-            }
+            Self::SimilarClusters { clusters } => clusters
+                .get(group_idx)?
+                .members
+                .get(member_idx)
+                .map(|m| &m.target),
             Self::Flat { items } => (group_idx == 0).then(|| items.get(member_idx)).flatten(),
         }
     }
@@ -236,7 +239,12 @@ impl MediaSequence {
             };
         }
         match (self, incoming) {
-            (Self::Works { groups }, Self::Works { groups: incoming_groups }) => match direction {
+            (
+                Self::Works { groups },
+                Self::Works {
+                    groups: incoming_groups,
+                },
+            ) => match direction {
                 SequenceContinuationDirection::Next => {
                     let mut added = 0usize;
                     for mut group in incoming_groups {
@@ -283,13 +291,8 @@ impl MediaSequence {
                         {
                             let mut new_members = Vec::new();
                             for member in group.members.drain(..) {
-                                if !first
-                                    .members
-                                    .iter()
-                                    .any(|m| same_work_member(m, &member))
-                                    && !new_members
-                                        .iter()
-                                        .any(|m| same_work_member(m, &member))
+                                if !first.members.iter().any(|m| same_work_member(m, &member))
+                                    && !new_members.iter().any(|m| same_work_member(m, &member))
                                 {
                                     new_members.push(member);
                                 }
@@ -310,9 +313,7 @@ impl MediaSequence {
                                     .members
                                     .iter()
                                     .any(|m| same_work_member(m, &member))
-                                    && !new_members
-                                        .iter()
-                                        .any(|m| same_work_member(m, &member))
+                                    && !new_members.iter().any(|m| same_work_member(m, &member))
                                 {
                                     new_members.push(member);
                                 }
@@ -387,8 +388,9 @@ impl MediaSequence {
                             clusters.push(cluster);
                         } else {
                             // Cluster already exists elsewhere; merge any missing members in place.
-                            if let Some(existing) =
-                                clusters.iter_mut().find(|c| c.cluster_id == cluster.cluster_id)
+                            if let Some(existing) = clusters
+                                .iter_mut()
+                                .find(|c| c.cluster_id == cluster.cluster_id)
                             {
                                 for member in cluster.members.drain(..) {
                                     if !existing
@@ -438,9 +440,9 @@ impl MediaSequence {
                                 added += delta;
                             }
                         } else if !clusters.iter().any(|c| c.cluster_id == cluster.cluster_id)
-                            && !prepend_clusters
-                                .iter()
-                                .any(|c: &SimilarClusterMediaGroup| c.cluster_id == cluster.cluster_id)
+                            && !prepend_clusters.iter().any(|c: &SimilarClusterMediaGroup| {
+                                c.cluster_id == cluster.cluster_id
+                            })
                         {
                             added += cluster.members.len();
                             prepend_clusters.push(cluster);
@@ -458,7 +460,12 @@ impl MediaSequence {
                     }
                 }
             },
-            (Self::Flat { items }, Self::Flat { items: incoming_items }) => {
+            (
+                Self::Flat { items },
+                Self::Flat {
+                    items: incoming_items,
+                },
+            ) => {
                 let fresh: Vec<MediaOpenTarget> = incoming_items
                     .into_iter()
                     .filter(|cand| !items.iter().any(|existing| existing.same_identity(cand)))
@@ -1259,8 +1266,8 @@ impl MediaStageSession {
         if is_first_open || pending_restore.is_some() {
             self.playback_intent = PlaybackIntent::Paused;
         }
-        let auto_play = self.playback_intent == PlaybackIntent::Playing
-            && target.media_kind.supports_audio();
+        let auto_play =
+            self.playback_intent == PlaybackIntent::Playing && target.media_kind.supports_audio();
         self.playback_state = if auto_play {
             PlaybackState::Playing
         } else {
@@ -1300,8 +1307,12 @@ impl MediaStageSession {
         cx: &mut Context<MediaStageWork, MediaStageFact>,
     ) {
         let (has_page, cursor) = match direction {
-            SequenceContinuationDirection::Next => (self.has_next_page, self.next_page_cursor.clone()),
-            SequenceContinuationDirection::Prev => (self.has_prev_page, self.prev_page_cursor.clone()),
+            SequenceContinuationDirection::Next => {
+                (self.has_next_page, self.next_page_cursor.clone())
+            }
+            SequenceContinuationDirection::Prev => {
+                (self.has_prev_page, self.prev_page_cursor.clone())
+            }
         };
         if has_page && let Some(source) = self.sequence_source.clone() {
             if let Some(pending) = self.pending_boundary_request
@@ -1552,7 +1563,10 @@ impl Feature for MediaStageSession {
                     }
                     self.close_slot = None;
                     match (&self.close_phase, reply) {
-                        (MediaStageClosePhase::DrainingReads, MediaStageReply::ReadsDrained { error }) => {
+                        (
+                            MediaStageClosePhase::DrainingReads,
+                            MediaStageReply::ReadsDrained { error },
+                        ) => {
                             if let Some(err) = error {
                                 self.pending_close_report.read_errors.push(err.clone());
                             }
@@ -1565,7 +1579,10 @@ impl Feature for MediaStageSession {
                                 },
                             );
                         }
-                        (MediaStageClosePhase::StoppingAudio, MediaStageReply::AudioStopped { error }) => {
+                        (
+                            MediaStageClosePhase::StoppingAudio,
+                            MediaStageReply::AudioStopped { error },
+                        ) => {
                             if let Some(err) = error {
                                 self.pending_close_report.backend_errors.push(err.clone());
                             }
@@ -2374,32 +2391,40 @@ mod test_store_tests {
             *e.view = e.state.view();
         });
 
-        let stop_id = s.receive(drain_id, MediaStageReply::ReadsDrained { error: None }, |e| {
-            e.state.close_slot = None;
-            e.state.close_phase = MediaStageClosePhase::StoppingAudio;
-            let id = e.run_latest(
-                |st| &mut st.close_slot,
-                MediaStageWork::StopAudio {
-                    pane_id: "media-ts".into(),
-                    media_generation: None,
-                },
-            );
-            *e.view = e.state.view();
-            id
-        });
+        let stop_id = s.receive(
+            drain_id,
+            MediaStageReply::ReadsDrained { error: None },
+            |e| {
+                e.state.close_slot = None;
+                e.state.close_phase = MediaStageClosePhase::StoppingAudio;
+                let id = e.run_latest(
+                    |st| &mut st.close_slot,
+                    MediaStageWork::StopAudio {
+                        pane_id: "media-ts".into(),
+                        media_generation: None,
+                    },
+                );
+                *e.view = e.state.view();
+                id
+            },
+        );
 
-        let surf_id = s.receive(stop_id, MediaStageReply::AudioStopped { error: None }, |e| {
-            e.state.close_slot = None;
-            e.state.close_phase = MediaStageClosePhase::ReleasingSurfaces;
-            let id = e.run_latest(
-                |st| &mut st.close_slot,
-                MediaStageWork::ReleaseSurfaces {
-                    pane_id: "media-ts".into(),
-                },
-            );
-            *e.view = e.state.view();
-            id
-        });
+        let surf_id = s.receive(
+            stop_id,
+            MediaStageReply::AudioStopped { error: None },
+            |e| {
+                e.state.close_slot = None;
+                e.state.close_phase = MediaStageClosePhase::ReleasingSurfaces;
+                let id = e.run_latest(
+                    |st| &mut st.close_slot,
+                    MediaStageWork::ReleaseSurfaces {
+                        pane_id: "media-ts".into(),
+                    },
+                );
+                *e.view = e.state.view();
+                id
+            },
+        );
 
         let ack_id = s.receive(
             surf_id,
@@ -2425,17 +2450,18 @@ mod test_store_tests {
                 error: None,
             },
             |e| {
-            e.state.close_slot = None;
-            e.state.close_phase = MediaStageClosePhase::AwaitingRustClose;
-            let id = e.run_latest(
-                |st| &mut st.close_slot,
-                MediaStageWork::CloseRustReader {
-                    pane_id: "media-ts".into(),
-                },
-            );
-            *e.view = e.state.view();
-            id
-        });
+                e.state.close_slot = None;
+                e.state.close_phase = MediaStageClosePhase::AwaitingRustClose;
+                let id = e.run_latest(
+                    |st| &mut st.close_slot,
+                    MediaStageWork::CloseRustReader {
+                        pane_id: "media-ts".into(),
+                    },
+                );
+                *e.view = e.state.view();
+                id
+            },
+        );
 
         s.receive(
             rust_id,

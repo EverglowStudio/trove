@@ -604,7 +604,9 @@ async fn pause_and_resume_subscription_run_by_original_command_id_preserves_prog
             .into_owned()
             .runs
             .into_iter()
-            .find(|r| r.command_id == command && r.state == "completed" && r.finished_at_ms.is_some())
+            .find(|r| {
+                r.command_id == command && r.state == "completed" && r.finished_at_ms.is_some()
+            })
     })
     .await;
     assert_eq!(completed.published, 2);
@@ -841,19 +843,12 @@ async fn pause_backfill_advance_ordinary_head_then_resume_backfill_settles_clean
             })
     })
     .await;
-    assert_eq!(
-        completed_bf.window_id.as_deref(),
-        Some(window_id.as_str())
-    );
+    assert_eq!(completed_bf.window_id.as_deref(), Some(window_id.as_str()));
     assert_eq!(completed_bf.committed_checkpoint, b"head-2");
 
     // Verify `active_command_id` is released (NOT wedged!), the backfill window is completed,
     // and the ordinary subscription head checkpoint remained `b"head-2"`.
-    let final_sub = client
-        .get_subscription(key)
-        .await
-        .unwrap()
-        .into_owned();
+    let final_sub = client.get_subscription(key).await.unwrap().into_owned();
     assert!(final_sub.runtime.active_command_id.is_none());
     assert_eq!(final_sub.runtime.checkpoint, b"head-2");
     assert!(

@@ -5,12 +5,10 @@
 
 use super::{
     CompiledQuery, MountPresetKind, ProviderViewSpec, VIEW_DEFINITION_PROPERTY,
-    VIEW_ENABLED_PROPERTY, VIEW_TYPE, ViewDefinition, ViewLookupRequest, ViewPageRequest,
-    ViewPlan, ViewRecord, ViewSource, ViewSpec, ViewTarget, Views, codec, presets,
+    VIEW_ENABLED_PROPERTY, VIEW_TYPE, ViewDefinition, ViewLookupRequest, ViewPageRequest, ViewPlan,
+    ViewRecord, ViewSource, ViewSpec, ViewTarget, Views, codec, presets,
 };
-use crate::library::{
-    ItemContentKind, ItemMutation, ItemProperties, ItemRef, Library,
-};
+use crate::library::{ItemContentKind, ItemMutation, ItemProperties, ItemRef, Library};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -75,7 +73,9 @@ impl LegacyViewEntry {
         let enabled = properties
             .remove(enabled_key)
             .and_then(|v| v.as_bool())
-            .ok_or_else(|| ConnectError::invalid_argument("missing or invalid legacy enabled flag"))?;
+            .ok_or_else(|| {
+                ConnectError::invalid_argument("missing or invalid legacy enabled flag")
+            })?;
         Ok(Self {
             item_id: item_id.into(),
             title: title.into(),
@@ -113,21 +113,10 @@ pub struct WorkspaceRecoveryRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LegacyProgramKind {
-    PresetNative {
-        version: u32,
-        provider_count: usize,
-    },
-    PresetDateType {
-        version: u32,
-        provider_count: usize,
-    },
-    Inline {
-        view_id: String,
-        version: u32,
-    },
-    Unsupported {
-        reason: String,
-    },
+    PresetNative { version: u32, provider_count: usize },
+    PresetDateType { version: u32, provider_count: usize },
+    Inline { view_id: String, version: u32 },
+    Unsupported { reason: String },
 }
 
 /// One redacted row in a `MigrationInventory`.
@@ -410,7 +399,9 @@ pub fn plan_migration(snapshot: &LegacyViewSnapshot) -> Result<MigrationPlan, Co
                 "migration blocked: privilege escalation on read-only view {redacted}"
             )));
         }
-        if entry.extra_properties.contains_key(VIEW_DEFINITION_PROPERTY)
+        if entry
+            .extra_properties
+            .contains_key(VIEW_DEFINITION_PROPERTY)
             || entry.extra_properties.contains_key(VIEW_ENABLED_PROPERTY)
         {
             return Err(ConnectError::invalid_argument(format!(
@@ -632,8 +623,11 @@ pub async fn execute_migration_with_fault(
         });
     }
 
-    let mut stage1_attempt: Option<(u32, crate::library::ItemMutationResult, BTreeMap<String, String>)> =
-        None;
+    let mut stage1_attempt: Option<(
+        u32,
+        crate::library::ItemMutationResult,
+        BTreeMap<String, String>,
+    )> = None;
     for attempt in 0..MAX_MIGRATION_RECOVERY_ATTEMPTS {
         let stage1_cmd = stage_command_id("s1", &plan.snapshot_digest, attempt);
         let stage1_result = target
@@ -820,7 +814,10 @@ pub async fn reconcile_migration(
 
     for planned in &plan.entries {
         let Some(target_id) = receipt.id_map.get(&planned.legacy_id) else {
-            mismatches.push(format!("missing target mapping for {}", planned.redacted_id));
+            mismatches.push(format!(
+                "missing target mapping for {}",
+                planned.redacted_id
+            ));
             continue;
         };
         let raw_item = match target.get(target_id.clone()).await {
@@ -855,10 +852,7 @@ pub async fn reconcile_migration(
             }
         };
         if decoded.enabled != planned.enabled {
-            mismatches.push(format!(
-                "enabled flag mismatch for {}",
-                planned.redacted_id
-            ));
+            mismatches.push(format!("enabled flag mismatch for {}", planned.redacted_id));
         }
         let expected_digest = planned.spec.mount_plan_digest()?;
         let actual_digest = decoded.spec.mount_plan_digest()?;
@@ -959,9 +953,7 @@ pub async fn verify_mount_equivalence_with_limit(
     max_entries: Option<usize>,
 ) -> Result<MountEquivalenceReport, ConnectError> {
     let target_store = target_lib.view_store();
-    let target_plan = target_store
-        .open_mount(migrated_view_id.to_owned())
-        .await?;
+    let target_plan = target_store.open_mount(migrated_view_id.to_owned()).await?;
 
     let ref_root = resolve_subroot_for_plan(reference_lib, reference_plan, subroot).await?;
     let target_root = target_store.resolve_subroot(&target_plan, subroot).await?;
@@ -991,7 +983,10 @@ pub async fn verify_mount_equivalence_with_limit(
     }
     for path in target_entries.keys() {
         if !ref_entries.contains_key(path) {
-            mismatches.push(format!("unexpected extra path in target: {}", redact_id(path)));
+            mismatches.push(format!(
+                "unexpected extra path in target: {}",
+                redact_id(path)
+            ));
         }
     }
 
@@ -1059,12 +1054,15 @@ async fn rollback_staged_items(
         })
         .collect();
     let rollback_cmd = format!("trove:view:migrate:v1:rollback:{}", uuid::Uuid::now_v7());
-    target.apply(rollback_cmd, None, rollback).await.map_err(|err| {
-        ConnectError::internal(format!(
-            "migration staging rollback failed: {}",
-            err.message.unwrap_or_else(|| format!("{:?}", err.code))
-        ))
-    })?;
+    target
+        .apply(rollback_cmd, None, rollback)
+        .await
+        .map_err(|err| {
+            ConnectError::internal(format!(
+                "migration staging rollback failed: {}",
+                err.message.unwrap_or_else(|| format!("{:?}", err.code))
+            ))
+        })?;
     Ok(())
 }
 

@@ -1025,10 +1025,7 @@ pub(super) async fn load_all_five_views(library: &Library) -> Result<FiveViewPla
         ViewPlan::from_compiled(def, matching, &read_state)?
     };
 
-    let rated = if let Some(mount) = by_id
-        .get(RATED_VIEW_ID)
-        .and_then(|v| v.spec.mount.as_ref())
-    {
+    let rated = if let Some(mount) = by_id.get(RATED_VIEW_ID).and_then(|v| v.spec.mount.as_ref()) {
         ViewPlan::from_compiled(
             mount.definition.clone(),
             mount.matching.clone(),

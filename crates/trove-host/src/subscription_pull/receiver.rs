@@ -131,8 +131,7 @@ impl Receiver {
             .owner
             .item_has_ready_file_hash(dest_space, expected.hash.clone())
             .await?;
-        let remote =
-            fixed_file_remote(self.mac.clone(), expected.clone()).map_err(file_error)?;
+        let remote = fixed_file_remote(self.mac.clone(), expected.clone()).map_err(file_error)?;
         // Never trust a local shared-CAS hit from another workspace: when the
         // destination workspace does not already hold an authorized Ready File
         // Item for this hash, require live peer identity and remote

@@ -89,7 +89,8 @@ impl EditorPermissions {
         can_publish_mounts: bool,
     ) -> Self {
         let has_management = caps.local_management || caps.remote_management;
-        let mut granted: BTreeSet<String> = ["library.read"].into_iter().map(str::to_owned).collect();
+        let mut granted: BTreeSet<String> =
+            ["library.read"].into_iter().map(str::to_owned).collect();
         if can_write_views {
             granted.insert("library.write".into());
             granted.insert("view.write".into());
@@ -413,8 +414,8 @@ impl PendingSaveAsLedger {
     }
 
     pub fn from_json(json: &str) -> Result<Self, UiError> {
-        let entries: Vec<PendingSaveAsLedgerEntry> = serde_json::from_str(json)
-            .map_err(|err| UiError::invalid_argument(err.to_string()))?;
+        let entries: Vec<PendingSaveAsLedgerEntry> =
+            serde_json::from_str(json).map_err(|err| UiError::invalid_argument(err.to_string()))?;
         let mut map = BTreeMap::new();
         for entry in entries {
             map.insert(entry.key, entry.command);
@@ -845,7 +846,12 @@ impl ViewEditorSession {
         let mut impact = SourceChangeImpact::default();
 
         if let Some(pred) = &self.draft.query.predicate {
-            collect_invalid_predicate_fields(source, pred, &fields, &mut impact.invalid_predicate_fields);
+            collect_invalid_predicate_fields(
+                source,
+                pred,
+                &fields,
+                &mut impact.invalid_predicate_fields,
+            );
         }
         for group in &self.draft.query.groups {
             if !fields
@@ -980,8 +986,9 @@ impl ViewEditorSession {
         if (draft_published || orig_published)
             && (!self.permissions.can_publish_mounts || self.read_only_ceiling)
         {
-            self.validation_errors
-                .push("permission denied: cannot publish or modify published directory mounts".into());
+            self.validation_errors.push(
+                "permission denied: cannot publish or modify published directory mounts".into(),
+            );
         }
     }
 
@@ -1018,7 +1025,9 @@ impl ViewEditorSession {
         let Ok(draft_digest) = self.draft.mount_plan_digest() else {
             return false;
         };
-        self.preview.as_ref().is_some_and(|p| p.mount_diff.is_some())
+        self.preview
+            .as_ref()
+            .is_some_and(|p| p.mount_diff.is_some())
             && self.last_successful_preview.as_ref().is_some_and(|proof| {
                 proof.proposed_digest == draft_digest && proof.base_version == self.expected_version
             })
@@ -1251,7 +1260,9 @@ fn strip_invalid_predicates(
                 .collect();
             (!kept.is_empty()).then(|| AppPredicate::any(kept))
         }
-        AppPredicate::Not(n) => strip_invalid_predicates(source, *n.not, fields).map(AppPredicate::negate),
+        AppPredicate::Not(n) => {
+            strip_invalid_predicates(source, *n.not, fields).map(AppPredicate::negate)
+        }
         AppPredicate::TimeRange(r) => fields
             .get(source, &r.time_range.field)
             .is_some_and(|d| d.capabilities.filter)
@@ -1283,7 +1294,10 @@ impl Feature for ViewEditorSession {
             validation_errors: self.validation_errors.clone(),
             source_change_impact: self.source_change_impact.clone(),
             invalidated_order_indices: self.invalidated_order_indices.clone(),
-            order_targets: describe_order_targets(&self.draft.query.groups, &self.draft.query.orders),
+            order_targets: describe_order_targets(
+                &self.draft.query.groups,
+                &self.draft.query.orders,
+            ),
             mount_plan_changed: self.mount_plan_changed,
             mount_confirmation_required: self.mount_confirmation_required(),
             mount_changes_confirmed: self.has_valid_mount_confirmation(),
@@ -1365,9 +1379,10 @@ impl Feature for ViewEditorSession {
                         self.draft.query.predicate =
                             strip_invalid_predicates(source, pred, &fields);
                     }
-                    self.draft.query.groups.retain(|g| {
-                        fields.get(source, g).is_some_and(|d| d.capabilities.group)
-                    });
+                    self.draft
+                        .query
+                        .groups
+                        .retain(|g| fields.get(source, g).is_some_and(|d| d.capabilities.group));
                     let groups_snapshot = self.draft.query.groups.clone();
                     self.draft.query.orders.retain(|order| {
                         groups_snapshot.starts_with(&order.scope)
@@ -1774,10 +1789,7 @@ impl Feature for ViewEditorSession {
                         return;
                     }
                     self.preview_slot = None;
-                    let in_flight = self
-                        .in_flight_preview
-                        .take()
-                        .filter(|p| p.task_id == *id);
+                    let in_flight = self.in_flight_preview.take().filter(|p| p.task_id == *id);
                     let (fallback_digest, base_version) = match in_flight {
                         Some(p) => (p.proposed_mount_digest, p.base_version),
                         None => (

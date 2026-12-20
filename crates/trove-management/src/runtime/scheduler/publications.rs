@@ -161,9 +161,7 @@ impl Publications {
     }
 
     #[cfg(test)]
-    pub(in crate::runtime) fn drain_attempts_counter(
-        &self,
-    ) -> Arc<std::sync::atomic::AtomicUsize> {
+    pub(in crate::runtime) fn drain_attempts_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         self.drain_attempts.clone()
     }
 

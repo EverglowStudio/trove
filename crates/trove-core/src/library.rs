@@ -17,8 +17,8 @@ use weft_core::{
 
 pub use weft_core::items::{
     Item, ItemAppliedChange, ItemBatchReceipt, ItemChangePage, ItemChangeSummary,
-    ItemChildrenAnchor, ItemCommandIntent, ItemContentKind, ItemEdge, ItemEdgePredicate,
-    ItemEntry, ItemFile, ItemFilter, ItemIntentResult, ItemList, ItemMutation, ItemMutationResult,
+    ItemChildrenAnchor, ItemCommandIntent, ItemContentKind, ItemEdge, ItemEdgePredicate, ItemEntry,
+    ItemFile, ItemFilter, ItemIntentResult, ItemList, ItemMutation, ItemMutationResult,
     ItemOrderTarget, ItemPredicate, ItemProperties, ItemPropertyEntry, ItemPropertyFilter,
     ItemPropertyOperator, ItemPropertyOwner, ItemPropertyReadValue, ItemPropertyState, ItemQuery,
     ItemQueryDepth, ItemQueryOrder, ItemQueryPage, ItemQueryPageRequest, ItemQueryScope,
@@ -324,9 +324,9 @@ impl Library {
                             )
                             .await
                             .map_err(|err| match err {
-                                weft_core::items::ItemError::StaleVersion => {
-                                    ConnectError::aborted("library version changed while reading change summary")
-                                }
+                                weft_core::items::ItemError::StaleVersion => ConnectError::aborted(
+                                    "library version changed while reading change summary",
+                                ),
                                 _ => ConnectError::internal("failed to read item change summary"),
                             })?;
                         let Some(page) = page else {

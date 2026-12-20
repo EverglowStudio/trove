@@ -1484,7 +1484,10 @@ mod tests {
             panic!("expected migrate-dry-run subcommand");
         };
         assert_eq!(dry.snapshot, PathBuf::from("/tmp/legacy.json"));
-        assert_eq!(dry.platform_socket, Some(PathBuf::from("/tmp/platform.sock")));
+        assert_eq!(
+            dry.platform_socket,
+            Some(PathBuf::from("/tmp/platform.sock"))
+        );
         assert!(dry.library_root.is_none());
         assert_eq!(dry.workspace, "rehearsal-ws");
     }

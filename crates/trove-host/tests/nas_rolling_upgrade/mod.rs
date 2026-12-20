@@ -58,7 +58,10 @@ pub fn is_pid_alive(pid: u32) -> bool {
     let Ok(raw) = i32::try_from(pid) else {
         return false;
     };
-    !matches!(kill(Pid::from_raw(raw), None), Err(nix::errno::Errno::ESRCH))
+    !matches!(
+        kill(Pid::from_raw(raw), None),
+        Err(nix::errno::Errno::ESRCH)
+    )
 }
 
 pub fn write_private(path: &Path, bytes: &[u8], mode: u32) {
@@ -131,7 +134,10 @@ impl ManagedChild {
                     .read_line(&mut line)
                     .await
                     .unwrap_or_else(|e| panic!("{label} stdout read error: {e}"));
-                assert!(n > 0, "{label} exited before emitting expected JSON readiness line");
+                assert!(
+                    n > 0,
+                    "{label} exited before emitting expected JSON readiness line"
+                );
                 let trimmed = line.trim();
                 if trimmed.starts_with('{')
                     && let Ok(val) = serde_json::from_str::<Value>(trimmed)
@@ -629,7 +635,10 @@ impl IsolatedEnv {
             .env("ROLLING_HOST_STANDBY", if standby { "1" } else { "0" })
             .env("ROLLING_HOST_SLOTS_DIR", &self.slots_dir)
             .env("ROLLING_HOST_BUILD_DIGEST", build_digest)
-            .env("ROLLING_HOST_DRAIN_GRACE_SECS", drain_grace_secs.to_string())
+            .env(
+                "ROLLING_HOST_DRAIN_GRACE_SECS",
+                drain_grace_secs.to_string(),
+            )
             .env("TROVE_NAS_WORKER_BINARY", env!("CARGO_BIN_EXE_trove-nas"));
         if let Some(sup) = supervisor_socket {
             cmd.env("ROLLING_HOST_SUPERVISOR_SOCKET", sup);
@@ -1111,14 +1120,15 @@ fn make_textured_scene_luma(w: usize, h: usize, seed: usize) -> Vec<u8> {
     // every scene has high PDQ low-frequency DCT quality (~100) and orthogonal ~128-bit
     // Hamming distance from all other seeds, while horizontal flip matches dihedrally.
     let mut out = vec![0u8; w * h];
-    let s = (seed as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let s = (seed as u64)
+        .wrapping_add(1)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for y in 0..h {
         let by = (y / 24) as u64;
         for x in 0..w {
             let bx = (x / 32) as u64;
-            let mut z = s
-                ^ bx.wrapping_mul(0xbf58_476d_1ce4_e5b9)
-                ^ by.wrapping_mul(0x94d0_49bb_1331_11eb);
+            let mut z =
+                s ^ bx.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ by.wrapping_mul(0x94d0_49bb_1331_11eb);
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^= z >> 31;

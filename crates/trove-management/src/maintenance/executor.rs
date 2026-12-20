@@ -36,7 +36,10 @@ impl Execution {
 }
 
 impl Management {
-    pub(crate) fn spawn_maintenance(self: &Arc<Self>, stop: HostStop) -> crate::runtime::Completion<()> {
+    pub(crate) fn spawn_maintenance(
+        self: &Arc<Self>,
+        stop: HostStop,
+    ) -> crate::runtime::Completion<()> {
         let owner = Arc::downgrade(self);
         owned(
             async move {

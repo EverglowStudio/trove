@@ -134,7 +134,11 @@ fn sample_page(
     }
 }
 
-fn sample_media_target(file_id: &str, work_id: Option<&str>, kind: MediaItemKind) -> MediaOpenTarget {
+fn sample_media_target(
+    file_id: &str,
+    work_id: Option<&str>,
+    kind: MediaItemKind,
+) -> MediaOpenTarget {
     MediaOpenTarget {
         session_id: "sess-1".into(),
         query_generation: 1,
@@ -151,7 +155,12 @@ fn sample_media_target(file_id: &str, work_id: Option<&str>, kind: MediaItemKind
     }
 }
 
-fn sample_media_binding(row_id: &str, file_id: &str, title: &str, kind: MediaItemKind) -> MediaPaneBinding {
+fn sample_media_binding(
+    row_id: &str,
+    file_id: &str,
+    title: &str,
+    kind: MediaItemKind,
+) -> MediaPaneBinding {
     MediaPaneBinding {
         title: title.into(),
         row_id: row_id.into(),
@@ -715,8 +724,18 @@ fn view_session_dual_instance_isolation_and_targeted_rating() {
         removed_from_filter: false,
     });
     assert_eq!(upd_b.view.selection.as_deref(), Some("work-b"));
-    let row_a = upd_b.view.rows.iter().find(|r| r.row_id == "work-a").unwrap();
-    let row_b = upd_b.view.rows.iter().find(|r| r.row_id == "work-b").unwrap();
+    let row_a = upd_b
+        .view
+        .rows
+        .iter()
+        .find(|r| r.row_id == "work-a")
+        .unwrap();
+    let row_b = upd_b
+        .view
+        .rows
+        .iter()
+        .find(|r| r.row_id == "work-b")
+        .unwrap();
     assert!(row_a.fields.iter().any(|f| {
         f.key == "work.rating100" && f.value == FieldDisplayValue::Rating100 { value: 100 }
     }));
@@ -800,7 +819,9 @@ fn view_session_column_navigator_and_list_narrow_collapse() {
     let col1_task = match &open_a.step.effects[0] {
         Effect::Run {
             id,
-            work: ViewWork::LoadColumnPage { column_index: 1, .. },
+            work: ViewWork::LoadColumnPage {
+                column_index: 1, ..
+            },
         } => *id,
         other => panic!("expected LoadColumnPage col 1, got {other:?}"),
     };
@@ -1136,22 +1157,33 @@ fn inspector_run_latest_multi_work_disambiguation_and_orphan() {
 #[test]
 fn action_center_rating_stars_clear_historical_undo_and_reconcile() {
     assert_eq!(
-        WorkRatingInput::Stars { stars: 1 }.to_rating_patch().unwrap(),
+        WorkRatingInput::Stars { stars: 1 }
+            .to_rating_patch()
+            .unwrap(),
         RatingPatch::Set { value: 20 }
     );
     assert_eq!(
-        WorkRatingInput::Stars { stars: 4 }.to_rating_patch().unwrap(),
+        WorkRatingInput::Stars { stars: 4 }
+            .to_rating_patch()
+            .unwrap(),
         RatingPatch::Set { value: 80 }
     );
     assert_eq!(
-        WorkRatingInput::Stars { stars: 5 }.to_rating_patch().unwrap(),
+        WorkRatingInput::Stars { stars: 5 }
+            .to_rating_patch()
+            .unwrap(),
         RatingPatch::Set { value: 100 }
     );
     assert_eq!(
-        WorkRatingInput::Stars { stars: 0 }.to_rating_patch().unwrap(),
+        WorkRatingInput::Stars { stars: 0 }
+            .to_rating_patch()
+            .unwrap(),
         RatingPatch::Clear
     );
-    assert_eq!(WorkRatingInput::Clear.to_rating_patch().unwrap(), RatingPatch::Clear);
+    assert_eq!(
+        WorkRatingInput::Clear.to_rating_patch().unwrap(),
+        RatingPatch::Clear
+    );
     assert!(is_work_rated(Some(0)), "historical 0 MUST remain rated!");
     assert!(!is_work_rated(None), "missing rating100 is unrated");
     assert!(
@@ -1463,7 +1495,10 @@ fn workspace_layout_math_and_non_destructive_narrow_degradation() {
         LayoutChrome::default(),
     );
     let visible_rows = (l1024.panes["p-view"].content_frame.height / 36.0).floor() as usize;
-    assert!(visible_rows >= 14, "expected >= 14 rows, got {visible_rows}");
+    assert!(
+        visible_rows >= 14,
+        "expected >= 14 rows, got {visible_rows}"
+    );
 
     // Narrow degradation (< 660.0): temporary stacked subtree WITHOUT mutating tree.ratio!
     let l500 = compute_layout(
@@ -1742,8 +1777,14 @@ fn workspace_split_tab_lifecycle_leave_return_restart_and_sidebar() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(dc1.view.tabs[&split_id].pin_state, SidebarPinState::Unpinned);
-    assert_eq!(dc1.view.tabs[&split_id].title, "Recent Imports + Alpha Video");
+    assert_eq!(
+        dc1.view.tabs[&split_id].pin_state,
+        SidebarPinState::Unpinned
+    );
+    assert_eq!(
+        dc1.view.tabs[&split_id].title,
+        "Recent Imports + Alpha Video"
+    );
     assert!(dc1.step.effects.iter().any(|e| matches!(
         e,
         Effect::Run {
@@ -1955,10 +1996,13 @@ fn view_editor_isolated_draft_validation_mount_confirm_occ_and_save_as() {
         command_id: "cmd-save-1".into(),
     });
     assert!(save_blocked.step.effects.is_empty());
-    assert!(save_blocked.step.facts.iter().any(|f| matches!(
-        f,
-        ViewEditorFact::MountConfirmationRequired { .. }
-    )));
+    assert!(
+        save_blocked
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ViewEditorFact::MountConfirmationRequired { .. }))
+    );
 
     // Confirm mount changes -> Save now dispatches with expected_version = v5!
     let _ = store.send(ViewEditorIntent::ConfirmMountChanges {
@@ -1971,7 +2015,9 @@ fn view_editor_isolated_draft_validation_mount_confirm_occ_and_save_as() {
     let save_tid = match &save_go.step.effects[0] {
         Effect::Run {
             id,
-            work: ViewEditorWork::SaveView { expected_version, .. },
+            work: ViewEditorWork::SaveView {
+                expected_version, ..
+            },
         } => {
             assert_eq!(*expected_version, Some(ver(5)));
             *id
@@ -2004,7 +2050,9 @@ fn view_editor_isolated_draft_validation_mount_confirm_occ_and_save_as() {
     let retry_tid = match &retry.step.effects[0] {
         Effect::Run {
             id,
-            work: ViewEditorWork::SaveView { expected_version, .. },
+            work: ViewEditorWork::SaveView {
+                expected_version, ..
+            },
         } => {
             assert_eq!(*expected_version, Some(ver(6)));
             *id
@@ -2596,10 +2644,12 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         draft: Box::new(bad_draft),
     });
     assert!(bad.step.effects.is_empty());
-    assert!(bad.step.facts.iter().any(|f| matches!(
-        f,
-        SubscriptionOpsFact::ValidationRejected { .. }
-    )));
+    assert!(
+        bad.step
+            .facts
+            .iter()
+            .any(|f| matches!(f, SubscriptionOpsFact::ValidationRejected { .. }))
+    );
 
     // Valid draft in empty group dispatches EnsureSubscription!
     let good_draft = sample_subscription_draft("provider-a", acct_a1, "creator-1");
@@ -2730,10 +2780,13 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         expected_revision: 1,
     });
     assert!(wd_accepted.step.effects.is_empty());
-    assert!(wd_accepted.step.facts.iter().any(|f| matches!(
-        f,
-        SubscriptionOpsFact::ValidationRejected { .. }
-    )));
+    assert!(
+        wd_accepted
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, SubscriptionOpsFact::ValidationRejected { .. }))
+    );
 
     // PaidSync safety: incomplete preview FORBIDS pause_missing == true, and expired preview is rejected!
     let pv = store.send(SubscriptionOpsIntent::RequestPaidSyncPreview {
@@ -2786,10 +2839,13 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         }),
     );
     assert!(rej_incomplete.step.effects.is_empty());
-    assert!(rej_incomplete.step.facts.iter().any(|f| matches!(
-        f,
-        SubscriptionOpsFact::PaidSyncRejected { .. }
-    )));
+    assert!(
+        rej_incomplete
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, SubscriptionOpsFact::PaidSyncRejected { .. }))
+    );
 
     // After expires_at_ms (6000 > 5000), even pause_missing=false MUST be rejected!
     let rej_expired = store.dispatch_at(
@@ -2802,10 +2858,13 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         }),
     );
     assert!(rej_expired.step.effects.is_empty());
-    assert!(rej_expired.step.facts.iter().any(|f| matches!(
-        f,
-        SubscriptionOpsFact::PaidSyncRejected { .. }
-    )));
+    assert!(
+        rej_expired
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, SubscriptionOpsFact::PaidSyncRejected { .. }))
+    );
 }
 
 // ============================================================================
@@ -3250,10 +3309,13 @@ fn view_editor_published_mount_permission_confirmation_and_conflict_rebase_gates
         command_id: "cmd-new-unauth".into(),
     });
     assert!(blocked_new.step.effects.is_empty());
-    assert!(blocked_new.step.facts.iter().any(|f| matches!(
-        f,
-        ViewEditorFact::ValidationBlocked { .. }
-    )));
+    assert!(
+        blocked_new
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ViewEditorFact::ValidationBlocked { .. }))
+    );
 
     // (b) Even with `can_publish_mounts = true`, a brand-new published mount requires
     // a matching successful preview BEFORE `ConfirmMountChanges` succeeds.
@@ -3270,18 +3332,24 @@ fn view_editor_published_mount_permission_confirmation_and_conflict_rebase_gates
         base_version_digest: None,
     });
     assert!(!premature_confirm.view.mount_changes_confirmed);
-    assert!(premature_confirm.step.facts.iter().any(|f| matches!(
-        f,
-        ViewEditorFact::ValidationBlocked { .. }
-    )));
+    assert!(
+        premature_confirm
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ViewEditorFact::ValidationBlocked { .. }))
+    );
     let blocked_unconfirmed = new_auth.send(ViewEditorIntent::Save {
         command_id: "cmd-new-unconfirmed".into(),
     });
     assert!(blocked_unconfirmed.step.effects.is_empty());
-    assert!(blocked_unconfirmed.step.facts.iter().any(|f| matches!(
-        f,
-        ViewEditorFact::MountConfirmationRequired { .. }
-    )));
+    assert!(
+        blocked_unconfirmed
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ViewEditorFact::MountConfirmationRequired { .. }))
+    );
 
     // Preview with a MISMATCHED proposed_digest MUST NOT unlock ConfirmMountChanges!
     let pv_req = new_auth.send(ViewEditorIntent::RequestPreview);
@@ -3448,10 +3516,13 @@ fn view_editor_published_mount_permission_confirmation_and_conflict_rebase_gates
         rebase_step.step.effects.is_empty(),
         "ResolveConflictRebaseRetry must NEVER bypass fresh mount confirmation for v6!"
     );
-    assert!(rebase_step.step.facts.iter().any(|f| matches!(
-        f,
-        ViewEditorFact::MountConfirmationRequired { .. }
-    )));
+    assert!(
+        rebase_step
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ViewEditorFact::MountConfirmationRequired { .. }))
+    );
     // Confirming without a v6 preview MUST still be rejected!
     let bad_confirm_v6 = existing.send(ViewEditorIntent::ConfirmMountChanges {
         proposed_digest: None,
@@ -3517,10 +3588,13 @@ fn view_editor_published_mount_permission_confirmation_and_conflict_rebase_gates
         command_id: "cmd-unauth-existing".into(),
     });
     assert!(blocked_edit.step.effects.is_empty());
-    assert!(blocked_edit.step.facts.iter().any(|f| matches!(
-        f,
-        ViewEditorFact::ValidationBlocked { .. }
-    )));
+    assert!(
+        blocked_edit
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ViewEditorFact::ValidationBlocked { .. }))
+    );
 }
 
 #[test]
@@ -3743,10 +3817,13 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
         }),
     );
     assert_eq!(delayed_retired.view.jobs[0].progress.completed, 600);
-    assert!(delayed_retired.step.facts.iter().any(|f| matches!(
-        f,
-        ActivityFact::StaleFrameRejected { .. }
-    )));
+    assert!(
+        delayed_retired
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ActivityFact::StaleFrameRejected { .. }))
+    );
 
     // P1-13: `INACTIVE_UNOBSERVED` EOF (`StreamCompleted`) MUST NOT mark stale or loop `Watch -> GetJob -> Watch`!
     let inactive_key = JobObservationKey {
@@ -3897,7 +3974,13 @@ fn action_center_close_awaits_persistence_and_reconcile_releases_queue() {
     let persisted_cmds = store.state().unresolved_commands();
     let closed = store.receive(persist_tid, ActionReply::UnresolvedPersisted);
     assert!(closed.view.closed);
-    assert!(closed.step.facts.iter().any(|f| matches!(f, ActionFact::Closed { .. })));
+    assert!(
+        closed
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ActionFact::Closed { .. }))
+    );
 
     // Restore from persisted unresolved commands -> ReconcilePending emits ReconcileCommand with frozen payload!
     let mut restored = Store::new(ActionCenter::from_persisted(persisted_cmds));
@@ -3907,9 +3990,7 @@ fn action_center_close_awaits_persistence_and_reconcile_releases_queue() {
             id,
             work:
                 ActionWork::ReconcileCommand {
-                    command_id,
-                    frozen,
-                    ..
+                    command_id, frozen, ..
                 },
         } => {
             assert_eq!(command_id, "cmd-persist-1");
@@ -4037,8 +4118,22 @@ fn view_session_search_backward_pagination_after_window_eviction() {
         );
     }
 
-    assert!(store.state().view().rows.iter().all(|r| r.row_id != "hit-p0"));
-    assert!(store.state().view().rows.iter().all(|r| r.row_id != "hit-p1"));
+    assert!(
+        store
+            .state()
+            .view()
+            .rows
+            .iter()
+            .all(|r| r.row_id != "hit-p0")
+    );
+    assert!(
+        store
+            .state()
+            .view()
+            .rows
+            .iter()
+            .all(|r| r.row_id != "hit-p1")
+    );
     assert!(store.state().view().has_previous);
 
     // Request Prev -> MUST dispatch `ExecuteSearch { direction: Prev, cursor: Some("sc-1") }` (NOT QueryPage!)
@@ -4188,7 +4283,10 @@ fn view_session_permission_denied_clears_published_snapshot_and_columns() {
     assert_eq!(denied.view.total_rows, 0);
     assert_eq!(denied.view.resident_page_count, 0);
     assert!(
-        denied.step.effects.contains(&Effect::Cancel { id: col_tid }),
+        denied
+            .step
+            .effects
+            .contains(&Effect::Cancel { id: col_tid }),
         "outstanding column load must be cancelled on auth revocation"
     );
     let nav = denied.view.column_navigator.as_ref().unwrap();
@@ -4241,10 +4339,12 @@ fn view_session_media_open_waits_for_live_resolution_and_checks_generation() {
         member_index: Some(1),
     });
     assert!(open.view.resolved_media.is_none());
-    assert!(open.step.facts.iter().all(|f| !matches!(
-        f,
-        ViewFact::MediaOpenReady { .. }
-    )));
+    assert!(
+        open.step
+            .facts
+            .iter()
+            .all(|f| !matches!(f, ViewFact::MediaOpenReady { .. }))
+    );
     let res_tid = match &open.step.effects[0] {
         Effect::Run {
             id,
@@ -4271,7 +4371,11 @@ fn view_session_media_open_waits_for_live_resolution_and_checks_generation() {
         res_tid,
         ViewReply::MediaResolved {
             generation: 1,
-            target: Box::new(sample_media_target("f-stale", Some("w-1"), MediaItemKind::Video)),
+            target: Box::new(sample_media_target(
+                "f-stale",
+                Some("w-1"),
+                MediaItemKind::Video,
+            )),
         },
     );
     assert!(stale.view.resolved_media.is_none());
@@ -4290,7 +4394,11 @@ fn view_session_media_open_waits_for_live_resolution_and_checks_generation() {
         res_tid2,
         ViewReply::MediaResolved {
             generation: 2,
-            target: Box::new(sample_media_target("f-verified", Some("w-1"), MediaItemKind::Video)),
+            target: Box::new(sample_media_target(
+                "f-verified",
+                Some("w-1"),
+                MediaItemKind::Video,
+            )),
         },
     );
     assert_eq!(
@@ -4536,10 +4644,9 @@ fn media_stage_stale_switch_stop_audio_cannot_advance_close_drain() {
     // Begin Close BEFORE switch-time StopAudio finishes!
     let close_start = store.send(MediaStageIntent::Close);
     assert!(
-        close_start
-            .step
-            .effects
-            .contains(&Effect::Cancel { id: switch_stop_tid }),
+        close_start.step.effects.contains(&Effect::Cancel {
+            id: switch_stop_tid
+        }),
         "Close must cancel switch-time StopAudio"
     );
     let drain_tid = close_start
@@ -4556,7 +4663,10 @@ fn media_stage_stale_switch_stop_audio_cannot_advance_close_drain() {
         .expect("expected DrainReads");
 
     let drained = store.receive(drain_tid, MediaStageReply::ReadsDrained { error: None });
-    assert_eq!(drained.view.close_phase, MediaStageClosePhase::StoppingAudio);
+    assert_eq!(
+        drained.view.close_phase,
+        MediaStageClosePhase::StoppingAudio
+    );
     let close_stop_tid = match &drained.step.effects[0] {
         Effect::Run {
             id,
@@ -4579,7 +4689,10 @@ fn media_stage_stale_switch_stop_audio_cannot_advance_close_drain() {
     assert!(stale_reply.step.effects.is_empty());
 
     // Deliver the authoritative close-slot AudioStopped reply -> advances to ReleasingSurfaces!
-    let real_reply = store.receive(close_stop_tid, MediaStageReply::AudioStopped { error: None });
+    let real_reply = store.receive(
+        close_stop_tid,
+        MediaStageReply::AudioStopped { error: None },
+    );
     assert_eq!(
         real_reply.view.close_phase,
         MediaStageClosePhase::ReleasingSurfaces
@@ -5168,7 +5281,8 @@ fn item_version_u64_max_peer_id_round_trips_losslessly_as_decimal_string_and_acc
         intent_val["expected_version"][0]["peer_id"],
         serde_json::Value::String(u64::MAX.to_string())
     );
-    let intent_back: ActionIntent = serde_json::from_str(&intent_json).expect("deserialize RateWork");
+    let intent_back: ActionIntent =
+        serde_json::from_str(&intent_json).expect("deserialize RateWork");
     assert_eq!(intent_back, intent);
 
     // Backward-compatible numeric u64 deserialization:
@@ -5297,7 +5411,11 @@ fn media_stage_retire_native_media_before_replacing_active_generation() {
         .find_map(|e| match e {
             Effect::Run {
                 id,
-                work: MediaStageWork::RetireNativeMedia { pane_id, generation },
+                work:
+                    MediaStageWork::RetireNativeMedia {
+                        pane_id,
+                        generation,
+                    },
             } if pane_id == "pane-retire" && *generation == 1 => Some(*id),
             _ => None,
         })
@@ -5506,7 +5624,10 @@ fn view_session_sort_by_field_toggles_valid_and_rejects_live_or_unregistered() {
         sort_asc.view.active_sort_field.as_deref(),
         Some("work.rating100")
     );
-    assert_eq!(sort_asc.view.active_sort_direction, Some(SortDirection::Asc));
+    assert_eq!(
+        sort_asc.view.active_sort_direction,
+        Some(SortDirection::Asc)
+    );
     assert!(sort_asc.step.effects.iter().any(|e| matches!(
         e,
         Effect::Run {
@@ -5663,7 +5784,10 @@ fn view_session_restore_context_and_set_list_column_prefs() {
         list_column_prefs: Some(custom_prefs.clone()),
     });
     assert_eq!(restore.view.layout, ViewLayout::Column);
-    assert_eq!(restore.view.path, vec!["2026".to_owned(), "Photos".to_owned()]);
+    assert_eq!(
+        restore.view.path,
+        vec!["2026".to_owned(), "Photos".to_owned()]
+    );
     assert_eq!(restore.view.selection.as_deref(), Some("row-77"));
     assert_eq!(
         restore.view.anchor.as_ref().map(|a| a.row_id.as_str()),
@@ -5693,7 +5817,10 @@ fn view_session_restore_context_and_set_list_column_prefs() {
     let mut next_prefs = ListColumnPreferences::default_works_list();
     next_prefs.columns[0].width = 410.0;
     let updated = store.send(ViewIntent::SetListColumnPreferences { prefs: next_prefs });
-    assert_eq!(updated.view.list_columns.visible_columns[0].field_key, "work.title");
+    assert_eq!(
+        updated.view.list_columns.visible_columns[0].field_key,
+        "work.title"
+    );
     assert_eq!(updated.view.list_columns.visible_columns[0].width, 410.0);
 }
 
@@ -5883,20 +6010,26 @@ fn view_editor_set_mount_clears_stale_diff_and_confirm_binds_reviewed_digests() 
         base_version_digest: Some(base_digest.clone()),
     });
     assert!(!bad_proposed.view.mount_changes_confirmed);
-    assert!(bad_proposed.step.facts.iter().any(|f| matches!(
-        f,
-        ViewEditorFact::ValidationBlocked { .. }
-    )));
+    assert!(
+        bad_proposed
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ViewEditorFact::ValidationBlocked { .. }))
+    );
 
     let bad_base = store.send(ViewEditorIntent::ConfirmMountChanges {
         proposed_digest: Some(digest_a.clone()),
         base_version_digest: Some("99:99".into()),
     });
     assert!(!bad_base.view.mount_changes_confirmed);
-    assert!(bad_base.step.facts.iter().any(|f| matches!(
-        f,
-        ViewEditorFact::ValidationBlocked { .. }
-    )));
+    assert!(
+        bad_base
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ViewEditorFact::ValidationBlocked { .. }))
+    );
 
     // Exact matching digests succeed!
     let ok_confirm = store.send(ViewEditorIntent::ConfirmMountChanges {
@@ -6085,10 +6218,8 @@ fn management_ops_exposes_authoritative_eligibility_and_batch_counts() {
     assert!(snap_pv.can_apply_pause_missing);
 
     // Advance logical clock past expires_at_ms -> is_expired == true, can_apply_pause_missing == false!
-    let expired_step = sub_store.dispatch_at(
-        6000,
-        Input::Send(SubscriptionOpsIntent::ReconcileRunNow),
-    );
+    let expired_step =
+        sub_store.dispatch_at(6000, Input::Send(SubscriptionOpsIntent::ReconcileRunNow));
     let snap_exp = expired_step.view.paid_sync_preview.as_ref().unwrap();
     assert!(snap_exp.is_expired);
     assert!(!snap_exp.can_apply_pause_missing);
@@ -6337,10 +6468,7 @@ fn action_center_queued_write_rejected_on_read_only_downgrade_while_in_flight_re
         q2.step.effects.is_empty(),
         "second rating for same work must wait in queue"
     );
-    assert_eq!(
-        q2.view.commands["cmd-rate-2"].status,
-        CommandStatus::Queued
-    );
+    assert_eq!(q2.view.commands["cmd-rate-2"].status, CommandStatus::Queued);
 
     // Downgrade capability to read-only BEFORE cmd-1 completes:
     // - cmd-2 (Queued, not yet dispatched) MUST be rejected with PermissionDenied before write layer!
@@ -6447,7 +6575,9 @@ fn action_center_queued_write_rejected_on_read_only_downgrade_while_in_flight_re
             } if command_id == "cmd-inflight-recon" => Some(*id),
             _ => None,
         })
-        .expect("in-flight UnknownAwaitingReconcile command must remain reconcilable under read-only");
+        .expect(
+            "in-flight UnknownAwaitingReconcile command must remain reconcilable under read-only",
+        );
     let still_unknown = store.receive(
         rec1_tid,
         ActionReply::Reconciled {
@@ -6514,7 +6644,8 @@ fn action_center_queued_write_rejected_on_read_only_downgrade_while_in_flight_re
 // ============================================================================
 
 #[test]
-fn view_editor_default_permissions_least_privilege_blocks_management_actions_and_reuses_save_as_command_id() {
+fn view_editor_default_permissions_least_privilege_blocks_management_actions_and_reuses_save_as_command_id()
+ {
     let default_perms = EditorCapabilities::default();
     assert!(!default_perms.allow_management_actions);
     assert!(!default_perms.can_publish_mounts);
@@ -6528,10 +6659,11 @@ fn view_editor_default_permissions_least_privilege_blocks_management_actions_and
 
     // Attempting to bind a management action without management auth MUST be rejected cleanly!
     let mut spec = preset_spec("subscriptions");
-    spec.actions.push(trove_core::library::views::ViewActionSpec::new(
-        "subscription.runNow",
-        ActionScope::Row,
-    ));
+    spec.actions
+        .push(trove_core::library::views::ViewActionSpec::new(
+            "subscription.runNow",
+            ActionScope::Row,
+        ));
 
     let mut restricted = Store::new(ViewEditorSession::for_new_spec(
         spec.clone(),
@@ -6877,37 +7009,42 @@ fn activity_live_observed_run_cancel_target_departure_reconcile_and_heartbeat_st
         }),
     );
 
-    let mk_target = |k: &str, seq: u64, done: u64, rate: Option<f64>, sealed: bool| JobTargetRowState {
-        target_key: k.into(),
-        name: format!("File {k}"),
-        media_kind: "image".into(),
-        directory: false,
-        watermark: ObservationWatermark {
-            attempt: 1,
-            generation: 1,
-            sequence: seq,
-            stage_instance: 1,
-            observation_id: "obs-1".into(),
-        },
-        phase: if sealed { "done".into() } else { "download".into() },
-        unit: "bytes".into(),
-        completed: done,
-        total: Some(1000),
-        total_kind: TotalKind::Exact,
-        percent: Some((done as f64 / 1000.0) * 100.0),
-        rate_per_sec: rate,
-        eta_seconds: rate.map(|_| 5),
-        eta_basis: "ewma".into(),
-        waiting_reason: WaitingReason::None,
-        bytes_retried: 0,
-        sealed,
-        projected: sealed,
-        excluded: false,
-        observation_stale: false,
-        awaiting_durable_reconcile: false,
-        failure_label: None,
-        stage_meters: Vec::new(),
-    };
+    let mk_target =
+        |k: &str, seq: u64, done: u64, rate: Option<f64>, sealed: bool| JobTargetRowState {
+            target_key: k.into(),
+            name: format!("File {k}"),
+            media_kind: "image".into(),
+            directory: false,
+            watermark: ObservationWatermark {
+                attempt: 1,
+                generation: 1,
+                sequence: seq,
+                stage_instance: 1,
+                observation_id: "obs-1".into(),
+            },
+            phase: if sealed {
+                "done".into()
+            } else {
+                "download".into()
+            },
+            unit: "bytes".into(),
+            completed: done,
+            total: Some(1000),
+            total_kind: TotalKind::Exact,
+            percent: Some((done as f64 / 1000.0) * 100.0),
+            rate_per_sec: rate,
+            eta_seconds: rate.map(|_| 5),
+            eta_basis: "ewma".into(),
+            waiting_reason: WaitingReason::None,
+            bytes_retried: 0,
+            sealed,
+            projected: sealed,
+            excluded: false,
+            observation_stale: false,
+            awaiting_durable_reconcile: false,
+            failure_label: None,
+            stage_meters: Vec::new(),
+        };
 
     // Frame 1 at t=1000: job discovered ONLY via live stream with targets A & B active!
     let f1 = store.dispatch_at(
@@ -7002,8 +7139,14 @@ fn activity_live_observed_run_cancel_target_departure_reconcile_and_heartbeat_st
         "departed target A must NOT be fabricated as sealed/done before durable confirmation"
     );
     assert!(target_a.awaiting_durable_reconcile);
-    assert_eq!(target_a.rate_per_sec, None, "stale speed on departed target A must be cleared");
-    assert_eq!(target_a.eta_seconds, None, "stale ETA on departed target A must be cleared");
+    assert_eq!(
+        target_a.rate_per_sec, None,
+        "stale speed on departed target A must be cleared"
+    );
+    assert_eq!(
+        target_a.eta_seconds, None,
+        "stale ETA on departed target A must be cleared"
+    );
 
     // Durable ListJobTargets reconcile was triggered! Feed durable page 1 (with watermark gen=0)
     // and page 2 (`append: true`) -> terminal target A MUST be accepted and survive pagination
@@ -7109,8 +7252,14 @@ fn activity_live_observed_run_cancel_target_departure_reconcile_and_heartbeat_st
         );
         let ticked = store.dispatch_at(ts + 400, Input::Send(ActivityIntent::TickStaleness));
         let j = &ticked.view.jobs[0];
-        assert!(!j.progress.observation_stale, "500ms heartbeat must not mark stale");
-        assert_eq!(j.progress.observation_status, ObservationLifecycleStatus::Live);
+        assert!(
+            !j.progress.observation_stale,
+            "500ms heartbeat must not mark stale"
+        );
+        assert_eq!(
+            j.progress.observation_status,
+            ObservationLifecycleStatus::Live
+        );
         assert_eq!(j.progress.waiting_reason, WaitingReason::Stalled);
         let _ = hb;
     }
@@ -7148,7 +7297,8 @@ fn activity_live_observed_run_cancel_target_departure_reconcile_and_heartbeat_st
 }
 
 #[test]
-fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run_and_indeterminate_warnings() {
+fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run_and_indeterminate_warnings()
+ {
     let mut store = Store::new(SubscriptionOps::new("node-1", "ws-1"));
     let acct = "01950000-0000-7000-8000-0000000000f1";
 
@@ -7246,7 +7396,10 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
     assert!(row_before_refresh.live_progress.is_none());
     assert!(row_before_refresh.active_run_command_id.is_none());
     assert_eq!(
-        row_before_refresh.last_settled_run.as_ref().map(|r| r.published),
+        row_before_refresh
+            .last_settled_run
+            .as_ref()
+            .map(|r| r.published),
         Some(3),
         "prior settled stats must remain visible until final stats refresh completes"
     );
@@ -7347,7 +7500,10 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
     );
     let pv = loaded_pv.view.paid_sync_preview.as_ref().unwrap();
     assert_eq!(pv.indeterminate_count, 2);
-    assert_eq!(pv.warnings, vec!["2 indeterminate membership rows".to_owned()]);
+    assert_eq!(
+        pv.warnings,
+        vec!["2 indeterminate membership rows".to_owned()]
+    );
     assert!(
         !pv.can_apply_pause_missing,
         "indeterminate_count > 0 MUST withhold pause_missing eligibility"
@@ -7362,12 +7518,13 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
         }),
     );
     assert!(rej.step.effects.is_empty());
-    assert!(rej.step.facts.iter().any(|f| matches!(
-        f,
-        SubscriptionOpsFact::PaidSyncRejected { .. }
-    )));
+    assert!(
+        rej.step
+            .facts
+            .iter()
+            .any(|f| matches!(f, SubscriptionOpsFact::PaidSyncRejected { .. }))
+    );
 }
-
 
 #[test]
 fn batch_works_view_spec_chunks_large_work_id_lists_validly() {
@@ -7386,8 +7543,13 @@ fn batch_works_view_spec_chunks_large_work_id_lists_validly() {
 // ============================================================================
 
 #[test]
-fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_commands_and_refresh_error_separation() {
-    let mut store = Store::new(ViewSession::new("s-rr-auth", "similar", preset_spec("similar")));
+fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_commands_and_refresh_error_separation()
+ {
+    let mut store = Store::new(ViewSession::new(
+        "s-rr-auth",
+        "similar",
+        preset_spec("similar"),
+    ));
 
     // 1. Read-only ceiling MUST reject view.rerandomize before emitting any ViewWork!
     let ro = store.send(ViewIntent::SetReadOnlyCeiling { read_only: true });
@@ -7570,7 +7732,8 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
 }
 
 #[test]
-fn subscriptions_dirty_draft_pins_base_revision_flags_conflict_and_preserves_occ_on_settlement_refresh() {
+fn subscriptions_dirty_draft_pins_base_revision_flags_conflict_and_preserves_occ_on_settlement_refresh()
+ {
     let mut store = Store::new(SubscriptionOps::new("node-1", "ws-1"));
     let acct = "01950000-0000-7000-8000-0000000000f1";
 
@@ -7861,39 +8024,40 @@ fn activity_departed_targets_never_fabricated_reconcile_failed_and_offpage_targe
         }),
     );
 
-    let mk_target = |k: &str, seq: u64, done: u64, rate: Option<f64>, phase: &str, fail: Option<&str>| {
-        JobTargetRowState {
-            target_key: k.into(),
-            name: format!("File {k}"),
-            media_kind: "image".into(),
-            directory: false,
-            watermark: ObservationWatermark {
-                attempt: 1,
-                generation: 1,
-                sequence: seq,
-                stage_instance: 1,
-                observation_id: "obs-dep".into(),
-            },
-            phase: phase.into(),
-            unit: "bytes".into(),
-            completed: done,
-            total: Some(1000),
-            total_kind: TotalKind::Exact,
-            percent: Some((done as f64 / 1000.0) * 100.0),
-            rate_per_sec: rate,
-            eta_seconds: rate.map(|_| 4),
-            eta_basis: "ewma".into(),
-            waiting_reason: WaitingReason::None,
-            bytes_retried: 0,
-            sealed: false,
-            projected: false,
-            excluded: false,
-            observation_stale: false,
-            awaiting_durable_reconcile: false,
-            failure_label: fail.map(str::to_owned),
-            stage_meters: Vec::new(),
-        }
-    };
+    let mk_target =
+        |k: &str, seq: u64, done: u64, rate: Option<f64>, phase: &str, fail: Option<&str>| {
+            JobTargetRowState {
+                target_key: k.into(),
+                name: format!("File {k}"),
+                media_kind: "image".into(),
+                directory: false,
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: seq,
+                    stage_instance: 1,
+                    observation_id: "obs-dep".into(),
+                },
+                phase: phase.into(),
+                unit: "bytes".into(),
+                completed: done,
+                total: Some(1000),
+                total_kind: TotalKind::Exact,
+                percent: Some((done as f64 / 1000.0) * 100.0),
+                rate_per_sec: rate,
+                eta_seconds: rate.map(|_| 4),
+                eta_basis: "ewma".into(),
+                waiting_reason: WaitingReason::None,
+                bytes_retried: 0,
+                sealed: false,
+                projected: false,
+                excluded: false,
+                observation_stale: false,
+                awaiting_durable_reconcile: false,
+                failure_label: fail.map(str::to_owned),
+                stage_meters: Vec::new(),
+            }
+        };
 
     let _ = store.dispatch_at(
         1000,
@@ -7959,9 +8123,19 @@ fn activity_departed_targets_never_fabricated_reconcile_failed_and_offpage_targe
     let j0 = &departed.view.jobs[0];
     for dep_k in ["t-failed", "t-offpage"] {
         let t = &j0.targets[dep_k];
-        assert!(!t.sealed, "departed target {dep_k} must NOT be fabricated as sealed");
-        assert_ne!(t.phase, "done", "departed target {dep_k} must NOT be fabricated as done");
-        assert_ne!(t.percent, Some(100.0), "departed target {dep_k} must NOT be fabricated as 100%");
+        assert!(
+            !t.sealed,
+            "departed target {dep_k} must NOT be fabricated as sealed"
+        );
+        assert_ne!(
+            t.phase, "done",
+            "departed target {dep_k} must NOT be fabricated as done"
+        );
+        assert_ne!(
+            t.percent,
+            Some(100.0),
+            "departed target {dep_k} must NOT be fabricated as 100%"
+        );
         assert!(t.awaiting_durable_reconcile);
         assert_eq!(t.rate_per_sec, None);
         assert_eq!(t.eta_seconds, None);
@@ -7974,7 +8148,10 @@ fn activity_departed_targets_never_fabricated_reconcile_failed_and_offpage_targe
         .find_map(|e| match e {
             Effect::Run {
                 id,
-                work: ActivityWork::ListJobTargets { after_target_key, .. },
+                work:
+                    ActivityWork::ListJobTargets {
+                        after_target_key, ..
+                    },
             } if after_target_key.is_empty() => Some(*id),
             _ => None,
         })
@@ -7997,11 +8174,15 @@ fn activity_departed_targets_never_fabricated_reconcile_failed_and_offpage_targe
     );
     let j_p1 = &after_p1.view.jobs[0];
     assert_eq!(j_p1.targets["t-failed"].phase, "failed");
-    assert_eq!(j_p1.targets["t-failed"].failure_label.as_deref(), Some("HTTP 403"));
+    assert_eq!(
+        j_p1.targets["t-failed"].failure_label.as_deref(),
+        Some("HTTP 403")
+    );
     assert_eq!(j_p1.targets["t-failed"].completed, 200);
     assert!(!j_p1.targets["t-failed"].awaiting_durable_reconcile);
     assert!(
-        j_p1.targets.contains_key("t-offpage") && j_p1.targets["t-offpage"].awaiting_durable_reconcile,
+        j_p1.targets.contains_key("t-offpage")
+            && j_p1.targets["t-offpage"].awaiting_durable_reconcile,
         "off-page departed target must remain tracked until page 2 arrives"
     );
 
@@ -8013,7 +8194,10 @@ fn activity_departed_targets_never_fabricated_reconcile_failed_and_offpage_targe
         .find_map(|e| match e {
             Effect::Run {
                 id,
-                work: ActivityWork::ListJobTargets { after_target_key, .. },
+                work:
+                    ActivityWork::ListJobTargets {
+                        after_target_key, ..
+                    },
             } if after_target_key == "cursor-p2" => Some(*id),
             _ => None,
         })
@@ -8166,7 +8350,10 @@ fn activity_queued_pending_resume_reattaches_live_observation() {
             }),
         },
     );
-    assert_eq!(resumed.view.jobs[0].progress.state, ObservedJobState::Pending);
+    assert_eq!(
+        resumed.view.jobs[0].progress.state,
+        ObservedJobState::Pending
+    );
     assert!(
         resumed.step.effects.iter().any(|e| matches!(
             e,
@@ -8418,7 +8605,9 @@ fn workspace_restart_after_closing_split_never_overwrites_pinned_split() {
             .find_pane(&a_view_pane)
             .expect("split A view pane must survive");
         assert_eq!(
-            a_view.as_view().and_then(|v| v.context.selection.as_deref()),
+            a_view
+                .as_view()
+                .and_then(|v| v.context.selection.as_deref()),
             Some("row-a"),
             "pinned split A selection must be 100% preserved"
         );
@@ -8552,7 +8741,10 @@ fn view_session_column_navigator_bounded_three_page_window_and_bidirectional_rel
                                 ..
                             },
                     } => {
-                        assert_eq!(cursor.as_deref(), Some(format!("c-{}", page_idx + 1).as_str()));
+                        assert_eq!(
+                            cursor.as_deref(),
+                            Some(format!("c-{}", page_idx + 1).as_str())
+                        );
                         Some(*id)
                     }
                     _ => None,
@@ -8671,7 +8863,13 @@ fn media_stage_cross_page_work_merge_preserves_straddling_member_65() {
         member_index: 0,
     });
     assert_eq!(
-        store.state().view().current_target.as_ref().unwrap().file_id,
+        store
+            .state()
+            .view()
+            .current_target
+            .as_ref()
+            .unwrap()
+            .file_id,
         "file-64"
     );
 
@@ -8743,7 +8941,8 @@ fn media_stage_cross_page_work_merge_preserves_straddling_member_65() {
 }
 
 #[test]
-fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_until_explicit_seek() {
+fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_until_explicit_seek()
+{
     let video_target = MediaOpenTarget {
         session_id: "s-vid".into(),
         query_generation: 1,
@@ -8918,7 +9117,10 @@ fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_u
     //    `restore_pending_position_ms` armed against a transient 0 on the SAME generation!
     let mut pending_stage_for_ws = stage.state().view();
     pending_stage_for_ws.pane_id = media_pane_id.clone();
-    assert_eq!(pending_stage_for_ws.restore_pending_position_ms, Some(83_000));
+    assert_eq!(
+        pending_stage_for_ws.restore_pending_position_ms,
+        Some(83_000)
+    );
     let _ = ws_restarted.send(
         pending_stage_for_ws
             .to_workspace_stage_update(split_tab_id.clone(), false)
@@ -8946,7 +9148,10 @@ fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_u
         duration_ms: Some(300_000),
     });
     assert_eq!(after_late_zero.view.position_ms, 83_000);
-    assert_eq!(after_late_zero.view.restore_pending_position_ms, Some(83_000));
+    assert_eq!(
+        after_late_zero.view.restore_pending_position_ms,
+        Some(83_000)
+    );
 
     // And a transient 0 synced to WorkspaceSession right after the 83_000 ms sync MUST ALSO stay 83_000!
     let ws_after_late_zero = ws_restarted.send(WorkspaceIntent::UpdateMediaPlayback {
@@ -9031,7 +9236,10 @@ fn view_editor_save_as_timeout_preserves_command_id_across_cancel_and_reopen() {
     let timed_out = store.receive(
         save_tid,
         ViewEditorReply::SaveFailed {
-            error: UiError::new(UiErrorCode::OutcomeUnknown, "timeout waiting for Save-As receipt"),
+            error: UiError::new(
+                UiErrorCode::OutcomeUnknown,
+                "timeout waiting for Save-As receipt",
+            ),
         },
     );
     let pending = timed_out
@@ -9085,7 +9293,8 @@ fn view_editor_save_as_timeout_preserves_command_id_across_cancel_and_reopen() {
 }
 
 #[test]
-fn activity_first_expand_after_pre_arrived_live_samples_fetches_durable_queued_targets_and_real_names() {
+fn activity_first_expand_after_pre_arrived_live_samples_fetches_durable_queued_targets_and_real_names()
+ {
     let mut store = Store::new(ActivitySession::new("node-1", "ws-1"));
     let key = JobObservationKey {
         node_id: "node-1".into(),
@@ -9155,10 +9364,7 @@ fn activity_first_expand_after_pre_arrived_live_samples_fetches_durable_queued_t
                 last_sample_at_ms: 1000,
                 ..JobProgressView::default()
             }),
-            active_targets: vec![
-                live_target("t-a", 1, 1000.0),
-                live_target("t-b", 1, 2000.0),
-            ],
+            active_targets: vec![live_target("t-a", 1, 1000.0), live_target("t-b", 1, 2000.0)],
         }),
     );
     assert_eq!(store.state().view().jobs[0].targets.len(), 2);
@@ -9175,7 +9381,12 @@ fn activity_first_expand_after_pre_arrived_live_samples_fetches_durable_queued_t
         .find_map(|e| match e {
             Effect::Run {
                 id,
-                work: ActivityWork::ListJobTargets { run_command_id, after_target_key, .. },
+                work:
+                    ActivityWork::ListJobTargets {
+                        run_command_id,
+                        after_target_key,
+                        ..
+                    },
             } if run_command_id == "job-d02" && after_target_key.is_empty() => Some(*id),
             _ => None,
         })
@@ -9221,7 +9432,11 @@ fn activity_first_expand_after_pre_arrived_live_samples_fetches_durable_queued_t
         },
     );
     let targets = &loaded.view.jobs[0].targets;
-    assert_eq!(targets.len(), 3, "queued target C MUST appear alongside active A & B");
+    assert_eq!(
+        targets.len(),
+        3,
+        "queued target C MUST appear alongside active A & B"
+    );
     assert_eq!(targets["t-a"].name, "Alpha Video.mp4");
     assert_eq!(targets["t-a"].media_kind, "video");
     assert_eq!(targets["t-a"].rate_per_sec, Some(1000.0));
@@ -9256,10 +9471,7 @@ fn activity_first_expand_after_pre_arrived_live_samples_fetches_durable_queued_t
                 last_sample_at_ms: 2000,
                 ..JobProgressView::default()
             }),
-            active_targets: vec![
-                live_target("t-a", 2, 1500.0),
-                live_target("t-b", 2, 2500.0),
-            ],
+            active_targets: vec![live_target("t-a", 2, 1500.0), live_target("t-b", 2, 2500.0)],
         }),
     );
     let t_after = &next_live.view.jobs[0].targets;
@@ -9445,7 +9657,10 @@ fn view_session_column_layout_switches_preserve_evicted_window_and_prev_cursor()
             .find_map(|e| match e {
                 Effect::Run {
                     id,
-                    work: ViewWork::LoadColumnPage { column_generation, .. },
+                    work:
+                        ViewWork::LoadColumnPage {
+                            column_generation, ..
+                        },
                 } => Some((*id, *column_generation)),
                 _ => None,
             })
@@ -9534,7 +9749,10 @@ fn view_session_column_layout_switches_preserve_evicted_window_and_prev_cursor()
     assert_eq!(col0_reloaded.window_start_index, 0);
     assert!(!col0_reloaded.has_prev);
     assert_eq!(col0_reloaded.rows[0].row_id, "dir-p0-0");
-    assert_eq!(col0_reloaded.rows.len(), MAX_RESIDENT_PAGES * (VIEW_PAGE_SIZE as usize));
+    assert_eq!(
+        col0_reloaded.rows.len(),
+        MAX_RESIDENT_PAGES * (VIEW_PAGE_SIZE as usize)
+    );
 }
 
 #[test]
@@ -9579,7 +9797,10 @@ fn view_session_column_concurrent_prev_and_next_never_creates_window_gap() {
                 .find_map(|e| match e {
                     Effect::Run {
                         id,
-                        work: ViewWork::LoadColumnPage { column_generation, .. },
+                        work:
+                            ViewWork::LoadColumnPage {
+                                column_generation, ..
+                            },
                     } => Some((*id, *column_generation)),
                     _ => None,
                 })
@@ -9612,7 +9833,10 @@ fn view_session_column_concurrent_prev_and_next_never_creates_window_gap() {
             .find_map(|e| match e {
                 Effect::Run {
                     id,
-                    work: ViewWork::LoadColumnPage { column_generation, .. },
+                    work:
+                        ViewWork::LoadColumnPage {
+                            column_generation, ..
+                        },
                 } => Some((*id, *column_generation)),
                 _ => None,
             })
@@ -9655,7 +9879,12 @@ fn view_session_column_concurrent_prev_and_next_never_creates_window_gap() {
                 append: false,
             },
         );
-        let col = &after_stale_prev.view.column_navigator.as_ref().unwrap().columns[0];
+        let col = &after_stale_prev
+            .view
+            .column_navigator
+            .as_ref()
+            .unwrap()
+            .columns[0];
         assert_eq!(col.window_start_index, 2);
         let first_ids: Vec<&str> = col
             .rows
@@ -9683,7 +9912,10 @@ fn view_session_column_concurrent_prev_and_next_never_creates_window_gap() {
             .find_map(|e| match e {
                 Effect::Run {
                     id,
-                    work: ViewWork::LoadColumnPage { column_generation, .. },
+                    work:
+                        ViewWork::LoadColumnPage {
+                            column_generation, ..
+                        },
                 } => Some((*id, *column_generation)),
                 _ => None,
             })
@@ -9726,7 +9958,12 @@ fn view_session_column_concurrent_prev_and_next_never_creates_window_gap() {
                 append: true,
             },
         );
-        let col = &after_stale_next.view.column_navigator.as_ref().unwrap().columns[0];
+        let col = &after_stale_next
+            .view
+            .column_navigator
+            .as_ref()
+            .unwrap()
+            .columns[0];
         assert_eq!(col.window_start_index, 0);
         let first_ids: Vec<&str> = col
             .rows
@@ -9763,7 +10000,11 @@ fn view_session_exit_search_never_resurrects_completed_column_pending_tasks() {
             generation: store.state().generation(),
             direction: PageRequestDirection::Initial,
             read_version: read_ver(1),
-            page: sample_page(vec![sample_row("r0", None, None, false)], Some("cur-1"), None),
+            page: sample_page(
+                vec![sample_row("r0", None, None, false)],
+                Some("cur-1"),
+                None,
+            ),
             total_rows: 128,
             anchor_row_id: None,
             directory_mount: None,
@@ -9779,7 +10020,10 @@ fn view_session_exit_search_never_resurrects_completed_column_pending_tasks() {
         .find_map(|e| match e {
             Effect::Run {
                 id,
-                work: ViewWork::LoadColumnPage { column_generation, .. },
+                work:
+                    ViewWork::LoadColumnPage {
+                        column_generation, ..
+                    },
             } => Some((*id, *column_generation)),
             _ => None,
         })
@@ -9832,7 +10076,11 @@ fn view_session_exit_search_never_resurrects_completed_column_pending_tasks() {
             generation: store.state().generation(),
             direction: PageRequestDirection::Initial,
             read_version: read_ver(2),
-            page: sample_page(vec![sample_row("r0", None, None, false)], Some("cur-1"), None),
+            page: sample_page(
+                vec![sample_row("r0", None, None, false)],
+                Some("cur-1"),
+                None,
+            ),
             total_rows: 128,
             anchor_row_id: None,
             directory_mount: None,

@@ -426,7 +426,10 @@ async fn complete_empty_directory_job(
     node_id: &str,
     key: &weft_ingest::jobs::JobKey,
 ) {
-    let claim = jobs.claim(key, node_id, "test-worker", 60_000).await.unwrap();
+    let claim = jobs
+        .claim(key, node_id, "test-worker", 60_000)
+        .await
+        .unwrap();
     let root = weft_ingest::jobs::SourceTarget {
         id: format!("root-{}", key.command_id),
         name: "root".into(),
@@ -847,7 +850,10 @@ async fn stale_writer_epoch_rejects_all_fenced_management_writes_with_zero_mutat
         enrich_a.create_run(SPACE, "scan", "{}", "{}").await,
         Err(Error::Fenced)
     ));
-    assert!(matches!(mgmt_a.enrichment_store().await, Err(Error::Fenced)));
+    assert!(matches!(
+        mgmt_a.enrichment_store().await,
+        Err(Error::Fenced)
+    ));
 
     // (8) Billing fence (`fence_auto_cancel_for_send`)
     assert!(matches!(
@@ -1073,7 +1079,8 @@ async fn standby_activate_handoff_demote_reactivate_preserves_holds_windows_paus
 
     // 2) Credential-paused subscription + retry-deadline subscription
     let lib_a = Library::local(owner_a.clone(), SPACE);
-    let sub_cred = create_subscription(&lib_a, &store_a, PROVIDER, account_id, "sub-cred", t0).await;
+    let sub_cred =
+        create_subscription(&lib_a, &store_a, PROVIDER, account_id, "sub-cred", t0).await;
     let sub_retry =
         create_subscription(&lib_a, &store_a, PROVIDER, account_id, "sub-retry", t0).await;
     let expected_retry_deadline = t0 + 90_000;
@@ -1470,7 +1477,7 @@ async fn standby_activate_handoff_demote_reactivate_preserves_holds_windows_paus
 /// different provider, and preserving `provider-hold` / 429 / credential pauses.
 #[tokio::test]
 async fn adopted_history_slot_allows_concurrent_ordinary_across_executor_change_and_enforces_limits()
-{
+ {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let db_path = temp.path().join("adopted.sqlite");
     let url = sqlite_url(&db_path);
@@ -1826,7 +1833,7 @@ async fn adopted_history_slot_allows_concurrent_ordinary_across_executor_change_
 /// - Proves executor binary path caching avoids repeated re-hashing
 #[tokio::test]
 async fn cold_start_scale_80_stored_19_current_11_recovery_keeps_19_resident_and_batched_matches_full_scan()
-{
+ {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let db_path = temp.path().join("scale.sqlite");
     let url = sqlite_url(&db_path);
@@ -1973,8 +1980,13 @@ async fn cold_start_scale_80_stored_19_current_11_recovery_keeps_19_resident_and
             })
             .await
             .unwrap();
-        complete_empty_directory_job(&platform, ingest.jobs(), &store.node_id, &binding.request.key)
-            .await;
+        complete_empty_directory_job(
+            &platform,
+            ingest.jobs(),
+            &store.node_id,
+            &binding.request.key,
+        )
+        .await;
         completed_ids.push(cmd_id);
     }
 
@@ -2215,7 +2227,7 @@ async fn cold_start_scale_80_stored_19_current_11_recovery_keeps_19_resident_and
 ///    handoff/demotion) is hard-rejected with `Error::Fenced` without touching `plugin-versions.json`.
 #[tokio::test]
 async fn plugin_and_executor_version_commits_join_before_prepare_handoff_and_reject_stale_epoch_without_writing_disk()
-{
+ {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let db_path = temp.path().join("versions-fence.sqlite");
     let url = sqlite_url(&db_path);
@@ -2303,26 +2315,22 @@ async fn plugin_and_executor_version_commits_join_before_prepare_handoff_and_rej
     // Restore plugin catalog while Standby (read-only restore is allowed on standby).
     let sock_v2_for_loader = reg_v2_sock.clone();
     mgmt_a
-        .restore_plugin_versions(
-            index_path.clone(),
-            vec![(reg_v1, None)],
-            move |release| {
-                if release == "rel-v2" {
-                    Ok((
-                        Registration {
-                            plugin_id: PROVIDER.into(),
-                            artifact: "v2".into(),
-                            endpoint: Endpoint::DevelopmentSocket(sock_v2_for_loader.clone()),
-                            startup_timeout: Duration::from_secs(10),
-                            shutdown_timeout: Duration::from_secs(5),
-                        },
-                        None,
-                    ))
-                } else {
-                    Err(Error::NotFound)
-                }
-            },
-        )
+        .restore_plugin_versions(index_path.clone(), vec![(reg_v1, None)], move |release| {
+            if release == "rel-v2" {
+                Ok((
+                    Registration {
+                        plugin_id: PROVIDER.into(),
+                        artifact: "v2".into(),
+                        endpoint: Endpoint::DevelopmentSocket(sock_v2_for_loader.clone()),
+                        startup_timeout: Duration::from_secs(10),
+                        shutdown_timeout: Duration::from_secs(5),
+                    },
+                    None,
+                ))
+            } else {
+                Err(Error::NotFound)
+            }
+        })
         .await
         .unwrap();
 
@@ -2450,10 +2458,7 @@ async fn plugin_and_executor_version_commits_join_before_prepare_handoff_and_rej
     let mut handoff2 = Box::pin(mgmt_a.prepare_handoff(5_000));
     assert!(futures::poll!(handoff2.as_mut()).is_pending());
     pre_release.notify_one();
-    assert!(matches!(
-        racing_select.await.unwrap(),
-        Err(Error::Fenced)
-    ));
+    assert!(matches!(racing_select.await.unwrap(), Err(Error::Fenced)));
     assert!(handoff2.await.unwrap().drained_cleanly);
     assert_eq!(
         std::fs::read(&index_path).unwrap(),
@@ -2591,7 +2596,7 @@ impl MetadataLookupBackend for BlockingLookupBackend {
 ///    `enrichment.sqlite` completely untouched.
 #[tokio::test]
 async fn enrichment_writes_and_workers_drain_before_prepare_handoff_and_post_handoff_writes_are_fenced()
-{
+ {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let db_path = temp.path().join("enrichment-fence.sqlite");
     let url = sqlite_url(&db_path);
@@ -2857,7 +2862,7 @@ async fn enrichment_writes_and_workers_drain_before_prepare_handoff_and_post_han
 /// 3. Fenced failure does NOT unwind back to `Active`.
 #[tokio::test]
 async fn failed_prepare_handoff_auto_unwinds_and_resume_from_handoff_restores_all_loops_and_admission()
-{
+ {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let db_path = temp.path().join("unwind.sqlite");
     let url = sqlite_url(&db_path);
@@ -2913,7 +2918,10 @@ async fn failed_prepare_handoff_auto_unwinds_and_resume_from_handoff_restores_al
         mgmt_a.resume_from_handoff(SPACE).await,
         Err(Error::Fenced)
     ));
-    assert!(matches!(mgmt_a.prepare_handoff(100).await, Err(Error::Fenced)));
+    assert!(matches!(
+        mgmt_a.prepare_handoff(100).await,
+        Err(Error::Fenced)
+    ));
 
     let epoch_2 = platform_a
         .promote_writer_epoch(None, "host-a")
@@ -2970,9 +2978,9 @@ async fn failed_prepare_handoff_auto_unwinds_and_resume_from_handoff_restores_al
     assert_all_loops_live(&mgmt_a);
 
     // 1) Transient failure inside prepare_handoff() auto-unwinds cleanly!
-    mgmt_a.inject_prepare_handoff_failure_for_test(Error::Io(Arc::new(
-        std::io::Error::other("simulated drain_counts transient failure"),
-    )));
+    mgmt_a.inject_prepare_handoff_failure_for_test(Error::Io(Arc::new(std::io::Error::other(
+        "simulated drain_counts transient failure",
+    ))));
     let err = mgmt_a.prepare_handoff(5_000).await.unwrap_err();
     assert!(matches!(err, Error::Io(_)));
     assert_all_loops_live(&mgmt_a);
@@ -3136,7 +3144,12 @@ impl FixtureWorld {
     }
 
     fn take_plugin_read_targets(&self) -> Vec<String> {
-        std::mem::take(&mut *self.plugin_read_targets.lock().expect("fixture plugin reads"))
+        std::mem::take(
+            &mut *self
+                .plugin_read_targets
+                .lock()
+                .expect("fixture plugin reads"),
+        )
     }
 }
 
@@ -4177,7 +4190,8 @@ async fn run_parity_matrix(detached_with_handoff: bool, history_mode: bool) -> P
     .await;
     node_a.mgmt.register(reg_a, None).await.unwrap();
 
-    let detached_reader = detached_with_handoff.then(|| FixtureDetachedFileReader::new(world.clone()));
+    let detached_reader =
+        detached_with_handoff.then(|| FixtureDetachedFileReader::new(world.clone()));
     if let Some(reader) = &detached_reader {
         node_a.ingest.set_detached_file_reader(Some(reader.clone()));
     }
@@ -4295,8 +4309,8 @@ async fn run_parity_matrix(detached_with_handoff: bool, history_mode: bool) -> P
         .unwrap();
     assert_eq!(empty_state.active_command_id, None);
     let empty_run = {
-        let mut q = runs::Entity::find()
-            .filter(runs::Column::SubscriptionItemId.eq(&empty_key.item_id));
+        let mut q =
+            runs::Entity::find().filter(runs::Column::SubscriptionItemId.eq(&empty_key.item_id));
         if history_mode {
             q = q.filter(runs::Column::WindowId.is_not_null());
         }
@@ -4413,8 +4427,8 @@ async fn run_parity_matrix(detached_with_handoff: bool, history_mode: bool) -> P
     .await
     .unwrap();
     let att_run = {
-        let mut q = runs::Entity::find()
-            .filter(runs::Column::SubscriptionItemId.eq(&att_key.item_id));
+        let mut q =
+            runs::Entity::find().filter(runs::Column::SubscriptionItemId.eq(&att_key.item_id));
         if history_mode {
             q = q.filter(runs::Column::WindowId.is_not_null());
         }
@@ -4653,16 +4667,16 @@ async fn run_parity_matrix(detached_with_handoff: bool, history_mode: bool) -> P
         node_a.close().await;
         (node_b, captured.job_key.command_id)
     } else {
-        Box::pin(
-            node_a
-                .mgmt
-                .check_subscription_mode_for_test(SPACE, &mp_key.item_id, history_mode),
-        )
+        Box::pin(node_a.mgmt.check_subscription_mode_for_test(
+            SPACE,
+            &mp_key.item_id,
+            history_mode,
+        ))
         .await
         .unwrap();
         let run = {
-            let mut q = runs::Entity::find()
-                .filter(runs::Column::SubscriptionItemId.eq(&mp_key.item_id));
+            let mut q =
+                runs::Entity::find().filter(runs::Column::SubscriptionItemId.eq(&mp_key.item_id));
             if history_mode {
                 q = q.filter(runs::Column::WindowId.is_not_null());
             }
@@ -4697,8 +4711,7 @@ async fn run_parity_matrix(detached_with_handoff: bool, history_mode: bool) -> P
             .runtime
             .into_option()
             .unwrap();
-        let through: serde_json::Value =
-            serde_json::from_slice(&rt.backfills[0].through).unwrap();
+        let through: serde_json::Value = serde_json::from_slice(&rt.backfills[0].through).unwrap();
         assert!(
             through["cursor"].is_null(),
             "failed history page must not advance backfill cursor: {through}"
@@ -4730,11 +4743,11 @@ async fn run_parity_matrix(detached_with_handoff: bool, history_mode: bool) -> P
         .await
         .unwrap();
     }
-    Box::pin(
-        active_node
-            .mgmt
-            .check_subscription_mode_for_test(SPACE, &mp_key.item_id, history_mode),
-    )
+    Box::pin(active_node.mgmt.check_subscription_mode_for_test(
+        SPACE,
+        &mp_key.item_id,
+        history_mode,
+    ))
     .await
     .unwrap();
 
@@ -4758,8 +4771,8 @@ async fn run_parity_matrix(detached_with_handoff: bool, history_mode: bool) -> P
     );
 
     let all_mp_runs = {
-        let mut q = runs::Entity::find()
-            .filter(runs::Column::SubscriptionItemId.eq(&mp_key.item_id));
+        let mut q =
+            runs::Entity::find().filter(runs::Column::SubscriptionItemId.eq(&mp_key.item_id));
         if history_mode {
             q = q.filter(runs::Column::WindowId.is_not_null());
         }
@@ -4790,8 +4803,7 @@ async fn run_parity_matrix(detached_with_handoff: bool, history_mode: bool) -> P
             .runtime
             .into_option()
             .unwrap();
-        let through: serde_json::Value =
-            serde_json::from_slice(&rt.backfills[0].through).unwrap();
+        let through: serde_json::Value = serde_json::from_slice(&rt.backfills[0].through).unwrap();
         assert_eq!(through["cursor"], "hist-mp-2");
         rt.backfills[0].through.clone()
     } else {
@@ -4898,15 +4910,9 @@ async fn p1_deletion_suppression_and_ownership_conflict_enforced_on_new_and_adop
 
     let account_id = create_account(&node_a.store, PROVIDER, "acct-excl").await;
     let target = "creator/deletion-test";
-    let sub_key = create_history_capable_subscription(
-        &node_a.mgmt,
-        PROVIDER,
-        account_id,
-        target,
-        None,
-        true,
-    )
-    .await;
+    let sub_key =
+        create_history_capable_subscription(&node_a.mgmt, PROVIDER, account_id, target, None, true)
+            .await;
 
     // 1) Publish two variants ("original" and "1080p") of the same member.
     let orig_v1 = b"orig-variant-v1".to_vec();
@@ -5230,7 +5236,8 @@ async fn p1_deletion_suppression_and_ownership_conflict_enforced_on_new_and_adop
 
     let mgmt_a = node_a.mgmt.clone();
     let sub_id = sub_key.item_id.clone();
-    let check_a = tokio::spawn(async move { mgmt_a.check_subscription_for_test(SPACE, &sub_id).await });
+    let check_a =
+        tokio::spawn(async move { mgmt_a.check_subscription_for_test(SPACE, &sub_id).await });
     let captured = reader.wait_for_handoff_target("t-handoff-trigger").await;
     let summary = node_a.mgmt.prepare_handoff(10_000).await.unwrap();
     assert!(summary.drained_cleanly, "{summary:?}");
@@ -5290,9 +5297,12 @@ async fn p1_deletion_suppression_and_ownership_conflict_enforced_on_new_and_adop
         .unwrap();
     node_b.mgmt.register(reg_b, None).await.unwrap();
 
-    let settled =
-        wait_for_subscription_settled(&node_b.store, &sub_key.item_id, &captured.job_key.command_id)
-            .await;
+    let settled = wait_for_subscription_settled(
+        &node_b.store,
+        &sub_key.item_id,
+        &captured.job_key.command_id,
+    )
+    .await;
     assert_eq!(settled.state, "completed");
     let adopted_reads: Vec<String> = reader
         .take_read_calls()
@@ -5521,7 +5531,7 @@ async fn p1_deletion_suppression_and_ownership_conflict_enforced_on_new_and_adop
 /// runs AND direct non-subscription file jobs).
 #[tokio::test]
 async fn p1_exact_attempt_identity_preserved_across_discover_describe_and_detached_read_including_adoption()
-{
+ {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let url = sqlite_url(&temp.path().join("p1-attempt-id.sqlite"));
     let cas_dir = temp.path().join("cas");
@@ -5656,8 +5666,11 @@ async fn p1_exact_attempt_identity_preserved_across_discover_describe_and_detach
 
     let mgmt_a = node_a.mgmt.clone();
     let sub_item_id = sub_key.item_id.clone();
-    let sub_check_a =
-        tokio::spawn(async move { mgmt_a.check_subscription_for_test(SPACE, &sub_item_id).await });
+    let sub_check_a = tokio::spawn(async move {
+        mgmt_a
+            .check_subscription_for_test(SPACE, &sub_item_id)
+            .await
+    });
 
     let cap_sub = reader.wait_for_handoff_target("id-item-1").await;
     let cap_direct = reader.wait_for_handoff_target("direct-identity-file").await;
@@ -5738,7 +5751,14 @@ async fn p1_exact_attempt_identity_preserved_across_discover_describe_and_detach
     .await;
     let disc_run = node_b
         .store
-        .admit_subscription(SPACE, &disc_item, "v1", None, None, now.load(Ordering::Acquire))
+        .admit_subscription(
+            SPACE,
+            &disc_item,
+            "v1",
+            None,
+            None,
+            now.load(Ordering::Acquire),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -5746,7 +5766,12 @@ async fn p1_exact_attempt_identity_preserved_across_discover_describe_and_detach
     let disc_claim = node_b
         .ingest
         .jobs()
-        .claim(&disc_job_key, &node_b.store.node_id, "host-a-worker", 60_000)
+        .claim(
+            &disc_job_key,
+            &node_b.store.node_id,
+            "host-a-worker",
+            60_000,
+        )
         .await
         .unwrap();
     let root_dir = node_b
@@ -5855,12 +5880,9 @@ async fn p1_exact_attempt_identity_preserved_across_discover_describe_and_detach
         .unwrap();
     node_b.mgmt.register(reg_b, None).await.unwrap();
 
-    let settled_sub = wait_for_subscription_settled(
-        &node_b.store,
-        &sub_key.item_id,
-        &cap_sub.job_key.command_id,
-    )
-    .await;
+    let settled_sub =
+        wait_for_subscription_settled(&node_b.store, &sub_key.item_id, &cap_sub.job_key.command_id)
+            .await;
     assert_eq!(settled_sub.state, "completed");
     assert_eq!(settled_sub.published, 2);
 
@@ -5924,26 +5946,18 @@ async fn p1_exact_attempt_identity_preserved_across_discover_describe_and_detach
     }
 
     let reads = reader.take_read_calls();
-    assert!(
-        reads
-            .iter()
-            .any(|r| r.target_id == "id-item-1" && r.request_id == expected_sub_req_id && r.attempt == 1)
-    );
-    assert!(
-        reads
-            .iter()
-            .any(|r| r.target_id == "id-item-2" && r.request_id == expected_sub_req_id && r.attempt == 1)
-    );
-    assert!(
-        reads
-            .iter()
-            .any(|r| r.target_id == "direct-identity-file" && r.request_id == expected_direct_req_id && r.attempt == 1)
-    );
-    assert!(
-        reads
-            .iter()
-            .any(|r| r.target_id == "disc-item-2" && r.request_id == expected_disc_req_id && r.attempt == 1)
-    );
+    assert!(reads.iter().any(|r| r.target_id == "id-item-1"
+        && r.request_id == expected_sub_req_id
+        && r.attempt == 1));
+    assert!(reads.iter().any(|r| r.target_id == "id-item-2"
+        && r.request_id == expected_sub_req_id
+        && r.attempt == 1));
+    assert!(reads.iter().any(|r| r.target_id == "direct-identity-file"
+        && r.request_id == expected_direct_req_id
+        && r.attempt == 1));
+    assert!(reads.iter().any(|r| r.target_id == "disc-item-2"
+        && r.request_id == expected_disc_req_id
+        && r.attempt == 1));
     for read in &reads {
         assert_eq!(read.attempt, 1);
         assert_eq!(read.request_id, read.job_key.request_id().unwrap());
@@ -6018,15 +6032,9 @@ async fn p1_proxy_route_lease_detached_on_handoff_without_release_and_released_o
 
     let account_id = create_account(&node_a.store, PROVIDER, "acct-route").await;
     let target = "creator/route-handoff";
-    let sub_key = create_history_capable_subscription(
-        &node_a.mgmt,
-        PROVIDER,
-        account_id,
-        target,
-        None,
-        true,
-    )
-    .await;
+    let sub_key =
+        create_history_capable_subscription(&node_a.mgmt, PROVIDER, account_id, target, None, true)
+            .await;
     let payload = b"route-handoff-file-bytes".to_vec();
     let media = media_target(
         PROVIDER,
@@ -6184,7 +6192,7 @@ async fn p1_proxy_route_lease_detached_on_handoff_without_release_and_released_o
 /// and does not poison shutdown.
 #[tokio::test]
 async fn p1_post_cutover_429_on_adopted_job_persists_provider_hold_defers_sibling_and_survives_restart()
-{
+ {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let url = sqlite_url(&temp.path().join("p1-post-cutover-429.sqlite"));
     let cas_dir = temp.path().join("cas");
@@ -6345,12 +6353,9 @@ async fn p1_post_cutover_429_on_adopted_job_persists_provider_hold_defers_siblin
         .unwrap();
     node_b.mgmt.register(reg_b, None).await.unwrap();
 
-    let settled_a = wait_for_subscription_settled(
-        &node_b.store,
-        &sub_a.item_id,
-        &captured.job_key.command_id,
-    )
-    .await;
+    let settled_a =
+        wait_for_subscription_settled(&node_b.store, &sub_a.item_id, &captured.job_key.command_id)
+            .await;
     assert_eq!(settled_a.state, "failed");
     assert_eq!(
         settled_a.error,

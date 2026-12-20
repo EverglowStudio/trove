@@ -293,7 +293,10 @@ impl PolicyBridgeClient {
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "no policy bridge socket configured")
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no policy bridge socket configured",
+            )
         }))
     }
 
@@ -337,10 +340,7 @@ impl PolicyBridgeClient {
                 }
                 Ok(PolicyBridgeResponse::Fenced { message }) => {
                     if Instant::now() >= deadline {
-                        return Err(PolicyBridgeCallError::Fenced {
-                            epoch,
-                            message,
-                        });
+                        return Err(PolicyBridgeCallError::Fenced { epoch, message });
                     }
                 }
                 Err(err) => {

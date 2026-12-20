@@ -81,8 +81,14 @@ fn d01_exact_single_stage_two_level_rate_percent_and_eta() {
     assert_eq!(initial.waiting_reason, ProgressWaitingReason::Estimating);
     assert_eq!(initial.rate_per_sec, None);
     assert_eq!(initial.eta_seconds, None);
-    assert_eq!(initial.targets["target-a"].waiting_reason, ProgressWaitingReason::Estimating);
-    assert_eq!(initial.targets["target-c"].waiting_reason, ProgressWaitingReason::Queued);
+    assert_eq!(
+        initial.targets["target-a"].waiting_reason,
+        ProgressWaitingReason::Estimating
+    );
+    assert_eq!(
+        initial.targets["target-c"].waiting_reason,
+        ProgressWaitingReason::Queued
+    );
 
     // Sample at 1 Hz for t = 1s..=5s: A advances +4 MiB/s (20->40), B advances +8 MiB/s (20->60).
     for sec in 1..=5u64 {
@@ -321,7 +327,12 @@ fn d02_target_cardinality_mid_window_completion_pagination_and_job_isolation() {
         .expect("download stage meter");
     assert_eq!(dl_stage.completed, 140 * MIB);
     assert_eq!(dl_stage.total, Some(400 * MIB));
-    assert_approx(dl_stage.rate_per_sec, 12.0 * MIB as f64, 1e-3, "mid-window job download rate");
+    assert_approx(
+        dl_stage.rate_per_sec,
+        12.0 * MIB as f64,
+        1e-3,
+        "mid-window job download rate",
+    );
 
     // Simulate 2-page target pagination (page size 2): each page sees 2 targets while job total stays 400 MiB & 12 MiB/s.
     let all_keys: Vec<_> = snap1.targets.keys().cloned().collect();
@@ -336,7 +347,12 @@ fn d02_target_cardinality_mid_window_completion_pagination_and_job_isolation() {
     assert_eq!(snap2.targets_known, 1);
     assert_eq!(snap2.completed, 250 * MIB);
     assert_eq!(snap2.total, Some(500 * MIB));
-    assert_approx(snap2.rate_per_sec, 50.0 * MIB as f64, 1e-3, "job 2 isolated rate");
+    assert_approx(
+        snap2.rate_per_sec,
+        50.0 * MIB as f64,
+        1e-3,
+        "job 2 isolated rate",
+    );
     assert_eq!(snap2.eta_seconds, Some(5));
 }
 
@@ -465,7 +481,13 @@ fn d03_execution_path_parity_parallel_stages_and_99_percent_cap() {
         meter.mark_terminal(TaskState::Succeeded);
         let done_snap = meter.snapshot();
 
-        (parallel_snap, verify_snap, publish_snap, eof_snap, done_snap)
+        (
+            parallel_snap,
+            verify_snap,
+            publish_snap,
+            eof_snap,
+            done_snap,
+        )
     };
 
     let (local_par, local_ver, local_pub, local_eof, local_done) =
@@ -486,9 +508,19 @@ fn d03_execution_path_parity_parallel_stages_and_99_percent_cap() {
         .iter()
         .find(|s| s.phase == TaskPhase::Transfer)
         .unwrap();
-    assert_eq!((dl.completed, dl.total, dl.eta_seconds), (50 * MIB, Some(100 * MIB), Some(5)));
-    assert_eq!((wr.completed, wr.total, wr.eta_seconds), (25 * MIB, Some(100 * MIB), Some(15)));
-    assert_ne!(local_par.total, Some(200 * MIB), "must never sum identical bytes across stages");
+    assert_eq!(
+        (dl.completed, dl.total, dl.eta_seconds),
+        (50 * MIB, Some(100 * MIB), Some(5))
+    );
+    assert_eq!(
+        (wr.completed, wr.total, wr.eta_seconds),
+        (25 * MIB, Some(100 * MIB), Some(15))
+    );
+    assert_ne!(
+        local_par.total,
+        Some(200 * MIB),
+        "must never sum identical bytes across stages"
+    );
     // Critical-path ETA = max(5s, 15s) = 15s (never 5 + 15 = 20s!).
     assert_eq!(local_par.eta_seconds, Some(15));
 
@@ -515,7 +547,10 @@ fn d03_execution_path_parity_parallel_stages_and_99_percent_cap() {
     assert!(local_pub.exact_percent.unwrap() <= 99.0);
     assert!(local_eof.percent.unwrap() <= 99);
     assert!(local_eof.observation_stale);
-    assert_eq!(local_eof.waiting_reason, ProgressWaitingReason::Disconnected);
+    assert_eq!(
+        local_eof.waiting_reason,
+        ProgressWaitingReason::Disconnected
+    );
     assert_eq!(local_eof.eta_seconds, None);
 
     assert_eq!(local_done.percent, Some(100));
@@ -559,7 +594,12 @@ fn d04_unknown_estimated_paused_stalled_backoff_reused_and_disconnect_states() {
     assert_eq!(unknown.total_kind, TaskTotalKind::Unknown);
     assert_eq!(unknown.percent, None);
     assert_eq!(unknown.eta_seconds, None);
-    assert_approx(unknown.rate_per_sec, 5.0 * MIB as f64, 1e-3, "unknown-total rate");
+    assert_approx(
+        unknown.rate_per_sec,
+        5.0 * MIB as f64,
+        1e-3,
+        "unknown-total rate",
+    );
 
     // 2) Estimated total: flagged Estimated and computes estimated ETA.
     clock.advance_secs(2);
@@ -575,7 +615,12 @@ fn d04_unknown_estimated_paused_stalled_backoff_reused_and_disconnect_states() {
     let est = meter.snapshot();
     assert_eq!(est.total_kind, TaskTotalKind::Estimated);
     assert_eq!(est.total, Some(80 * MIB));
-    assert_approx(est.rate_per_sec, 5.0 * MIB as f64, 1e-3, "estimated-total rate");
+    assert_approx(
+        est.rate_per_sec,
+        5.0 * MIB as f64,
+        1e-3,
+        "estimated-total rate",
+    );
     assert_eq!(est.eta_seconds, Some(10)); // (80 - 30) / 5 = 10s
 
     // 3) Zero-rate / stalled: advance 6s with 1 Hz ticks and zero byte delta => Stalled, rate = 0, ETA = None (never infinity!).
@@ -621,7 +666,10 @@ fn d04_unknown_estimated_paused_stalled_backoff_reused_and_disconnect_states() {
         },
     )));
     let resumed_initial = meter.snapshot();
-    assert_eq!(resumed_initial.waiting_reason, ProgressWaitingReason::Estimating);
+    assert_eq!(
+        resumed_initial.waiting_reason,
+        ProgressWaitingReason::Estimating
+    );
     assert_eq!(resumed_initial.rate_per_sec, None);
 
     // Next sample +2 MiB in 1s => exact 2.0 MiB/s (never 32 MiB/s!).
@@ -642,7 +690,12 @@ fn d04_unknown_estimated_paused_stalled_backoff_reused_and_disconnect_states() {
         },
     )));
     let resumed_active = meter.snapshot();
-    assert_approx(resumed_active.rate_per_sec, 2.0 * MIB as f64, 1e-3, "post-resume rate");
+    assert_approx(
+        resumed_active.rate_per_sec,
+        2.0 * MIB as f64,
+        1e-3,
+        "post-resume rate",
+    );
     assert_eq!(resumed_active.eta_seconds, Some(24)); // (80 - 32) / 2 = 24s
 
     // 6) Disconnected stops ETA and marks observation stale.
@@ -779,7 +832,12 @@ fn d05_high_water_retry_accounting_monotonic_rejection_and_restart_convergence()
     assert_eq!(after_retry.targets["video-1"].completed, 50 * MIB);
     assert_eq!(after_retry.targets["video-1"].bytes_retried, 10 * MIB);
     // Effective throughput over those 2s is 10 MiB / 2s = 5.0 MiB/s (not 20 MiB / 2s!).
-    assert_approx(after_retry.rate_per_sec, 5.0 * MIB as f64, 1e-3, "post-retry effective rate");
+    assert_approx(
+        after_retry.rate_per_sec,
+        5.0 * MIB as f64,
+        1e-3,
+        "post-retry effective rate",
+    );
 
     // Process restart / generation bump: sequence resets to 1, resumes at 50 MiB, converges cleanly to 100 MiB.
     clock.advance_secs(1);
@@ -814,7 +872,10 @@ fn d05_high_water_retry_accounting_monotonic_rejection_and_restart_convergence()
         restart_meta(1),
     )));
     // Fresh baseline -> Estimating, zero spike from resumed 50 MiB.
-    assert_eq!(meter.snapshot().waiting_reason, ProgressWaitingReason::Estimating);
+    assert_eq!(
+        meter.snapshot().waiting_reason,
+        ProgressWaitingReason::Estimating
+    );
 
     clock.advance_secs(5);
     assert!(meter.observe_target(TargetObservation::running(
@@ -829,8 +890,17 @@ fn d05_high_water_retry_accounting_monotonic_rejection_and_restart_convergence()
     let converged = meter.snapshot();
     assert_eq!(converged.completed, 100 * MIB);
     assert_eq!(converged.bytes_retried, 10 * MIB);
-    assert_approx(converged.rate_per_sec, 10.0 * MIB as f64, 1e-3, "post-restart rate");
-    assert_eq!(converged.percent, Some(99), "must remain <= 99% before terminal receipt");
+    assert_approx(
+        converged.rate_per_sec,
+        10.0 * MIB as f64,
+        1e-3,
+        "post-restart rate",
+    );
+    assert_eq!(
+        converged.percent,
+        Some(99),
+        "must remain <= 99% before terminal receipt"
+    );
 
     meter.mark_terminal(TaskState::Succeeded);
     assert_eq!(meter.snapshot().percent, Some(100));
@@ -865,7 +935,12 @@ fn p1_10_durable_queued_totals_appear_in_whole_job_totals_percent_and_eta() {
     assert_eq!(pre_active.completed, 100 * MIB);
     assert_eq!(pre_active.total, Some(400 * MIB));
     assert_eq!(pre_active.total_kind, TaskTotalKind::Exact);
-    assert_approx(pre_active.exact_percent, 25.0, 1e-6, "pre-active exact_percent");
+    assert_approx(
+        pre_active.exact_percent,
+        25.0,
+        1e-6,
+        "pre-active exact_percent",
+    );
     assert_eq!(pre_active.waiting_reason, ProgressWaitingReason::Queued);
 
     // t = 0s: Only the 1 active slot (`target-active`) is present in active_targets.
@@ -953,15 +1028,31 @@ fn p1_10_durable_queued_totals_appear_in_whole_job_totals_percent_and_eta() {
         .iter()
         .find(|s| s.phase == TaskPhase::Transfer && s.unit == TaskUnit::Bytes)
         .expect("transfer stage");
-    assert_eq!(dl.completed, 140 * MIB, "no double-counting terminal + active download");
-    assert_eq!(dl.total, Some(400 * MIB), "queued targets included in download denominator");
+    assert_eq!(
+        dl.completed,
+        140 * MIB,
+        "no double-counting terminal + active download"
+    );
+    assert_eq!(
+        dl.total,
+        Some(400 * MIB),
+        "queued targets included in download denominator"
+    );
     assert_eq!(dl.total_kind, TaskTotalKind::Exact);
     assert_approx(dl.percent, 35.0, 1e-6, "whole-job download percent");
     assert_approx(dl.rate_per_sec, 4.0 * MIB as f64, 1e-3, "download rate");
-    assert_eq!(dl.eta_seconds, Some(65), "whole-job ETA includes queued targets (not 15s)");
+    assert_eq!(
+        dl.eta_seconds,
+        Some(65),
+        "whole-job ETA includes queued targets (not 15s)"
+    );
 
     assert_eq!(wr.completed, 130 * MIB);
-    assert_eq!(wr.total, Some(400 * MIB), "queued targets included in transfer denominator");
+    assert_eq!(
+        wr.total,
+        Some(400 * MIB),
+        "queued targets included in transfer denominator"
+    );
     assert_eq!(wr.eta_seconds, Some(68));
 
     // Critical-path job ETA accounts for queued targets across both parallel stages.
@@ -1041,7 +1132,12 @@ fn p1_11_retired_observation_ids_generation_binding_and_sequence_gap_baseline_re
     }
     assert_eq!(meter.observation_generation("obs-a"), Some(1));
     assert!(!meter.is_observation_retired("obs-a"));
-    assert_approx(meter.snapshot().rate_per_sec, 10.0 * MIB as f64, 1e-3, "obs-a rate");
+    assert_approx(
+        meter.snapshot().rate_per_sec,
+        10.0 * MIB as f64,
+        1e-3,
+        "obs-a rate",
+    );
 
     // New observation session `obs-b` in gen=1 retires `obs-a` and resets baseline cleanly.
     clock.advance_secs(1);
@@ -1056,7 +1152,10 @@ fn p1_11_retired_observation_ids_generation_binding_and_sequence_gap_baseline_re
     )));
     assert!(meter.is_observation_retired("obs-a"));
     assert_eq!(meter.observation_generation("obs-b"), Some(1));
-    assert_eq!(meter.snapshot().waiting_reason, ProgressWaitingReason::Estimating);
+    assert_eq!(
+        meter.snapshot().waiting_reason,
+        ProgressWaitingReason::Estimating
+    );
 
     // Delayed observation from retired `obs-a` MUST be rejected even with higher sequence or generation!
     assert!(!meter.observe_target(TargetObservation::running(
@@ -1104,7 +1203,12 @@ fn p1_11_retired_observation_ids_generation_binding_and_sequence_gap_baseline_re
         TaskTotalKind::Exact,
         obs_meta(1, 1, "obs-b", 2),
     )));
-    assert_approx(meter.snapshot().rate_per_sec, 10.0 * MIB as f64, 1e-3, "obs-b pre-gap rate");
+    assert_approx(
+        meter.snapshot().rate_per_sec,
+        10.0 * MIB as f64,
+        1e-3,
+        "obs-b pre-gap rate",
+    );
 
     // Sequence gap on `obs-b`: seq jumps 2 -> 6 (missed 3, 4, 5) with a +50 MiB jump in 1s!
     // Progress high-water advances to 80 MiB, while rate baseline resets cleanly to Estimating
@@ -1120,7 +1224,11 @@ fn p1_11_retired_observation_ids_generation_binding_and_sequence_gap_baseline_re
         obs_meta(1, 1, "obs-b", 6),
     )));
     let gap_snap = meter.snapshot();
-    assert_eq!(gap_snap.completed, 80 * MIB, "progress preserved across sequence gap");
+    assert_eq!(
+        gap_snap.completed,
+        80 * MIB,
+        "progress preserved across sequence gap"
+    );
     assert_eq!(gap_snap.sequence, 6);
     assert_eq!(
         gap_snap.waiting_reason,
@@ -1147,7 +1255,12 @@ fn p1_11_retired_observation_ids_generation_binding_and_sequence_gap_baseline_re
         obs_meta(1, 1, "obs-b", 7),
     )));
     let post_gap = meter.snapshot();
-    assert_approx(post_gap.rate_per_sec, 5.0 * MIB as f64, 1e-3, "post-gap rate");
+    assert_approx(
+        post_gap.rate_per_sec,
+        5.0 * MIB as f64,
+        1e-3,
+        "post-gap rate",
+    );
     assert_eq!(post_gap.eta_seconds, Some(23));
     assert_eq!(post_gap.waiting_reason, ProgressWaitingReason::None);
 

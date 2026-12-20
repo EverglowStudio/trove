@@ -98,7 +98,10 @@ fn publication_identity_is_stable_and_scoped_to_the_actual_mount_root_and_view()
     let operation = identity_key(b"publication", MOUNT, parent, FIRST);
     // These natural keys address the persisted UUID reservations across restarts.
     assert_eq!(boundary, identity_key(b"boundary", MOUNT, parent, FIRST));
-    assert_eq!(operation, identity_key(b"publication", MOUNT, parent, FIRST));
+    assert_eq!(
+        operation,
+        identity_key(b"publication", MOUNT, parent, FIRST)
+    );
     assert_ne!(boundary, operation);
     assert_ne!(boundary, identity_key(b"boundary", MOUNT, parent, SECOND));
     assert_ne!(boundary, identity_key(b"boundary", SECOND, parent, FIRST));
@@ -553,7 +556,10 @@ async fn migrate_rehearsal_converts_reconciles_and_refuses_non_empty_or_live_roo
     .unwrap_err();
     assert!(matches!(err, Error::Invalid(_)));
     assert!(!nested_child.exists());
-    assert_eq!(fs::read(live_root.join("library.sqlite")).unwrap(), b"sentinel");
+    assert_eq!(
+        fs::read(live_root.join("library.sqlite")).unwrap(),
+        b"sentinel"
+    );
 
     // 4. Unsupported legacy snapshot fails pre-flight BEFORE creating target_root on disk.
     let bad_snapshot_path = temp.path().join("bad-snapshot.json");
@@ -618,7 +624,9 @@ async fn m02_cli_dry_run_rejects_nonexistent_subroot_and_accepts_existing_subroo
     library.catalog().initialize().await.unwrap();
     let ts = 1_741_564_800_000i64;
     let file_name = "archive.jpg";
-    let hash = blake3::hash(b"m02-cli-dry-run-payload").to_hex().to_string();
+    let hash = blake3::hash(b"m02-cli-dry-run-payload")
+        .to_hex()
+        .to_string();
     let pres = serde_json::to_value(PresentationFacts {
         original_name: Some(file_name.into()),
         ..Default::default()
@@ -743,7 +751,10 @@ async fn m02_cli_dry_run_rejects_nonexistent_subroot_and_accepts_existing_subroo
         date_creator_split_at: None,
     }];
     let native_def = presets::native_with_providers(&providers);
-    let native_matching = presets::registry().unwrap().compile(&native_def.query).unwrap();
+    let native_matching = presets::registry()
+        .unwrap()
+        .compile(&native_def.query)
+        .unwrap();
     let write_snapshot = |file_name: &str, subroot: Vec<String>| {
         let snapshot = LegacyViewSnapshot {
             entries: vec![LegacyViewEntry {
@@ -846,7 +857,11 @@ async fn m02_cli_dry_run_rejects_nonexistent_subroot_and_accepts_existing_subroo
     })
     .await
     .unwrap();
-    assert!(valid_report.ok, "diagnostics: {:?}", valid_report.diagnostics);
+    assert!(
+        valid_report.ok,
+        "diagnostics: {:?}",
+        valid_report.diagnostics
+    );
     assert!(valid_err.is_none());
     assert!(valid_report.diagnostics.is_empty());
     assert_eq!(valid_report.checked_mounts.len(), 1);

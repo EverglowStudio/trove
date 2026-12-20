@@ -589,10 +589,7 @@ pub async fn connect_tls_h2(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    sender
-        .ready()
-        .await
-        .map_err(|e| format!("h2 ready: {e}"))?;
+    sender.ready().await.map_err(|e| format!("h2 ready: {e}"))?;
     Ok(sender)
 }
 
@@ -836,7 +833,9 @@ async fn run_catalog_probe_loop(
                     .is_some_and(|f| f.hash == expected_hash);
                 let mut guard = metrics.lock().unwrap();
                 if ok {
-                    guard.catalog_uds.record_success(now, latency_ms, latency_ms);
+                    guard
+                        .catalog_uds
+                        .record_success(now, latency_ms, latency_ms);
                     let count = guard.catalog_uds.samples;
                     drop(guard);
                     let _ = catalog_count_tx.send(count);

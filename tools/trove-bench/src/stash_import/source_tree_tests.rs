@@ -873,10 +873,7 @@ async fn saved_program_reads_native_and_stash_leaves_without_creator_groups() {
         ("file-tree", file_definition, file_matching),
     ] {
         let spec = ViewSpec::for_mount(key, definition, matching, Vec::new(), true);
-        let receipt = views
-            .create(key.into(), None, spec, true)
-            .await
-            .unwrap();
+        let receipt = views.create(key.into(), None, spec, true).await.unwrap();
         rows.extend(walk(&library, &receipt.created_items[CREATED_VIEW]).await);
     }
     let files = leaves(&rows);

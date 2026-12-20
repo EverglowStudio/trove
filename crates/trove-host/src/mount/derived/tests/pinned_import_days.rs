@@ -319,7 +319,9 @@ async fn complete_partial(
             .await
             .unwrap()
         else {
-            panic!("the member change should refresh {expected_days:?}, calendar merge {append_days}");
+            panic!(
+                "the member change should refresh {expected_days:?}, calendar merge {append_days}"
+            );
         };
         assert_eq!(dirty_directories.len(), 1 + expected_days.len());
         assert!(dirty_directories.contains(&request.plan.root.key));

@@ -118,8 +118,7 @@ impl<'a> ViewStore<'a> {
             Box::pin(self.validate_references(&spec, Some(&item_id))).await?;
             let encoded = codec::encode(&spec)?;
             let mut item = self.item(item_id.clone()).await?;
-            item.properties
-                .extend(codec::properties(&encoded, enabled));
+            item.properties.extend(codec::properties(&encoded, enabled));
             codec::check_properties_size(&item.properties)?;
             self.library
                 .apply(
@@ -551,9 +550,7 @@ impl<'a> ViewStore<'a> {
         self.validate_references(proposed, Some(&item_id)).await?;
 
         let current = match runtime_providers {
-            Some(providers) => {
-                self.get_with_runtime_providers(item_id, providers).await?
-            }
+            Some(providers) => self.get_with_runtime_providers(item_id, providers).await?,
             None => self.get(item_id).await?,
         };
         let effective_proposed = match runtime_providers {
@@ -590,15 +587,11 @@ impl<'a> ViewStore<'a> {
         };
 
         let (current_entries, current_trunc) = match &current.spec.mount {
-            Some(mount) => {
-                self.collect_mount_diff_entries(mount, &read_state).await?
-            }
+            Some(mount) => self.collect_mount_diff_entries(mount, &read_state).await?,
             None => (BTreeMap::new(), false),
         };
         let (proposed_entries, proposed_trunc) = match &effective_proposed.mount {
-            Some(mount) => {
-                self.collect_mount_diff_entries(mount, &read_state).await?
-            }
+            Some(mount) => self.collect_mount_diff_entries(mount, &read_state).await?,
             None => (BTreeMap::new(), false),
         };
 
@@ -610,11 +603,17 @@ impl<'a> ViewStore<'a> {
         // Group by stable identity token to distinguish renames from add/remove.
         let mut cur_by_identity: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (path, id) in &current_entries {
-            cur_by_identity.entry(id.clone()).or_default().push(path.clone());
+            cur_by_identity
+                .entry(id.clone())
+                .or_default()
+                .push(path.clone());
         }
         let mut prop_by_identity: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (path, id) in &proposed_entries {
-            prop_by_identity.entry(id.clone()).or_default().push(path.clone());
+            prop_by_identity
+                .entry(id.clone())
+                .or_default()
+                .push(path.clone());
         }
 
         let mut matched_old = BTreeSet::new();
@@ -714,12 +713,16 @@ impl<'a> ViewStore<'a> {
         new_spec.validate()?;
 
         let command_id = format!("trove:view:save-as:{}", uuid::Uuid::now_v7());
-        let receipt = self.create(command_id, None, new_spec.clone(), enabled).await?;
+        let receipt = self
+            .create(command_id, None, new_spec.clone(), enabled)
+            .await?;
         let item_id = receipt
             .created_items
             .get(CREATED_VIEW)
             .cloned()
-            .ok_or_else(|| ConnectError::internal("view save_as receipt missing created item id"))?;
+            .ok_or_else(|| {
+                ConnectError::internal("view save_as receipt missing created item id")
+            })?;
         let record = ViewRecord {
             item_id: item_id.clone(),
             spec: new_spec,
@@ -737,11 +740,8 @@ impl<'a> ViewStore<'a> {
         mount: &ViewMountSpec,
         read_state: &ViewReadState,
     ) -> Result<(BTreeMap<String, String>, bool), ConnectError> {
-        let plan = ViewPlan::from_compiled(
-            mount.definition.clone(),
-            mount.matching.clone(),
-            read_state,
-        )?;
+        let plan =
+            ViewPlan::from_compiled(mount.definition.clone(), mount.matching.clone(), read_state)?;
         let effective_root = match Box::pin(self.resolve_subroot(&plan, &mount.subroot)).await {
             Ok(root) => root,
             Err(err) if err.code == weft_core::ErrorCode::NotFound => {
@@ -804,8 +804,8 @@ async fn collect_bounded_entries(
                 } else {
                     format!("{prefix}/{}", entry.name)
                 };
-                let identity_token = serde_json::to_string(&entry.identity)
-                    .unwrap_or_else(|_| path.clone());
+                let identity_token =
+                    serde_json::to_string(&entry.identity).unwrap_or_else(|_| path.clone());
                 out.insert(path.clone(), identity_token);
                 if let ViewTarget::Directory { key } = entry.target {
                     queue.push_back((path, key));

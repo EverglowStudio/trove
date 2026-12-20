@@ -1689,7 +1689,11 @@ async fn cross_workspace_rpc_pause_resume_cancel_retry_repair_have_zero_side_eff
         .await
         .unwrap();
     let paused_binding = h.management.store.binding(&cmd_paused_a).await.unwrap();
-    let _ = h.ingest.pause_by_user(&paused_binding.request.key).await.unwrap();
+    let _ = h
+        .ingest
+        .pause_by_user(&paused_binding.request.key)
+        .await
+        .unwrap();
 
     // Upgrade plugin to `v2` so an unauthorized RetryJob would otherwise create replacement B.
     srv_v1.stop(&h, "trove.browser").await;
@@ -2155,9 +2159,7 @@ async fn rolling_fencing_retry_standby_handoff_no_third_command_and_secret_free(
         None,
     );
     assert_eq!(
-        mgmt_b
-            .active_projection_repair_loops
-            .load(Ordering::SeqCst),
+        mgmt_b.active_projection_repair_loops.load(Ordering::SeqCst),
         0,
         "standby must spawn zero run_projection_repairs loops"
     );
@@ -2442,7 +2444,7 @@ async fn rolling_fencing_retry_standby_handoff_no_third_command_and_secret_free(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p0_1_workspace_scope_only_rejects_cross_workspace_patch_catalog_metadata_and_scoped_unary_rpcs()
-{
+ {
     use crate::api::ManagementService as _;
     use buffa::Message as _;
     use connectrpc::{ErrorCode, HasMessageView as _, RequestContext, ServiceRequest};
@@ -2918,12 +2920,7 @@ async fn p1_3_retry_execution_rejected_when_handoff_pauses_admission_before_work
         Some(cmd_b.as_str())
     );
     let binding_b = h.management.store.binding(&cmd_b).await.unwrap();
-    let JobRecord::Full(snap_b) = h
-        .ingest
-        .jobs()
-        .query(&binding_b.request.key)
-        .await
-        .unwrap()
+    let JobRecord::Full(snap_b) = h.ingest.jobs().query(&binding_b.request.key).await.unwrap()
     else {
         panic!("expected Full snapshot for replacement B");
     };
@@ -3309,11 +3306,7 @@ async fn p1_4_claimed_capture_replacement_paused_by_handoff_recovers_without_thi
     gate_first_read.store(false, Ordering::SeqCst);
 
     let binding_b = mgmt_a.store.binding(&cmd_b).await.unwrap();
-    let JobRecord::Full(snap_b) = ingest_a
-        .jobs()
-        .query(&binding_b.request.key)
-        .await
-        .unwrap()
+    let JobRecord::Full(snap_b) = ingest_a.jobs().query(&binding_b.request.key).await.unwrap()
     else {
         panic!("expected Full snapshot for claimed replacement B");
     };

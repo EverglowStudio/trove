@@ -211,8 +211,7 @@ pub struct EnrichmentStore {
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     fence: Option<EnrichmentFence>,
     #[cfg(test)]
-    write_hook:
-        Option<Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>>,
+    write_hook: Option<Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>>,
 }
 
 impl EnrichmentStore {

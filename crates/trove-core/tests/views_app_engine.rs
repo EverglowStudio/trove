@@ -228,9 +228,10 @@ async fn seed_sim_file(
     import_ms: Option<i64>,
     rating100: Option<i64>,
 ) -> SeededSimFile {
-    let hash = blake3::hash(format!("sim:{title}:{size}:{clarity_score}:{eff_res}:{bitrate}").as_bytes())
-        .to_hex()
-        .to_string();
+    let hash =
+        blake3::hash(format!("sim:{title}:{size}:{clarity_score}:{eff_res}:{bitrate}").as_bytes())
+            .to_hex()
+            .to_string();
     let mut work_props = ItemProperties::new();
     if let Some(r) = rating100 {
         work_props.insert(RATING100.into(), r.into());
@@ -379,7 +380,12 @@ async fn seed_cluster(
             order: ItemOrderTarget::End,
         });
     }
-    library.apply(new_id(), None, muts).await.unwrap().created_items["c"].clone()
+    library
+        .apply(new_id(), None, muts)
+        .await
+        .unwrap()
+        .created_items["c"]
+        .clone()
 }
 
 fn find_seed_ordering_first_before_second(
@@ -727,7 +733,10 @@ async fn a03_work_aggregation_cross_day_merge_scope_and_deletion_revert() {
     assert_eq!(scoped_page.rows.len(), 1);
     let scoped_work = unwrap_work(&scoped_page.rows[0].payload);
     assert_eq!(scoped_work.work_id, w_mixed);
-    assert!(!scoped_work.has_video, "unauthorized video must not leak into Work aggregation");
+    assert!(
+        !scoped_work.has_video,
+        "unauthorized video must not leak into Work aggregation"
+    );
     assert_eq!(scoped_work.media_count, 2);
     assert_eq!(scoped_work.import_day.as_deref(), Some("2026-03-10"));
 
@@ -834,7 +843,11 @@ async fn a06_explicit_rating_clear_star_semantics_locks_and_occ() {
         .patch_work_metadata(&w_star, &clear_patch, None, None)
         .await
         .unwrap();
-    assert!(skipped.skipped_locked_fields.contains(&"rating100".to_owned()));
+    assert!(
+        skipped
+            .skipped_locked_fields
+            .contains(&"rating100".to_owned())
+    );
     assert_eq!(
         library
             .get(w_star.clone())
@@ -952,9 +965,31 @@ async fn g01_similar_four_levels_savings_bands_dedupe_exclusions_and_clarity_ord
 
     // 1. Group A (95, 70) and Group B (90, 80) in SAME (01-exact, 01-2GB+),
     //    and Group C (97, 91) in DIFFERENT band (01-exact, 02-500MB-2GB).
-    let a95 = seed_sim_file(&library, "A-95", 5000, 95, "A", 2160, 8_000_000, None, Some(100)).await;
+    let a95 = seed_sim_file(
+        &library,
+        "A-95",
+        5000,
+        95,
+        "A",
+        2160,
+        8_000_000,
+        None,
+        Some(100),
+    )
+    .await;
     let a70 = seed_sim_file(&library, "A-70", 4000, 70, "C", 1080, 4_000_000, None, None).await;
-    let b90 = seed_sim_file(&library, "B-90", 5000, 90, "A", 2160, 8_000_000, None, Some(80)).await;
+    let b90 = seed_sim_file(
+        &library,
+        "B-90",
+        5000,
+        90,
+        "A",
+        2160,
+        8_000_000,
+        None,
+        Some(80),
+    )
+    .await;
     let b80 = seed_sim_file(&library, "B-80", 4000, 80, "B", 1080, 4_000_000, None, None).await;
     let c97 = seed_sim_file(&library, "C-97", 5000, 97, "A", 2160, 9_000_000, None, None).await;
     let c91 = seed_sim_file(&library, "C-91", 4000, 91, "A", 2160, 8_500_000, None, None).await;
@@ -1098,16 +1133,68 @@ async fn g01_similar_four_levels_savings_bands_dedupe_exclusions_and_clarity_ord
 
     // 2. Remaining exact band boundaries across other tiers (skip empty bands in tier 4!):
     let band_cases = [
-        ("B500", SIM_TIER_HIGH_SIMILAR, 500 * MIB, SIM_SAVINGS_500MB_2GB),
-        ("B499", SIM_TIER_HIGH_SIMILAR, 500 * MIB - 1, SIM_SAVINGS_200MB_500MB),
-        ("B200", SIM_TIER_CLIP_OVERLAP, 200 * MIB, SIM_SAVINGS_200MB_500MB),
-        ("B199", SIM_TIER_CLIP_OVERLAP, 200 * MIB - 1, SIM_SAVINGS_50MB_200MB),
-        ("B050", SIM_TIER_EDIT_MATCH, 50 * MIB, SIM_SAVINGS_50MB_200MB),
-        ("B049", SIM_TIER_EDIT_MATCH, 50 * MIB - 1, SIM_SAVINGS_UNDER_50MB),
+        (
+            "B500",
+            SIM_TIER_HIGH_SIMILAR,
+            500 * MIB,
+            SIM_SAVINGS_500MB_2GB,
+        ),
+        (
+            "B499",
+            SIM_TIER_HIGH_SIMILAR,
+            500 * MIB - 1,
+            SIM_SAVINGS_200MB_500MB,
+        ),
+        (
+            "B200",
+            SIM_TIER_CLIP_OVERLAP,
+            200 * MIB,
+            SIM_SAVINGS_200MB_500MB,
+        ),
+        (
+            "B199",
+            SIM_TIER_CLIP_OVERLAP,
+            200 * MIB - 1,
+            SIM_SAVINGS_50MB_200MB,
+        ),
+        (
+            "B050",
+            SIM_TIER_EDIT_MATCH,
+            50 * MIB,
+            SIM_SAVINGS_50MB_200MB,
+        ),
+        (
+            "B049",
+            SIM_TIER_EDIT_MATCH,
+            50 * MIB - 1,
+            SIM_SAVINGS_UNDER_50MB,
+        ),
     ];
     for (idx, (tag, tier, bytes, _expected_band)) in band_cases.iter().enumerate() {
-        let f1 = seed_sim_file(&library, &format!("{tag}-1"), 2000, 85, "B", 1080, 3_000_000, None, None).await;
-        let f2 = seed_sim_file(&library, &format!("{tag}-2"), 1500, 75, "C", 720, 2_000_000, None, None).await;
+        let f1 = seed_sim_file(
+            &library,
+            &format!("{tag}-1"),
+            2000,
+            85,
+            "B",
+            1080,
+            3_000_000,
+            None,
+            None,
+        )
+        .await;
+        let f2 = seed_sim_file(
+            &library,
+            &format!("{tag}-2"),
+            1500,
+            75,
+            "C",
+            720,
+            2_000_000,
+            None,
+            None,
+        )
+        .await;
         seed_cluster(
             &library,
             &format!("G0001{idx}"),
@@ -1265,11 +1352,34 @@ async fn g01_similar_four_levels_savings_bands_dedupe_exclusions_and_clarity_ord
     //    t2: res 1080, bitrate 8M
     //    t3: res 1080, bitrate 4M, size 9000
     //    t4 & t5: res 1080, bitrate 4M, size 5000 -> tie-broken by file_id ASC!
-    let t1 = seed_sim_file(&library, "Tie-1-res", 5000, 80, "B", 2160, 2_000_000, None, None).await;
-    let t2 = seed_sim_file(&library, "Tie-2-br", 5000, 80, "B", 1080, 8_000_000, None, None).await;
-    let t3 = seed_sim_file(&library, "Tie-3-sz", 9000, 80, "B", 1080, 4_000_000, None, None).await;
-    let t4 = seed_sim_file(&library, "Tie-4-id", 5000, 80, "B", 1080, 4_000_000, None, None).await;
-    let t5 = seed_sim_file(&library, "Tie-5-id", 5000, 80, "B", 1080, 4_000_000, None, None).await;
+    let t1 = seed_sim_file(
+        &library,
+        "Tie-1-res",
+        5000,
+        80,
+        "B",
+        2160,
+        2_000_000,
+        None,
+        None,
+    )
+    .await;
+    let t2 = seed_sim_file(
+        &library, "Tie-2-br", 5000, 80, "B", 1080, 8_000_000, None, None,
+    )
+    .await;
+    let t3 = seed_sim_file(
+        &library, "Tie-3-sz", 9000, 80, "B", 1080, 4_000_000, None, None,
+    )
+    .await;
+    let t4 = seed_sim_file(
+        &library, "Tie-4-id", 5000, 80, "B", 1080, 4_000_000, None, None,
+    )
+    .await;
+    let t5 = seed_sim_file(
+        &library, "Tie-5-id", 5000, 80, "B", 1080, 4_000_000, None, None,
+    )
+    .await;
     let tie_cluster = seed_cluster(
         &library,
         "G00050",
@@ -1277,11 +1387,46 @@ async fn g01_similar_four_levels_savings_bands_dedupe_exclusions_and_clarity_ord
         SIM_TIER_EDIT_MATCH,
         10 * MIB, // 05-under-50MB
         vec![
-            ClusterMemberSeed { file_id: t5.file_id.clone(), rank: 5, ordinal: 5, clarity_score: 80, clarity_grade: "B", eff_res: 1080 },
-            ClusterMemberSeed { file_id: t3.file_id.clone(), rank: 3, ordinal: 3, clarity_score: 80, clarity_grade: "B", eff_res: 1080 },
-            ClusterMemberSeed { file_id: t1.file_id.clone(), rank: 1, ordinal: 1, clarity_score: 80, clarity_grade: "B", eff_res: 2160 },
-            ClusterMemberSeed { file_id: t4.file_id.clone(), rank: 4, ordinal: 4, clarity_score: 80, clarity_grade: "B", eff_res: 1080 },
-            ClusterMemberSeed { file_id: t2.file_id.clone(), rank: 2, ordinal: 2, clarity_score: 80, clarity_grade: "B", eff_res: 1080 },
+            ClusterMemberSeed {
+                file_id: t5.file_id.clone(),
+                rank: 5,
+                ordinal: 5,
+                clarity_score: 80,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
+            ClusterMemberSeed {
+                file_id: t3.file_id.clone(),
+                rank: 3,
+                ordinal: 3,
+                clarity_score: 80,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
+            ClusterMemberSeed {
+                file_id: t1.file_id.clone(),
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 80,
+                clarity_grade: "B",
+                eff_res: 2160,
+            },
+            ClusterMemberSeed {
+                file_id: t4.file_id.clone(),
+                rank: 4,
+                ordinal: 4,
+                clarity_score: 80,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
+            ClusterMemberSeed {
+                file_id: t2.file_id.clone(),
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 80,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
         ],
     )
     .await;
@@ -1392,7 +1537,10 @@ async fn g01_similar_four_levels_savings_bands_dedupe_exclusions_and_clarity_ord
         .filter(|s| s.level == 1 && s.path[0] == SIM_TIER_EXACT)
         .map(|s| s.group_key.as_str())
         .collect();
-    assert_eq!(exact_bands, vec![SIM_SAVINGS_2GB_PLUS, SIM_SAVINGS_500MB_2GB]);
+    assert_eq!(
+        exact_bands,
+        vec![SIM_SAVINGS_2GB_PLUS, SIM_SAVINGS_500MB_2GB]
+    );
 
     // Check equal-clarity tie-breaks inside `tie_cluster`!
     let tie_ids: Vec<String> = page
@@ -1406,7 +1554,13 @@ async fn g01_similar_four_levels_savings_bands_dedupe_exclusions_and_clarity_ord
     last_two.sort();
     assert_eq!(
         tie_ids,
-        vec![t1.file_id, t2.file_id, t3.file_id, last_two[0].clone(), last_two[1].clone()]
+        vec![
+            t1.file_id,
+            t2.file_id,
+            t3.file_id,
+            last_two[0].clone(),
+            last_two[1].clone()
+        ]
     );
 }
 
@@ -1429,8 +1583,30 @@ async fn g02_persistent_random_seed_stability_and_rerandomize() {
 
         let mut cluster_ids = Vec::new();
         for i in 0..8usize {
-            let f1 = seed_sim_file(&library, &format!("C{i}-hi"), 4000, 95, "A", 2160, 8_000_000, None, None).await;
-            let f2 = seed_sim_file(&library, &format!("C{i}-lo"), 3000, 75, "C", 1080, 4_000_000, None, None).await;
+            let f1 = seed_sim_file(
+                &library,
+                &format!("C{i}-hi"),
+                4000,
+                95,
+                "A",
+                2160,
+                8_000_000,
+                None,
+                None,
+            )
+            .await;
+            let f2 = seed_sim_file(
+                &library,
+                &format!("C{i}-lo"),
+                3000,
+                75,
+                "C",
+                1080,
+                4_000_000,
+                None,
+                None,
+            )
+            .await;
             let cid = seed_cluster(
                 &library,
                 &format!("G{:05}", i + 1),
@@ -1438,8 +1614,22 @@ async fn g02_persistent_random_seed_stability_and_rerandomize() {
                 SIM_TIER_EXACT,
                 3 * GIB,
                 vec![
-                    ClusterMemberSeed { file_id: f1.file_id, rank: 1, ordinal: 1, clarity_score: 95, clarity_grade: "A", eff_res: 2160 },
-                    ClusterMemberSeed { file_id: f2.file_id, rank: 2, ordinal: 2, clarity_score: 75, clarity_grade: "C", eff_res: 1080 },
+                    ClusterMemberSeed {
+                        file_id: f1.file_id,
+                        rank: 1,
+                        ordinal: 1,
+                        clarity_score: 95,
+                        clarity_grade: "A",
+                        eff_res: 2160,
+                    },
+                    ClusterMemberSeed {
+                        file_id: f2.file_id,
+                        rank: 2,
+                        ordinal: 2,
+                        clarity_score: 75,
+                        clarity_grade: "C",
+                        eff_res: 1080,
+                    },
                 ],
             )
             .await;
@@ -1500,8 +1690,14 @@ async fn g02_persistent_random_seed_stability_and_rerandomize() {
     let owner = Owner::open(&url).await.unwrap();
     let library = Library::new(Client::direct(owner), "g02");
 
-    let f9a = seed_sim_file(&library, "C9-hi", 4000, 95, "A", 2160, 8_000_000, None, None).await;
-    let f9b = seed_sim_file(&library, "C9-lo", 3000, 75, "C", 1080, 4_000_000, None, None).await;
+    let f9a = seed_sim_file(
+        &library, "C9-hi", 4000, 95, "A", 2160, 8_000_000, None, None,
+    )
+    .await;
+    let f9b = seed_sim_file(
+        &library, "C9-lo", 3000, 75, "C", 1080, 4_000_000, None, None,
+    )
+    .await;
     let c9 = seed_cluster(
         &library,
         "G00009",
@@ -1509,8 +1705,22 @@ async fn g02_persistent_random_seed_stability_and_rerandomize() {
         SIM_TIER_EXACT,
         3 * GIB,
         vec![
-            ClusterMemberSeed { file_id: f9a.file_id, rank: 1, ordinal: 1, clarity_score: 95, clarity_grade: "A", eff_res: 2160 },
-            ClusterMemberSeed { file_id: f9b.file_id, rank: 2, ordinal: 2, clarity_score: 75, clarity_grade: "C", eff_res: 1080 },
+            ClusterMemberSeed {
+                file_id: f9a.file_id,
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 95,
+                clarity_grade: "A",
+                eff_res: 2160,
+            },
+            ClusterMemberSeed {
+                file_id: f9b.file_id,
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 75,
+                clarity_grade: "C",
+                eff_res: 1080,
+            },
         ],
     )
     .await;
@@ -1579,8 +1789,14 @@ async fn g02_persistent_random_seed_stability_and_rerandomize() {
         }
     }
     assert!(rerand_order.contains(&c9));
-    let pos0 = rerand_order.iter().position(|id| id == &initial_order[0]).unwrap();
-    let pos1 = rerand_order.iter().position(|id| id == &initial_order[1]).unwrap();
+    let pos0 = rerand_order
+        .iter()
+        .position(|id| id == &initial_order[0])
+        .unwrap();
+    let pos1 = rerand_order
+        .iter()
+        .position(|id| id == &initial_order[1])
+        .unwrap();
     assert!(pos1 < pos0, "re-randomization must permute cluster order");
 }
 
@@ -1728,12 +1944,78 @@ async fn g03_multikey_and_multilevel_scoped_sorting_and_registry_rejections() {
     // Similar view: 2 clusters in band1 (01-2GB+) and 1 cluster in band2 (05-under-50MB).
     // Give lower-clarity member a LATER import timestamp so switching leaf order to
     // `file.latestImport DESC` reverses intra-cluster order while keeping outer cluster order fixed!
-    let c1_hi = seed_sim_file(&library, "C1-hi-old", 5000, 95, "A", 2160, 8_000_000, Some(t_early), None).await;
-    let c1_lo = seed_sim_file(&library, "C1-lo-new", 4000, 70, "C", 1080, 4_000_000, Some(t_late), None).await;
-    let c2_hi = seed_sim_file(&library, "C2-hi-old", 5000, 95, "A", 2160, 8_000_000, Some(t_early), None).await;
-    let c2_lo = seed_sim_file(&library, "C2-lo-new", 4000, 70, "C", 1080, 4_000_000, Some(t_late), None).await;
-    let c3_a = seed_sim_file(&library, "C3-a", 2000, 90, "A", 1080, 4_000_000, Some(t_early), None).await;
-    let c3_b = seed_sim_file(&library, "C3-b", 1500, 80, "B", 720, 3_000_000, Some(t_late), None).await;
+    let c1_hi = seed_sim_file(
+        &library,
+        "C1-hi-old",
+        5000,
+        95,
+        "A",
+        2160,
+        8_000_000,
+        Some(t_early),
+        None,
+    )
+    .await;
+    let c1_lo = seed_sim_file(
+        &library,
+        "C1-lo-new",
+        4000,
+        70,
+        "C",
+        1080,
+        4_000_000,
+        Some(t_late),
+        None,
+    )
+    .await;
+    let c2_hi = seed_sim_file(
+        &library,
+        "C2-hi-old",
+        5000,
+        95,
+        "A",
+        2160,
+        8_000_000,
+        Some(t_early),
+        None,
+    )
+    .await;
+    let c2_lo = seed_sim_file(
+        &library,
+        "C2-lo-new",
+        4000,
+        70,
+        "C",
+        1080,
+        4_000_000,
+        Some(t_late),
+        None,
+    )
+    .await;
+    let c3_a = seed_sim_file(
+        &library,
+        "C3-a",
+        2000,
+        90,
+        "A",
+        1080,
+        4_000_000,
+        Some(t_early),
+        None,
+    )
+    .await;
+    let c3_b = seed_sim_file(
+        &library,
+        "C3-b",
+        1500,
+        80,
+        "B",
+        720,
+        3_000_000,
+        Some(t_late),
+        None,
+    )
+    .await;
 
     let cid1 = seed_cluster(
         &library,
@@ -1742,8 +2024,22 @@ async fn g03_multikey_and_multilevel_scoped_sorting_and_registry_rejections() {
         SIM_TIER_EXACT,
         3 * GIB,
         vec![
-            ClusterMemberSeed { file_id: c1_hi.file_id, rank: 1, ordinal: 1, clarity_score: 95, clarity_grade: "A", eff_res: 2160 },
-            ClusterMemberSeed { file_id: c1_lo.file_id, rank: 2, ordinal: 2, clarity_score: 70, clarity_grade: "C", eff_res: 1080 },
+            ClusterMemberSeed {
+                file_id: c1_hi.file_id,
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 95,
+                clarity_grade: "A",
+                eff_res: 2160,
+            },
+            ClusterMemberSeed {
+                file_id: c1_lo.file_id,
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 70,
+                clarity_grade: "C",
+                eff_res: 1080,
+            },
         ],
     )
     .await;
@@ -1754,8 +2050,22 @@ async fn g03_multikey_and_multilevel_scoped_sorting_and_registry_rejections() {
         SIM_TIER_EXACT,
         3 * GIB,
         vec![
-            ClusterMemberSeed { file_id: c2_hi.file_id, rank: 1, ordinal: 1, clarity_score: 95, clarity_grade: "A", eff_res: 2160 },
-            ClusterMemberSeed { file_id: c2_lo.file_id, rank: 2, ordinal: 2, clarity_score: 70, clarity_grade: "C", eff_res: 1080 },
+            ClusterMemberSeed {
+                file_id: c2_hi.file_id,
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 95,
+                clarity_grade: "A",
+                eff_res: 2160,
+            },
+            ClusterMemberSeed {
+                file_id: c2_lo.file_id,
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 70,
+                clarity_grade: "C",
+                eff_res: 1080,
+            },
         ],
     )
     .await;
@@ -1766,8 +2076,22 @@ async fn g03_multikey_and_multilevel_scoped_sorting_and_registry_rejections() {
         SIM_TIER_EXACT,
         10 * MIB,
         vec![
-            ClusterMemberSeed { file_id: c3_a.file_id, rank: 1, ordinal: 1, clarity_score: 90, clarity_grade: "A", eff_res: 1080 },
-            ClusterMemberSeed { file_id: c3_b.file_id, rank: 2, ordinal: 2, clarity_score: 80, clarity_grade: "B", eff_res: 720 },
+            ClusterMemberSeed {
+                file_id: c3_a.file_id,
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 90,
+                clarity_grade: "A",
+                eff_res: 1080,
+            },
+            ClusterMemberSeed {
+                file_id: c3_b.file_id,
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 80,
+                clarity_grade: "B",
+                eff_res: 720,
+            },
         ],
     )
     .await;
@@ -1796,7 +2120,10 @@ async fn g03_multikey_and_multilevel_scoped_sorting_and_registry_rejections() {
         .iter()
         .map(|r| unwrap_similar(&r.payload).file_title.as_str())
         .collect();
-    assert_eq!(titles_before, vec!["C2-hi-old", "C2-lo-new", "C1-hi-old", "C1-lo-new"]);
+    assert_eq!(
+        titles_before,
+        vec!["C2-hi-old", "C2-lo-new", "C1-hi-old", "C1-lo-new"]
+    );
 
     // Change ONLY leaf order to `file.latestImport DESC` -> outer order stays [C2, C1]!
     for o in &mut sim_spec.query.orders {
@@ -1816,7 +2143,10 @@ async fn g03_multikey_and_multilevel_scoped_sorting_and_registry_rejections() {
         .iter()
         .map(|r| unwrap_similar(&r.payload).file_title.as_str())
         .collect();
-    assert_eq!(titles_after, vec!["C2-lo-new", "C2-hi-old", "C1-lo-new", "C1-hi-old"]);
+    assert_eq!(
+        titles_after,
+        vec!["C2-lo-new", "C2-hi-old", "C1-lo-new", "C1-hi-old"]
+    );
 
     // Move Random rule to `["similarity"]` (ordering savings bands) with a seed placing
     // `05-under-50MB` BEFORE `01-2GB+`!
@@ -1849,7 +2179,10 @@ async fn g03_multikey_and_multilevel_scoped_sorting_and_registry_rejections() {
         .filter(|s| s.level == 1)
         .map(|s| s.group_key.as_str())
         .collect();
-    assert_eq!(band_order, vec![SIM_SAVINGS_UNDER_50MB, SIM_SAVINGS_2GB_PLUS]);
+    assert_eq!(
+        band_order,
+        vec![SIM_SAVINGS_UNDER_50MB, SIM_SAVINGS_2GB_PLUS]
+    );
 
     // Registry validation rejections: live fields (`run.progress`, `run.rate`, `run.eta`),
     // non-prefix scope, >4 sort keys, unregistered action.
@@ -1880,7 +2213,12 @@ async fn g03_multikey_and_multilevel_scoped_sorting_and_registry_rejections() {
         };
         let err = bad_sort.validate().unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgument);
-        assert!(err.message.as_deref().unwrap_or("").contains("query.orders[0]"));
+        assert!(
+            err.message
+                .as_deref()
+                .unwrap_or("")
+                .contains("query.orders[0]")
+        );
     }
 
     let mut bad_action = work_spec.clone();
@@ -1940,8 +2278,14 @@ async fn g04_large_cluster_keyset_pagination_reverse_invalidation_and_anchor_rel
     )
     .await;
 
-    let n1 = seed_sim_file(&library, "Nbr-1", 5000, 90, "A", 1080, 4_000_000, None, None).await;
-    let n2 = seed_sim_file(&library, "Nbr-2", 4000, 80, "B", 1080, 3_000_000, None, None).await;
+    let n1 = seed_sim_file(
+        &library, "Nbr-1", 5000, 90, "A", 1080, 4_000_000, None, None,
+    )
+    .await;
+    let n2 = seed_sim_file(
+        &library, "Nbr-2", 4000, 80, "B", 1080, 3_000_000, None, None,
+    )
+    .await;
     let nbr_cluster = seed_cluster(
         &library,
         "G00002",
@@ -1949,8 +2293,22 @@ async fn g04_large_cluster_keyset_pagination_reverse_invalidation_and_anchor_rel
         SIM_TIER_EXACT,
         4 * GIB,
         vec![
-            ClusterMemberSeed { file_id: n1.file_id.clone(), rank: 1, ordinal: 1, clarity_score: 90, clarity_grade: "A", eff_res: 1080 },
-            ClusterMemberSeed { file_id: n2.file_id.clone(), rank: 2, ordinal: 2, clarity_score: 80, clarity_grade: "B", eff_res: 1080 },
+            ClusterMemberSeed {
+                file_id: n1.file_id.clone(),
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 90,
+                clarity_grade: "A",
+                eff_res: 1080,
+            },
+            ClusterMemberSeed {
+                file_id: n2.file_id.clone(),
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 80,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
         ],
     )
     .await;
@@ -2024,13 +2382,13 @@ async fn g04_large_cluster_keyset_pagination_reverse_invalidation_and_anchor_rel
         .filter(|s| s.level == 2 && !s.continued_from_previous)
         .map(|s| s.group_key.as_str())
         .collect();
-    assert_eq!(stitched_cluster_headers, vec![big_cluster.as_str(), nbr_cluster.as_str()]);
+    assert_eq!(
+        stitched_cluster_headers,
+        vec![big_cluster.as_str(), nbr_cluster.as_str()]
+    );
 
     // Verify all 129 big_cluster rows are strictly contiguous with zero interleaving and zero duplicates.
-    let all_rows: Vec<_> = [&p1, &p2, &p3]
-        .iter()
-        .flat_map(|p| p.rows.iter())
-        .collect();
+    let all_rows: Vec<_> = [&p1, &p2, &p3].iter().flat_map(|p| p.rows.iter()).collect();
     assert_eq!(all_rows.len(), 131);
     let distinct_row_ids: BTreeSet<&str> = all_rows.iter().map(|r| r.row_id.as_str()).collect();
     assert_eq!(distinct_row_ids.len(), 131);
@@ -2334,11 +2692,66 @@ async fn p0_04_similar_and_works_exclude_out_of_scope_files_artifacts_and_relati
     // Cluster 2: 2 files: g1 (visible work+art+file), g2 (visible work+file, OUT-OF-SCOPE artifact!).
     //            With g2's artifact out of scope, g2 loses its visible binding so Cluster 2 becomes
     //            singleton and MUST be completely hidden!
-    let f1 = seed_sim_file(&library, "Sim-Vis-1", 6000, 95, "A", 2160, 8_000_000, Some(t1), Some(100)).await;
-    let f2 = seed_sim_file(&library, "Sim-Vis-2", 5000, 85, "B", 1080, 6_000_000, Some(t1), Some(80)).await;
-    let f3 = seed_sim_file(&library, "Sim-Secret-File", 7000, 99, "A", 2160, 9_000_000, Some(t1), Some(100)).await;
-    let g1 = seed_sim_file(&library, "Sim-Drop-1", 6000, 90, "A", 1080, 5_000_000, Some(t1), None).await;
-    let g2 = seed_sim_file(&library, "Sim-Secret-Art", 5500, 80, "B", 1080, 4_000_000, Some(t1), None).await;
+    let f1 = seed_sim_file(
+        &library,
+        "Sim-Vis-1",
+        6000,
+        95,
+        "A",
+        2160,
+        8_000_000,
+        Some(t1),
+        Some(100),
+    )
+    .await;
+    let f2 = seed_sim_file(
+        &library,
+        "Sim-Vis-2",
+        5000,
+        85,
+        "B",
+        1080,
+        6_000_000,
+        Some(t1),
+        Some(80),
+    )
+    .await;
+    let f3 = seed_sim_file(
+        &library,
+        "Sim-Secret-File",
+        7000,
+        99,
+        "A",
+        2160,
+        9_000_000,
+        Some(t1),
+        Some(100),
+    )
+    .await;
+    let g1 = seed_sim_file(
+        &library,
+        "Sim-Drop-1",
+        6000,
+        90,
+        "A",
+        1080,
+        5_000_000,
+        Some(t1),
+        None,
+    )
+    .await;
+    let g2 = seed_sim_file(
+        &library,
+        "Sim-Secret-Art",
+        5500,
+        80,
+        "B",
+        1080,
+        4_000_000,
+        Some(t1),
+        None,
+    )
+    .await;
 
     // Look up the Artifact IDs for f1, f2, f3, g1, g2.
     async fn artifact_for(lib: &Library, wid: String) -> String {
@@ -2417,9 +2830,30 @@ async fn p0_04_similar_and_works_exclude_out_of_scope_files_artifacts_and_relati
         SIM_TIER_EXACT,
         3 * GIB,
         vec![
-            ClusterMemberSeed { file_id: f1.file_id.clone(), rank: 1, ordinal: 1, clarity_score: 95, clarity_grade: "A", eff_res: 2160 },
-            ClusterMemberSeed { file_id: f2.file_id.clone(), rank: 2, ordinal: 2, clarity_score: 85, clarity_grade: "B", eff_res: 1080 },
-            ClusterMemberSeed { file_id: f3.file_id.clone(), rank: 3, ordinal: 3, clarity_score: 99, clarity_grade: "A", eff_res: 2160 },
+            ClusterMemberSeed {
+                file_id: f1.file_id.clone(),
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 95,
+                clarity_grade: "A",
+                eff_res: 2160,
+            },
+            ClusterMemberSeed {
+                file_id: f2.file_id.clone(),
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 85,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
+            ClusterMemberSeed {
+                file_id: f3.file_id.clone(),
+                rank: 3,
+                ordinal: 3,
+                clarity_score: 99,
+                clarity_grade: "A",
+                eff_res: 2160,
+            },
         ],
     )
     .await;
@@ -2430,8 +2864,22 @@ async fn p0_04_similar_and_works_exclude_out_of_scope_files_artifacts_and_relati
         SIM_TIER_EXACT,
         2 * GIB,
         vec![
-            ClusterMemberSeed { file_id: g1.file_id.clone(), rank: 1, ordinal: 1, clarity_score: 90, clarity_grade: "A", eff_res: 1080 },
-            ClusterMemberSeed { file_id: g2.file_id.clone(), rank: 2, ordinal: 2, clarity_score: 80, clarity_grade: "B", eff_res: 1080 },
+            ClusterMemberSeed {
+                file_id: g1.file_id.clone(),
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 90,
+                clarity_grade: "A",
+                eff_res: 1080,
+            },
+            ClusterMemberSeed {
+                file_id: g2.file_id.clone(),
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 80,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
         ],
     )
     .await;
@@ -2550,7 +2998,8 @@ async fn p0_04_similar_and_works_exclude_out_of_scope_files_artifacts_and_relati
         ("work.collection", "A-Secret Collection"),
     ] {
         let mut secret_spec = work_spec.clone();
-        secret_spec.query.predicate = Some(AppPredicate::field(field, FieldOp::Eq, json!(secret_val)));
+        secret_spec.query.predicate =
+            Some(AppPredicate::field(field, FieldOp::Eq, json!(secret_val)));
         let page = library
             .view_engine()
             .query_spec(
@@ -2594,7 +3043,10 @@ async fn p0_04_similar_and_works_exclude_out_of_scope_files_artifacts_and_relati
         .iter()
         .map(|r| unwrap_similar(&r.payload).file_id.as_str())
         .collect();
-    assert_eq!(returned_files, vec![f1.file_id.as_str(), f2.file_id.as_str()]);
+    assert_eq!(
+        returned_files,
+        vec![f1.file_id.as_str(), f2.file_id.as_str()]
+    );
     for row in &sim_page.rows {
         let m = unwrap_similar(&row.payload);
         assert_eq!(m.cluster.cluster_id, cluster_1);
@@ -2805,11 +3257,23 @@ async fn p1_01_deep_pagination_parity_cache_hits_and_version_invalidation() {
         .query_spec(&spec, ViewQueryRequest::default())
         .await
         .unwrap();
-    assert_eq!(unwrap_work(&after_edit.rows[0].payload).work_id, first_work_id);
-    assert_eq!(unwrap_work(&after_edit.rows[0].payload).title, "AAA-Updated-Work");
+    assert_eq!(
+        unwrap_work(&after_edit.rows[0].payload).work_id,
+        first_work_id
+    );
+    assert_eq!(
+        unwrap_work(&after_edit.rows[0].payload).title,
+        "AAA-Updated-Work"
+    );
     let stats_after = library.view_engine().cache_stats();
-    assert_eq!(stats_after.misses, 2, "version advance must miss cache immediately");
-    assert!(stats_after.evictions >= 1, "stale version entry must be evicted");
+    assert_eq!(
+        stats_after.misses, 2,
+        "version advance must miss cache immediately"
+    );
+    assert!(
+        stats_after.evictions >= 1,
+        "stale version entry must be evicted"
+    );
     assert_eq!(stats_after.entries, 1);
 
     // Bounded capacity check: issuing 36 distinct random seeds at the same version MUST keep
@@ -2827,7 +3291,13 @@ async fn p1_01_deep_pagination_parity_cache_hits_and_version_invalidation() {
         ];
         let p = library
             .view_engine()
-            .query_spec(&seeded_spec, ViewQueryRequest { limit: 16, ..Default::default() })
+            .query_spec(
+                &seeded_spec,
+                ViewQueryRequest {
+                    limit: 16,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         assert_eq!(p.rows.len(), 16);
@@ -2999,7 +3469,10 @@ async fn p1_02_view_cursors_bind_authorization_scope_and_library_space() {
         )
         .await
         .unwrap();
-    let cursor_space_a = page_all_a.next_cursor.clone().expect("expected next_cursor");
+    let cursor_space_a = page_all_a
+        .next_cursor
+        .clone()
+        .expect("expected next_cursor");
     let err_other_space = lib_b
         .view_engine()
         .query_spec(
@@ -3025,7 +3498,8 @@ async fn p1_02_view_cursors_bind_authorization_scope_and_library_space() {
         app_id: "trove".into(),
         workspace_id: "space-beta".into(),
     };
-    let other_ws_scope_digest = scope_binding_digest(&other_ws_space, &ItemQueryScope::All).unwrap();
+    let other_ws_scope_digest =
+        scope_binding_digest(&other_ws_space, &ItemQueryScope::All).unwrap();
     let other_ws_query_digest = cursor_binding_digest(&structural, &other_ws_scope_digest);
     assert_eq!(
         decoded
@@ -3086,7 +3560,8 @@ async fn p1_03_display_only_authors_tags_and_collection_hydrate_scoped_values() 
     let dir = tempfile::tempdir().unwrap();
     let (_owner, library) = open_library(&dir, "p1_03").await;
 
-    let (work_id, _, _) = seed_work_with_artifacts(&library, "Display Relations Work", None, vec![]).await;
+    let (work_id, _, _) =
+        seed_work_with_artifacts(&library, "Display Relations Work", None, vec![]).await;
     let rels = library
         .apply(
             new_id(),
@@ -3524,7 +3999,10 @@ async fn p1_14_work_rating_command_id_durability_idempotency_and_receipt_check()
             .expect("expected durable no-op receipt");
         assert!(locked_receipt.receipt.durable && locked_receipt.receipt.applied);
         assert!(!locked_receipt.result.changed);
-        assert_eq!(locked_receipt.result.skipped_locked_fields, vec!["rating100"]);
+        assert_eq!(
+            locked_receipt.result.skipped_locked_fields,
+            vec!["rating100"]
+        );
 
         drop(library);
         owner.close().await.unwrap();
@@ -3552,7 +4030,10 @@ async fn p1_14_work_rating_command_id_durability_idempotency_and_receipt_check()
         .await
         .unwrap()
         .expect("durable no-op receipt must survive reopen");
-    assert_eq!(reopened_locked.result.skipped_locked_fields, vec!["rating100"]);
+    assert_eq!(
+        reopened_locked.result.skipped_locked_fields,
+        vec!["rating100"]
+    );
 
     drop(library);
     owner.close().await.unwrap();
@@ -3566,7 +4047,10 @@ async fn p1_14_work_rating_command_id_durability_idempotency_and_receipt_check()
 #[tokio::test]
 async fn g03_similar_work_title_and_rating_grouping_scope_and_cross_layer_reordering() {
     let dir = tempfile::tempdir().unwrap();
-    let url = format!("sqlite:{}", dir.path().join("g03-similar-work-groups.db").display());
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("g03-similar-work-groups.db").display()
+    );
     let owner = Owner::open(&url).await.unwrap();
     let space = "g03-sim-work";
     let library = Library::local(owner.clone(), space);
@@ -3810,15 +4294,17 @@ async fn g03_similar_work_title_and_rating_grouping_scope_and_cross_layer_reorde
             .query_spec(&by_rating_spec, ViewQueryRequest::default())
             .await
             .unwrap();
-        let rating_keys: Vec<String> = page
-            .rows
-            .iter()
-            .map(|r| r.group_path[0].clone())
-            .collect();
+        let rating_keys: Vec<String> = page.rows.iter().map(|r| r.group_path[0].clone()).collect();
         if dir == OrderDirection::Desc {
-            assert_eq!(rating_keys, vec!["100", "100", "080", "060", "000", "unrated"]);
+            assert_eq!(
+                rating_keys,
+                vec!["100", "100", "080", "060", "000", "unrated"]
+            );
         } else {
-            assert_eq!(rating_keys, vec!["000", "060", "080", "100", "100", "unrated"]);
+            assert_eq!(
+                rating_keys,
+                vec!["000", "060", "080", "100", "100", "unrated"]
+            );
         }
     }
 
@@ -4123,11 +4609,7 @@ async fn g03_similar_work_title_and_rating_grouping_scope_and_cross_layer_reorde
         source: ViewSource::Similar,
         query: AppViewQuery {
             predicate: None,
-            groups: vec![
-                "savingsBand".into(),
-                "similarity".into(),
-                "cluster".into(),
-            ],
+            groups: vec!["savingsBand".into(), "similarity".into(), "cluster".into()],
             orders: vec![
                 ScopedOrder::field(
                     std::iter::empty::<&str>(),
@@ -4359,10 +4841,7 @@ async fn g03_similar_work_title_and_rating_grouping_scope_and_cross_layer_reorde
         .map(|r| unwrap_similar(&r.payload).file_id.clone())
         .collect();
     // bitrateBps DESC now puts Zero (12M) BEFORE Alpha (8M)!
-    assert_eq!(
-        c1_after_reorder,
-        vec![f_zero.file_id, f_alpha.file_id]
-    );
+    assert_eq!(c1_after_reorder, vec![f_zero.file_id, f_alpha.file_id]);
     let _ = c2;
     drop(reopened_lib);
     reopened_owner.close().await.unwrap();
@@ -4375,7 +4854,10 @@ async fn g03_similar_work_title_and_rating_grouping_scope_and_cross_layer_reorde
 #[tokio::test]
 async fn work_first_member_selection_unified_across_view_engine_search_and_rpc() {
     let dir = tempfile::tempdir().unwrap();
-    let url = format!("sqlite:{}", dir.path().join("unified-first-member.db").display());
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("unified-first-member.db").display()
+    );
     let owner = Owner::open(&url).await.unwrap();
     let space = "unified-first-member";
     let library = Library::local(owner.clone(), space);
@@ -4686,7 +5168,10 @@ async fn work_first_member_selection_unified_across_view_engine_search_and_rpc()
     let pinned_ver = ItemReadVersion::from(&library.state().await.unwrap());
 
     // 1. Direct helper `order_work_artifacts` orders `art_hi` (earlier import) BEFORE `art_lo`!
-    let mut raw_pairs = vec![(None, Some(ts_late), art_lo.clone()), (None, Some(ts_early), art_hi.clone())];
+    let mut raw_pairs = vec![
+        (None, Some(ts_late), art_lo.clone()),
+        (None, Some(ts_early), art_hi.clone()),
+    ];
     order_work_artifacts(&mut raw_pairs, |(p, t, id)| (*p, *t, id.as_str()));
     assert_eq!(raw_pairs[0].2, art_hi);
     assert_eq!(raw_pairs[1].2, art_lo);
@@ -4706,9 +5191,15 @@ async fn work_first_member_selection_unified_across_view_engine_search_and_rpc()
     let view_work = unwrap_work(&view_page.rows[0].payload);
     assert_eq!(view_work.members.len(), 2);
     assert_eq!(view_work.members[0].artifact_id, art_hi);
-    assert_eq!(view_work.members[0].primary_representation.file_id, f_hi_orig);
+    assert_eq!(
+        view_work.members[0].primary_representation.file_id,
+        f_hi_orig
+    );
     assert_eq!(view_work.members[1].artifact_id, art_lo);
-    assert_eq!(view_work.members[1].primary_representation.file_id, f_lo_orig);
+    assert_eq!(
+        view_work.members[1].primary_representation.file_id,
+        f_lo_orig
+    );
     assert!(view_work.cover.is_some());
 
     // `select_primary_work_member` agrees even if given reversed input slice!
@@ -4716,7 +5207,10 @@ async fn work_first_member_selection_unified_across_view_engine_search_and_rpc()
     reversed_members.reverse();
     let primary_from_helper = select_primary_work_member(&reversed_members).unwrap();
     assert_eq!(primary_from_helper.artifact_id, art_hi);
-    assert_eq!(primary_from_helper.primary_representation.file_id, f_hi_orig);
+    assert_eq!(
+        primary_from_helper.primary_representation.file_id,
+        f_hi_orig
+    );
 
     // 3. `catalog/search.rs` via `Catalog::resolve_search_hit`
     let search_hit = SearchHit {
@@ -4816,7 +5310,10 @@ async fn collect_all_pages(
 #[tokio::test]
 async fn incremental_projection_matches_cold_build_for_works_pushdown_and_similar() {
     let dir = tempfile::tempdir().unwrap();
-    let url = format!("sqlite:{}", dir.path().join("incremental-proj.db").display());
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("incremental-proj.db").display()
+    );
     let owner = Owner::open(&url).await.unwrap();
     let space = "incremental-space";
     let library = Library::local(owner.clone(), space);
@@ -4933,7 +5430,10 @@ async fn incremental_projection_matches_cold_build_for_works_pushdown_and_simila
     let r_after_rate = assert_matches_cold(&recent_spec).await;
     assert_eq!(r_after_rate.len(), 3);
     let s2 = library.view_engine().projection_stats();
-    assert_eq!(s2.full_builds, 1, "rating 1 Work must NOT trigger full rebuild");
+    assert_eq!(
+        s2.full_builds, 1,
+        "rating 1 Work must NOT trigger full rebuild"
+    );
     assert_eq!(s2.incremental_updates, 1);
     assert_eq!(s2.last_incremental_entities_updated, 1);
 
@@ -5099,8 +5599,30 @@ async fn incremental_projection_matches_cold_build_for_works_pushdown_and_simila
     drop(rated_lib);
 
     // 7. Similar incremental projection:
-    let sf1 = seed_sim_file(&library, "SimA", 50 * MIB, 95, "A", 2160, 9_000_000, Some(d1), Some(80)).await;
-    let sf2 = seed_sim_file(&library, "SimB", 50 * MIB, 80, "B", 1080, 5_000_000, Some(d2), Some(40)).await;
+    let sf1 = seed_sim_file(
+        &library,
+        "SimA",
+        50 * MIB,
+        95,
+        "A",
+        2160,
+        9_000_000,
+        Some(d1),
+        Some(80),
+    )
+    .await;
+    let sf2 = seed_sim_file(
+        &library,
+        "SimB",
+        50 * MIB,
+        80,
+        "B",
+        1080,
+        5_000_000,
+        Some(d2),
+        Some(40),
+    )
+    .await;
     let _c1 = seed_cluster(
         &library,
         "G00001",
@@ -5214,8 +5736,7 @@ impl ConnectedViewNode {
             .clone()
             .register_shared(weft_core::rpc::router(handler));
 
-        let (caller, mut requests) =
-            Endpoint::with_service(None, 1402, &VIEW_QUERY_PATHS).unwrap();
+        let (caller, mut requests) = Endpoint::with_service(None, 1402, &VIEW_QUERY_PATHS).unwrap();
         let (server, mut responses) = Endpoint::with_service(
             Some(weft_core::rpc::configured_service(router)),
             1402,
@@ -5319,8 +5840,30 @@ async fn index_cache_budget_exceeds_200k_rows_and_view_query_service_rpc_contrac
         work_ids.push(wid);
     }
 
-    let sf1 = seed_sim_file(&local_lib, "RpcSim1", 40 * MIB, 92, "A", 2160, 8_000_000, Some(base_ts), Some(100)).await;
-    let sf2 = seed_sim_file(&local_lib, "RpcSim2", 40 * MIB, 78, "B", 1080, 4_000_000, Some(base_ts + 1_000), Some(60)).await;
+    let sf1 = seed_sim_file(
+        &local_lib,
+        "RpcSim1",
+        40 * MIB,
+        92,
+        "A",
+        2160,
+        8_000_000,
+        Some(base_ts),
+        Some(100),
+    )
+    .await;
+    let sf2 = seed_sim_file(
+        &local_lib,
+        "RpcSim2",
+        40 * MIB,
+        78,
+        "B",
+        1080,
+        4_000_000,
+        Some(base_ts + 1_000),
+        Some(60),
+    )
+    .await;
     let cluster_id = seed_cluster(
         &local_lib,
         "G00001",
@@ -5443,7 +5986,10 @@ async fn index_cache_budget_exceeds_200k_rows_and_view_query_service_rpc_contrac
         .await
         .unwrap();
     assert!(
-        located.rows.iter().any(|r| r.row_id == target_anchor.row_id),
+        located
+            .rows
+            .iter()
+            .any(|r| r.row_id == target_anchor.row_id),
         "locate_saved_view_anchor must return the page containing the target anchor"
     );
 
@@ -5545,7 +6091,7 @@ async fn index_cache_budget_exceeds_200k_rows_and_view_query_service_rpc_contrac
 
 #[tokio::test]
 async fn incremental_scope_invalidation_handles_intermediate_delete_and_restore_in_reachable_and_roots()
-{
+ {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", dir.path().join("scope-lifecycle.db").display());
     let owner = Owner::open(&url).await.unwrap();
@@ -6013,7 +6559,10 @@ async fn incremental_similar_rediscovers_clusters_after_work_delete_and_restore_
         "restoring Work without edge edits must immediately rediscover its Similar cluster"
     );
     let s2 = library.view_engine().projection_stats();
-    assert_eq!(s2.full_builds, 1, "Work restore must update incrementally without full rebuild");
+    assert_eq!(
+        s2.full_builds, 1,
+        "Work restore must update incrementally without full rebuild"
+    );
     assert_eq!(s2.incremental_updates, 2);
     assert_eq!(s2.last_incremental_entities_updated, 1);
 
@@ -6334,8 +6883,8 @@ async fn concurrent_layer_backfills_and_incremental_updates_never_drop_work_rela
         work_ids.push(wid);
     }
 
-    let make_filter_spec = |name: &str, field: &str, op: FieldOp, value: Option<serde_json::Value>| {
-        ViewSpec {
+    let make_filter_spec =
+        |name: &str, field: &str, op: FieldOp, value: Option<serde_json::Value>| ViewSpec {
             version: VIEW_SPEC_VERSION,
             name: name.into(),
             source: ViewSource::Works,
@@ -6360,8 +6909,7 @@ async fn concurrent_layer_backfills_and_incremental_updates_never_drop_work_rela
             },
             actions: Vec::new(),
             mount: None,
-        }
-    };
+        };
 
     let recent_spec = presets::app_builtin_views()
         .into_iter()

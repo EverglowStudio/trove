@@ -17,13 +17,7 @@ async fn save_program(
     matching: CompiledQuery,
 ) -> Result<String> {
     let views = library.view_store();
-    let spec = ViewSpec::for_mount(
-        name,
-        definition.clone(),
-        matching.clone(),
-        Vec::new(),
-        true,
-    );
+    let spec = ViewSpec::for_mount(name, definition.clone(), matching.clone(), Vec::new(), true);
     let receipt = views
         .create(format!("stash:daily-view:v3:{key}"), None, spec, true)
         .await
@@ -111,9 +105,14 @@ pub(super) async fn save(
         });
     }
     let (definition, matching) = source_tree::location_program(&format!("loc:{key}"), snapshot)?;
-    let item_id =
-        save_program(library, "imported-file", &format!("location:{key}"), definition, matching)
-            .await?;
+    let item_id = save_program(
+        library,
+        "imported-file",
+        &format!("location:{key}"),
+        definition,
+        matching,
+    )
+    .await?;
     selections.push(Selection {
         item_id,
         name: "imported-file".into(),
@@ -178,8 +177,14 @@ pub(super) async fn save(
             },
         },
     };
-    let item_id =
-        save_program(library, "_objects", &format!("objects:{key}"), definition, matching).await?;
+    let item_id = save_program(
+        library,
+        "_objects",
+        &format!("objects:{key}"),
+        definition,
+        matching,
+    )
+    .await?;
     selections.push(Selection {
         item_id,
         name: "_objects".into(),

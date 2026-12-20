@@ -101,7 +101,8 @@ pub struct ManagementStore {
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) paid_inventory: std::sync::Arc<crate::account_inventory::PaidInventory>,
     pub(crate) inventory_wake: std::sync::Arc<tokio::sync::Notify>,
-    pub(crate) adopted_commands: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    pub(crate) adopted_commands:
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     pub(crate) adopted_subscriptions:
         std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     pub(crate) body_conflict_resolution_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -379,21 +380,19 @@ impl ManagementStore {
         if let Some(platform) = &self.platform {
             platform.set_writer_fence(fence);
         } else {
-            *self
-                .writer_fence
-                .write()
-                .expect("management writer fence") = fence;
+            *self.writer_fence.write().expect("management writer fence") = fence;
         }
     }
 
     pub async fn verify_writer_fence(&self, tx: &DatabaseTransaction) -> Result<()> {
         if let Some(platform) = &self.platform {
-            return platform.verify_writer_fence(tx).await.map_err(|error| {
-                match error {
+            return platform
+                .verify_writer_fence(tx)
+                .await
+                .map_err(|error| match error {
                     weft_storage::StoreError::Fenced => Error::Fenced,
                     other => other.into(),
-                }
-            });
+                });
         }
         let fence = self.writer_fence();
         match fence {
@@ -882,10 +881,7 @@ impl ManagementStore {
         } else {
             String::new()
         };
-        let records = rows
-            .into_iter()
-            .map(from_row)
-            .collect::<Result<Vec<_>>>()?;
+        let records = rows.into_iter().map(from_row).collect::<Result<Vec<_>>>()?;
         if let Some(bound) = bound_workspace
             && records
                 .iter()
@@ -1069,10 +1065,7 @@ pub(crate) async fn verify_sidecar_fence_on(
         .column(Alias::new("writer_holder_id"))
         .from(Alias::new("weft_metadata"))
         .and_where(Expr::col(Alias::new("id")).eq(1));
-    let row = connection
-        .query_one(&query)
-        .await?
-        .ok_or(Error::Schema)?;
+    let row = connection.query_one(&query).await?.ok_or(Error::Schema)?;
     let current_epoch: i64 = row.try_get("", "writer_epoch")?;
     let current_holder: String = row.try_get("", "writer_holder_id")?;
     if current_epoch != expected_epoch || current_holder != expected_holder {

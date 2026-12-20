@@ -100,7 +100,8 @@ mod tests {
         assert_eq!(k1, k2);
 
         // Changing parent scope changes the derived key cleanly.
-        let other_scope = canonical_random_key("6b8e34c1", &["01-exact", "02-500MB-2GB"], "cluster-a");
+        let other_scope =
+            canonical_random_key("6b8e34c1", &["01-exact", "02-500MB-2GB"], "cluster-a");
         assert_ne!(k1, other_scope);
 
         // Changing seed changes the derived key cleanly.
@@ -111,9 +112,8 @@ mod tests {
         let mut base = vec!["c1", "c2", "c3", "c4", "c5"];
         base.sort_by(|a, b| compare_random_siblings("6b8e34c1", &["01-exact", "01-2GB+"], a, b));
         let mut expanded = vec!["c1", "c2", "c3", "c4", "c5", "c6", "c7"];
-        expanded.sort_by(|a, b| {
-            compare_random_siblings("6b8e34c1", &["01-exact", "01-2GB+"], a, b)
-        });
+        expanded
+            .sort_by(|a, b| compare_random_siblings("6b8e34c1", &["01-exact", "01-2GB+"], a, b));
         let projected: Vec<&str> = expanded
             .into_iter()
             .filter(|id| base.contains(id))
@@ -126,7 +126,10 @@ mod tests {
         let a = generate_random_seed();
         let b = generate_random_seed();
         assert_eq!(a.len(), 16);
-        assert!(a.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            a.bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
         assert_ne!(a, b);
     }
 }

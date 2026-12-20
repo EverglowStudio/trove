@@ -37,12 +37,7 @@ use trove_core::library::{
         read::ViewReadState,
     },
 };
-use weft_core::{
-    ErrorCode,
-    client::Client,
-    items::MAX_ITEM_PROPERTIES_BYTES,
-    service::Owner,
-};
+use weft_core::{ErrorCode, client::Client, items::MAX_ITEM_PROPERTIES_BYTES, service::Owner};
 
 const OBJECTS_DIR_NAME: &str = "_objects";
 
@@ -83,7 +78,11 @@ fn sample_providers(count: usize) -> Vec<ProviderViewSpec> {
                 3 => NativeViewLayout::SourceTree,
                 _ => NativeViewLayout::ChannelDateFlat,
             };
-            provider_spec(&format!("provider-{i:02}"), &format!("Provider {i:02}"), layout)
+            provider_spec(
+                &format!("provider-{i:02}"),
+                &format!("Provider {i:02}"),
+                layout,
+            )
         })
         .collect()
 }
@@ -825,9 +824,15 @@ async fn m02_mount_equivalence_and_app_builtin_views_parity() {
         .unwrap();
 
     let native_def = presets::native_with_providers(&providers);
-    let native_match = presets::registry().unwrap().compile(&native_def.query).unwrap();
+    let native_match = presets::registry()
+        .unwrap()
+        .compile(&native_def.query)
+        .unwrap();
     let date_type_def = presets::date_type_with_providers(&providers);
-    let date_type_match = presets::registry().unwrap().compile(&date_type_def.query).unwrap();
+    let date_type_match = presets::registry()
+        .unwrap()
+        .compile(&date_type_def.query)
+        .unwrap();
     let (rated_def, rated_match) = presets::rated_program().unwrap();
     let (similar_def, similar_match) = presets::similar_media_program().unwrap();
 
@@ -924,13 +929,17 @@ async fn m02_mount_equivalence_and_app_builtin_views_parity() {
             &native_match,
             vec!["Stash %2F".into(), "data".into()],
         ),
-        ("leg-date-type", &date_type_def, &date_type_match, Vec::new()),
+        (
+            "leg-date-type",
+            &date_type_def,
+            &date_type_match,
+            Vec::new(),
+        ),
         ("leg-similar", &similar_def, &similar_match, Vec::new()),
     ];
 
     for (leg_id, def, matching, subroot) in cases {
-        let ref_plan =
-            ViewPlan::from_compiled(def.clone(), matching.clone(), &read_state).unwrap();
+        let ref_plan = ViewPlan::from_compiled(def.clone(), matching.clone(), &read_state).unwrap();
         let migrated_id = &receipt.id_map[leg_id];
         let eq = verify_mount_equivalence(&library, &ref_plan, &library, migrated_id, &subroot)
             .await
@@ -973,7 +982,10 @@ async fn m02_mount_equivalence_and_app_builtin_views_parity() {
             .unwrap_or_else(|e| panic!("builtin {} failed validate: {e:?}", b.id));
     }
     let imported_builtin = builtins.iter().find(|b| b.id == "imported_file").unwrap();
-    assert_eq!(imported_builtin.spec.presentation.layout, ViewLayout::Column);
+    assert_eq!(
+        imported_builtin.spec.presentation.layout,
+        ViewLayout::Column
+    );
     assert_eq!(
         imported_builtin.spec.source,
         ViewSource::Directory {
@@ -1278,10 +1290,7 @@ async fn f01_save_as_views_remain_isolated_across_edits_and_reopen() {
             },
         }];
         let ver = Some(library.state().await.unwrap().applied_version);
-        store
-            .replace(new_id(), ver, edited_rec)
-            .await
-            .unwrap();
+        store.replace(new_id(), ver, edited_rec).await.unwrap();
 
         (
             mount_id,
@@ -1363,7 +1372,7 @@ async fn f01_save_as_views_remain_isolated_across_edits_and_reopen() {
 
 #[tokio::test]
 async fn p1_07_equivalence_traverses_paginated_root_beyond_128_enforces_limit_and_checks_binding_identity()
-{
+ {
     let dir = tempfile::tempdir().unwrap();
     let (_owner, library) = open_library(&dir, "p1_07_main").await;
 
@@ -1388,7 +1397,10 @@ async fn p1_07_equivalence_traverses_paginated_root_beyond_128_enforces_limit_an
             properties: [
                 (SOURCE_PROVIDER.into(), "local".into()),
                 (RATING100.into(), 80.into()),
-                (TimeField::Published.property().into(), (ts + i64::from(i)).into()),
+                (
+                    TimeField::Published.property().into(),
+                    (ts + i64::from(i)).into(),
+                ),
             ]
             .into(),
             file: None,
@@ -1403,7 +1415,10 @@ async fn p1_07_equivalence_traverses_paginated_root_beyond_128_enforces_limit_an
                 (MEDIA_KIND.into(), "image".into()),
                 (MEDIA_MIME.into(), "image/jpeg".into()),
                 (MEDIA_ROLE.into(), "primary".into()),
-                (TimeField::LatestImport.property().into(), (ts + i64::from(i)).into()),
+                (
+                    TimeField::LatestImport.property().into(),
+                    (ts + i64::from(i)).into(),
+                ),
                 (PRESENTATION_FACTS.into(), pres.clone()),
             ]
             .into(),
@@ -1491,7 +1506,11 @@ async fn p1_07_equivalence_traverses_paginated_root_beyond_128_enforces_limit_an
     let report = verify_mount_equivalence(&library, &ref_plan, &library, migrated_id, &[])
         .await
         .unwrap();
-    assert!(report.is_equivalent(), "mismatches: {:?}", report.mismatches);
+    assert!(
+        report.is_equivalent(),
+        "mismatches: {:?}",
+        report.mismatches
+    );
     assert!(
         report.entry_count >= 140,
         "expected >= 140 entries, got {}",
@@ -1752,8 +1771,21 @@ async fn p1_08_interrupted_migration_replay_after_rollback_recreates_live_items(
         .unwrap();
     assert!(!single_ok.idempotent_replay);
     let solo_id = &single_ok.id_map["solo-mount"];
-    assert!(single_target.get(solo_id.clone()).await.unwrap().summary.alive);
-    assert!(single_target.view_store().get(solo_id.clone()).await.is_ok());
+    assert!(
+        single_target
+            .get(solo_id.clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+    assert!(
+        single_target
+            .view_store()
+            .get(solo_id.clone())
+            .await
+            .is_ok()
+    );
 }
 
 // ============================================================================
@@ -1861,7 +1893,11 @@ async fn m02_dry_run_and_reconcile_reject_nonexistent_and_file_subroots() {
     );
 
     // 3. Subroot pointing to a file instead of a directory -> FailedPrecondition, zero writes.
-    let file_subroot = make_snapshot(vec!["Stash %2F".into(), "data".into(), "archive.jpg".into()]);
+    let file_subroot = make_snapshot(vec![
+        "Stash %2F".into(),
+        "data".into(),
+        "archive.jpg".into(),
+    ]);
     let file_err = dry_run_migration(&target, &file_subroot, None)
         .await
         .unwrap_err();

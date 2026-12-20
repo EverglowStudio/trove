@@ -244,14 +244,8 @@ pub async fn run(
     let providers = options.date_providers()?;
     let space = library.space();
     let local = Library::local(host.files().owner(), &space.workspace_id);
-    let supplied = library
-        .state()
-        .await
-        .map_err(|_| Failure("view_state"))?;
-    let owned = local
-        .state()
-        .await
-        .map_err(|_| Failure("view_state"))?;
+    let supplied = library.state().await.map_err(|_| Failure("view_state"))?;
+    let owned = local.state().await.map_err(|_| Failure("view_state"))?;
     if supplied.key != owned.key || supplied.epoch != owned.epoch {
         return Err(Failure("view_host_mismatch"));
     }
@@ -636,10 +630,7 @@ mod tests {
             .create("save".into(), None, spec.clone(), true)
             .await
             .unwrap();
-        let repeated = views
-            .create("save".into(), None, spec, true)
-            .await
-            .unwrap();
+        let repeated = views.create("save".into(), None, spec, true).await.unwrap();
         assert!(repeated.receipt.duplicate);
         assert_eq!(first.created_items, repeated.created_items);
         let id = first.created_items[CREATED_VIEW].clone();
@@ -648,14 +639,10 @@ mod tests {
             ItemContentKind::Metadata
         );
         let plan = views.open_mount(id.clone()).await.unwrap();
-        let zero = {
-            views.page_mount(
-                id.clone(),
-                request(&plan, plan.root.clone(), String::new()),
-            )
-        }
-        .await
-        .unwrap();
+        let zero =
+            { views.page_mount(id.clone(), request(&plan, plan.root.clone(), String::new())) }
+                .await
+                .unwrap();
         assert!(zero.has_more);
         assert_eq!(zero.entries.len(), 1);
         assert!(
@@ -685,11 +672,10 @@ mod tests {
             .page_mount(id.clone(), request(&plan, key.clone(), String::new()))
             .await
             .unwrap();
-        let two = {
-            views.page_mount(id.clone(), request(&plan, key.clone(), one.through.clone()))
-        }
-        .await
-        .unwrap();
+        let two =
+            { views.page_mount(id.clone(), request(&plan, key.clone(), one.through.clone())) }
+                .await
+                .unwrap();
         assert!(one.has_more && !two.has_more);
         assert_ne!(one.entries[0].identity, two.entries[0].identity);
         for (entry, expected_artifact) in [

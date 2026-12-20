@@ -120,7 +120,10 @@ impl OwnerGenerationGate {
         writer_fence: &RwLock<WriterFence>,
     ) -> Result<OwnerGenerationGuard> {
         let state = self.state.lock().expect("management owner lifecycle");
-        let current_fence = writer_fence.read().expect("management writer fence").clone();
+        let current_fence = writer_fence
+            .read()
+            .expect("management writer fence")
+            .clone();
         if matches!(current_fence, WriterFence::ReadOnly) {
             return Err(Error::Fenced);
         }
@@ -244,7 +247,10 @@ impl OwnerGenerationGuard {
         {
             return Err(Error::Fenced);
         }
-        let current_fence = writer_fence.read().expect("management writer fence").clone();
+        let current_fence = writer_fence
+            .read()
+            .expect("management writer fence")
+            .clone();
         if matches!(current_fence, WriterFence::ReadOnly)
             || current_fence != self.acquired_fence
             || !fence_matches_generation_epoch(self.generation.epoch, &current_fence)

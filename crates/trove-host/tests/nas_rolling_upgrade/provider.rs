@@ -33,7 +33,8 @@ use weft_plugin_sdk::{
     ActionRequest, ActionResponse, Call, CancellationToken, ConnectError, DiscoverRequest,
     DiscoveryFrame, DiscoverySkip, DiscoveryStream, ErrorDetail, MAX_CHUNK_BYTES, Manifest,
     PROTOCOL_VERSION, Plugin, PluginStream, REQUEST_CAPACITY_DETAIL, ReadFrame, ReadRequest,
-    RequestCapacity, Server, SkipReason, SkipUnit, Target, incremental_discovery::Start as Boundary,
+    RequestCapacity, Server, SkipReason, SkipUnit, Target,
+    incremental_discovery::Start as Boundary,
 };
 
 pub const PROVIDER_ID: &str = "rolling.fixture";
@@ -987,18 +988,22 @@ impl Plugin for RollingProvider {
                         .flatten()
                 })
                 .map(str::to_owned)
-                .or_else(|| {
-                    val.get("proxy")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                });
+                .or_else(|| val.get("proxy").and_then(|v| v.as_str()).map(str::to_owned));
             if let Some(u) = val.get("url").and_then(|v| v.as_str()) {
                 u.to_owned()
             } else {
-                format!("{}/file/{}", self.source_url.trim_end_matches('/'), target_id)
+                format!(
+                    "{}/file/{}",
+                    self.source_url.trim_end_matches('/'),
+                    target_id
+                )
             }
         } else {
-            format!("{}/file/{}", self.source_url.trim_end_matches('/'), target_id)
+            format!(
+                "{}/file/{}",
+                self.source_url.trim_end_matches('/'),
+                target_id
+            )
         };
 
         // BLOCKED(P1 #18): `weft-route` gates `EngineSource::Fixture` behind `#[cfg(test)]`
@@ -1252,11 +1257,13 @@ impl trove_integration_sdk::Integration for RollingProvider {
             },
             identity_format: fmt.clone(),
             account_format: fmt.clone(),
-            capabilities: vec![trove_integration_protocol::CapabilitySpec::ExternalOperation {
-                version: 1,
-                formats: vec![fmt.clone()],
-                reference_formats: vec![fmt],
-            }],
+            capabilities: vec![
+                trove_integration_protocol::CapabilitySpec::ExternalOperation {
+                    version: 1,
+                    formats: vec![fmt.clone()],
+                    reference_formats: vec![fmt],
+                },
+            ],
         }
     }
 
@@ -1311,10 +1318,14 @@ impl trove_integration_sdk::Integration for RollingProvider {
             let _ = f.write_all(line.as_bytes());
             let _ = f.flush();
         }
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(60), call.cancelled.cancelled())
-                .await;
-        Err(ConnectError::canceled("paid dispatch interrupted by cutover"))
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            call.cancelled.cancelled(),
+        )
+        .await;
+        Err(ConnectError::canceled(
+            "paid dispatch interrupted by cutover",
+        ))
     }
 }
 
@@ -1333,11 +1344,10 @@ fn build_429_error_from_marker(marker_path: &Path) -> ConnectError {
             .filter(|s| !s.is_empty())
             .collect()
     };
-    let mut err = ConnectError::resource_exhausted("upstream 429 rate limited after cutover")
-        .with_detail(ErrorDetail::from_message(
-            REQUEST_CAPACITY_DETAIL,
-            &RequestCapacity::default(),
-        ));
+    let mut err =
+        ConnectError::resource_exhausted("upstream 429 rate limited after cutover").with_detail(
+            ErrorDetail::from_message(REQUEST_CAPACITY_DETAIL, &RequestCapacity::default()),
+        );
     for val in values {
         err.trailers_mut()
             .append("retry-after", val.parse().expect("retry-after header"));
@@ -1347,8 +1357,7 @@ fn build_429_error_from_marker(marker_path: &Path) -> ConnectError {
 
 /// Entrypoint for the self-exec `rolling_provider` subprocess.
 pub async fn run_provider_process() {
-    let plugin_id =
-        std::env::var("ROLLING_PROVIDER_ID").unwrap_or_else(|_| PROVIDER_ID.to_owned());
+    let plugin_id = std::env::var("ROLLING_PROVIDER_ID").unwrap_or_else(|_| PROVIDER_ID.to_owned());
     let artifact = std::env::var("ROLLING_PROVIDER_ARTIFACT")
         .unwrap_or_else(|_| PROVIDER_ARTIFACT_V1.to_owned());
     let source_url =
@@ -1414,9 +1423,8 @@ pub async fn run_provider_process() {
 pub fn write_provider_wrapper(dir: &Path, filename: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current test executable");
     let escaped = exe.to_str().expect("utf8 exe").replace('\'', "'\\''");
-    let script = format!(
-        "#!/bin/sh\nexec '{escaped}' --exact rolling_provider --ignored --nocapture\n"
-    );
+    let script =
+        format!("#!/bin/sh\nexec '{escaped}' --exact rolling_provider --ignored --nocapture\n");
     let path = dir.join(filename);
     let mut file = fs::OpenOptions::new()
         .create(true)
@@ -1497,7 +1505,10 @@ pub fn write_plugins_manifest_with_extra_env(
     let manifest_path = dir.join("plugins.json");
     let mut env_map = serde_json::Map::new();
     env_map.insert("ROLLING_PROVIDER_ID".into(), json!(PROVIDER_ID));
-    env_map.insert("ROLLING_PROVIDER_ARTIFACT".into(), json!(PROVIDER_ARTIFACT_V1));
+    env_map.insert(
+        "ROLLING_PROVIDER_ARTIFACT".into(),
+        json!(PROVIDER_ARTIFACT_V1),
+    );
     env_map.insert("ROLLING_SOURCE_URL".into(), json!(source_url));
     env_map.insert("ROLLING_S1_BYTES".into(), json!(s1_bytes.to_string()));
     env_map.insert("ROLLING_S2_BYTES".into(), json!(s2_bytes.to_string()));

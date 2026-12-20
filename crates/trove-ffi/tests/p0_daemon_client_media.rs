@@ -46,8 +46,8 @@ use trove_ui::{
     MediaPaneBinding, MediaSequence, MediaStageIntent, MediaStageReply, OutputLease,
     PageRequestDirection, Pane, PaneKind, PaneNode, PersistedPendingCommand,
     ThumbnailDerivationKind, ThumbnailIntent, ThumbnailKey, ThumbnailPixelTier, ThumbnailReply,
-    ThumbnailRequest, ViewEditorIntent, ViewEditorPhase, ViewEditorSnapshot, ViewIntent,
-    ViewPhase, ViewSnapshot, WorkMediaGroup, WorkRatingInput, WorkspaceIntent, WorkspaceSnapshot,
+    ThumbnailRequest, ViewEditorIntent, ViewEditorPhase, ViewEditorSnapshot, ViewIntent, ViewPhase,
+    ViewSnapshot, WorkMediaGroup, WorkRatingInput, WorkspaceIntent, WorkspaceSnapshot,
 };
 use weft_core::{
     file_http::MAX_HTTP_READERS,
@@ -111,9 +111,8 @@ struct Mp4ContainerSummary {
 fn generate_playable_multichunk_mp4(staging_dir: &Path, name: &str, seed: u8) -> Vec<u8> {
     let out_path = staging_dir.join(format!("gen-{seed}-{name}"));
     let noise_strength = 30 + (seed % 9);
-    let filter = format!(
-        "testsrc2=size=160x120:rate=30:duration=2,noise=alls={noise_strength}:allf=t"
-    );
+    let filter =
+        format!("testsrc2=size=160x120:rate=30:duration=2,noise=alls={noise_strength}:allf=t");
     let status = ProcessCommand::new("ffmpeg")
         .args([
             "-v",
@@ -216,7 +215,10 @@ fn verify_playable_mp4_container(bytes: &[u8]) -> Mp4ContainerSummary {
         let dur = u32::from_be_bytes(mvhd[16..20].try_into().unwrap()) as u64;
         (ts, dur)
     };
-    assert!(timescale > 0 && duration > 0, "mvhd must have positive duration");
+    assert!(
+        timescale > 0 && duration > 0,
+        "mvhd must have positive duration"
+    );
     let duration_us = duration.saturating_mul(1_000_000) / timescale;
 
     let mut found_video_track = None;
@@ -272,13 +274,19 @@ fn verify_playable_mp4_container(bytes: &[u8]) -> Mp4ContainerSummary {
         let stsz = &stbl[stsz_s..stsz_e];
         let uniform_size = u32::from_be_bytes(stsz[4..8].try_into().unwrap());
         let sample_count = u32::from_be_bytes(stsz[8..12].try_into().unwrap());
-        assert!(sample_count >= 30, "expected >= 30 video samples, got {sample_count}");
+        assert!(
+            sample_count >= 30,
+            "expected >= 30 video samples, got {sample_count}"
+        );
         let first_sample_size = if uniform_size > 0 {
             uniform_size
         } else {
             u32::from_be_bytes(stsz[12..16].try_into().unwrap())
         };
-        assert!(first_sample_size > 0, "first H.264 sample must be non-empty");
+        assert!(
+            first_sample_size > 0,
+            "first H.264 sample must be non-empty"
+        );
 
         let first_sample_offset = if let Some((_, s, e)) =
             stbl_boxes.iter().find(|(t, _, _)| t == b"stco").copied()
@@ -286,9 +294,7 @@ fn verify_playable_mp4_container(bytes: &[u8]) -> Mp4ContainerSummary {
             let stco = &stbl[s..e];
             assert!(u32::from_be_bytes(stco[4..8].try_into().unwrap()) > 0);
             u32::from_be_bytes(stco[8..12].try_into().unwrap()) as u64
-        } else if let Some((_, s, e)) =
-            stbl_boxes.iter().find(|(t, _, _)| t == b"co64").copied()
-        {
+        } else if let Some((_, s, e)) = stbl_boxes.iter().find(|(t, _, _)| t == b"co64").copied() {
             let co64 = &stbl[s..e];
             assert!(u32::from_be_bytes(co64[4..8].try_into().unwrap()) > 0);
             u64::from_be_bytes(co64[8..16].try_into().unwrap())
@@ -339,13 +345,14 @@ async fn drive_media_stage_close_with_host_acks(stage: &Arc<TroveUiMediaStage>) 
         .expect("dispatch MediaStageIntent::Close");
 
     // 1. StoppingAudio -> MUST wait for host `AudioStopped`!
-    let (_, stop_snap): (_, serde_json::Value) = wait_envelope(&mut states, |v: &serde_json::Value| {
-        v["close_phase"]["phase"] == "stopping_audio"
-            && v["pending_work"]
-                .as_array()
-                .is_some_and(|arr| arr.iter().any(|w| w["work"]["kind"] == "stop_audio"))
-    })
-    .await;
+    let (_, stop_snap): (_, serde_json::Value) =
+        wait_envelope(&mut states, |v: &serde_json::Value| {
+            v["close_phase"]["phase"] == "stopping_audio"
+                && v["pending_work"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|w| w["work"]["kind"] == "stop_audio"))
+        })
+        .await;
     let stop_task_id = stop_snap["pending_work"]
         .as_array()
         .unwrap()
@@ -366,9 +373,9 @@ async fn drive_media_stage_close_with_host_acks(stage: &Arc<TroveUiMediaStage>) 
     let (_, release_snap): (_, serde_json::Value) =
         wait_envelope(&mut states, |v: &serde_json::Value| {
             v["close_phase"]["phase"] == "releasing_surfaces"
-                && v["pending_work"].as_array().is_some_and(|arr| {
-                    arr.iter().any(|w| w["work"]["kind"] == "release_surfaces")
-                })
+                && v["pending_work"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|w| w["work"]["kind"] == "release_surfaces"))
         })
         .await;
     let release_task_id = release_snap["pending_work"]
@@ -605,7 +612,10 @@ async fn seed_work_in_dir(library: &Library, spec: SeedWorkSpec<'_>) -> (String,
         )
         .await
         .expect("seed work");
-    (res.created_items["w"].clone(), res.created_items["f"].clone())
+    (
+        res.created_items["w"].clone(),
+        res.created_items["f"].clone(),
+    )
 }
 
 #[tokio::test]
@@ -622,7 +632,11 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         .await
         .expect("TroveHost::initialize");
     let endpoints = host.listen().expect("TroveHost::listen");
-    let platform_sock = endpoints.platform.to_str().expect("utf8 platform_sock").to_owned();
+    let platform_sock = endpoints
+        .platform
+        .to_str()
+        .expect("utf8 platform_sock")
+        .to_owned();
     let management_sock = endpoints
         .management
         .to_str()
@@ -642,11 +656,16 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     let mp4_manifest = import_blob(&host, &staging_dir, "aurora-clip.mp4", &mp4_bytes).await;
     let revocable_manifest =
         import_blob(&host, &staging_dir, "grant-check.mp4", &revocable_mp4_bytes).await;
-    let other_manifest = import_blob(&host, &staging_dir, "other-secret.png", &other_ws_bytes).await;
+    let other_manifest =
+        import_blob(&host, &staging_dir, "other-secret.png", &other_ws_bytes).await;
 
     let owner = host.files().owner();
     let ws_p0_lib = Library::local(owner.clone(), WS_P0);
-    ws_p0_lib.catalog().initialize().await.expect("catalog init");
+    ws_p0_lib
+        .catalog()
+        .initialize()
+        .await
+        .expect("catalog init");
     ws_p0_lib
         .view_store()
         .initialize()
@@ -860,7 +879,10 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     // Legacy directory view is at root (only `photos` and `videos` folders, zero direct files).
     let root_view = daemon_lib.snapshot();
     assert!(
-        root_view.entries.iter().all(|e| e.kind == LibraryItemKind::Folder),
+        root_view
+            .entries
+            .iter()
+            .all(|e| e.kind == LibraryItemKind::Folder),
         "root directory should only contain folders, not nested media files"
     );
 
@@ -947,7 +969,10 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         .await
         .expect("request initial page");
     let (_, recent_snap): (_, ViewSnapshot) =
-        wait_envelope(&mut view_states, |v: &ViewSnapshot| v.phase == ViewPhase::Ready).await;
+        wait_envelope(&mut view_states, |v: &ViewSnapshot| {
+            v.phase == ViewPhase::Ready
+        })
+        .await;
     let listed_work_ids: BTreeSet<&str> = recent_snap
         .rows
         .iter()
@@ -974,10 +999,11 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         .await
         .expect("UpdateSearchText");
     let search_gen = after_query_env.generation;
-    let (_, search_snap): (_, ViewSnapshot) = wait_envelope(&mut view_states, |v: &ViewSnapshot| {
-        v.search.is_active && v.generation >= search_gen && v.phase == ViewPhase::Ready
-    })
-    .await;
+    let (_, search_snap): (_, ViewSnapshot) =
+        wait_envelope(&mut view_states, |v: &ViewSnapshot| {
+            v.search.is_active && v.generation >= search_gen && v.phase == ViewPhase::Ready
+        })
+        .await;
     let search_hit_ids: BTreeSet<&str> = search_snap
         .rows
         .iter()
@@ -1531,7 +1557,10 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     .await;
     let rated_item = ws_p0_lib.get(mp4_work_id.clone()).await.unwrap();
     assert_eq!(
-        rated_item.properties.get(RATING100).and_then(|v| v.as_i64()),
+        rated_item
+            .properties
+            .get(RATING100)
+            .and_then(|v| v.as_i64()),
         Some(80)
     );
     let version_after_rate = match &after_rate.commands[&cmd_rate].status {
@@ -1735,7 +1764,10 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         .await
         .expect("ActivateAudioPane 2");
     let switch_ws: WorkspaceSnapshot = serde_json::from_str(&switch_env.json).unwrap();
-    assert_eq!(switch_ws.active_audio_pane_id.as_deref(), Some(media_pane_2.as_str()));
+    assert_eq!(
+        switch_ws.active_audio_pane_id.as_deref(),
+        Some(media_pane_2.as_str())
+    );
 
     // Verify ordered audio events on `ws_facts`: MuteAudioPane(pane1) BEFORE ApplyAudioState(pane2)!
     let mut saw_mute_1 = false;
@@ -1840,15 +1872,24 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         ui_close_1.errors
     );
     let ui_close_2 = ui_app.close().await;
-    assert_eq!(ui_close_1, ui_close_2, "TroveUiApp::close must be idempotent");
+    assert_eq!(
+        ui_close_1, ui_close_2,
+        "TroveUiApp::close must be idempotent"
+    );
 
     let lib_close = daemon_lib.close().await;
     assert_eq!(
         lib_close.first_error, None,
         "clean daemon client close must have no first_error: {lib_close:?}"
     );
-    assert!(lib_close.media_drained, "all media sessions must drain cleanly");
-    assert!(lib_close.cache_closed, "app-private cache must close cleanly");
+    assert!(
+        lib_close.media_drained,
+        "all media sessions must drain cleanly"
+    );
+    assert!(
+        lib_close.cache_closed,
+        "app-private cache must close cleanly"
+    );
     assert!(
         lib_close.client_local_drained,
         "UDS client calls and watches must drain cleanly"
@@ -1932,9 +1973,9 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         )
         .await
         .expect("delete mp4 file item");
-    let warm_deleted_err = read_media_slice(&live_mp4, 0, 64)
-        .await
-        .expect_err("reading ALREADY-WARM-CACHED chunk 0 after Item deletion MUST fail immediately");
+    let warm_deleted_err = read_media_slice(&live_mp4, 0, 64).await.expect_err(
+        "reading ALREADY-WARM-CACHED chunk 0 after Item deletion MUST fail immediately",
+    );
     assert_eq!(
         warm_deleted_err,
         MediaError::Io,
@@ -2046,7 +2087,11 @@ async fn connect_daemon_pair_connects_to_real_https_peer_and_enforces_live_auth(
 
     let remote_owner = remote_host.files().owner();
     let remote_lib = Library::local(remote_owner.clone(), WS_P0);
-    remote_lib.catalog().initialize().await.expect("remote catalog init");
+    remote_lib
+        .catalog()
+        .initialize()
+        .await
+        .expect("remote catalog init");
     let created = remote_lib
         .apply(
             "pair:seed".into(),
@@ -2096,12 +2141,9 @@ async fn connect_daemon_pair_connects_to_real_https_peer_and_enforces_live_auth(
     let cert_pem = cert.cert.pem();
     let key_pem = cert.signing_key.serialize_pem();
     let bearer_token = "c".repeat(64);
-    let lan = weft_core::lan::LanConfig::from_pem(
-        cert_pem.as_bytes(),
-        key_pem.as_bytes(),
-        &bearer_token,
-    )
-    .expect("LanConfig");
+    let lan =
+        weft_core::lan::LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), &bearer_token)
+            .expect("LanConfig");
     let lan = remote_host
         .files()
         .with_lan_files(lan, "trove", WS_P0)
@@ -2124,14 +2166,8 @@ async fn connect_daemon_pair_connects_to_real_https_peer_and_enforces_live_auth(
         }
     });
     let lan_task = tokio::spawn(async move {
-        let _ = weft_core::lan::serve_lan(
-            listener,
-            lan_owner,
-            lan_authorize,
-            lan_stop_task,
-            lan,
-        )
-        .await;
+        let _ =
+            weft_core::lan::serve_lan(listener, lan_owner, lan_authorize, lan_stop_task, lan).await;
     });
 
     // 2. Launch local daemon (`local_host`) and persist the HTTPS pairing on its Owner.
@@ -2274,7 +2310,11 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
 
     let owner = host.files().owner();
     let direct_lib = Library::local(owner.clone(), WS_P0);
-    direct_lib.catalog().initialize().await.expect("catalog init");
+    direct_lib
+        .catalog()
+        .initialize()
+        .await
+        .expect("catalog init");
     direct_lib
         .view_store()
         .initialize()
@@ -2326,7 +2366,10 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     let seed_list_2 = extract_similar_seed_from_list(
         &ui_app.list_views_json().await.expect("list_views_json #2"),
     );
-    assert_eq!(seed_list_1, seed_list_2, "similar seed must not churn across list_views_json");
+    assert_eq!(
+        seed_list_1, seed_list_2,
+        "similar seed must not churn across list_views_json"
+    );
 
     let sim_view = ui_app
         .open_view("sess-sim".into(), "similar".into(), None)
@@ -2590,7 +2633,10 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     .expect("CloseTab");
     // Wait for `tab_closed` / `DrainTabResources` completion via state stream & close!
     let ws_close = ws.close().await;
-    assert!(ws_close.clean, "workspace close must be clean: {ws_close:?}");
+    assert!(
+        ws_close.clean,
+        "workspace close must be clean: {ws_close:?}"
+    );
     assert_eq!(
         bound_view.snapshot().err(),
         Some(UiFfiError::Closed),
@@ -2669,7 +2715,8 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
         .expect("open action center with seeded unresolved command");
     // Replace the commands file with a directory so `JsonFileCommandStore::save_unresolved` fails!
     std::fs::remove_file(&ac_fail_store).expect("remove seeded file");
-    std::fs::create_dir(&ac_fail_store).expect("replace file with directory to trigger I/O failure");
+    std::fs::create_dir(&ac_fail_store)
+        .expect("replace file with directory to trigger I/O failure");
 
     let fail_ac_close = fail_ac.close().await;
     assert!(
@@ -2681,12 +2728,8 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     // 7. P1 #8 & #9: Concurrent child creation racing `TroveUiApp::close()`, AND dropping the
     //    first `close()` future immediately after starting while a second `close()` awaits the
     //    complete drain!
-    let race_app = TroveUiApp::from_library(
-        daemon_lib.clone(),
-        "mac-node-race".into(),
-        None,
-    )
-    .expect("TroveUiApp for close race");
+    let race_app = TroveUiApp::from_library(daemon_lib.clone(), "mac-node-race".into(), None)
+        .expect("TroveUiApp for close race");
     let pre_view = race_app
         .open_view("pre-close-view".into(), "recent_imports".into(), None)
         .await
@@ -2720,18 +2763,18 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     assert_eq!(pre_insp.snapshot().err(), Some(UiFfiError::Closed));
 
     // Also race `open_view` truly concurrently against `close()` on a fresh app!
-    let concurrent_app = TroveUiApp::from_library(
-        daemon_lib.clone(),
-        "mac-node-concurrent".into(),
-        None,
-    )
-    .expect("TroveUiApp for concurrent race");
+    let concurrent_app =
+        TroveUiApp::from_library(daemon_lib.clone(), "mac-node-concurrent".into(), None)
+            .expect("TroveUiApp for concurrent race");
     let (v1, v2, close_report) = tokio::join!(
         concurrent_app.open_view("race-v1".into(), "recent_imports".into(), None),
         concurrent_app.open_view("race-v2".into(), "rated".into(), None),
         concurrent_app.close(),
     );
-    assert!(close_report.clean, "concurrent close report: {close_report:?}");
+    assert!(
+        close_report.clean,
+        "concurrent close report: {close_report:?}"
+    );
     for res in [v1, v2] {
         match res {
             Err(UiFfiError::Closed) => {}
@@ -3100,8 +3143,14 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         s.phase == ViewPhase::Ready
     })
     .await;
-    assert_eq!(restored_snap.layout, trove_core::library::views::ViewLayout::Column);
-    assert_eq!(restored_snap.path, vec!["Archive".to_owned(), "2026".to_owned()]);
+    assert_eq!(
+        restored_snap.layout,
+        trove_core::library::views::ViewLayout::Column
+    );
+    assert_eq!(
+        restored_snap.path,
+        vec!["Archive".to_owned(), "2026".to_owned()]
+    );
     assert_eq!(restored_snap.selection.as_deref(), Some(w1_id.as_str()));
     assert_eq!(
         restored_snap.list_columns.visible_columns[0].field_key,
@@ -3314,12 +3363,13 @@ impl trove_core::library::preview::api::ImagePreview for TestImagePreviewService
     async fn thumbnail(
         &self,
         _context: connectrpc::RequestContext,
-        request: connectrpc::ServiceRequest<'_, trove_core::library::preview::api::ThumbnailRequest>,
+        request: connectrpc::ServiceRequest<
+            '_,
+            trove_core::library::preview::api::ThumbnailRequest,
+        >,
     ) -> connectrpc::ServiceResult<
         connectrpc::ServiceStream<
-            impl connectrpc::Encodable<trove_core::library::preview::api::PreviewEvent>
-                + Send
-                + use<>,
+            impl connectrpc::Encodable<trove_core::library::preview::api::PreviewEvent> + Send + use<>,
         >,
     > {
         use trove_core::library::preview::{
@@ -3420,9 +3470,7 @@ impl trove_core::library::preview::api::ImagePreview for TestImagePreviewService
         _request: connectrpc::ServiceRequest<'_, trove_core::library::preview::api::TileRequest>,
     ) -> connectrpc::ServiceResult<
         connectrpc::ServiceStream<
-            impl connectrpc::Encodable<trove_core::library::preview::api::PreviewEvent>
-                + Send
-                + use<>,
+            impl connectrpc::Encodable<trove_core::library::preview::api::PreviewEvent> + Send + use<>,
         >,
     > {
         let stream: futures::stream::Empty<
@@ -3439,11 +3487,12 @@ impl trove_core::library::preview::api::ImagePreview for TestImagePreviewService
     async fn cancel_and_wait<'a>(
         &'a self,
         _context: connectrpc::RequestContext,
-        request: connectrpc::ServiceRequest<'_, trove_core::library::preview::api::PreviewOperation>,
+        request: connectrpc::ServiceRequest<
+            '_,
+            trove_core::library::preview::api::PreviewOperation,
+        >,
     ) -> connectrpc::ServiceResult<
-        impl connectrpc::Encodable<trove_core::library::preview::api::PreviewFinished>
-            + Send
-            + use<'a>,
+        impl connectrpc::Encodable<trove_core::library::preview::api::PreviewFinished> + Send + use<'a>,
     > {
         use trove_core::library::preview::{
             PreviewFailure, PreviewFailureCode, PreviewFinished, PreviewOperation,
@@ -3560,12 +3609,9 @@ async fn p0_2_live_local_pairing_revocation_recycles_open_original_and_preview_h
     let cert_pem = cert.cert.pem();
     let key_pem = cert.signing_key.serialize_pem();
     let bearer_token = "e".repeat(64);
-    let lan = weft_core::lan::LanConfig::from_pem(
-        cert_pem.as_bytes(),
-        key_pem.as_bytes(),
-        &bearer_token,
-    )
-    .expect("LanConfig");
+    let lan =
+        weft_core::lan::LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), &bearer_token)
+            .expect("LanConfig");
     let lan = remote_host
         .files()
         .with_lan_files(lan, "trove", WS_P0)
@@ -3573,7 +3619,10 @@ async fn p0_2_live_local_pairing_revocation_recycles_open_original_and_preview_h
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind HTTPS listener");
-    let remote_url = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let remote_url = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
     let lan_stop = weft_core::CancellationToken::new();
     let lan_stop_task = lan_stop.clone();
     let lan_router = trove_core::library::preview::register(
@@ -3728,9 +3777,9 @@ async fn p0_2_live_local_pairing_revocation_recycles_open_original_and_preview_h
 
     // 5c. Warm-cached chunk-0 read on derived preview MUST fail closed AND recycle handle!
     assert_eq!(
-        read_media_slice(&prev_warm, 0, 64)
-            .await
-            .expect_err("warm chunk-0 hit on derived preview MUST fail after local pairing disabled"),
+        read_media_slice(&prev_warm, 0, 64).await.expect_err(
+            "warm chunk-0 hit on derived preview MUST fail after local pairing disabled"
+        ),
         MediaError::Io
     );
     wait_session_closed(&prev_warm.media()).await;
@@ -3739,7 +3788,9 @@ async fn p0_2_live_local_pairing_revocation_recycles_open_original_and_preview_h
     assert_eq!(
         read_session_slice(&prev_cold.media(), CHUNK_SIZE as u64, 64)
             .await
-            .expect_err("cold chunk-1 miss on select_image preview MUST fail after pairing disabled"),
+            .expect_err(
+                "cold chunk-1 miss on select_image preview MUST fail after pairing disabled"
+            ),
         MediaError::Io
     );
     wait_session_closed(&prev_cold.media()).await;
@@ -3878,9 +3929,8 @@ async fn p0_2_derived_preview_and_original_item_binding_revocation_local_and_pai
         let uds_stop_task = uds_stop.clone();
         let grant_token = "d".repeat(64);
         let expected_grant = grant_token.clone();
-        let file_http = weft_core::file_http::FileHttp::new(
-            uds_owner.files().expect("uds files").store(),
-        );
+        let file_http =
+            weft_core::file_http::FileHttp::new(uds_owner.files().expect("uds files").store());
         let file_access = weft_core::server::UnixFileAccess::scoped(
             file_http,
             Arc::new(move |ctx, _hash| {
@@ -4002,7 +4052,9 @@ async fn p0_2_derived_preview_and_original_item_binding_revocation_local_and_pai
         assert!(
             matches!(
                 reopen_prev_a_err,
-                LibraryError::NotFound | LibraryError::VersionChanged | LibraryError::PermissionDenied
+                LibraryError::NotFound
+                    | LibraryError::VersionChanged
+                    | LibraryError::PermissionDenied
             ),
             "unexpected reopen derived preview error: {reopen_prev_a_err:?}"
         );
@@ -4092,15 +4144,17 @@ async fn p0_2_derived_preview_and_original_item_binding_revocation_local_and_pai
         );
         wait_session_closed(&orig_b_cold.media()).await;
         assert_eq!(
-            read_media_slice(&prev_b_warm, 0, 64)
-                .await
-                .expect_err("Local UDS warm hit on derived preview MUST fail when source Item deleted"),
+            read_media_slice(&prev_b_warm, 0, 64).await.expect_err(
+                "Local UDS warm hit on derived preview MUST fail when source Item deleted"
+            ),
             MediaError::Io
         );
         wait_session_closed(&prev_b_warm.media()).await;
         let prev_b_cold_err = read_session_slice(&prev_b_cold.media(), CHUNK_SIZE as u64, 64)
             .await
-            .expect_err("Local UDS cold miss on derived preview MUST fail when source Item deleted");
+            .expect_err(
+                "Local UDS cold miss on derived preview MUST fail when source Item deleted",
+            );
         assert!(
             matches!(prev_b_cold_err, MediaError::Io | MediaError::Closed),
             "expected Io or proactive watch Closed on deleted source derived preview, got {prev_b_cold_err:?}"
@@ -4235,7 +4289,10 @@ async fn p0_2_derived_preview_and_original_item_binding_revocation_local_and_pai
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind HTTPS listener");
-        let remote_url = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let remote_url = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
         let lan_stop = weft_core::CancellationToken::new();
         let lan_stop_task = lan_stop.clone();
         let lan_router = trove_core::library::preview::register(
@@ -4514,99 +4571,106 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     let m_png3 = import_blob(&host, &staging, "w2-img1.png", &png3).await;
     let m_mp4_2 = import_blob(&host, &staging, "w3-vid1.mp4", &mp4_2).await;
 
-    let make_work_mutations = |prefix: &str,
-                               title: &str,
-                               rating: Option<i64>,
-                               ts_ms: i64,
-                               members: Vec<(&str, &Manifest, &str, &str, i64)>| {
-        let mut muts = Vec::new();
-        let mut work_props = ItemProperties::new();
-        work_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("generic-feed"));
-        if let Some(r) = rating {
-            work_props.insert(RATING100.into(), serde_json::json!(r));
-        }
-        muts.push(ItemMutation::Create {
-            temp_id: format!("{prefix}:work"),
-            kind: ItemContentKind::Metadata,
-            types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
-            title: title.into(),
-            properties: work_props,
-            file: None,
-        });
-        for (idx, (fname, manifest, mime, kind, ordinal)) in members.into_iter().enumerate() {
-            let f_tid = format!("{prefix}:f{idx}");
-            let a_tid = format!("{prefix}:a{idx}");
-            let pres = serde_json::to_value(PresentationFacts {
-                original_name: Some(fname.into()),
-                ..Default::default()
-            })
-            .unwrap();
-            let mut a_props = ItemProperties::new();
-            a_props.insert(MEDIA_KIND.into(), serde_json::json!(kind));
-            a_props.insert(MEDIA_MIME.into(), serde_json::json!(mime));
-            a_props.insert(MEDIA_ROLE.into(), serde_json::json!("primary"));
-            a_props.insert(PAGE_ORDINAL.into(), serde_json::json!(ordinal + 1));
-            a_props.insert(
-                TimeField::LatestImport.property().into(),
-                serde_json::json!(ts_ms),
-            );
-            a_props.insert(
-                TimeField::FirstImport.property().into(),
-                serde_json::json!(ts_ms),
-            );
-            a_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("generic-feed"));
+    let make_work_mutations =
+        |prefix: &str,
+         title: &str,
+         rating: Option<i64>,
+         ts_ms: i64,
+         members: Vec<(&str, &Manifest, &str, &str, i64)>| {
+            let mut muts = Vec::new();
+            let mut work_props = ItemProperties::new();
+            work_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("generic-feed"));
+            if let Some(r) = rating {
+                work_props.insert(RATING100.into(), serde_json::json!(r));
+            }
             muts.push(ItemMutation::Create {
-                temp_id: f_tid.clone(),
-                kind: ItemContentKind::File,
-                types: vec![FILE_TYPE.into()],
-                title: fname.into(),
-                properties: ItemProperties::new(),
-                file: Some(ItemFile {
-                    hash: manifest.hash.clone(),
-                    size: manifest.size,
-                    media_type: mime.into(),
-                }),
-            });
-            muts.push(ItemMutation::Create {
-                temp_id: a_tid.clone(),
+                temp_id: format!("{prefix}:work"),
                 kind: ItemContentKind::Metadata,
-                types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
-                title: format!("{title} #{ordinal}"),
-                properties: a_props,
+                types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                title: title.into(),
+                properties: work_props,
                 file: None,
             });
-            let mut rel_wa = ItemProperties::new();
-            rel_wa.insert(catalog::SOURCE_PROPERTY.into(), serde_json::json!("generic-feed"));
-            rel_wa.insert(CONFIRMED_PROPERTY.into(), serde_json::json!(true));
-            muts.push(ItemMutation::Link {
-                temp_id: format!("{prefix}:wa{idx}"),
-                parent: ItemRef::Temp(format!("{prefix}:work")),
-                child: ItemRef::Temp(a_tid.clone()),
-                relation: WORK_ARTIFACT_RELATION.into(),
-                types: Vec::new(),
-                name: String::new(),
-                properties: rel_wa,
-                order: ItemOrderTarget::End,
-            });
-            let mut rel_af = ItemProperties::new();
-            rel_af.insert(catalog::SOURCE_PROPERTY.into(), serde_json::json!("generic-feed"));
-            rel_af.insert(CONFIRMED_PROPERTY.into(), serde_json::json!(true));
-            rel_af.insert(IS_PREFERRED.into(), serde_json::json!(true));
-            rel_af.insert(VARIANT_KEY.into(), serde_json::json!("original"));
-            rel_af.insert(PRESENTATION_FACTS.into(), pres);
-            muts.push(ItemMutation::Link {
-                temp_id: format!("{prefix}:af{idx}"),
-                parent: ItemRef::Temp(a_tid),
-                child: ItemRef::Temp(f_tid),
-                relation: ARTIFACT_FILE_RELATION.into(),
-                types: Vec::new(),
-                name: String::new(),
-                properties: rel_af,
-                order: ItemOrderTarget::End,
-            });
-        }
-        muts
-    };
+            for (idx, (fname, manifest, mime, kind, ordinal)) in members.into_iter().enumerate() {
+                let f_tid = format!("{prefix}:f{idx}");
+                let a_tid = format!("{prefix}:a{idx}");
+                let pres = serde_json::to_value(PresentationFacts {
+                    original_name: Some(fname.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+                let mut a_props = ItemProperties::new();
+                a_props.insert(MEDIA_KIND.into(), serde_json::json!(kind));
+                a_props.insert(MEDIA_MIME.into(), serde_json::json!(mime));
+                a_props.insert(MEDIA_ROLE.into(), serde_json::json!("primary"));
+                a_props.insert(PAGE_ORDINAL.into(), serde_json::json!(ordinal + 1));
+                a_props.insert(
+                    TimeField::LatestImport.property().into(),
+                    serde_json::json!(ts_ms),
+                );
+                a_props.insert(
+                    TimeField::FirstImport.property().into(),
+                    serde_json::json!(ts_ms),
+                );
+                a_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("generic-feed"));
+                muts.push(ItemMutation::Create {
+                    temp_id: f_tid.clone(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: fname.into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: manifest.hash.clone(),
+                        size: manifest.size,
+                        media_type: mime.into(),
+                    }),
+                });
+                muts.push(ItemMutation::Create {
+                    temp_id: a_tid.clone(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: format!("{title} #{ordinal}"),
+                    properties: a_props,
+                    file: None,
+                });
+                let mut rel_wa = ItemProperties::new();
+                rel_wa.insert(
+                    catalog::SOURCE_PROPERTY.into(),
+                    serde_json::json!("generic-feed"),
+                );
+                rel_wa.insert(CONFIRMED_PROPERTY.into(), serde_json::json!(true));
+                muts.push(ItemMutation::Link {
+                    temp_id: format!("{prefix}:wa{idx}"),
+                    parent: ItemRef::Temp(format!("{prefix}:work")),
+                    child: ItemRef::Temp(a_tid.clone()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: rel_wa,
+                    order: ItemOrderTarget::End,
+                });
+                let mut rel_af = ItemProperties::new();
+                rel_af.insert(
+                    catalog::SOURCE_PROPERTY.into(),
+                    serde_json::json!("generic-feed"),
+                );
+                rel_af.insert(CONFIRMED_PROPERTY.into(), serde_json::json!(true));
+                rel_af.insert(IS_PREFERRED.into(), serde_json::json!(true));
+                rel_af.insert(VARIANT_KEY.into(), serde_json::json!("original"));
+                rel_af.insert(PRESENTATION_FACTS.into(), pres);
+                muts.push(ItemMutation::Link {
+                    temp_id: format!("{prefix}:af{idx}"),
+                    parent: ItemRef::Temp(a_tid),
+                    child: ItemRef::Temp(f_tid),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: rel_af,
+                    order: ItemOrderTarget::End,
+                });
+            }
+            muts
+        };
 
     let c1 = direct_lib
         .apply(
@@ -4881,11 +4945,7 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     let ro_snap: ViewSnapshot = serde_json::from_str(&ro_env.json).unwrap();
     assert!(ro_snap.read_only_ceiling);
     assert!(
-        !conn
-            .snapshot()
-            .unwrap()
-            .json
-            .contains("cmd-rerand-blocked"),
+        !conn.snapshot().unwrap().json.contains("cmd-rerand-blocked"),
         "read-only blocked re-randomize must NOT record a sync commit"
     );
     sim_a
@@ -4923,7 +4983,10 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     })
     .await;
     assert_eq!(sim_b_after.view_id, sim_a_after.view_id);
-    assert_eq!(sim_b_after.definition_version, sim_a_after.definition_version);
+    assert_eq!(
+        sim_b_after.definition_version,
+        sim_a_after.definition_version
+    );
 
     // ConnectionSession MUST automatically track `cmd-rerand-live` AND verify it settled locally!
     let (_, conn_after_rerand) = wait_envelope(&mut conn_states, |s: &ConnectionSnapshot| {
@@ -5188,7 +5251,10 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
         .confirm_remote_watermark_json(local_wm_json.clone())
         .await
         .expect_err("local node MUST NOT self-confirm remote sync watermarks");
-    assert!(matches!(self_confirm_err, UiFfiError::FailedPrecondition { .. }));
+    assert!(matches!(
+        self_confirm_err,
+        UiFfiError::FailedPrecondition { .. }
+    ));
 
     // Confirm with a distinct remote peer watermark (matching workspace + epoch, dominating version)!
     let mut remote_wm: serde_json::Value = serde_json::from_str(&local_wm_json).unwrap();
@@ -5366,10 +5432,11 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
         .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap())
         .await
         .unwrap();
-    let (_, s1): (_, serde_json::Value) = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
-        v["current_target"]["file_id"] == w1_f1
-    })
-    .await;
+    let (_, s1): (_, serde_json::Value) =
+        wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+            v["current_target"]["file_id"] == w1_f1
+        })
+        .await;
     assert_eq!(s1["current_target"]["media_kind"], "image");
 
     // Step Right -> w1 member 2 (Video 1) — Image -> Video transition!
@@ -5377,10 +5444,11 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
         .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap())
         .await
         .unwrap();
-    let (_, s2): (_, serde_json::Value) = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
-        v["current_target"]["file_id"] == w1_f2
-    })
-    .await;
+    let (_, s2): (_, serde_json::Value) =
+        wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+            v["current_target"]["file_id"] == w1_f2
+        })
+        .await;
     assert_eq!(s2["current_target"]["media_kind"], "video");
     let video_gen = s2["media_generation"].as_u64().unwrap();
 
@@ -5454,10 +5522,11 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
         .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap())
         .await
         .unwrap();
-    let (_, s4): (_, serde_json::Value) = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
-        v["current_target"]["file_id"] == w3_f0
-    })
-    .await;
+    let (_, s4): (_, serde_json::Value) =
+        wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+            v["current_target"]["file_id"] == w3_f0
+        })
+        .await;
     assert_eq!(s4["current_target"]["work_id"], w3_id);
     assert_eq!(s4["has_next_page"], false);
     drop(stage_states);
@@ -5602,7 +5671,10 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     })
     .await;
     assert_eq!(d06_act_snap.rows.len(), 1);
-    assert_eq!(d06_act_snap.rows[0].highlighted_member_ids, vec![w1_f0.clone()]);
+    assert_eq!(
+        d06_act_snap.rows[0].highlighted_member_ids,
+        vec![w1_f0.clone()]
+    );
     assert!(
         d06_act_snap
             .batch_context
@@ -5652,10 +5724,7 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     let _ = wait_envelope(&mut mgmt_states, |v: &serde_json::Value| {
         v["subscriptions"]["groups"]
             .as_array()
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|g| g["provider_id"] == "generic-feed")
-            })
+            .is_some_and(|arr| arr.iter().any(|g| g["provider_id"] == "generic-feed"))
     })
     .await;
     mgmt.dispatch_subscription_json(
@@ -5674,9 +5743,7 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
                 .is_some_and(|groups| {
                     groups.iter().any(|g| {
                         g["provider_id"] == "generic-feed"
-                            && g["entries"]
-                                .as_array()
-                                .is_some_and(|e| !e.is_empty())
+                            && g["entries"].as_array().is_some_and(|e| !e.is_empty())
                     })
                 })
         })
@@ -5745,7 +5812,10 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     let ws_close = ws.close().await;
     assert!(ws_close.clean, "ws close: {ws_close:?}");
     let restored_ws_close = restored_ws.close().await;
-    assert!(restored_ws_close.clean, "restored_ws close: {restored_ws_close:?}");
+    assert!(
+        restored_ws_close.clean,
+        "restored_ws close: {restored_ws_close:?}"
+    );
     let app_close = ui_app.close().await;
     assert!(app_close.clean, "ui_app close: {app_close:?}");
     let lib_close = daemon_lib.close().await;
@@ -5773,7 +5843,11 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
         .expect("init remote host");
     let remote_owner = remote_host.files().owner().clone();
     let remote_lib = Library::local(remote_owner.clone(), WS_P0);
-    remote_lib.catalog().initialize().await.expect("remote catalog init");
+    remote_lib
+        .catalog()
+        .initialize()
+        .await
+        .expect("remote catalog init");
     remote_lib
         .view_store()
         .initialize()
@@ -5804,10 +5878,16 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
     })
     .unwrap();
     let mut rel_wa = ItemProperties::new();
-    rel_wa.insert(catalog::SOURCE_PROPERTY.into(), serde_json::json!("generic-feed"));
+    rel_wa.insert(
+        catalog::SOURCE_PROPERTY.into(),
+        serde_json::json!("generic-feed"),
+    );
     rel_wa.insert(CONFIRMED_PROPERTY.into(), serde_json::json!(true));
     let mut rel_af = ItemProperties::new();
-    rel_af.insert(catalog::SOURCE_PROPERTY.into(), serde_json::json!("generic-feed"));
+    rel_af.insert(
+        catalog::SOURCE_PROPERTY.into(),
+        serde_json::json!("generic-feed"),
+    );
     rel_af.insert(CONFIRMED_PROPERTY.into(), serde_json::json!(true));
     rel_af.insert(IS_PREFERRED.into(), serde_json::json!(true));
     rel_af.insert(VARIANT_KEY.into(), serde_json::json!("original"));
@@ -5904,12 +5984,9 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
     let mgmt_token = "m".repeat(64);
     let expected_mgmt = mgmt_token.clone();
 
-    let lan = weft_core::lan::LanConfig::from_pem(
-        cert_pem.as_bytes(),
-        key_pem.as_bytes(),
-        &bearer_token,
-    )
-    .expect("LanConfig");
+    let lan =
+        weft_core::lan::LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), &bearer_token)
+            .expect("LanConfig");
     let lan = remote_host
         .files()
         .with_lan_files(lan, "trove", WS_P0)
@@ -5917,7 +5994,10 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind HTTPS listener");
-    let remote_url = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let remote_url = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
     let lan_stop = weft_core::CancellationToken::new();
     let lan_stop_task = lan_stop.clone();
 
@@ -5946,8 +6026,7 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
     let combined_router = mgmt_rpc.register(platform_router);
     let lan_service = weft_core::rpc::configured_service(combined_router);
     let lan_task = tokio::spawn(async move {
-        let _ =
-            weft_core::lan::serve_lan_service(listener, lan_service, lan_stop_task, lan).await;
+        let _ = weft_core::lan::serve_lan_service(listener, lan_service, lan_stop_task, lan).await;
     });
 
     // 2. Local daemon host registering pairing `pair-ui-mgmt` pointing to `remote_url`.
@@ -5989,9 +6068,7 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
     )
     .await
     .expect("connect paired daemon library");
-    let local_grant = local_host
-        .grant_file_workspace(WS_P0)
-        .expect("local grant");
+    let local_grant = local_host.grant_file_workspace(WS_P0).expect("local grant");
     let local_lib = TroveLibrary::connect_daemon(
         local_endpoints.platform.to_str().unwrap().into(),
         Some(local_endpoints.management.to_str().unwrap().into()),
@@ -6189,7 +6266,10 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
         }
         other => panic!("expected CommandStatus::Failed(PermissionDenied), got {other:?}"),
     }
-    let remote_work_after = remote_lib.get(work_id.clone()).await.expect("get remote work");
+    let remote_work_after = remote_lib
+        .get(work_id.clone())
+        .await
+        .expect("get remote work");
     assert!(
         !remote_work_after.properties.contains_key(RATING100),
         "revoked pairing rating MUST NOT mutate remote work!"
@@ -6304,8 +6384,8 @@ async fn p0_read_only_and_live_revoked_view_editor_cannot_persist_writes() {
     )
     .await
     .expect("connect daemon_lib");
-    let ui_app = TroveUiApp::from_library(daemon_lib.clone(), "mac-ed".into(), None)
-        .expect("TroveUiApp");
+    let ui_app =
+        TroveUiApp::from_library(daemon_lib.clone(), "mac-ed".into(), None).expect("TroveUiApp");
 
     let initial_view_count = direct_lib
         .view_store()
@@ -6714,8 +6794,8 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
     )
     .await
     .expect("connect daemon_lib");
-    let ui_app =
-        TroveUiApp::from_library(daemon_lib.clone(), "mac-p1-fix".into(), None).expect("TroveUiApp");
+    let ui_app = TroveUiApp::from_library(daemon_lib.clone(), "mac-p1-fix".into(), None)
+        .expect("TroveUiApp");
 
     // Bug #6: Attach TWO TroveUiManagement handles; closing #1 must preserve #2's auth and
     // route `resume_job` to live #2; dropping #2 without close() must clear auth & routing!
@@ -7051,13 +7131,10 @@ async fn initialize_local_and_management_authorization_enforcement() {
     let close_init = init_lib.close().await;
     assert_eq!(close_init.first_error, None);
 
-    let reopened = TroveLibrary::open_existing(
-        fresh_root_str,
-        "local".into(),
-        LibraryLocation::Local,
-    )
-    .await
-    .expect("reopening initialized local library must succeed");
+    let reopened =
+        TroveLibrary::open_existing(fresh_root_str, "local".into(), LibraryLocation::Local)
+            .await
+            .expect("reopening initialized local library must succeed");
     assert!(reopened.snapshot().entries.is_empty());
 
     // 2. Explicit management authorization restriction closes existing live management handles
@@ -7108,7 +7185,9 @@ async fn initialize_local_and_management_authorization_enforcement() {
             "local".into(),
         )
         .err()
-        .expect("attach_management_unix must fail closed when local management is explicitly disabled");
+        .expect(
+            "attach_management_unix must fail closed when local management is explicitly disabled",
+        );
     assert!(
         matches!(denied_unix, UiFfiError::PermissionDenied { .. }),
         "expected PermissionDenied, got {denied_unix:?}"
@@ -7284,12 +7363,9 @@ async fn native_open_existing_pair_live_revocation_and_binding_checks() {
     let key_pem = cert.signing_key.serialize_pem();
     let bearer_token = "f".repeat(64);
     let rotated_token = "9".repeat(64);
-    let lan = weft_core::lan::LanConfig::from_pem(
-        cert_pem.as_bytes(),
-        key_pem.as_bytes(),
-        &bearer_token,
-    )
-    .expect("LanConfig");
+    let lan =
+        weft_core::lan::LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), &bearer_token)
+            .expect("LanConfig");
     let lan = remote_host
         .files()
         .with_lan_files(lan, "trove", WS_P0)
@@ -7297,7 +7373,10 @@ async fn native_open_existing_pair_live_revocation_and_binding_checks() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind HTTPS listener");
-    let remote_url = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let remote_url = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
     let lan_stop = weft_core::CancellationToken::new();
     let lan_stop_task = lan_stop.clone();
     let lan_router = trove_core::library::preview::register(
@@ -7316,21 +7395,22 @@ async fn native_open_existing_pair_live_revocation_and_binding_checks() {
 
     // 2. Provision local host root with enabled pairing "lan-peer", then close it so we open via
     //    `TroveLibrary::open_existing` (Backing::Native + LibraryLocation::Pair, NOT connect_daemon).
-    let make_pair_req = |token: &str, enabled: bool| weft_core::proto::weft::items::v1::PairRequest {
-        scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
-            app_id: "trove".into(),
-            workspace_id: WS_P0.into(),
+    let make_pair_req =
+        |token: &str, enabled: bool| weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WS_P0.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "lan-peer".into(),
+            base_url: remote_url.clone(),
+            trusted_cert_pem: cert_pem.clone(),
+            bearer_token: token.into(),
+            enabled,
+            ssh_loopback: false,
             ..Default::default()
-        })
-        .into(),
-        pairing_id: "lan-peer".into(),
-        base_url: remote_url.clone(),
-        trusted_cert_pem: cert_pem.clone(),
-        bearer_token: token.into(),
-        enabled,
-        ssh_loopback: false,
-        ..Default::default()
-    };
+        };
     {
         let init_local = TroveHost::initialize(host_config(local_root.clone()))
             .await
@@ -7581,7 +7661,9 @@ async fn native_open_existing_pair_live_revocation_and_binding_checks() {
         wait_session_closed(&prev_rot.media()).await;
 
         let close = paired_lib.close().await;
-        assert!(close.cache_closed && close.client_local_drained && close.host_closed == Some(true));
+        assert!(
+            close.cache_closed && close.client_local_drained && close.host_closed == Some(true)
+        );
     }
 
     // =========================================================================
@@ -7815,7 +7897,11 @@ async fn spawn_counted_fault_injecting_loopback_rpc(
     workspace: &'static str,
     fault_mode: Arc<std::sync::atomic::AtomicU8>,
     request_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
-) -> (String, weft_core::CancellationToken, tokio::task::JoinHandle<()>) {
+) -> (
+    String,
+    weft_core::CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
     use http_body_util::{Either, Full};
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
@@ -7982,7 +8068,11 @@ async fn spawn_fault_injecting_loopback_rpc(
     remote_owner: Arc<weft_core::service::Owner>,
     workspace: &'static str,
     fault_mode: Arc<std::sync::atomic::AtomicU8>,
-) -> (String, weft_core::CancellationToken, tokio::task::JoinHandle<()>) {
+) -> (
+    String,
+    weft_core::CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
     spawn_counted_fault_injecting_loopback_rpc(remote_owner, None, workspace, fault_mode, None)
         .await
 }
@@ -8220,9 +8310,9 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
     .expect("enqueue W2");
 
     let (_, snap_unknown) = wait_envelope(&mut ac_states, |s: &ActionCenterSnapshot| {
-        s.commands.get(&cmd_w1).is_some_and(|r| {
-            matches!(r.status, CommandStatus::UnknownAwaitingReconcile { .. })
-        })
+        s.commands
+            .get(&cmd_w1)
+            .is_some_and(|r| matches!(r.status, CommandStatus::UnknownAwaitingReconcile { .. }))
     })
     .await;
     assert_eq!(
@@ -8233,7 +8323,10 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
     // Confirm W1 actually committed on upstream server (rating100 == 100)!
     let upstream_w = remote_lib.get(work_id.clone()).await.expect("get work");
     assert_eq!(
-        upstream_w.properties.get(RATING100).and_then(|v| v.as_i64()),
+        upstream_w
+            .properties
+            .get(RATING100)
+            .and_then(|v| v.as_i64()),
         Some(100)
     );
 
@@ -8473,9 +8566,7 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
             .is_empty()
     );
     assert_eq!(
-        cleared_ledger_val["entries"]
-            .as_array()
-            .map(Vec::len),
+        cleared_ledger_val["entries"].as_array().map(Vec::len),
         Some(0)
     );
     let _ = editor2.close().await;
@@ -8500,9 +8591,9 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
     .await
     .expect("dispatch W3");
     let _ = wait_envelope(&mut ac_states, |s: &ActionCenterSnapshot| {
-        s.commands.get(&cmd_w3).is_some_and(|r| {
-            matches!(r.status, CommandStatus::UnknownAwaitingReconcile { .. })
-        })
+        s.commands
+            .get(&cmd_w3)
+            .is_some_and(|r| matches!(r.status, CommandStatus::UnknownAwaitingReconcile { .. }))
     })
     .await;
 
@@ -8574,8 +8665,8 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
     let library = TroveLibrary::from_host(host.clone(), WS_P0.into(), LibraryLocation::Local)
         .await
         .expect("from_host");
-    let app = TroveUiApp::from_library(library.clone(), "mac-b05".into(), None)
-        .expect("from_library");
+    let app =
+        TroveUiApp::from_library(library.clone(), "mac-b05".into(), None).expect("from_library");
 
     let target = MediaOpenTarget {
         session_id: "b05-view".into(),
@@ -8680,12 +8771,16 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .await
         .expect("dispatch RestoreTarget");
 
-    let (_, opened1): (_, serde_json::Value) = wait_envelope(&mut stage1_states, |v: &serde_json::Value| {
-        v["active_media_generation"].as_u64() == Some(1)
-            && v["playback_state"]["state"] == "paused"
-    })
-    .await;
-    assert_eq!(opened1["restore_pending_position_ms"].as_u64(), Some(83_000));
+    let (_, opened1): (_, serde_json::Value) =
+        wait_envelope(&mut stage1_states, |v: &serde_json::Value| {
+            v["active_media_generation"].as_u64() == Some(1)
+                && v["playback_state"]["state"] == "paused"
+        })
+        .await;
+    assert_eq!(
+        opened1["restore_pending_position_ms"].as_u64(),
+        Some(83_000)
+    );
     assert_eq!(opened1["position_is_explicit"].as_bool(), Some(false));
     assert_eq!(opened1["position_ms"].as_u64(), Some(83_000));
 
@@ -8703,7 +8798,10 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .expect("ObservePosition(0)");
     let after_zero: serde_json::Value = serde_json::from_str(&after_zero_env.json).unwrap();
     assert_eq!(after_zero["position_ms"].as_u64(), Some(83_000));
-    assert_eq!(after_zero["restore_pending_position_ms"].as_u64(), Some(83_000));
+    assert_eq!(
+        after_zero["restore_pending_position_ms"].as_u64(),
+        Some(83_000)
+    );
     stage1
         .sync_to_workspace(ws.clone(), split_tab_id.clone(), false)
         .await
@@ -8803,7 +8901,9 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
 
     // Late RestorePositionSettled after an explicit user Seek(0) on the SAME media_generation
     // MUST be ignored as a stale no-op (never overwriting 0 back to 83_000)!
-    let stage4 = app.open_media_stage(media_pane_id.clone()).expect("open stage4");
+    let stage4 = app
+        .open_media_stage(media_pane_id.clone())
+        .expect("open stage4");
     stage4
         .bind_workspace(ws.clone(), split_tab_id.clone(), true)
         .expect("bind stage4 to workspace");
@@ -8832,14 +8932,16 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .restore_position_settled(1, 83_000)
         .await
         .expect("late restore_position_settled");
-    let late_settled_val: serde_json::Value =
-        serde_json::from_str(&late_settled_env.json).unwrap();
+    let late_settled_val: serde_json::Value = serde_json::from_str(&late_settled_env.json).unwrap();
     assert_eq!(
         late_settled_val["position_ms"].as_u64(),
         Some(0),
         "late RestorePositionSettled must NEVER overwrite explicit Seek(0)"
     );
-    assert_eq!(late_settled_val["position_is_explicit"].as_bool(), Some(true));
+    assert_eq!(
+        late_settled_val["position_is_explicit"].as_bool(),
+        Some(true)
+    );
     assert!(late_settled_val["restore_pending_position_ms"].is_null());
     let _ = wait_envelope(&mut ws_states, |snap: &WorkspaceSnapshot| {
         snap.tabs
@@ -8880,7 +8982,11 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
         .expect("init host");
     let owner = host.files().owner().clone();
     let lib_direct = Library::local(owner.clone(), WS_P0);
-    lib_direct.catalog().initialize().await.expect("catalog init");
+    lib_direct
+        .catalog()
+        .initialize()
+        .await
+        .expect("catalog init");
     lib_direct
         .view_store()
         .initialize()
@@ -8908,14 +9014,8 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
         .unwrap();
         let mut w_props = ItemProperties::default();
         w_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("bridge-src"));
-        w_props.insert(
-            TimeField::LatestImport.property().into(),
-            import_ms.into(),
-        );
-        w_props.insert(
-            TimeField::FirstImport.property().into(),
-            import_ms.into(),
-        );
+        w_props.insert(TimeField::LatestImport.property().into(), import_ms.into());
+        w_props.insert(TimeField::FirstImport.property().into(), import_ms.into());
         let mut a_props = ItemProperties::default();
         a_props.insert(MEDIA_KIND.into(), "image".into());
         a_props.insert(MEDIA_MIME.into(), "image/png".into());
@@ -9016,9 +9116,8 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
         ViewFieldDisplay::new("work.title", FieldFormat::Text),
         ViewFieldDisplay::new("work.rating100", FieldFormat::Rating),
     ];
-    custom_spec.actions = vec![
-        ViewActionSpec::new("work.rate", ActionScope::Row).with_input("stars"),
-    ];
+    custom_spec.actions =
+        vec![ViewActionSpec::new("work.rate", ActionScope::Row).with_input("stars")];
     custom_spec.validate().expect("validate custom_spec");
     let custom_view_id = lib_direct
         .view_store()
@@ -9031,8 +9130,8 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     let library = TroveLibrary::from_host(host.clone(), WS_P0.into(), LibraryLocation::Local)
         .await
         .expect("from_host");
-    let app = TroveUiApp::from_library(library.clone(), "mac-s2b".into(), None)
-        .expect("from_library");
+    let app =
+        TroveUiApp::from_library(library.clone(), "mac-s2b".into(), None).expect("from_library");
 
     // 1. resolve_view_reference_json includes `definition_version`!
     let resolved_json = app
@@ -9042,7 +9141,10 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     let resolved_val: serde_json::Value = serde_json::from_str(&resolved_json).unwrap();
     assert!(
         resolved_val["definition_version"].is_array()
-            && !resolved_val["definition_version"].as_array().unwrap().is_empty(),
+            && !resolved_val["definition_version"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
         "resolve_view_reference_json MUST expose definition_version: {resolved_json}"
     );
 
@@ -9074,10 +9176,14 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     .await
     .expect("load v2 initial");
 
-    let (_, v1_snap) =
-        wait_envelope(&mut v1_states, |s: &ViewSnapshot| s.phase == ViewPhase::Ready).await;
-    let (_, v2_snap) =
-        wait_envelope(&mut v2_states, |s: &ViewSnapshot| s.phase == ViewPhase::Ready).await;
+    let (_, v1_snap) = wait_envelope(&mut v1_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+    })
+    .await;
+    let (_, v2_snap) = wait_envelope(&mut v2_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+    })
+    .await;
     assert_eq!(v1_snap.random_order_rules.len(), 2);
     assert_eq!(v2_snap.random_order_rules.len(), 2);
     let initial_def_ver = v1_snap
@@ -9189,9 +9295,12 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
         .rows
         .iter()
         .find(|r| {
-            r.work_id
-                .as_ref()
-                .is_some_and(|wid| search_page1.rows.iter().any(|sr| sr.work_id.as_ref() == Some(wid)))
+            r.work_id.as_ref().is_some_and(|wid| {
+                search_page1
+                    .rows
+                    .iter()
+                    .any(|sr| sr.work_id.as_ref() == Some(wid))
+            })
         })
         .expect("shared row between custom view and search page 1");
     let target_work_id = target_row.work_id.clone().unwrap();
@@ -9225,7 +9334,10 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
         CommandStatus::Succeeded { receipt } => {
             assert_eq!(receipt.new_rating100, Some(100));
             assert!(receipt.undo_token.is_some());
-            receipt.confirmed_version.clone().expect("confirmed_version")
+            receipt
+                .confirmed_version
+                .clone()
+                .expect("confirmed_version")
         }
         other => panic!("expected Succeeded, got {other:?}"),
     };
@@ -9287,7 +9399,10 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
             .expect("viewport anchor present"),
     )
     .unwrap();
-    assert_eq!(anchor_val["first_visible_row_id"].as_str(), Some(first_id.as_str()));
+    assert_eq!(
+        anchor_val["first_visible_row_id"].as_str(),
+        Some(first_id.as_str())
+    );
     assert_eq!(anchor_val["pixel_offset"].as_f64(), Some(37.5));
 
     // JSON `set_viewport_anchor` AND `set_visible` with `pixel_offset` must NOT fail schema!
@@ -9805,7 +9920,11 @@ async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
     let owner_a = remote_a.files().owner();
     let core_a = trove_core::library::Library::local(owner_a.clone(), WS_P0);
     core_a.catalog().initialize().await.expect("init catalog A");
-    core_a.view_store().initialize().await.expect("init view_store A");
+    core_a
+        .view_store()
+        .initialize()
+        .await
+        .expect("init view_store A");
     let mut base_spec = trove_ui::driver::resolve_view_reference(&core_a, "recent_imports")
         .await
         .expect("resolve base view")
@@ -9857,8 +9976,8 @@ async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
     )
     .await
     .expect("open paired lib A");
-    let app_a = TroveUiApp::from_library(lib_a.clone(), "node-a".into(), None)
-        .expect("create app A");
+    let app_a =
+        TroveUiApp::from_library(lib_a.clone(), "node-a".into(), None).expect("create app A");
 
     // =========================================================================
     // Part A (P1-3): Two concurrent same-source editors (A -> C1, B -> C2).
@@ -10028,12 +10147,10 @@ async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
     let _ = draft_editor_a.close().await;
 
     // Open completely independent local Library B with the EXACT same workspace name (`WS_P0`)!
-    let lib_b = TroveLibrary::initialize_local(
-        lib_b_root.to_string_lossy().to_string(),
-        WS_P0.into(),
-    )
-    .await
-    .expect("initialize independent library B");
+    let lib_b =
+        TroveLibrary::initialize_local(lib_b_root.to_string_lossy().to_string(), WS_P0.into())
+            .await
+            .expect("initialize independent library B");
     let host_b = lib_b.native_host().expect("host B");
     let core_b = trove_core::library::Library::local(host_b.files().owner(), WS_P0);
     core_b.catalog().initialize().await.expect("init catalog B");

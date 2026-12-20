@@ -531,7 +531,10 @@ impl Transport {
                 let svc = Arc::new(RwLock::new(weft_core::rpc::configured_service(
                     issuer_router,
                 )));
-                (Some(svc.clone()), Some((bound, listener, svc, issuer_token)))
+                (
+                    Some(svc.clone()),
+                    Some((bound, listener, svc, issuer_token)),
+                )
             }
             None => (None, None),
         };
@@ -781,8 +784,7 @@ impl Body for TrackedFileHttpBody {
             && let Some(data) = frame.data_ref()
             && !data.is_empty()
         {
-            self.progress
-                .fetch_add(data.len() as u64, Ordering::AcqRel);
+            self.progress.fetch_add(data.len() as u64, Ordering::AcqRel);
         }
         poll
     }
@@ -1066,9 +1068,9 @@ async fn handle_authenticated_backend_request(
         {
             match files {
                 Some((handler, _)) => {
-                    let file_svc = TowerToHyperService::new(weft_core::files::service_from_handler(
-                        handler.clone(),
-                    ));
+                    let file_svc = TowerToHyperService::new(
+                        weft_core::files::service_from_handler(handler.clone()),
+                    );
                     match file_svc.call(request).await {
                         Ok(resp) => resp,
                         Err(infallible) => match infallible {},
@@ -1147,8 +1149,7 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
     let Some((scheme, supplied)) = value.split_once(' ') else {
         return false;
     };
-    scheme.eq_ignore_ascii_case("Bearer")
-        && bool::from(supplied.as_bytes().ct_eq(token.as_bytes()))
+    scheme.eq_ignore_ascii_case("Bearer") && bool::from(supplied.as_bytes().ct_eq(token.as_bytes()))
 }
 
 fn valid_file_preflight(request: &Request<Incoming>) -> bool {
@@ -1315,7 +1316,7 @@ mod tests {
 
     #[tokio::test]
     async fn rolling_file_http_stream_keeps_inflight_elevated_through_demotion_and_delivers_exact_bytes()
-    {
+     {
         use weft_core::{
             items::{ApplyItems, ItemContentKind, ItemFile, ItemMutation},
             service::Owner,
@@ -1338,7 +1339,10 @@ mod tests {
         fs::write(&other_src, b"cross-workspace-secret").unwrap();
         let other_manifest = store.import_file(&other_src).unwrap();
 
-        let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("owner.sqlite").display());
+        let db_url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("owner.sqlite").display()
+        );
         let owner = Owner::open(&db_url).await.unwrap();
         owner.attach_files(store.clone()).unwrap();
 
@@ -1444,10 +1448,7 @@ mod tests {
         h2_builder
             .initial_stream_window_size(Some(65_535u32))
             .initial_connection_window_size(Some(65_535u32));
-        let (mut sender, conn) = h2_builder
-            .handshake(TokioIo::new(stream))
-            .await
-            .unwrap();
+        let (mut sender, conn) = h2_builder.handshake(TokioIo::new(stream)).await.unwrap();
         let conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });

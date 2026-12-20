@@ -1,8 +1,8 @@
 //! Bounded product Library state and fixed-version media selection.
 
-pub mod capture;
 #[cfg(unix)]
 pub(crate) mod authorized;
+pub mod capture;
 #[cfg(unix)]
 pub(crate) mod daemon;
 mod directory;
@@ -247,7 +247,12 @@ impl TroveLibrary {
             || self.inner.backing_identity() == other.inner.backing_identity()
     }
 
-    pub(crate) fn core_library(&self) -> (trove_core::library::Library, Option<weft_core::client::Client>) {
+    pub(crate) fn core_library(
+        &self,
+    ) -> (
+        trove_core::library::Library,
+        Option<weft_core::client::Client>,
+    ) {
         self.inner.core_library()
     }
 

@@ -134,7 +134,10 @@ pub fn resolve_effective_route(
         }
         _ => match subscription_route {
             RouteChoiceValue::Inherit => (EffectiveRouteSource::Unconfigured, None),
-            other => (EffectiveRouteSource::SubscriptionConfig, Some(other.clone())),
+            other => (
+                EffectiveRouteSource::SubscriptionConfig,
+                Some(other.clone()),
+            ),
         },
     };
 
@@ -186,9 +189,9 @@ pub fn resolve_effective_route(
                 .iter()
                 .find(|p| p.id == *pool_id)
                 .is_some_and(|pool| {
-                    pool.node_ids.iter().any(|nid| {
-                        catalog.nodes.iter().any(|n| n.id == *nid && n.enabled)
-                    })
+                    pool.node_ids
+                        .iter()
+                        .any(|nid| catalog.nodes.iter().any(|n| n.id == *nid && n.enabled))
                 });
             if ready {
                 (true, None)
@@ -527,7 +530,8 @@ impl Feature for RouteOps {
                         ));
                         return;
                     }
-                    self.refreshing_subscriptions.insert(subscription_id.clone());
+                    self.refreshing_subscriptions
+                        .insert(subscription_id.clone());
                     self.last_error = None;
                     cx.run(RouteOpsWork::SubscribeFeed {
                         node_id: self.node_id.clone(),
@@ -543,7 +547,8 @@ impl Feature for RouteOps {
                     content,
                     first_port,
                 } => {
-                    self.refreshing_subscriptions.insert(subscription_id.clone());
+                    self.refreshing_subscriptions
+                        .insert(subscription_id.clone());
                     self.last_error = None;
                     cx.run(RouteOpsWork::ImportFeed {
                         node_id: self.node_id.clone(),
@@ -558,7 +563,8 @@ impl Feature for RouteOps {
                     fetch_route,
                 } => {
                     // Preserve last active catalog while marking this subscription pending refresh!
-                    self.refreshing_subscriptions.insert(subscription_id.clone());
+                    self.refreshing_subscriptions
+                        .insert(subscription_id.clone());
                     self.last_error = None;
                     cx.run(RouteOpsWork::RefreshFeed {
                         node_id: self.node_id.clone(),

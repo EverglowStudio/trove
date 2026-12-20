@@ -107,7 +107,9 @@ impl ViewReference {
     pub fn parse(raw: &str) -> Result<Self, UiError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(UiError::invalid_argument("view reference must not be empty"));
+            return Err(UiError::invalid_argument(
+                "view reference must not be empty",
+            ));
         }
         if uuid::Uuid::parse_str(trimmed).is_ok() {
             return Ok(Self::PersistedItem {
@@ -440,7 +442,11 @@ pub fn random_seed_fingerprint(seed: &str) -> String {
 
 /// Stable rule key binding a random order layer's grouping `scope` and seed fingerprint.
 pub fn random_order_rule_key(scope: &[String], seed: &str) -> String {
-    format!("scope:{}:seed:{}", scope.join("/"), random_seed_fingerprint(seed))
+    format!(
+        "scope:{}:seed:{}",
+        scope.join("/"),
+        random_seed_fingerprint(seed)
+    )
 }
 
 /// Enumerate all persistent random order layers declared on `spec` with stable identities (G02/G03).
@@ -581,13 +587,27 @@ impl ViewCapabilities {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FieldDisplayValue {
-    Text { value: String },
-    Integer { value: i64 },
-    Boolean { value: bool },
-    TimestampMs { value: i64 },
-    DurationMs { value: i64 },
-    StringList { values: Vec<String> },
-    Rating100 { value: i64 },
+    Text {
+        value: String,
+    },
+    Integer {
+        value: i64,
+    },
+    Boolean {
+        value: bool,
+    },
+    TimestampMs {
+        value: i64,
+    },
+    DurationMs {
+        value: i64,
+    },
+    StringList {
+        values: Vec<String>,
+    },
+    Rating100 {
+        value: i64,
+    },
     Progress {
         percent: Option<f64>,
         label: String,
@@ -597,7 +617,9 @@ pub enum FieldDisplayValue {
     Unauthorized,
     Loading,
     Stale,
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }
 
 /// One typed field cell attached to a `ViewRow`.
@@ -1576,7 +1598,11 @@ pub struct ColumnNavigator {
 }
 
 impl ColumnNavigator {
-    pub fn new(root_title: impl Into<String>, root_path: Vec<String>, root_key: Option<DirectoryKey>) -> Self {
+    pub fn new(
+        root_title: impl Into<String>,
+        root_path: Vec<String>,
+        root_key: Option<DirectoryKey>,
+    ) -> Self {
         Self {
             columns: vec![ColumnState::new_empty(
                 0,
@@ -1686,7 +1712,10 @@ impl ColumnNavigator {
             return (Vec::new(), anchor);
         }
         if self.columns.len() <= 1 {
-            return (Vec::new(), self.columns.first().and_then(|c| c.anchor.clone()));
+            return (
+                Vec::new(),
+                self.columns.first().and_then(|c| c.anchor.clone()),
+            );
         }
         let mut cancelled = Vec::new();
         if let Some(popped) = self.columns.pop() {
@@ -1710,7 +1739,8 @@ impl ColumnNavigator {
             0.0
         };
         let remaining_for_cols = (available_width - inspector_reserve).max(self.min_column_width);
-        let max_visible_cols = ((remaining_for_cols / self.min_column_width).floor() as usize).max(1);
+        let max_visible_cols =
+            ((remaining_for_cols / self.min_column_width).floor() as usize).max(1);
         let total = self.columns.len();
         let collapsed_count = total.saturating_sub(max_visible_cols);
 
@@ -2453,27 +2483,22 @@ pub struct ViewSession {
 }
 
 impl ViewSession {
-    pub fn new(
-        session_id: impl Into<String>,
-        view_id: impl Into<String>,
-        spec: ViewSpec,
-    ) -> Self {
+    pub fn new(session_id: impl Into<String>, view_id: impl Into<String>, spec: ViewSpec) -> Self {
         let layout = spec.presentation.layout;
         let restored_path = match &spec.source {
             ViewSource::Directory { subroot, .. } => subroot.clone(),
             _ => Vec::new(),
         };
-        let column_navigator = if spec.source.kind() == ViewSourceKind::Directory
-            || layout == ViewLayout::Column
-        {
-            Some(ColumnNavigator::new(
-                spec.name.clone(),
-                restored_path.clone(),
-                None,
-            ))
-        } else {
-            None
-        };
+        let column_navigator =
+            if spec.source.kind() == ViewSourceKind::Directory || layout == ViewLayout::Column {
+                Some(ColumnNavigator::new(
+                    spec.name.clone(),
+                    restored_path.clone(),
+                    None,
+                ))
+            } else {
+                None
+            };
         let list_column_prefs = ListColumnPreferences::for_spec(&spec);
         Self {
             session_id: session_id.into(),
@@ -2694,8 +2719,7 @@ impl ViewSession {
         self.search_checkpoints.push_back(start_cursor);
         while self.search_checkpoints.len() > MAX_SEARCH_CHECKPOINTS {
             self.search_checkpoints.pop_front();
-            self.search_checkpoint_base_index =
-                self.search_checkpoint_base_index.saturating_add(1);
+            self.search_checkpoint_base_index = self.search_checkpoint_base_index.saturating_add(1);
         }
     }
 
@@ -3098,11 +3122,7 @@ impl ViewSession {
         cx.run_latest(&mut self.primary_query_slot, work);
     }
 
-    fn dispatch_search(
-        &mut self,
-        cursor: Option<String>,
-        cx: &mut Context<ViewWork, ViewFact>,
-    ) {
+    fn dispatch_search(&mut self, cursor: Option<String>, cx: &mut Context<ViewWork, ViewFact>) {
         self.cancel_page_slots(cx);
         self.reset_search_checkpoints();
         self.search_rating_mutated = false;
@@ -3123,8 +3143,8 @@ impl ViewSession {
     }
 
     fn evict_front_if_needed(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
-        let is_directory = !self.search.is_active
-            && matches!(self.spec.source, ViewSource::Directory { .. });
+        let is_directory =
+            !self.search.is_active && matches!(self.spec.source, ViewSource::Directory { .. });
         while self.pages.len() > MAX_RESIDENT_PAGES {
             if let Some(evicted) = self.pages.pop_front() {
                 if self.search.is_active {
@@ -3208,9 +3228,8 @@ impl ViewSession {
         }
         let effective = self.effective_spec();
         let rules = random_order_rules_for_spec(&effective);
-        let explicit_target = requested_rule_key.is_some()
-            || requested_scope.is_some()
-            || requested_index.is_some();
+        let explicit_target =
+            requested_rule_key.is_some() || requested_scope.is_some() || requested_index.is_some();
         if !explicit_target && rules.len() > 1 {
             cx.fact(ViewFact::ActionFailed {
                 session_id: self.session_id.clone(),
@@ -3263,7 +3282,8 @@ impl ViewSession {
         if new_seed == existing_seed {
             new_seed = generate_random_seed();
         }
-        let expected_version = explicit_expected_version.or_else(|| self.definition_version.clone());
+        let expected_version =
+            explicit_expected_version.or_else(|| self.definition_version.clone());
 
         if !self.pending_actions.contains(&command_id) {
             self.pending_actions.push(command_id.clone());
@@ -3416,7 +3436,8 @@ impl Feature for ViewSession {
         }
         let random_order_rules = random_order_rules_for_spec(&effective);
         let list_columns = if self.search.is_active {
-            self.list_column_prefs.layout_for_width(self.available_width)
+            self.list_column_prefs
+                .layout_for_width(self.available_width)
         } else {
             self.list_column_prefs
                 .layout_for_spec_and_width(&effective, self.available_width)
@@ -3624,9 +3645,11 @@ impl Feature for ViewSession {
                     anchor,
                     list_column_prefs,
                 } => {
-                    let supported =
-                        ViewCapabilities::for_source(self.spec.source.kind(), self.has_random_order())
-                            .supported_layouts;
+                    let supported = ViewCapabilities::for_source(
+                        self.spec.source.kind(),
+                        self.has_random_order(),
+                    )
+                    .supported_layouts;
                     if supported.contains(layout) {
                         self.layout = *layout;
                     }
@@ -3780,9 +3803,11 @@ impl Feature for ViewSession {
                 ViewIntent::SetLayout { layout } => {
                     // Preserves scope, groups, orders, active directory scope, ancestor columns,
                     // selection, and anchor across List / Gallery / Column switches (A02/A07)!
-                    let supported =
-                        ViewCapabilities::for_source(self.spec.source.kind(), self.has_random_order())
-                            .supported_layouts;
+                    let supported = ViewCapabilities::for_source(
+                        self.spec.source.kind(),
+                        self.has_random_order(),
+                    )
+                    .supported_layouts;
                     if !supported.contains(layout) {
                         return;
                     }
@@ -4299,9 +4324,9 @@ impl Feature for ViewSession {
                         .pages
                         .iter()
                         .flat_map(|p| {
-                            p.rows.iter().map(|r| {
-                                (r.row_id.clone(), r.work_id.clone(), r.sort_keys.clone())
-                            })
+                            p.rows
+                                .iter()
+                                .map(|r| (r.row_id.clone(), r.work_id.clone(), r.sort_keys.clone()))
                         })
                         .collect();
                     let present_index = flat_rows
@@ -4324,13 +4349,9 @@ impl Feature for ViewSession {
                                     .skip(removed_idx + 1)
                                     .find(|(_, wid, _)| wid.as_deref() != Some(work_id.as_str()))
                                     .or_else(|| {
-                                        flat_rows
-                                            .iter()
-                                            .take(removed_idx)
-                                            .rev()
-                                            .find(|(_, wid, _)| {
-                                                wid.as_deref() != Some(work_id.as_str())
-                                            })
+                                        flat_rows.iter().take(removed_idx).rev().find(
+                                            |(_, wid, _)| wid.as_deref() != Some(work_id.as_str()),
+                                        )
                                     });
                                 self.anchor = neighbor.map(|(rid, _, keys)| ViewAnchor {
                                     row_id: rid.clone(),
@@ -4567,10 +4588,8 @@ impl Feature for ViewSession {
                             .get("order_index")
                             .and_then(|v| v.as_u64())
                             .map(|idx| idx as usize);
-                        let requested_scope: Option<Vec<String>> = payload
-                            .get("scope")
-                            .and_then(|v| v.as_array())
-                            .map(|arr| {
+                        let requested_scope: Option<Vec<String>> =
+                            payload.get("scope").and_then(|v| v.as_array()).map(|arr| {
                                 arr.iter()
                                     .filter_map(|v| v.as_str().map(str::to_owned))
                                     .collect()
@@ -4579,9 +4598,8 @@ impl Feature for ViewSession {
                             .get("new_seed")
                             .and_then(|v| v.as_str())
                             .map(str::to_owned);
-                        let explicit_expected_version = payload
-                            .get("expected_version")
-                            .and_then(|v| {
+                        let explicit_expected_version =
+                            payload.get("expected_version").and_then(|v| {
                                 serde_json::from_value::<VersionWrapper>(v.clone())
                                     .ok()
                                     .map(|w| w.0)
@@ -4689,10 +4707,18 @@ impl Feature for ViewSession {
                     if self.primary_query_slot == Some(*id) {
                         self.primary_query_slot = None;
                     }
-                    if self.next_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                    if self
+                        .next_page_slot
+                        .as_ref()
+                        .is_some_and(|(_, tid)| tid == id)
+                    {
                         self.next_page_slot = None;
                     }
-                    if self.prev_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                    if self
+                        .prev_page_slot
+                        .as_ref()
+                        .is_some_and(|(_, tid)| tid == id)
+                    {
                         self.prev_page_slot = None;
                     }
                     if *generation != self.generation {
@@ -4758,10 +4784,8 @@ impl Feature for ViewSession {
                                 let new_page_idx = self
                                     .directory_window_start_index
                                     .saturating_add(self.pages.len());
-                                let start_cursor = self
-                                    .pages
-                                    .back()
-                                    .and_then(|p| p.next_cursor.clone());
+                                let start_cursor =
+                                    self.pages.back().and_then(|p| p.next_cursor.clone());
                                 self.record_directory_checkpoint(new_page_idx, start_cursor);
                             }
                             self.pages.push_back(page.clone());
@@ -4792,10 +4816,8 @@ impl Feature for ViewSession {
                                 restored_page.has_previous = self.directory_window_start_index
                                     > self.directory_checkpoint_base_index;
                                 restored_page.prev_cursor = if restored_page.has_previous {
-                                    self.directory_checkpoint(
-                                        self.directory_window_start_index - 1,
-                                    )
-                                    .flatten()
+                                    self.directory_checkpoint(self.directory_window_start_index - 1)
+                                        .flatten()
                                 } else {
                                     None
                                 };
@@ -4837,10 +4859,18 @@ impl Feature for ViewSession {
                     if self.primary_query_slot == Some(*id) {
                         self.primary_query_slot = None;
                     }
-                    if self.next_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                    if self
+                        .next_page_slot
+                        .as_ref()
+                        .is_some_and(|(_, tid)| tid == id)
+                    {
                         self.next_page_slot = None;
                     }
-                    if self.prev_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                    if self
+                        .prev_page_slot
+                        .as_ref()
+                        .is_some_and(|(_, tid)| tid == id)
+                    {
                         self.prev_page_slot = None;
                     }
                     // Strictly drop late replies from older search generations!
@@ -4864,8 +4894,9 @@ impl Feature for ViewSession {
                             }
                         }
                         PageRequestDirection::Next => {
-                            let new_page_idx =
-                                self.search_window_start_index.saturating_add(self.pages.len());
+                            let new_page_idx = self
+                                .search_window_start_index
+                                .saturating_add(self.pages.len());
                             let start_cursor = self
                                 .pages
                                 .back()
@@ -4919,12 +4950,20 @@ impl Feature for ViewSession {
                             return;
                         };
                         let was_prev_task = col.pending_prev_task == Some(*id);
-                        let expected_next = if col.pending_next_expected.as_ref().is_some_and(|(tid, _, _)| tid == id) {
+                        let expected_next = if col
+                            .pending_next_expected
+                            .as_ref()
+                            .is_some_and(|(tid, _, _)| tid == id)
+                        {
                             col.pending_next_expected.take()
                         } else {
                             None
                         };
-                        let expected_prev = if col.pending_prev_expected.as_ref().is_some_and(|(tid, _, _)| tid == id) {
+                        let expected_prev = if col
+                            .pending_prev_expected
+                            .as_ref()
+                            .is_some_and(|(tid, _, _)| tid == id)
+                        {
                             col.pending_prev_expected.take()
                         } else {
                             None
@@ -4951,9 +4990,8 @@ impl Feature for ViewSession {
                         match effective_dir {
                             PageRequestDirection::Next => {
                                 if let Some((_, exp_end, exp_cursor)) = expected_next {
-                                    let cur_end = col
-                                        .window_start_index
-                                        .saturating_add(col.pages.len());
+                                    let cur_end =
+                                        col.window_start_index.saturating_add(col.pages.len());
                                     if cur_end != exp_end || col.cursor != exp_cursor {
                                         return;
                                     }
@@ -4970,7 +5008,8 @@ impl Feature for ViewSession {
                                     }
                                 }
                             }
-                            PageRequestDirection::Initial | PageRequestDirection::Relocate { .. } => {}
+                            PageRequestDirection::Initial
+                            | PageRequestDirection::Relocate { .. } => {}
                         }
                         let loaded_page = ResidentPage {
                             sections: Vec::new(),
@@ -5011,10 +5050,18 @@ impl Feature for ViewSession {
                     if self.primary_query_slot == Some(*id) {
                         self.primary_query_slot = None;
                     }
-                    if self.next_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                    if self
+                        .next_page_slot
+                        .as_ref()
+                        .is_some_and(|(_, tid)| tid == id)
+                    {
                         self.next_page_slot = None;
                     }
-                    if self.prev_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                    if self
+                        .prev_page_slot
+                        .as_ref()
+                        .is_some_and(|(_, tid)| tid == id)
+                    {
                         self.prev_page_slot = None;
                     }
                     if *generation != self.generation {
@@ -5058,15 +5105,23 @@ impl Feature for ViewSession {
                             if col.pending_prev_task == Some(*id) {
                                 col.pending_prev_task = None;
                             }
-                            if col.pending_next_expected.as_ref().is_some_and(|(tid, _, _)| tid == id) {
+                            if col
+                                .pending_next_expected
+                                .as_ref()
+                                .is_some_and(|(tid, _, _)| tid == id)
+                            {
                                 col.pending_next_expected = None;
                             }
-                            if col.pending_prev_expected.as_ref().is_some_and(|(tid, _, _)| tid == id) {
+                            if col
+                                .pending_prev_expected
+                                .as_ref()
+                                .is_some_and(|(tid, _, _)| tid == id)
+                            {
                                 col.pending_prev_expected = None;
                             }
                             if col.generation == *column_generation {
-                                col.loading = col.pending_task.is_some()
-                                    || col.pending_prev_task.is_some();
+                                col.loading =
+                                    col.pending_task.is_some() || col.pending_prev_task.is_some();
                                 true
                             } else {
                                 false
@@ -5526,7 +5581,14 @@ mod test_store_tests {
         assert!(
             tx_ro
                 .view
-                .build_row_action_intent("w-ro-1", "work.open", "cmd-open".into(), None, None, false)
+                .build_row_action_intent(
+                    "w-ro-1",
+                    "work.open",
+                    "cmd-open".into(),
+                    None,
+                    None,
+                    false
+                )
                 .is_ok()
         );
 

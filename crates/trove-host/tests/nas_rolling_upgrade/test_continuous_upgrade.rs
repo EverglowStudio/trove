@@ -192,8 +192,8 @@ pub async fn run() {
     spoof_host.stop_graceful(WAIT).await;
 
     // Initialize Catalog on Host A via `Ingress` platform.sock and publish prepublished media item.
-    let ingress_platform_client =
-        Client::unix(ingress_ep.platform_socket.to_str().unwrap()).expect("ingress platform client");
+    let ingress_platform_client = Client::unix(ingress_ep.platform_socket.to_str().unwrap())
+        .expect("ingress platform client");
     let library = Library::new(ingress_platform_client.clone(), WORKSPACE_ID);
     super::ensure_catalog_initialized(&library).await;
     let pg_store = Arc::new(
@@ -262,12 +262,9 @@ pub async fn run() {
         .issue_read(&media_hash, Duration::from_secs(300))
         .await
         .expect("sign forged LAN-token ticket");
-    let forged_status = super::probes::tls_get_status(
-        ingress_ep.listen,
-        &env.tls_cert_pem,
-        &forged_ticket.path,
-    )
-    .await;
+    let forged_status =
+        super::probes::tls_get_status(ingress_ep.listen, &env.tls_cert_pem, &forged_ticket.path)
+            .await;
     assert!(
         forged_status == http::StatusCode::UNAUTHORIZED
             || forged_status == http::StatusCode::FORBIDDEN,
@@ -428,9 +425,7 @@ pub async fn run() {
         .rollout_cli(None, &["ingress-hold", "--max-ms", "5000"], true)
         .await;
     assert_eq!(hold_probe["held"], true);
-    let release_probe = env
-        .rollout_cli(None, &["ingress-release-hold"], true)
-        .await;
+    let release_probe = env.rollout_cli(None, &["ingress-release-hold"], true).await;
     assert_eq!(release_probe["held"], false);
     let hold_a_to_b = env
         .rollout_cli(None, &["ingress-hold", "--max-ms", "10000"], true)
@@ -474,7 +469,11 @@ pub async fn run() {
     assert_ne!(host_b_instance, host_a_status.instance_id);
 
     let sw_green = env
-        .rollout_cli(None, &["ingress-switch", "green", "--hold-ms", "5000"], true)
+        .rollout_cli(
+            None,
+            &["ingress-switch", "green", "--hold-ms", "5000"],
+            true,
+        )
         .await;
     assert_eq!(sw_green["active_slot"], "green");
     assert_eq!(sw_green["switched"], true);
@@ -661,7 +660,10 @@ pub async fn run() {
 
     // Inject REAL crash fault: SIGKILL Host B (+ its direct resident plugins) with NO graceful demote!
     host_b.kill_hard_with_children().await;
-    assert!(!is_pid_alive(host_b_pid), "Host B must be dead after SIGKILL");
+    assert!(
+        !is_pid_alive(host_b_pid),
+        "Host B must be dead after SIGKILL"
+    );
 
     let epoch_b_str = epoch_b.to_string();
     let promoted_a_rb = env
@@ -774,7 +776,11 @@ pub async fn run() {
     );
 
     let _ = env
-        .rollout_cli(None, &["ingress-switch", "green", "--hold-ms", "5000"], true)
+        .rollout_cli(
+            None,
+            &["ingress-switch", "green", "--hold-ms", "5000"],
+            true,
+        )
         .await;
     let reupgrade_a_to_b_ms = t_reupgrade_start.elapsed().as_millis() as u64;
     host_a_rb.stop_graceful(WAIT).await;
@@ -1327,7 +1333,11 @@ pub async fn wait_supervisor_transfer_for_command(
     tokio::time::timeout(WAIT, async {
         loop {
             let st = client.status().await.expect("supervisor status");
-            if let Some(found) = st.transfers.into_iter().find(|t| t.command_id == command_id) {
+            if let Some(found) = st
+                .transfers
+                .into_iter()
+                .find(|t| t.command_id == command_id)
+            {
                 return found;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

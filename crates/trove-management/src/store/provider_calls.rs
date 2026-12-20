@@ -44,11 +44,7 @@ impl ActiveHolds {
     fn live_calls(&self) -> Vec<Arc<ProviderCalls>> {
         let mut state = self.0.lock().expect("active provider holds");
         state.live_calls.retain(|entry| entry.strong_count() > 0);
-        state
-            .live_calls
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect()
+        state.live_calls.iter().filter_map(Weak::upgrade).collect()
     }
 
     fn live_calls_for(

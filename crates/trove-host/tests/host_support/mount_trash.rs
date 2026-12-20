@@ -82,7 +82,11 @@ async fn select(
         })
         .await
         .unwrap();
-    let view = library.view_store().open_mount(view.to_owned()).await.unwrap();
+    let view = library
+        .view_store()
+        .open_mount(view.to_owned())
+        .await
+        .unwrap();
     let candidate = catalog
         .begin_derived(
             &mount_id,

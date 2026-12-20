@@ -405,7 +405,10 @@ async fn periodic_sampling_publishes_stalled_snapshot_and_seeds_queued_totals() 
     while active_snap.bytes_done_total < 20 * MIB || active_snap.rate_per_sec.is_none() {
         active_snap = consumer.message().await.unwrap();
     }
-    assert_eq!(active_snap.observation_status, ProgressObservationStatus::Live);
+    assert_eq!(
+        active_snap.observation_status,
+        ProgressObservationStatus::Live
+    );
     assert_eq!(active_snap.bytes_total, Some(400 * MIB));
     let exact_pct = active_snap.exact_percent.expect("exact_percent");
     assert!(
@@ -436,7 +439,8 @@ async fn periodic_sampling_publishes_stalled_snapshot_and_seeds_queued_totals() 
             break;
         }
     }
-    let stalled = stalled_snap.expect("periodic 1 Hz sampling must transition silent job to Stalled");
+    let stalled =
+        stalled_snap.expect("periodic 1 Hz sampling must transition silent job to Stalled");
     assert_eq!(stalled.observation_status, ProgressObservationStatus::Live);
     assert_eq!(stalled.waiting_reason, ProgressWaitingReason::Stalled);
     assert_eq!(stalled.rate_per_sec, Some(0.0));
@@ -556,7 +560,10 @@ async fn observation_status_distinguishes_live_completed_and_inactive_unobserved
             ProgressObservationStatus::InactiveUnobserved,
             "durable_state={durable_state:?}"
         );
-        assert_eq!(snap.phase, expected_phase, "durable_state={durable_state:?}");
+        assert_eq!(
+            snap.phase, expected_phase,
+            "durable_state={durable_state:?}"
+        );
         assert_eq!(
             snap.waiting_reason, expected_waiting,
             "durable_state={durable_state:?}"
@@ -590,71 +597,68 @@ async fn parallel_projection_preserves_each_targets_stage_instance_across_focus_
     };
     let state = ProgressState::new(&job, "node");
 
-    let make_frame = |seq: u64,
-                      focused_target: &str,
-                      focused_instance: u64,
-                      a_done: u64,
-                      b_done: u64| {
-        let mut snap = ProgressSnapshot::unobserved(job.clone(), "node".into());
-        snap.attempt = Some(1);
-        snap.sequence = seq;
-        snap.durable_state = Some(JobState::Running);
-        snap.outcome = ProgressOutcome::Running;
-        snap.target_key = Some(focused_target.into());
-        snap.targets_known = 2;
-        snap.targets_done = 0;
-        snap.targets_final = true;
-        snap.bytes_done_total = a_done + b_done;
-        snap.bytes_total = Some(300 * MIB);
-        snap.total_kind = ProgressTotalKind::Exact;
-        let focused_completed = if focused_target == "target-a" {
-            a_done
-        } else {
-            b_done
+    let make_frame =
+        |seq: u64, focused_target: &str, focused_instance: u64, a_done: u64, b_done: u64| {
+            let mut snap = ProgressSnapshot::unobserved(job.clone(), "node".into());
+            snap.attempt = Some(1);
+            snap.sequence = seq;
+            snap.durable_state = Some(JobState::Running);
+            snap.outcome = ProgressOutcome::Running;
+            snap.target_key = Some(focused_target.into());
+            snap.targets_known = 2;
+            snap.targets_done = 0;
+            snap.targets_final = true;
+            snap.bytes_done_total = a_done + b_done;
+            snap.bytes_total = Some(300 * MIB);
+            snap.total_kind = ProgressTotalKind::Exact;
+            let focused_completed = if focused_target == "target-a" {
+                a_done
+            } else {
+                b_done
+            };
+            let focused_total = if focused_target == "target-a" {
+                100 * MIB
+            } else {
+                200 * MIB
+            };
+            snap.stage = Some(Progress {
+                phase: ProgressPhase::SourceDownload.into(),
+                unit: ProgressUnit::Bytes.into(),
+                total_kind: ProgressTotalKind::Exact.into(),
+                stage_state: ProgressStageState::Running.into(),
+                completed: focused_completed,
+                total: Some(focused_total),
+                stage_instance: focused_instance,
+                ..Default::default()
+            });
+            snap.active_targets = vec![
+                weft_ingest::ActiveTargetProgress {
+                    target_key: "target-a".into(),
+                    phase: ProgressPhase::SourceDownload,
+                    stage_state: ProgressStageState::Running,
+                    unit: ProgressUnit::Bytes,
+                    total_kind: ProgressTotalKind::Exact,
+                    completed: a_done,
+                    total: Some(100 * MIB),
+                    received_bytes: a_done / 2,
+                    received_total: Some(100 * MIB),
+                    duration_ms: seq * 1000,
+                },
+                weft_ingest::ActiveTargetProgress {
+                    target_key: "target-b".into(),
+                    phase: ProgressPhase::SourceDownload,
+                    stage_state: ProgressStageState::Running,
+                    unit: ProgressUnit::Bytes,
+                    total_kind: ProgressTotalKind::Exact,
+                    completed: b_done,
+                    total: Some(200 * MIB),
+                    received_bytes: b_done / 2,
+                    received_total: Some(200 * MIB),
+                    duration_ms: seq * 1000,
+                },
+            ];
+            snap
         };
-        let focused_total = if focused_target == "target-a" {
-            100 * MIB
-        } else {
-            200 * MIB
-        };
-        snap.stage = Some(Progress {
-            phase: ProgressPhase::SourceDownload.into(),
-            unit: ProgressUnit::Bytes.into(),
-            total_kind: ProgressTotalKind::Exact.into(),
-            stage_state: ProgressStageState::Running.into(),
-            completed: focused_completed,
-            total: Some(focused_total),
-            stage_instance: focused_instance,
-            ..Default::default()
-        });
-        snap.active_targets = vec![
-            weft_ingest::ActiveTargetProgress {
-                target_key: "target-a".into(),
-                phase: ProgressPhase::SourceDownload,
-                stage_state: ProgressStageState::Running,
-                unit: ProgressUnit::Bytes,
-                total_kind: ProgressTotalKind::Exact,
-                completed: a_done,
-                total: Some(100 * MIB),
-                received_bytes: a_done / 2,
-                received_total: Some(100 * MIB),
-                duration_ms: seq * 1000,
-            },
-            weft_ingest::ActiveTargetProgress {
-                target_key: "target-b".into(),
-                phase: ProgressPhase::SourceDownload,
-                stage_state: ProgressStageState::Running,
-                unit: ProgressUnit::Bytes,
-                total_kind: ProgressTotalKind::Exact,
-                completed: b_done,
-                total: Some(200 * MIB),
-                received_bytes: b_done / 2,
-                received_total: Some(200 * MIB),
-                duration_ms: seq * 1000,
-            },
-        ];
-        snap
-    };
 
     let mut a_done = 10 * MIB;
     let mut b_done = 20 * MIB;
@@ -670,7 +674,13 @@ async fn parallel_projection_preserves_each_targets_stage_instance_across_focus_
         } else {
             ("target-b", 22)
         };
-        state.ingest(make_frame(sec + 1, focused_key, focused_inst, a_done, b_done));
+        state.ingest(make_frame(
+            sec + 1,
+            focused_key,
+            focused_inst,
+            a_done,
+            b_done,
+        ));
 
         if sec >= 2 {
             let value = state.consumer().latest();
@@ -684,10 +694,22 @@ async fn parallel_projection_preserves_each_targets_stage_instance_across_focus_
                 .iter()
                 .find(|t| t.target_key == "target-b")
                 .expect("target-b");
-            assert_eq!(active_a.stage_instance, 11, "sec={sec}: target-a wire stage_instance");
-            assert_eq!(active_a.stage.stage_instance, 11, "sec={sec}: target-a stage.stage_instance");
-            assert_eq!(active_b.stage_instance, 22, "sec={sec}: target-b wire stage_instance");
-            assert_eq!(active_b.stage.stage_instance, 22, "sec={sec}: target-b stage.stage_instance");
+            assert_eq!(
+                active_a.stage_instance, 11,
+                "sec={sec}: target-a wire stage_instance"
+            );
+            assert_eq!(
+                active_a.stage.stage_instance, 11,
+                "sec={sec}: target-a stage.stage_instance"
+            );
+            assert_eq!(
+                active_b.stage_instance, 22,
+                "sec={sec}: target-b wire stage_instance"
+            );
+            assert_eq!(
+                active_b.stage.stage_instance, 22,
+                "sec={sec}: target-b stage.stage_instance"
+            );
 
             let a_download = active_a
                 .stage_meters
@@ -937,7 +959,10 @@ async fn synthetic_transfer_stage_never_inherits_source_download_stage_instance_
     // ActiveTargetProgress's active stage IS SourceDownload -> retains 11 strictly for SourceDownload.
     let progress_wire = state.consumer().latest();
     assert_eq!(progress_wire.active_targets.len(), 1);
-    assert_eq!(progress_wire.active_targets[0].stage.phase, TaskPhase::SourceDownload);
+    assert_eq!(
+        progress_wire.active_targets[0].stage.phase,
+        TaskPhase::SourceDownload
+    );
     assert_eq!(progress_wire.active_targets[0].stage.stage_instance, 11);
     assert_eq!(progress_wire.active_targets[0].stage_instance, 11);
 }
@@ -1013,9 +1038,15 @@ async fn live_heartbeats_continue_across_pre_ingest_admission_and_post_ingest_dr
         assert_eq!(hb.observation_status, ProgressObservationStatus::Live);
         assert!(!hb.observation_stale);
         assert_eq!(hb.bytes_done_total, 0);
-        assert!(hb.sequence > prev_seq, "pre-ingest tick {tick} must advance sequence");
+        assert!(
+            hb.sequence > prev_seq,
+            "pre-ingest tick {tick} must advance sequence"
+        );
         let ts = hb.sampled_at_ms.expect("sampled_at_ms");
-        assert!(ts > prev_sampled_at, "pre-ingest tick {tick} must advance sampled_at_ms");
+        assert!(
+            ts > prev_sampled_at,
+            "pre-ingest tick {tick} must advance sampled_at_ms"
+        );
         prev_seq = hb.sequence;
         prev_sampled_at = ts;
     }
@@ -1049,9 +1080,15 @@ async fn live_heartbeats_continue_across_pre_ingest_admission_and_post_ingest_dr
         assert_eq!(hb.observation_status, ProgressObservationStatus::Live);
         assert!(!hb.observation_stale);
         assert_eq!(hb.bytes_done_total, 40 * MIB);
-        assert!(hb.sequence > prev_seq, "draining tick {tick} must advance sequence");
+        assert!(
+            hb.sequence > prev_seq,
+            "draining tick {tick} must advance sequence"
+        );
         let ts = hb.sampled_at_ms.expect("sampled_at_ms");
-        assert!(ts > prev_sampled_at, "draining tick {tick} must advance sampled_at_ms");
+        assert!(
+            ts > prev_sampled_at,
+            "draining tick {tick} must advance sampled_at_ms"
+        );
         prev_seq = hb.sequence;
         prev_sampled_at = ts;
     }

@@ -54,7 +54,15 @@ pub(in crate::library) async fn prepare_probe(
         }
         current(shared, revision, &original)?;
         check_source(client, backing, &space, &request).await?;
-        check_page(shared, client, backing, &space, &original, &request.workspace_id).await?;
+        check_page(
+            shared,
+            client,
+            backing,
+            &space,
+            &original,
+            &request.workspace_id,
+        )
+        .await?;
         current(shared, revision, &original)?;
         Ok(receipt)
     };

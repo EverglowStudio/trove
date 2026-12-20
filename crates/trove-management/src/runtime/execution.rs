@@ -12,9 +12,8 @@ use weft_route::{DetachedRouteLease, RouteError};
 /// Host-installed sink invoked when an active ingest job detaches cleanly on
 /// rolling handoff (`Error::HandedOff`), transferring ownership of its live
 /// proxy route lease to the surviving detached transfer worker.
-pub type HandoffRouteSink = Arc<
-    dyn Fn(weft_ingest::JobKey, DetachedRouteLease) -> BoxFuture<'static, ()> + Send + Sync,
->;
+pub type HandoffRouteSink =
+    Arc<dyn Fn(weft_ingest::JobKey, DetachedRouteLease) -> BoxFuture<'static, ()> + Send + Sync>;
 
 #[allow(clippy::large_enum_variant)]
 enum LocalRunOutcome {
@@ -770,10 +769,8 @@ impl Management {
                     if let Some(delegated) = delegated_to_settle {
                         match &outcome {
                             Ok(job) => delegated.settle(Ok(job.clone())),
-                            Err(_) => delegated.settle(Err(Failure::record(
-                                Error::Conflict,
-                                "cancel_job",
-                            ))),
+                            Err(_) => delegated
+                                .settle(Err(Failure::record(Error::Conflict, "cancel_job"))),
                         }
                     }
                     outcome
@@ -816,7 +813,9 @@ async fn run(
         return Ok(LocalRunOutcome::Record(snapshot));
     }
     if snapshot.state() == JobState::Cancelled || control.cancel.is_cancelled() {
-        return withdraw(&ingest, binding).await.map(LocalRunOutcome::Record);
+        return withdraw(&ingest, binding)
+            .await
+            .map(LocalRunOutcome::Record);
     }
     if control.pause.is_cancelled() {
         return pause_receipt(&ingest, binding, &control.progress)
@@ -942,7 +941,9 @@ async fn run(
         {
             break (
                 prepared,
-                withdraw(&ingest, binding).await.map(LocalRunOutcome::Record),
+                withdraw(&ingest, binding)
+                    .await
+                    .map(LocalRunOutcome::Record),
                 release,
             );
         }

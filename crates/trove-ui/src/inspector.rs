@@ -310,13 +310,8 @@ pub enum InspectorReply {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InspectorFact {
-    WritePrepared {
-        frozen: FrozenWriteTarget,
-    },
-    WriteRejected {
-        action_key: String,
-        reason: String,
-    },
+    WritePrepared { frozen: FrozenWriteTarget },
+    WriteRejected { action_key: String, reason: String },
     Closed,
 }
 
@@ -366,7 +361,10 @@ impl InspectorSession {
             .map(str::to_owned)
             .or_else(|| self.target.as_ref().and_then(|t| t.binding_id.clone()));
 
-        if matches!(action_key, "work.rate" | "work.clearRating" | "work.clear_rating") {
+        if matches!(
+            action_key,
+            "work.rate" | "work.clearRating" | "work.clear_rating"
+        ) {
             let Some(work_id) = detail.disambiguation.resolved_work_id() else {
                 let reason = detail
                     .disambiguation
@@ -525,7 +523,8 @@ impl Feature for InspectorSession {
                             chosen_artifact_id,
                             chosen_binding_id,
                         } = &mut detail.disambiguation
-                        && let Some(cand) = candidates.iter().find(|c| c.work_id == *work_id).cloned()
+                        && let Some(cand) =
+                            candidates.iter().find(|c| c.work_id == *work_id).cloned()
                     {
                         let disambiguated_file_id = file_id.clone();
                         *chosen_work_id = Some(cand.work_id.clone());
@@ -562,7 +561,8 @@ impl Feature for InspectorSession {
                     new_version,
                 } => {
                     if let Some(detail) = &mut self.detail {
-                        let matches = detail.disambiguation.resolved_work_id() == Some(work_id.as_str());
+                        let matches =
+                            detail.disambiguation.resolved_work_id() == Some(work_id.as_str());
                         if let DisambiguationState::SingleWork {
                             work_id: w,
                             rating100,

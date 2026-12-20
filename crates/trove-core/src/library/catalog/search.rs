@@ -621,10 +621,7 @@ impl Catalog<'_> {
         }
 
         segments.reverse();
-        let non_empty: Vec<String> = segments
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect();
+        let non_empty: Vec<String> = segments.into_iter().filter(|s| !s.is_empty()).collect();
         Ok((!non_empty.is_empty()).then(|| non_empty.join("/")))
     }
 
@@ -766,11 +763,16 @@ impl Catalog<'_> {
             }
         }
         bindings.sort_by(|a, b| {
-            (a.work_id.as_str(), a.artifact_id.as_str(), a.binding_id.as_str()).cmp(&(
-                b.work_id.as_str(),
-                b.artifact_id.as_str(),
-                b.binding_id.as_str(),
-            ))
+            (
+                a.work_id.as_str(),
+                a.artifact_id.as_str(),
+                a.binding_id.as_str(),
+            )
+                .cmp(&(
+                    b.work_id.as_str(),
+                    b.artifact_id.as_str(),
+                    b.binding_id.as_str(),
+                ))
         });
         Ok(bindings)
     }

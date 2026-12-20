@@ -136,17 +136,11 @@ pub enum ConnectionIntent {
         workspace_id: String,
     },
     /// Register an active read task bound to the current `route_generation` so route invalidation cancels it.
-    RegisterRead {
-        read_key: String,
-    },
+    RegisterRead { read_key: String },
     /// Track an in-flight command so disconnects move it to reconciliation instead of dropping it.
-    TrackInFlightCommand {
-        command_id: String,
-    },
+    TrackInFlightCommand { command_id: String },
     /// Mark a tracked command settled and remove it from active reconciliation tracking.
-    SettleCommand {
-        command_id: String,
-    },
+    SettleCommand { command_id: String },
     /// Record a locally committed write. Always starts as `LocalSaved` or `PendingSync`,
     /// NEVER `RemoteConfirmed`.
     RecordLocalWrite {
@@ -156,9 +150,7 @@ pub enum ConnectionIntent {
         remote_sync_configured: bool,
     },
     /// Mark a locally saved commit as queued for remote sync.
-    MarkPendingSync {
-        commit_id: String,
-    },
+    MarkPendingSync { commit_id: String },
     /// Promote commits to `RemoteConfirmed` ONLY upon an explicit non-empty remote watermark.
     ConfirmRemoteWatermark {
         commit_ids: Vec<String>,
@@ -172,26 +164,16 @@ pub enum ConnectionIntent {
         reason: String,
     },
     /// Update granular capabilities without promoting unconfirmed commits.
-    UpdateCapabilities {
-        capabilities: Capabilities,
-    },
+    UpdateCapabilities { capabilities: Capabilities },
     /// Transport disconnect / offline transition. Bumps `route_generation`, cancels stale reads,
     /// and transitions in-flight commands to reconciliation.
-    Disconnect {
-        reason: String,
-    },
+    Disconnect { reason: String },
     /// Local daemon socket became unavailable; preserves offline/reconciliation state without opening a second Host.
-    MarkDaemonUnavailable {
-        reason: String,
-    },
+    MarkDaemonUnavailable { reason: String },
     /// Route invalidated externally (e.g. peer re-pairing or transport reset).
-    InvalidateRoute {
-        reason: String,
-    },
+    InvalidateRoute { reason: String },
     /// Authorization revoked. Immediately clears capabilities and sensitive route state.
-    RevokeAuthorization {
-        reason: String,
-    },
+    RevokeAuthorization { reason: String },
     /// Begin reconnect handshake (verify pairing, workspace, capabilities, then reconcile).
     BeginReconnect,
     /// Gracefully close the connection session, cancelling active reads.
@@ -363,7 +345,9 @@ impl ConnectionSession {
         cx.cancel_slot(&mut self.verify_slot);
 
         let cancelled_reads = self.active_reads.len();
-        let read_ids: Vec<TaskId> = std::mem::take(&mut self.active_reads).into_values().collect();
+        let read_ids: Vec<TaskId> = std::mem::take(&mut self.active_reads)
+            .into_values()
+            .collect();
         for task_id in read_ids {
             cx.cancel(task_id);
         }

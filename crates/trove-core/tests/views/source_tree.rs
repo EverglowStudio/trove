@@ -1605,7 +1605,13 @@ async fn custom_native_mtimes_and_partitions_fixture() {
         .create(
             "custom-native".into(),
             None,
-            ViewSpec::for_mount("custom-native", custom_def.clone(), matching, Vec::new(), true),
+            ViewSpec::for_mount(
+                "custom-native",
+                custom_def.clone(),
+                matching,
+                Vec::new(),
+                true,
+            ),
             false,
         )
         .await

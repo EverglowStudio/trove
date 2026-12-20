@@ -335,9 +335,7 @@ impl ThumbnailWindowSession {
         cx: &mut Context<ThumbnailWork, ThumbnailFact>,
     ) -> bool {
         if let Some(lease) = self.ready_leases.remove(key) {
-            self.decoded_pixel_bytes = self
-                .decoded_pixel_bytes
-                .saturating_sub(lease.decoded_bytes);
+            self.decoded_pixel_bytes = self.decoded_pixel_bytes.saturating_sub(lease.decoded_bytes);
             self.lease_lru.retain(|k| k != key);
             cx.run(ThumbnailWork::ReleaseLease {
                 lease_id: lease.lease_id,
@@ -379,9 +377,7 @@ impl ThumbnailWindowSession {
     }
 
     fn reserved_lease_count(&self) -> usize {
-        self.ready_leases
-            .len()
-            .saturating_add(self.in_flight.len())
+        self.ready_leases.len().saturating_add(self.in_flight.len())
     }
 
     fn evict_offscreen_leases(
@@ -716,10 +712,8 @@ impl Feature for ThumbnailWindowSession {
                     self.prefetch_suspended = true;
                     let cancelled_prefetch = self.cancel_in_flight_prefetch(cx);
                     let evicted_offscreen_leases = self.evict_offscreen_leases(true, cx);
-                    let evicted_cache_entries = self.reclaim_cache_to_watermark(
-                        self.budget.cache_low_watermark_bytes,
-                        cx,
-                    );
+                    let evicted_cache_entries =
+                        self.reclaim_cache_to_watermark(self.budget.cache_low_watermark_bytes, cx);
                     cx.fact(ThumbnailFact::PressureReclaimed {
                         cancelled_prefetch,
                         evicted_offscreen_leases,
@@ -784,10 +778,8 @@ impl Feature for ThumbnailWindowSession {
                     }
                     let _ = self.evict_offscreen_leases(false, cx);
                     if self.cache_bytes > self.budget.max_cache_bytes {
-                        let _ = self.reclaim_cache_to_watermark(
-                            self.budget.cache_low_watermark_bytes,
-                            cx,
-                        );
+                        let _ = self
+                            .reclaim_cache_to_watermark(self.budget.cache_low_watermark_bytes, cx);
                     }
                     self.schedule_pending(cx);
                 }
@@ -797,16 +789,17 @@ impl Feature for ThumbnailWindowSession {
                     self.schedule_pending(cx);
                 }
                 ThumbnailIntent::TrackCacheEntry { entry } => {
-                    if let Some(prev) = self.cache_entries.insert(entry.key.clone(), entry.cache_bytes) {
+                    if let Some(prev) = self
+                        .cache_entries
+                        .insert(entry.key.clone(), entry.cache_bytes)
+                    {
                         self.cache_bytes = self.cache_bytes.saturating_sub(prev);
                     }
                     self.cache_bytes = self.cache_bytes.saturating_add(entry.cache_bytes);
                     self.touch_cache_lru(&entry.key);
                     if self.cache_bytes > self.budget.max_cache_bytes {
-                        let _ = self.reclaim_cache_to_watermark(
-                            self.budget.cache_low_watermark_bytes,
-                            cx,
-                        );
+                        let _ = self
+                            .reclaim_cache_to_watermark(self.budget.cache_low_watermark_bytes, cx);
                     }
                 }
                 ThumbnailIntent::Close => {
@@ -814,8 +807,7 @@ impl Feature for ThumbnailWindowSession {
                     for dec in std::mem::take(&mut self.in_flight).into_values() {
                         cx.cancel(dec.task_id);
                     }
-                    let lease_keys: Vec<ThumbnailKey> =
-                        self.ready_leases.keys().cloned().collect();
+                    let lease_keys: Vec<ThumbnailKey> = self.ready_leases.keys().cloned().collect();
                     for key in lease_keys {
                         let _ = self.release_lease_by_key(&key, cx);
                     }
@@ -868,7 +860,8 @@ impl Feature for ThumbnailWindowSession {
                             generation: *generation,
                         },
                     );
-                    self.decoded_pixel_bytes = self.decoded_pixel_bytes.saturating_add(*decoded_bytes);
+                    self.decoded_pixel_bytes =
+                        self.decoded_pixel_bytes.saturating_add(*decoded_bytes);
                     self.touch_lease_lru(key);
 
                     if *cache_bytes > 0 {
@@ -889,10 +882,8 @@ impl Feature for ThumbnailWindowSession {
                         self.evicted_prefetch_keys.insert(key.clone());
                     }
                     if self.cache_bytes > self.budget.max_cache_bytes {
-                        let _ = self.reclaim_cache_to_watermark(
-                            self.budget.cache_low_watermark_bytes,
-                            cx,
-                        );
+                        let _ = self
+                            .reclaim_cache_to_watermark(self.budget.cache_low_watermark_bytes, cx);
                     }
 
                     self.schedule_pending(cx);

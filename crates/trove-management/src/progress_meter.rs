@@ -1018,12 +1018,7 @@ impl ProgressMeter {
     }
 
     /// Return the last known non-zero stage instance for a specific target and `(phase, unit)`.
-    pub fn target_stage_instance(
-        &self,
-        target_key: &str,
-        phase: TaskPhase,
-        unit: TaskUnit,
-    ) -> u64 {
+    pub fn target_stage_instance(&self, target_key: &str, phase: TaskPhase, unit: TaskUnit) -> u64 {
         self.targets
             .get(target_key)
             .and_then(|target| target.stages.get(&StageKey::new(phase, unit)))
@@ -1066,7 +1061,9 @@ impl ProgressMeter {
                 self.generation
             };
             if !obs.meta.observation_id.is_empty()
-                && (self.retired_observation_ids.contains(&obs.meta.observation_id)
+                && (self
+                    .retired_observation_ids
+                    .contains(&obs.meta.observation_id)
                     || self
                         .observation_generations
                         .get(&obs.meta.observation_id)
@@ -1610,12 +1607,7 @@ impl ProgressMeter {
             .values()
             .map(TargetState::total_bytes_retried)
             .sum::<u64>()
-            .max(
-                self.job_stages
-                    .values()
-                    .map(|a| a.cumulative_retried)
-                    .sum(),
-            );
+            .max(self.job_stages.values().map(|a| a.cumulative_retried).sum());
 
         let (completed, total, total_kind, raw_percent, mut rate_per_sec, mut waiting_reason) =
             if let Some(p) = primary {
@@ -1691,8 +1683,8 @@ impl ProgressMeter {
             }
         }
 
-        let targets_known = (self.targets.len() as u64)
-            .max(self.durable_totals.map_or(0, |dt| dt.targets_known));
+        let targets_known =
+            (self.targets.len() as u64).max(self.durable_totals.map_or(0, |dt| dt.targets_known));
         let targets_done = (self
             .targets
             .values()
@@ -1855,7 +1847,10 @@ impl ProgressMeter {
                     }
                 }
             } else if let Some(durable_total) = dt.bytes_total
-                && matches!(dt.total_kind, TaskTotalKind::Exact | TaskTotalKind::Estimated)
+                && matches!(
+                    dt.total_kind,
+                    TaskTotalKind::Exact | TaskTotalKind::Estimated
+                )
             {
                 total = Some(durable_total.max(total_sum).max(completed));
                 total_kind = if dt.total_kind == TaskTotalKind::Exact
@@ -1969,8 +1964,7 @@ impl ProgressMeter {
                 delta,
                 elapsed,
             } => {
-                let eta =
-                    compute_exact_eta_seconds(completed, total, total_kind, delta, elapsed);
+                let eta = compute_exact_eta_seconds(completed, total, total_kind, delta, elapsed);
                 (Some(rate_per_sec), eta, ProgressWaitingReason::None)
             }
         };

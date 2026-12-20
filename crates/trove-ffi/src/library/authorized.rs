@@ -9,10 +9,7 @@
 //! 3. live original source File Item binding (`hash`, `size`), and
 //! 4. live derived output File Item binding (for `Preview`, `Remux`, `Proxy`).
 
-use super::{
-    LibraryEntry, LibraryError, LibraryFile, LibraryMediaInfo,
-    runtime::Media,
-};
+use super::{LibraryEntry, LibraryError, LibraryFile, LibraryMediaInfo, runtime::Media};
 use futures::future::BoxFuture;
 use std::{
     sync::{
@@ -89,9 +86,12 @@ impl LivePairingAuth {
                 pairing_id,
                 expected,
             } => {
-                let live =
-                    trove_host::resolve_local_paired_endpoint(management_sock, workspace, pairing_id)
-                        .await?;
+                let live = trove_host::resolve_local_paired_endpoint(
+                    management_sock,
+                    workspace,
+                    pairing_id,
+                )
+                .await?;
                 if live != *expected {
                     return Err(ConnectError::permission_denied(
                         "local daemon pairing endpoint changed or was rotated",
@@ -142,7 +142,9 @@ impl LivePairingAuth {
         timed.await.map_err(|_| LibraryError::Unavailable)?
     }
 
-    pub(super) async fn verify_active_ui_timed(&self) -> std::result::Result<(), trove_ui::UiError> {
+    pub(super) async fn verify_active_ui_timed(
+        &self,
+    ) -> std::result::Result<(), trove_ui::UiError> {
         if let Self::Native { host, .. } = self
             && host.upgrade().is_none()
         {
@@ -260,9 +262,7 @@ pub(super) async fn verify_file_authorized(
                     FileError::Cancelled => ConnectError::canceled("file authorization cancelled"),
                     FileError::Invalid(msg) => ConnectError::invalid_argument(msg),
                     FileError::Integrity(msg) => ConnectError::new(ErrorCode::DataLoss, msg),
-                    FileError::Busy => {
-                        ConnectError::resource_exhausted("file authorization busy")
-                    }
+                    FileError::Busy => ConnectError::resource_exhausted("file authorization busy"),
                     _ => ConnectError::unavailable("file authorization check failed"),
                 })
             })

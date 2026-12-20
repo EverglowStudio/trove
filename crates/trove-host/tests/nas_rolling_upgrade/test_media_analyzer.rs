@@ -10,9 +10,7 @@
 //!    (simulating analyzer self-upgrade), and assert already-committed items are skipped
 //!    while all remaining items complete cleanly.
 
-use super::{
-    IsolatedEnv, WAIT, WORKSPACE_ID, is_pid_alive, space, uuid, write_bmp_cas_pair,
-};
+use super::{IsolatedEnv, WAIT, WORKSPACE_ID, is_pid_alive, space, uuid, write_bmp_cas_pair};
 use serde_json::json;
 use std::{path::PathBuf, time::Duration};
 use tokio::sync::watch;
@@ -50,8 +48,12 @@ pub async fn run() {
     std::fs::create_dir_all(&bmp_tmp).unwrap();
     let mut part_a_blobs: Vec<(String, u64, String)> = Vec::new();
     for pair_idx in 0..8usize {
-        let ((h1, s1), (h2, s2)) =
-            write_bmp_cas_pair(&bmp_tmp, &cas_root, &format!("cutover_p{pair_idx}"), pair_idx);
+        let ((h1, s1), (h2, s2)) = write_bmp_cas_pair(
+            &bmp_tmp,
+            &cas_root,
+            &format!("cutover_p{pair_idx}"),
+            pair_idx,
+        );
         part_a_blobs.push((h1, s1, format!("cutover_p{pair_idx}_a.bmp")));
         part_a_blobs.push((h2, s2, format!("cutover_p{pair_idx}_b.bmp")));
     }
@@ -223,7 +225,11 @@ pub async fn run() {
     assert_eq!(promoted_b["writer_epoch"], epoch_b);
 
     let sw_green = env
-        .rollout_cli(None, &["ingress-switch", "green", "--hold-ms", "5000"], true)
+        .rollout_cli(
+            None,
+            &["ingress-switch", "green", "--hold-ms", "5000"],
+            true,
+        )
         .await;
     assert_eq!(sw_green["active_slot"], "green");
 
@@ -236,7 +242,8 @@ pub async fn run() {
         .await
         .expect("Cycle 1 timed out across cutover")
         .expect("Cycle 1 task panicked");
-    let report1 = cycle1_res.expect("Cycle 1 must complete across Host A -> Host B cutover with 0 errors");
+    let report1 =
+        cycle1_res.expect("Cycle 1 must complete across Host A -> Host B cutover with 0 errors");
     assert!(!report1.cancelled);
     assert_eq!(report1.discovered_files, 16);
     assert_eq!(report1.analyzed_ok, 16);
@@ -293,7 +300,8 @@ pub async fn run() {
         .await
         .expect("Cycle 2 graceful shutdown timed out")
         .expect("Cycle 2 task panicked");
-    let report2 = cycle2_res.expect("mid-queue shutdown_rx must exit gracefully with Ok(CycleReport)");
+    let report2 =
+        cycle2_res.expect("mid-queue shutdown_rx must exit gracefully with Ok(CycleReport)");
     assert!(report2.cancelled, "Cycle 2 must report cancelled == true");
     assert!(
         report2.analyzed_ok >= 2 && report2.analyzed_ok < 10,
@@ -308,8 +316,8 @@ pub async fn run() {
     analyzer_client.close().await;
 
     // Reopen fresh analyzer session on the EXACT SAME `StateDb` file (simulating upgraded binary!).
-    let upgraded_client =
-        Client::unix(ingress_ep.platform_socket.to_str().unwrap()).expect("upgraded analyzer client");
+    let upgraded_client = Client::unix(ingress_ep.platform_socket.to_str().unwrap())
+        .expect("upgraded analyzer client");
     let upgraded_lib = Library::new(upgraded_client.clone(), WORKSPACE_ID);
     let mut state_upgraded =
         StateDb::open(&state_db_path).expect("reopen StateDb after self-upgrade shutdown");
@@ -328,9 +336,14 @@ pub async fn run() {
         dry_run: false,
     };
     let (_shutdown_tx_3, mut shutdown_rx_3) = watch::channel(false);
-    let report3 = run_analysis_cycle(&upgraded_lib, &mut state_upgraded, &cfg_cycle3, &mut shutdown_rx_3)
-        .await
-        .expect("resumed upgraded analyzer cycle must complete cleanly");
+    let report3 = run_analysis_cycle(
+        &upgraded_lib,
+        &mut state_upgraded,
+        &cfg_cycle3,
+        &mut shutdown_rx_3,
+    )
+    .await
+    .expect("resumed upgraded analyzer cycle must complete cleanly");
     assert!(!report3.cancelled);
     assert_eq!(
         report3.analyzed_ok,
@@ -513,7 +526,10 @@ async fn count_alive_clusters(lib: &Library) -> usize {
             .iter()
             .filter(|e| e.edge.as_ref().is_some_and(|edge| edge.alive))
             .count();
-        assert_eq!(live_members, 2, "each mirror pair cluster must have 2 live members");
+        assert_eq!(
+            live_members, 2,
+            "each mirror pair cluster must have 2 live members"
+        );
     }
     alive.len()
 }

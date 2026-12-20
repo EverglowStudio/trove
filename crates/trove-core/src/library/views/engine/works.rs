@@ -269,7 +269,9 @@ pub fn work_representation_rank<'a>(
 
 /// Select the canonical primary playable member of a Work using the unified ordering rule
 /// (`work_member_sort_key`), regardless of input slice order.
-pub fn select_primary_work_member(members: &[AggregatedWorkMember]) -> Option<&AggregatedWorkMember> {
+pub fn select_primary_work_member(
+    members: &[AggregatedWorkMember],
+) -> Option<&AggregatedWorkMember> {
     members.iter().min_by(|a, b| {
         work_member_sort_key(a.page_ordinal, a.latest_import_ms, a.artifact_id.as_str()).cmp(
             &work_member_sort_key(b.page_ordinal, b.latest_import_ms, b.artifact_id.as_str()),
@@ -337,7 +339,11 @@ fn assemble_work_media(
                     .properties
                     .get(MEDIA_ROLE)
                     .and_then(Value::as_str)
-                    .or_else(|| a_props.and_then(|p| p.get(MEDIA_ROLE)).and_then(Value::as_str));
+                    .or_else(|| {
+                        a_props
+                            .and_then(|p| p.get(MEDIA_ROLE))
+                            .and_then(Value::as_str)
+                    });
                 let (pref_rank, role_rank, variant_rank, _) = work_representation_rank(
                     is_preferred,
                     edge_role,
@@ -849,10 +855,8 @@ impl PushedWorkPredicate {
                     if arr.is_empty() || arr.len() > MAX_SQL_IN_ELEMENTS {
                         return Some(Self::SourceProviderPresent);
                     }
-                    let vals: Option<Vec<String>> = arr
-                        .iter()
-                        .map(|v| v.as_str().map(str::to_owned))
-                        .collect();
+                    let vals: Option<Vec<String>> =
+                        arr.iter().map(|v| v.as_str().map(str::to_owned)).collect();
                     Some(Self::SourceProviderIn(vals?))
                 }
             },
@@ -863,9 +867,7 @@ impl PushedWorkPredicate {
                 _ => None,
             },
             "work.visibility" => match fp.op {
-                FieldOp::Present | FieldOp::Ne | FieldOp::Contains => {
-                    Some(Self::VisibilityPresent)
-                }
+                FieldOp::Present | FieldOp::Ne | FieldOp::Contains => Some(Self::VisibilityPresent),
                 FieldOp::Missing => Some(Self::VisibilityMissing),
                 FieldOp::Eq => Some(Self::VisibilityCmp(
                     ItemPropertyOperator::Eq,
@@ -892,10 +894,8 @@ impl PushedWorkPredicate {
                     if arr.is_empty() || arr.len() > MAX_SQL_IN_ELEMENTS {
                         return Some(Self::VisibilityPresent);
                     }
-                    let vals: Option<Vec<String>> = arr
-                        .iter()
-                        .map(|v| v.as_str().map(str::to_owned))
-                        .collect();
+                    let vals: Option<Vec<String>> =
+                        arr.iter().map(|v| v.as_str().map(str::to_owned)).collect();
                     Some(Self::VisibilityIn(vals?))
                 }
             },
@@ -1182,7 +1182,9 @@ impl ProjectedWorkFact {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             rating100: props.get(RATING100).and_then(Value::as_i64),
-            published_ms: props.get(TimeField::Published.property()).and_then(Value::as_i64),
+            published_ms: props
+                .get(TimeField::Published.property())
+                .and_then(Value::as_i64),
             published_civil: props
                 .get(TimeField::Published.civil_property())
                 .and_then(Value::as_i64),
@@ -1216,8 +1218,10 @@ impl ProjectedWorkFact {
     }
 
     fn resolve_published_ms(&self, tz: &jiff::tz::TimeZone) -> Option<i64> {
-        self.published_ms
-            .or_else(|| self.published_civil.and_then(|d| civil_days_to_midnight_ms(d, tz)))
+        self.published_ms.or_else(|| {
+            self.published_civil
+                .and_then(|d| civil_days_to_midnight_ms(d, tz))
+        })
     }
 
     fn resolve_content_created_ms(&self, tz: &jiff::tz::TimeZone) -> Option<i64> {
@@ -1371,11 +1375,7 @@ impl WorkProjectionState {
     }
 }
 
-fn remove_reverse_link(
-    map: &mut BTreeMap<String, BTreeSet<String>>,
-    key: &str,
-    owner_id: &str,
-) {
+fn remove_reverse_link(map: &mut BTreeMap<String, BTreeSet<String>>, key: &str, owner_id: &str) {
     if let Some(set) = map.get_mut(key) {
         set.remove(owner_id);
         if set.is_empty() {
@@ -1412,7 +1412,9 @@ pub(crate) async fn build_work_projection_cold(
     read_version: &ItemReadVersion,
     applied_version: Vec<(u64, u32)>,
 ) -> Result<WorkProjectionState, ConnectError> {
-    let extra_predicate = sql_filter.as_ref().map(PushedWorkPredicate::to_item_predicate);
+    let extra_predicate = sql_filter
+        .as_ref()
+        .map(PushedWorkPredicate::to_item_predicate);
     let raw_works = batch::fetch_items_of_type(
         library,
         scope,
@@ -1440,7 +1442,8 @@ pub(crate) async fn build_work_projection_cold(
     }
 
     let work_ids: Vec<String> = raw_works.iter().map(|(s, _)| s.id.clone()).collect();
-    let backfill = fetch_work_layers_for_ids(library, &work_ids, scope, layers, read_version).await?;
+    let backfill =
+        fetch_work_layers_for_ids(library, &work_ids, scope, layers, read_version).await?;
 
     let mut members = backfill.members;
     let mut authors = backfill.authors;
@@ -1647,7 +1650,12 @@ pub(crate) async fn compute_work_projection_delta(
         if item_sum.types.iter().any(|t| t == FILE_TYPE) {
             changed_file_ids.insert(id.clone());
         }
-        if layers.authors && !item_sum.types.iter().any(|t| t == WORK_TYPE || t == ARTIFACT_TYPE || t == FILE_TYPE) {
+        if layers.authors
+            && !item_sum
+                .types
+                .iter()
+                .any(|t| t == WORK_TYPE || t == ARTIFACT_TYPE || t == FILE_TYPE)
+        {
             changed_author_ids.insert(id.clone());
         }
         if layers.tags && item_sum.types.iter().any(|t| t == TAG_TYPE) {
@@ -1947,15 +1955,9 @@ pub(crate) async fn index_works_direct(
         .as_ref()
         .and_then(PushedWorkPredicate::from_app_predicate);
     let layers = WorkProjectionLayers::from_query(query);
-    let state = build_work_projection_cold(
-        library,
-        scope,
-        sql_filter,
-        layers,
-        read_version,
-        Vec::new(),
-    )
-    .await?;
+    let state =
+        build_work_projection_cold(library, scope, sql_filter, layers, read_version, Vec::new())
+            .await?;
     let facts = state.snapshot_facts();
     index_works_from_facts(&facts, query)
 }
@@ -2117,26 +2119,25 @@ async fn summarize_work_members_for_index(
                 continue;
             }
 
-            let (valid, inferred_mime) = if let Some(witness_id) =
-                confirmed_witness_by_artifact.get(art_id)
-            {
-                witness_files.insert(witness_id.clone());
-                (true, None)
-            } else if let Some(file_edges) = fallback_files.get(art_id) {
-                if let Some((primary_file_id, primary_mime)) =
-                    select_primary_file_id_and_mime(file_edges, a_props)
-                {
-                    for f in file_edges {
-                        witness_files.insert(f.item.id.clone());
+            let (valid, inferred_mime) =
+                if let Some(witness_id) = confirmed_witness_by_artifact.get(art_id) {
+                    witness_files.insert(witness_id.clone());
+                    (true, None)
+                } else if let Some(file_edges) = fallback_files.get(art_id) {
+                    if let Some((primary_file_id, primary_mime)) =
+                        select_primary_file_id_and_mime(file_edges, a_props)
+                    {
+                        for f in file_edges {
+                            witness_files.insert(f.item.id.clone());
+                        }
+                        witness_files.insert(primary_file_id.to_owned());
+                        (true, Some(primary_mime))
+                    } else {
+                        (false, None)
                     }
-                    witness_files.insert(primary_file_id.to_owned());
-                    (true, Some(primary_mime))
                 } else {
                     (false, None)
-                }
-            } else {
-                (false, None)
-            };
+                };
 
             if !valid {
                 continue;
@@ -2150,8 +2151,11 @@ async fn summarize_work_members_for_index(
                             Some(summary.max_import_instant_ms.map_or(ms, |cur| cur.max(ms)));
                     }
                     ArtifactImportRaw::CivilDays(days) => {
-                        summary.max_import_civil_days =
-                            Some(summary.max_import_civil_days.map_or(days, |cur| cur.max(days)));
+                        summary.max_import_civil_days = Some(
+                            summary
+                                .max_import_civil_days
+                                .map_or(days, |cur| cur.max(days)),
+                        );
                     }
                     ArtifactImportRaw::None => {}
                 }
@@ -2465,7 +2469,11 @@ fn select_primary_file_id_and_mime<'a>(
             .properties
             .get(MEDIA_ROLE)
             .and_then(Value::as_str)
-            .or_else(|| a_props.and_then(|p| p.get(MEDIA_ROLE)).and_then(Value::as_str));
+            .or_else(|| {
+                a_props
+                    .and_then(|p| p.get(MEDIA_ROLE))
+                    .and_then(Value::as_str)
+            });
         let rank = work_representation_rank(
             is_preferred,
             edge_role,
@@ -2777,9 +2785,10 @@ fn work_field_sort_key(
         "work.contentCreated" => CursorSortKey::int(direction, work.content_created_ms),
         "work.hasVideo" => CursorSortKey::boolean(direction, Some(fact.member_summary.has_video)),
         "work.hasImage" => CursorSortKey::boolean(direction, Some(fact.member_summary.has_image)),
-        "work.mediaCount" => {
-            CursorSortKey::int(direction, i64::try_from(fact.member_summary.media_count).ok())
-        }
+        "work.mediaCount" => CursorSortKey::int(
+            direction,
+            i64::try_from(fact.member_summary.media_count).ok(),
+        ),
         "work.durationMs" => CursorSortKey::int(direction, fact.member_summary.duration_ms),
         "work.isPaid" => CursorSortKey::boolean(direction, fact.is_paid),
         "work.visibility" => CursorSortKey::text(direction, fact.visibility.clone()),

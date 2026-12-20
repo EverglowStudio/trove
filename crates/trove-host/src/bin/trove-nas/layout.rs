@@ -71,10 +71,7 @@ impl Layout {
     }
 
     /// Open an existing NAS root in read-only standby mode without acquiring `host.lock`.
-    pub fn open_standby(
-        root: PathBuf,
-        volume: &super::config::volume::Volume,
-    ) -> Result<Self> {
+    pub fn open_standby(root: PathBuf, volume: &super::config::volume::Volume) -> Result<Self> {
         volume.device(&root)?;
         let filesystem_id =
             nix::sys::statvfs::statvfs(root.parent().expect("validated volume parent"))
@@ -89,9 +86,7 @@ impl Layout {
                 .map_err(|e| Error::io("inspect NAS directory", e))?;
         }
         let marker: Marker = private_file::json(&root.join("nas.json"))?;
-        if marker.format != 2
-            || marker.filesystem_id != filesystem_id
-            || marker.identity.is_empty()
+        if marker.format != 2 || marker.filesystem_id != filesystem_id || marker.identity.is_empty()
         {
             return Err(Error::Invalid("unsupported NAS root identity"));
         }
@@ -176,7 +171,11 @@ mod tests {
     fn standby_open_does_not_hold_lock_and_exclusive_handoff_prevents_dual_writer() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let volume_id = Uuid::now_v7();
-        std::fs::write(dir.path().join(".trove-volume-id"), format!("{volume_id}\n")).unwrap();
+        std::fs::write(
+            dir.path().join(".trove-volume-id"),
+            format!("{volume_id}\n"),
+        )
+        .unwrap();
         let root = dir.path().join("library");
         let volume = Volume {
             id: volume_id,

@@ -278,8 +278,13 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// Construct a Connect `ManagementServiceClient<Transport>` over a local Unix socket path.
 pub(crate) fn unix_management_client(
     management_sock: &str,
-) -> std::result::Result<(Client, trove_management::api::ManagementServiceClient<Transport>), LibraryError>
-{
+) -> std::result::Result<
+    (
+        Client,
+        trove_management::api::ManagementServiceClient<Transport>,
+    ),
+    LibraryError,
+> {
     if !valid_path_str(management_sock) {
         return Err(LibraryError::InvalidInput);
     }

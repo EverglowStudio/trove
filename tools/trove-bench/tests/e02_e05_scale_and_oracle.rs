@@ -224,8 +224,7 @@ impl ConnectedViewNode {
             .clone()
             .register_shared(weft_core::rpc::router(handler));
 
-        let (caller, mut requests) =
-            Endpoint::with_service(None, 1402, &VIEW_QUERY_PATHS).unwrap();
+        let (caller, mut requests) = Endpoint::with_service(None, 1402, &VIEW_QUERY_PATHS).unwrap();
         let (server, mut responses) = Endpoint::with_service(
             Some(weft_core::rpc::configured_service(router)),
             1402,
@@ -305,7 +304,9 @@ async fn verify_forward_and_backward_pages_via_client(
                 &[],
             )
             .await
-            .unwrap_or_else(|e| panic!("{label}: RPC forward query at offset {offset} failed: {e}"));
+            .unwrap_or_else(|e| {
+                panic!("{label}: RPC forward query at offset {offset} failed: {e}")
+            });
 
         assert_eq!(page.total_rows, expected_row_ids.len() as u64);
         let end = (offset + page_size as usize).min(expected_row_ids.len());
@@ -554,7 +555,11 @@ fn oracle_sort_recent_imports(rows: &mut [OracleAggregatedWork]) {
 }
 
 fn oracle_sort_rated_default(rows: &mut [OracleAggregatedWork]) {
-    rows.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.work_id.cmp(&b.work_id)));
+    rows.sort_by(|a, b| {
+        a.title
+            .cmp(&b.title)
+            .then_with(|| a.work_id.cmp(&b.work_id))
+    });
 }
 
 fn oracle_sort_rated_multikey(rows: &mut [OracleAggregatedWork]) {
@@ -653,10 +658,7 @@ fn oracle_compute_similar(
         let mut members: Vec<(OracleClusterEdge, Vec<String>)> = deduped
             .into_values()
             .map(|e| {
-                let wids: Vec<String> = visible_works_by_file[&e.file_id]
-                    .iter()
-                    .cloned()
-                    .collect();
+                let wids: Vec<String> = visible_works_by_file[&e.file_id].iter().cloned().collect();
                 (e, wids)
             })
             .collect();
@@ -768,7 +770,10 @@ fn assert_sections_match(
             )
         })
         .collect();
-    assert_eq!(actual_tuples, expected, "{context}: section header mismatch");
+    assert_eq!(
+        actual_tuples, expected,
+        "{context}: section header mismatch"
+    );
 }
 
 /// Paginate forward through every page, asserting 100% parity against `expected_row_ids`
@@ -1084,9 +1089,10 @@ async fn seed_sim_file_work(
     import_ms: Option<i64>,
     rating100: Option<i64>,
 ) -> (OracleWork, String, String) {
-    let hash = blake3::hash(format!("sim:{title}:{size}:{clarity_score}:{eff_res}:{bitrate}").as_bytes())
-        .to_hex()
-        .to_string();
+    let hash =
+        blake3::hash(format!("sim:{title}:{size}:{clarity_score}:{eff_res}:{bitrate}").as_bytes())
+            .to_hex()
+            .to_string();
     let mut work_props: ItemProperties = [(SOURCE_PROVIDER.into(), "e02-sim".into())].into();
     if let Some(r) = rating100 {
         work_props.insert(RATING100.into(), r.into());
@@ -2381,8 +2387,7 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
     let scope_root_id = subtree_res.created_items["root"].clone();
     let scope_sub_id = subtree_res.created_items["sub"].clone();
     assert_ne!(
-        subtree_res.created_edges["alias_a"],
-        subtree_res.created_edges["alias_b"],
+        subtree_res.created_edges["alias_a"], subtree_res.created_edges["alias_b"],
         "alias bindings must preserve distinct edge identities"
     );
 
@@ -2453,7 +2458,13 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
     let recent_row_ids: Vec<String> = expected_recent.iter().map(|w| w.work_id.clone()).collect();
     let recent_group_paths: Vec<Vec<String>> = expected_recent
         .iter()
-        .map(|w| vec![w.import_day.clone().unwrap_or_else(|| "unknown-date".into())])
+        .map(|w| {
+            vec![
+                w.import_day
+                    .clone()
+                    .unwrap_or_else(|| "unknown-date".into()),
+            ]
+        })
         .collect();
     let recent_pages = verify_forward_and_backward_pages(
         &library,
@@ -2501,7 +2512,13 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
         .collect();
     let hv_paths: Vec<Vec<String>> = expected_has_video
         .iter()
-        .map(|w| vec![w.import_day.clone().unwrap_or_else(|| "unknown-date".into())])
+        .map(|w| {
+            vec![
+                w.import_day
+                    .clone()
+                    .unwrap_or_else(|| "unknown-date".into()),
+            ]
+        })
         .collect();
     let hv_pages = verify_forward_and_backward_pages(
         &library,
@@ -2688,7 +2705,8 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
     // Oracle Parity Check C: `similar` (4 tiers, 5 bands, 132-file cluster,
     // persistent BLAKE3 seed, re_randomize, subtree scope, locate_anchor)
     // ========================================================================
-    let expected_sim_a = oracle_compute_similar(&oracle_clusters, &oracle_works, "seed-alpha", None);
+    let expected_sim_a =
+        oracle_compute_similar(&oracle_clusters, &oracle_works, "seed-alpha", None);
     let sim_a_ids: Vec<String> = expected_sim_a.iter().map(|r| r.row_id.clone()).collect();
     let sim_a_paths: Vec<Vec<String>> = expected_sim_a
         .iter()
@@ -3659,7 +3677,11 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
     let reopened_url = format!("sqlite:{}", dir.path().join("e02-oracle.sqlite").display());
     let reopened_owner = Owner::open_existing(&reopened_url).await.unwrap();
     let reopened_lib = Library::local(reopened_owner.clone(), "e02-oracle");
-    let listed = reopened_lib.view_store().list(String::new(), 32).await.unwrap();
+    let listed = reopened_lib
+        .view_store()
+        .list(String::new(), 32)
+        .await
+        .unwrap();
     let persisted_sim = listed
         .entries
         .iter()
@@ -3920,7 +3942,12 @@ async fn e05_scale_benchmark_1m_items_inner() {
                                 ),
                                 (
                                     MEDIA_MIME.into(),
-                                    if is_video_2 { "video/mp4" } else { "image/jpeg" }.into(),
+                                    if is_video_2 {
+                                        "video/mp4"
+                                    } else {
+                                        "image/jpeg"
+                                    }
+                                    .into(),
                                 ),
                                 (MEDIA_ROLE.into(), "primary".into()),
                                 (PAGE_ORDINAL.into(), 2.into()),
@@ -3940,8 +3967,12 @@ async fn e05_scale_benchmark_1m_items_inner() {
                                     .to_hex()
                                     .to_string(),
                                 size: 3 * MIB,
-                                media_type: if is_video_2 { "video/mp4" } else { "image/jpeg" }
-                                    .into(),
+                                media_type: if is_video_2 {
+                                    "video/mp4"
+                                } else {
+                                    "image/jpeg"
+                                }
+                                .into(),
                             }),
                         },
                         ItemMutation::Link {
@@ -4179,9 +4210,9 @@ async fn e05_scale_benchmark_1m_items_inner() {
                 format!("Scale Work {w:05}")
             };
             let props = match rating {
-                Some(r) => format!(
-                    r#"{{"trove:rating100":{r},"trove:source_provider":"scale-bench"}}"#
-                ),
+                Some(r) => {
+                    format!(r#"{{"trove:rating100":{r},"trove:source_provider":"scale-bench"}}"#)
+                }
                 None => r#"{"trove:source_provider":"scale-bench"}"#.to_owned(),
             };
             ins_item
@@ -4428,7 +4459,12 @@ async fn e05_scale_benchmark_1m_items_inner() {
                 (sz, "video/mp4", format!("sim-{f:05}.mp4"), props)
             } else {
                 let sz = 2 * MIB + ((f % 1024) as u64) * 512;
-                (sz, "image/jpeg", format!("file-{f:06}.jpg"), "{}".to_owned())
+                (
+                    sz,
+                    "image/jpeg",
+                    format!("file-{f:06}.jpg"),
+                    "{}".to_owned(),
+                )
             };
 
             ins_item
@@ -5661,24 +5697,26 @@ async fn e05_scale_benchmark_1m_items_inner() {
     //  invariant 132-row leading `01-2GB+` cluster!)
     // ========================================================================
     // Helper: extract ordered distinct cluster IDs from `02-500MB-2GB` band rows.
-    let extract_sim_band_clusters = |rows: &[trove_core::library::views::ViewResultRow]| -> Vec<String> {
-        let mut out = Vec::new();
-        for r in rows {
-            if r.group_path.first().map(String::as_str) == Some(SIM_TIER_EXACT)
-                && r.group_path.get(1).map(String::as_str) == Some(SIM_SAVINGS_500MB_2GB)
-                && let Some(cid) = r.group_path.get(2)
-                && out.last() != Some(cid)
-            {
-                out.push(cid.clone());
+    let extract_sim_band_clusters =
+        |rows: &[trove_core::library::views::ViewResultRow]| -> Vec<String> {
+            let mut out = Vec::new();
+            for r in rows {
+                if r.group_path.first().map(String::as_str) == Some(SIM_TIER_EXACT)
+                    && r.group_path.get(1).map(String::as_str) == Some(SIM_SAVINGS_500MB_2GB)
+                    && let Some(cid) = r.group_path.get(2)
+                    && out.last() != Some(cid)
+                {
+                    out.push(cid.clone());
+                }
             }
-        }
-        out
-    };
+            out
+        };
     const RERAND_VERIFY_PAGES: usize = 6; // 384 rows: 132 rows of `big_cluster` + first 126 randomized `02-500MB-2GB` clusters!
 
     // First bring Similar projection up to the post-import `change_head` cleanly (0 clusters affected)
     // and capture the ACTUAL baseline cluster sequence across pages 1..=6 BEFORE re-randomization!
-    let mut before_rerand_rows = Vec::with_capacity(RERAND_VERIFY_PAGES * DEFAULT_PAGE_SIZE as usize);
+    let mut before_rerand_rows =
+        Vec::with_capacity(RERAND_VERIFY_PAGES * DEFAULT_PAGE_SIZE as usize);
     let mut b_cur: Option<String> = None;
     for _ in 0..RERAND_VERIFY_PAGES {
         let p = vq
@@ -5924,12 +5962,9 @@ async fn e05_scale_benchmark_1m_items_inner() {
         .await
         .unwrap();
     assert!(
-        reloaded_rec
-            .spec
-            .query
-            .orders
-            .iter()
-            .any(|o| matches!(&o.kind, OrderKind::Random { seed } if seed == &final_persisted_seed)),
+        reloaded_rec.spec.query.orders.iter().any(
+            |o| matches!(&o.kind, OrderKind::Random { seed } if seed == &final_persisted_seed)
+        ),
         "reopened Owner MUST preserve final persisted similar seed `{final_persisted_seed}`"
     );
     let oracle_final_sim = build_similar_oracle(&final_persisted_seed);
@@ -5992,7 +6027,10 @@ async fn e05_scale_benchmark_1m_items_inner() {
         .unwrap();
     assert_eq!(reloaded_deep.anchor_exact, Some(true));
     let reloaded_anchor_idx = reloaded_deep.anchor_index.unwrap();
-    assert_eq!(reloaded_deep.rows[reloaded_anchor_idx].row_id, final_deep_target);
+    assert_eq!(
+        reloaded_deep.rows[reloaded_anchor_idx].row_id,
+        final_deep_target
+    );
     let reloaded_window_start = final_deep_ordinal - reloaded_anchor_idx;
     for (i, row) in reloaded_deep.rows.iter().enumerate() {
         assert_eq!(

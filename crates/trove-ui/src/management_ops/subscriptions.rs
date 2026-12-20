@@ -877,11 +877,10 @@ impl SubscriptionOps {
             .run_now
             .as_ref()
             .is_some_and(RunNowState::can_withdraw_pending);
-        let active_cmd = row.active_run_command_id.as_deref().or_else(|| {
-            row.run_now
-                .as_ref()
-                .and_then(RunNowState::run_command_id)
-        });
+        let active_cmd = row
+            .active_run_command_id
+            .as_deref()
+            .or_else(|| row.run_now.as_ref().and_then(RunNowState::run_command_id));
         row.can_cancel_active_job = active_cmd.is_some();
         row.observation_key = active_cmd.map(|cmd| JobObservationKey {
             node_id: self.node_id.clone(),
@@ -1235,10 +1234,8 @@ impl Feature for SubscriptionOps {
                     request_id,
                     expected_revision,
                 } => {
-                    let effective_withdraw_id = self
-                        .run_now_tracker
-                        .get(subscription_id)
-                        .and_then(|t| {
+                    let effective_withdraw_id =
+                        self.run_now_tracker.get(subscription_id).and_then(|t| {
                             if !t.state.can_withdraw_pending() {
                                 return None;
                             }
@@ -1383,14 +1380,10 @@ impl Feature for SubscriptionOps {
                                 r.active_run_command_id
                                     .as_deref()
                                     .or_else(|| {
-                                        r.live_progress
-                                            .as_ref()
-                                            .map(|p| p.run_command_id.as_str())
+                                        r.live_progress.as_ref().map(|p| p.run_command_id.as_str())
                                     })
                                     .or_else(|| {
-                                        r.run_now
-                                            .as_ref()
-                                            .and_then(RunNowState::run_command_id)
+                                        r.run_now.as_ref().and_then(RunNowState::run_command_id)
                                     })
                             })
                             .or_else(|| {
@@ -1424,9 +1417,8 @@ impl Feature for SubscriptionOps {
                                 target_run_command_id.clone();
                             row.settlement_reconciliation_lagging = false;
                             if row.run_now.as_ref().is_some_and(|st| {
-                                st.run_command_id().is_some_and(|rid| {
-                                    incoming_run_id.is_none_or(|sid| sid == rid)
-                                })
+                                st.run_command_id()
+                                    .is_some_and(|rid| incoming_run_id.is_none_or(|sid| sid == rid))
                             }) {
                                 row.run_now = None;
                             }
@@ -1523,7 +1515,8 @@ impl Feature for SubscriptionOps {
                         cx.fact(SubscriptionOpsFact::PaidSyncRejected { reason });
                         return;
                     }
-                    if preview.node_id != self.node_id || preview.workspace_id != self.workspace_id {
+                    if preview.node_id != self.node_id || preview.workspace_id != self.workspace_id
+                    {
                         let reason = "paid-sync preview node or workspace mismatch".to_owned();
                         self.last_error = Some(UiError::failed_precondition(reason.clone()));
                         cx.fact(SubscriptionOpsFact::PaidSyncRejected { reason });
@@ -1758,7 +1751,8 @@ impl Feature for SubscriptionOps {
                         *pending_wakeup = true;
                         *pending_request_id = Some(orig_id);
                     }
-                    let matched = if let Some(tracked) = self.run_now_tracker.get_mut(subscription_id)
+                    let matched = if let Some(tracked) =
+                        self.run_now_tracker.get_mut(subscription_id)
                         && tracked.matches_reply(*id, state.request_id())
                     {
                         if tracked.active_task == Some(*id) {
@@ -1957,7 +1951,11 @@ impl Feature for SubscriptionOps {
                                 dirty.draft_conflict = true;
                             }
                         }
-                        Some((dirty.base_revision, dirty.server_revision, dirty.draft_conflict))
+                        Some((
+                            dirty.base_revision,
+                            dirty.server_revision,
+                            dirty.draft_conflict,
+                        ))
                     } else {
                         None
                     };
@@ -2023,8 +2021,10 @@ impl Feature for SubscriptionOps {
                     // Require authoritative `summary.last_settled_run` (NOT just `run_history`)
                     // to reflect `target_run_command_id` before declaring settled and emitting
                     // `SubscriptionStatsSettled` (C01/F04)!
-                    if let Some((target_cmd, attempt)) =
-                        self.pending_settlement_targets.get(subscription_id).cloned()
+                    if let Some((target_cmd, attempt)) = self
+                        .pending_settlement_targets
+                        .get(subscription_id)
+                        .cloned()
                     {
                         let caught_up = last_settled_run
                             .as_ref()

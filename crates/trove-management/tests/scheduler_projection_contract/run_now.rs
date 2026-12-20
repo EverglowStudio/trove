@@ -525,16 +525,16 @@ async fn run_now_deferred_when_busy_wakes_on_completion_and_withdraw_preserves_a
         "expected woken receipt accepted/reused, got {}",
         woken.status
     );
-    assert_eq!(
-        woken.deferred_reason.as_deref(),
-        Some("conflicting_run")
-    );
+    assert_eq!(woken.deferred_reason.as_deref(), Some("conflicting_run"));
 
     // Part B: While run #2 is actively running, change config to `dir-c`, enqueue a new deferred
     // manual check (`defer: true`), then withdraw it (`cancel: true`) and prove run #2 stays
     // active and completes without being cancelled!
     let (claim2, root2) = claim_root(&h, &key).await;
-    assert_eq!(claim2.snapshot().request.key.command_id, woken.run_command_id);
+    assert_eq!(
+        claim2.snapshot().request.key.command_id,
+        woken.run_command_id
+    );
 
     let rev_c = set_parent("dir-c").await;
     let withdraw_cmd_id = id();

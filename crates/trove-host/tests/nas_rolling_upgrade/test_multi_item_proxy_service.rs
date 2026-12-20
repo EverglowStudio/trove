@@ -21,8 +21,8 @@ use super::{
     provider::{
         EMPTY_DIR_SUB_TARGET, FAIL_LAST_SUB_TARGET, FL_ITEM1_ID, FL_ITEM2_ID, FL_ITEM3_ID,
         HFL_ITEM1_ID, HFL_ITEM2_ID, HFL_ITEM3_ID, HIST_FAIL_LAST_SUB_TARGET,
-        HIST_MULTI_PAGE_SUB_TARGET, HMP_ATT1_ID, HMP_ATT2_ID, HMP_ITEM3_ID, MP_ATT1_ID,
-        MP_ATT2_ID, MP_ITEM3_ID, MULTI_PAGE_SUB_TARGET, PROVIDER_ID, PROXY_FILE_2_ID, PROXY_FILE_ID,
+        HIST_MULTI_PAGE_SUB_TARGET, HMP_ATT1_ID, HMP_ATT2_ID, HMP_ITEM3_ID, MP_ATT1_ID, MP_ATT2_ID,
+        MP_ITEM3_ID, MULTI_PAGE_SUB_TARGET, PROVIDER_ID, PROXY_FILE_2_ID, PROXY_FILE_ID,
         PROXY_MULTI_SUB_TARGET, write_plugins_manifest_with_extra_env,
     },
     resolve_two_distinct_builds, space, stream_file_hashes,
@@ -64,9 +64,7 @@ use trove_core::library::{
         SubscriptionRoute,
     },
 };
-use trove_host::rolling::{
-    SupervisorRouteEngineLauncher, TransferPhase, WorkerSupervisorClient,
-};
+use trove_host::rolling::{SupervisorRouteEngineLauncher, TransferPhase, WorkerSupervisorClient};
 use trove_management::{
     api::{self, record},
     rpc,
@@ -561,8 +559,8 @@ pub async fn run() {
     let mut current_epoch = host_a1_status.writer_epoch;
     let mut current_holder = host_a1_status.instance_id.clone();
 
-    let ingress_platform =
-        Client::unix(ingress_ep.platform_socket.to_str().unwrap()).expect("ingress platform client");
+    let ingress_platform = Client::unix(ingress_ep.platform_socket.to_str().unwrap())
+        .expect("ingress platform client");
     let library = Library::new(ingress_platform.clone(), WORKSPACE_ID);
     super::ensure_catalog_initialized(&library).await;
 
@@ -953,7 +951,10 @@ pub async fn run() {
     hmp_att2_gate.release_all();
     hmp_item3_gate.release_all();
     let hmp_run = wait_latest_run_terminal(&mgmt, &hmp_sub.key.item_id, true, 1).await;
-    assert_eq!(hmp_run.state, "completed", "history multi-page: {hmp_run:?}");
+    assert_eq!(
+        hmp_run.state, "completed",
+        "history multi-page: {hmp_run:?}"
+    );
     assert_eq!(hmp_run.published, 3);
     assert_eq!(hmp_run.skipped, 1);
     assert_eq!(hmp_run.failed, 0);
@@ -1113,10 +1114,7 @@ pub async fn run() {
     })
     .await
     .expect("timed out waiting for supervisor-launched proxy engine ready file");
-    let proxy_addr_str = proxy_ready["addr"]
-        .as_str()
-        .expect("proxy addr")
-        .to_owned();
+    let proxy_addr_str = proxy_ready["addr"].as_str().expect("proxy addr").to_owned();
     let proxy_addr: SocketAddr = proxy_addr_str.parse().expect("parse proxy addr");
     fs::write(&proxy_addr_file, proxy_addr_str.as_bytes()).expect("write proxy addr file");
     assert_eq!(
@@ -1289,9 +1287,8 @@ pub async fn run() {
     let stream_ca = env.tls_cert_pem.clone();
     let stream_path = long_ticket.path.clone();
     let expected_stream_epoch = current_epoch;
-    let expected_content_range = format!(
-        "bytes {LONG_RANGE_START}-{LONG_RANGE_END}/{LONG_STREAM_BYTES}"
-    );
+    let expected_content_range =
+        format!("bytes {LONG_RANGE_START}-{LONG_RANGE_END}/{LONG_STREAM_BYTES}");
     let long_stream_task = tokio::spawn(async move {
         let connector = build_tls_connector(&stream_ca);
         let tcp = TcpStream::connect(stream_addr)
@@ -1317,7 +1314,10 @@ pub async fn run() {
         let req = Request::builder()
             .method("GET")
             .uri(format!("https://localhost{stream_path}"))
-            .header("range", format!("bytes={LONG_RANGE_START}-{LONG_RANGE_END}"))
+            .header(
+                "range",
+                format!("bytes={LONG_RANGE_START}-{LONG_RANGE_END}"),
+            )
             .body(Full::new(Bytes::new()))
             .expect("build long Range stream request");
         let resp = sender
@@ -1383,13 +1383,15 @@ pub async fn run() {
         //    `sigterm_at + drain_grace`!
         let grace_duration = Duration::from_secs(DRAIN_GRACE_SECS);
         let target_post_sigterm = Duration::from_millis(DRAIN_GRACE_SECS * 1000 + 2_200);
-        let remaining_expected = long_range_expected_bytes.saturating_sub(bytes_before_sigterm).max(1);
+        let remaining_expected = long_range_expected_bytes
+            .saturating_sub(bytes_before_sigterm)
+            .max(1);
         let mut bytes_after_sigterm = 0usize;
         let mut bytes_after_grace = 0usize;
 
         while let Some(frame_res) = body.frame().await {
-            let frame =
-                frame_res.expect("long media Range stream frame must not fail across cutover + SIGTERM");
+            let frame = frame_res
+                .expect("long media Range stream frame must not fail across cutover + SIGTERM");
             if let Some(data) = frame.data_ref() {
                 let now_elapsed = sigterm_at.elapsed();
                 hasher.update(data);
@@ -1533,13 +1535,22 @@ pub async fn run() {
             .await
             .expect("query proxy is_exited after Host B exit")
     );
-    assert!(proxy_gen_dir.is_dir(), "proxy generation dir must remain alive");
+    assert!(
+        proxy_gen_dir.is_dir(),
+        "proxy generation dir must remain alive"
+    );
     assert!(
         !proxy_cleanup_log.exists(),
         "proxy engine must NOT be cleaned up before all files settle"
     );
-    let proxy_st_1_after = proxy_xfer_1.status().await.expect("proxy transfer 1 status");
-    let proxy_st_2_after = proxy_xfer_2.status().await.expect("proxy transfer 2 status");
+    let proxy_st_1_after = proxy_xfer_1
+        .status()
+        .await
+        .expect("proxy transfer 1 status");
+    let proxy_st_2_after = proxy_xfer_2
+        .status()
+        .await
+        .expect("proxy transfer 2 status");
     assert_eq!(proxy_st_1_after.worker_pid, proxy_worker_1_pid);
     assert_eq!(proxy_st_2_after.worker_pid, proxy_worker_2_pid);
     assert_eq!(proxy_st_1_after.owner_epoch, epoch_final);
@@ -1573,9 +1584,11 @@ pub async fn run() {
     // Wait until File 1's worker has settled & exited `WorkerSupervisor`, leaving ONLY File 2!
     tokio::time::timeout(WAIT, async {
         loop {
-            let st = sup_client.status().await.expect("supervisor status after file 1");
-            if st.transfers.len() == 1
-                && st.transfers[0].transfer_id == spawned_proxy_2.transfer_id
+            let st = sup_client
+                .status()
+                .await
+                .expect("supervisor status after file 1");
+            if st.transfers.len() == 1 && st.transfers[0].transfer_id == spawned_proxy_2.transfer_id
             {
                 break;
             }
@@ -1692,7 +1705,8 @@ pub async fn run() {
     assert_no_spec_json_files(&env.data_root);
 
     // Verify Peer Sync + Brand-New Post-Cutover Preview/File Ticket + Real `ffprobe` & `ffmpeg` Remux!
-    let peer_after = Client::peer(&tls_url, &env.tls_cert_string, TOKEN).expect("peer client after");
+    let peer_after =
+        Client::peer(&tls_url, &env.tls_cert_string, TOKEN).expect("peer client after");
     let ident_after = peer_after
         .peer_identity(PeerScope {
             app_id: "trove".into(),
@@ -1714,7 +1728,11 @@ pub async fn run() {
         .await
         .expect("peer item_get MP4 after cutover");
     assert_eq!(
-        mp4_item_remote.summary.file.as_ref().map(|f| f.hash.as_str()),
+        mp4_item_remote
+            .summary
+            .file
+            .as_ref()
+            .map(|f| f.hash.as_str()),
         Some(mp4_manifest.hash.as_str())
     );
 
@@ -1890,7 +1908,11 @@ async fn cutover_host(
     let next_holder = promoted["instance_id"].as_str().unwrap().to_owned();
 
     let sw = env
-        .rollout_cli(None, &["ingress-switch", new_slot, "--hold-ms", "5000"], true)
+        .rollout_cli(
+            None,
+            &["ingress-switch", new_slot, "--hold-ms", "5000"],
+            true,
+        )
         .await;
     assert_eq!(sw["active_slot"], new_slot);
     if stop_old {
@@ -1898,7 +1920,10 @@ async fn cutover_host(
         old_host.send_sigterm();
         let exit = old_host.wait_exit(WAIT).await;
         if !exit.success() {
-            let log_path = env.data_root.join("logs").join(format!("host-{old_slot}.jsonl"));
+            let log_path = env
+                .data_root
+                .join("logs")
+                .join(format!("host-{old_slot}.jsonl"));
             let errs: Vec<String> = fs::read_to_string(&log_path)
                 .unwrap_or_default()
                 .lines()

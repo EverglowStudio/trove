@@ -243,7 +243,8 @@ async fn exercise_upgrade() {
         name: "_objects".into(),
         plan: previous_plan(&hash_plan, &hash_plan.root, &hash_view_id, &[]),
     };
-    let encoded = mount_plan_for_view(&hash_plan, &hash_plan.root, &hash_view_id, &[], &[]).unwrap();
+    let encoded =
+        mount_plan_for_view(&hash_plan, &hash_plan.root, &hash_view_id, &[], &[]).unwrap();
     assert_eq!(hash_request.plan, encoded);
     previous.plans.insert(encoded.digest.clone(), encoded);
     let mut options = config.options();
@@ -302,7 +303,11 @@ async fn exercise_upgrade() {
             .unwrap()
             .unwrap();
         assert_eq!(current.binding.plan, desired.plan);
-        let plan = library.view_store().open_mount(item_id.clone()).await.unwrap();
+        let plan = library
+            .view_store()
+            .open_mount(item_id.clone())
+            .await
+            .unwrap();
         assert!(!can_defer_startup_rule_switch(&current.binding.plan, &plan));
         desired.plan = mount_plan_for_view(&plan, &plan.root, &item_id, &[], &[]).unwrap();
         assert_eq!(desired.plan.root, current.binding.plan.root);

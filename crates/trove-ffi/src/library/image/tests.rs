@@ -166,7 +166,15 @@ async fn capture_requires_live_same_original_but_survives_its_close() {
         fixture.product.select_image(original).err(),
         Some(LibraryError::Closed)
     );
-    assert_eq!(control::source(&image.inner, &fixture.client, fixture.product.inner.backing()).await, Ok(()));
+    assert_eq!(
+        control::source(
+            &image.inner,
+            &fixture.client,
+            fixture.product.inner.backing()
+        )
+        .await,
+        Ok(())
+    );
     assert_eq!(image.detail(1).await.err(), Some(LibraryError::NotReady));
     assert_eq!(
         image.prepare_preview().await.err(),
@@ -276,7 +284,15 @@ async fn only_latest_watch_validation_clears_pending_and_navigation_is_separate(
     .await
     .unwrap();
     assert_eq!(image.snapshot().selected_page_revision, captured);
-    assert_eq!(control::source(&image.inner, &fixture.client, fixture.product.inner.backing()).await, Ok(()));
+    assert_eq!(
+        control::source(
+            &image.inner,
+            &fixture.client,
+            fixture.product.inner.backing()
+        )
+        .await,
+        Ok(())
+    );
     fixture.product.refresh().await.unwrap();
     assert_eq!(
         image.set_view(view(0.5)).err(),
@@ -309,7 +325,12 @@ async fn mime_only_source_change_invalidates_the_captured_selection() {
         .await
         .unwrap();
     assert_eq!(
-        control::source(&image.inner, &fixture.client, fixture.product.inner.backing()).await,
+        control::source(
+            &image.inner,
+            &fixture.client,
+            fixture.product.inner.backing()
+        )
+        .await,
         Err(LibraryError::VersionChanged)
     );
     tokio::time::timeout(WAIT, async {
@@ -684,7 +705,15 @@ async fn actual_thumbnail_two_regions_reuse_source_watch_and_owned_close() {
         }
         idle(&image).await;
     }
-    assert_eq!(control::source(&image.inner, &fixture.client, fixture.product.inner.backing()).await, Ok(()));
+    assert_eq!(
+        control::source(
+            &image.inner,
+            &fixture.client,
+            fixture.product.inner.backing()
+        )
+        .await,
+        Ok(())
+    );
     assert_eq!(image.snapshot().selected_page_revision, selected_revision);
     let report = tokio::time::timeout(WAIT, image.owned_cancel_and_wait())
         .await

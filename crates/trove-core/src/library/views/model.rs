@@ -708,7 +708,10 @@ pub struct ViewRecord {
 
 impl ViewRecord {
     pub fn preset_kind(&self) -> Option<MountPresetKind> {
-        self.spec.mount.as_ref().and_then(ViewMountSpec::preset_kind)
+        self.spec
+            .mount
+            .as_ref()
+            .and_then(ViewMountSpec::preset_kind)
     }
 
     pub fn mount_plan_digest(&self) -> Result<Option<String>, ConnectError> {
@@ -732,7 +735,9 @@ impl ViewRecord {
         state: &ViewReadState,
     ) -> Result<ViewPlan, ConnectError> {
         let mount = self.spec.mount.as_ref().ok_or_else(|| {
-            ConnectError::failed_precondition("view does not contain a directory mount specification")
+            ConnectError::failed_precondition(
+                "view does not contain a directory mount specification",
+            )
         })?;
         mount.compile_with_runtime_providers(runtime_providers, state)
     }

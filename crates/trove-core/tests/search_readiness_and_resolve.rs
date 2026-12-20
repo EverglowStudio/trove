@@ -17,9 +17,7 @@ use trove_core::library::{
 use weft_core::{
     ErrorCode,
     client::Client,
-    items::{
-        DIRECTORY_RELATION, DIRECTORY_TYPE, ItemPredicate, ItemQueryScope, ItemReadVersion,
-    },
+    items::{DIRECTORY_RELATION, DIRECTORY_TYPE, ItemPredicate, ItemQueryScope, ItemReadVersion},
     port::Endpoint,
     service::Owner,
 };
@@ -176,7 +174,11 @@ async fn search_readiness_connect_rpc_tracks_index_state_and_enforces_workspace_
     // Unauthorized workspace rejected with PermissionDenied.
     let wrong_space = Library::new(node.client.clone(), "unauthorized-space");
     assert_eq!(
-        wrong_space.search_readiness_remote().await.unwrap_err().code,
+        wrong_space
+            .search_readiness_remote()
+            .await
+            .unwrap_err()
+            .code,
         ErrorCode::PermissionDenied
     );
 
@@ -184,7 +186,11 @@ async fn search_readiness_connect_rpc_tracks_index_state_and_enforces_workspace_
     let proxied = node.client.via_remote("http://127.0.0.1:9999").unwrap();
     let proxied_lib = Library::new(proxied, space);
     assert_eq!(
-        proxied_lib.search_readiness_remote().await.unwrap_err().code,
+        proxied_lib
+            .search_readiness_remote()
+            .await
+            .unwrap_err()
+            .code,
         ErrorCode::PermissionDenied
     );
 
@@ -403,7 +409,11 @@ async fn a04_resolve_search_hit_handles_dir_work_single_multi_orphan_revoked_and
                     relation: WORK_ARTIFACT_RELATION.into(),
                     types: Vec::new(),
                     name: String::new(),
-                    properties: [(SOURCE_PROPERTY.into(), "fixture".into()), (CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    properties: [
+                        (SOURCE_PROPERTY.into(), "fixture".into()),
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                    ]
+                    .into(),
                     order: ItemOrderTarget::End,
                 },
                 ItemMutation::Link {
@@ -413,7 +423,11 @@ async fn a04_resolve_search_hit_handles_dir_work_single_multi_orphan_revoked_and
                     relation: WORK_ARTIFACT_RELATION.into(),
                     types: Vec::new(),
                     name: String::new(),
-                    properties: [(SOURCE_PROPERTY.into(), "fixture".into()), (CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    properties: [
+                        (SOURCE_PROPERTY.into(), "fixture".into()),
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                    ]
+                    .into(),
                     order: ItemOrderTarget::End,
                 },
                 ItemMutation::Link {
@@ -423,7 +437,11 @@ async fn a04_resolve_search_hit_handles_dir_work_single_multi_orphan_revoked_and
                     relation: WORK_ARTIFACT_RELATION.into(),
                     types: Vec::new(),
                     name: String::new(),
-                    properties: [(SOURCE_PROPERTY.into(), "fixture".into()), (CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    properties: [
+                        (SOURCE_PROPERTY.into(), "fixture".into()),
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                    ]
+                    .into(),
                     order: ItemOrderTarget::End,
                 },
                 // Work 2 -> a_shared_2
@@ -434,7 +452,11 @@ async fn a04_resolve_search_hit_handles_dir_work_single_multi_orphan_revoked_and
                     relation: WORK_ARTIFACT_RELATION.into(),
                     types: Vec::new(),
                     name: String::new(),
-                    properties: [(SOURCE_PROPERTY.into(), "fixture".into()), (CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    properties: [
+                        (SOURCE_PROPERTY.into(), "fixture".into()),
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                    ]
+                    .into(),
                     order: ItemOrderTarget::End,
                 },
                 // Artifact -> File bindings

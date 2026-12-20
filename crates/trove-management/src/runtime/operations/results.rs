@@ -214,10 +214,7 @@ pub fn summarize_job_results_with_total(
                     missing_mapping_count += 1;
                     continue;
                 }
-                let file_id = result
-                    .file_id
-                    .as_deref()
-                    .or(result.item_id.as_deref());
+                let file_id = result.file_id.as_deref().or(result.item_id.as_deref());
                 match file_id {
                     Some(fid) => {
                         let fid_owned = fid.to_owned();
@@ -272,8 +269,14 @@ pub fn summarize_job_results_with_total(
         directory_count,
         missing_mapping_count,
         results_expired: false,
-        imported_work_ids: imported_work_ids.into_iter().take(MAX_SUMMARY_IDS).collect(),
-        imported_file_ids: imported_file_ids.into_iter().take(MAX_SUMMARY_IDS).collect(),
+        imported_work_ids: imported_work_ids
+            .into_iter()
+            .take(MAX_SUMMARY_IDS)
+            .collect(),
+        imported_file_ids: imported_file_ids
+            .into_iter()
+            .take(MAX_SUMMARY_IDS)
+            .collect(),
         confirmed_skip_count: confirmed_skips,
         total_targets,
         ..Default::default()

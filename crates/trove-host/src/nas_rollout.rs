@@ -230,9 +230,10 @@ pub fn verify_sealed_releases_readonly(
             "plugin versions index must be a regular file",
         ));
     }
-    let index = trove_management::PluginVersionIndex::read_file(versions_file).map_err(|error| {
-        ConnectError::failed_precondition(format!("invalid plugin versions index: {error}"))
-    })?;
+    let index =
+        trove_management::PluginVersionIndex::read_file(versions_file).map_err(|error| {
+            ConnectError::failed_precondition(format!("invalid plugin versions index: {error}"))
+        })?;
     for entry in &index.entries {
         if entry.current && !entry.release.is_empty() {
             release::load(plugins_file, &entry.release).map_err(rejected)?;
@@ -838,7 +839,10 @@ impl Command {
                     .await
                     .map_err(ingress_error)?;
                 let held = client.release_hold().await.map_err(ingress_error)?;
-                Ok(Output::IngressHold(IngressHoldResult { held, max_ms: None }))
+                Ok(Output::IngressHold(IngressHoldResult {
+                    held,
+                    max_ms: None,
+                }))
             }
             Self::IngressHandoff {
                 target_socket,
@@ -2248,8 +2252,7 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
     })
     .execute(socket.clone())
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Host output");
     };
     assert_eq!(promoted.role, "active");
@@ -2278,8 +2281,7 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
     })
     .execute(socket.clone())
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Transfers output");
     };
     assert!(transfers.healthy);
@@ -2290,8 +2292,7 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
     })
     .execute(socket.clone())
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected WorkerSupervisorSwitch output");
     };
     assert!(sw.switched);

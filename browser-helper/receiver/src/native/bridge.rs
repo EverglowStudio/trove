@@ -2101,9 +2101,7 @@ fn validate_bridge_watermark(wm: &BridgeObservationWatermark) -> Result<(), Erro
 fn validate_bridge_stage_meter(meter: &BridgeStageMeter) -> Result<(), Error> {
     text(&meter.phase, 64).map_err(|_| Error::InvalidRequest)?;
     text(&meter.unit, 64).map_err(|_| Error::InvalidRequest)?;
-    if meter.stage_instance > wire::JS_MAX
-        || meter.eta_seconds.is_some_and(|v| v > wire::JS_MAX)
-    {
+    if meter.stage_instance > wire::JS_MAX || meter.eta_seconds.is_some_and(|v| v > wire::JS_MAX) {
         return Err(Error::InvalidRequest);
     }
     validate_percent_f64(meter.percent)?;
@@ -2159,8 +2157,7 @@ fn validate_bridge_target(target: &BridgeJobTarget) -> Result<(), Error> {
     text(&target.media_kind, 64).map_err(|_| Error::InvalidRequest)?;
     text(&target.phase, 64).map_err(|_| Error::InvalidRequest)?;
     text(&target.unit, 64).map_err(|_| Error::InvalidRequest)?;
-    if target.stage_instance > wire::JS_MAX
-        || target.eta_seconds.is_some_and(|v| v > wire::JS_MAX)
+    if target.stage_instance > wire::JS_MAX || target.eta_seconds.is_some_and(|v| v > wire::JS_MAX)
     {
         return Err(Error::InvalidRequest);
     }

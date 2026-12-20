@@ -310,9 +310,7 @@ async fn compile_and_snapshot_macos_catalog(
     };
 
     let mount_spec = publishable_mount(mount_view_record).expect("mount view must be publishable");
-    let digest = mount_spec
-        .mount_plan_digest()
-        .expect("mount_plan_digest");
+    let digest = mount_spec.mount_plan_digest().expect("mount_plan_digest");
     let encoded = mount_plan(plan, &plan.root).expect("encoded mount_plan");
     let _ = catalog_path;
     let owner = host.files().owner();
@@ -516,10 +514,20 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     let video_manifest = import_blob(&host, &staging_dir, "ocean.mp4", &video_bytes).await;
     let orphan_manifest = import_blob(&host, &staging_dir, "orphan.bin", &orphan_bytes).await;
     let ws_b_manifest = import_blob(&host, &staging_dir, "ws-b-secret.bin", &ws_b_bytes).await;
-    let replaceable_v1_manifest =
-        import_blob(&host, &staging_dir, "replaceable-v1.bin", &replaceable_v1_bytes).await;
-    let replaceable_v2_manifest =
-        import_blob(&host, &staging_dir, "replaceable-v2.bin", &replaceable_v2_bytes).await;
+    let replaceable_v1_manifest = import_blob(
+        &host,
+        &staging_dir,
+        "replaceable-v1.bin",
+        &replaceable_v1_bytes,
+    )
+    .await;
+    let replaceable_v2_manifest = import_blob(
+        &host,
+        &staging_dir,
+        "replaceable-v2.bin",
+        &replaceable_v2_bytes,
+    )
+    .await;
 
     let library = Library::local(host.files().owner(), WORKSPACE);
     library
@@ -904,10 +912,7 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         ViewFieldDisplay::new("dir.workTitle", FieldFormat::Text),
         ViewFieldDisplay::new("dir.rating100", FieldFormat::Rating),
     ];
-    edited_a.spec.query.orders = vec![ScopedOrder::random(
-        Vec::<String>::new(),
-        "f01-seed-4242",
-    )];
+    edited_a.spec.query.orders = vec![ScopedOrder::random(Vec::<String>::new(), "f01-seed-4242")];
     views
         .replace("p0:edit-view-a".into(), None, edited_a.clone())
         .await
@@ -1162,7 +1167,12 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         let (buf, obs) = tokio::time::timeout(
             DEADLINE,
             vid_reader
-                .read_at(pos, cross_end, Priority::Foreground, CancellationToken::new())
+                .read_at(
+                    pos,
+                    cross_end,
+                    Priority::Foreground,
+                    CancellationToken::new(),
+                )
                 .expect("video cross-chunk read_at")
                 .wait_observed(),
         )
@@ -1223,7 +1233,10 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         (
             "forged unknown grant token",
             vec![
-                (FILE_GRANT_HEADER, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+                (
+                    FILE_GRANT_HEADER,
+                    "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                ),
                 (WORKSPACE_HEADER, WORKSPACE),
             ],
         ),
@@ -1276,7 +1289,13 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     .err()
     .expect("missing file grant must fail FileCache read");
     assert!(matches!(unauth_read_err, CacheError::Source(_)));
-    assert_eq!(unauth_cache.coverage(&video_manifest).unwrap().cached_blocks, 0);
+    assert_eq!(
+        unauth_cache
+            .coverage(&video_manifest)
+            .unwrap()
+            .cached_blocks,
+        0
+    );
     let _ = tokio::time::timeout(DEADLINE, unauth_reader.close())
         .await
         .expect("unauth reader close");
@@ -1347,7 +1366,10 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     let (grant_only_status, grant_only_body) = uds_http_get(
         &file_client_a,
         &grant_only_ticket.path,
-        &[("range", "bytes=0-15"), ("if-match", &grant_only_ticket.etag)],
+        &[
+            ("range", "bytes=0-15"),
+            ("if-match", &grant_only_ticket.etag),
+        ],
     )
     .await;
     assert_eq!(grant_only_status, StatusCode::PARTIAL_CONTENT);
@@ -1439,7 +1461,10 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         "expected CacheError::Source for denied orphan blob, got: {orphan_read_err:?}"
     );
     assert_eq!(
-        denied_cache.coverage(&orphan_manifest).unwrap().cached_blocks,
+        denied_cache
+            .coverage(&orphan_manifest)
+            .unwrap()
+            .cached_blocks,
         0,
         "denied blob must never populate cache coverage"
     );
@@ -1452,7 +1477,10 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     let _ = unauth_file_client;
 
     // Proxy headers (`x-weft-pair` / `x-weft-remote`) MUST be rejected on UDS FileCache, FileHttp, and FileService.
-    let paired = file_client_a.via_pair("trove", WORKSPACE, "nas").await.unwrap();
+    let paired = file_client_a
+        .via_pair("trove", WORKSPACE, "nas")
+        .await
+        .unwrap();
     assert!(matches!(
         cache.open_remote(video_manifest.clone(), paired.clone(), 60),
         Err(CacheError::Invalid(_))
@@ -1669,8 +1697,12 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     let file_http = host.file_http().expect("listening FileHttp handle");
 
     // Exercise a full streaming read right before shutdown and ensure clean drain.
-    let (full_status, full_video_body) =
-        uds_http_get(&file_client_a, &video_ticket.path, &[("if-match", &video_ticket.etag)]).await;
+    let (full_status, full_video_body) = uds_http_get(
+        &file_client_a,
+        &video_ticket.path,
+        &[("if-match", &video_ticket.etag)],
+    )
+    .await;
     assert_eq!(full_status, StatusCode::OK);
     assert_eq!(full_video_body.as_ref(), video_bytes.as_slice());
 
@@ -1720,7 +1752,8 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_daemon_control_issues_grants_and_resolves_pairings_exclusively_over_management_uds() {
+async fn local_daemon_control_issues_grants_and_resolves_pairings_exclusively_over_management_uds()
+{
     let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
     let root = dir.path().canonicalize().expect("canonicalize");
     let host = TroveHost::initialize(host_config(root.join("daemon")))
@@ -1773,11 +1806,9 @@ async fn local_daemon_control_issues_grants_and_resolves_pairings_exclusively_ov
         .expect("item_mark_local_ready");
 
     let headers = file_grant_headers(WORKSPACE, &grant_token).expect("file_grant_headers");
-    let scoped_client = Client::unix_with_headers(
-        endpoints.platform.to_str().expect("utf8 socket"),
-        headers,
-    )
-    .expect("unix_with_headers");
+    let scoped_client =
+        Client::unix_with_headers(endpoints.platform.to_str().expect("utf8 socket"), headers)
+            .expect("unix_with_headers");
     let file_rpc = uds_file_client_with_headers(&scoped_client, &[]).await;
     use weft_core::files::FileRemote;
     let live_manifest = file_rpc
@@ -1799,13 +1830,16 @@ async fn local_daemon_control_issues_grants_and_resolves_pairings_exclusively_ov
             .code,
         ErrorCode::PermissionDenied
     );
-    let view_query = trove_core::library::views::ViewQueryClient::new(
-        scoped_client.clone(),
-        WORKSPACE,
-    );
+    let view_query =
+        trove_core::library::views::ViewQueryClient::new(scoped_client.clone(), WORKSPACE);
     let default_spec = trove_core::library::views::presets::app_builtin_views()
         .into_iter()
-        .find(|view| matches!(view.spec.source, trove_core::library::views::ViewSource::Works))
+        .find(|view| {
+            matches!(
+                view.spec.source,
+                trove_core::library::views::ViewSource::Works
+            )
+        })
         .expect("builtin Works view")
         .spec;
     let view_page = view_query
@@ -1859,10 +1893,13 @@ async fn local_daemon_control_issues_grants_and_resolves_pairings_exclusively_ov
         .await
         .expect("save disabled loopback pairing");
 
-    let resolved =
-        trove_host::resolve_local_paired_endpoint(&endpoints.management, WORKSPACE, "loopback-peer")
-            .await
-            .expect("resolve enabled pairing");
+    let resolved = trove_host::resolve_local_paired_endpoint(
+        &endpoints.management,
+        WORKSPACE,
+        "loopback-peer",
+    )
+    .await
+    .expect("resolve enabled pairing");
     assert_eq!(resolved.route, trove_host::PairingRoute::SshLoopback);
     assert_eq!(resolved.base_url, "http://127.0.0.1:49152/");
     assert_eq!(resolved.bearer_token, secret_token);
@@ -1925,10 +1962,13 @@ async fn local_daemon_control_issues_grants_and_resolves_pairings_exclusively_ov
         })
         .await
         .expect("re-enable loopback pairing with rotated token");
-    let rotated =
-        trove_host::resolve_local_paired_endpoint(&endpoints.management, WORKSPACE, "loopback-peer")
-            .await
-            .expect("resolve rotated pairing");
+    let rotated = trove_host::resolve_local_paired_endpoint(
+        &endpoints.management,
+        WORKSPACE,
+        "loopback-peer",
+    )
+    .await
+    .expect("resolve rotated pairing");
     assert_eq!(rotated.bearer_token, rotated_token);
 
     let disabled_err = trove_host::resolve_local_paired_endpoint(

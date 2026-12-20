@@ -278,7 +278,10 @@ impl Worker {
             .item_has_ready_file_hash(request.space.clone(), expected.hash.clone())
             .await?;
         let remote = if !workspace_owns_ready || !local_verified {
-            Some(fixed_file_remote(client.clone(), expected_manifest.clone())?)
+            Some(fixed_file_remote(
+                client.clone(),
+                expected_manifest.clone(),
+            )?)
         } else {
             None
         };

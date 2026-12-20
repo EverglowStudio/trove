@@ -997,7 +997,8 @@ impl Management {
         }
 
         let scheduled_workspace_id = self.scheduled_workspace();
-        let workspace_scheduled = scheduled_workspace_id.as_deref() == Some(r.workspace_id.as_str());
+        let workspace_scheduled =
+            scheduled_workspace_id.as_deref() == Some(r.workspace_id.as_str());
         let catalog = self
             .platform
             .route_catalog()

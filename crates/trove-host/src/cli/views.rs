@@ -373,9 +373,9 @@ async fn evaluate_dry_run(
                                     redacted_id: Some(entry.redacted_id.clone()),
                                     subroot: mount.subroot.clone(),
                                     code: connect_error_code_name(err.code),
-                                    message: err.message.unwrap_or_else(|| {
-                                        "subroot resolution failed".into()
-                                    }),
+                                    message: err
+                                        .message
+                                        .unwrap_or_else(|| "subroot resolution failed".into()),
                                 });
                             }
                         }
@@ -505,7 +505,9 @@ pub(super) async fn execute_migrate_rehearsal_dry_run(
     Error::combine(outcome, host.close().await)
 }
 
-pub(super) async fn execute_migrate_rehearsal(args: &MigrateRehearsalArgs) -> Result<RehearsalReport> {
+pub(super) async fn execute_migrate_rehearsal(
+    args: &MigrateRehearsalArgs,
+) -> Result<RehearsalReport> {
     validate_workspace_arg(&args.workspace)?;
     let host_root = validate_rehearsal_target_root(&args.target_root)?;
     let (snapshot, recovery) = load_migration_inputs(&args.snapshot, args.recovery.as_deref())?;
@@ -1017,8 +1019,7 @@ pub(super) async fn publish(
             BoundaryAction::HotSwap {
                 current_generation_id,
             } => {
-                let previous =
-                    current.ok_or(Error::Invalid("view has no current generation"))?;
+                let previous = current.ok_or(Error::Invalid("view has no current generation"))?;
                 match host.resume_startup_view(previous, &desired_mount).await? {
                     None => "keep_current",
                     Some(_) if can_defer => {

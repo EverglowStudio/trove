@@ -277,7 +277,12 @@ async fn crud_lifecycle() {
     after.properties.remove(VIEW_DEFINITION_PROPERTY);
     assert_eq!(after, raw_disabled);
     assert_ne!(
-        store.open_mount(item_id.clone()).await.unwrap().generation.plan,
+        store
+            .open_mount(item_id.clone())
+            .await
+            .unwrap()
+            .generation
+            .plan,
         plan.generation.plan
     );
     store
@@ -305,7 +310,12 @@ async fn crud_lifecycle() {
     let copy_plan = store.open_mount(saved_copy.item_id.clone()).await.unwrap();
     assert_eq!(
         copy_plan.generation.plan,
-        store.open_mount(item_id.clone()).await.unwrap().generation.plan
+        store
+            .open_mount(item_id.clone())
+            .await
+            .unwrap()
+            .generation
+            .plan
     );
 
     let first_page = store.list(String::new(), 1).await.unwrap();
@@ -348,7 +358,12 @@ async fn crud_lifecycle() {
     let store = library.view_store();
     assert_eq!(store.get(item_id.clone()).await.unwrap(), final_record);
     assert_eq!(
-        store.open_mount(item_id.clone()).await.unwrap().generation.plan,
+        store
+            .open_mount(item_id.clone())
+            .await
+            .unwrap()
+            .generation
+            .plan,
         final_plan.generation.plan
     );
     let reopened_plan = store.open_mount(item_id.clone()).await.unwrap();
@@ -622,7 +637,12 @@ async fn paging_lifecycle() {
         .await
         .unwrap();
     assert_ne!(
-        store.open_mount(item_id.clone()).await.unwrap().generation.plan,
+        store
+            .open_mount(item_id.clone())
+            .await
+            .unwrap()
+            .generation
+            .plan,
         plan.generation.plan
     );
     drop(library);
@@ -880,7 +900,12 @@ async fn preset_views_25_providers_fixture() {
     let reopened = library.view_store();
     assert_eq!(reopened.get(native_id.clone()).await.unwrap(), replaced);
     assert_eq!(
-        reopened.open_mount(native_id).await.unwrap().generation.plan,
+        reopened
+            .open_mount(native_id)
+            .await
+            .unwrap()
+            .generation
+            .plan,
         live_26.generation.plan
     );
     assert_eq!(

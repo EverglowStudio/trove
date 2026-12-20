@@ -7,9 +7,10 @@ use trove_core::library::{
     ItemRelationDirection, ItemSortDirection, ItemVersion, Library,
     catalog::{ARTIFACT_FILE_RELATION, FILE_TYPE, WORK_TYPE, facts::TimeField},
     views::{
-        CREATED_VIEW, CompiledQuery, DatePolicy, DateSourceReduce, DateSourceSelector, DateTimeZone,
-        DateUnitSelector, MemberOpen, Node, Operation, ProviderViewSpec, QueryRef, QueryRegistry,
-        QuerySpec, ResultUnit, ViewDefinition, ViewMountSpec, ViewRecord, ViewRef, ViewSpec,
+        CREATED_VIEW, CompiledQuery, DatePolicy, DateSourceReduce, DateSourceSelector,
+        DateTimeZone, DateUnitSelector, MemberOpen, Node, Operation, ProviderViewSpec, QueryRef,
+        QueryRegistry, QuerySpec, ResultUnit, ViewDefinition, ViewMountSpec, ViewRecord, ViewRef,
+        ViewSpec,
         names::{NameTemplate, NameToken},
         presets,
     },
@@ -306,11 +307,9 @@ pub async fn apply_daily_views_from_snapshot(
             .and_then(|ids| ids.get(&view_id))
             .map(String::as_str);
         if let Some(current) = resolve_target_view(&snapshot, &view_id, persisted_item_id)? {
-            let current_mount = current
-                .spec
-                .mount
-                .as_ref()
-                .ok_or_else(|| format!("existing daily view {} missing mount spec", current.item_id))?;
+            let current_mount = current.spec.mount.as_ref().ok_or_else(|| {
+                format!("existing daily view {} missing mount spec", current.item_id)
+            })?;
             if let Some(ids) = owned_view_ids.as_deref_mut() {
                 ids.insert(view_id.clone(), current.item_id.clone());
             }

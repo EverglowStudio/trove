@@ -1022,8 +1022,7 @@ impl Shared {
             return Err(LibraryError::Closed);
         }
         let revision_ok = original.inner.target_validated
-            || (state.directory().page.revision == revision
-                && original.inner.revision == revision);
+            || (state.directory().page.revision == revision && original.inner.revision == revision);
         if !revision_ok
             || !state
                 .media

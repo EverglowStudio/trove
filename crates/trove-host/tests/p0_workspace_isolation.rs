@@ -92,7 +92,10 @@ async fn seed_workspace(
     let owner = host.files().owner();
     let lib = Library::local(owner.clone(), workspace);
     lib.catalog().initialize().await.expect("catalog init");
-    lib.view_store().initialize().await.expect("view_store init");
+    lib.view_store()
+        .initialize()
+        .await
+        .expect("view_store init");
 
     // Stage and import one real CAS blob.
     let src_path = staging.join(format!("{workspace}-{file_name}"));
@@ -269,7 +272,7 @@ async fn seed_workspace(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_workspace_router_enforces_cross_workspace_isolation_and_leaves_workspace_b_untouched()
-{
+ {
     let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
     let root = dir.path().canonicalize().expect("canonicalize");
     let staging = root.join("staging");
@@ -959,7 +962,7 @@ async fn remote_workspace_router_enforces_cross_workspace_isolation_and_leaves_w
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_platform_uds_grant_and_revocation_enforced_across_item_search_and_view_query_services()
-{
+ {
     let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
     let root = dir.path().canonicalize().expect("canonicalize");
     let staging = root.join("staging");
@@ -1290,7 +1293,9 @@ async fn local_platform_uds_grant_and_revocation_enforced_across_item_search_and
         grant_vq_a
             .resolve_work_members(ws_a.work_id.clone(), ItemQueryScope::All, None, None)
             .await
-            .expect_err("revoked grant must be denied ViewQueryService::resolve_work_members on ws-a")
+            .expect_err(
+                "revoked grant must be denied ViewQueryService::resolve_work_members on ws-a"
+            )
             .code,
         ErrorCode::PermissionDenied
     );
@@ -1650,9 +1655,15 @@ async fn nas_dual_workspace_shared_cas_revocation_and_unused_ticket_non_revival(
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        send_tls_file_http(&plain_http, &url_loop, http::Method::HEAD, &t_loop.path, &[])
-            .await
-            .0,
+        send_tls_file_http(
+            &plain_http,
+            &url_loop,
+            http::Method::HEAD,
+            &t_loop.path,
+            &[]
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN
     );
 

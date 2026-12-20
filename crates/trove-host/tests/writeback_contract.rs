@@ -649,10 +649,12 @@ async fn shared_cas_writeback_receiver_rejects_unauthorized_other_workspace_blob
         .unwrap()
         .created_items["a"]
         .clone();
-    assert!(!nas_owner
-        .item_has_ready_file_hash(space_a.clone(), secret_manifest.hash.clone())
-        .await
-        .unwrap());
+    assert!(
+        !nas_owner
+            .item_has_ready_file_hash(space_a.clone(), secret_manifest.hash.clone())
+            .await
+            .unwrap()
+    );
 
     // (b) Mac serves WS_A over TLS with strict workspace file authorization (`with_lan_files(..., WS_A)`),
     //     so Mac REJECTS `FileService::Manifest(secret_b.hash)` because WS_A on Mac does NOT own it!
@@ -735,26 +737,27 @@ async fn shared_cas_writeback_receiver_rejects_unauthorized_other_workspace_blob
     } = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let nas_cert_pem = nas_cert.pem();
     let nas_key_pem = nas_key.serialize_pem();
-    let nas_lan_a = LanConfig::from_pem(nas_cert_pem.as_bytes(), nas_key_pem.as_bytes(), NAS_TOKEN_A)
-        .unwrap()
-        .with_workspace_files(nas_cas.clone(), nas_owner.clone(), "trove", WS_A);
-    let nas_lan_b = LanConfig::from_pem(nas_cert_pem.as_bytes(), nas_key_pem.as_bytes(), NAS_TOKEN_B)
-        .unwrap()
-        .with_workspace_files(nas_cas.clone(), nas_owner.clone(), "trove", WS_B);
+    let nas_lan_a =
+        LanConfig::from_pem(nas_cert_pem.as_bytes(), nas_key_pem.as_bytes(), NAS_TOKEN_A)
+            .unwrap()
+            .with_workspace_files(nas_cas.clone(), nas_owner.clone(), "trove", WS_A);
+    let nas_lan_b =
+        LanConfig::from_pem(nas_cert_pem.as_bytes(), nas_key_pem.as_bytes(), NAS_TOKEN_B)
+            .unwrap()
+            .with_workspace_files(nas_cas.clone(), nas_owner.clone(), "trove", WS_B);
     let nas_listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let nas_url_a = format!("https://{}", nas_listener_a.local_addr().unwrap());
     let nas_listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let nas_url_b = format!("https://{}", nas_listener_b.local_addr().unwrap());
-    let nas_server_a = tokio::spawn(serve_lan_service(
-        nas_listener_a,
-        weft_core::rpc::configured_service(nas_receiver.register(platform_router_for_workspace(
-            nas_owner.clone(),
-            WS_A,
-            Arc::new(|_| Ok(())),
-        ))),
-        stop.clone(),
-        nas_lan_a,
-    ));
+    let nas_server_a =
+        tokio::spawn(serve_lan_service(
+            nas_listener_a,
+            weft_core::rpc::configured_service(nas_receiver.register(
+                platform_router_for_workspace(nas_owner.clone(), WS_A, Arc::new(|_| Ok(()))),
+            )),
+            stop.clone(),
+            nas_lan_a,
+        ));
     let nas_server_b = tokio::spawn(serve_lan_service(
         nas_listener_b,
         weft_core::rpc::configured_service(platform_router_for_workspace(
@@ -831,10 +834,12 @@ async fn shared_cas_writeback_receiver_rejects_unauthorized_other_workspace_blob
         .await
         .unwrap();
     assert_eq!(state_a.status, LocalFileStatus::Missing);
-    assert!(!nas_owner
-        .item_has_ready_file_hash(space_a.clone(), secret_manifest.hash.clone())
-        .await
-        .unwrap());
+    assert!(
+        !nas_owner
+            .item_has_ready_file_hash(space_a.clone(), secret_manifest.hash.clone())
+            .await
+            .unwrap()
+    );
     assert!(matches!(
         nas_files_a.manifest(&secret_manifest.hash).await,
         Err(FileError::Remote(ref e)) if e.code == ErrorCode::PermissionDenied
@@ -847,7 +852,12 @@ async fn shared_cas_writeback_receiver_rejects_unauthorized_other_workspace_blob
 
     // Positive control: once Mac legitimately authorizes `secret_manifest` in WS_A, the exact same
     // request succeeds by verifying remote manifest and safely reusing the verified local CAS object!
-    let mac_imported = mac_host.files().files().store().import_file(&secret_path).unwrap();
+    let mac_imported = mac_host
+        .files()
+        .files()
+        .store()
+        .import_file(&secret_path)
+        .unwrap();
     assert_eq!(mac_imported, secret_manifest);
     mac_owner
         .item_mark_local_ready(space_a.clone(), item_a_mac)

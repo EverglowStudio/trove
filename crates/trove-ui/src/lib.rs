@@ -34,7 +34,10 @@ pub mod item_version_serde {
     use std::fmt;
     use weft_core::items::{ItemPeerVersion, ItemVersion};
 
-    fn serialize_u64_as_string<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize_u64_as_string<S: Serializer>(
+        value: &u64,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&value.to_string())
     }
 
@@ -221,8 +224,8 @@ pub use workspace::{
     ComputedDivider, ComputedLayout, ComputedPaneLayout, DEFAULT_EQUAL_RATIO,
     DEFAULT_MIN_MEDIA_WIDTH, DEFAULT_MIN_PANE_HEIGHT, DEFAULT_MIN_VIEW_WIDTH,
     DEFAULT_VIEW_PLAYER_RATIO, DegradationState, DropEdge, FixedBottomEntry, FixedBottomEntryKind,
-    JobsBadge, LayoutChrome, MediaPaneBinding, MediaPaneState, Pane, PaneDegradation, PaneKind,
-    PaneNode, PaneInspectorSelection, Rect, SplitAxis, StackedSubtree, TAB_IMPORTED_FILE,
+    JobsBadge, LayoutChrome, MediaPaneBinding, MediaPaneState, Pane, PaneDegradation,
+    PaneInspectorSelection, PaneKind, PaneNode, Rect, SplitAxis, StackedSubtree, TAB_IMPORTED_FILE,
     TAB_NATIVE, TAB_RATED, TAB_RECENT_IMPORTS, TAB_SIMILAR, TAB_STASH, TAB_SUBSCRIPTIONS, TabKind,
     ViewPaneContext, ViewPaneState, WorkspaceFact, WorkspaceIntent, WorkspaceMetric,
     WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceTab, WorkspaceWork,

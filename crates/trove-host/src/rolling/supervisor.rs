@@ -325,7 +325,10 @@ fn publish_active_count(
     active_tx: &Arc<Option<watch::Sender<usize>>>,
 ) {
     if let Some(tx) = active_tx.as_ref() {
-        let count = state.lock().unwrap_or_else(|e| e.into_inner()).active_count();
+        let count = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_count();
         let _ = tx.send(count);
     }
 }
@@ -501,8 +504,15 @@ async fn handle_connection(
                 lease,
                 transfer_ids,
             } => {
-                attach_job_route(namespace, command_id, *lease, transfer_ids, &state, &active_tx)
-                    .await
+                attach_job_route(
+                    namespace,
+                    command_id,
+                    *lease,
+                    transfer_ids,
+                    &state,
+                    &active_tx,
+                )
+                .await
             }
             SupervisorRequest::ReleaseJobRouteRef {
                 namespace,
@@ -874,12 +884,8 @@ async fn remove_validated_route_dirs(cleanup: &RouteEngineCleanupSpec) {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
     if let Some(extra) = cleanup.extra_socket_dir.as_deref()
-        && let Ok(dir) = validate_route_generation_dir(
-            extra,
-            &cleanup.trusted_root,
-            &cleanup.marker_token,
-            true,
-        )
+        && let Ok(dir) =
+            validate_route_generation_dir(extra, &cleanup.trusted_root, &cleanup.marker_token, true)
     {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
@@ -1081,10 +1087,13 @@ async fn stop_route_engine_by_id(
 ) -> SupervisorResponse {
     let entry = {
         let mut guard = state.lock().expect("supervisor state lock");
-        guard
-            .route_engines
-            .get_mut(engine_id)
-            .map(|engine| (engine.stop_tx.take(), engine.done_rx.clone(), engine.cleanup.clone()))
+        guard.route_engines.get_mut(engine_id).map(|engine| {
+            (
+                engine.stop_tx.take(),
+                engine.done_rx.clone(),
+                engine.cleanup.clone(),
+            )
+        })
     };
     let Some((stop_tx, mut done_rx, cleanup)) = entry else {
         // Idempotent if already stopped/exited.
@@ -1258,7 +1267,10 @@ impl WorkerSupervisorClient {
         &mut self,
         spec: RouteEngineLaunchSpec,
     ) -> Result<(), SupervisorError> {
-        match self.call(&SupervisorRequest::CheckRouteConfig(spec)).await? {
+        match self
+            .call(&SupervisorRequest::CheckRouteConfig(spec))
+            .await?
+        {
             SupervisorResponse::Ok => Ok(()),
             other => Err(SupervisorError::Invalid(format!(
                 "unexpected check_route_config response: {other:?}"
@@ -1270,7 +1282,10 @@ impl WorkerSupervisorClient {
         &mut self,
         spec: RouteEngineLaunchSpec,
     ) -> Result<SpawnedRouteEngine, SupervisorError> {
-        match self.call(&SupervisorRequest::SpawnRouteEngine(spec)).await? {
+        match self
+            .call(&SupervisorRequest::SpawnRouteEngine(spec))
+            .await?
+        {
             SupervisorResponse::RouteEngineSpawned(spawned) => Ok(spawned),
             other => Err(SupervisorError::Invalid(format!(
                 "unexpected spawn_route_engine response: {other:?}"
@@ -1809,7 +1824,8 @@ mod tests {
             }
         };
 
-        let ready1_reader = tokio::task::spawn_blocking(move || fs::read_to_string(&ready1).unwrap());
+        let ready1_reader =
+            tokio::task::spawn_blocking(move || fs::read_to_string(&ready1).unwrap());
         let w1 = client
             .spawn_transfer(make_spec("xfer-resume-1", &data_root, &cas_root, bin1))
             .await
@@ -1841,7 +1857,8 @@ mod tests {
         assert!(!st_mid.draining);
         assert_eq!(st_mid.active_transfers, 1);
 
-        let ready2_reader = tokio::task::spawn_blocking(move || fs::read_to_string(&ready2).unwrap());
+        let ready2_reader =
+            tokio::task::spawn_blocking(move || fs::read_to_string(&ready2).unwrap());
         let w2 = client
             .spawn_transfer(make_spec("xfer-resume-2", &data_root, &cas_root, bin2))
             .await
@@ -1964,8 +1981,14 @@ mod tests {
             validation_only: false,
         };
         let route_stop = RouteCancellationToken::new();
-        launcher.check_config(&launch_req, &route_stop).await.unwrap();
-        let launched = launcher.start_engine(&launch_req, &route_stop).await.unwrap();
+        launcher
+            .check_config(&launch_req, &route_stop)
+            .await
+            .unwrap();
+        let launched = launcher
+            .start_engine(&launch_req, &route_stop)
+            .await
+            .unwrap();
         let engine_pid = launched.engine_pid.expect("engine pid");
         assert!(is_pid_alive(engine_pid));
         assert!(!launcher.is_exited(&launched.remote).await.unwrap());

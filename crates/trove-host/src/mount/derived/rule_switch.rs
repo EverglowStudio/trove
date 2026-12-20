@@ -236,10 +236,8 @@ async fn resolve_view_record_for_boundary(
         if matched.is_empty() {
             return Ok(ResolvedViewRecord::Withdraw("view_missing"));
         }
-        let publishable: Vec<ViewRecord> = matched
-            .into_iter()
-            .filter(is_publishable_mount)
-            .collect();
+        let publishable: Vec<ViewRecord> =
+            matched.into_iter().filter(is_publishable_mount).collect();
         return match publishable.len() {
             0 => Ok(ResolvedViewRecord::Withdraw("view_unpublished")),
             1 => Ok(ResolvedViewRecord::Publishable(Box::new(
@@ -250,10 +248,7 @@ async fn resolve_view_record_for_boundary(
             )),
         };
     }
-    Err(ConnectError::aborted(
-        "trove:view listing contended during rule reconciliation",
-    )
-    .into())
+    Err(ConnectError::aborted("trove:view listing contended during rule reconciliation").into())
 }
 
 /// Rebuild a `ViewPlan` against runtime plugin manifest specs via
@@ -939,7 +934,11 @@ pub(super) async fn plan_rule_switch(
     // App-level edits to `name`, `presentation`, `actions`, or app `query`/random
     // seeds leave `mount_plan_digest`, `root`, and `plan.digest` identical and
     // NEVER trigger a mount rebuild.
-    if verified && !root_changed && !subroot_changed && !mount_digest_changed && !plan_digest_changed
+    if verified
+        && !root_changed
+        && !subroot_changed
+        && !mount_digest_changed
+        && !plan_digest_changed
     {
         return Ok(RuleSwitchDecision::Keep);
     }
@@ -1093,25 +1092,23 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                     // `weft_mount_catalog` requires `plan.root` to remain immutable while a
                     // `Current` generation exists. Withdraw the stale root first (fail closed
                     // so out-of-subroot items are never exposed) before publishing the new root.
-                    let withdrew = match mounted
-                        .unpublish_derived(current.boundary_id.clone())
-                        .await
-                    {
-                        Ok(removed) => removed,
-                        Err(error) => {
-                            tracing::warn!(
-                                target: "trove::views",
-                                category = "derived_candidate_failed",
-                                view_key = observation_key(&current.boundary_id),
-                                boundary_id = %current.boundary_id,
-                                generation = %current.binding.generation_id,
-                                stage = "rule_switch_rebind_withdraw",
-                                error = crate::mount::file_error_kind(&error),
-                                "failed to withdraw old root before subroot rebind"
-                            );
-                            break;
-                        }
-                    };
+                    let withdrew =
+                        match mounted.unpublish_derived(current.boundary_id.clone()).await {
+                            Ok(removed) => removed,
+                            Err(error) => {
+                                tracing::warn!(
+                                    target: "trove::views",
+                                    category = "derived_candidate_failed",
+                                    view_key = observation_key(&current.boundary_id),
+                                    boundary_id = %current.boundary_id,
+                                    generation = %current.binding.generation_id,
+                                    stage = "rule_switch_rebind_withdraw",
+                                    error = crate::mount::file_error_kind(&error),
+                                    "failed to withdraw old root before subroot rebind"
+                                );
+                                break;
+                            }
+                        };
                     let op_id = rule_switch_operation_id(
                         mount_id,
                         current.parent,
@@ -1372,10 +1369,7 @@ async fn mounted_views_fingerprint(
         let views = library.view_store();
         let state = match item_id {
             Some(id) => match views.get(id).await {
-                Ok(record) => Some((
-                    record.enabled,
-                    record.mount_plan_digest().ok().flatten(),
-                )),
+                Ok(record) => Some((record.enabled, record.mount_plan_digest().ok().flatten())),
                 Err(error) if error.code == ErrorCode::NotFound => None,
                 Err(_) => return None,
             },

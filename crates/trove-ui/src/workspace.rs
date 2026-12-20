@@ -373,9 +373,9 @@ impl PaneNode {
     pub fn find_pane(&self, pane_id: &str) -> Option<&Pane> {
         match self {
             Self::Leaf(pane) => (pane.pane_id == pane_id).then_some(pane),
-            Self::Split { first, second, .. } => {
-                first.find_pane(pane_id).or_else(|| second.find_pane(pane_id))
-            }
+            Self::Split { first, second, .. } => first
+                .find_pane(pane_id)
+                .or_else(|| second.find_pane(pane_id)),
         }
     }
 
@@ -412,9 +412,7 @@ impl PaneNode {
         match self {
             Self::Leaf(pane) => {
                 pane.pane_id == candidate
-                    || pane
-                        .as_view()
-                        .is_some_and(|v| v.session_id == candidate)
+                    || pane.as_view().is_some_and(|v| v.session_id == candidate)
             }
             Self::Split {
                 id, first, second, ..
@@ -588,8 +586,12 @@ impl PaneNode {
                 first,
                 second,
             } => {
-                let (new_first, inserted) =
-                    first.split_at_edge(target_pane_id, incoming.clone(), edge, new_split_id.clone());
+                let (new_first, inserted) = first.split_at_edge(
+                    target_pane_id,
+                    incoming.clone(),
+                    edge,
+                    new_split_id.clone(),
+                );
                 if inserted {
                     return (
                         Self::Split {
@@ -909,8 +911,10 @@ fn allocate_node(
                     let net_w = (frame.width - chrome.divider_thickness).max(0.0);
                     let required = min_first.width + min_second.width;
                     if net_w + 1e-6 >= required {
-                        let first_w = (net_w * safe_ratio)
-                            .clamp(min_first.width, (net_w - min_second.width).max(min_first.width));
+                        let first_w = (net_w * safe_ratio).clamp(
+                            min_first.width,
+                            (net_w - min_second.width).max(min_first.width),
+                        );
                         let second_w = (net_w - first_w).max(0.0);
                         let first_rect = Rect::new(frame.x, frame.y, first_w, frame.height);
                         let div_rect = Rect::new(
@@ -1148,17 +1152,11 @@ impl WorkspaceSnapshot {
 pub enum WorkspaceIntent {
     /// Select a sidebar tab (pausing playing media in leaving tab; restoring only
     /// `was_playing_before_leave == true` in entering tab).
-    SelectTab {
-        tab_id: TabId,
-    },
+    SelectTab { tab_id: TabId },
     /// Open one of the fixed bottom management pages (`Routes` or `Jobs`).
-    SelectFixedBottom {
-        entry: FixedBottomEntryKind,
-    },
+    SelectFixedBottom { entry: FixedBottomEntryKind },
     /// Update badge counts on the fixed bottom `Jobs` entry.
-    UpdateJobsBadge {
-        badge: JobsBadge,
-    },
+    UpdateJobsBadge { badge: JobsBadge },
     /// Add a newly created or Save-As view as an `Unpinned` independent tab and optionally select it.
     AddViewTab {
         tab_id: TabId,
@@ -1175,10 +1173,7 @@ pub enum WorkspaceIntent {
         target_index: Option<usize>,
     },
     /// Reorder a tab inside its current pin section.
-    ReorderTabInSection {
-        tab_id: TabId,
-        target_index: usize,
-    },
+    ReorderTabInSection { tab_id: TabId, target_index: usize },
     /// Single-click in a view pane: updates ONLY that pane's local inspector selection.
     /// Never changes sidebar, active path, playing media, or `active_audio_pane_id`.
     SingleClickRow {
@@ -1242,16 +1237,10 @@ pub enum WorkspaceIntent {
         restore_pending: bool,
     },
     /// Focus a pane. Focusing a list/view pane NEVER transfers `active_audio_pane_id`.
-    FocusPane {
-        tab_id: TabId,
-        pane_id: PaneId,
-    },
+    FocusPane { tab_id: TabId, pane_id: PaneId },
     /// User interacted with a media pane to own audio (B04):
     /// strictly emits `MuteAudioPane(old)` BEFORE `ApplyAudioState(new)` and respects `user_muted`.
-    ActivateAudioPane {
-        tab_id: TabId,
-        pane_id: PaneId,
-    },
+    ActivateAudioPane { tab_id: TabId, pane_id: PaneId },
     /// Set volume for a specific media pane.
     SetMediaVolume {
         tab_id: TabId,
@@ -1287,18 +1276,11 @@ pub enum WorkspaceIntent {
         commit: bool,
     },
     /// Equalize all splits in a tab to 50/50 while keeping stable `pane_id`s.
-    EqualizeSplits {
-        tab_id: TabId,
-    },
+    EqualizeSplits { tab_id: TabId },
     /// Maximize one pane without altering the underlying `PaneNode` tree or `pane_id`s.
-    MaximizePane {
-        tab_id: TabId,
-        pane_id: PaneId,
-    },
+    MaximizePane { tab_id: TabId, pane_id: PaneId },
     /// Restore from maximized pane back to the exact saved `PaneNode` tree.
-    RestoreMaximizedPane {
-        tab_id: TabId,
-    },
+    RestoreMaximizedPane { tab_id: TabId },
     /// Switch visible pane inside a narrow-degraded stacked subtree without altering persisted ratios.
     SelectStackedPane {
         tab_id: TabId,
@@ -1306,9 +1288,7 @@ pub enum WorkspaceIntent {
         pane_id: PaneId,
     },
     /// Close a tab (`×`), draining its resources and applying B06 focus rules.
-    CloseTab {
-        tab_id: TabId,
-    },
+    CloseTab { tab_id: TabId },
     /// Graceful window exit / Cmd+Q: persist workspace and drain all child sessions.
     CloseWorkspace,
 }
@@ -1318,9 +1298,7 @@ pub enum WorkspaceIntent {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceWork {
     /// Persist workspace snapshot (emitted on committed layout/tab/pin changes and exit).
-    PersistWorkspace {
-        snapshot: Box<WorkspaceSnapshot>,
-    },
+    PersistWorkspace { snapshot: Box<WorkspaceSnapshot> },
     /// Clone view session state into a brand-new independent session for a spawned split tab.
     CloneViewSession {
         from_session_id: ViewSessionId,
@@ -1334,18 +1312,11 @@ pub enum WorkspaceWork {
         media: MediaPaneBinding,
     },
     /// Pause a playing media pane when leaving its tab.
-    PauseMediaPane {
-        pane_id: PaneId,
-    },
+    PauseMediaPane { pane_id: PaneId },
     /// Resume a media pane that was playing before leaving its tab.
-    ResumeMediaPane {
-        pane_id: PaneId,
-        position_ms: u64,
-    },
+    ResumeMediaPane { pane_id: PaneId, position_ms: u64 },
     /// Mute the previously active audio pane (ALWAYS emitted BEFORE unmuting the next pane!).
-    MuteAudioPane {
-        pane_id: PaneId,
-    },
+    MuteAudioPane { pane_id: PaneId },
     /// Apply volume & effective mute state to a media pane (`effective_muted` respects `user_muted`).
     ApplyAudioState {
         pane_id: PaneId,
@@ -1353,9 +1324,7 @@ pub enum WorkspaceWork {
         effective_muted: bool,
     },
     /// Immediately stop audio track when a media pane switches to an Image or closes.
-    StopAudioTrack {
-        pane_id: PaneId,
-    },
+    StopAudioTrack { pane_id: PaneId },
     /// Drain all view sessions, media stages, and readers owned by a closed tab.
     DrainTabResources {
         tab_id: TabId,
@@ -1616,7 +1585,11 @@ impl WorkspaceSession {
     }
 
     /// Compute layout for the currently active tab inside `bounds`.
-    pub fn compute_active_layout(&self, bounds: Rect, chrome: LayoutChrome) -> Option<ComputedLayout> {
+    pub fn compute_active_layout(
+        &self,
+        bounds: Rect,
+        chrome: LayoutChrome,
+    ) -> Option<ComputedLayout> {
         let tab = self.active_tab()?;
         Some(compute_layout_with_stacks(
             &tab.root,
@@ -1696,11 +1669,7 @@ impl WorkspaceSession {
         None
     }
 
-    fn leave_tab(
-        &mut self,
-        leaving_tab_id: &str,
-        cx: &mut Context<WorkspaceWork, WorkspaceFact>,
-    ) {
+    fn leave_tab(&mut self, leaving_tab_id: &str, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
         let mut to_pause = Vec::new();
         if let Some(tab) = self.tabs.get_mut(leaving_tab_id) {
             tab.root.for_each_pane_mut(&mut |pane| {
@@ -1718,11 +1687,7 @@ impl WorkspaceSession {
         }
     }
 
-    fn enter_tab(
-        &mut self,
-        entering_tab_id: &str,
-        cx: &mut Context<WorkspaceWork, WorkspaceFact>,
-    ) {
+    fn enter_tab(&mut self, entering_tab_id: &str, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
         let mut to_resume = Vec::new();
         let mut first_pane = None;
         if let Some(tab) = self.tabs.get_mut(entering_tab_id) {
@@ -2169,7 +2134,8 @@ impl Feature for WorkspaceSession {
                                     m.position_ms = 0;
                                 }
                             }
-                            self.restored_pending_positions.remove(&target_media_pane_id);
+                            self.restored_pending_positions
+                                .remove(&target_media_pane_id);
                             if stop_audio_for_image {
                                 cx.run(WorkspaceWork::StopAudioTrack {
                                     pane_id: target_media_pane_id.clone(),
@@ -2201,9 +2167,11 @@ impl Feature for WorkspaceSession {
                     // Case A (independent tab) OR split tab whose player is pinned ->
                     // spawn ONE new Unpinned split tab copying view context into a new ViewSessionId!
                     let (origin_tab_id, origin_view_id, origin_title) = match &source_tab.kind {
-                        TabKind::Independent { view_id } => {
-                            (source_tab.tab_id.clone(), view_id.clone(), source_tab.title.clone())
-                        }
+                        TabKind::Independent { view_id } => (
+                            source_tab.tab_id.clone(),
+                            view_id.clone(),
+                            source_tab.title.clone(),
+                        ),
                         TabKind::Split {
                             source_tab_id,
                             source_view_id,
@@ -2311,7 +2279,8 @@ impl Feature for WorkspaceSession {
                     let effective_position_ms = if let Some(restored_pos) = guard_pos {
                         if *position_ms == 0 && !*is_playing {
                             restored_pos
-                        } else if *is_playing || (*position_ms > 0 && *position_ms != restored_pos) {
+                        } else if *is_playing || (*position_ms > 0 && *position_ms != restored_pos)
+                        {
                             self.restored_pending_positions.remove(pane_id);
                             *position_ms
                         } else {
@@ -2395,46 +2364,16 @@ impl Feature for WorkspaceSession {
                     let mut should_persist = false;
                     let mut became_playing = false;
                     let mut kind_changed = false;
-                    let effective_position_ms =
-                        if let Some((restored_file_id, restored_pos)) =
-                            self.restored_pending_positions.get(pane_id).cloned()
-                        {
-                            let same_binding = binding
-                                .as_ref()
-                                .is_none_or(|next| next.file_id == restored_file_id);
-                            if !same_binding {
-                                self.restored_pending_positions.remove(pane_id);
-                                if *restore_pending
-                                    && *position_ms > 0
-                                    && let Some(next_binding) = binding
-                                {
-                                    self.restored_pending_positions.insert(
-                                        pane_id.clone(),
-                                        (next_binding.file_id.clone(), *position_ms),
-                                    );
-                                }
-                                *position_ms
-                            } else if *position_is_explicit {
-                                self.restored_pending_positions.remove(pane_id);
-                                *position_ms
-                            } else if *position_ms == 0 && !*is_playing {
-                                // Protect restored pause position against transient `0` while restore
-                                // is still pending (B05).
-                                restored_pos
-                            } else if *restore_pending {
-                                // Syncing the restored snapshot itself MUST NOT disarm protection!
-                                let kept = (*position_ms).max(restored_pos);
-                                self.restored_pending_positions
-                                    .insert(pane_id.clone(), (restored_file_id, kept));
-                                kept
-                            } else {
-                                self.restored_pending_positions.remove(pane_id);
-                                *position_ms
-                            }
-                        } else {
+                    let effective_position_ms = if let Some((restored_file_id, restored_pos)) =
+                        self.restored_pending_positions.get(pane_id).cloned()
+                    {
+                        let same_binding = binding
+                            .as_ref()
+                            .is_none_or(|next| next.file_id == restored_file_id);
+                        if !same_binding {
+                            self.restored_pending_positions.remove(pane_id);
                             if *restore_pending
                                 && *position_ms > 0
-                                && !*position_is_explicit
                                 && let Some(next_binding) = binding
                             {
                                 self.restored_pending_positions.insert(
@@ -2443,7 +2382,36 @@ impl Feature for WorkspaceSession {
                                 );
                             }
                             *position_ms
-                        };
+                        } else if *position_is_explicit {
+                            self.restored_pending_positions.remove(pane_id);
+                            *position_ms
+                        } else if *position_ms == 0 && !*is_playing {
+                            // Protect restored pause position against transient `0` while restore
+                            // is still pending (B05).
+                            restored_pos
+                        } else if *restore_pending {
+                            // Syncing the restored snapshot itself MUST NOT disarm protection!
+                            let kept = (*position_ms).max(restored_pos);
+                            self.restored_pending_positions
+                                .insert(pane_id.clone(), (restored_file_id, kept));
+                            kept
+                        } else {
+                            self.restored_pending_positions.remove(pane_id);
+                            *position_ms
+                        }
+                    } else {
+                        if *restore_pending
+                            && *position_ms > 0
+                            && !*position_is_explicit
+                            && let Some(next_binding) = binding
+                        {
+                            self.restored_pending_positions.insert(
+                                pane_id.clone(),
+                                (next_binding.file_id.clone(), *position_ms),
+                            );
+                        }
+                        *position_ms
+                    };
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
                         let is_split = matches!(tab.kind, TabKind::Split { .. });
                         let mut new_tab_title = None;
@@ -2653,12 +2621,8 @@ impl Feature for WorkspaceSession {
                         let (Some(moving_pane), Some(rem_root)) = (removed, remaining) else {
                             return;
                         };
-                        let (new_root, _) = rem_root.split_at_edge(
-                            target_pane_id,
-                            moving_pane,
-                            *edge,
-                            split_id,
-                        );
+                        let (new_root, _) =
+                            rem_root.split_at_edge(target_pane_id, moving_pane, *edge, split_id);
                         tab.root = new_root;
                         let mut preserved = Vec::new();
                         tab.root.collect_pane_ids(&mut preserved);
@@ -2806,9 +2770,9 @@ impl Feature for WorkspaceSession {
                                 }
                             }
                             TabKind::Independent { .. } => {
-                                let fallback = self
-                                    .first_available_tab_id()
-                                    .unwrap_or_else(|| self.reopen_independent_tab(TAB_RECENT_IMPORTS));
+                                let fallback = self.first_available_tab_id().unwrap_or_else(|| {
+                                    self.reopen_independent_tab(TAB_RECENT_IMPORTS)
+                                });
                                 self.enter_tab(&fallback, cx);
                                 fallback
                             }

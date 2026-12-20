@@ -12,12 +12,7 @@
 
 use super::{IsolatedEnv, WAIT, is_pid_alive, space, uuid};
 use serde_json::json;
-use std::{
-    collections::BTreeSet,
-    path::PathBuf,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Instant};
 use trove_host::nas_rollout::{Command as RolloutCmd, Output as RolloutOutput};
 use trove_management::rpc;
 use weft_core::{
@@ -149,7 +144,8 @@ pub async fn run() {
     // 2) Fill global SharedCapacityLedger to 64/64 and verify new reservation/update is
     //    strictly refused with `Capacity` while the active host continues serving cleanly!
     let base_snap = ledger.snapshot().unwrap();
-    let base_used = base_snap.resident + base_snap.starting + base_snap.exiting + base_snap.reserved;
+    let base_used =
+        base_snap.resident + base_snap.starting + base_snap.exiting + base_snap.reserved;
     let to_fill = SHARED_CAPACITY_LIMIT - base_used;
     let mut guards = Vec::with_capacity(to_fill);
     for idx in 0..to_fill {

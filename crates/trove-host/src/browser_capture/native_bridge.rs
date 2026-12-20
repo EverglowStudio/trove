@@ -803,8 +803,10 @@ impl BridgeRuntime {
                 target_node_id,
                 provider,
                 operation,
-            } => Box::pin(self.handle_external_operation(&target_node_id, &provider, operation))
-                .await,
+            } => {
+                Box::pin(self.handle_external_operation(&target_node_id, &provider, operation))
+                    .await
+            }
             _ => BridgeResult::Error {
                 code: BridgeErrorCode::InvalidRequest,
                 block_reason: None,

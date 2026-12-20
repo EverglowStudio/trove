@@ -290,11 +290,7 @@ impl SimilarProjectionState {
     }
 }
 
-fn remove_reverse_link(
-    map: &mut BTreeMap<String, BTreeSet<String>>,
-    key: &str,
-    cluster_id: &str,
-) {
+fn remove_reverse_link(map: &mut BTreeMap<String, BTreeSet<String>>, key: &str, cluster_id: &str) {
     if let Some(set) = map.get_mut(key) {
         set.remove(cluster_id);
         if set.is_empty() {
@@ -364,7 +360,9 @@ fn parse_raw_cluster(cluster_id: String, props: &ItemProperties) -> Option<RawCl
         .and_then(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("G{cluster_num:05}"));
-    let algo_version = props.get(SIM_ALGO_VERSION).and_then(value_as_version_string);
+    let algo_version = props
+        .get(SIM_ALGO_VERSION)
+        .and_then(value_as_version_string);
     let media_kind = props
         .get(SIM_MEDIA_KIND)
         .and_then(Value::as_str)
@@ -1304,7 +1302,11 @@ pub(crate) async fn hydrate_similar_page(
                 .properties
                 .get(MEDIA_ROLE)
                 .and_then(Value::as_str)
-                .or_else(|| a_props.and_then(|p| p.get(MEDIA_ROLE)).and_then(Value::as_str))
+                .or_else(|| {
+                    a_props
+                        .and_then(|p| p.get(MEDIA_ROLE))
+                        .and_then(Value::as_str)
+                })
                 .map(str::to_owned);
 
             for work_row in work_rows {
@@ -1370,7 +1372,8 @@ pub(crate) async fn hydrate_similar_page(
                 "library version changed during similar page hydration",
             ));
         };
-        let Some(edge_row) = page_edges.get(&(cluster_id.clone(), file_id.clone(), edge_id.clone()))
+        let Some(edge_row) =
+            page_edges.get(&(cluster_id.clone(), file_id.clone(), edge_id.clone()))
         else {
             return Err(ConnectError::aborted(
                 "library version changed during similar page hydration",
@@ -1486,10 +1489,7 @@ pub(crate) async fn hydrate_similar_page(
 // ============================================================================
 
 fn resolve_group_tz(query: &AppViewQuery) -> Result<jiff::tz::TimeZone, ConnectError> {
-    let tz_name = query
-        .group_tz
-        .as_deref()
-        .unwrap_or(date_layout::GROUP_TZ);
+    let tz_name = query.group_tz.as_deref().unwrap_or(date_layout::GROUP_TZ);
     jiff::tz::TimeZoneDatabase::bundled()
         .get(tz_name)
         .map_err(|_| ConnectError::invalid_argument(format!("invalid group timezone `{tz_name}`")))
@@ -1761,10 +1761,7 @@ fn push_similar_field_sort_keys(
             direction,
             Some(eval.member.effective_resolution),
         )),
-        "bitrateBps" => out.push(CursorSortKey::int(
-            direction,
-            Some(eval.member.bitrate_bps),
-        )),
+        "bitrateBps" => out.push(CursorSortKey::int(direction, Some(eval.member.bitrate_bps))),
         "fileSize" => out.push(CursorSortKey::int(
             direction,
             i64::try_from(eval.member.file_size).ok(),

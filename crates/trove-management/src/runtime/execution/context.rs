@@ -272,7 +272,9 @@ impl Preparation {
 
     /// Detach the active route permit for rolling handoff without revoking or
     /// terminating its proxy engine, and drain provider-call hold writes cleanly.
-    pub(crate) async fn detach_for_handoff(&self) -> (Result<Option<DetachedRouteLease>>, Result<()>) {
+    pub(crate) async fn detach_for_handoff(
+        &self,
+    ) -> (Result<Option<DetachedRouteLease>>, Result<()>) {
         let permit = self.state.lock().expect("job context").permit.take();
         let detached = match permit {
             Some(permit) => permit

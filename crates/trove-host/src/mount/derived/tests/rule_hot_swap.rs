@@ -1581,9 +1581,14 @@ async fn exercise_incompatible_legacy_plan_and_current_view_rebuild() {
         "legacy raw ViewPlan must never defer startup rule switch"
     );
 
-    let new_encoded_v1 =
-        mount_plan_for_view(&native_plan_v1, &native_plan_v1.root, &native_view_id, &[], &[])
-            .unwrap();
+    let new_encoded_v1 = mount_plan_for_view(
+        &native_plan_v1,
+        &native_plan_v1.root,
+        &native_view_id,
+        &[],
+        &[],
+    )
+    .unwrap();
     let mut options = config.options();
     options.derived_namespace = Some(namespace.clone());
     let mount = host.files().initialize_mount(options).await.unwrap();
@@ -1818,12 +1823,9 @@ async fn app_level_edits_and_save_as_never_trigger_mount_rebuild_and_enforce_pub
         name: "date-type".into(),
         plan: mount_plan_for_view(&plan_v1, &plan_v1.root, &mount_id_item, &[], &[]).unwrap(),
     };
-    let _ = generation::install_generation(
-        &catalog,
-        mount.prepare_derived(req).await.unwrap(),
-        None,
-    )
-    .await;
+    let _ =
+        generation::install_generation(&catalog, mount.prepare_derived(req).await.unwrap(), None)
+            .await;
 
     // Edit app-level `name`, `presentation` (layout/columns/inspector), `actions`, and
     // app `query` (including a random seed) on the published `trove:view`.
@@ -1836,15 +1838,17 @@ async fn app_level_edits_and_save_as_never_trigger_mount_rebuild_and_enforce_pub
     )];
     edited.spec.presentation.inspector = vec!["dir.path".into()];
     edited.spec.actions.clear();
-    edited
-        .spec
-        .query
-        .orders
-        .push(ScopedOrder::random(Vec::<String>::new(), "seed-never-rebuilds-mount"));
+    edited.spec.query.orders.push(ScopedOrder::random(
+        Vec::<String>::new(),
+        "seed-never-rebuilds-mount",
+    ));
     views.replace(id(), None, edited.clone()).await.unwrap();
 
     let reloaded = views.get(mount_id_item).await.unwrap();
-    assert_eq!(reloaded.mount_plan_digest().unwrap().unwrap(), initial_digest);
+    assert_eq!(
+        reloaded.mount_plan_digest().unwrap().unwrap(),
+        initial_digest
+    );
 
     // Rule reconciliation must see ZERO mount change (`Keep` / `0` switches).
     let current = catalog
@@ -1895,7 +1899,13 @@ async fn exercise_withdraw_and_subroot_rebind() {
     views.initialize().await.unwrap();
 
     for (provider, creator, work, filename, rating) in [
-        ("alpha", "Creator Alpha", "Alpha Video", "alpha.mp4", Some(90)),
+        (
+            "alpha",
+            "Creator Alpha",
+            "Alpha Video",
+            "alpha.mp4",
+            Some(90),
+        ),
         ("beta", "Creator Beta", "Beta Video", "beta.mp4", None),
     ] {
         let input = tmp.path().join(filename);
@@ -2085,9 +2095,27 @@ async fn exercise_withdraw_and_subroot_rebind() {
         .unwrap();
 
     for (boundary_id, name, view_item_id, plan, root) in [
-        (&date_boundary, "date-type", &date_view_id, &date_plan, &date_root),
-        (&native_boundary, "native", &native_view_id, &native_plan, &native_root),
-        (&rated_boundary, "rated", &rated_view_id, &rated_plan, &rated_root),
+        (
+            &date_boundary,
+            "date-type",
+            &date_view_id,
+            &date_plan,
+            &date_root,
+        ),
+        (
+            &native_boundary,
+            "native",
+            &native_view_id,
+            &native_plan,
+            &native_root,
+        ),
+        (
+            &rated_boundary,
+            "rated",
+            &rated_view_id,
+            &rated_plan,
+            &rated_root,
+        ),
     ] {
         let req = DerivedMount {
             boundary_id: boundary_id.clone(),
@@ -2152,7 +2180,10 @@ async fn exercise_withdraw_and_subroot_rebind() {
     )
     .await
     .unwrap();
-    assert_eq!(reconciled, 2, "disabled date-type and unpublished rated must both withdraw");
+    assert_eq!(
+        reconciled, 2,
+        "disabled date-type and unpublished rated must both withdraw"
+    );
     assert!(
         catalog
             .current_derived_generation(mount_id, &date_boundary)
@@ -2217,8 +2248,7 @@ async fn exercise_withdraw_and_subroot_rebind() {
         panic!("subroot-only edit must trigger RuleSwitchDecision::RebindRoot");
     };
     assert_ne!(
-        alpha_rebind.desired.plan.root,
-        native_before_subroot.binding.plan.root,
+        alpha_rebind.desired.plan.root, native_before_subroot.binding.plan.root,
         "rebound plan root must advance to the Alpha subroot key"
     );
     assert_ne!(
@@ -2246,7 +2276,10 @@ async fn exercise_withdraw_and_subroot_rebind() {
 
     let alpha_root_entry = generation::install_generation(
         &catalog,
-        mount.prepare_derived(alpha_rebind.desired.clone()).await.unwrap(),
+        mount
+            .prepare_derived(alpha_rebind.desired.clone())
+            .await
+            .unwrap(),
         None,
     )
     .await;

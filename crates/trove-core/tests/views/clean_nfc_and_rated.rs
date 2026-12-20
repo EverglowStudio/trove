@@ -882,13 +882,7 @@ async fn verify_rated_view_replace_preserves_root_key(library: &Library) {
             None,
             ViewRecord {
                 item_id: item_id.clone(),
-                spec: ViewSpec::for_mount(
-                    "rated",
-                    hybrid_def,
-                    hybrid_matching,
-                    Vec::new(),
-                    true,
-                ),
+                spec: ViewSpec::for_mount("rated", hybrid_def, hybrid_matching, Vec::new(), true),
                 enabled: true,
             },
         )

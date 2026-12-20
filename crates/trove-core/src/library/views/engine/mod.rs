@@ -588,9 +588,7 @@ fn scope_touched_by_change(scope: &ItemQueryScope, summary: &ItemChangeSummary) 
                 || summary.touched_item_ids.contains(parent)
                 || summary.edge_endpoint_ids.contains(parent)
         }
-        ItemQueryScope::Reachable {
-            root, relation, ..
-        } => {
+        ItemQueryScope::Reachable { root, relation, .. } => {
             summary.relations.contains(relation)
                 || summary.lifecycle_membership
                 || summary.touched_item_ids.contains(root)
@@ -624,9 +622,7 @@ impl<'a> AppViewEngine<'a> {
                 DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS,
             )
         });
-        let projections = library
-            .client
-            .session_state(SharedViewProjectionCache::new);
+        let projections = library.client.session_state(SharedViewProjectionCache::new);
         Self {
             library,
             cache,
@@ -698,8 +694,7 @@ impl<'a> AppViewEngine<'a> {
 
         let structural_query_digest = spec.query.query_digest(&spec.source)?;
         let scope_digest = cursor::scope_binding_digest(&space, &canonical_scope)?;
-        let query_digest =
-            cursor::cursor_binding_digest(&structural_query_digest, &scope_digest);
+        let query_digest = cursor::cursor_binding_digest(&structural_query_digest, &scope_digest);
         let seed_digest = spec.query.seed_digest()?;
         let applied_key = canonical_applied_version_key(&state.applied_version);
 
@@ -1023,11 +1018,7 @@ impl<'a> AppViewEngine<'a> {
         }
 
         let probe = {
-            let mut inner = self
-                .projections
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.projections.0.lock().unwrap_or_else(|e| e.into_inner());
             inner.clock = inner.clock.wrapping_add(1);
             let tick = inner.clock;
 
@@ -1103,7 +1094,8 @@ impl<'a> AppViewEngine<'a> {
                     read_version,
                 )
                 .await?;
-                let snapped = self.apply_work_layer_backfill(&key, read_version, applied_key, backfill);
+                let snapped =
+                    self.apply_work_layer_backfill(&key, read_version, applied_key, backfill);
                 if let Some(facts) = snapped {
                     self.projections.record_reuse();
                     return works::index_works_from_facts(&facts, query);
@@ -1134,11 +1126,8 @@ impl<'a> AppViewEngine<'a> {
                     // commit a stale-layer delta over a concurrently backfilled projection.
                     for _attempt in 0..5 {
                         let lookup = {
-                            let inner = self
-                                .projections
-                                .0
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let inner =
+                                self.projections.0.lock().unwrap_or_else(|e| e.into_inner());
                             inner.work_projections.get(&key).and_then(|proj| {
                                 if proj.read_version != base_version
                                     || proj.applied_version != base_applied_version
@@ -1268,11 +1257,7 @@ impl<'a> AppViewEngine<'a> {
         applied_key: &[(u64, u32)],
         needed_layers: works::WorkProjectionLayers,
     ) -> PostWorkDelta {
-        let mut inner = self
-            .projections
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.projections.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(proj) = inner.work_projections.get_mut(key) else {
             return PostWorkDelta::Fallthrough;
         };
@@ -1321,11 +1306,7 @@ impl<'a> AppViewEngine<'a> {
         applied_key: &[(u64, u32)],
         mut backfill: works::WorkLayerBackfill,
     ) -> Option<Vec<Arc<works::ProjectedWorkFact>>> {
-        let mut inner = self
-            .projections
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.projections.0.lock().unwrap_or_else(|e| e.into_inner());
         let proj = inner.work_projections.get_mut(key)?;
         if proj.read_version != *read_version || proj.applied_version.as_slice() != applied_key {
             return None;
@@ -1395,11 +1376,7 @@ impl<'a> AppViewEngine<'a> {
         }
 
         let probe = {
-            let mut inner = self
-                .projections
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.projections.0.lock().unwrap_or_else(|e| e.into_inner());
             inner.clock = inner.clock.wrapping_add(1);
             let tick = inner.clock;
             if let Some(proj) = inner.similar_projections.get_mut(&key) {
@@ -1441,11 +1418,7 @@ impl<'a> AppViewEngine<'a> {
                     all_changed.extend(summary.edge_endpoint_ids.iter().cloned());
 
                     let affected_from_maps = {
-                        let inner = self
-                            .projections
-                            .0
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let inner = self.projections.0.lock().unwrap_or_else(|e| e.into_inner());
                         inner.similar_projections.get(&key).and_then(|proj| {
                             if proj.read_version != base_version {
                                 return None;
@@ -1476,11 +1449,8 @@ impl<'a> AppViewEngine<'a> {
                         }
 
                         let maybe_clusters = {
-                            let mut inner = self
-                                .projections
-                                .0
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let mut inner =
+                                self.projections.0.lock().unwrap_or_else(|e| e.into_inner());
                             let mut out = None;
                             if let Some(proj) = inner.similar_projections.get_mut(&key) {
                                 if proj.read_version == base_version {
@@ -1630,10 +1600,8 @@ fn select_page_window(
         for (lvl, seg) in segs.iter().enumerate() {
             let matches_active = active_path.len() > lvl && active_path[lvl] == seg.group_key;
             if !matches_active {
-                let prefix: Vec<String> = segs[..=lvl]
-                    .iter()
-                    .map(|s| s.group_key.clone())
-                    .collect();
+                let prefix: Vec<String> =
+                    segs[..=lvl].iter().map(|s| s.group_key.clone()).collect();
                 let continued_from_previous = row_idx == 0
                     && prev_row_path
                         .as_ref()

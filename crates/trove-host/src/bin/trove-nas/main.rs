@@ -675,7 +675,9 @@ async fn execute(args: Args) -> Result<()> {
     } = args.command
     {
         if !spec_stdin {
-            return Err(Error::Invalid("--spec-stdin is required for transfer-worker"));
+            return Err(Error::Invalid(
+                "--spec-stdin is required for transfer-worker",
+            ));
         }
         let spec = tokio::task::spawn_blocking(move || TransferSpec::read_from_stdin(&transfer_id))
             .await?
@@ -684,9 +686,11 @@ async fn execute(args: Args) -> Result<()> {
                     e.to_string(),
                 )))
             })?;
-        TransferWorker::run(spec)
-            .await
-            .map_err(|e| Error::Connect(Arc::new(connectrpc::ConnectError::unavailable(e.to_string()))))?;
+        TransferWorker::run(spec).await.map_err(|e| {
+            Error::Connect(Arc::new(connectrpc::ConnectError::unavailable(
+                e.to_string(),
+            )))
+        })?;
         return Ok(());
     }
 
@@ -1339,8 +1343,7 @@ fn rolling_subcommands_parse_all_compose_and_deploy_flags() {
         } if transfer_id == "xfer-t2"
     ));
     assert!(
-        Args::try_parse_from(["trove-nas", "transfer-worker", "--transfer-id", "xfer-t3"])
-            .is_err()
+        Args::try_parse_from(["trove-nas", "transfer-worker", "--transfer-id", "xfer-t3"]).is_err()
     );
     assert!(
         Args::try_parse_from([
@@ -1770,7 +1773,9 @@ fn ingress_health_listen_and_supervisor_resume_cli_and_committed_socket_resoluti
     assert!(parse_rollout(&["ingress-hold", "--max-ms", "180001"]).is_err());
 
     assert!(matches!(
-        parse_rollout(&["worker-supervisor-resume"]).unwrap().command,
+        parse_rollout(&["worker-supervisor-resume"])
+            .unwrap()
+            .command,
         Command::Rollout {
             command: RC::WorkerSupervisorResume {
                 supervisor_socket: None
@@ -1819,11 +1824,7 @@ fn ingress_health_listen_and_supervisor_resume_cli_and_committed_socket_resoluti
 
     // Without committed-slot.json: falls back to CLI then env.
     assert_eq!(
-        resolve_run_worker_supervisor_socket(
-            &slots_dir,
-            None,
-            Some(&stale_env.to_string_lossy()),
-        ),
+        resolve_run_worker_supervisor_socket(&slots_dir, None, Some(&stale_env.to_string_lossy()),),
         Some(stale_env.clone())
     );
 
@@ -1910,14 +1911,15 @@ async fn ingress_coexists_with_distinct_health_ports_across_two_consecutive_hand
         stream.read_to_end(&mut buf).await.unwrap();
         let text = String::from_utf8(buf).unwrap();
         let first_line = text.lines().next().unwrap();
-        first_line.split_whitespace().nth(1).unwrap().parse().unwrap()
+        first_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
     }
 
-    async fn tls_file_get(
-        addr: SocketAddr,
-        cert_pem: &[u8],
-        path: &str,
-    ) -> (StatusCode, String) {
+    async fn tls_file_get(addr: SocketAddr, cert_pem: &[u8], path: &str) -> (StatusCode, String) {
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(cert_pem) {
             roots.add(cert.unwrap()).unwrap();
@@ -2175,7 +2177,9 @@ async fn ingress_coexists_with_distinct_health_ports_across_two_consecutive_hand
     assert_eq!(probe_healthz(h2_addr).await, 200);
 
     // First SCM_RIGHTS handoff: ingress-1 -> ingress-next.
-    let mut ctrl1 = IngressClient::connect(&bound1.control_socket).await.unwrap();
+    let mut ctrl1 = IngressClient::connect(&bound1.control_socket)
+        .await
+        .unwrap();
     let ho1 = ctrl1.handoff_fds(None).await.unwrap();
     assert!(ho1.handed_off && ho1.fd_transferred);
     drop(ctrl1);

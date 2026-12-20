@@ -654,8 +654,7 @@ pub fn is_stage_lock_free(lock_path: &Path) -> bool {
 /// `SupervisorRouteEngineLauncher` when the engine is managed by a supervisor.
 pub async fn cleanup_detached_route(lease: &DetachedRouteLease) {
     if let Some(remote) = lease.remote_engine.as_ref() {
-        let launcher =
-            SupervisorRouteEngineLauncher::for_socket(remote.supervisor_socket.clone());
+        let launcher = SupervisorRouteEngineLauncher::for_socket(remote.supervisor_socket.clone());
         lease.cleanup_with_launcher(Some(&launcher)).await;
     } else {
         lease.cleanup().await;
@@ -1069,7 +1068,9 @@ impl TransferWorker {
             .id()
             .ok_or_else(|| TransferError::Invalid("spawned transfer worker has no PID".into()))?;
         let stdin = child.stdin.take().ok_or_else(|| {
-            TransferError::Io(io::Error::other("spawned transfer worker missing stdin pipe"))
+            TransferError::Io(io::Error::other(
+                "spawned transfer worker missing stdin pipe",
+            ))
         })?;
         if let Err(error) = TransferSpec::write_to_stdin(stdin, spec).await {
             let _ = child.start_kill();
@@ -1218,10 +1219,7 @@ impl TransferWorker {
             terminating: false,
             extra_detached_routes: Vec::new(),
         }));
-        shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .persist()?;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).persist()?;
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCommand>(16);
         let server_stop = CancellationToken::new();
@@ -1999,7 +1997,9 @@ impl DetachedStageFileWriter {
             .map_err(ingest_error_to_transfer)
         })
         .await
-        .map_err(|error| TransferError::Io(io::Error::other(format!("stage open join: {error}"))))??;
+        .map_err(|error| {
+            TransferError::Io(io::Error::other(format!("stage open join: {error}")))
+        })??;
 
         let initial_written = writer.written();
         let flushed_bytes = Arc::new(AtomicU64::new(initial_written));
@@ -2012,7 +2012,9 @@ impl DetachedStageFileWriter {
                 while let Some(cmd) = rx.blocking_recv() {
                     match cmd {
                         WriterCommand::Data(data) => {
-                            writer.write_chunk(&data).map_err(ingest_error_to_transfer)?;
+                            writer
+                                .write_chunk(&data)
+                                .map_err(ingest_error_to_transfer)?;
                             flushed_ref.store(writer.written(), Ordering::Release);
                         }
                         WriterCommand::Sync => {
@@ -2068,12 +2070,9 @@ impl DetachedStageFileWriter {
             .await
             .map_err(|_| TransferError::Io(io::Error::other("stage writer stopped")))?;
         drop(self.tx);
-        let completed = self
-            .join
-            .await
-            .map_err(|error| {
-                TransferError::Io(io::Error::other(format!("stage writer join: {error}")))
-            })??;
+        let completed = self.join.await.map_err(|error| {
+            TransferError::Io(io::Error::other(format!("stage writer join: {error}")))
+        })??;
         completed.ok_or_else(|| {
             TransferError::Integrity("stage writer stopped before finalizing".into())
         })
@@ -2093,7 +2092,9 @@ fn ingest_error_to_transfer(error: weft_ingest::Error) -> TransferError {
         }
         weft_ingest::Error::Capacity => TransferError::Capacity,
         weft_ingest::Error::Invalid(msg) => TransferError::Invalid(msg.into()),
-        weft_ingest::Error::Io(err) => TransferError::Io(io::Error::new(err.kind(), err.to_string())),
+        weft_ingest::Error::Io(err) => {
+            TransferError::Io(io::Error::new(err.kind(), err.to_string()))
+        }
         other => TransferError::Io(io::Error::other(other.to_string())),
     }
 }
@@ -2104,10 +2105,7 @@ fn plugin_error_to_transfer(error: weft_plugin_host::Error) -> TransferError {
         | weft_plugin_host::Error::RemoteTimeout(rpc)
         | weft_plugin_host::Error::Protocol(rpc) => TransferError::PluginRpc {
             code: rpc.code.as_str().to_owned(),
-            message: rpc
-                .message
-                .clone()
-                .unwrap_or_else(|| rpc.to_string()),
+            message: rpc.message.clone().unwrap_or_else(|| rpc.to_string()),
             retry_after: extract_all_retry_after(rpc),
             details: rpc.details.iter().map(|d| d.type_url.clone()).collect(),
         },
@@ -2181,8 +2179,10 @@ async fn execute_plugin_transfer(
         }
     };
 
-    let policy_bridge =
-        PolicyBridgeClient::new(spec.policy_bridge_socket.clone(), spec.policy_slots_dir.clone());
+    let policy_bridge = PolicyBridgeClient::new(
+        spec.policy_bridge_socket.clone(),
+        spec.policy_slots_dir.clone(),
+    );
     let branch_id = spec
         .branch_id
         .clone()
@@ -2514,7 +2514,10 @@ async fn stream_read_to_stage(
         }
     };
 
-    let cleanup_res = stream.cancel_and_wait().await.map_err(plugin_error_to_transfer);
+    let cleanup_res = stream
+        .cancel_and_wait()
+        .await
+        .map_err(plugin_error_to_transfer);
 
     if let Err(err) = stream_res {
         writer.sync_and_stop().await;
@@ -3109,8 +3112,20 @@ mod tests {
         store.advance_writer_epoch(Some(1), 2, "host-b").unwrap();
 
         let mut stale_host_a = TransferClient::connect(&sock_path).await.unwrap();
-        assert!(stale_host_a.attach("host-a", 1).await.unwrap_err().is_fenced());
-        assert!(stale_host_a.attach("rogue", 99).await.unwrap_err().is_fenced());
+        assert!(
+            stale_host_a
+                .attach("host-a", 1)
+                .await
+                .unwrap_err()
+                .is_fenced()
+        );
+        assert!(
+            stale_host_a
+                .attach("rogue", 99)
+                .await
+                .unwrap_err()
+                .is_fenced()
+        );
         assert!(stale_host_a.ack_published(1).await.unwrap_err().is_fenced());
         assert!(stale_host_a.cancel(1).await.unwrap_err().is_fenced());
         drop(stale_host_a);
@@ -3685,8 +3700,14 @@ mod tests {
         // Critical invariant: `.part` and `.chunks` MUST be preserved on disk,
         // and the failed manifest MUST preserve full RPC metadata including ALL Retry-After values
         // without persisting claim tokens.
-        assert!(stage_path.is_file(), ".part must be preserved on transient error");
-        assert!(chunks_path.is_file(), ".chunks must be preserved on transient error");
+        assert!(
+            stage_path.is_file(),
+            ".part must be preserved on transient error"
+        );
+        assert!(
+            chunks_path.is_file(),
+            ".chunks must be preserved on transient error"
+        );
         let failed_manifest: TransferState =
             serde_json::from_slice(&fs::read(&manifest_1).unwrap()).unwrap();
         assert_eq!(failed_manifest.state, TransferPhase::Failed);
@@ -3760,7 +3781,10 @@ mod tests {
             let reqs = observed.lock().unwrap();
             assert_eq!(reqs.len(), 2);
             assert_eq!(reqs[0], (0, Some(total_size as u64)));
-            assert_eq!(reqs[1], (resume_offset, Some(total_size as u64 - resume_offset)));
+            assert_eq!(
+                reqs[1],
+                (resume_offset, Some(total_size as u64 - resume_offset))
+            );
         }
 
         client.ack_published(1).await.unwrap();
@@ -3982,8 +4006,14 @@ mod tests {
                 .await
                 .expect("detached route engine must exit on ack_published")
                 .unwrap();
-            assert!(!route_dir.exists(), "route_dir must be removed on ack_published");
-            assert!(!extra_dir.exists(), "extra_dir must be removed on ack_published");
+            assert!(
+                !route_dir.exists(),
+                "route_dir must be removed on ack_published"
+            );
+            assert!(
+                !extra_dir.exists(),
+                "extra_dir must be removed on ack_published"
+            );
 
             plugin_stop.cancel();
             plugin_task.await.unwrap().unwrap();

@@ -409,10 +409,7 @@ impl Management {
             tokio::sync::mpsc::UnboundedSender<(i64, bool)>,
         >,
     ) {
-        let mut loops = self
-            .active_loops
-            .lock()
-            .expect("management active loops");
+        let mut loops = self.active_loops.lock().expect("management active loops");
         if loops.scheduler.is_some() || self.is_epoch_stopped() {
             return;
         }
@@ -2747,7 +2744,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn p1_7_epoch_cancel_aborts_settlement_projection_backoff_and_retains_timed_out_loop_handles()
-    {
+     {
         use trove_core::library::{ItemFile, ItemMutation, ItemRef};
         use weft_ingest::jobs::{DiscoveryPage, SourceTarget, publish_job_target};
 

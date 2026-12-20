@@ -61,9 +61,7 @@ use trove_core::library::{
         presets,
     },
 };
-use trove_host::{
-    Config, TroveHost, platform_router_for_workspace, sync_init::version_covers,
-};
+use trove_host::{Config, TroveHost, platform_router_for_workspace, sync_init::version_covers};
 use trove_management::{
     api::{ManagementServiceExt, *},
     progress_meter::{
@@ -276,7 +274,8 @@ impl PeerTlsServer {
         bind_addr: SocketAddr,
     ) -> Self {
         let owner = host.files().owner();
-        let rpc_router = platform_router_for_workspace(owner.clone(), workspace, Arc::new(|_| Ok(())));
+        let rpc_router =
+            platform_router_for_workspace(owner.clone(), workspace, Arc::new(|_| Ok(())));
         let rpc_router = PeerService::new(
             owner,
             PeerScope {
@@ -305,7 +304,8 @@ impl PeerTlsServer {
         bind_addr: SocketAddr,
     ) -> Self {
         let owner = host.files().owner();
-        let rpc_router = platform_router_for_workspace(owner.clone(), workspace, Arc::new(|_| Ok(())));
+        let rpc_router =
+            platform_router_for_workspace(owner.clone(), workspace, Arc::new(|_| Ok(())));
         let rpc_router = PeerService::new(
             owner,
             PeerScope {
@@ -602,14 +602,23 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
     let work_id = work_created.created_items["w"].clone();
 
     // Start Node B's HTTPS/TLS PeerServer and pair Node A -> Node B!
-    let server_b =
-        PeerTlsServer::start_peer_only(&node_b, SYNC_WORKSPACE, &tls, "127.0.0.1:0".parse().unwrap())
-            .await;
+    let server_b = PeerTlsServer::start_peer_only(
+        &node_b,
+        SYNC_WORKSPACE,
+        &tls,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await;
     let peer_addr = server_b.addr;
     node_a
         .files()
         .owner()
-        .item_pair(pair_request(SYNC_WORKSPACE, &server_b.url(), tls.trusted_pem(), true))
+        .item_pair(pair_request(
+            SYNC_WORKSPACE,
+            &server_b.url(),
+            tls.trusted_pem(),
+            true,
+        ))
         .await
         .unwrap();
 
@@ -731,7 +740,10 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
     .unwrap();
     let mut act_u = live_actions_a.updates();
     let mut conn_u = live_conn_a.updates();
-    live_conn_a.dispatch(ConnectionIntent::Connect).await.unwrap();
+    live_conn_a
+        .dispatch(ConnectionIntent::Connect)
+        .await
+        .unwrap();
     let _ = wait_ui_snapshot!(conn_u, |v: &trove_ui::connection::ConnectionSnapshot| {
         v.phase == ConnectionPhase::Connected
     });
@@ -739,7 +751,12 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
     node_a
         .files()
         .owner()
-        .item_pair(pair_request(SYNC_WORKSPACE, &server_b.url(), tls.trusted_pem(), false))
+        .item_pair(pair_request(
+            SYNC_WORKSPACE,
+            &server_b.url(),
+            tls.trusted_pem(),
+            false,
+        ))
         .await
         .unwrap();
     server_b.stop().await;
@@ -758,11 +775,14 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
         })
         .await
         .unwrap();
-    let act_snap = wait_ui_snapshot!(act_u, |v: &trove_ui::action_center::ActionCenterSnapshot| {
-        v.commands
-            .get(&offline_rate_cmd)
-            .is_some_and(|c| matches!(c.status, CommandStatus::Succeeded { .. }))
-    });
+    let act_snap = wait_ui_snapshot!(
+        act_u,
+        |v: &trove_ui::action_center::ActionCenterSnapshot| {
+            v.commands
+                .get(&offline_rate_cmd)
+                .is_some_and(|c| matches!(c.status, CommandStatus::Succeeded { .. }))
+        }
+    );
     let rate_receipt = match &act_snap.commands[&offline_rate_cmd].status {
         CommandStatus::Succeeded { receipt } => receipt.as_ref().clone(),
         _ => unreachable!(),
@@ -780,7 +800,11 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
     let offline_view_cmd = new_id();
     let offline_view_res = lib_a
         .view_store()
-        .replace(offline_view_cmd.clone(), Some(offline_ver), offline_view_rec)
+        .replace(
+            offline_view_cmd.clone(),
+            Some(offline_ver),
+            offline_view_rec,
+        )
         .await
         .unwrap();
     live_conn_a
@@ -819,12 +843,9 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
     let local_wm_offline = query_library_sync_watermark(&node_a_id, &lib_a_arc)
         .await
         .unwrap();
-    let self_snap_err = confirm_remote_watermark_snapshot(
-        &local_wm_offline,
-        &local_wm_offline,
-        &pending_snap,
-    )
-    .expect_err("confirm_remote_watermark_snapshot must reject self-confirmation");
+    let self_snap_err =
+        confirm_remote_watermark_snapshot(&local_wm_offline, &local_wm_offline, &pending_snap)
+            .expect_err("confirm_remote_watermark_snapshot must reject self-confirmation");
     assert_eq!(self_snap_err.code, UiErrorCode::FailedPrecondition);
 
     // While offline, unsynced Node B's watermark MUST NOT confirm Node A's pending edits!
@@ -894,8 +915,12 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
     // Fetch Node B's authoritative remote watermark OVER GENUINE HTTPS/TLS (not local self-confirm!)
     // and verify `confirm_remote_watermark_snapshot` + `LiveConnectionSession::poll_remote_watermarks`
     // promote BOTH offline commits from `PendingSync` -> `RemoteConfirmed`!
-    let remote_https_client_b =
-        Client::peer(&server_b_reconnected.url(), tls.trusted_pem(), LIBRARY_TOKEN).unwrap();
+    let remote_https_client_b = Client::peer(
+        &server_b_reconnected.url(),
+        tls.trusted_pem(),
+        LIBRARY_TOKEN,
+    )
+    .unwrap();
     let remote_https_lib_b = Library::new(remote_https_client_b.clone(), SYNC_WORKSPACE);
     let local_wm_after = query_library_sync_watermark(&node_a_id, &lib_a_arc)
         .await
@@ -904,13 +929,10 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
         .await
         .unwrap();
     let before_confirm_snap = live_conn_a.snapshot().unwrap().view;
-    let confirm_intent = confirm_remote_watermark_snapshot(
-        &local_wm_after,
-        &remote_wm_after,
-        &before_confirm_snap,
-    )
-    .unwrap()
-    .expect("converged HTTPS remote watermark must produce ConfirmRemoteWatermark intent");
+    let confirm_intent =
+        confirm_remote_watermark_snapshot(&local_wm_after, &remote_wm_after, &before_confirm_snap)
+            .unwrap()
+            .expect("converged HTTPS remote watermark must produce ConfirmRemoteWatermark intent");
     match confirm_intent {
         ConnectionIntent::ConfirmRemoteWatermark {
             commit_ids,
@@ -928,15 +950,16 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
         .unwrap();
     assert!(confirmed_ids.contains(&offline_rate_cmd));
     assert!(confirmed_ids.contains(&offline_view_cmd));
-    let confirmed_snap = wait_ui_snapshot!(conn_u, |v: &trove_ui::connection::ConnectionSnapshot| {
-        matches!(
-            v.sync_commits[&offline_rate_cmd].state,
-            SyncCommitState::RemoteConfirmed { .. }
-        ) && matches!(
-            v.sync_commits[&offline_view_cmd].state,
-            SyncCommitState::RemoteConfirmed { .. }
-        )
-    });
+    let confirmed_snap =
+        wait_ui_snapshot!(conn_u, |v: &trove_ui::connection::ConnectionSnapshot| {
+            matches!(
+                v.sync_commits[&offline_rate_cmd].state,
+                SyncCommitState::RemoteConfirmed { .. }
+            ) && matches!(
+                v.sync_commits[&offline_view_cmd].state,
+                SyncCommitState::RemoteConfirmed { .. }
+            )
+        });
     assert!(
         confirmed_snap
             .remote_confirmed_watermark
@@ -964,7 +987,10 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
         json!(100)
     );
     let b_reconnected_view = lib_b.view_store().get(mount_view_id.clone()).await.unwrap();
-    assert_eq!(b_reconnected_view.spec.presentation.layout, ViewLayout::Column);
+    assert_eq!(
+        b_reconnected_view.spec.presentation.layout,
+        ViewLayout::Column
+    );
     assert_eq!(
         b_reconnected_view.mount_plan_digest().unwrap().as_deref(),
         Some(initial_mount_digest.as_str())
@@ -975,7 +1001,10 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
     //      without silent overwrite, followed by clean rebase & convergence!
     // ------------------------------------------------------------------------
     let shared_base_ver = lib_a.state().await.unwrap().applied_version;
-    assert_eq!(shared_base_ver, lib_b.state().await.unwrap().applied_version);
+    assert_eq!(
+        shared_base_ver,
+        lib_b.state().await.unwrap().applied_version
+    );
 
     // Node A wins the race from `shared_base_ver`.
     let mut node_a_edit = lib_a.view_store().get(mount_view_id.clone()).await.unwrap();
@@ -998,7 +1027,10 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
         .await
         .unwrap_err();
     assert!(
-        matches!(occ_err.code, ErrorCode::Aborted | ErrorCode::FailedPrecondition),
+        matches!(
+            occ_err.code,
+            ErrorCode::Aborted | ErrorCode::FailedPrecondition
+        ),
         "stale ViewStore::replace must reject with Aborted/FailedPrecondition, got {occ_err:?}"
     );
     // Verify ZERO silent overwrite!
@@ -1261,7 +1293,11 @@ impl Plugin for SyntheticPlugin {
                     _ => return Err(ConnectError::unimplemented("unsupported inventory action")),
                 }
             }
-            _ => return Err(ConnectError::unimplemented("unsupported integration method")),
+            _ => {
+                return Err(ConnectError::unimplemented(
+                    "unsupported integration method",
+                ));
+            }
         };
 
         let resp_envelope = json!({
@@ -1776,7 +1812,14 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
     // ------------------------------------------------------------------------
     let mut alpha_jobs = Vec::new();
     for i in 0..3 {
-        let src = create_source(&host, &node_id, "ws-alpha", BASIC_PROVIDER, &format!("a-{i}")).await;
+        let src = create_source(
+            &host,
+            &node_id,
+            "ws-alpha",
+            BASIC_PROVIDER,
+            &format!("a-{i}"),
+        )
+        .await;
         let cmd = new_id();
         host.management()
             .submit(Submit {
@@ -1793,7 +1836,14 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
     }
     let mut beta_jobs = Vec::new();
     for i in 0..2 {
-        let src = create_source(&host, &node_id, "ws-beta", BASIC_PROVIDER, &format!("b-{i}")).await;
+        let src = create_source(
+            &host,
+            &node_id,
+            "ws-beta",
+            BASIC_PROVIDER,
+            &format!("b-{i}"),
+        )
+        .await;
         let cmd = new_id();
         host.management()
             .submit(Submit {
@@ -1837,7 +1887,12 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
 
         // Positive controls on `ws-alpha` over HTTPS/TLS succeed across all services:
         assert_eq!(
-            remote_alpha.get(alpha_work_id.clone()).await.unwrap().summary.title,
+            remote_alpha
+                .get(alpha_work_id.clone())
+                .await
+                .unwrap()
+                .summary
+                .title,
             "Alpha Nebula Isolation Work"
         );
         assert_eq!(
@@ -2115,10 +2170,16 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
 
     // Confirm Workspace B's state, version, and Work remain 100% unchanged after every cross-workspace attempt!
     let beta_state_after = direct_beta.state().await.unwrap();
-    assert_eq!(beta_state_after.applied_version, beta_state_before.applied_version);
+    assert_eq!(
+        beta_state_after.applied_version,
+        beta_state_before.applied_version
+    );
     assert_eq!(beta_state_after.change_head, beta_state_before.change_head);
     assert_eq!(beta_state_after.item_count, beta_state_before.item_count);
-    assert_eq!(direct_beta.get(beta_work_id).await.unwrap(), beta_work_before);
+    assert_eq!(
+        direct_beta.get(beta_work_id).await.unwrap(),
+        beta_work_before
+    );
 
     // ------------------------------------------------------------------------
     // C01: Provider Groups, Capability-Driven Subscription Config & Per-Provider Pagination
@@ -2195,8 +2256,13 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
     assert!(basic_cap.plugin_registered);
     let parsed_meta: ProviderManifestMetadata =
         serde_json::from_slice(&basic_cap.manifest_metadata).unwrap();
-    let sub_caps = parsed_meta.subscriptions.expect("subscription capabilities");
-    assert_eq!(sub_caps.targets[0].target_prefix.as_deref(), Some("creator/"));
+    let sub_caps = parsed_meta
+        .subscriptions
+        .expect("subscription capabilities");
+    assert_eq!(
+        sub_caps.targets[0].target_prefix.as_deref(),
+        Some("creator/")
+    );
 
     // Provider groups union: PAID_PROVIDER (empty addable!), BASIC_PROVIDER (3), MISSING_PROVIDER (1)!
     let groups_reply = admin
@@ -2275,7 +2341,11 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
     let route_list = {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let list = admin.list_routes(Empty::default()).await.unwrap().into_owned();
+            let list = admin
+                .list_routes(Empty::default())
+                .await
+                .unwrap()
+                .into_owned();
             if !list.candidate_pending && list.subscriptions.len() == 1 {
                 break list;
             }
@@ -2636,7 +2706,11 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
     assert_eq!(apply_replay.created_count, 1);
 
     // Manual stale subscription remains strictly enabled.
-    let stale_after = admin.get_subscription(manual_stale_key).await.unwrap().into_owned();
+    let stale_after = admin
+        .get_subscription(manual_stale_key)
+        .await
+        .unwrap()
+        .into_owned();
     let stale_draft: SubscriptionDraft = serde_json::from_slice(&stale_after.draft_json).unwrap();
     assert!(stale_draft.config.enabled);
 
@@ -2904,7 +2978,11 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
         let par = meter.snapshot();
         assert_eq!(par.stage_meters.len(), 2);
         assert_ne!(par.total, Some(200 * MIB));
-        assert_eq!(par.eta_seconds, Some(15), "critical-path ETA = max(5s, 15s)");
+        assert_eq!(
+            par.eta_seconds,
+            Some(15),
+            "critical-path ETA = max(5s, 15s)"
+        );
 
         // 1 Hz stall detection: 6 ticks with zero delta -> Stalled, rate=0.0, ETA=None!
         for _ in 0..6 {
@@ -2985,8 +3063,14 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
                 let snap = meter.snapshot();
                 assert_eq!(snap.targets["target-a"].stage_instance, 10);
                 assert_eq!(snap.targets["target-b"].stage_instance, 20);
-                assert_eq!(snap.targets["target-a"].waiting_reason, ProgressWaitingReason::None);
-                assert_eq!(snap.targets["target-b"].waiting_reason, ProgressWaitingReason::None);
+                assert_eq!(
+                    snap.targets["target-a"].waiting_reason,
+                    ProgressWaitingReason::None
+                );
+                assert_eq!(
+                    snap.targets["target-b"].waiting_reason,
+                    ProgressWaitingReason::None
+                );
             }
         }
         let at_5s = meter.snapshot();
@@ -3022,11 +3106,17 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
         ));
         let at_6s = meter.snapshot();
         assert_eq!(at_6s.targets["target-a"].stage_instance, 10);
-        assert_eq!(at_6s.targets["target-a"].waiting_reason, ProgressWaitingReason::None);
+        assert_eq!(
+            at_6s.targets["target-a"].waiting_reason,
+            ProgressWaitingReason::None
+        );
         assert_eq!(at_6s.targets["target-a"].eta_seconds, Some(19));
         assert_eq!(at_6s.targets["target-a"].bytes_retried, 0);
         assert_eq!(at_6s.targets["target-b"].stage_instance, 21);
-        assert_eq!(at_6s.targets["target-b"].waiting_reason, ProgressWaitingReason::Estimating);
+        assert_eq!(
+            at_6s.targets["target-b"].waiting_reason,
+            ProgressWaitingReason::Estimating
+        );
 
         clock.advance_secs(1);
         a_done += 4 * MIB;

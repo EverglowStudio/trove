@@ -235,10 +235,7 @@ where
                 self.views.send_replace(Some(envelope.clone()));
                 envelope
             } else {
-                self.views
-                    .borrow()
-                    .clone()
-                    .ok_or(UiFfiError::Closed)?
+                self.views.borrow().clone().ok_or(UiFfiError::Closed)?
             }
         };
 
@@ -397,8 +394,8 @@ where
     {
         let initial_view = store.state().view();
         let initial_pending = BTreeMap::new();
-        let initial_json =
-            serialize_view_fn(&initial_view, &initial_pending).map_err(UiFfiError::serialization)?;
+        let initial_json = serialize_view_fn(&initial_view, &initial_pending)
+            .map_err(UiFfiError::serialization)?;
         let initial_envelope = UiSnapshotEnvelope {
             revision: 0,
             generation: generation_fn(&initial_view),
@@ -535,7 +532,10 @@ where
         ))
     }
 
-    pub(crate) async fn dispatch(&self, intent: S::Intent) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub(crate) async fn dispatch(
+        &self,
+        intent: S::Intent,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         self.address
             .ask(DispatchMsg {
                 address: self.address.clone(),

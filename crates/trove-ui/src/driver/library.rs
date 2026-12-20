@@ -61,9 +61,9 @@ use trove_core::library::{
     views::{
         ActionScope, AggregatedWork, AggregatedWorkMember, FieldFormat, FieldRegistry,
         MountDiffPreview, MountPresetKind, OrderKind, ResolvedSimilarClusterMembers,
-        ResolvedWorkMembers, SimilarMemberRow, VIEW_TYPE, ViewAnchor, ViewEntry,
-        ViewLookupRequest, ViewPage, ViewPageRequest, ViewQueryPage, ViewQueryRequest, ViewRecord,
-        ViewRowPayload, ViewSectionHeader, ViewSource, ViewSpec, ViewTarget, order_work_artifacts,
+        ResolvedWorkMembers, SimilarMemberRow, VIEW_TYPE, ViewAnchor, ViewEntry, ViewLookupRequest,
+        ViewPage, ViewPageRequest, ViewQueryPage, ViewQueryRequest, ViewRecord, ViewRowPayload,
+        ViewSectionHeader, ViewSource, ViewSpec, ViewTarget, order_work_artifacts,
         presets::{AppBuiltinMountRefs, app_builtin_views_with_refs},
         select_primary_work_member,
     },
@@ -558,10 +558,15 @@ async fn query_view_page_with_consistent_version(
     req: ViewQueryRequest,
     requested_fields: &[String],
 ) -> Result<(ViewQueryPage, Option<ItemVersion>), ConnectError> {
-    let attempts = if req.expected_read_version.is_some() { 1 } else { 3 };
+    let attempts = if req.expected_read_version.is_some() {
+        1
+    } else {
+        3
+    };
     for attempt in 0..attempts {
         let pre_state = library.state().await.ok();
-        let page = query_view_page_prefer_store(library, spec, req.clone(), requested_fields).await?;
+        let page =
+            query_view_page_prefer_store(library, spec, req.clone(), requested_fields).await?;
         if let Some(st) = pre_state
             && st.epoch == page.read_version.epoch
             && st.change_head == page.read_version.change_head
@@ -597,9 +602,11 @@ fn default_field_format(key: &str) -> FieldFormat {
         "work.mediaCount" => FieldFormat::Number,
         "work.durationMs" => FieldFormat::Duration,
         "work.latestImport" | "work.publishedAt" | "work.contentCreated" => FieldFormat::Date,
-        "work.authors" | "work.tags" | "work.source" | "work.sourceProvider" | "work.visibility" => {
-            FieldFormat::Badge
-        }
+        "work.authors"
+        | "work.tags"
+        | "work.source"
+        | "work.sourceProvider"
+        | "work.visibility" => FieldFormat::Badge,
         "work.hasVideo" | "work.hasImage" | "work.isPaid" => FieldFormat::Toggle,
         _ => FieldFormat::Text,
     }
@@ -893,9 +900,8 @@ fn project_similar_row(
         .iter()
         .filter(|a| a.scope == ActionScope::Row)
         .map(|a| {
-            let needs_disambiguation =
-                matches!(a.key.as_str(), "work.rate" | "work.clearRating")
-                    && member.work_bindings.len() != 1;
+            let needs_disambiguation = matches!(a.key.as_str(), "work.rate" | "work.clearRating")
+                && member.work_bindings.len() != 1;
             AvailableAction {
                 key: a.key.clone(),
                 scope: a.scope,
@@ -978,8 +984,8 @@ fn similar_field_value(member: &SimilarMemberRow, key: &str) -> FieldDisplayValu
             .work_bindings
             .first()
             .and_then(|b| b.rating100)
-            .map_or(FieldDisplayValue::Empty, |v| {
-                FieldDisplayValue::Rating100 { value: v }
+            .map_or(FieldDisplayValue::Empty, |v| FieldDisplayValue::Rating100 {
+                value: v,
             }),
         _ => FieldDisplayValue::Empty,
     }
@@ -1333,13 +1339,10 @@ async fn search_hits_to_work_groups(
                                         .representations
                                         .iter()
                                         .find(|r| {
-                                            r.file_id == file_id
-                                                && r.binding_id == wb.binding_id
+                                            r.file_id == file_id && r.binding_id == wb.binding_id
                                         })
                                         .or_else(|| {
-                                            m.representations
-                                                .iter()
-                                                .find(|r| r.file_id == file_id)
+                                            m.representations.iter().find(|r| r.file_id == file_id)
                                         });
                                     if let Some(rep) = matched_rep {
                                         matched_present = true;
@@ -1618,10 +1621,8 @@ fn locate_anchor_in_sequence(
             }
             if let Some(fid) = anchor_file_id {
                 for (c_idx, cluster) in clusters.iter().enumerate() {
-                    if let Some(m_idx) = cluster
-                        .members
-                        .iter()
-                        .position(|m| m.target.file_id == fid)
+                    if let Some(m_idx) =
+                        cluster.members.iter().position(|m| m.target.file_id == fid)
                     {
                         return Ok((c_idx, m_idx));
                     }
@@ -1672,14 +1673,11 @@ fn locate_anchor_in_sequence(
                 return Ok((0, idx));
             }
             if let Some(fid) = anchor_file_id {
-                let idx = items
-                    .iter()
-                    .position(|m| m.file_id == fid)
-                    .ok_or_else(|| {
-                        UiError::not_found(format!(
-                            "requested anchor file `{fid}` is no longer present"
-                        ))
-                    })?;
+                let idx = items.iter().position(|m| m.file_id == fid).ok_or_else(|| {
+                    UiError::not_found(format!(
+                        "requested anchor file `{fid}` is no longer present"
+                    ))
+                })?;
                 return Ok((0, idx));
             }
             if let Some(explicit) = anchor_member_index {
@@ -2212,14 +2210,9 @@ pub async fn fetch_media_sequence_boundary(
                 })
                 .await
                 .map_err(UiError::from)?;
-            let groups = search_hits_to_work_groups(
-                library,
-                session_id,
-                query_generation,
-                scope,
-                &page,
-            )
-            .await?;
+            let groups =
+                search_hits_to_work_groups(library, session_id, query_generation, scope, &page)
+                    .await?;
             let seq = if groups.is_empty() {
                 MediaSequence::Empty
             } else {
@@ -2483,10 +2476,7 @@ pub async fn try_hydrate_search_page_to_resident(
                 } else if let Ok(item) = library.get(hit.item_id.clone()).await
                     && let Some(item_file) = item.summary.file
                 {
-                    let kind_hint = item
-                        .properties
-                        .get(MEDIA_KIND)
-                        .and_then(Value::as_str);
+                    let kind_hint = item.properties.get(MEDIA_KIND).and_then(Value::as_str);
                     row.media_ref = Some(MediaRef {
                         file_id: item.summary.id.clone(),
                         expected_hash: item_file.hash.clone(),
@@ -2537,11 +2527,7 @@ pub async fn hydrate_search_page_to_resident(
 
 /// Project a `SearchPage` into a `ResidentPage`.
 pub fn project_search_page_to_resident(page: &SearchPage, has_previous: bool) -> ResidentPage {
-    let rows = page
-        .hits
-        .iter()
-        .map(project_search_hit_row)
-        .collect();
+    let rows = page.hits.iter().map(project_search_hit_row).collect();
     ResidentPage {
         sections: Vec::new(),
         rows,
@@ -2653,10 +2639,7 @@ pub fn project_directory_page_to_rows(page: &ViewPage) -> Vec<ViewRow> {
 fn project_directory_entry(entry: &ViewEntry) -> ViewRow {
     let identity_token =
         serde_json::to_string(&entry.identity).unwrap_or_else(|_| entry.name.clone());
-    let row_id = format!(
-        "dir:{}",
-        blake3::hash(identity_token.as_bytes()).to_hex()
-    );
+    let row_id = format!("dir:{}", blake3::hash(identity_token.as_bytes()).to_hex());
     match &entry.target {
         ViewTarget::Directory { key } => ViewRow {
             row_id,
@@ -3033,20 +3016,13 @@ async fn resolve_open_media(
     // Work-backed row (Works view, Search Work hit, or explicit member_index lookup).
     // Uses the unified `resolve_work_members_prefer_store` + `order_work_artifacts` +
     // `select_primary_work_member` ordering so row projection and open verification NEVER disagree!
-    let is_work_row = work_id.is_some()
-        && (member_index.is_some() || item_id.as_deref() == work_id.as_deref());
-    if is_work_row
-        && let Some(wid) = work_id.clone()
-    {
-        let mut resolved = resolve_work_members_prefer_store(
-            library,
-            &wid,
-            &scope,
-            read_version.as_ref(),
-            None,
-        )
-        .await
-        .map_err(map_media_connect_error)?;
+    let is_work_row =
+        work_id.is_some() && (member_index.is_some() || item_id.as_deref() == work_id.as_deref());
+    if is_work_row && let Some(wid) = work_id.clone() {
+        let mut resolved =
+            resolve_work_members_prefer_store(library, &wid, &scope, read_version.as_ref(), None)
+                .await
+                .map_err(map_media_connect_error)?;
         order_work_artifacts(&mut resolved.members, |m| {
             (m.page_ordinal, m.latest_import_ms, m.artifact_id.as_str())
         });
@@ -3460,7 +3436,8 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                         }
                     },
                 };
-                let target_directory = directory_key.unwrap_or_else(|| mount.effective_root.clone());
+                let target_directory =
+                    directory_key.unwrap_or_else(|| mount.effective_root.clone());
                 let req = ViewPageRequest {
                     view: mount.view_ref.clone(),
                     directory: target_directory,
@@ -3547,8 +3524,7 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                         PageRequestDirection::Initial | PageRequestDirection::Relocate { .. }
                     ) && let Ok(ViewReference::PersistedItem { item_id }) =
                         ViewReference::parse(&view_id)
-                        && let Ok((rec, ver)) =
-                            read_consistent_view_record(library, &item_id).await
+                        && let Ok((rec, ver)) = read_consistent_view_record(library, &item_id).await
                         && rec.spec == *spec
                     {
                         resident.verified_definition_version = Some(ver);
@@ -4123,7 +4099,10 @@ impl LiveViewSession {
 
     /// Reload a persisted view definition and its consistent `ItemVersion` from the library,
     /// atomically updating this live session's `spec` and `definition_version` (G02/G03).
-    pub async fn reload_definition(&self, view_ref: &str) -> Result<ResolvedViewReference, UiError> {
+    pub async fn reload_definition(
+        &self,
+        view_ref: &str,
+    ) -> Result<ResolvedViewReference, UiError> {
         let resolved = resolve_view_reference(&self.library, view_ref).await?;
         self.engine
             .dispatch(ViewIntent::DefinitionVersionedRefreshed {
@@ -4378,8 +4357,16 @@ pub async fn execute_inspector_work(library: &Library, work: InspectorWork) -> I
         let mut relations = Vec::new();
         for (rel, dir, ty) in [
             (AUTHORED_RELATION, ItemRelationDirection::Incoming, None),
-            (WORK_TAG_RELATION, ItemRelationDirection::Outgoing, Some(TAG_TYPE)),
-            (IN_COLLECTION_RELATION, ItemRelationDirection::Incoming, None),
+            (
+                WORK_TAG_RELATION,
+                ItemRelationDirection::Outgoing,
+                Some(TAG_TYPE),
+            ),
+            (
+                IN_COLLECTION_RELATION,
+                ItemRelationDirection::Incoming,
+                None,
+            ),
         ] {
             if let Ok(list) = library
                 .query(
@@ -4420,14 +4407,9 @@ pub async fn execute_inspector_work(library: &Library, work: InspectorWork) -> I
         }
 
         let mut members = Vec::new();
-        if let Ok(mut resolved_members) = resolve_work_members_prefer_store(
-            library,
-            work_id,
-            &ItemQueryScope::All,
-            None,
-            None,
-        )
-        .await
+        if let Ok(mut resolved_members) =
+            resolve_work_members_prefer_store(library, work_id, &ItemQueryScope::All, None, None)
+                .await
         {
             order_work_artifacts(&mut resolved_members.members, |m| {
                 (m.page_ordinal, m.latest_import_ms, m.artifact_id.as_str())
@@ -4521,11 +4503,15 @@ pub async fn execute_inspector_work(library: &Library, work: InspectorWork) -> I
         let mut fields = vec![RowFieldValue {
             key: "work.rating100".into(),
             format: FieldFormat::Rating,
-            value: rating100.map_or(FieldDisplayValue::Empty, |v| {
-                FieldDisplayValue::Rating100 { value: v }
+            value: rating100.map_or(FieldDisplayValue::Empty, |v| FieldDisplayValue::Rating100 {
+                value: v,
             }),
         }];
-        if let Some(summary) = item.properties.get(SUMMARY_PROPERTY).and_then(Value::as_str) {
+        if let Some(summary) = item
+            .properties
+            .get(SUMMARY_PROPERTY)
+            .and_then(Value::as_str)
+        {
             fields.push(RowFieldValue {
                 key: "work.summary".into(),
                 format: FieldFormat::Text,
@@ -4548,15 +4534,15 @@ pub async fn execute_inspector_work(library: &Library, work: InspectorWork) -> I
             });
         }
 
-                let single_artifact_id = target
-                    .artifact_id
-                    .clone()
-                    .or_else(|| members.first().map(|m| m.artifact_id.clone()));
-                let single_binding_id = target
-                    .binding_id
-                    .clone()
-                    .or_else(|| members.first().map(|m| m.binding_id.clone()));
-                return InspectorReply::DetailLoaded {
+        let single_artifact_id = target
+            .artifact_id
+            .clone()
+            .or_else(|| members.first().map(|m| m.artifact_id.clone()));
+        let single_binding_id = target
+            .binding_id
+            .clone()
+            .or_else(|| members.first().map(|m| m.binding_id.clone()));
+        return InspectorReply::DetailLoaded {
             generation,
             detail: Box::new(InspectorDetail {
                 title: item.summary.title.clone(),
@@ -4648,9 +4634,7 @@ pub async fn execute_inspector_work(library: &Library, work: InspectorWork) -> I
                     file_id: file_id.clone(),
                     title: title.clone(),
                     media_kind: MediaItemKind::from_hint(
-                        work_bindings
-                            .first()
-                            .and_then(|b| b.media_role.as_deref()),
+                        work_bindings.first().and_then(|b| b.media_role.as_deref()),
                         Some(file.media_type.as_str()),
                     ),
                     expected_hash: file.hash,
@@ -4814,16 +4798,10 @@ pub async fn execute_action_work_with_store(
                 .await
             {
                 Ok(res) => {
-                    if res
-                        .skipped_locked_fields
-                        .iter()
-                        .any(|f| f == "rating100")
-                    {
+                    if res.skipped_locked_fields.iter().any(|f| f == "rating100") {
                         return ActionReply::Failed {
                             command_id,
-                            error: UiError::failed_precondition(
-                                "rating100 is locked on this Work",
-                            ),
+                            error: UiError::failed_precondition("rating100 is locked on this Work"),
                         };
                     }
                     let (new_rating100, rating_cleared) = match patch {
@@ -4897,11 +4875,7 @@ pub async fn execute_action_work_with_store(
                 {
                     Ok(Some(durable)) => {
                         let res = durable.result;
-                        if res
-                            .skipped_locked_fields
-                            .iter()
-                            .any(|f| f == "rating100")
-                        {
+                        if res.skipped_locked_fields.iter().any(|f| f == "rating100") {
                             return ActionReply::Reconciled {
                                 command_id,
                                 outcome: ReconcileOutcome::ConfirmedFailed {
@@ -5021,12 +4995,7 @@ impl LiveActionCenter {
         params: Value,
     ) -> Result<ActionIntent, UiError> {
         let intent = prepare_view_row_action_intent(
-            library,
-            snapshot,
-            row_id,
-            action_key,
-            command_id,
-            params,
+            library, snapshot, row_id, action_key, command_id, params,
         )
         .await?;
         self.engine
@@ -5114,10 +5083,7 @@ pub async fn prepare_view_row_action_intent(
 }
 
 /// Execute one `ViewEditorWork` command against a live `trove_core::library::Library`.
-pub async fn execute_view_editor_work(
-    library: &Library,
-    work: ViewEditorWork,
-) -> ViewEditorReply {
+pub async fn execute_view_editor_work(library: &Library, work: ViewEditorWork) -> ViewEditorReply {
     match work {
         ViewEditorWork::RunIsolatedPreview {
             original_item_id,
@@ -5323,12 +5289,8 @@ pub async fn execute_view_editor_work(
             // so retrying after a disconnect-after-write returns the exact original UUID and
             // NEVER creates duplicate views!
             let effective_cmd_id = if command_id.trim().is_empty() {
-                let digest = blake3::hash(
-                    serde_json::to_vec(&copy)
-                        .unwrap_or_default()
-                        .as_slice(),
-                )
-                .to_hex();
+                let digest =
+                    blake3::hash(serde_json::to_vec(&copy).unwrap_or_default().as_slice()).to_hex();
                 format!("trove:view:save-as:{}", &digest[..24])
             } else {
                 command_id
@@ -5574,7 +5536,10 @@ impl SyncWatermarkSnapshot {
     pub fn watermark_token(&self) -> String {
         let digest = crate::view_editor::canonical_item_version_digest(Some(&self.applied_version))
             .unwrap_or_else(|| "empty".into());
-        format!("{}:{}:{}:{}", self.node_id, self.epoch, self.change_head, digest)
+        format!(
+            "{}:{}:{}:{}",
+            self.node_id, self.epoch, self.change_head, digest
+        )
     }
 }
 

@@ -186,7 +186,8 @@ pub(super) fn fit_jobs_to_budget(
     for entry in &entries {
         let base_size = serialized_len(&entry.status_with_target_limit(0));
         let sep = usize::from(included > 0);
-        if base_size == usize::MAX || used.saturating_add(sep).saturating_add(base_size) > byte_budget
+        if base_size == usize::MAX
+            || used.saturating_add(sep).saturating_add(base_size) > byte_budget
         {
             break;
         }
@@ -266,13 +267,13 @@ impl BridgeRuntime {
         jobs: Vec<(String, Job)>,
         byte_budget: usize,
     ) -> Vec<BridgeJobStatus> {
-        let observed: Vec<ProjectedJobEntry> = stream::iter(
-            jobs.into_iter()
-                .map(|(node, job)| async move { self.observe_job_entry(&node, &job, false).await }),
-        )
-        .buffered(8)
-        .collect()
-        .await;
+        let observed: Vec<ProjectedJobEntry> =
+            stream::iter(jobs.into_iter().map(|(node, job)| async move {
+                self.observe_job_entry(&node, &job, false).await
+            }))
+            .buffered(8)
+            .collect()
+            .await;
         fit_jobs_to_budget(observed, byte_budget)
     }
 
@@ -1040,8 +1041,7 @@ fn project_target_from_durable(
         .and_then(publication_failure_label);
 
     let prefer_active = active.is_some_and(|a| {
-        (a.attempt, a.generation, a.sequence)
-            > (target.attempt, target.generation, target.sequence)
+        (a.attempt, a.generation, a.sequence) > (target.attempt, target.generation, target.sequence)
             || (target.stage_meters.is_empty() && !a.stage_meters.is_empty())
     });
 
@@ -1392,7 +1392,10 @@ pub(super) fn project_job_entry(
         local_date_type_path: None,
         updated_at_ms: 0,
         progress: BridgeProgress {
-            attempt: live.and_then(|p| p.attempt).or(job.attempt).map(sanitize_js_u64),
+            attempt: live
+                .and_then(|p| p.attempt)
+                .or(job.attempt)
+                .map(sanitize_js_u64),
             sequence: live.map(|p| sanitize_js_u64(p.sequence)),
             targets_final: done || live.is_some_and(|p| p.targets_final),
             estimated: live.is_some_and(|p| p.total_kind == TaskTotalKind::Estimated),
@@ -1808,7 +1811,10 @@ mod tests {
             decoded_bin.replaced_by_command_id,
             full_job.replaced_by_command_id
         );
-        assert_eq!(decoded_bin.replaces_command_id, full_job.replaces_command_id);
+        assert_eq!(
+            decoded_bin.replaces_command_id,
+            full_job.replaces_command_id
+        );
         let encoded_json = serde_json::to_string(&full_job).unwrap();
         let decoded_json: Job = serde_json::from_str(&encoded_json).unwrap();
         assert_eq!(decoded_json.workspace_id, full_job.workspace_id);
@@ -2062,7 +2068,10 @@ mod tests {
         assert_eq!(projected.progress.targets_known, Some(3));
         assert_eq!(projected.progress.targets_done, Some(0));
         assert!(projected.progress.targets_final);
-        assert_eq!(projected.progress.last_sample_at_ms, Some(1_741_564_800_000));
+        assert_eq!(
+            projected.progress.last_sample_at_ms,
+            Some(1_741_564_800_000)
+        );
         assert_eq!(projected.progress.stage_meters.len(), 1);
         assert_eq!(projected.progress.stage_meters[0].eta_seconds, Some(25));
         assert_eq!(
@@ -2408,8 +2417,7 @@ mod tests {
             }
         }
         let sub_server = weft_plugin_sdk::Server::new(SubFixturePlugin).unwrap();
-        let sub_plugin_task =
-            tokio::spawn(sub_server.serve(sub_listener, sub_plugin_stop.clone()));
+        let sub_plugin_task = tokio::spawn(sub_server.serve(sub_listener, sub_plugin_stop.clone()));
         host.management()
             .register(
                 weft_plugin_host::Registration {
@@ -2532,7 +2540,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn load_job_targets_paginates_two_256_target_jobs_across_budget_truncation_remote_and_reconnect()
-    {
+     {
         use tokio::net::UnixListener;
         use tokio::sync::Notify;
         use trove_management::api::ManagementServiceExt;
@@ -2761,150 +2769,156 @@ mod tests {
             attach(&remote_host, "remote.sock", "dense-remote").await;
 
         // Start Job 1 (256 targets) on local_host and Job 2 (256 targets) on remote_host.
-        let start_256_job = |host: Arc<TroveHost>, workspace: &'static str, entered: Arc<Notify>| async move {
-            let node_id = host.files().owner().identity().to_owned();
-            let source_id = uuid::Uuid::now_v7().to_string();
-            host.management()
-                .store
-                .mutate(Mutation {
-                    command_id: uuid::Uuid::now_v7().to_string(),
-                    expected_revision: 0,
-                    record: Some(Record {
-                        revision: 0,
-                        value: Some(record::Value::Source(Box::new(Source {
-                            id: source_id.clone(),
-                            workspace_id: workspace.into(),
-                            provider: "trove.paged-fixture".into(),
-                            remote_id: "dir-256".into(),
-                            label: "Paged 256".into(),
-                            entry_name: "dir-256".into(),
-                            enabled: true,
-                            execution_node_id: node_id,
+        let start_256_job =
+            |host: Arc<TroveHost>, workspace: &'static str, entered: Arc<Notify>| async move {
+                let node_id = host.files().owner().identity().to_owned();
+                let source_id = uuid::Uuid::now_v7().to_string();
+                host.management()
+                    .store
+                    .mutate(Mutation {
+                        command_id: uuid::Uuid::now_v7().to_string(),
+                        expected_revision: 0,
+                        record: Some(Record {
+                            revision: 0,
+                            value: Some(record::Value::Source(Box::new(Source {
+                                id: source_id.clone(),
+                                workspace_id: workspace.into(),
+                                provider: "trove.paged-fixture".into(),
+                                remote_id: "dir-256".into(),
+                                label: "Paged 256".into(),
+                                entry_name: "dir-256".into(),
+                                enabled: true,
+                                execution_node_id: node_id,
+                                ..Default::default()
+                            }))),
                             ..Default::default()
-                        }))),
+                        })
+                        .into(),
                         ..Default::default()
                     })
-                    .into(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            let cmd = uuid::Uuid::now_v7().to_string();
-            host.management()
-                .submit(Submit {
-                    command_id: cmd.clone(),
-                    source_id,
-                    artifact: "v1".into(),
-                    max_file_bytes: 1024 * 1024,
-                    start: Some(false),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            let entered_notified = entered.notified();
-            let _exec = host
-                .management()
-                .start(Start {
-                    command_id: cmd.clone(),
-                    anonymous: true,
-                    route: Some(RouteChoice {
-                        selection: Some(route_choice::Selection::Direct(true)),
+                    .await
+                    .unwrap();
+                let cmd = uuid::Uuid::now_v7().to_string();
+                host.management()
+                    .submit(Submit {
+                        command_id: cmd.clone(),
+                        source_id,
+                        artifact: "v1".into(),
+                        max_file_bytes: 1024 * 1024,
+                        start: Some(false),
                         ..Default::default()
                     })
-                    .into(),
-                    return_on_admission: true,
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(10), entered_notified)
-                .await
-                .expect("job must complete 256-target discovery and enter gated read");
-            cmd
-        };
+                    .await
+                    .unwrap();
+                let entered_notified = entered.notified();
+                let _exec = host
+                    .management()
+                    .start(Start {
+                        command_id: cmd.clone(),
+                        anonymous: true,
+                        route: Some(RouteChoice {
+                            selection: Some(route_choice::Selection::Direct(true)),
+                            ..Default::default()
+                        })
+                        .into(),
+                        return_on_admission: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(10), entered_notified)
+                    .await
+                    .expect("job must complete 256-target discovery and enter gated read");
+                cmd
+            };
 
         let job1_cmd =
             start_256_job(local_host.clone(), "ws-local", local_read_entered.clone()).await;
-        let job2_cmd =
-            start_256_job(remote_host.clone(), "ws-remote", remote_read_entered.clone()).await;
+        let job2_cmd = start_256_job(
+            remote_host.clone(),
+            "ws-remote",
+            remote_read_entered.clone(),
+        )
+        .await;
 
         let local_node_id = local_host.files().owner().identity().to_owned();
         let remote_node_id = remote_host.files().owner().identity().to_owned();
 
         // Helper to mount remote_host over authenticated TLS and assemble a BridgeRuntime.
-        let mount_remote_and_runtime = |remote_host: &Arc<TroveHost>,
-                                        local_host: &Arc<TroveHost>,
-                                        local_node_id: &str,
-                                        remote_node_id: &str| {
-            let remote_host = remote_host.clone();
-            let local_host = local_host.clone();
-            let local_node_id = local_node_id.to_owned();
-            let remote_node_id = remote_node_id.to_owned();
-            async move {
-                let rcgen::CertifiedKey { cert, signing_key } =
-                    rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-                let cert_pem = cert.pem();
-                let bearer = "native-bridge-load-targets-token-0123456789abcdef";
-                let lan_cfg = weft_core::lan::LanConfig::from_pem(
-                    cert_pem.as_bytes(),
-                    signing_key.serialize_pem().as_bytes(),
-                    bearer,
-                )
-                .unwrap();
-                let router = crate::platform_router_for_workspace(
-                    remote_host.files().owner(),
-                    "ws-remote",
-                    Arc::new(|_| Ok(())),
-                );
-                let router = Arc::new(
-                    trove_management::rpc::Rpc::new(
-                        remote_host.management(),
-                        Arc::new(|_| Ok(())),
+        let mount_remote_and_runtime =
+            |remote_host: &Arc<TroveHost>,
+             local_host: &Arc<TroveHost>,
+             local_node_id: &str,
+             remote_node_id: &str| {
+                let remote_host = remote_host.clone();
+                let local_host = local_host.clone();
+                let local_node_id = local_node_id.to_owned();
+                let remote_node_id = remote_node_id.to_owned();
+                async move {
+                    let rcgen::CertifiedKey { cert, signing_key } =
+                        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+                    let cert_pem = cert.pem();
+                    let bearer = "native-bridge-load-targets-token-0123456789abcdef";
+                    let lan_cfg = weft_core::lan::LanConfig::from_pem(
+                        cert_pem.as_bytes(),
+                        signing_key.serialize_pem().as_bytes(),
+                        bearer,
                     )
-                    .with_workspace_scope("ws-remote"),
-                )
-                .register(router);
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let remote_url = format!("https://{}", listener.local_addr().unwrap());
-                let remote_stop = weft_core::CancellationToken::new();
-                let remote_server = tokio::spawn(weft_core::lan::serve_lan_service(
-                    listener,
-                    weft_core::rpc::configured_service(router),
-                    remote_stop.clone(),
-                    lan_cfg,
-                ));
-                let remote_client =
-                    weft_core::client::Client::peer(&remote_url, &cert_pem, bearer).unwrap();
-                let (transport, cfg) = remote_client.connection().unwrap();
-                let rpc = api::ManagementServiceClient::new(transport, cfg);
-                let runtime = BridgeRuntime {
-                    observations: Default::default(),
-                    local_node_id,
-                    local_label: "Local".into(),
-                    local_destination: Destination {
-                        workspace_id: "ws-local".into(),
-                        parent_item_id: None,
-                        max_file_bytes: 1024 * 1024,
-                        route: RouteChoice {
-                            selection: Some(route_choice::Selection::Direct(true)),
-                            ..Default::default()
+                    .unwrap();
+                    let router = crate::platform_router_for_workspace(
+                        remote_host.files().owner(),
+                        "ws-remote",
+                        Arc::new(|_| Ok(())),
+                    );
+                    let router = Arc::new(
+                        trove_management::rpc::Rpc::new(
+                            remote_host.management(),
+                            Arc::new(|_| Ok(())),
+                        )
+                        .with_workspace_scope("ws-remote"),
+                    )
+                    .register(router);
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let remote_url = format!("https://{}", listener.local_addr().unwrap());
+                    let remote_stop = weft_core::CancellationToken::new();
+                    let remote_server = tokio::spawn(weft_core::lan::serve_lan_service(
+                        listener,
+                        weft_core::rpc::configured_service(router),
+                        remote_stop.clone(),
+                        lan_cfg,
+                    ));
+                    let remote_client =
+                        weft_core::client::Client::peer(&remote_url, &cert_pem, bearer).unwrap();
+                    let (transport, cfg) = remote_client.connection().unwrap();
+                    let rpc = api::ManagementServiceClient::new(transport, cfg);
+                    let runtime = BridgeRuntime {
+                        observations: Default::default(),
+                        local_node_id,
+                        local_label: "Local".into(),
+                        local_destination: Destination {
+                            workspace_id: "ws-local".into(),
+                            parent_item_id: None,
+                            max_file_bytes: 1024 * 1024,
+                            route: RouteChoice {
+                                selection: Some(route_choice::Selection::Direct(true)),
+                                ..Default::default()
+                            },
                         },
-                    },
-                    management: local_host.management(),
-                    remotes: vec![RemoteBridgePeer {
-                        node_id: remote_node_id,
-                        label: "Remote".into(),
-                        workspace_id: "ws-remote".into(),
-                        parent_item_id: None,
-                        max_file_bytes: 1024 * 1024,
-                        has_scheduler: true,
-                        default_route_mode: None,
-                        rpc,
-                    }],
-                };
-                (runtime, remote_client, remote_stop, remote_server)
-            }
-        };
+                        management: local_host.management(),
+                        remotes: vec![RemoteBridgePeer {
+                            node_id: remote_node_id,
+                            label: "Remote".into(),
+                            workspace_id: "ws-remote".into(),
+                            parent_item_id: None,
+                            max_file_bytes: 1024 * 1024,
+                            has_scheduler: true,
+                            default_route_mode: None,
+                            rpc,
+                        }],
+                    };
+                    (runtime, remote_client, remote_stop, remote_server)
+                }
+            };
 
         let (runtime, remote_client, remote_stop, remote_server) =
             mount_remote_and_runtime(&remote_host, &local_host, &local_node_id, &remote_node_id)
@@ -3095,13 +3109,7 @@ mod tests {
             ),
         ] {
             let err_res = runtime
-                .load_job_targets(
-                    &uuid::Uuid::now_v7().to_string(),
-                    node,
-                    cmd,
-                    cursor,
-                    limit,
-                )
+                .load_job_targets(&uuid::Uuid::now_v7().to_string(), node, cmd, cursor, limit)
                 .await;
             assert!(
                 matches!(err_res, BridgeResult::Error { code, .. } if code == expected_code),

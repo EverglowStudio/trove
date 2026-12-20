@@ -168,127 +168,959 @@ macro_rules! field_desc {
 
 const FIELDS: &[FieldDescriptor] = &[
     // --- Items ---
-    field_desc!("item.id", &[ViewSourceKind::Items], Text, Text, FMT_TEXT, Eav, (true, false, true, false, true, false)),
-    field_desc!("item.title", &[ViewSourceKind::Items], Text, Text, FMT_TEXT, Eav, (true, true, true, false, true, false)),
-    field_desc!("item.kind", &[ViewSourceKind::Items], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, true, true, false)),
-    field_desc!("item.types", &[ViewSourceKind::Items], StringList, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, false, false, false)),
-    field_desc!("item.fileSize", &[ViewSourceKind::Items], Integer, Number, FMT_NUMBER, Eav, (true, false, true, false, true, false)),
-    field_desc!("item.fileHash", &[ViewSourceKind::Items], Text, Text, FMT_TEXT, Eav, (true, false, true, false, false, false)),
-    field_desc!("item.mime", &[ViewSourceKind::Items], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, true, true, false)),
-    field_desc!("item.sourceProvider", &[ViewSourceKind::Items], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, true, true, false)),
-    field_desc!("item.recordModified", &[ViewSourceKind::Items], Timestamp, Date, FMT_DATE, Eav, (true, false, true, false, true, false)),
-
+    field_desc!(
+        "item.id",
+        &[ViewSourceKind::Items],
+        Text,
+        Text,
+        FMT_TEXT,
+        Eav,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "item.title",
+        &[ViewSourceKind::Items],
+        Text,
+        Text,
+        FMT_TEXT,
+        Eav,
+        (true, true, true, false, true, false)
+    ),
+    field_desc!(
+        "item.kind",
+        &[ViewSourceKind::Items],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "item.types",
+        &[ViewSourceKind::Items],
+        StringList,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, false, false, false)
+    ),
+    field_desc!(
+        "item.fileSize",
+        &[ViewSourceKind::Items],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Eav,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "item.fileHash",
+        &[ViewSourceKind::Items],
+        Text,
+        Text,
+        FMT_TEXT,
+        Eav,
+        (true, false, true, false, false, false)
+    ),
+    field_desc!(
+        "item.mime",
+        &[ViewSourceKind::Items],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "item.sourceProvider",
+        &[ViewSourceKind::Items],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "item.recordModified",
+        &[ViewSourceKind::Items],
+        Timestamp,
+        Date,
+        FMT_DATE,
+        Eav,
+        (true, false, true, false, true, false)
+    ),
     // --- Works (and shared work fields in Similar) ---
-    field_desc!("work.id", &[ViewSourceKind::Works], Text, Text, FMT_TEXT, Eav, (true, false, true, false, true, false)),
-    field_desc!("work.title", &[ViewSourceKind::Works, ViewSourceKind::Similar], Text, Text, FMT_TEXT, Eav, (true, true, true, true, true, false)),
-    field_desc!("work.source", &[ViewSourceKind::Works], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, true, true, false)),
-    field_desc!("work.sourceProvider", &[ViewSourceKind::Works], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, true, true, false)),
-    field_desc!("work.rating100", &[ViewSourceKind::Works, ViewSourceKind::Similar], Integer, Rating, FMT_RATING, Eav, (true, true, true, true, true, false)),
-    field_desc!("work.latestImport", &[ViewSourceKind::Works], Timestamp, Date, FMT_DATE, Derived, (true, false, true, false, true, false)),
-    field_desc!("work.importDay", &[ViewSourceKind::Works], Text, Date, FMT_DATE, Derived, (true, false, true, true, true, false)),
-    field_desc!("work.publishedAt", &[ViewSourceKind::Works], Timestamp, Date, FMT_DATE, Eav, (true, false, true, false, true, false)),
-    field_desc!("work.contentCreated", &[ViewSourceKind::Works], Timestamp, Date, FMT_DATE, Eav, (true, false, true, false, true, false)),
-    field_desc!("work.hasVideo", &[ViewSourceKind::Works], Boolean, Toggle, FMT_TOGGLE_BADGE, Derived, (true, false, true, true, true, false)),
-    field_desc!("work.hasImage", &[ViewSourceKind::Works], Boolean, Toggle, FMT_TOGGLE_BADGE, Derived, (true, false, true, true, true, false)),
-    field_desc!("work.mediaCount", &[ViewSourceKind::Works], Integer, Number, FMT_NUMBER, Derived, (true, false, true, false, true, false)),
-    field_desc!("work.durationMs", &[ViewSourceKind::Works], Duration, Duration, FMT_DURATION, Derived, (true, false, true, false, true, false)),
-    field_desc!("work.authors", &[ViewSourceKind::Works], StringList, Text, FMT_TEXT_BADGE, Derived, (true, false, true, true, false, false)),
-    field_desc!("work.tags", &[ViewSourceKind::Works], StringList, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, true, false, false)),
-    field_desc!("work.collection", &[ViewSourceKind::Works], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, true, true, false)),
-    field_desc!("work.isPaid", &[ViewSourceKind::Works], Boolean, Toggle, FMT_TOGGLE_BADGE, Eav, (true, false, true, true, true, false)),
-    field_desc!("work.visibility", &[ViewSourceKind::Works], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, true, true, false)),
-    field_desc!("work.summary", &[ViewSourceKind::Works], Text, Text, FMT_TEXT, Eav, (true, false, true, false, false, false)),
-    field_desc!("work.userNote", &[ViewSourceKind::Works], Text, Text, FMT_TEXT, Eav, (true, true, true, false, false, false)),
-    field_desc!("work.members", &[ViewSourceKind::Works], Object, Text, FMT_TEXT, Derived, (true, false, false, false, false, false)),
-    field_desc!("work.cover", &[ViewSourceKind::Works], Object, Text, FMT_TEXT, Derived, (true, false, false, false, false, false)),
-
+    field_desc!(
+        "work.id",
+        &[ViewSourceKind::Works],
+        Text,
+        Text,
+        FMT_TEXT,
+        Eav,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "work.title",
+        &[ViewSourceKind::Works, ViewSourceKind::Similar],
+        Text,
+        Text,
+        FMT_TEXT,
+        Eav,
+        (true, true, true, true, true, false)
+    ),
+    field_desc!(
+        "work.source",
+        &[ViewSourceKind::Works],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "work.sourceProvider",
+        &[ViewSourceKind::Works],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "work.rating100",
+        &[ViewSourceKind::Works, ViewSourceKind::Similar],
+        Integer,
+        Rating,
+        FMT_RATING,
+        Eav,
+        (true, true, true, true, true, false)
+    ),
+    field_desc!(
+        "work.latestImport",
+        &[ViewSourceKind::Works],
+        Timestamp,
+        Date,
+        FMT_DATE,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "work.importDay",
+        &[ViewSourceKind::Works],
+        Text,
+        Date,
+        FMT_DATE,
+        Derived,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "work.publishedAt",
+        &[ViewSourceKind::Works],
+        Timestamp,
+        Date,
+        FMT_DATE,
+        Eav,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "work.contentCreated",
+        &[ViewSourceKind::Works],
+        Timestamp,
+        Date,
+        FMT_DATE,
+        Eav,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "work.hasVideo",
+        &[ViewSourceKind::Works],
+        Boolean,
+        Toggle,
+        FMT_TOGGLE_BADGE,
+        Derived,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "work.hasImage",
+        &[ViewSourceKind::Works],
+        Boolean,
+        Toggle,
+        FMT_TOGGLE_BADGE,
+        Derived,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "work.mediaCount",
+        &[ViewSourceKind::Works],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "work.durationMs",
+        &[ViewSourceKind::Works],
+        Duration,
+        Duration,
+        FMT_DURATION,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "work.authors",
+        &[ViewSourceKind::Works],
+        StringList,
+        Text,
+        FMT_TEXT_BADGE,
+        Derived,
+        (true, false, true, true, false, false)
+    ),
+    field_desc!(
+        "work.tags",
+        &[ViewSourceKind::Works],
+        StringList,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, true, false, false)
+    ),
+    field_desc!(
+        "work.collection",
+        &[ViewSourceKind::Works],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "work.isPaid",
+        &[ViewSourceKind::Works],
+        Boolean,
+        Toggle,
+        FMT_TOGGLE_BADGE,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "work.visibility",
+        &[ViewSourceKind::Works],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "work.summary",
+        &[ViewSourceKind::Works],
+        Text,
+        Text,
+        FMT_TEXT,
+        Eav,
+        (true, false, true, false, false, false)
+    ),
+    field_desc!(
+        "work.userNote",
+        &[ViewSourceKind::Works],
+        Text,
+        Text,
+        FMT_TEXT,
+        Eav,
+        (true, true, true, false, false, false)
+    ),
+    field_desc!(
+        "work.members",
+        &[ViewSourceKind::Works],
+        Object,
+        Text,
+        FMT_TEXT,
+        Derived,
+        (true, false, false, false, false, false)
+    ),
+    field_desc!(
+        "work.cover",
+        &[ViewSourceKind::Works],
+        Object,
+        Text,
+        FMT_TEXT,
+        Derived,
+        (true, false, false, false, false, false)
+    ),
     // --- Directory ---
-    field_desc!("dir.name", &[ViewSourceKind::Directory], Text, Text, FMT_TEXT, Derived, (true, false, true, false, true, false)),
-    field_desc!("dir.kind", &[ViewSourceKind::Directory], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, true, true, false)),
-    field_desc!("dir.path", &[ViewSourceKind::Directory], Text, Text, FMT_TEXT, Derived, (true, false, true, false, true, false)),
-    field_desc!("dir.mtime", &[ViewSourceKind::Directory], Timestamp, Date, FMT_DATE, Derived, (true, false, true, false, true, false)),
-    field_desc!("dir.fileSize", &[ViewSourceKind::Directory], Integer, Number, FMT_NUMBER, Eav, (true, false, true, false, true, false)),
-    field_desc!("dir.mime", &[ViewSourceKind::Directory], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, true, true, false)),
-    field_desc!("dir.mediaKind", &[ViewSourceKind::Directory], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, true, true, false)),
-    field_desc!("dir.workTitle", &[ViewSourceKind::Directory], Text, Text, FMT_TEXT, Derived, (true, false, true, false, true, false)),
-    field_desc!("dir.rating100", &[ViewSourceKind::Directory], Integer, Rating, FMT_RATING, Eav, (true, true, true, false, true, false)),
-
+    field_desc!(
+        "dir.name",
+        &[ViewSourceKind::Directory],
+        Text,
+        Text,
+        FMT_TEXT,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "dir.kind",
+        &[ViewSourceKind::Directory],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "dir.path",
+        &[ViewSourceKind::Directory],
+        Text,
+        Text,
+        FMT_TEXT,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "dir.mtime",
+        &[ViewSourceKind::Directory],
+        Timestamp,
+        Date,
+        FMT_DATE,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "dir.fileSize",
+        &[ViewSourceKind::Directory],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Eav,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "dir.mime",
+        &[ViewSourceKind::Directory],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "dir.mediaKind",
+        &[ViewSourceKind::Directory],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "dir.workTitle",
+        &[ViewSourceKind::Directory],
+        Text,
+        Text,
+        FMT_TEXT,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "dir.rating100",
+        &[ViewSourceKind::Directory],
+        Integer,
+        Rating,
+        FMT_RATING,
+        Eav,
+        (true, true, true, false, true, false)
+    ),
     // --- Search ---
-    field_desc!("search.title", &[ViewSourceKind::Search], Text, Text, FMT_TEXT, Derived, (true, false, false, false, false, false)),
-    field_desc!("search.kind", &[ViewSourceKind::Search], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, true, false, false)),
-    field_desc!("search.field", &[ViewSourceKind::Search], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, false, false, false)),
-    field_desc!("search.match", &[ViewSourceKind::Search], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, false, false, false)),
-    field_desc!("search.snippet", &[ViewSourceKind::Search], Text, Text, FMT_TEXT, Derived, (true, false, false, false, false, false)),
-    field_desc!("search.relevance", &[ViewSourceKind::Search], Integer, Number, FMT_NUMBER, Derived, (true, false, false, false, true, false)),
-    field_desc!("search.workTitle", &[ViewSourceKind::Search], Text, Text, FMT_TEXT, Derived, (true, false, false, false, false, false)),
-    field_desc!("search.rating100", &[ViewSourceKind::Search], Integer, Rating, FMT_RATING, Eav, (true, true, true, false, false, false)),
-    field_desc!("search.mediaKind", &[ViewSourceKind::Search], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, false, false, false)),
-    field_desc!("search.sourceProvider", &[ViewSourceKind::Search], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, false, false, false)),
-
+    field_desc!(
+        "search.title",
+        &[ViewSourceKind::Search],
+        Text,
+        Text,
+        FMT_TEXT,
+        Derived,
+        (true, false, false, false, false, false)
+    ),
+    field_desc!(
+        "search.kind",
+        &[ViewSourceKind::Search],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, true, false, false)
+    ),
+    field_desc!(
+        "search.field",
+        &[ViewSourceKind::Search],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, false, false, false)
+    ),
+    field_desc!(
+        "search.match",
+        &[ViewSourceKind::Search],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, false, false, false)
+    ),
+    field_desc!(
+        "search.snippet",
+        &[ViewSourceKind::Search],
+        Text,
+        Text,
+        FMT_TEXT,
+        Derived,
+        (true, false, false, false, false, false)
+    ),
+    field_desc!(
+        "search.relevance",
+        &[ViewSourceKind::Search],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, false, false, true, false)
+    ),
+    field_desc!(
+        "search.workTitle",
+        &[ViewSourceKind::Search],
+        Text,
+        Text,
+        FMT_TEXT,
+        Derived,
+        (true, false, false, false, false, false)
+    ),
+    field_desc!(
+        "search.rating100",
+        &[ViewSourceKind::Search],
+        Integer,
+        Rating,
+        FMT_RATING,
+        Eav,
+        (true, true, true, false, false, false)
+    ),
+    field_desc!(
+        "search.mediaKind",
+        &[ViewSourceKind::Search],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, false, false, false)
+    ),
+    field_desc!(
+        "search.sourceProvider",
+        &[ViewSourceKind::Search],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, false, false, false)
+    ),
     // --- Similar ---
-    field_desc!("similarity", &[ViewSourceKind::Similar], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, true, true, false)),
-    field_desc!("tierOrder", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Derived, (true, false, false, false, true, false)),
-    field_desc!("savingsBand", &[ViewSourceKind::Similar], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, true, true, false)),
-    field_desc!("savingsBandOrder", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Derived, (true, false, false, false, true, false)),
-    field_desc!("cluster", &[ViewSourceKind::Similar], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, true, true, false)),
-    field_desc!("clusterKey", &[ViewSourceKind::Similar], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, false, true, false)),
-    field_desc!("clusterNum", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Derived, (true, false, true, false, true, false)),
-    field_desc!("reclaimableBytes", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Derived, (true, false, true, false, true, false)),
-    field_desc!("memberCount", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Derived, (true, false, true, false, true, false)),
-    field_desc!("clarityRank", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Derived, (true, false, false, false, true, false)),
-    field_desc!("clarityScore", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Derived, (true, false, true, false, true, false)),
-    field_desc!("clarityGrade", &[ViewSourceKind::Similar], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, true, true, false)),
-    field_desc!("effectiveResolution", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Derived, (true, false, true, false, true, false)),
-    field_desc!("bitrateBps", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Derived, (true, false, true, false, true, false)),
-    field_desc!("fileSize", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Eav, (true, false, true, false, true, false)),
-    field_desc!("similarityBps", &[ViewSourceKind::Similar], Integer, Number, FMT_NUMBER, Derived, (true, false, true, false, true, false)),
-    field_desc!("overlapMs", &[ViewSourceKind::Similar], Duration, Duration, FMT_DURATION, Derived, (true, false, true, false, true, false)),
-    field_desc!("algoVersion", &[ViewSourceKind::Similar], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, false, false, false)),
-    field_desc!("mediaKind", &[ViewSourceKind::Similar], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, true, true, false)),
-    field_desc!("file.latestImport", &[ViewSourceKind::Similar], Timestamp, Date, FMT_DATE, Derived, (true, false, true, false, true, false)),
-    field_desc!("file.title", &[ViewSourceKind::Similar], Text, Text, FMT_TEXT, Eav, (true, false, true, false, true, false)),
-
+    field_desc!(
+        "similarity",
+        &[ViewSourceKind::Similar],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "tierOrder",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, false, false, true, false)
+    ),
+    field_desc!(
+        "savingsBand",
+        &[ViewSourceKind::Similar],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "savingsBandOrder",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, false, false, true, false)
+    ),
+    field_desc!(
+        "cluster",
+        &[ViewSourceKind::Similar],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "clusterKey",
+        &[ViewSourceKind::Similar],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "clusterNum",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "reclaimableBytes",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "memberCount",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "clarityRank",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, false, false, true, false)
+    ),
+    field_desc!(
+        "clarityScore",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "clarityGrade",
+        &[ViewSourceKind::Similar],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "effectiveResolution",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "bitrateBps",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "fileSize",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Eav,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "similarityBps",
+        &[ViewSourceKind::Similar],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "overlapMs",
+        &[ViewSourceKind::Similar],
+        Duration,
+        Duration,
+        FMT_DURATION,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "algoVersion",
+        &[ViewSourceKind::Similar],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, false, false, false)
+    ),
+    field_desc!(
+        "mediaKind",
+        &[ViewSourceKind::Similar],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "file.latestImport",
+        &[ViewSourceKind::Similar],
+        Timestamp,
+        Date,
+        FMT_DATE,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "file.title",
+        &[ViewSourceKind::Similar],
+        Text,
+        Text,
+        FMT_TEXT,
+        Eav,
+        (true, false, true, false, true, false)
+    ),
     // --- Subscriptions ---
-    field_desc!("subscription.id", &[ViewSourceKind::Subscriptions], Text, Text, FMT_TEXT, Eav, (true, false, true, false, true, false)),
-    field_desc!("subscription.provider", &[ViewSourceKind::Subscriptions], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, true, true, false)),
-    field_desc!("subscription.name", &[ViewSourceKind::Subscriptions], Text, Text, FMT_TEXT, Eav, (true, true, true, false, true, false)),
-    field_desc!("subscription.enabled", &[ViewSourceKind::Subscriptions], Boolean, Toggle, FMT_TOGGLE_BADGE, Eav, (true, true, true, true, true, false)),
-    field_desc!("subscription.interval", &[ViewSourceKind::Subscriptions], Duration, Duration, FMT_DURATION, Eav, (true, true, true, false, true, false)),
-    field_desc!("subscription.kind", &[ViewSourceKind::Subscriptions], Text, Badge, FMT_BADGE_TEXT, Eav, (true, false, true, true, true, false)),
-    field_desc!("schedule.nextRun", &[ViewSourceKind::Subscriptions], Timestamp, Date, FMT_DATE, Derived, (true, false, true, false, true, false)),
-    field_desc!("schedule.blockedReason", &[ViewSourceKind::Subscriptions], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, false, false, false)),
-    field_desc!("route.configured", &[ViewSourceKind::Subscriptions], Text, Badge, FMT_BADGE_TEXT, Eav, (true, true, false, false, false, false)),
-    field_desc!("route.effective", &[ViewSourceKind::Subscriptions], Text, Badge, FMT_BADGE_TEXT, Derived, (true, false, true, false, false, false)),
-    field_desc!("history.lastRunAt", &[ViewSourceKind::Subscriptions], Timestamp, Date, FMT_DATE, History, (true, false, true, false, true, false)),
-    field_desc!("history.lastImported", &[ViewSourceKind::Subscriptions], Integer, Number, FMT_NUMBER, History, (true, false, true, false, true, false)),
-    field_desc!("history.lastStatus", &[ViewSourceKind::Subscriptions], Text, Badge, FMT_BADGE_TEXT, History, (true, false, true, true, true, false)),
-
+    field_desc!(
+        "subscription.id",
+        &[ViewSourceKind::Subscriptions],
+        Text,
+        Text,
+        FMT_TEXT,
+        Eav,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "subscription.provider",
+        &[ViewSourceKind::Subscriptions],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "subscription.name",
+        &[ViewSourceKind::Subscriptions],
+        Text,
+        Text,
+        FMT_TEXT,
+        Eav,
+        (true, true, true, false, true, false)
+    ),
+    field_desc!(
+        "subscription.enabled",
+        &[ViewSourceKind::Subscriptions],
+        Boolean,
+        Toggle,
+        FMT_TOGGLE_BADGE,
+        Eav,
+        (true, true, true, true, true, false)
+    ),
+    field_desc!(
+        "subscription.interval",
+        &[ViewSourceKind::Subscriptions],
+        Duration,
+        Duration,
+        FMT_DURATION,
+        Eav,
+        (true, true, true, false, true, false)
+    ),
+    field_desc!(
+        "subscription.kind",
+        &[ViewSourceKind::Subscriptions],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "schedule.nextRun",
+        &[ViewSourceKind::Subscriptions],
+        Timestamp,
+        Date,
+        FMT_DATE,
+        Derived,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "schedule.blockedReason",
+        &[ViewSourceKind::Subscriptions],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, false, false, false)
+    ),
+    field_desc!(
+        "route.configured",
+        &[ViewSourceKind::Subscriptions],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Eav,
+        (true, true, false, false, false, false)
+    ),
+    field_desc!(
+        "route.effective",
+        &[ViewSourceKind::Subscriptions],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Derived,
+        (true, false, true, false, false, false)
+    ),
+    field_desc!(
+        "history.lastRunAt",
+        &[ViewSourceKind::Subscriptions],
+        Timestamp,
+        Date,
+        FMT_DATE,
+        History,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "history.lastImported",
+        &[ViewSourceKind::Subscriptions],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        History,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "history.lastStatus",
+        &[ViewSourceKind::Subscriptions],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        History,
+        (true, false, true, true, true, false)
+    ),
     // --- Jobs ---
-    field_desc!("job.id", &[ViewSourceKind::Jobs], Text, Text, FMT_TEXT, History, (true, false, true, false, true, false)),
-    field_desc!("job.name", &[ViewSourceKind::Jobs], Text, Text, FMT_TEXT, History, (true, false, true, false, true, false)),
-    field_desc!("job.workspace", &[ViewSourceKind::Jobs], Text, Badge, FMT_BADGE_TEXT, History, (true, false, true, true, true, false)),
-    field_desc!("job.node", &[ViewSourceKind::Jobs], Text, Badge, FMT_BADGE_TEXT, History, (true, false, true, true, true, false)),
-    field_desc!("job.status", &[ViewSourceKind::Jobs], Text, Badge, FMT_BADGE_TEXT, History, (true, false, true, true, true, false)),
-    field_desc!("job.stage", &[ViewSourceKind::Jobs], Text, Badge, FMT_BADGE_TEXT, Live, (true, false, true, false, false, true)),
-    field_desc!("job.createdAt", &[ViewSourceKind::Jobs], Timestamp, Date, FMT_DATE, History, (true, false, true, false, true, false)),
-    field_desc!("job.finishedAt", &[ViewSourceKind::Jobs], Timestamp, Date, FMT_DATE, History, (true, false, true, false, true, false)),
-    field_desc!("job.processedCount", &[ViewSourceKind::Jobs], Integer, Number, FMT_NUMBER, Live, (true, false, false, false, false, true)),
-    field_desc!("job.importedCount", &[ViewSourceKind::Jobs], Integer, Number, FMT_NUMBER, History, (true, false, true, false, true, false)),
-
+    field_desc!(
+        "job.id",
+        &[ViewSourceKind::Jobs],
+        Text,
+        Text,
+        FMT_TEXT,
+        History,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "job.name",
+        &[ViewSourceKind::Jobs],
+        Text,
+        Text,
+        FMT_TEXT,
+        History,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "job.workspace",
+        &[ViewSourceKind::Jobs],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        History,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "job.node",
+        &[ViewSourceKind::Jobs],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        History,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "job.status",
+        &[ViewSourceKind::Jobs],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        History,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "job.stage",
+        &[ViewSourceKind::Jobs],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Live,
+        (true, false, true, false, false, true)
+    ),
+    field_desc!(
+        "job.createdAt",
+        &[ViewSourceKind::Jobs],
+        Timestamp,
+        Date,
+        FMT_DATE,
+        History,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "job.finishedAt",
+        &[ViewSourceKind::Jobs],
+        Timestamp,
+        Date,
+        FMT_DATE,
+        History,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "job.processedCount",
+        &[ViewSourceKind::Jobs],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Live,
+        (true, false, false, false, false, true)
+    ),
+    field_desc!(
+        "job.importedCount",
+        &[ViewSourceKind::Jobs],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        History,
+        (true, false, true, false, true, false)
+    ),
     // --- JobTargets ---
-    field_desc!("target.key", &[ViewSourceKind::JobTargets], Text, Text, FMT_TEXT, History, (true, false, true, false, true, false)),
-    field_desc!("target.name", &[ViewSourceKind::JobTargets], Text, Text, FMT_TEXT, History, (true, false, true, false, true, false)),
-    field_desc!("target.mediaKind", &[ViewSourceKind::JobTargets], Text, Badge, FMT_BADGE_TEXT, History, (true, false, true, true, true, false)),
-    field_desc!("target.status", &[ViewSourceKind::JobTargets], Text, Badge, FMT_BADGE_TEXT, History, (true, false, true, true, true, false)),
-    field_desc!("target.stage", &[ViewSourceKind::JobTargets], Text, Badge, FMT_BADGE_TEXT, Live, (true, false, false, false, false, true)),
-    field_desc!("target.attempt", &[ViewSourceKind::JobTargets], Integer, Number, FMT_NUMBER, Live, (true, false, false, false, false, true)),
-    field_desc!("target.outcome", &[ViewSourceKind::JobTargets], Text, Badge, FMT_BADGE_TEXT, History, (true, false, true, true, true, false)),
-
+    field_desc!(
+        "target.key",
+        &[ViewSourceKind::JobTargets],
+        Text,
+        Text,
+        FMT_TEXT,
+        History,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "target.name",
+        &[ViewSourceKind::JobTargets],
+        Text,
+        Text,
+        FMT_TEXT,
+        History,
+        (true, false, true, false, true, false)
+    ),
+    field_desc!(
+        "target.mediaKind",
+        &[ViewSourceKind::JobTargets],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        History,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "target.status",
+        &[ViewSourceKind::JobTargets],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        History,
+        (true, false, true, true, true, false)
+    ),
+    field_desc!(
+        "target.stage",
+        &[ViewSourceKind::JobTargets],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Live,
+        (true, false, false, false, false, true)
+    ),
+    field_desc!(
+        "target.attempt",
+        &[ViewSourceKind::JobTargets],
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Live,
+        (true, false, false, false, false, true)
+    ),
+    field_desc!(
+        "target.outcome",
+        &[ViewSourceKind::JobTargets],
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        History,
+        (true, false, true, true, true, false)
+    ),
     // --- Live observation fields (NEVER sortable or groupable in v1!) ---
-    field_desc!("run.stage", LIVE_RUN_SOURCES, Text, Badge, FMT_BADGE_TEXT, Live, (true, false, false, false, false, true)),
-    field_desc!("run.progress", LIVE_RUN_SOURCES, Progress, Progress, FMT_PROGRESS, Live, (true, false, false, false, false, true)),
-    field_desc!("run.rate", LIVE_RUN_SOURCES, Integer, Number, FMT_NUMBER, Live, (true, false, false, false, false, true)),
-    field_desc!("run.eta", LIVE_RUN_SOURCES, Duration, Duration, FMT_DURATION, Live, (true, false, false, false, false, true)),
+    field_desc!(
+        "run.stage",
+        LIVE_RUN_SOURCES,
+        Text,
+        Badge,
+        FMT_BADGE_TEXT,
+        Live,
+        (true, false, false, false, false, true)
+    ),
+    field_desc!(
+        "run.progress",
+        LIVE_RUN_SOURCES,
+        Progress,
+        Progress,
+        FMT_PROGRESS,
+        Live,
+        (true, false, false, false, false, true)
+    ),
+    field_desc!(
+        "run.rate",
+        LIVE_RUN_SOURCES,
+        Integer,
+        Number,
+        FMT_NUMBER,
+        Live,
+        (true, false, false, false, false, true)
+    ),
+    field_desc!(
+        "run.eta",
+        LIVE_RUN_SOURCES,
+        Duration,
+        Duration,
+        FMT_DURATION,
+        Live,
+        (true, false, false, false, false, true)
+    ),
 ];
 
 const ACTIONS: &[ActionDescriptor] = &[
@@ -581,7 +1413,9 @@ fn validate_source(source: &ViewSource) -> Result<(), ConnectError> {
             }
             if !subroot.is_empty() {
                 validate_components(subroot, MAX_SUBROOT_COMPONENTS).map_err(|_| {
-                    ConnectError::invalid_argument("source.subroot: invalid directory path component")
+                    ConnectError::invalid_argument(
+                        "source.subroot: invalid directory path component",
+                    )
                 })?;
             }
         }
@@ -829,7 +1663,12 @@ fn validate_predicate(
             )?;
         }
         AppPredicate::TimeRange(wrapped) => {
-            validate_time_range(source, &wrapped.time_range, fields, &format!("{path}.time_range"))?;
+            validate_time_range(
+                source,
+                &wrapped.time_range,
+                fields,
+                &format!("{path}.time_range"),
+            )?;
         }
         AppPredicate::Field(fp) => {
             validate_field_predicate(source, fp, fields, path)?;
@@ -962,9 +1801,9 @@ fn validate_scalar_for_type(
     path: &str,
 ) -> Result<(), ConnectError> {
     let valid = match ty {
-        FieldValueType::Text | FieldValueType::StringList => {
-            value.as_str().is_some_and(|s| s.len() <= 2048 && !s.contains('\0'))
-        }
+        FieldValueType::Text | FieldValueType::StringList => value
+            .as_str()
+            .is_some_and(|s| s.len() <= 2048 && !s.contains('\0')),
         FieldValueType::Integer | FieldValueType::Timestamp | FieldValueType::Duration => {
             value.as_i64().is_some()
         }

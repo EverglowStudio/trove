@@ -329,7 +329,11 @@ impl Publication {
         space: &ItemSpaceKey,
         mut source: LibraryEntry,
     ) -> Result<Media> {
-        let original_file = source.file.as_ref().ok_or(LibraryError::InvalidInput)?.clone();
+        let original_file = source
+            .file
+            .as_ref()
+            .ok_or(LibraryError::InvalidInput)?
+            .clone();
         let original = original_file.hash.clone();
         let mut file = self.file.clone();
         // Compare the raw published ItemFile before this recipe-only MIME override.

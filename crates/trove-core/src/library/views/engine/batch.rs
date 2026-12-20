@@ -573,7 +573,9 @@ pub async fn fetch_assertions_batched(
                                         selection: ItemSelection::Query {
                                             query: ItemQuery {
                                                 scope: ItemQueryScope::All,
-                                                predicate: ItemPredicate::Ids { ids: chunk.clone() },
+                                                predicate: ItemPredicate::Ids {
+                                                    ids: chunk.clone(),
+                                                },
                                                 order: Vec::new(),
                                             },
                                         },

@@ -49,8 +49,8 @@ pub async fn wait_for_inputs(
     let inputs = views.len() + 1;
     tracing::info!(target: "trove::sync", operation = "mount_inputs", outcome = "waiting", inputs);
     let result = tokio::time::timeout(deadline, async {
-        let inputs = std::iter::once((root, DIRECTORY_TYPE))
-            .chain(views.iter().map(|id| (*id, VIEW_TYPE)));
+        let inputs =
+            std::iter::once((root, DIRECTORY_TYPE)).chain(views.iter().map(|id| (*id, VIEW_TYPE)));
         for (id, required_type) in inputs {
             loop {
                 changes.borrow_and_update().clone()?;

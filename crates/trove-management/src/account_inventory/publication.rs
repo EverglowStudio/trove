@@ -620,8 +620,7 @@ pub(super) async fn prepare_publication<'a>(
     if previous.len() > MAX_INVENTORY_ROWS {
         return Err(Error::Capacity);
     }
-    let mirror =
-        batch.complete && !has_indeterminate && rule.mode == ReconciliationMode::Mirror;
+    let mirror = batch.complete && !has_indeterminate && rule.mode == ReconciliationMode::Mirror;
     let mut pause_candidates = Vec::new();
     for row in previous {
         if let Some(existing) = desired.remove(&row.target) {

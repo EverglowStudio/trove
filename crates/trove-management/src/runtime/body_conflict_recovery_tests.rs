@@ -2594,9 +2594,7 @@ async fn exercise_rolling_lifecycle_body_conflict_fencing(url: &str) {
     );
 
     assert_eq!(
-        mgmt_b
-            .active_projection_repair_loops
-            .load(Ordering::SeqCst),
+        mgmt_b.active_projection_repair_loops.load(Ordering::SeqCst),
         0,
         "standby must spawn zero run_projection_repairs loops"
     );
@@ -2673,11 +2671,7 @@ async fn exercise_rolling_lifecycle_body_conflict_fencing(url: &str) {
 
     // Wait briefly for Host B's single run_projection_repairs loop to register.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while mgmt_b
-            .active_projection_repair_loops
-            .load(Ordering::SeqCst)
-            != 1
-        {
+        while mgmt_b.active_projection_repair_loops.load(Ordering::SeqCst) != 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -2740,23 +2734,14 @@ async fn exercise_rolling_lifecycle_body_conflict_fencing(url: &str) {
         Duration::ZERO,
     );
     tokio::time::timeout(Duration::from_secs(5), async {
-        while mgmt_a
-            .active_projection_repair_loops
-            .load(Ordering::SeqCst)
-            != 0
-        {
+        while mgmt_a.active_projection_repair_loops.load(Ordering::SeqCst) != 0 {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })
     .await
     .expect("fenced Host A background run_projection_repairs must exit cleanly without requeuing");
     assert!(
-        mgmt_a
-            .failures
-            .lock()
-            .expect("failures")
-            .first
-            .is_none(),
+        mgmt_a.failures.lock().expect("failures").first.is_none(),
         "fenced background projection repair must not record failure"
     );
 
@@ -2812,9 +2797,7 @@ async fn exercise_rolling_lifecycle_body_conflict_fencing(url: &str) {
     let handoff = mgmt_b.prepare_handoff(5_000).await.unwrap();
     assert!(handoff.drained_cleanly);
     assert_eq!(
-        mgmt_b
-            .active_projection_repair_loops
-            .load(Ordering::SeqCst),
+        mgmt_b.active_projection_repair_loops.load(Ordering::SeqCst),
         0,
         "prepare_handoff must stop run_projection_repairs cleanly"
     );
@@ -2834,11 +2817,7 @@ async fn exercise_rolling_lifecycle_body_conflict_fencing(url: &str) {
 
     mgmt_b.resume_from_handoff(&fix.workspace).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while mgmt_b
-            .active_projection_repair_loops
-            .load(Ordering::SeqCst)
-            != 1
-        {
+        while mgmt_b.active_projection_repair_loops.load(Ordering::SeqCst) != 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -2847,9 +2826,7 @@ async fn exercise_rolling_lifecycle_body_conflict_fencing(url: &str) {
     // Give any accidental duplicate spawn a moment to appear and assert strictly == 1.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
-        mgmt_b
-            .active_projection_repair_loops
-            .load(Ordering::SeqCst),
+        mgmt_b.active_projection_repair_loops.load(Ordering::SeqCst),
         1,
         "resume_from_handoff must never spawn duplicate run_projection_repairs loops"
     );
@@ -2916,7 +2893,9 @@ async fn exercise_rolling_lifecycle_body_conflict_fencing(url: &str) {
     let _ = mgmt_a.demote_owner().await;
     let _ = mgmt_a.close().await;
     let _ = mgmt_b.close().await;
-    drop((mgmt_a, mgmt_b, jobs_a, jobs_b, store_a, store_b, ingest_a, ingest_b));
+    drop((
+        mgmt_a, mgmt_b, jobs_a, jobs_b, store_a, store_b, ingest_a, ingest_b,
+    ));
     let _ = host_a.close().await;
     let _ = host_b.close().await;
     let _ = logging_a.close().await;
@@ -2932,7 +2911,10 @@ async fn exercise_rolling_lifecycle_body_conflict_fencing(url: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn sqlite_rolling_lifecycle_body_conflict_fencing() {
     let dir = tempfile::tempdir().unwrap();
-    let url = format!("sqlite:{}", dir.path().join("rolling-body-fence.db").display());
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("rolling-body-fence.db").display()
+    );
     Box::pin(exercise_rolling_lifecycle_body_conflict_fencing(&url)).await;
 }
 
@@ -3047,8 +3029,7 @@ async fn p0_2_concurrent_body_conflict_resolutions_serialize_without_unlocking_u
     for f in [&fix, &fix_patch_race] {
         let lib = store.library(&f.workspace).unwrap();
         let err = Box::pin(
-            Publications::new(&store, &platform, None)
-                .drain_with_retry(&lib, &jobs, &f.req, &stop),
+            Publications::new(&store, &platform, None).drain_with_retry(&lib, &jobs, &f.req, &stop),
         )
         .await
         .unwrap_err();
@@ -3064,7 +3045,10 @@ async fn p0_2_concurrent_body_conflict_resolutions_serialize_without_unlocking_u
     //    for the same conflict ID using the workspace projection mutex:
     //    `KeepUserBody` acquires the FIFO mutex first, locks `["body", "summary"]`, and clears C1;
     //    `AcceptProviderBody` enters second, observes C1 gone, and fails WITHOUT unlocking user fields!
-    let held_lock = management.projection_lock(&fix.workspace).lock_owned().await;
+    let held_lock = management
+        .projection_lock(&fix.workspace)
+        .lock_owned()
+        .await;
     let keep_task = {
         let mgmt = management.clone();
         let ws = fix.workspace.clone();
@@ -3104,7 +3088,10 @@ async fn p0_2_concurrent_body_conflict_resolutions_serialize_without_unlocking_u
 
     let keep_res = keep_task.await.unwrap();
     let accept_res = accept_task.await.unwrap();
-    assert!(keep_res.is_ok(), "KeepUserBody must win cleanly: {keep_res:?}");
+    assert!(
+        keep_res.is_ok(),
+        "KeepUserBody must win cleanly: {keep_res:?}"
+    );
     assert!(
         matches!(accept_res, Err(Error::NotFound | Error::Conflict)),
         "losing concurrent AcceptProviderBody must fail cleanly, got {accept_res:?}"
@@ -3328,7 +3315,10 @@ async fn p1_5_patch_catalog_metadata_respects_management_drain_admission() {
     let tag_id = created.created_items["tag"].clone();
 
     // 1. Start an in-flight mutating work PatchCatalogMetadata blocked on projection_lock.
-    let held_lock = management.projection_lock(&fix.workspace).lock_owned().await;
+    let held_lock = management
+        .projection_lock(&fix.workspace)
+        .lock_owned()
+        .await;
     let in_flight_patch = {
         let mgmt = management.clone();
         let ws = fix.workspace.clone();
@@ -3351,13 +3341,12 @@ async fn p1_5_patch_catalog_metadata_respects_management_drain_admission() {
     // Wait until the in-flight patch has acquired its `admit_work()` token.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if management
+            if !management
                 .admission
                 .lock()
                 .expect("management admission")
                 .work
-                .len()
-                > 0
+                .is_empty()
             {
                 break;
             }
@@ -3422,10 +3411,9 @@ async fn p1_5_patch_catalog_metadata_respects_management_drain_admission() {
     // Verify non-work item remained untouched.
     let tag_item = lib.catalog().get(tag_id.clone()).await.unwrap();
     assert!(
-        tag_item
+        !tag_item
             .properties
-            .get(trove_core::library::catalog::facts::EXT_PROPERTY)
-            .is_none(),
+            .contains_key(trove_core::library::catalog::facts::EXT_PROPERTY),
         "rejected non-work ext patch during drain must make zero mutations"
     );
 
@@ -3437,8 +3425,14 @@ async fn p1_5_patch_catalog_metadata_respects_management_drain_admission() {
     // Confirm queued/active reaches 0 (the scenario fixture had an already-completed job, so
     // `drain_status` must report ready == true now that the in-flight work token dropped).
     let status = management.drain_status(drain.token.clone()).await.unwrap();
-    assert_eq!(status.active, 0, "active work must return to 0 after patch finishes");
-    assert!(status.ready, "drain must be ready after patch completes: {status:?}");
+    assert_eq!(
+        status.active, 0,
+        "active work must return to 0 after patch finishes"
+    );
+    assert!(
+        status.ready,
+        "drain must be ready after patch completes: {status:?}"
+    );
     let sealed = management.seal_drain(drain.token).await.unwrap();
     assert!(sealed.ready);
 

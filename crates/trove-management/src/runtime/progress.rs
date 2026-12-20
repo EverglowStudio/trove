@@ -216,7 +216,11 @@ fn apply_meter_to_progress(value: &mut JobProgress, snap: &JobMeterSnapshot) {
     value.waiting_reason = snap.waiting_reason.into();
     value.observation_stale = snap.observation_stale;
     value.exact_percent = snap.exact_percent;
-    value.stage_meters = snap.stage_meters.iter().map(StageSnapshot::to_wire).collect();
+    value.stage_meters = snap
+        .stage_meters
+        .iter()
+        .map(StageSnapshot::to_wire)
+        .collect();
     for active in &mut value.active_targets {
         if let Some(target) = snap.targets.get(&active.target_key) {
             apply_target_meter_to_active(active, target);
@@ -260,7 +264,10 @@ fn apply_target_meter_to_active(active: &mut ActiveTargetProgress, target: &Targ
             .phase
             .as_known()
             .unwrap_or(TaskPhase::Unspecified);
-        let active_unit = active_stage.unit.as_known().unwrap_or(TaskUnit::Unspecified);
+        let active_unit = active_stage
+            .unit
+            .as_known()
+            .unwrap_or(TaskUnit::Unspecified);
         // Strictly project the `(active_phase, active_unit)` stage's own `stage_instance`
         // without falling back across phases.
         let stage_instance = target
@@ -278,10 +285,7 @@ fn apply_target_meter_to_active(active: &mut ActiveTargetProgress, target: &Targ
         .collect();
 }
 
-pub(crate) fn apply_target_meter_to_job_target(
-    wire: &mut JobTarget,
-    target: &TargetMeterSnapshot,
-) {
+pub(crate) fn apply_target_meter_to_job_target(wire: &mut JobTarget, target: &TargetMeterSnapshot) {
     wire.attempt = target.attempt;
     wire.stage_instance = target.stage_instance;
     wire.observation_id.clone_from(&target.observation_id);
@@ -1723,7 +1727,11 @@ impl DelegatedExecution {
                 finish.finish(Err(Failure::record(Error::Closed, "shutdown")));
             }
         }
-        self.monitor.handle.lock().expect("delegated monitor").take()
+        self.monitor
+            .handle
+            .lock()
+            .expect("delegated monitor")
+            .take()
     }
 }
 
@@ -1866,20 +1874,19 @@ fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_i
                 } else {
                     TaskTotalKind::Unknown
                 };
-                let transfer_stage_instance =
-                    if input.target_key.as_deref() == Some(slot.target_key.as_str())
-                        && focused_stage.is_some_and(|(fp, fu, _)| {
-                            fp == TaskPhase::Transfer && fu == TaskUnit::Bytes
-                        })
-                    {
-                        focused_stage_instance
-                    } else {
-                        meter.target_stage_instance(
-                            &slot.target_key,
-                            TaskPhase::Transfer,
-                            TaskUnit::Bytes,
-                        )
-                    };
+                let transfer_stage_instance = if input.target_key.as_deref()
+                    == Some(slot.target_key.as_str())
+                    && focused_stage.is_some_and(|(fp, fu, _)| {
+                        fp == TaskPhase::Transfer && fu == TaskUnit::Bytes
+                    }) {
+                    focused_stage_instance
+                } else {
+                    meter.target_stage_instance(
+                        &slot.target_key,
+                        TaskPhase::Transfer,
+                        TaskUnit::Bytes,
+                    )
+                };
                 observations.push(TargetObservation {
                     target_key: slot.target_key.clone(),
                     phase: TaskPhase::Transfer,
@@ -1927,11 +1934,8 @@ fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_i
                 } else {
                     TaskTotalKind::Unknown
                 };
-                let transfer_stage_instance = meter.target_stage_instance(
-                    target_key,
-                    TaskPhase::Transfer,
-                    TaskUnit::Bytes,
-                );
+                let transfer_stage_instance =
+                    meter.target_stage_instance(target_key, TaskPhase::Transfer, TaskUnit::Bytes);
                 observations.push(TargetObservation {
                     target_key: target_key.clone(),
                     phase: TaskPhase::Transfer,

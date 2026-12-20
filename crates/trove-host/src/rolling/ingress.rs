@@ -140,8 +140,9 @@ impl IngressConfig {
     }
 
     pub fn instance_control_socket_path(&self, instance_id: &str) -> PathBuf {
-        self.slots_dir
-            .join(format!("{INSTANCE_CONTROL_SOCKET_PREFIX}{instance_id}.sock"))
+        self.slots_dir.join(format!(
+            "{INSTANCE_CONTROL_SOCKET_PREFIX}{instance_id}.sock"
+        ))
     }
 
     pub fn state_file_path(&self) -> PathBuf {
@@ -435,7 +436,10 @@ struct SharedIngress {
     tls_acceptor: TlsAcceptor,
     tls_connector: TlsConnector,
     h2_pool: AsyncMutex<
-        HashMap<(String, EndpointKind), hyper::client::conn::http2::SendRequest<TrackedRequestBody>>,
+        HashMap<
+            (String, EndpointKind),
+            hyper::client::conn::http2::SendRequest<TrackedRequestBody>,
+        >,
     >,
 }
 
@@ -679,7 +683,9 @@ impl SharedIngress {
                 last_progress = now_progress;
                 let since_last = self.activity.since_last_progress();
                 if since_last < grace {
-                    wait_budget = grace.saturating_sub(since_last).max(Duration::from_millis(1));
+                    wait_budget = grace
+                        .saturating_sub(since_last)
+                        .max(Duration::from_millis(1));
                     continue;
                 }
             }
@@ -1178,20 +1184,20 @@ impl Ingress {
         handoff_control_stop.cancel();
         let _ = handoff_control_task.await;
 
-        let (merged_config, acceptors, control_guard, control_listener, bound) =
-            match handoff_phase {
-                Ok(Some(state)) => state,
-                Ok(None) => {
-                    instance_control_stop.cancel();
-                    let _ = instance_control_task.await;
-                    return Ok(());
-                }
-                Err(error) => {
-                    instance_control_stop.cancel();
-                    let _ = instance_control_task.await;
-                    return Err(error);
-                }
-            };
+        let (merged_config, acceptors, control_guard, control_listener, bound) = match handoff_phase
+        {
+            Ok(Some(state)) => state,
+            Ok(None) => {
+                instance_control_stop.cancel();
+                let _ = instance_control_task.await;
+                return Ok(());
+            }
+            Err(error) => {
+                instance_control_stop.cancel();
+                let _ = instance_control_task.await;
+                return Err(error);
+            }
+        };
 
         run_ingress_lifecycle_with_acceptors(
             merged_config,
@@ -2188,7 +2194,9 @@ fn is_connect_request(headers: &HeaderMap) -> bool {
             let media = ct.split(';').next().unwrap_or("").trim();
             media.eq_ignore_ascii_case("application/proto")
                 || media.eq_ignore_ascii_case("application/json")
-                || media.to_ascii_lowercase().starts_with("application/connect+")
+                || media
+                    .to_ascii_lowercase()
+                    .starts_with("application/connect+")
         })
 }
 
@@ -3266,7 +3274,10 @@ mod tests {
             .await
             .expect("reboot recovery must not hang waiting for dead sender")
             .unwrap();
-        assert_eq!(bound.platform_socket, analyzer_sockets_dir.join("platform.sock"));
+        assert_eq!(
+            bound.platform_socket,
+            analyzer_sockets_dir.join("platform.sock")
+        );
         assert_eq!(
             bound.management_socket,
             client_sockets_dir.join("management.sock")
@@ -3300,7 +3311,12 @@ mod tests {
         let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
         let client_sockets_dir = dir.path().join("client-sockets");
         let blue_dir = slots_dir.join("blue");
-        for d in [&slots_dir, &analyzer_sockets_dir, &client_sockets_dir, &blue_dir] {
+        for d in [
+            &slots_dir,
+            &analyzer_sockets_dir,
+            &client_sockets_dir,
+            &blue_dir,
+        ] {
             ensure_private_dir(d).unwrap();
         }
 
@@ -3371,7 +3387,9 @@ mod tests {
         let handoff_sock = h_rx.await.unwrap();
 
         // Send HandoffFds frame and IMMEDIATELY drop the control connection without reading reply!
-        let mut raw_ctrl = UnixStream::connect(&bound_old.control_socket).await.unwrap();
+        let mut raw_ctrl = UnixStream::connect(&bound_old.control_socket)
+            .await
+            .unwrap();
         write_frame(
             &mut raw_ctrl,
             &IngressRequest::HandoffFds {
@@ -4163,10 +4181,8 @@ mod tests {
         .await;
         let blue_plat = blue_dir.join("platform.sock");
         let blue_mgmt = blue_dir.join("management.sock");
-        let _bp =
-            spawn_unix_h2_backend(blue_plat.clone(), "blue-plat", backend_stop.clone()).await;
-        let _bm =
-            spawn_unix_h2_backend(blue_mgmt.clone(), "blue-mgmt", backend_stop.clone()).await;
+        let _bp = spawn_unix_h2_backend(blue_plat.clone(), "blue-plat", backend_stop.clone()).await;
+        let _bm = spawn_unix_h2_backend(blue_mgmt.clone(), "blue-mgmt", backend_stop.clone()).await;
 
         let mut slots = BTreeMap::new();
         slots.insert(
@@ -4349,7 +4365,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn activity_aware_drain_keeps_progressing_stream_alive_past_drain_grace_and_exits_when_stalled()
-    {
+     {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let slots_dir = dir.path().join("slots");
         let analyzer_sockets_dir = dir.path().join("analyzer-sockets");

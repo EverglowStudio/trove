@@ -9,14 +9,14 @@ pub mod image_preview;
 pub mod mount;
 #[cfg(feature = "nas")]
 pub mod nas_rollout;
-#[cfg(all(unix, feature = "nas"))]
-pub mod rolling;
 pub mod nofile;
 #[cfg(not(target_os = "ios"))]
 pub mod processing_worker;
 pub mod product_runtime;
 pub mod progress;
 pub mod remote_remux;
+#[cfg(all(unix, feature = "nas"))]
+pub mod rolling;
 pub mod search_warmup;
 pub mod startup;
 pub mod subscription_pull;
@@ -880,7 +880,12 @@ impl Drop for TroveHost {
             self.local_stop.cancel();
             self.platform_stop.cancel();
             self.file_grants.clear();
-            if let Some(http) = self.file_http.lock().expect("Trove host file_http").as_ref() {
+            if let Some(http) = self
+                .file_http
+                .lock()
+                .expect("Trove host file_http")
+                .as_ref()
+            {
                 http.begin_close();
             }
             self.files.ingest().begin_close();

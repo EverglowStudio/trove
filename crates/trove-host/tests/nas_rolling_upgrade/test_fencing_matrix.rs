@@ -44,8 +44,7 @@ use super::{
         P1_POST_429_SUB_TARGET, P1_RESUME_FILE_BYTES, P1_RESUME_FILE_ID,
         P1_SECONDARY_TAKEOVER_BYTES, P1_SECONDARY_TAKEOVER_ID, P1_UNACK_PRESERVE_BYTES,
         P1_UNACK_PRESERVE_ID, P1_UNWIND_FILE_BYTES, P1_UNWIND_FILE_ID, PROVIDER_ARTIFACT_V1,
-        PROVIDER_ID, RATE_LIMIT_SUB_TARGET, external_format,
-        write_plugins_manifest_with_extra_env,
+        PROVIDER_ID, RATE_LIMIT_SUB_TARGET, external_format, write_plugins_manifest_with_extra_env,
     },
     space, stream_file_hashes,
     test_continuous_upgrade::{
@@ -296,7 +295,12 @@ pub async fn run() {
         .await
         .expect("submit fenced baseline job");
     let stale_claim = job_store_a
-        .claim(&fenced_job_key, owner_a.identity(), "fencing-host-a", 60_000)
+        .claim(
+            &fenced_job_key,
+            owner_a.identity(),
+            "fencing-host-a",
+            60_000,
+        )
         .await
         .expect("claim fenced baseline job");
 
@@ -531,7 +535,11 @@ pub async fn run() {
         })
         .await
         .expect("Host A must continue serving writes after standby crash");
-    assert!(alive_write.created_items.contains_key("after-standby-crash"));
+    assert!(
+        alive_write
+            .created_items
+            .contains_key("after-standby-crash")
+    );
 
     // =========================================================================
     // 5a) Record 429 / Retry-After ProviderHold + open ProviderWindow + dispatch_fenced on Host A
@@ -539,7 +547,8 @@ pub async fn run() {
     let mgmt_a = rpc::connect(&env.slots_dir.join("blue/management.sock"))
         .await
         .expect("connect blue management.sock");
-    let acct_rl = create_account_with_cred(&mgmt_a, "acct-rate-limit", "Rate-Limited Account", "rl").await;
+    let acct_rl =
+        create_account_with_cred(&mgmt_a, "acct-rate-limit", "Rate-Limited Account", "rl").await;
     let rl_sub = ensure_sub(
         &mgmt_a,
         &node_id,
@@ -597,10 +606,9 @@ pub async fn run() {
 
     let (ext_op_id, ext_dispatch_id, ext_dispatch_task) =
         start_real_dispatch_fenced_paid_op(&mgmt_a, &node_id, &dispatch_log_path).await;
-    let (pre_phase, pre_unc) =
-        read_external_dispatch_phase(store_b.connection(), &ext_dispatch_id)
-            .await
-            .expect("real dispatch_fenced row must exist in PG");
+    let (pre_phase, pre_unc) = read_external_dispatch_phase(store_b.connection(), &ext_dispatch_id)
+        .await
+        .expect("real dispatch_fenced row must exist in PG");
     assert_eq!(pre_phase, "dispatch_fenced");
     assert_eq!(pre_unc, None);
 
@@ -670,8 +678,20 @@ pub async fn run() {
     // in `TransferPhase::ReadyToPublish`!
     lost_gate.release_all();
     unack_gate.release_all();
-    wait_source_completed(&http_source, &lost_notify_path, &lost_gate, "lost-notify complete").await;
-    wait_source_completed(&http_source, &unack_path, &unack_gate, "unack-preserve complete").await;
+    wait_source_completed(
+        &http_source,
+        &lost_notify_path,
+        &lost_gate,
+        "lost-notify complete",
+    )
+    .await;
+    wait_source_completed(
+        &http_source,
+        &unack_path,
+        &unack_gate,
+        "unack-preserve complete",
+    )
+    .await;
 
     let mut lost_client = connect_transfer_with_retry(&spawned_lost.socket_path).await;
     let ready_state = wait_transfer_phase(&mut lost_client, TransferPhase::ReadyToPublish).await;
@@ -817,7 +837,10 @@ pub async fn run() {
     let rev_after_first = lost_job_settled.revision;
 
     let lost_cas_path = cas_object_path(&cas_root, &lost_blake3);
-    assert!(lost_cas_path.is_file(), "Host B must seal lost-notify into CAS");
+    assert!(
+        lost_cas_path.is_file(),
+        "Host B must seal lost-notify into CAS"
+    );
     let (sealed_len, sealed_sha, sealed_b3) = stream_file_hashes(&lost_cas_path);
     assert_eq!(sealed_len, P1_LOST_NOTIFY_BYTES);
     assert_eq!(sealed_sha, lost_sha256);
@@ -933,14 +956,23 @@ pub async fn run() {
         .expect("full unack job after retry");
     assert_eq!(unack_job_after_retry.state, JobState::Completed);
     assert_eq!(unack_job_after_retry.published_files, 1);
-    assert_eq!(unack_job_after_retry.published_bytes, P1_UNACK_PRESERVE_BYTES);
     assert_eq!(
-        http_source.log_snapshot().requests_for_path(&unack_path).len(),
+        unack_job_after_retry.published_bytes,
+        P1_UNACK_PRESERVE_BYTES
+    );
+    assert_eq!(
+        http_source
+            .log_snapshot()
+            .requests_for_path(&unack_path)
+            .len(),
         1,
         "P1 #7: retry must reuse preserved ReadyToPublish worker with ZERO re-reads"
     );
     let unack_cas_path = cas_object_path(&cas_root, &unack_blake3);
-    assert!(unack_cas_path.is_file(), "P1 #7: unack CAS object must exist");
+    assert!(
+        unack_cas_path.is_file(),
+        "P1 #7: unack CAS object must exist"
+    );
     let (u_len, u_sha, u_b3) = stream_file_hashes(&unack_cas_path);
     assert_eq!(u_len, P1_UNACK_PRESERVE_BYTES);
     assert_eq!(u_sha, unack_sha256);
@@ -975,19 +1007,22 @@ pub async fn run() {
         "Host B must defer rate-limited subscription under preserved ProviderHold: {deferred:?}"
     );
 
-    let recovered_win_until =
-        read_provider_window_until(store_b.connection(), WORKSPACE_ID, PROVIDER_ID, &win_remote_key)
-            .await
-            .expect("ProviderWindow must exist with preserved cooldown deadline on Host B");
+    let recovered_win_until = read_provider_window_until(
+        store_b.connection(),
+        WORKSPACE_ID,
+        PROVIDER_ID,
+        &win_remote_key,
+    )
+    .await
+    .expect("ProviderWindow must exist with preserved cooldown deadline on Host B");
     assert!(
         recovered_win_until > now_ms,
         "recovered ProviderWindow cooldown must be in the future: {recovered_win_until} vs {now_ms}"
     );
 
-    let (phase, uncertainty) =
-        read_external_dispatch_phase(store_b.connection(), &ext_dispatch_id)
-            .await
-            .expect("external dispatch row must exist");
+    let (phase, uncertainty) = read_external_dispatch_phase(store_b.connection(), &ext_dispatch_id)
+        .await
+        .expect("external dispatch row must exist");
     assert_eq!(
         phase, "unknown",
         "dispatch_fenced paid op must transition to 'unknown' on Host B activation"
@@ -1070,23 +1105,22 @@ pub async fn run() {
     //    (0 + 180 -> 180s max), zero .spec.json + --spec-stdin, and PolicyBridge
     //    account hold + stale-epoch fencing blocking detached Read before fetch
     // =========================================================================
-    let (next_active, post_cutover_hold_ms) =
-        verify_p1_5_post_cutover_429_cooldown_and_restart(
-            &env,
-            &store_b,
-            &cas_root,
-            &current_exe,
-            &provider_wrapper,
-            &sup_sock,
-            &http_source,
-            &fail_once_dir,
-            &read_log_path,
-            &node_id,
-            &mut sup_client,
-            post_429_gate,
-            active,
-        )
-        .await;
+    let (next_active, post_cutover_hold_ms) = verify_p1_5_post_cutover_429_cooldown_and_restart(
+        &env,
+        &store_b,
+        &cas_root,
+        &current_exe,
+        &provider_wrapper,
+        &sup_sock,
+        &http_source,
+        &fail_once_dir,
+        &read_log_path,
+        &node_id,
+        &mut sup_client,
+        post_429_gate,
+        active,
+    )
+    .await;
     active = next_active;
 
     // =========================================================================
@@ -1471,9 +1505,13 @@ async fn verify_p1_1_deletion_suppression_and_ownership_conflict(
     )
     .await;
 
-    let mgmt_2 = rpc::connect(&env.slots_dir.join(&next_active.slot).join("management.sock"))
-        .await
-        .expect("connect post-cutover management.sock for P1 #1");
+    let mgmt_2 = rpc::connect(
+        &env.slots_dir
+            .join(&next_active.slot)
+            .join("management.sock"),
+    )
+    .await
+    .expect("connect post-cutover management.sock for P1 #1");
     let suppressed_run = wait_subscription_run_count(&mgmt_2, &sub_id, 2).await;
     assert_eq!(
         suppressed_run.state, "completed",
@@ -1784,9 +1822,13 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
         .expect("connect management.sock for P1 #5 setup");
 
     // Dedicated account + 2 subscriptions on the SAME account.
-    let acct_p1_5 =
-        create_account_with_cred(&mgmt_a, "acct-post-cutover-429", "Post-Cutover 429 Account", "p15")
-            .await;
+    let acct_p1_5 = create_account_with_cred(
+        &mgmt_a,
+        "acct-post-cutover-429",
+        "Post-Cutover 429 Account",
+        "p15",
+    )
+    .await;
     let sub_main = ensure_sub(
         &mgmt_a,
         node_id,
@@ -1831,7 +1873,11 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
     // Stage 2 P0 #1: While the detached transfer is live on Host A, verify ZERO `.spec.json`
     // credential files exist anywhere under `data_root` AND worker uses `--spec-stdin`!
     assert_no_spec_json_files(&env.data_root);
-    let live_429_workers = sup_client.status().await.expect("supervisor status").transfers;
+    let live_429_workers = sup_client
+        .status()
+        .await
+        .expect("supervisor status")
+        .transfers;
     assert_eq!(live_429_workers.len(), 1);
     assert_worker_uses_spec_stdin(live_429_workers[0].pid, &live_429_workers[0].transfer_id);
     drop(mgmt_a);
@@ -1861,7 +1907,8 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
     // then `"180"`) + `REQUEST_CAPACITY_DETAIL` on the adopted subscription on Host B!
     // Must preserve the longer `180s` hold instead of truncating to the first `0` value!
     let marker_429 = fail_once_dir.join(format!("{P1_POST_429_FILE_ID}.429"));
-    fs::write(&marker_429, b"0,180").expect("plant post-cutover multi-value Retry-After 429 marker");
+    fs::write(&marker_429, b"0,180")
+        .expect("plant post-cutover multi-value Retry-After 429 marker");
     post_429_gate.release_all();
 
     let mgmt_b = rpc::connect(&env.slots_dir.join(&host_b.slot).join("management.sock"))
@@ -2025,7 +2072,10 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
     );
     held_spec.policy_bridge_socket = Some(env.data_root.join("policy-bridge.sock"));
     held_spec.policy_slots_dir = Some(env.slots_dir.clone());
-    if let TransferPluginEndpoint::Executable { env: plugin_env, .. } = &mut held_spec.plugin {
+    if let TransferPluginEndpoint::Executable {
+        env: plugin_env, ..
+    } = &mut held_spec.plugin
+    {
         plugin_env.insert(
             "ROLLING_READ_LOG".into(),
             read_log_path.to_string_lossy().into_owned(),
@@ -2094,7 +2144,10 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
     );
     stale_spec.policy_bridge_socket = Some(env.data_root.join("policy-bridge.sock"));
     stale_spec.policy_slots_dir = Some(env.slots_dir.clone());
-    if let TransferPluginEndpoint::Executable { env: plugin_env, .. } = &mut stale_spec.plugin {
+    if let TransferPluginEndpoint::Executable {
+        env: plugin_env, ..
+    } = &mut stale_spec.plugin
+    {
         plugin_env.insert(
             "ROLLING_READ_LOG".into(),
             read_log_path.to_string_lossy().into_owned(),
@@ -2319,7 +2372,13 @@ async fn verify_stage2_failed_handoff_prepare_unwind_completes_transfer(
     // Release gate -> the unwound host MUST complete & publish the detached transfer ONCE
     // (NOT strand it in PG/staging)!
     unwind_gate.release_all();
-    wait_source_completed(http_source, &unwind_path, &unwind_gate, "p1-unwind complete").await;
+    wait_source_completed(
+        http_source,
+        &unwind_path,
+        &unwind_gate,
+        "p1-unwind complete",
+    )
+    .await;
     wait_supervisor_idle(sup_client).await;
 
     let job_key = JobKey {
@@ -2359,7 +2418,10 @@ async fn verify_stage2_failed_handoff_prepare_unwind_completes_transfer(
     let expected_sha = reqs[0].sha256.as_ref().expect("unwind sha256");
     let expected_b3 = reqs[0].blake3.as_ref().expect("unwind blake3");
     let cas_path = cas_object_path(cas_root, expected_b3);
-    assert!(cas_path.is_file(), "missing CAS object for unwound transfer");
+    assert!(
+        cas_path.is_file(),
+        "missing CAS object for unwound transfer"
+    );
     let (cas_len, cas_sha, cas_b3) = stream_file_hashes(&cas_path);
     assert_eq!(cas_len, P1_UNWIND_FILE_BYTES);
     assert_eq!(&cas_sha, expected_sha);
@@ -2491,7 +2553,10 @@ async fn verify_p1_6_secondary_takeover_crash_between_pg_and_update_lease(
     // Deliberately DO NOT call `sec_client.update_lease(...)`!
     // Verify the live worker still holds the OLD claim_token from Host A.
     let state_unupdated = sec_client.status().await.expect("worker status pre-crash");
-    assert_eq!(state_unupdated.claim_token.as_deref(), Some(orig_claim_token.as_str()));
+    assert_eq!(
+        state_unupdated.claim_token.as_deref(),
+        Some(orig_claim_token.as_str())
+    );
 
     // Kill/fence Host B!
     store.set_writer_fence(WriterFence::ReadOnly);
@@ -2559,7 +2624,10 @@ async fn verify_p1_6_secondary_takeover_crash_between_pg_and_update_lease(
     wait_supervisor_idle(sup_client).await;
 
     let completed = wait_job_state(store, &sec_job_key, JobState::Completed).await;
-    assert_eq!(completed.attempt, 1, "P1 #6: must settle on original attempt=1");
+    assert_eq!(
+        completed.attempt, 1,
+        "P1 #6: must settle on original attempt=1"
+    );
     assert_eq!(completed.published_files, 1);
     assert_eq!(completed.published_bytes, P1_SECONDARY_TAKEOVER_BYTES);
 
@@ -2573,7 +2641,10 @@ async fn verify_p1_6_secondary_takeover_crash_between_pg_and_update_lease(
     let (expected_sha, expected_b3) =
         expected_deterministic_hashes(SECONDARY_TAKEOVER_SEED, P1_SECONDARY_TAKEOVER_BYTES);
     let sec_cas_path = cas_object_path(cas_root, &expected_b3);
-    assert!(sec_cas_path.is_file(), "P1 #6: sealed CAS object must exist");
+    assert!(
+        sec_cas_path.is_file(),
+        "P1 #6: sealed CAS object must exist"
+    );
     let (cas_len, cas_sha, cas_b3) = stream_file_hashes(&sec_cas_path);
     assert_eq!(cas_len, P1_SECONDARY_TAKEOVER_BYTES);
     assert_eq!(cas_sha, expected_sha);
@@ -2613,30 +2684,27 @@ async fn verify_p1_8_private_account_rpc_across_two_handoffs(
 
     // Create (a) empty-credential account and (b) populated-credential account on Host 1 (`epoch N`).
     let acct_empty = create_account_only(&mgmt_1, "acct-p1-8-empty", "Private Empty Account").await;
-    let acct_pop =
-        create_account_only(&mgmt_1, "acct-p1-8-pop", "Private Populated Account").await;
-    let cred_v1 = mgmt_1
-        .put_credential(api::CredentialWrite {
-            account_id: acct_pop.clone(),
-            expected_revision: 0,
-            context_json: br#"{"version":1,"credentials":{"kind":"session","cookie":"sid=epoch-n"}}"#
-                .to_vec(),
-            command_id: uuid(),
-            ..Default::default()
-        })
-        .await
-        .expect("put credential v1 on Host 1")
-        .into_owned();
+    let acct_pop = create_account_only(&mgmt_1, "acct-p1-8-pop", "Private Populated Account").await;
+    let cred_v1 =
+        mgmt_1
+            .put_credential(api::CredentialWrite {
+                account_id: acct_pop.clone(),
+                expected_revision: 0,
+                context_json:
+                    br#"{"version":1,"credentials":{"kind":"session","cookie":"sid=epoch-n"}}"#
+                        .to_vec(),
+                command_id: uuid(),
+                ..Default::default()
+            })
+            .await
+            .expect("put credential v1 on Host 1")
+            .into_owned();
 
     let grant_empty = issue_private_grant_rpc(&mgmt_1, &acct_empty, &peer_id).await;
     let grant_pop = issue_private_grant_rpc(&mgmt_1, &acct_pop, &peer_id).await;
 
-    let binding_empty = build_private_pair_binding(
-        &acct_empty,
-        "acct-p1-8-empty",
-        node_id,
-        &grant_empty,
-    );
+    let binding_empty =
+        build_private_pair_binding(&acct_empty, "acct-p1-8-empty", node_id, &grant_empty);
     let binding_pop = build_private_pair_binding(&acct_pop, "acct-p1-8-pop", node_id, &grant_pop);
 
     // Epoch N: BOTH empty and populated AccountPrivateService RPCs succeed on Host 1!
@@ -2676,7 +2744,11 @@ async fn verify_p1_8_private_account_rpc_across_two_handoffs(
     // Handoff 1: epoch N -> N+1 (`slot_1` demotes [stays alive], `slot_2` promotes)
     // =========================================================================
     let demoted_1 = env
-        .rollout_cli(Some(&env.slot_platform_socket(&slot_1)), &["host-demote"], true)
+        .rollout_cli(
+            Some(&env.slot_platform_socket(&slot_1)),
+            &["host-demote"],
+            true,
+        )
         .await;
     assert_eq!(demoted_1["role"], "demoted");
 
@@ -2735,8 +2807,9 @@ async fn verify_p1_8_private_account_rpc_across_two_handoffs(
             .put_credential(api::CredentialWrite {
                 account_id: acct_pop.clone(),
                 expected_revision: cred_v1.revision,
-                context_json: br#"{"version":1,"credentials":{"kind":"session","cookie":"sid=stale"}}"#
-                    .to_vec(),
+                context_json:
+                    br#"{"version":1,"credentials":{"kind":"session","cookie":"sid=stale"}}"#
+                        .to_vec(),
                 command_id: uuid(),
                 ..Default::default()
             })
@@ -2810,7 +2883,11 @@ async fn verify_p1_8_private_account_rpc_across_two_handoffs(
     // Handoff 2: epoch N+1 -> N+2 (`slot_2` demotes [stays alive], `slot_1` re-promotes!)
     // =========================================================================
     let demoted_2 = env
-        .rollout_cli(Some(&env.slot_platform_socket(slot_2)), &["host-demote"], true)
+        .rollout_cli(
+            Some(&env.slot_platform_socket(slot_2)),
+            &["host-demote"],
+            true,
+        )
         .await;
     assert_eq!(demoted_2["role"], "demoted");
 
@@ -2874,7 +2951,11 @@ async fn verify_p1_8_private_account_rpc_across_two_handoffs(
     // Switch Ingress back to re-promoted Host 1 (`slot_1`, epoch N+2): BOTH empty and
     // populated AccountPrivateService RPCs MUST advance cleanly!
     let sw_1 = env
-        .rollout_cli(None, &["ingress-switch", &slot_1, "--hold-ms", "5000"], true)
+        .rollout_cli(
+            None,
+            &["ingress-switch", &slot_1, "--hold-ms", "5000"],
+            true,
+        )
         .await;
     assert_eq!(sw_1["active_slot"], slot_1);
 
@@ -3001,7 +3082,11 @@ async fn verify_p1_9_original_host_repromotion_reloads_disabled_direct(
 
     // 2) Demote Host A while keeping the EXACT SAME Host A OS process alive (`orig_host_a_pid`)!
     let demoted_a = env
-        .rollout_cli(Some(&env.slot_platform_socket(&slot_a)), &["host-demote"], true)
+        .rollout_cli(
+            Some(&env.slot_platform_socket(&slot_a)),
+            &["host-demote"],
+            true,
+        )
         .await;
     assert_eq!(demoted_a["role"], "demoted");
     assert_eq!(demoted_a["holds_root_lock"], false);
@@ -3067,7 +3152,11 @@ async fn verify_p1_9_original_host_repromotion_reloads_disabled_direct(
     // Demote and stop Host B cleanly.
     drop(mgmt_b);
     let _ = env
-        .rollout_cli(Some(&env.slot_platform_socket(slot_b)), &["host-demote"], true)
+        .rollout_cli(
+            Some(&env.slot_platform_socket(slot_b)),
+            &["host-demote"],
+            true,
+        )
         .await;
     host_b.stop_graceful(WAIT).await;
 
@@ -3165,7 +3254,11 @@ async fn verify_p1_9_original_host_repromotion_reloads_disabled_direct(
     // Reopen fresh Host process on `slot_a` and verify `direct_enabled` remains `false`!
     drop(mgmt_a);
     let _ = env
-        .rollout_cli(Some(&env.slot_platform_socket(&slot_a)), &["host-demote"], true)
+        .rollout_cli(
+            Some(&env.slot_platform_socket(&slot_a)),
+            &["host-demote"],
+            true,
+        )
         .await;
     host_a.child.stop_graceful(WAIT).await;
 
@@ -3226,8 +3319,8 @@ async fn verify_p1_deploy_1_dual_consecutive_ingress_hot_replacement(
 
     // Obtain a real FileHttp OpenRead capability ticket via `ingress-1`'s TLS listener!
     let tls_url = format!("https://{}", ep_1.listen);
-    let peer_client = Client::peer(&tls_url, &env.tls_cert_string, TOKEN)
-        .expect("TLS peer client via ingress-1");
+    let peer_client =
+        Client::peer(&tls_url, &env.tls_cert_string, TOKEN).expect("TLS peer client via ingress-1");
     let (transport, cfg) = peer_client.connection().expect("peer connection");
     let ticket = FileClient::new(transport, cfg)
         .open_read(media_hash, 300)
@@ -3294,7 +3387,10 @@ async fn verify_p1_deploy_1_dual_consecutive_ingress_hot_replacement(
     assert_eq!(ready_2["health"].as_str(), Some(h2.to_string().as_str()));
 
     let exit_1 = ingress_1.wait_exit(WAIT).await;
-    assert!(exit_1.success(), "ingress-1 must drain and exit cleanly: {exit_1}");
+    assert!(
+        exit_1.success(),
+        "ingress-1 must drain and exit cleanly: {exit_1}"
+    );
     assert!(!is_pid_alive(pid_1));
 
     let st_2 = env.rollout_cli(None, &["ingress-status"], true).await;
@@ -3346,7 +3442,10 @@ async fn verify_p1_deploy_1_dual_consecutive_ingress_hot_replacement(
     assert_eq!(ready_3["health"].as_str(), Some(h1.to_string().as_str()));
 
     let exit_2 = ingress_2.wait_exit(WAIT).await;
-    assert!(exit_2.success(), "ingress-2 must drain and exit cleanly: {exit_2}");
+    assert!(
+        exit_2.success(),
+        "ingress-2 must drain and exit cleanly: {exit_2}"
+    );
     assert!(!is_pid_alive(pid_2));
 
     let st_3 = env.rollout_cli(None, &["ingress-status"], true).await;
@@ -3487,22 +3586,21 @@ impl DualIngressProbes {
                     let res = tokio::time::timeout(Duration::from_secs(5), async {
                         let mut reused = true;
                         let need_new = match persistent.as_mut() {
-                            Some(existing) if !existing.is_closed() => existing.ready().await.is_err(),
+                            Some(existing) if !existing.is_closed() => {
+                                existing.ready().await.is_err()
+                            }
                             _ => true,
                         };
                         if need_new {
                             reused = false;
                             persistent = Some(connect_tls_h2(ingress_listen, &connector).await?);
                         }
-                        let mut sender = persistent
-                            .as_ref()
-                            .expect("dual-ingress h2 sender")
-                            .clone();
+                        let mut sender =
+                            persistent.as_ref().expect("dual-ingress h2 sender").clone();
                         let resp = match sender.send_request(make_req()).await {
                             Ok(resp) => resp,
                             Err(err) if reused && is_retryable_h2_goaway(&err) => {
-                                let mut fresh =
-                                    connect_tls_h2(ingress_listen, &connector).await?;
+                                let mut fresh = connect_tls_h2(ingress_listen, &connector).await?;
                                 persistent = Some(fresh.clone());
                                 fresh
                                     .ready()
@@ -3618,8 +3716,8 @@ impl DualIngressProbes {
                         let sock = platform_sock
                             .to_str()
                             .ok_or_else(|| "non-utf8 platform sock".to_owned())?;
-                        let client = Client::unix(sock)
-                            .map_err(|e| format!("catalog connect: {e}"))?;
+                        let client =
+                            Client::unix(sock).map_err(|e| format!("catalog connect: {e}"))?;
                         let item = client
                             .item_get(weft_core::items::GetItem {
                                 space: space(),
@@ -3769,11 +3867,7 @@ impl DualIngressProbes {
             peer_sync_samples: *self.peer_tx.borrow(),
             range_mismatches: self.mismatches.load(std::sync::atomic::Ordering::Acquire),
             failures: self.failures.load(std::sync::atomic::Ordering::Acquire),
-            first_failure: self
-                .first_failure
-                .lock()
-                .ok()
-                .and_then(|g| g.clone()),
+            first_failure: self.first_failure.lock().ok().and_then(|g| g.clone()),
         }
     }
 }
@@ -3874,8 +3968,20 @@ async fn verify_p1_8_private_sync_extension_pg_empty_and_populated(
     assert_eq!(epoch_n, start_epoch + 1);
 
     // Ensure scope + seed remote value + configure pairing & populated binding.
-    ensure_private_scope(&pg_host_a, &pop_scope, &pop_binding, ScopeInitialization::Bootstrap).await;
-    ensure_private_scope(&remote_owner, &pop_scope, &pop_binding, ScopeInitialization::Original).await;
+    ensure_private_scope(
+        &pg_host_a,
+        &pop_scope,
+        &pop_binding,
+        ScopeInitialization::Bootstrap,
+    )
+    .await;
+    ensure_private_scope(
+        &remote_owner,
+        &pop_scope,
+        &pop_binding,
+        ScopeInitialization::Original,
+    )
+    .await;
     write_private_payload(
         &remote_owner,
         &pop_key,
@@ -3919,11 +4025,31 @@ async fn verify_p1_8_private_sync_extension_pg_empty_and_populated(
 
     // Step BOTH empty and populated PrivateSyncExtension participants at epoch N.
     let ext_a = PrivateSyncExtension::new(&pg_host_a);
-    let mut empty_part_a = ext_a.start(&space(), &empty_pairing_id, None, SyncPeerOrigin::StoredPairing);
-    assert!(!empty_part_a.step(&remote_client).await.expect("empty step at epoch N"));
+    let mut empty_part_a = ext_a.start(
+        &space(),
+        &empty_pairing_id,
+        None,
+        SyncPeerOrigin::StoredPairing,
+    );
+    assert!(
+        !empty_part_a
+            .step(&remote_client)
+            .await
+            .expect("empty step at epoch N")
+    );
 
-    let mut pop_part_a = ext_a.start(&space(), &pop_pairing_id, None, SyncPeerOrigin::StoredPairing);
-    assert!(pop_part_a.step(&remote_client).await.expect("populated pull step at epoch N"));
+    let mut pop_part_a = ext_a.start(
+        &space(),
+        &pop_pairing_id,
+        None,
+        SyncPeerOrigin::StoredPairing,
+    );
+    assert!(
+        pop_part_a
+            .step(&remote_client)
+            .await
+            .expect("populated pull step at epoch N")
+    );
     assert_eq!(
         read_private_payload(&pg_host_a, &pop_key).await.as_deref(),
         Some(br#"{"cookie":"pg-sync-epoch-n-pull"}"#.as_slice())
@@ -3935,9 +4061,16 @@ async fn verify_p1_8_private_sync_extension_pg_empty_and_populated(
         br#"{"cookie":"pg-sync-epoch-n-push"}"#,
     )
     .await;
-    assert!(pop_part_a.step(&remote_client).await.expect("populated push step at epoch N"));
+    assert!(
+        pop_part_a
+            .step(&remote_client)
+            .await
+            .expect("populated push step at epoch N")
+    );
     assert_eq!(
-        read_private_payload(&remote_owner, &pop_key).await.as_deref(),
+        read_private_payload(&remote_owner, &pop_key)
+            .await
+            .as_deref(),
         Some(br#"{"cookie":"pg-sync-epoch-n-push"}"#.as_slice())
     );
 
@@ -3951,11 +4084,19 @@ async fn verify_p1_8_private_sync_extension_pg_empty_and_populated(
 
     // Demoted `pg_host_a` MUST fail closed on BOTH empty & populated steps and binding writes!
     assert_eq!(
-        empty_part_a.step(&remote_client).await.expect_err("fenced empty step on host A").code,
+        empty_part_a
+            .step(&remote_client)
+            .await
+            .expect_err("fenced empty step on host A")
+            .code,
         weft_core::ErrorCode::FailedPrecondition
     );
     assert_eq!(
-        pop_part_a.step(&remote_client).await.expect_err("fenced pop step on host A").code,
+        pop_part_a
+            .step(&remote_client)
+            .await
+            .expect_err("fenced pop step on host A")
+            .code,
         weft_core::ErrorCode::FailedPrecondition
     );
     assert_eq!(
@@ -3975,8 +4116,18 @@ async fn verify_p1_8_private_sync_extension_pg_empty_and_populated(
 
     // Promoted `pg_host_b` advances cleanly at epoch N+1!
     let ext_b = PrivateSyncExtension::new(&pg_host_b);
-    let mut empty_part_b = ext_b.start(&space(), &empty_pairing_id, None, SyncPeerOrigin::StoredPairing);
-    assert!(!empty_part_b.step(&remote_client).await.expect("empty step at epoch N+1"));
+    let mut empty_part_b = ext_b.start(
+        &space(),
+        &empty_pairing_id,
+        None,
+        SyncPeerOrigin::StoredPairing,
+    );
+    assert!(
+        !empty_part_b
+            .step(&remote_client)
+            .await
+            .expect("empty step at epoch N+1")
+    );
 
     write_private_payload(
         &remote_owner,
@@ -3985,8 +4136,18 @@ async fn verify_p1_8_private_sync_extension_pg_empty_and_populated(
         br#"{"cookie":"pg-sync-epoch-n1-pull"}"#,
     )
     .await;
-    let mut pop_part_b = ext_b.start(&space(), &pop_pairing_id, None, SyncPeerOrigin::StoredPairing);
-    assert!(pop_part_b.step(&remote_client).await.expect("populated pull step at epoch N+1"));
+    let mut pop_part_b = ext_b.start(
+        &space(),
+        &pop_pairing_id,
+        None,
+        SyncPeerOrigin::StoredPairing,
+    );
+    assert!(
+        pop_part_b
+            .step(&remote_client)
+            .await
+            .expect("populated pull step at epoch N+1")
+    );
     assert_eq!(
         read_private_payload(&pg_host_b, &pop_key).await.as_deref(),
         Some(br#"{"cookie":"pg-sync-epoch-n1-pull"}"#.as_slice())
@@ -4002,11 +4163,19 @@ async fn verify_p1_8_private_sync_extension_pg_empty_and_populated(
 
     // Demoted `pg_host_b` MUST fail closed on BOTH empty & populated steps and writes!
     assert_eq!(
-        empty_part_b.step(&remote_client).await.expect_err("fenced empty step on host B").code,
+        empty_part_b
+            .step(&remote_client)
+            .await
+            .expect_err("fenced empty step on host B")
+            .code,
         weft_core::ErrorCode::FailedPrecondition
     );
     assert_eq!(
-        pop_part_b.step(&remote_client).await.expect_err("fenced pop step on host B").code,
+        pop_part_b
+            .step(&remote_client)
+            .await
+            .expect_err("fenced pop step on host B")
+            .code,
         weft_core::ErrorCode::FailedPrecondition
     );
     assert_eq!(
@@ -4019,8 +4188,18 @@ async fn verify_p1_8_private_sync_extension_pg_empty_and_populated(
 
     // Promoted `pg_host_c` advances cleanly at epoch N+2!
     let ext_c = PrivateSyncExtension::new(&pg_host_c);
-    let mut empty_part_c = ext_c.start(&space(), &empty_pairing_id, None, SyncPeerOrigin::StoredPairing);
-    assert!(!empty_part_c.step(&remote_client).await.expect("empty step at epoch N+2"));
+    let mut empty_part_c = ext_c.start(
+        &space(),
+        &empty_pairing_id,
+        None,
+        SyncPeerOrigin::StoredPairing,
+    );
+    assert!(
+        !empty_part_c
+            .step(&remote_client)
+            .await
+            .expect("empty step at epoch N+2")
+    );
 
     write_private_payload(
         &pg_host_c,
@@ -4029,10 +4208,22 @@ async fn verify_p1_8_private_sync_extension_pg_empty_and_populated(
         br#"{"cookie":"pg-sync-epoch-n2-push"}"#,
     )
     .await;
-    let mut pop_part_c = ext_c.start(&space(), &pop_pairing_id, None, SyncPeerOrigin::StoredPairing);
-    assert!(pop_part_c.step(&remote_client).await.expect("populated push step at epoch N+2"));
+    let mut pop_part_c = ext_c.start(
+        &space(),
+        &pop_pairing_id,
+        None,
+        SyncPeerOrigin::StoredPairing,
+    );
+    assert!(
+        pop_part_c
+            .step(&remote_client)
+            .await
+            .expect("populated push step at epoch N+2")
+    );
     assert_eq!(
-        read_private_payload(&remote_owner, &pop_key).await.as_deref(),
+        read_private_payload(&remote_owner, &pop_key)
+            .await
+            .as_deref(),
         Some(br#"{"cookie":"pg-sync-epoch-n2-push"}"#.as_slice())
     );
     let progress_c = private_progress(&pg_host_c, pop_key)
@@ -4089,7 +4280,10 @@ fn expected_deterministic_hashes(seed: u64, total_bytes: u64) -> (String, String
         b3.update(&buf[..len]);
         offset += len as u64;
     }
-    (hex_lower(&sha.finalize()), b3.finalize().to_hex().to_string())
+    (
+        hex_lower(&sha.finalize()),
+        b3.finalize().to_hex().to_string(),
+    )
 }
 
 async fn cutover_rolling_host(
@@ -4101,7 +4295,13 @@ async fn cutover_rolling_host(
     build_digest: &str,
 ) -> ActiveHostState {
     let (incoming_child, _) = env
-        .spawn_test_rolling_host(current_exe, incoming_slot, true, build_digest, Some(sup_sock))
+        .spawn_test_rolling_host(
+            current_exe,
+            incoming_slot,
+            true,
+            build_digest,
+            Some(sup_sock),
+        )
         .await;
     let prep = env
         .rollout_cli(
@@ -4359,7 +4559,12 @@ async fn wait_job_state(
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for job {} state {expected:?}", key.command_id))
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for job {} state {expected:?}",
+            key.command_id
+        )
+    })
 }
 
 async fn set_job_state_raw(
@@ -4371,7 +4576,10 @@ async fn set_job_state_raw(
     let mut stmt = Query::update();
     stmt.table(Alias::new("weft_ingest_job"))
         .value(Alias::new("state"), state)
-        .value(Alias::new("revision"), Expr::col(Alias::new("revision")).add(1));
+        .value(
+            Alias::new("revision"),
+            Expr::col(Alias::new("revision")).add(1),
+        );
     if state != "running" {
         stmt.value(Alias::new("claim_token"), Option::<String>::None)
             .value(Alias::new("lease_started_ms"), Option::<i64>::None)
@@ -4721,7 +4929,8 @@ async fn assert_healthz_ok(addr: SocketAddr) {
     tokio::time::timeout(WAIT, async {
         loop {
             if let Ok(mut stream) = TcpStream::connect(addr).await {
-                let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                let req =
+                    format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
                 if stream.write_all(req.as_bytes()).await.is_ok() {
                     let mut reader = BufReader::new(stream);
                     let mut status_line = String::new();
@@ -5067,10 +5276,11 @@ async fn start_real_dispatch_fenced_paid_op(
         .await
         .expect("quote_operation on Host A")
         .into_owned();
-    let quote_proto = quoted.quote.into_option().expect("quote proposal in receipt");
-    let quote_wire: p::QuoteProposal = quote_proto
-        .try_into()
-        .expect("decode quote proposal");
+    let quote_proto = quoted
+        .quote
+        .into_option()
+        .expect("quote proposal in receipt");
+    let quote_wire: p::QuoteProposal = quote_proto.try_into().expect("decode quote proposal");
 
     let confirmation_id = uuid::Uuid::now_v7();
     let consent = p::Consent {
@@ -5148,6 +5358,8 @@ async fn read_external_dispatch_phase(
         .await
         .expect("read_external_dispatch_phase query")?;
     let phase: String = row.try_get("", "phase").expect("dispatch phase");
-    let uncertainty: Option<String> = row.try_get("", "uncertainty").expect("dispatch uncertainty");
+    let uncertainty: Option<String> = row
+        .try_get("", "uncertainty")
+        .expect("dispatch uncertainty");
     Some((phase, uncertainty))
 }

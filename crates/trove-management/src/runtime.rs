@@ -228,10 +228,7 @@ fn owned_with_origin<T: Clone + Send + Sync + 'static>(
             let (mut failure, label) =
                 Failure::record_for(error, operation, job.as_ref().map(|job| &job.log));
             let benign_handoff = failure.cause.is_fenced()
-                || matches!(
-                    &failure.cause,
-                    Error::Ingest(weft_ingest::Error::HandedOff)
-                );
+                || matches!(&failure.cause, Error::Ingest(weft_ingest::Error::HandedOff));
             let mut persisted = None;
             if !benign_handoff && let Some(job) = &job {
                 match job.persist(&label, &failure).await {
@@ -622,10 +619,7 @@ impl Management {
     }
 
     pub(crate) fn self_weak(&self) -> std::sync::Weak<Self> {
-        self.self_weak
-            .get()
-            .cloned()
-            .unwrap_or_default()
+        self.self_weak.get().cloned().unwrap_or_default()
     }
 
     pub fn owner_lifecycle(&self) -> OwnerLifecycle {
@@ -644,10 +638,7 @@ impl Management {
     /// transferring its live [`weft_route::DetachedRouteLease`] without closing
     /// the underlying proxy engine or TCP connection.
     pub fn set_handoff_route_sink(&self, sink: Option<execution::HandoffRouteSink>) {
-        *self
-            .handoff_route_sink
-            .write()
-            .expect("handoff route sink") = sink;
+        *self.handoff_route_sink.write().expect("handoff route sink") = sink;
     }
 
     /// Replace the adopted job-claim table with live claims adopted from an
@@ -824,7 +815,10 @@ impl Management {
             .contains_key(command_id)
     }
 
-    pub(crate) fn take_adopted_claim(&self, command_id: &str) -> Option<weft_ingest::jobs::JobClaim> {
+    pub(crate) fn take_adopted_claim(
+        &self,
+        command_id: &str,
+    ) -> Option<weft_ingest::jobs::JobClaim> {
         self.adopted_claims
             .lock()
             .expect("adopted job claims")
@@ -1142,7 +1136,9 @@ impl Management {
             (lifecycle::OwnerGenerationGate::new_standby(), None)
         } else {
             let initial_epoch = match store.writer_fence() {
-                weft_storage::WriterFence::Active { epoch, .. } => u64::try_from(epoch).unwrap_or(0),
+                weft_storage::WriterFence::Active { epoch, .. } => {
+                    u64::try_from(epoch).unwrap_or(0)
+                }
                 weft_storage::WriterFence::Unfenced | weft_storage::WriterFence::ReadOnly => 0,
             };
             let (gate, cancel) = lifecycle::OwnerGenerationGate::new_active(initial_epoch, &stop);
@@ -1269,12 +1265,8 @@ impl Management {
             token.cancel();
         }
         *self.dispatcher.lock().expect("management dispatcher") = None;
-        let loops = std::mem::take(
-            &mut *self
-                .active_loops
-                .lock()
-                .expect("management active loops"),
-        );
+        let loops =
+            std::mem::take(&mut *self.active_loops.lock().expect("management active loops"));
         let tasks = [
             loops.dispatcher,
             loops.projection_repairs,
@@ -1449,14 +1441,8 @@ impl Management {
         {
             return;
         }
-        let plugin_ids: std::collections::BTreeSet<String> = self
-            .plugins
-            .lock()
-            .await
-            .current
-            .keys()
-            .cloned()
-            .collect();
+        let plugin_ids: std::collections::BTreeSet<String> =
+            self.plugins.lock().await.current.keys().cloned().collect();
         if !plugin_ids.is_empty() {
             let _ = self
                 .dispatch_restored(dispatch::Recovery::Restored(plugin_ids))
@@ -1546,10 +1532,13 @@ impl Management {
         let mut executions_stopped = true;
         let mut handed_off_keys = self.adopted_job_keys();
         for (id, execution) in in_flight_executions {
-            let joined = match tokio::time::timeout_at(deadline, self.join_owned(execution.done.clone())).await {
-                Ok(()) => true,
-                Err(_) => false,
-            };
+            let joined =
+                match tokio::time::timeout_at(deadline, self.join_owned(execution.done.clone()))
+                    .await
+                {
+                    Ok(()) => true,
+                    Err(_) => false,
+                };
             if !joined {
                 executions_stopped = false;
             } else if execution.is_handed_off() {
@@ -1714,14 +1703,8 @@ impl Management {
             Err(error) => return Err(error.into()),
         }
         self.restore_active_owner_loops(epoch, Some(workspace_id))?;
-        let plugin_ids: std::collections::BTreeSet<String> = self
-            .plugins
-            .lock()
-            .await
-            .current
-            .keys()
-            .cloned()
-            .collect();
+        let plugin_ids: std::collections::BTreeSet<String> =
+            self.plugins.lock().await.current.keys().cloned().collect();
         let has_placement_recovery = self
             .placement_recovery
             .lock()
@@ -1732,7 +1715,9 @@ impl Management {
                 .dispatch_restored(dispatch::Recovery::Restored(plugin_ids))
                 .await?;
         } else if has_placement_recovery {
-            let _ = self.dispatch_restored(dispatch::Recovery::Placement).await?;
+            let _ = self
+                .dispatch_restored(dispatch::Recovery::Placement)
+                .await?;
         }
         if !self.adopted_claim_ids().is_empty() {
             let _ = self.dispatch_restored(dispatch::Recovery::Adopted).await?;
@@ -1806,14 +1791,8 @@ impl Management {
         // Run one batched binding-recovery pass across currently registered plugins
         // (skipping live adopted detached commands).
         let recover_started = std::time::Instant::now();
-        let plugin_ids: std::collections::BTreeSet<String> = self
-            .plugins
-            .lock()
-            .await
-            .current
-            .keys()
-            .cloned()
-            .collect();
+        let plugin_ids: std::collections::BTreeSet<String> =
+            self.plugins.lock().await.current.keys().cloned().collect();
         let has_placement_recovery = self
             .placement_recovery
             .lock()
@@ -1831,13 +1810,13 @@ impl Management {
                 0
             };
             if has_adopted_claims && !self.adopted_claim_ids().is_empty() {
-                count = count.saturating_add(
-                    self.dispatch_restored(dispatch::Recovery::Adopted).await?,
-                );
+                count = count
+                    .saturating_add(self.dispatch_restored(dispatch::Recovery::Adopted).await?);
             }
             Ok::<_, Error>(count)
         }
-        .await {
+        .await
+        {
             Ok(count) => count,
             Err(err) => {
                 self.admission.lock().expect("management admission").paused = true;
@@ -2656,9 +2635,7 @@ impl Management {
                     Some(execution) => {
                         let draining =
                             execution.pause.is_cancelled() || execution.cancel.is_cancelled();
-                        if !draining
-                            && matches!(&record, JobRecord::Full(s) if s.paused_by_user)
-                        {
+                        if !draining && matches!(&record, JobRecord::Full(s) if s.paused_by_user) {
                             // `ingest.pause_by_user` already committed in SQL before `PauseJob`
                             // signalled the execution's local pause token; signal it so the
                             // outgoing execution drains promptly and we can admit a replacement.
@@ -2673,9 +2650,7 @@ impl Management {
                 }
             };
 
-            if is_draining
-                && let Some(done) = active_done
-            {
+            if is_draining && let Some(done) = active_done {
                 let _ = done.wait().await;
                 continue;
             }
@@ -3890,7 +3865,9 @@ impl Management {
             .await
             .ok()
             .and_then(|record| match record {
-                JobRecord::Full(snapshot) => Some(u32::try_from(snapshot.attempt).unwrap_or(u32::MAX)),
+                JobRecord::Full(snapshot) => {
+                    Some(u32::try_from(snapshot.attempt).unwrap_or(u32::MAX))
+                }
                 _ => None,
             })
             .unwrap_or(1);

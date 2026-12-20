@@ -12,6 +12,8 @@ use futures::{StreamExt, future::join_all};
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken, TaskHandle};
 use rust_state::{Input, Store, TaskId};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -20,8 +22,6 @@ use std::{
     },
     time::Duration,
 };
-#[cfg(unix)]
-use std::sync::atomic::AtomicU64;
 use tokio::sync::{Notify, broadcast, watch};
 use trove_core::library::{
     ItemQueryScope, ItemReadVersion, ItemVersion, Library,
@@ -343,8 +343,12 @@ struct TargetStatusWire {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ChildTag {
-    View { session_id: String },
-    MediaStage { pane_id: String },
+    View {
+        session_id: String,
+    },
+    MediaStage {
+        pane_id: String,
+    },
     Workspace,
     Inspector,
     ActionCenter,
@@ -519,11 +523,7 @@ impl ChildRegistry {
                 push_unique_session(&mut out, session);
             }
         }
-        if let Some(ac) = state
-            .action_center
-            .as_ref()
-            .and_then(|weak| weak.upgrade())
-        {
+        if let Some(ac) = state.action_center.as_ref().and_then(|weak| weak.upgrade()) {
             let erased: Arc<dyn ClosableSession> = ac;
             push_unique_session(&mut out, erased);
         }
@@ -560,10 +560,7 @@ impl ChildRegistry {
         Ok(())
     }
 
-    fn try_register_connection(
-        &self,
-        conn: &Arc<TroveUiConnection>,
-    ) -> Result<(), UiFfiError> {
+    fn try_register_connection(&self, conn: &Arc<TroveUiConnection>) -> Result<(), UiFfiError> {
         let erased: Arc<dyn ClosableSession> = conn.clone();
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if state.closing {
@@ -582,10 +579,7 @@ impl ChildRegistry {
         Ok(())
     }
 
-    fn try_register_activity(
-        &self,
-        activity: &Arc<TroveUiActivity>,
-    ) -> Result<(), UiFfiError> {
+    fn try_register_activity(&self, activity: &Arc<TroveUiActivity>) -> Result<(), UiFfiError> {
         let erased: Arc<dyn ClosableSession> = activity.clone();
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if state.closing {
@@ -605,10 +599,7 @@ impl ChildRegistry {
     }
 
     #[cfg(unix)]
-    fn try_register_management(
-        &self,
-        mgmt: &Arc<TroveUiManagement>,
-    ) -> Result<(), UiFfiError> {
+    fn try_register_management(&self, mgmt: &Arc<TroveUiManagement>) -> Result<(), UiFfiError> {
         let erased: Arc<dyn ClosableSession> = mgmt.clone();
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if state.closing {
@@ -750,8 +741,11 @@ impl AppTargetState {
                 .map(|(_, r)| r.node_id.clone()),
         );
         #[cfg(not(unix))]
-        let (has_live_local, has_live_remote, latest_live_node): (bool, bool, Option<String>) =
-            (false, false, None);
+        let (has_live_local, has_live_remote, latest_live_node): (
+            bool,
+            bool,
+            Option<String>,
+        ) = (false, false, None);
 
         let local_mgmt = match self.explicit_local_mgmt {
             Some(explicit) => explicit,
@@ -764,9 +758,8 @@ impl AppTargetState {
         let mgmt_node_id = if !local_mgmt && !remote_mgmt {
             None
         } else {
-            let live_node = latest_live_node.filter(|_| {
-                (has_live_remote && remote_mgmt) || (has_live_local && local_mgmt)
-            });
+            let live_node = latest_live_node
+                .filter(|_| (has_live_remote && remote_mgmt) || (has_live_local && local_mgmt));
             live_node
                 .or_else(|| self.explicit_mgmt_node_id.clone())
                 .or_else(|| local_mgmt.then(|| app_node_id.to_owned()))
@@ -1028,7 +1021,11 @@ impl SaveAsLedgerStore {
         }
     }
 
-    fn export_json(&self, library_identity: &str, workspace_id: &str) -> Result<String, UiFfiError> {
+    fn export_json(
+        &self,
+        library_identity: &str,
+        workspace_id: &str,
+    ) -> Result<String, UiFfiError> {
         let mut entries: Vec<SaveAsLedgerRecord> = {
             let state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
             state.entries.values().cloned().collect()
@@ -1090,7 +1087,10 @@ impl SaveAsLedgerStore {
         }
         let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         for mut entry in wire.entries {
-            if state.settled_command_ids.contains(&entry.command.command_id) {
+            if state
+                .settled_command_ids
+                .contains(&entry.command.command_id)
+            {
                 continue;
             }
             if let Some(existing) = state.entries.get_mut(&entry.command.command_id) {
@@ -1413,7 +1413,10 @@ impl AppCoordinator {
     }
 }
 
-fn push_unique_session(out: &mut Vec<Arc<dyn ClosableSession>>, candidate: Arc<dyn ClosableSession>) {
+fn push_unique_session(
+    out: &mut Vec<Arc<dyn ClosableSession>>,
+    candidate: Arc<dyn ClosableSession>,
+) {
     let ptr = Arc::as_ptr(&candidate) as *const ();
     if !out
         .iter()
@@ -1634,8 +1637,7 @@ impl TroveUiApp {
                                 registry.live_matching(&view_session_ids, &media_pane_ids);
                             let reports =
                                 join_all(targets.iter().map(|child| child.close_erased())).await;
-                            let mut errs =
-                                drain_errs.lock().unwrap_or_else(|err| err.into_inner());
+                            let mut errs = drain_errs.lock().unwrap_or_else(|err| err.into_inner());
                             for report in reports {
                                 if !report.clean {
                                     errs.extend(report.errors);
@@ -1655,8 +1657,7 @@ impl TroveUiApp {
                             }
                             let reports =
                                 join_all(targets.iter().map(|child| child.close_erased())).await;
-                            let mut errs =
-                                drain_errs.lock().unwrap_or_else(|err| err.into_inner());
+                            let mut errs = drain_errs.lock().unwrap_or_else(|err| err.into_inner());
                             for report in reports {
                                 if !report.clean {
                                     errs.extend(report.errors);
@@ -1913,10 +1914,7 @@ impl TroveUiApp {
             if state.closing || self.library.is_closed() {
                 return Err(UiFfiError::Closed);
             }
-            if let Some(existing) = state
-                .action_center
-                .as_ref()
-                .and_then(|weak| weak.upgrade())
+            if let Some(existing) = state.action_center.as_ref().and_then(|weak| weak.upgrade())
                 && existing.session.snapshot().is_ok()
             {
                 *self
@@ -2191,10 +2189,9 @@ impl TroveUiApp {
                     match &work {
                         ViewEditorWork::SaveView { spec, .. } => {
                             let live_perms = coord.editor_permissions(can_publish_mounts);
-                            if let Err(error) = live_perms.check_save_allowed(
-                                spec,
-                                orig_published.load(Ordering::Acquire),
-                            ) {
+                            if let Err(error) = live_perms
+                                .check_save_allowed(spec, orig_published.load(Ordering::Acquire))
+                            {
                                 return Some(ViewEditorReply::SaveFailed { error });
                             }
                         }
@@ -2318,9 +2315,8 @@ impl TroveUiApp {
                             ..
                         } => {
                             let previous = {
-                                let mut slot = active_media
-                                    .lock()
-                                    .unwrap_or_else(|err| err.into_inner());
+                                let mut slot =
+                                    active_media.lock().unwrap_or_else(|err| err.into_inner());
                                 match slot.as_ref() {
                                     Some((held_gen, _)) if *held_gen < media_generation => {
                                         slot.take()
@@ -2387,9 +2383,8 @@ impl TroveUiApp {
                             ..
                         } => {
                             let held = {
-                                let slot = active_media
-                                    .lock()
-                                    .unwrap_or_else(|err| err.into_inner());
+                                let slot =
+                                    active_media.lock().unwrap_or_else(|err| err.into_inner());
                                 slot.as_ref()
                                     .filter(|(held_gen, _)| *held_gen == media_generation)
                                     .map(|(_, m)| m.clone())
@@ -2428,9 +2423,8 @@ impl TroveUiApp {
                             ..
                         } => {
                             let held = {
-                                let slot = active_media
-                                    .lock()
-                                    .unwrap_or_else(|err| err.into_inner());
+                                let slot =
+                                    active_media.lock().unwrap_or_else(|err| err.into_inner());
                                 slot.as_ref()
                                     .filter(|(held_gen, _)| *held_gen == media_generation)
                                     .map(|(_, m)| m.clone())
@@ -2505,10 +2499,9 @@ impl TroveUiApp {
                             let error = match held {
                                 Some((_, media)) => match media.close().await {
                                     Ok(()) => None,
-                                    Err(err) => Some(UiError::new(
-                                        UiErrorCode::Internal,
-                                        err.to_string(),
-                                    )),
+                                    Err(err) => {
+                                        Some(UiError::new(UiErrorCode::Internal, err.to_string()))
+                                    }
                                 },
                                 None => None,
                             };
@@ -2872,7 +2865,10 @@ impl TroveUiApp {
     /// Resolve any view reference (persisted UUID or canonical built-in sidebar alias) strictly
     /// via `trove_ui::driver::resolve_view_reference`, returning JSON
     /// `{"view_id": "...", "persisted_item_id": "...", "spec": {...}}`.
-    pub async fn resolve_view_reference_json(&self, view_ref: String) -> Result<String, UiFfiError> {
+    pub async fn resolve_view_reference_json(
+        &self,
+        view_ref: String,
+    ) -> Result<String, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
         self.coordinator.verify_library_pairing_ffi().await?;
         let resolved = resolve_view_reference(&self.core_library, &view_ref).await?;
@@ -3211,7 +3207,10 @@ impl TroveUiApp {
 
     /// Resume a paused management job by `run_command_id` through the active attached management
     /// or activity session (C04/D05).
-    pub async fn resume_job(&self, run_command_id: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn resume_job(
+        &self,
+        run_command_id: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
         if run_command_id.trim().is_empty() {
             return Err(UiFfiError::invalid_input(
@@ -3241,7 +3240,10 @@ impl TroveUiApp {
         let persisted = match list_persisted_views(&self.core_library).await {
             Ok(records) => records,
             Err(err)
-                if matches!(err.code, ErrorCode::NotFound | ErrorCode::FailedPrecondition) =>
+                if matches!(
+                    err.code,
+                    ErrorCode::NotFound | ErrorCode::FailedPrecondition
+                ) =>
             {
                 Vec::new()
             }
@@ -3305,7 +3307,10 @@ impl TroveUiApp {
 
     /// Restore previously persisted unresolved Save-As command entries into this app's shared
     /// ledger after verifying the exported ledger's stable library identity and workspace match.
-    pub fn restore_pending_save_as_ledger_json(&self, ledger_json: String) -> Result<(), UiFfiError> {
+    pub fn restore_pending_save_as_ledger_json(
+        &self,
+        ledger_json: String,
+    ) -> Result<(), UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
         self.coordinator.save_as_ledger.restore_json(
             &self.coordinator.library_identity,
@@ -4053,7 +4058,10 @@ fn classify_reconcile_precheck_error(error: UiError) -> ReconcileOutcome {
         ReconcileOutcome::Unknown {
             reason: error.message,
         }
-    } else if matches!(error.code, UiErrorCode::Conflict | UiErrorCode::VersionChanged) {
+    } else if matches!(
+        error.code,
+        UiErrorCode::Conflict | UiErrorCode::VersionChanged
+    ) {
         ReconcileOutcome::Conflict { error }
     } else {
         ReconcileOutcome::ConfirmedFailed { error }
@@ -4221,7 +4229,10 @@ impl TroveUiWorkspace {
         self.session.facts()
     }
 
-    pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: WorkspaceIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         self.session.dispatch(intent).await
@@ -4250,17 +4261,18 @@ impl TroveUiWorkspace {
             ));
         }
         let chrome = match chrome_json {
-            Some(json) => serde_json::from_str::<LayoutChrome>(&json)
-                .map_err(UiFfiError::invalid_json)?,
+            Some(json) => {
+                serde_json::from_str::<LayoutChrome>(&json).map_err(UiFfiError::invalid_json)?
+            }
             None => LayoutChrome::net(),
         };
         let view = self.session.current_view()?;
-        let active_tab = view
-            .tabs
-            .get(&view.active_tab_id)
-            .ok_or_else(|| UiFfiError::NotFound {
-                message: format!("active tab not found: {}", view.active_tab_id),
-            })?;
+        let active_tab =
+            view.tabs
+                .get(&view.active_tab_id)
+                .ok_or_else(|| UiFfiError::NotFound {
+                    message: format!("active tab not found: {}", view.active_tab_id),
+                })?;
         let layout = compute_layout_with_stacks(
             &active_tab.root,
             Rect::new(0.0, 0.0, width, height),
@@ -4479,7 +4491,10 @@ impl TroveUiView {
         self.session.facts()
     }
 
-    pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: ViewIntent = match serde_json::from_str(&intent_json) {
             Ok(intent) => intent,
             Err(orig_err) => {
@@ -4687,7 +4702,10 @@ impl TroveUiInspector {
         self.session.facts()
     }
 
-    pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: InspectorIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         self.session.dispatch(intent).await
@@ -4740,7 +4758,10 @@ impl TroveUiActionCenter {
         self.session.facts()
     }
 
-    pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: ActionIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         self.session.dispatch(intent).await
@@ -4762,9 +4783,7 @@ impl TroveUiActionCenter {
                 "view does not belong to this TroveUiApp instance",
             ));
         }
-        if row_id.trim().is_empty()
-            || action_key.trim().is_empty()
-            || command_id.trim().is_empty()
+        if row_id.trim().is_empty() || action_key.trim().is_empty() || command_id.trim().is_empty()
         {
             return Err(UiFfiError::invalid_input(
                 "row_id, action_key, and command_id must be non-empty",
@@ -4918,7 +4937,10 @@ impl TroveUiViewEditor {
         self.session.facts()
     }
 
-    pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let mut intent: ViewEditorIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         match &mut intent {
@@ -5103,7 +5125,10 @@ impl TroveUiMediaStage {
         self.session.facts()
     }
 
-    pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: MediaStageIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         self.session.dispatch(intent).await
@@ -5485,7 +5510,10 @@ impl TroveUiThumbnails {
         self.session.facts()
     }
 
-    pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: ThumbnailIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         self.session.dispatch(intent).await
@@ -5657,7 +5685,10 @@ impl TroveUiConnection {
         self.session.facts()
     }
 
-    pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: ConnectionIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         let confirm_info = match &intent {
@@ -5730,10 +5761,13 @@ impl TroveUiConnection {
         }
         let ItemVersionWire(local_version) =
             serde_json::from_str(&local_version_json).map_err(UiFfiError::invalid_json)?;
-        let remote_sync = remote_sync_configured
-            .unwrap_or_else(|| self.coordinator.is_remote_sync_configured());
-        self.coordinator
-            .record_tracked_commit(commit_id.clone(), local_version.clone(), remote_sync);
+        let remote_sync =
+            remote_sync_configured.unwrap_or_else(|| self.coordinator.is_remote_sync_configured());
+        self.coordinator.record_tracked_commit(
+            commit_id.clone(),
+            local_version.clone(),
+            remote_sync,
+        );
         self.session
             .dispatch(ConnectionIntent::RecordLocalWrite {
                 commit_id,
@@ -5745,7 +5779,10 @@ impl TroveUiConnection {
 
     /// Check whether `command_id` has causally settled against this library's live CRDT
     /// `applied_version`, returning JSON `{"command_id", "settled", "remote_version"}`.
-    pub async fn check_commit_settled_json(&self, command_id: String) -> Result<String, UiFfiError> {
+    pub async fn check_commit_settled_json(
+        &self,
+        command_id: String,
+    ) -> Result<String, UiFfiError> {
         if command_id.trim().is_empty() {
             return Err(UiFfiError::invalid_input("command_id must be non-empty"));
         }
@@ -5811,20 +5848,26 @@ impl TroveUiConnection {
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            let peer = state
-                .remote_sync
-                .as_ref()
-                .ok_or_else(|| UiFfiError::FailedPrecondition {
-                    message: "no remote sync peer attached; call attach_remote_sync_library first"
-                        .into(),
-                })?;
+            let peer =
+                state
+                    .remote_sync
+                    .as_ref()
+                    .ok_or_else(|| UiFfiError::FailedPrecondition {
+                        message:
+                            "no remote sync peer attached; call attach_remote_sync_library first"
+                                .into(),
+                    })?;
             (
                 peer.node_id.clone(),
                 peer.library.clone(),
                 peer.core_library.clone(),
             )
         };
-        if self.coordinator.library.same_backing_target(&remote_library) {
+        if self
+            .coordinator
+            .library
+            .same_backing_target(&remote_library)
+        {
             return Err(UiFfiError::FailedPrecondition {
                 message: "cannot self-confirm sync watermarks against the same backing library"
                     .into(),
@@ -5856,7 +5899,11 @@ impl TroveUiConnection {
         if remote_library.is_closed() {
             return Err(UiFfiError::Closed);
         }
-        if self.coordinator.library.same_backing_target(&remote_library) {
+        if self
+            .coordinator
+            .library
+            .same_backing_target(&remote_library)
+        {
             return Err(UiFfiError::FailedPrecondition {
                 message: "cannot self-confirm sync watermarks against the same backing library"
                     .into(),
@@ -6019,7 +6066,10 @@ impl TroveUiActivity {
         self.session.facts()
     }
 
-    pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: ActivityIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         if let ActivityIntent::SetManagementCapabilities { can_control_jobs } = intent {
@@ -6043,7 +6093,10 @@ impl TroveUiActivity {
         self.session.receive(task_id, reply).await
     }
 
-    pub async fn pause_job(&self, run_command_id: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn pause_job(
+        &self,
+        run_command_id: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         if run_command_id.trim().is_empty() {
             return Err(UiFfiError::invalid_input(
                 "run_command_id must be non-empty",
@@ -6234,7 +6287,10 @@ impl TroveUiManagement {
 
     /// Dispatch a domain-tagged management intent JSON:
     /// `{"domain": "subscriptions" | "routes" | "activity", "intent": {...}}`.
-    pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         #[cfg(unix)]
         {
             self.inner.dispatch_json(intent_json).await
@@ -6303,7 +6359,10 @@ impl TroveUiManagement {
     }
 
     /// Pause a running/pending job by `run_command_id` via `ManagementBackend::pause_job`.
-    pub async fn pause_job(&self, run_command_id: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    pub async fn pause_job(
+        &self,
+        run_command_id: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         #[cfg(unix)]
         {
             self.inner.pause_job(run_command_id).await
@@ -6394,7 +6453,12 @@ impl TroveUiManagement {
         }
         #[cfg(not(unix))]
         {
-            let _ = (request_id, subscription_id, expected_revision, enqueue_if_busy);
+            let _ = (
+                request_id,
+                subscription_id,
+                expected_revision,
+                enqueue_if_busy,
+            );
             Err(UiFfiError::Unsupported {
                 message: "management sessions are only supported on Unix hosts".into(),
             })
@@ -6451,9 +6515,7 @@ impl TroveUiManagement {
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         #[cfg(unix)]
         {
-            self.inner
-                .discard_subscription_draft(subscription_id)
-                .await
+            self.inner.discard_subscription_draft(subscription_id).await
         }
         #[cfg(not(unix))]
         {

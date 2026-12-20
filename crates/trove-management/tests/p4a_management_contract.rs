@@ -27,9 +27,7 @@ use trove_core::library::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, ExternalId, Record as CatalogRecord,
         SubscriptionConfig, SubscriptionDraft, SubscriptionInitialWindowKind, SubscriptionKind,
         SubscriptionRoute, WORK_ARTIFACT_RELATION, WORK_TYPE, assertion_mutation,
-        facts::{
-            IS_PREFERRED, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, SOURCE_PROVIDER, VARIANT_KEY,
-        },
+        facts::{IS_PREFERRED, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, SOURCE_PROVIDER, VARIANT_KEY},
         record_mutation,
     },
     views::{
@@ -241,22 +239,24 @@ impl Integration for SyntheticPlugin {
                 cancellation: false,
                 whoami: false,
             }],
-            InventoryProfile::DualMembershipsAndFollows => vec![p::CapabilitySpec::AccountInventory {
-                version: p::VERSION,
-                formats: vec![fmt("creator"), fmt("plan")],
-                collections: vec![
-                    p::InventoryCollection {
-                        id: COLLECTION_MEMBERSHIPS.into(),
-                        mode: p::InventoryMode::Remote,
-                    },
-                    p::InventoryCollection {
-                        id: COLLECTION_FOLLOWS.into(),
-                        mode: p::InventoryMode::Remote,
-                    },
-                ],
-                cancellation: true,
-                whoami: false,
-            }],
+            InventoryProfile::DualMembershipsAndFollows => {
+                vec![p::CapabilitySpec::AccountInventory {
+                    version: p::VERSION,
+                    formats: vec![fmt("creator"), fmt("plan")],
+                    collections: vec![
+                        p::InventoryCollection {
+                            id: COLLECTION_MEMBERSHIPS.into(),
+                            mode: p::InventoryMode::Remote,
+                        },
+                        p::InventoryCollection {
+                            id: COLLECTION_FOLLOWS.into(),
+                            mode: p::InventoryMode::Remote,
+                        },
+                    ],
+                    cancellation: true,
+                    whoami: false,
+                }]
+            }
         };
         p::Descriptor {
             version: p::VERSION,
@@ -673,10 +673,10 @@ impl TestHost {
         state: Arc<Mutex<SyntheticPluginState>>,
     ) -> Arc<AtomicU64> {
         let cancel_calls = Arc::new(AtomicU64::new(0));
-        let socket = self
-            .root
-            .path()
-            .join(format!("plugin-{}-{}.sock", provider_id, self.tasks.len()));
+        let socket =
+            self.root
+                .path()
+                .join(format!("plugin-{}-{}.sock", provider_id, self.tasks.len()));
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).unwrap();
         let plugin = SyntheticPlugin::new(
@@ -688,8 +688,9 @@ impl TestHost {
         );
         let server = PluginServer::new(plugin).unwrap();
         let stop = self.stop.clone();
-        self.tasks
-            .push(tokio::spawn(async move { server.serve(listener, stop).await }));
+        self.tasks.push(tokio::spawn(
+            async move { server.serve(listener, stop).await },
+        ));
         let handle = self
             .host
             .register(Registration {
@@ -1007,7 +1008,8 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
     );
     assert!(!mixed_summary.results_expired);
 
-    let expired_summary = summarize_job_results_with_total(&[], 119, 5, "expired", &BTreeMap::new());
+    let expired_summary =
+        summarize_job_results_with_total(&[], 119, 5, "expired", &BTreeMap::new());
     assert!(expired_summary.results_expired);
     assert_eq!(expired_summary.confirmed_skip_count, 119);
     assert_eq!(expired_summary.skipped_count, 119);
@@ -1086,11 +1088,26 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
     assert_eq!(batch_summary.skipped_count, 119);
     assert_eq!(batch_summary.failed_count, 5);
     assert_eq!(batch_summary.quarantined_count, 1);
-    assert_eq!(batch_summary.added_projected_files, 1, "file-dup deduplicated across 2 targets");
-    assert_eq!(batch_summary.updated_projected_files, 1, "only file-multi-work updated");
-    assert_eq!(batch_summary.imported_file_count, 2, "distinct File IDs, never raw target count");
-    assert_eq!(batch_summary.imported_work_count, 4, "work-a..d deduplicated across multi-Work Files");
-    assert_eq!(batch_summary.missing_mapping_count, 1, "projected target without file_id");
+    assert_eq!(
+        batch_summary.added_projected_files, 1,
+        "file-dup deduplicated across 2 targets"
+    );
+    assert_eq!(
+        batch_summary.updated_projected_files, 1,
+        "only file-multi-work updated"
+    );
+    assert_eq!(
+        batch_summary.imported_file_count, 2,
+        "distinct File IDs, never raw target count"
+    );
+    assert_eq!(
+        batch_summary.imported_work_count, 4,
+        "work-a..d deduplicated across multi-Work Files"
+    );
+    assert_eq!(
+        batch_summary.missing_mapping_count, 1,
+        "projected target without file_id"
+    );
     assert_eq!(batch_summary.processed_count, 119 + 10);
     assert_eq!(batch_summary.total_targets, 119 + 10);
 
@@ -1117,10 +1134,13 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
         ],
         b"cp-1".to_vec(),
     ));
-    host.attach_plugin(BASIC_PROVIDER, false, plugin_state).await;
+    host.attach_plugin(BASIC_PROVIDER, false, plugin_state)
+        .await;
     let client = host.mount_local_admin().await;
 
-    let source_id = host.create_source("ws-d06", BASIC_PROVIDER, "gallery-1").await;
+    let source_id = host
+        .create_source("ws-d06", BASIC_PROVIDER, "gallery-1")
+        .await;
     let cmd_id = id();
     client
         .submit_job(Submit {
@@ -1156,7 +1176,10 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
         .await
         .unwrap()
         .into_owned();
-    let initial_summary = initial_results.summary.as_option().expect("summary populated");
+    let initial_summary = initial_results
+        .summary
+        .as_option()
+        .expect("summary populated");
     assert_eq!(initial_summary.added_projected_files, 3);
     assert_eq!(initial_summary.imported_file_count, 3);
     assert_eq!(initial_summary.imported_work_count, 3);
@@ -1175,10 +1198,8 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
     // Link file[0] and file[1] to ONE additional shared Catalog Work: total Work associations
     // become 5 across 3 files, while deduplicated `imported_work_count` must be 4 (not 5!).
     let library = Library::local(host.owner.clone(), "ws-d06");
-    let work_props = ItemProperties::from([(
-        SOURCE_PROVIDER.into(),
-        Value::String(BASIC_PROVIDER.into()),
-    )]);
+    let work_props =
+        ItemProperties::from([(SOURCE_PROVIDER.into(), Value::String(BASIC_PROVIDER.into()))]);
     let art_props = ItemProperties::from([
         (SOURCE_PROVIDER.into(), Value::String(BASIC_PROVIDER.into())),
         (MEDIA_KIND.into(), Value::String("image".into())),
@@ -1348,7 +1369,10 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
         } else {
             assert_eq!(file_res.work_ids.len(), 1);
         }
-        assert_eq!(file_res.outcome_kind.as_known(), Some(JobResultOutcome::Added));
+        assert_eq!(
+            file_res.outcome_kind.as_known(),
+            Some(JobResultOutcome::Added)
+        );
         assert!(!file_res.quarantined);
     }
 
@@ -1411,7 +1435,8 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
 async fn e01_server_side_workspace_authorization_and_sql_pagination() {
     let mut host = TestHost::open(&["ws-alpha", "ws-beta"]).await;
     let plugin_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
-    host.attach_plugin(BASIC_PROVIDER, false, plugin_state).await;
+    host.attach_plugin(BASIC_PROVIDER, false, plugin_state)
+        .await;
 
     // Create 3 jobs in ws-alpha and 2 jobs in ws-beta (submitted without starting so they stay queued).
     let mut alpha_jobs = Vec::new();
@@ -1457,7 +1482,9 @@ async fn e01_server_side_workspace_authorization_and_sql_pagination() {
         beta_jobs.push(cmd);
     }
     // Create a global/unscopable Account plus per-workspace provider routes to prove P0-01 isolation.
-    let global_account_id = host.create_account(BASIC_PROVIDER, "global-remote-acct").await;
+    let global_account_id = host
+        .create_account(BASIC_PROVIDER, "global-remote-acct")
+        .await;
     let alpha_route_id = id();
     host.set_provider_route(
         &alpha_route_id,
@@ -2258,13 +2285,17 @@ async fn e01_server_side_workspace_authorization_and_sql_pagination() {
             Some(record::Value::SubscriptionProviderRoute(r)) => {
                 assert_eq!(r.workspace_id, "ws-alpha")
             }
-            other => panic!("unexpected foreign/global record leaked into ws-alpha changes: {other:?}"),
+            other => {
+                panic!("unexpected foreign/global record leaked into ws-alpha changes: {other:?}")
+            }
         }
     }
     let last_alpha_seq = alpha_changes.next;
     // Perform a new ws-beta mutation AFTER last_alpha_seq and verify ws-alpha `ReadChanges`
     // returns empty and does NOT advance `next` over ws-beta's unseen sequence!
-    let _beta_late = host.create_source("ws-beta", BASIC_PROVIDER, "beta-late").await;
+    let _beta_late = host
+        .create_source("ws-beta", BASIC_PROVIDER, "beta-late")
+        .await;
     let after_beta = scoped_alpha
         .read_changes(ChangesRequest {
             after: last_alpha_seq,
@@ -2439,7 +2470,10 @@ async fn c01_c04_provider_groups_pagination_effective_route_and_frozen_active_ru
         Some(EffectiveRouteSource::SubscriptionConfig)
     );
     assert_eq!(
-        eff_direct.choice.as_option().and_then(|c| c.selection.as_ref()),
+        eff_direct
+            .choice
+            .as_option()
+            .and_then(|c| c.selection.as_ref()),
         Some(&route_choice::Selection::Direct(true))
     );
     assert!(eff_direct.ready);
@@ -2464,7 +2498,10 @@ async fn c01_c04_provider_groups_pagination_effective_route_and_frozen_active_ru
 
     let g_paid = &by_provider[PAID_PROVIDER];
     assert!(g_paid.plugin_available);
-    assert_eq!(g_paid.subscription_count, 0, "empty group remains visible/addable");
+    assert_eq!(
+        g_paid.subscription_count, 0,
+        "empty group remains visible/addable"
+    );
     assert!(g_paid.supports_paid_sync);
 
     let g_basic = &by_provider[BASIC_PROVIDER];
@@ -2525,8 +2562,14 @@ async fn c01_c04_provider_groups_pagination_effective_route_and_frozen_active_ru
 
     // 4) Set provider route override => overrides BOTH Inherit and Direct subscriptions!
     let policy_id = id();
-    host.set_provider_route(&policy_id, 0, "ws-c01", BASIC_PROVIDER, Some(node_route("node-a")))
-        .await;
+    host.set_provider_route(
+        &policy_id,
+        0,
+        "ws-c01",
+        BASIC_PROVIDER,
+        Some(node_route("node-a")),
+    )
+    .await;
     let sub_direct_key = sub_direct.key.into_option().unwrap();
     let overridden = client
         .get_subscription(sub_direct_key.clone())
@@ -2534,7 +2577,10 @@ async fn c01_c04_provider_groups_pagination_effective_route_and_frozen_active_ru
         .unwrap()
         .into_owned();
     let eff = overridden.effective_route.as_option().unwrap();
-    assert_eq!(eff.source.as_known(), Some(EffectiveRouteSource::ProviderOverride));
+    assert_eq!(
+        eff.source.as_known(),
+        Some(EffectiveRouteSource::ProviderOverride)
+    );
     assert_eq!(
         eff.choice.as_option().and_then(|c| c.selection.as_ref()),
         Some(&route_choice::Selection::Node("node-a".into()))
@@ -2564,8 +2610,14 @@ async fn c01_c04_provider_groups_pagination_effective_route_and_frozen_active_ru
 
     // 5) Active run frozen route + preserved `last_run` / `last_settled_run`:
     //    Set provider route override to Direct so runs actually execute against SyntheticPlugin.
-    host.set_provider_route(&policy_id, 1, "ws-c01", BASIC_PROVIDER, Some(direct_route()))
-        .await;
+    host.set_provider_route(
+        &policy_id,
+        1,
+        "ws-c01",
+        BASIC_PROVIDER,
+        Some(direct_route()),
+    )
+    .await;
 
     // Seed runtime and run #1 to completion.
     let seeded = client
@@ -2607,7 +2659,11 @@ async fn c01_c04_provider_groups_pagination_effective_route_and_frozen_active_ru
             .await
             .unwrap()
             .into_owned();
-        if let Some(run) = history.runs.into_iter().find(|r| r.finished_at_ms.is_some()) {
+        if let Some(run) = history
+            .runs
+            .into_iter()
+            .find(|r| r.finished_at_ms.is_some())
+        {
             break run;
         }
         tokio::task::yield_now().await;
@@ -2644,8 +2700,14 @@ async fn c01_c04_provider_groups_pagination_effective_route_and_frozen_active_ru
         .expect("run #2 entered discover gate");
 
     // While run #2 is active, mutate provider route override to `Node("node-b")`!
-    host.set_provider_route(&policy_id, 2, "ws-c01", BASIC_PROVIDER, Some(node_route("node-b")))
-        .await;
+    host.set_provider_route(
+        &policy_id,
+        2,
+        "ws-c01",
+        BASIC_PROVIDER,
+        Some(node_route("node-b")),
+    )
+    .await;
 
     // Inspect both `GetSubscription` and `ListSubscriptions(include_summary = true)`:
     let during_get = client
@@ -2695,7 +2757,10 @@ async fn c01_c04_provider_groups_pagination_effective_route_and_frozen_active_ru
         );
         // Settled `last_run` AND `last_settled_run` preserve run #1 until run #2 settles!
         assert_eq!(
-            entry.last_settled_run.as_option().map(|r| r.command_id.as_str()),
+            entry
+                .last_settled_run
+                .as_option()
+                .map(|r| r.command_id.as_str()),
             Some(run1.command_id.as_str())
         );
         assert_eq!(
@@ -2895,11 +2960,28 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
         .iter()
         .map(|i| (i.target_key.clone(), i.clone()))
         .collect();
-    assert_eq!(by_target["creator-new"].status.as_known(), Some(PaidSyncItemStatus::Added));
-    assert_eq!(by_target["creator-existing"].status.as_known(), Some(PaidSyncItemStatus::Existing));
-    assert_eq!(by_target["creator-existing"].existing_subscription_id.as_deref(), Some(existing_id.as_str()));
-    assert_eq!(by_target["creator-conflict"].status.as_known(), Some(PaidSyncItemStatus::Conflict));
-    assert_eq!(by_target["creator-conflict"].conflict_reason.as_deref(), Some("account_mismatch"));
+    assert_eq!(
+        by_target["creator-new"].status.as_known(),
+        Some(PaidSyncItemStatus::Added)
+    );
+    assert_eq!(
+        by_target["creator-existing"].status.as_known(),
+        Some(PaidSyncItemStatus::Existing)
+    );
+    assert_eq!(
+        by_target["creator-existing"]
+            .existing_subscription_id
+            .as_deref(),
+        Some(existing_id.as_str())
+    );
+    assert_eq!(
+        by_target["creator-conflict"].status.as_known(),
+        Some(PaidSyncItemStatus::Conflict)
+    );
+    assert_eq!(
+        by_target["creator-conflict"].conflict_reason.as_deref(),
+        Some("account_mismatch")
+    );
     assert!(!by_target.contains_key("creator-stale"));
     assert!(!by_target.contains_key("creator-free"));
 
@@ -2944,8 +3026,13 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
     };
 
     // Manual stale subscription MUST still be enabled.
-    let stale_after_1 = client.get_subscription(stale_key.clone()).await.unwrap().into_owned();
-    let stale_draft_1: SubscriptionDraft = serde_json::from_slice(&stale_after_1.draft_json).unwrap();
+    let stale_after_1 = client
+        .get_subscription(stale_key.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    let stale_draft_1: SubscriptionDraft =
+        serde_json::from_slice(&stale_after_1.draft_json).unwrap();
     assert!(stale_draft_1.config.enabled);
 
     // 4) Idempotent replay with same `command_id` returns `duplicate == true`, zero duplicates.
@@ -3071,9 +3158,16 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
         .into_owned();
     assert_eq!(receipt_2.created_count, 0, "must create zero duplicates");
     assert_eq!(receipt_2.reused_count, 1, "creator-existing reused");
-    assert_eq!(receipt_2.paused_count, 1, "paid-sync-managed creator-new locally paused");
+    assert_eq!(
+        receipt_2.paused_count, 1,
+        "paid-sync-managed creator-new locally paused"
+    );
     assert_eq!(receipt_2.conflict_count, 1);
-    assert_eq!(cancel_calls.load(Ordering::SeqCst), 0, "NEVER cancel upstream!");
+    assert_eq!(
+        cancel_calls.load(Ordering::SeqCst),
+        0,
+        "NEVER cancel upstream!"
+    );
 
     let managed_after_2: SubscriptionDraft = serde_json::from_slice(
         &client
@@ -3121,7 +3215,10 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
         })
         .await
         .unwrap_err();
-    assert_eq!(acct_switch_err.code, connectrpc::ErrorCode::FailedPrecondition);
+    assert_eq!(
+        acct_switch_err.code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
 
     // 7) Expired preview guard: deterministically advance TestClock past `expires_at_ms`!
     host.clock.advance_ms(65_000);
@@ -3183,7 +3280,10 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
         .into_owned();
     assert!(!incomplete.complete);
     assert!(incomplete.incomplete_reason.is_some());
-    assert_eq!(incomplete.may_pause_count, 0, "incomplete snapshot MUST NOT propose MayPause");
+    assert_eq!(
+        incomplete.may_pause_count, 0,
+        "incomplete snapshot MUST NOT propose MayPause"
+    );
 
     // Hard reject `pause_missing: true` on incomplete preview!
     let reject_pause = client
@@ -3221,7 +3321,10 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
         })
         .await
         .unwrap_err();
-    assert_eq!(reject_expect.code, connectrpc::ErrorCode::FailedPrecondition);
+    assert_eq!(
+        reject_expect.code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
 
     // Applying incomplete preview with `pause_missing: false, expect_complete: false` adds new item
     // while leaving existing subscriptions ENABLED!
@@ -3348,7 +3451,10 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
         })
         .await
         .unwrap_err();
-    assert_eq!(rule_bump_err.code, connectrpc::ErrorCode::FailedPrecondition);
+    assert_eq!(
+        rule_bump_err.code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
 
     // 10) Credential rotation guard: preview -> rotate credential -> apply MUST fail (`FailedPrecondition`)!
     let before_cred = client
@@ -3502,7 +3608,10 @@ async fn p0_05_paid_sync_capability_identity_isolation_and_managed_pause_guards(
         })
         .await
         .unwrap_err();
-    assert_eq!(dual_follow_err.code, connectrpc::ErrorCode::FailedPrecondition);
+    assert_eq!(
+        dual_follow_err.code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
 
     {
         let mut st = dual_state.lock().await;
@@ -3528,7 +3637,10 @@ async fn p0_05_paid_sync_capability_identity_isolation_and_managed_pause_guards(
         })
         .await
         .unwrap_err();
-    assert_eq!(wrong_obs_err.code, connectrpc::ErrorCode::FailedPrecondition);
+    assert_eq!(
+        wrong_obs_err.code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
 
     // (b) Complete external identity indexing:
     //     - Different namespace with identical value ("shared-id") MUST NEVER collide or pause.
@@ -3670,9 +3782,15 @@ async fn p0_05_paid_sync_capability_identity_isolation_and_managed_pause_guards(
         .unwrap()
         .into_owned();
     assert!(preview_add.complete);
-    assert_eq!(preview_add.added_count, 1, "different namespace/kind must never collide");
+    assert_eq!(
+        preview_add.added_count, 1,
+        "different namespace/kind must never collide"
+    );
     assert_eq!(preview_add.existing_count, 0);
-    assert_eq!(preview_add.conflict_count, 1, "same namespace different SubscriptionKind must conflict");
+    assert_eq!(
+        preview_add.conflict_count, 1,
+        "same namespace different SubscriptionKind must conflict"
+    );
     assert_eq!(preview_add.may_pause_count, 0);
     let kind_conflict_item = preview_add
         .items
@@ -3770,9 +3888,33 @@ async fn p0_05_paid_sync_capability_identity_isolation_and_managed_pause_guards(
         .into_owned();
     assert_eq!(pause_receipt.paused_count, 1);
 
-    assert!(!catalog.subscription(managed_shared_id.clone()).await.unwrap().subscription.config.enabled);
-    assert!(catalog.subscription(other_ns_sub.item_id).await.unwrap().subscription.config.enabled);
-    assert!(catalog.subscription(other_kind_sub.item_id).await.unwrap().subscription.config.enabled);
+    assert!(
+        !catalog
+            .subscription(managed_shared_id.clone())
+            .await
+            .unwrap()
+            .subscription
+            .config
+            .enabled
+    );
+    assert!(
+        catalog
+            .subscription(other_ns_sub.item_id)
+            .await
+            .unwrap()
+            .subscription
+            .config
+            .enabled
+    );
+    assert!(
+        catalog
+            .subscription(other_kind_sub.item_id)
+            .await
+            .unwrap()
+            .subscription
+            .config
+            .enabled
+    );
     assert!(
         catalog
             .subscription(same_ns_other_kind_sub.item_id)
@@ -3792,7 +3934,10 @@ async fn p0_05_paid_sync_capability_identity_isolation_and_managed_pause_guards(
             .draft_json,
     )
     .unwrap();
-    assert!(manual_after.config.enabled, "manual subscription must stay enabled");
+    assert!(
+        manual_after.config.enabled,
+        "manual subscription must stay enabled"
+    );
 
     // Re-enable managed sub and configure a `Conservative` rule: under non-Mirror policy,
     // even a previously managed subscription MUST NOT be marked MayPause!
@@ -4091,7 +4236,13 @@ async fn c03_indeterminate_paid_rows_mark_preview_incomplete_and_protect_local_s
                 rows: vec![
                     paid_membership("c03-keep", "Keep Creator", "gold", true, Some(future_exp)),
                     paid_membership("c03-indet", "Indet Creator", "gold", true, Some(future_exp)),
-                    paid_membership("c03-unknown", "Unknown Creator", "gold", true, Some(future_exp)),
+                    paid_membership(
+                        "c03-unknown",
+                        "Unknown Creator",
+                        "gold",
+                        true,
+                        Some(future_exp),
+                    ),
                 ],
                 next: None,
             },
@@ -4138,12 +4289,18 @@ async fn c03_indeterminate_paid_rows_mark_preview_incomplete_and_protect_local_s
     //    - `c03-indet` has `paid: None` (unknown paid flag),
     //    - `c03-unknown` has `state: MembershipState::Unknown`,
     //    - `c03-new` is a newly observed active paid creator.
-    let mut indet_paid_none = paid_membership("c03-indet", "Indet Creator", "gold", true, Some(future_exp));
+    let mut indet_paid_none =
+        paid_membership("c03-indet", "Indet Creator", "gold", true, Some(future_exp));
     if let p::InventoryObservation::Membership { ref mut membership } = indet_paid_none {
         membership.paid = None;
     }
-    let mut indet_state_unknown =
-        paid_membership("c03-unknown", "Unknown Creator", "gold", true, Some(future_exp));
+    let mut indet_state_unknown = paid_membership(
+        "c03-unknown",
+        "Unknown Creator",
+        "gold",
+        true,
+        Some(future_exp),
+    );
     if let p::InventoryObservation::Membership { ref mut membership } = indet_state_unknown {
         membership.state = p::MembershipState::Unknown;
     }
@@ -4316,7 +4473,13 @@ async fn c03_indeterminate_paid_rows_mark_preview_incomplete_and_protect_local_s
             PageResponse::Rows {
                 rows: vec![
                     paid_membership("c03-keep", "Keep Creator", "gold", true, Some(future_exp)),
-                    paid_membership("c03-mirror-owned", "Mirror Owned", "gold", true, Some(future_exp)),
+                    paid_membership(
+                        "c03-mirror-owned",
+                        "Mirror Owned",
+                        "gold",
+                        true,
+                        Some(future_exp),
+                    ),
                 ],
                 next: None,
             },
@@ -4450,7 +4613,9 @@ async fn d05_resume_job_restarts_paused_regular_job_and_rejects_invalid_states()
         .await;
     let client = host.mount_local_admin().await;
 
-    let source_id = host.create_source("ws-d05", BASIC_PROVIDER, "d05-gallery").await;
+    let source_id = host
+        .create_source("ws-d05", BASIC_PROVIDER, "d05-gallery")
+        .await;
     let cmd_id = id();
     client
         .submit_job(Submit {
@@ -4569,7 +4734,10 @@ async fn d05_resume_job_restarts_paused_regular_job_and_rejects_invalid_states()
         })
         .await
         .unwrap_err();
-    assert_eq!(completed_err.code, connectrpc::ErrorCode::FailedPrecondition);
+    assert_eq!(
+        completed_err.code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
 
     // Cancelled job also rejects ResumeJob cleanly.
     let cancelled_cmd = id();
@@ -4600,7 +4768,10 @@ async fn d05_resume_job_restarts_paused_regular_job_and_rejects_invalid_states()
         })
         .await
         .unwrap_err();
-    assert_eq!(cancelled_err.code, connectrpc::ErrorCode::FailedPrecondition);
+    assert_eq!(
+        cancelled_err.code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
 
     // Unknown job rejects ResumeJob with NotFound.
     let missing_err = client
@@ -4693,7 +4864,10 @@ async fn d05_pause_followed_immediately_by_resume_completes_job() {
         {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "pause did not commit");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pause did not commit"
+        );
         tokio::task::yield_now().await;
     }
 
@@ -5005,7 +5179,10 @@ async fn c03_legacy_v1_or_tampered_preview_against_indeterminate_batch_cannot_pa
         .unwrap()
         .into_owned();
     let draft: SubscriptionDraft = serde_json::from_slice(&sub.draft_json).unwrap();
-    assert!(draft.config.enabled, "protected subscription must stay enabled");
+    assert!(
+        draft.config.enabled,
+        "protected subscription must stay enabled"
+    );
     assert_eq!(cancel_calls.load(Ordering::SeqCst), 0);
 
     host.shutdown().await;

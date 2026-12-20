@@ -145,11 +145,7 @@ impl Sources {
         tokio::task::spawn_blocking(move || {
             if entry.release.is_empty() {
                 let item = base.get(&entry.key).ok_or(Error::NotFound)?;
-                let _ = validate_declaration(
-                    item.declaration.clone(),
-                    &entry.key.0,
-                    &entry.key.1,
-                )?;
+                let _ = validate_declaration(item.declaration.clone(), &entry.key.0, &entry.key.1)?;
                 return Ok(());
             }
             let input = load(&entry.release)?;
@@ -257,10 +253,7 @@ impl Management {
 
     // Only a verified persisted binding can request an executor or an old
     // generation. User-supplied artifact expectations are never selectors.
-    pub(crate) async fn ensure_binding_generation(
-        &self,
-        binding: &Binding,
-    ) -> Result<()> {
+    pub(crate) async fn ensure_binding_generation(&self, binding: &Binding) -> Result<()> {
         self.ensure_plugin_generation(
             &binding.request.plugin_id,
             &binding.request.artifact,

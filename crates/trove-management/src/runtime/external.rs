@@ -625,7 +625,12 @@ impl Worker {
         }
         if let Some(artifact) = artifact
             && let Some(owner) = self.owner.upgrade()
-            && self.plugins.lock().await.version(provider, artifact).is_none()
+            && self
+                .plugins
+                .lock()
+                .await
+                .version(provider, artifact)
+                .is_none()
         {
             owner
                 .ensure_plugin_generation(provider, artifact, store::BUILTIN)
