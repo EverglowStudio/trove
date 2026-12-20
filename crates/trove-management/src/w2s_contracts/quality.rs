@@ -1,6 +1,6 @@
 //! Exercise the actual host, route, private account, CAS, scheduler and Catalog together.
 use super::*;
-use crate::quality_index::{Evidence, scan};
+use crate::quality_index::{Evidence, EvidenceRow, Origin, scan};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use weft_plugin_sdk::{DiscoveryFrame, ReadFrame, Target};
@@ -197,10 +197,16 @@ async fn upgrade(
     account: &str,
     quota: Option<String>,
     expected: &[u8],
+    historical: Option<EvidenceRow>,
 ) {
     let store = &host.management.store;
     let library = Library::local(host.owner.clone(), SPACE);
-    let evidence = Evidence::default();
+    let evidence_path = historical.as_ref().map(|row| {
+        let path = host._root.path().join("evidence.jsonl");
+        std::fs::write(&path, serde_json::to_vec(row).unwrap()).unwrap();
+        path
+    });
+    let evidence = historical.into_iter().collect::<Evidence>();
     let scan_now = || scan(&library, store, provider, "", 128, &evidence);
     let page = scan_now().await.unwrap();
     let [initial] = page.candidates.as_slice() else {
@@ -212,9 +218,10 @@ async fn upgrade(
             .await
             .unwrap()
             .ready,
-        1
+        u64::from(evidence_path.is_none())
     );
-    let config = json!({"mode":"continuous", "workspace":SPACE,"execution_node_id":store.node_id,
+    assert_eq!(initial.revision.is_none(), evidence_path.is_some());
+    let config = json!({"mode":"continuous","evidence":evidence_path, "workspace":SPACE,"execution_node_id":store.node_id,
         "provider":provider,"account_ref":account, "quota_account_ref":quota,"route":"direct"});
     let root = host._root.path();
     std::fs::write(
@@ -317,7 +324,7 @@ async fn direct_import() {
         .to_string();
     import(&host, PROVIDER, "v1", &account, "book:page:1", json!({})).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    upgrade(&host, PROVIDER, &account, Some(quota), ORIGINAL).await;
+    upgrade(&host, PROVIDER, &account, Some(quota), ORIGINAL, None).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     host.close().await;
 }
@@ -341,6 +348,7 @@ async fn external_provider() {
         member: String,
         selectors: Value,
         original: Vec<u8>,
+        historical: Option<Historical>,
     }
     let sample: Sample = serde_json::from_slice(
         &std::fs::read(std::env::var_os("TROVE_TEST_QUALITY_SAMPLE").unwrap()).unwrap(),
@@ -373,15 +381,112 @@ async fn external_provider() {
         )
         .await
         .unwrap();
-    import(
+    let evidence = if let Some(history) = sample.historical {
+        Some(import_history(&host, &sample.provider, &sample.member, history).await)
+    } else {
+        import(
+            &host,
+            &sample.provider,
+            &sample.artifact,
+            &account,
+            &sample.member,
+            sample.selectors,
+        )
+        .await;
+        None
+    };
+    upgrade(
         &host,
         &sample.provider,
-        &sample.artifact,
         &account,
-        &sample.member,
-        sample.selectors,
+        None,
+        &sample.original,
+        evidence,
     )
     .await;
-    upgrade(&host, &sample.provider, &account, None, &sample.original).await;
     host.close().await;
+}
+
+#[derive(Deserialize)]
+struct Historical {
+    reading: Vec<u8>,
+    work_key: String,
+    source_url: String,
+}
+
+/// A detached import has no job, subscription, or revision. Only its exact
+/// page and BLAKE3 on the private evidence list may authorize a request.
+async fn import_history(
+    host: &TestHost,
+    provider: &str,
+    member: &str,
+    sample: Historical,
+) -> EvidenceRow {
+    use sha2::{Digest, Sha256};
+    use trove_core::library::{ItemContentKind, ItemFile};
+
+    let library = Library::local(host.owner.clone(), SPACE);
+    library.catalog().initialize().await.unwrap();
+    let staged = host._root.path().join("offline.jpg");
+    std::fs::write(&staged, &sample.reading).unwrap();
+    let sha = format!("{:x}", Sha256::digest(&sample.reading));
+    let sealed = host
+        ._ingest
+        .seal_staged_file(&staged, sample.reading.len() as u64, &sha)
+        .await
+        .unwrap();
+    let created = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "legacy".into(),
+                kind: ItemContentKind::File,
+                types: vec![],
+                title: "reading.jpg".into(),
+                properties: Default::default(),
+                file: Some(ItemFile {
+                    hash: sealed.hash.clone(),
+                    size: sealed.size,
+                    media_type: "image/jpeg".into(),
+                }),
+            }],
+        )
+        .await
+        .unwrap();
+    let metadata = json!({
+        "work":{"external_id":{"namespace":provider,"value":sample.work_key}, "title":"Gallery"},
+        "media":{"external_id":{"namespace":provider,"value":member},
+            "kind":"image","name":"reading.jpg","page_ordinal":1}
+    });
+    library
+        .catalog()
+        .project_publication(
+            provider,
+            &created.created_items["legacy"],
+            &serde_json::to_vec(&metadata).unwrap(),
+        )
+        .await
+        .unwrap();
+    let initial = scan(
+        &library,
+        &host.management.store,
+        provider,
+        "",
+        128,
+        &Evidence::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(initial.unknown, 1);
+    assert!(initial.candidates.is_empty());
+    EvidenceRow {
+        provider: provider.into(),
+        work_key: sample.work_key,
+        member_key: member.into(),
+        origin: Origin::Direct,
+        blake3: sealed.hash,
+        source_url: Some(sample.source_url),
+        revision: None,
+    }
 }
