@@ -2918,7 +2918,7 @@ export function initUnifiedUi({
     void scanCurrentPage();
   }
 
-  async function scanCurrentPage() {
+  async function scanCurrentPage({ verifyCreatorId = null } = {}) {
     const generation = ++scanGeneration;
     scanInFlight = true;
     rescanAfterObservation = false;
@@ -3045,9 +3045,17 @@ export function initUnifiedUi({
         ?? descriptor?.observedSnapshot?.author
         ?? null;
       const resolvedAuthor = resolveAuthorForUrl(tab.url, { observedAuthor, domSnapshot, descriptor });
-      authorDescriptor = isSubscribableAuthor(resolvedAuthor)
+      const scannedAuthor = isSubscribableAuthor(resolvedAuthor)
         ? resolvedAuthor
         : (isSubscribableAuthor(descriptor?.author) ? descriptor.author : null);
+      // Rechecking a stable profile must not reset the user's selection or tag draft.
+      // A changed page or author instead replaces the UI and stops the old action.
+      if (verifyCreatorId && scannedAuthor && subscriptionCreatorId(scannedAuthor) === verifyCreatorId
+          && scannedContext?.tabId === tab.id && scannedContext.url === tab.url
+          && scannedContext.documentId === documentId) {
+        return !rescanAfterObservation;
+      }
+      authorDescriptor = scannedAuthor;
       authorTags = [...(authorDescriptor?.prefill_tags ?? [])];
       authorTagMode = authorDescriptor?.default_tag_mode ?? "all";
       const shouldCollapseAuthor = Boolean(
@@ -3190,6 +3198,15 @@ export function initUnifiedUi({
     submitting = true;
     renderAuthorBar();
     try {
+      // A complete gallery stops automatic media rescans. Later observations may
+      // still contradict its author, even after the automatic scan budget is spent.
+      if (currentDescriptor?.viewKind === "gallery" && matchSiteAdapter(currentTab.url)?.passiveObserver) {
+        const verified = await scanCurrentPage({ verifyCreatorId: creatorId });
+        if (!verified || !authorDescriptor || subscriptionCreatorId(authorDescriptor) !== creatorId) {
+          if (feedback) feedback.textContent = "作者信息有变化，请核对当前主页后再提交。";
+          return;
+        }
+      }
       const isUpdate = authorSubscription && authorSubscription.status !== "not_subscribed" && authorSubscription.subscription_id;
       const action = isUpdate
         ? {
@@ -3576,7 +3593,7 @@ export function initUnifiedUi({
       return;
     }
     if (message?.type === "tab_observations_updated"
-        && message.tabId === currentTab?.id && !submitting && !deepSearching) {
+        && message.tabId === currentTab?.id && !deepSearching) {
       if (scanInFlight) {
         rescanAfterObservation = true;
       } else {

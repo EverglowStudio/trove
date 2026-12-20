@@ -2977,6 +2977,64 @@ test("an unresolved author cannot submit a handle, then a rescan queries and cre
   assert.equal(elements.get("author-sub-status").textContent, "已启用");
 });
 
+test("a late conflicting observation blocks a subscription even when gallery media is complete", async (t) => {
+  resetSiteAdapters();
+  t.after(() => resetSiteAdapters());
+  registerSiteAdapter({
+    id: "site-alpha",
+    provider: "trove.site-alpha",
+    matchesUrl: (url) => url.hostname === "alpha.example",
+    passiveObserver: { id: "alpha", matches: ["https://alpha.example/*"], messageType: "alpha_observation" },
+    extractCapture({ observedSnapshots }) {
+      const ids = new Set(observedSnapshots.map((s) => s.author.canonical_id));
+      return {
+        viewKind: "gallery",
+        author: {
+          handle: "artist",
+          canonical_creator_id: ids.size === 1 ? [...ids][0] : null,
+          needs_refresh_for_id: ids.size !== 1
+        },
+        items: [{ id: "one", kind: "image", url: "https://alpha.example/one.jpg", displayName: "one.jpg" }]
+      };
+    }
+  });
+  const { elements, doc } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  const observations = [{ snapshot: { author: { canonical_id: "site-alpha:user-id:901" } } }];
+  const writes = [];
+  let notify;
+  const api = {
+    tabs: { async query() { return [{ id: 55, url: "https://alpha.example/artist" }]; } },
+    scripting: { async executeScript() { return [{ documentId: "profile" }]; } },
+    runtime: {
+      onMessage: { addListener(listener) { notify = listener; } },
+      async sendMessage({ type, action }) {
+        if (type === "bridge_snapshot") return { connected: true, state };
+        if (type === "tab_sniff_state") return { observations };
+        if (action?.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+        if (action?.kind === "query_subscription") return { result: { type: "subscription_status" } };
+        if (action?.kind === "create_subscription") writes.push(action);
+        return {};
+      }
+    }
+  };
+  const ui = initUnifiedUi({ doc, api, win: { location: { search: "" } } });
+  await ui.ready;
+  const submit = elements.get("author-sub-submit");
+  assert.equal(submit.disabled, false);
+  assert.equal(ui.getState().currentItems.length, 1);
+  observations.push({ snapshot: { author: { canonical_id: "site-alpha:user-id:902" } } });
+  notify({ type: "tab_observations_updated", tabId: 55 });
+  await submit.emit("click");
+  assert.equal(submit.disabled, true);
+  assert.deepEqual(writes, []);
+
+  observations.pop();
+  await ui.scanCurrentPage();
+  await submit.emit("click");
+  assert.equal(writes[0].canonical_creator_id, "trove.site-alpha:site-alpha:user-id:901");
+});
+
 test("580px action popup is NOT misclassified as sidepanel, ?view=sidepanel is detected accurately, and HLS master auto-probe avoids child-playlist duplicate collisions", async (t) => {
   t.after(() => resetSiteAdapters());
   resetSiteAdapters();
