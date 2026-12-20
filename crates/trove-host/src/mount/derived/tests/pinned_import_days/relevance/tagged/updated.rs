@@ -12,7 +12,7 @@ pub(super) fn retag(work: &str, artifact: &str, binding: &str, tag: &str) -> Vec
     changes
 }
 
-fn other_assertion(work: &str, tag: &str, index: u32) -> ItemMutation {
+pub(super) fn other_assertion(work: &str, tag: &str, index: u32) -> ItemMutation {
     assertion_mutation(
         format!("other-{index}"),
         WORK_TAG_RELATION.into(),

@@ -4,6 +4,7 @@ use trove_core::library::catalog::{
     record_mutation,
 };
 
+mod combined;
 mod mixed;
 mod multiple;
 
