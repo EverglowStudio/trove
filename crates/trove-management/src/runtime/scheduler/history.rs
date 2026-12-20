@@ -515,14 +515,24 @@ impl Management {
         }
     }
 
+    pub(super) async fn has_background_space(&self, reserve: u128) -> Result<bool> {
+        let Some(paths) = &self.store.operations else {
+            return Ok(false);
+        };
+        let path = paths.cas.clone();
+        let space = tokio::task::spawn_blocking(move || {
+            let fs = nix::sys::statvfs::statvfs(&path).map_err(std::io::Error::from)?;
+            Ok::<_, Error>(u128::from(fs.fragment_size()) * u128::from(fs.blocks_available()))
+        })
+        .await??;
+        Ok(space > reserve)
+    }
+
     pub(super) async fn idle_history_candidates(
         &self,
         workspace: &str,
         reserve: u128,
     ) -> Result<Candidates> {
-        let Some(paths) = &self.store.operations else {
-            return Ok(Candidates::default());
-        };
         let providers: BTreeMap<_, _> = self
             .plugins
             .lock()
@@ -540,13 +550,7 @@ impl Management {
         if providers.is_empty() {
             return Ok(Candidates::default());
         }
-        let path = paths.cas.clone();
-        let space = tokio::task::spawn_blocking(move || {
-            let fs = nix::sys::statvfs::statvfs(&path).map_err(std::io::Error::from)?;
-            Ok::<_, Error>(u128::from(fs.fragment_size()) * u128::from(fs.blocks_available()))
-        })
-        .await??;
-        if space <= reserve {
+        if !self.has_background_space(reserve).await? {
             return Ok(Candidates::default());
         }
         let mut rows = Candidates::default();

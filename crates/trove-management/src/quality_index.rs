@@ -130,6 +130,47 @@ pub(crate) async fn scan(
     Ok(page)
 }
 
+/// Register a newly projected reading copy while its original receipt and
+/// subscription identity are still available. A bounded scan repairs missed writes.
+pub(crate) async fn register(
+    library: &Library,
+    store: &ManagementStore,
+    provider: &str,
+    public: &trove_core::library::catalog::projection::PublicationMetadata,
+    file_id: &str,
+) -> Result<()> {
+    let member = public.member_external_id(provider).map_err(catalog)?;
+    let page = library
+        .catalog()
+        .lookup(Some(ARTIFACT_TYPE.into()), member, String::new(), 2)
+        .await
+        .map_err(catalog)?;
+    let [entry] = page.entries.as_slice() else {
+        return Ok(());
+    };
+    if let Status::Upgrade(c) = classify(
+        library,
+        store,
+        provider,
+        &entry.item.id,
+        &Evidence::default(),
+    )
+    .await?
+        && c.file_id == file_id
+    {
+        store
+            .quality_seed(
+                &library.space().workspace_id,
+                provider,
+                trove_core::library::catalog::projection::SOURCE_VARIANT,
+                &[c],
+                None,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 /// Re-read the live graph, suppression and provenance before dispatch. A race
 /// with any graph publication invalidates this read, including a concurrent delete.
 pub(crate) async fn recheck(
@@ -372,7 +413,9 @@ async fn classify(
             return Ok(Status::Verified);
         }
         let source = text(&edge.properties, facts::SOURCE_KEY);
-        if source != Some(&member.key) && source != Some(&file_key) {
+        if source != Some(&member.key)
+            && !(variant == facts::DEFAULT_VARIANT_KEY && source == Some(&file_key))
+        {
             return Ok(Status::Unknown);
         }
         live.push((edge, file, local, preferred));

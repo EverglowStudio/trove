@@ -357,6 +357,9 @@ pub struct ProviderManifestMetadata {
     /// Opt in to account-free, read-only discovery counters.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub discovery_stats: bool,
+    /// Supports isolated, account-authorized upgrades of a published file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quality_upgrade: bool,
 }
 
 impl ProviderManifestMetadata {

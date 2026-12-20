@@ -348,6 +348,7 @@ fn capable_metadata() -> ProviderManifestMetadata {
     ProviderManifestMetadata {
         view: None,
         discovery_stats: false,
+        quality_upgrade: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![SubscriptionTargetCapabilities {
@@ -4418,6 +4419,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
     let multi_meta = ProviderManifestMetadata {
         view: None,
         discovery_stats: false,
+        quality_upgrade: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![
@@ -7023,3 +7025,4 @@ async fn deferred_local_peer_records_account_waiter_and_wakes_immediately_on_gua
 }
 
 mod continuous_history;
+mod quality;

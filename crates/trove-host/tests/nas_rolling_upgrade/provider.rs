@@ -132,6 +132,7 @@ impl RollingProvider {
         let meta = ProviderManifestMetadata {
             view: None,
             discovery_stats: false,
+            quality_upgrade: false,
             diagnostics: Vec::new(),
             subscriptions: Some(ProviderSubscriptionCapabilities {
                 targets: vec![SubscriptionTargetCapabilities {

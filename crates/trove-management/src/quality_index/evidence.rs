@@ -166,7 +166,7 @@ async fn receipts(
     store::finish(tx, result).await
 }
 
-async fn allowed(
+pub(super) async fn allowed(
     library: &Library,
     store: &ManagementStore,
     member: &Member<'_>,

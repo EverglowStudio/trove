@@ -164,6 +164,9 @@ pub(crate) fn json_context(bytes: &[u8]) -> Result<serde_json::Map<String, serde
     let serde_json::Value::Object(value) = value else {
         return Err(Error::Invalid("context must be an object"));
     };
+    if value.contains_key("quality_account") || value.contains_key("quality_upgrade") {
+        return Err(Error::Invalid("quality context is host owned"));
+    }
     if value.contains_key("route") {
         return Err(Error::Invalid("route must be selected explicitly"));
     }

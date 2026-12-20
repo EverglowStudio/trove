@@ -3157,6 +3157,7 @@ fn rolling_plugin_metadata() -> ProviderManifestMetadata {
     ProviderManifestMetadata {
         view: None,
         discovery_stats: false,
+        quality_upgrade: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![SubscriptionTargetCapabilities {

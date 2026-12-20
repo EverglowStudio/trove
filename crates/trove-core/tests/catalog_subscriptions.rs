@@ -1335,6 +1335,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
     let meta = ProviderManifestMetadata {
         view: None,
         discovery_stats: false,
+        quality_upgrade: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![
@@ -1434,6 +1435,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
     let bad_default = ProviderManifestMetadata {
         view: None,
         discovery_stats: false,
+        quality_upgrade: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![SubscriptionTargetCapabilities {
@@ -1455,6 +1457,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
     let dup_target = ProviderManifestMetadata {
         view: None,
         discovery_stats: false,
+        quality_upgrade: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![

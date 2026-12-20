@@ -144,7 +144,28 @@ async fn pages_live_members_and_rechecks_same_hash_verification_and_deletion() {
     assert!(f.current(one, &empty).await);
     let mut verified = direct(23);
     verified["media"]["ext"]["quality"] = "verified".into();
+    // Ordinary reprojection cannot authorize a quality change.
     f.project(&id, &verified).await;
+    assert!(f.current(one, &empty).await);
+    verified["media"]["variant_key"] = "source".into();
+    verified["media"]["is_preferred"] = true.into();
+    use trove_core::library::catalog::projection::{PublicationMetadata, PublishedFile};
+    f.library
+        .catalog()
+        .project_quality_upgrade(
+            PROVIDER,
+            PublishedFile {
+                item_id: &id,
+                file: Some(&one.file),
+                ..Default::default()
+            },
+            &PublicationMetadata::parse(&serde_json::to_vec(&verified).unwrap()).unwrap(),
+            &id,
+            &one.file,
+            "r1",
+        )
+        .await
+        .unwrap();
     assert!(!f.current(one, &empty).await);
     assert!(f.current(two, &empty).await);
     f.library

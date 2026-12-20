@@ -54,6 +54,7 @@ thiserror.workspace = true
 uuid.workspace = true
 url = "2"
 blake3 = "1"
+tempfile = "3"
 base64 = "0.22"
 rc-zip = { version = "=5.4.1", default-features = false, features = ["deflate"] }
 sha2 = "=0.10.9"
@@ -70,6 +71,5 @@ connectrpc-build.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 async-stream = "0.3"

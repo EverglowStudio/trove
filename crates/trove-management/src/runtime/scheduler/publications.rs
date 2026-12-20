@@ -1591,6 +1591,19 @@ impl Publications {
             }
             return Ok(Some(None));
         }
+        if variant_key == trove_core::library::catalog::projection::RESIZED_VARIANT
+            && let Err(error) = Box::pin(crate::quality_index::register(
+                library,
+                &self.management,
+                effective_provider,
+                &public,
+                published.item_id,
+            ))
+            .await
+        {
+            // Keep the ordinary checkpoint independent of the optional backfill.
+            crate::Failure::record(error, "quality_registration");
+        }
         Ok(Some(scoped_work_key))
     }
 }

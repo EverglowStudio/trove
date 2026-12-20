@@ -524,6 +524,11 @@ impl ManagementStore {
                 if let Some(key) = known.insert(id.clone(), String::new()) {
                     if cursor.is_some() && key.starts_with(RECHECK) {
                         let (row, mut task) = Task::load(&tx, &id).await?;
+                        if task.candidate.subscription_id.is_some()
+                            && candidate.subscription_id.is_none()
+                        {
+                            continue;
+                        }
                         task.candidate = candidate.clone();
                         let ready = task.ready(now);
                         queue.stats.transition(&mut task, ready)?;

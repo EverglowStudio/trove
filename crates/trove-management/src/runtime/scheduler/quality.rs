@@ -1,0 +1,265 @@
+//! A separate, opt-in background lane. It never owns a subscription checkpoint.
+mod inventory;
+mod publication;
+mod transfer;
+
+use super::*;
+use crate::{
+    quality_index::{self, Candidate, Evidence, EvidenceRow},
+    runtime::subscriptions::catalog_error,
+    store::quality::{Claim, Outcome, Pending},
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use trove_core::library::catalog::{SubscriptionRoute, projection::SOURCE_VARIANT};
+use weft_route::RouteSelection;
+
+const RECHECK_MS: i64 = 15 * 60 * 1000;
+const LEASE_MS: i64 = 15 * 60 * 1000;
+
+#[derive(Deserialize, PartialEq, Eq, Serialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Preview,
+    Continuous,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    mode: Mode,
+    workspace: String,
+    execution_node_id: String,
+    provider: String,
+    #[serde(default)]
+    account_ref: String,
+    quota_account_ref: Option<String>,
+    #[serde(default)]
+    route: SubscriptionRoute,
+    evidence: Option<PathBuf>,
+}
+
+impl Config {
+    fn selection(&self) -> Result<RouteSelection> {
+        match &self.route {
+            SubscriptionRoute::Direct => Ok(RouteSelection::Direct),
+            SubscriptionRoute::Node(id) => Ok(RouteSelection::Node(id.clone())),
+            SubscriptionRoute::Pool(id) => Ok(RouteSelection::Pool(id.clone())),
+            _ => Err(Error::Invalid("quality requires an explicit network route")),
+        }
+    }
+
+    fn accounts(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.account_ref.as_str()).chain(self.quota_account_ref.as_deref())
+    }
+}
+
+struct Plan {
+    config: Config,
+    root: PathBuf,
+    evidence: Evidence,
+}
+
+struct PageRun<'a> {
+    manager: &'a Management,
+    library: &'a Library,
+    plan: &'a Plan,
+    claim: &'a Claim,
+    stop: &'a CancellationToken,
+}
+
+enum Phase {
+    Preflight,
+    Dispatched,
+    Blocked(&'static str),
+    Account,
+    Page,
+    Staged,
+}
+
+impl Phase {
+    // Only classify the authenticated Describe response. A later Read or
+    // cleanup failure must never authorize another charge.
+    fn describe_error(&mut self, error: &weft_plugin_host::Error) {
+        use connectrpc::ErrorCode::*;
+        let weft_plugin_host::Error::Rpc(rpc) = error else {
+            return;
+        };
+        *self = match (rpc.code, rpc.message.as_deref()) {
+            (ResourceExhausted, Some("quality_page_deferred")) => Self::Page,
+            (ResourceExhausted, Some("quality_account_deferred")) => Self::Account,
+            (FailedPrecondition, Some("quality_source_unavailable")) => {
+                Self::Blocked("source_unavailable")
+            }
+            (FailedPrecondition, Some("quality_revision_changed")) => {
+                Self::Blocked("revision_changed")
+            }
+            (FailedPrecondition, Some("quality_source_invalid")) => Self::Blocked("source_invalid"),
+            _ => Self::Dispatched,
+        };
+    }
+}
+
+impl PageRun<'_> {
+    async fn skip_keys(&self) -> Result<Vec<String>> {
+        let Some(id) = &self.claim.candidate.subscription_id else {
+            return Ok(Vec::new());
+        };
+        let key = SubscriptionKey {
+            workspace_id: self.plan.config.workspace.clone(),
+            item_id: id.clone(),
+            ..Default::default()
+        };
+        let state = storage::state_in(&self.manager.store.connection, &key).await?;
+        if state.paused_reason.is_some() {
+            return Err(Error::Disabled);
+        }
+        Ok(storage::runtime_wire(&state)?.skip_keys)
+    }
+
+    async fn eligible(&self) -> Result<bool> {
+        let c = &self.claim.candidate;
+        let config = &self.plan.config;
+        if let Some(id) = &c.subscription_id {
+            let Some(item) = current_subscription(self.library, id).await? else {
+                return Ok(false);
+            };
+            let binding = item.subscription.config;
+            if !binding.enabled
+                || binding.execution_node_id != config.execution_node_id
+                || binding
+                    .account_ref
+                    .as_deref()
+                    .is_some_and(|id| id != config.account_ref)
+            {
+                return Ok(false);
+            }
+            self.skip_keys().await?;
+        }
+        quality_index::recheck(self.library, &self.manager.store, c, &self.plan.evidence).await
+    }
+
+    async fn execute(&self) -> Result<()> {
+        let store = &self.manager.store;
+        let config = &self.plan.config;
+        let mut phase = Phase::Preflight;
+        let result = async {
+            if self.stop.is_cancelled() {
+                return Ok(Outcome::Cancelled);
+            }
+            if let Some(pending) = &self.claim.pending {
+                phase = Phase::Staged;
+                return Box::pin(self.publish(pending)).await;
+            }
+            if !self.eligible().await? {
+                return Ok(Outcome::Blocked("binding_changed".into()));
+            }
+            let pending = Box::pin(self.download(&mut phase)).await?;
+            Box::pin(self.publish(&pending)).await
+        }
+        .await;
+        let now = store.now_ms();
+        let defer = |delay, reason: &str| Outcome::Defer {
+            not_before_ms: now.saturating_add(delay),
+            reason: reason.into(),
+        };
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(_) if self.stop.is_cancelled() => Outcome::Cancelled,
+            Err(error) => match phase {
+                Phase::Dispatched => Outcome::Unknown,
+                Phase::Blocked(reason) => Outcome::Blocked(reason.into()),
+                Phase::Page => defer(RECHECK_MS, "page_deferred"),
+                Phase::Account => {
+                    store
+                        .quality_pause(
+                            &config.workspace,
+                            &config.provider,
+                            SOURCE_VARIANT,
+                            now.saturating_add(RECHECK_MS),
+                        )
+                        .await?;
+                    defer(RECHECK_MS, "account_deferred")
+                }
+                Phase::Staged => defer(30_000, "publication_pending"),
+                Phase::Preflight => {
+                    if matches!(
+                        error,
+                        Error::CredentialUnavailable(_) | Error::Private(_) | Error::Disabled
+                    ) {
+                        store
+                            .quality_pause(
+                                &config.workspace,
+                                &config.provider,
+                                SOURCE_VARIANT,
+                                now.saturating_add(60_000),
+                            )
+                            .await?;
+                    }
+                    defer(60_000, "admission_deferred")
+                }
+            },
+        };
+        store.quality_settle(self.claim, outcome).await
+    }
+}
+
+impl Plan {
+    async fn advance(
+        &self,
+        manager: &Management,
+        library: &Library,
+        reserve: u128,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let store = &manager.store;
+        let config = &self.config;
+        let workspace = &config.workspace;
+        let provider = &config.provider;
+        if stop.is_cancelled() || !manager.has_background_space(reserve).await? {
+            return Ok(());
+        }
+        let mut guards = Vec::new();
+        for account in config.accounts() {
+            if manager
+                .ordinary_due(library, workspace, "", Some(account), None, None)
+                .await?
+                || store::records::provider_hold_until(
+                    &store.connection,
+                    workspace,
+                    provider,
+                    account,
+                )
+                .await?
+                .is_some_and(|until| until > store.now_ms())
+            {
+                return Ok(());
+            }
+            let Ok(guard) =
+                manager.try_acquire_account_slot(account, "quality", RunKind::Exclusive, None)
+            else {
+                return Ok(());
+            };
+            guards.push(guard);
+        }
+        let Some(claim) = store
+            .quality_claim(workspace, provider, SOURCE_VARIANT, LEASE_MS)
+            .await?
+        else {
+            return Ok(());
+        };
+        Box::pin(
+            PageRun {
+                manager,
+                library,
+                plan: self,
+                claim: &claim,
+                stop,
+            }
+            .execute(),
+        )
+        .await
+    }
+}
+
+pub(super) use inventory::Runner;

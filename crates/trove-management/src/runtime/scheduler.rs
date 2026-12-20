@@ -4,6 +4,7 @@ mod credential_tests;
 mod discovery;
 mod history;
 pub(crate) mod publications;
+pub(super) mod quality;
 mod retry_scan;
 use super::*;
 use crate::scratch::ScratchReservation;
@@ -619,6 +620,7 @@ impl Management {
                         }
                         false
                     };
+                let mut quality = quality::Runner::default();
                 let mut rounds = history::Rounds::default();
                 let mut alarm = None;
                 let mut alarm_due = 0;
@@ -824,6 +826,9 @@ impl Management {
                         }
                     }
                     rounds.admitted(admissions.history_providers, now);
+                    if let Err(error) = quality.schedule(&manager, &library, reserve, &stop) {
+                        Failure::record(error, "quality_backfill");
+                    }
                     // Settlement can expose a nearer deadline even without a full scan.
                     // An early timer alone must not rearm the same deadline in a loop.
                     let due = rounds.due();
@@ -843,6 +848,9 @@ impl Management {
                     }
                 }
                 drop(probes);
+                if let Err(error) = quality.drain().await {
+                    Failure::record(error, "quality_drain");
+                }
                 while let Some(joined) = pending.join_next().await {
                     let (_, result) = joined.map_err(Error::from)?;
                     if let Err(error) = result
