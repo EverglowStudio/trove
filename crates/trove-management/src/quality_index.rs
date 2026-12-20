@@ -163,7 +163,7 @@ pub(crate) async fn register(
                 &library.space().workspace_id,
                 provider,
                 trove_core::library::catalog::projection::SOURCE_VARIANT,
-                &[c],
+                std::slice::from_ref(c.as_ref()),
                 None,
             )
             .await?;
@@ -201,7 +201,23 @@ pub(crate) async fn recheck(
         evidence,
     )
     .await?;
-    if !matches!(status, Status::Upgrade(current) if current.as_ref() == candidate) {
+    let Status::Upgrade(mut current) = status else {
+        return Ok(false);
+    };
+    if current.subscription_id.is_none()
+        && let Some(id) = &candidate.subscription_id
+    {
+        // Compaction can drop the target receipt, never its recorded scope.
+        let artifact = library.get(entry.item.id.clone()).await.map_err(catalog)?;
+        let Some(member) = Member::read(&candidate.provider, &artifact) else {
+            return Ok(false);
+        };
+        if !evidence::allowed(library, store, &member, id).await? {
+            return Ok(false);
+        }
+        current.subscription_id = Some(id.clone());
+    }
+    if current.as_ref() != candidate {
         return Ok(false);
     }
     let after = library.state().await.map_err(catalog)?;

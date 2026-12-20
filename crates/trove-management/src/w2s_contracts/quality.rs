@@ -162,11 +162,12 @@ async fn import(
         let mut injection = request.clone();
         injection.context_json = serde_json::to_vec(&json!({key:{}})).unwrap();
         assert!(matches!(
-            Box::pin(management.start(injection)).await,
+            management.start(injection).await,
             Err(Error::Invalid(_))
         ));
     }
-    Box::pin(management.start(request))
+    management
+        .start(request)
         .await
         .unwrap()
         .wait()
@@ -266,8 +267,24 @@ async fn upgrade(
     assert_ne!(initial.file.hash, file.hash);
 }
 
-#[tokio::test]
-async fn quality_direct_import_and_idle_upgrade_use_different_bindings() {
+// The full debug IngestRuntime::start_inner path exceeds libtest's current-thread
+// stack. Keep that requirement local to these two complete import fixtures.
+fn run_import_contract(test: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn quality_direct_import_and_idle_upgrade_use_different_bindings() {
+    run_import_contract(direct_import);
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn direct_import() {
     let mut host = TestHost::open().await;
     let calls = Arc::new(AtomicUsize::new(0));
     host.attach_plugin(Fixture(calls.clone())).await;
@@ -282,26 +299,23 @@ async fn quality_direct_import_and_idle_upgrade_use_different_bindings() {
         .account
         .id
         .to_string();
-    Box::pin(import(
-        &host,
-        PROVIDER,
-        "v1",
-        &account,
-        "book:page:1",
-        json!({}),
-    ))
-    .await;
+    import(&host, PROVIDER, "v1", &account, "book:page:1", json!({})).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    Box::pin(upgrade(&host, PROVIDER, &account, Some(quota), ORIGINAL)).await;
+    upgrade(&host, PROVIDER, &account, Some(quota), ORIGINAL).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     host.close().await;
 }
 
 /// Optional cross-repository contract. Fixture data and the loopback HTTP server
 /// belong to the provider. The public test only knows the generic manifest.
-#[tokio::test]
+#[test]
 #[ignore = "requires a provider executable and loopback fixture"]
-async fn quality_external_provider_roundtrip() {
+fn quality_external_provider_roundtrip() {
+    run_import_contract(external_provider);
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn external_provider() {
     #[derive(Deserialize)]
     struct Sample {
         provider: String,

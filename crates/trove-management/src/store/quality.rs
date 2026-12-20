@@ -524,12 +524,12 @@ impl ManagementStore {
                 if let Some(key) = known.insert(id.clone(), String::new()) {
                     if cursor.is_some() && key.starts_with(RECHECK) {
                         let (row, mut task) = Task::load(&tx, &id).await?;
-                        if task.candidate.subscription_id.is_some()
-                            && candidate.subscription_id.is_none()
-                        {
-                            continue;
-                        }
+                        // Losing a receipt to compaction never widens the original authorization.
+                        let scope = task.candidate.subscription_id.take();
                         task.candidate = candidate.clone();
+                        if scope.is_some() {
+                            task.candidate.subscription_id = scope;
+                        }
                         let ready = task.ready(now);
                         queue.stats.transition(&mut task, ready)?;
                         task.save(&tx, &row).await?;
@@ -772,6 +772,19 @@ mod tests {
     async fn one_binding_one_lease_and_publish_only_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite:{}", dir.path().join("queue.db").display());
+        exercise_reopen(url).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn pg_quality_two_pools_and_publish_only_after_reopen() {
+        let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+        weft_core::service::Owner::migrate(&url).await.unwrap();
+        exercise_reopen(url).await;
+    }
+
+    async fn exercise_reopen(url: String) {
         let clock = Arc::new(AtomicI64::new(NOW));
         let (first, a) = open(&url, &clock).await;
         let (second, b) = open(&url, &clock).await;
@@ -1138,7 +1151,7 @@ mod tests {
                 .unwrap();
         }
         batch[0].file_id = id();
-        batch[0].subscription_id = None;
+        let original_scope = batch[0].subscription_id.take();
         assert_eq!(
             store
                 .quality_seed(SPACE, PROVIDER, TARGET, &batch, None)
@@ -1165,6 +1178,7 @@ mod tests {
             }
         );
         let resumed = claim(&store).await.unwrap();
+        batch[0].subscription_id = original_scope;
         assert_eq!(resumed.candidate, batch[0]);
         assert_eq!(resumed.pending.as_ref(), Some(&pending));
         store

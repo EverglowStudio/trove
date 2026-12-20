@@ -90,6 +90,52 @@ directory. The existing private `Start.context_json` retains its account merge
 and complete-context limits. No provider path, parent-environment inheritance
 or launcher is inferred.
 
+## Background quality upgrades
+
+A provider that declares `quality_upgrade` can publish a readable image first
+and verify a higher-quality representation later. The host records direct
+`resized` bindings on publication. A paged inventory also finds older direct
+downloads by exact receipt or operator-supplied provenance. Archive imports,
+unidentified files and excluded members never authorize a purchase. Ordinary
+checks and history checkpoints remain independent of the upgrade queue.
+
+The scheduler reads `quality-backfill.json` beside the host's `cas` directory
+when the owner epoch starts. With no file, no background upgrades run. Start
+with this local inventory policy, replacing the example identifiers.
+
+```json
+{
+  "mode": "preview",
+  "workspace": "library",
+  "execution_node_id": "local-node",
+  "provider": "trove.fixture"
+}
+```
+
+Preview performs no provider calls or queue edits. An optional `evidence`
+field names an absolute path to a private JSON Lines file. Each row supplies
+`provider`, raw `work_key` and `member_key`, lowercase `blake3`, and an
+`origin` of `direct` or `archive`. Optional `source_url` and `revision` must
+be public. Archive evidence takes precedence for a matching live binding.
+Check `quality-status.json` beside the policy. It reports the last inventory,
+whether that pass is partial, queue counts and the account pause deadline.
+The pending count is a subset of unfinished entries.
+
+To authorize requests, set `mode` to `continuous`, add an enabled account UUID
+as `account_ref`, and set `route` to `"direct"`, `{"node":"id"}` or
+`{"pool":"id"}`. A provider can require an additional independently authorized
+`quota_account_ref` under the same provider. The host injects both sessions
+only into this operation. Ordinary contexts cannot set `quality_account` or
+`quality_upgrade`. Configure any required persistent plugin directory through
+the explicit plugin environment. Restart the owner to apply policy changes.
+
+One page at a time occupies the account. The provider decides eligibility and
+cost before requesting the source. The host verifies the streamed bytes,
+stages the file and commits the preferred binding against the observed Catalog
+version. Matching bytes retain the existing File. The former bytes remain
+available after a switch. A staged publication resumes without downloading.
+An uncertain dispatch stays isolated for reconciliation across restarts.
+
 ## File task progress
 
 `Management::progress(command_id)` and `Management::watch_progress(command_id)`
