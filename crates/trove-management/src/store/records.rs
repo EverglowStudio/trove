@@ -1103,6 +1103,8 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
     matches!(
         kind,
         KIND_JOB_ERROR
+            | super::quality::QUEUE
+            | super::quality::TASK
             | KIND_PROVIDER_HOLD
             | KIND_PROVIDER_WINDOW
             | KIND_JOB_RESULTS
@@ -1169,7 +1171,7 @@ pub(crate) fn decode_ext<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result
     serde_json::from_slice(bytes).map_err(|_| Error::Schema)
 }
 
-async fn upsert_ext_in<T: Serialize>(
+pub(super) async fn upsert_ext_in<T: Serialize>(
     tx: &DatabaseTransaction,
     kind: &str,
     workspace: &str,
@@ -1204,7 +1206,7 @@ async fn upsert_ext_in<T: Serialize>(
     Ok(())
 }
 
-async fn read_ext_in<T: serde::de::DeserializeOwned>(
+pub(super) async fn read_ext_in<T: serde::de::DeserializeOwned>(
     db: &impl ConnectionTrait,
     kind: &str,
     workspace: &str,
@@ -3003,11 +3005,16 @@ pub(super) async fn validate_offline_row(
     if row.revision <= 0 {
         return Err(Error::Schema);
     }
+    // Quality tasks keep a stable primary key while their indexed deadline moves.
+    if row.kind == super::quality::TASK {
+        return super::quality::validate_task(connection, row).await;
+    }
     let expected_id = row_id(&row.kind, &row.workspace, &row.provider, &row.remote_key);
     if row.id != expected_id {
         return Err(Error::Schema);
     }
     match row.kind.as_str() {
+        super::quality::QUEUE => super::quality::validate_queue(connection, row).await,
         KIND_PROVIDER_HOLD | KIND_PROVIDER_WINDOW => provider_hold::validate_row(row),
         KIND_JOB_ERROR => {
             if !row.workspace.is_empty() || !row.provider.is_empty() {

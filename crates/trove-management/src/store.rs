@@ -13,6 +13,7 @@ mod operations;
 mod private_admin;
 mod private_pull;
 pub(crate) mod provider_calls;
+pub(crate) mod quality;
 pub(crate) mod records;
 pub(crate) mod retry;
 mod schema;
