@@ -365,23 +365,15 @@ fn materialize_for_cache(
     let overhead = cached_directory_overhead(&generation_id, &version, &directory);
     let mut in_memory = Vec::new();
     let mut in_memory_bytes = overhead;
-    let mut spill: Option<SpillWriter> = if materialized.stats().entries_spilled {
+    let stats = materialized.stats();
+    let mut spill: Option<SpillWriter> = if stats.entries_spilled {
         Some(SpillWriter::new()?)
     } else {
         None
     };
     let mut page_entries = Vec::with_capacity(end.saturating_sub(offset));
 
-    let total = materialized.len();
-    let mut cursor = 0usize;
-    while cursor < total {
-        let chunk = materialized
-            .read_page(cursor, SPILL_BLOCK_ENTRIES)
-            .map_err(catalog_error)?;
-        if chunk.is_empty() {
-            return Err(CatalogError::Conflict);
-        }
-        let chunk_len = chunk.len();
+    let mut append = |cursor: usize, chunk: Vec<ViewEntry>| -> CatalogResult<()> {
         for (rel, value) in chunk.into_iter().enumerate() {
             let index = cursor + rel;
             let item = entry(value, key)?;
@@ -406,7 +398,26 @@ fn materialize_for_cache(
                 }
             }
         }
-        cursor += chunk_len;
+        Ok(())
+    };
+
+    if stats.entries_spilled || stats.overrides_spilled {
+        let mut cursor = 0;
+        while cursor < materialized.len() {
+            let chunk = materialized
+                .read_page(cursor, SPILL_BLOCK_ENTRIES)
+                .map_err(catalog_error)?;
+            if chunk.is_empty() {
+                return Err(CatalogError::Conflict);
+            }
+            let len = chunk.len();
+            append(cursor, chunk)?;
+            cursor += len;
+        }
+    } else {
+        // Both backings are resident. Move their entries into the cache instead
+        // of cloning every identity, summary and file before conversion.
+        append(0, materialized.into_vec().map_err(catalog_error)?)?;
     }
 
     let cached = match spill {
@@ -1079,12 +1090,16 @@ impl Namespace {
                 }
                 let end = (offset + limit as usize).min(total);
                 if end == total {
-                    let spilled = materialized.stats().entries_spilled;
+                    let stats = materialized.stats();
+                    let spilled = stats.entries_spilled || stats.overrides_spilled;
                     let key_clone = key.clone();
                     let read_slice = move || -> CatalogResult<Vec<DerivedEntry>> {
-                        let raw = materialized
-                            .read_page(offset, end - offset)
-                            .map_err(catalog_error)?;
+                        let raw = if offset == 0 && !spilled {
+                            materialized.into_vec()
+                        } else {
+                            materialized.read_page(offset, end - offset)
+                        }
+                        .map_err(catalog_error)?;
                         raw.into_iter()
                             .map(|value| entry(value, &key_clone))
                             .collect()
