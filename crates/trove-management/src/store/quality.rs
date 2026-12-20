@@ -19,7 +19,11 @@ const RECHECK: &str = "recheck:";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pending {
-    pub file_id: String,
+    /// Replay the same file creation command to recover its assigned item ID.
+    pub command_id: String,
+    pub account_ref: String,
+    pub quota_account_ref: Option<String>,
+    pub sha256: String,
     pub file: ItemFile,
     pub metadata: serde_json::Value,
 }
@@ -40,6 +44,8 @@ pub(crate) enum Outcome {
         not_before_ms: i64,
         reason: String,
     },
+    /// The host confirmed no RPC was sent, even if dispatch was marked.
+    Unsent,
     Cancelled,
     Unknown,
 }
@@ -125,7 +131,13 @@ fn validate_candidate(provider: &str, c: &Candidate) -> Result<()> {
 
 impl Pending {
     fn validate(&self) -> Result<()> {
-        uuid(&self.file_id)?;
+        uuid(&self.command_id)?;
+        uuid(&self.account_ref)?;
+        if let Some(id) = &self.quota_account_ref {
+            uuid(id)?;
+        }
+        binding_projection::check_hash(&self.sha256)
+            .map_err(|_| Error::Invalid("invalid quality SHA-256"))?;
         validate_publication_file(&self.file)
             .map_err(|_| Error::Invalid("invalid quality file"))?;
         facts::validate_public_properties(&[("quality".into(), self.metadata.clone())].into())
@@ -156,25 +168,41 @@ fn due_key(target: &str, at_ms: i64, position: u64) -> String {
     )
 }
 
+// Keep unchanged, rejected URLs out of the per-task reads on every scan.
+fn source_recheck_prefix(candidate: &Candidate) -> String {
+    format!(
+        "{RECHECK}source:{}:",
+        blake3::hash(candidate.source_url.as_bytes())
+    )
+}
+
 impl Task {
     fn ready(&self, now: i64) -> State {
         State::Ready(if self.pending.is_some() { 0 } else { now })
     }
 
     fn remote_key(&self) -> String {
-        let prefix = match &self.state {
-            State::Ready(at) => return due_key(&self.target, *at, self.position),
-            State::Deferred { not_before_ms, .. } => {
-                return due_key(&self.target, *not_before_ms, self.position);
-            }
-            State::Blocked(reason) if reason == BINDING_CHANGED => RECHECK,
-            _ => "x",
+        let inactive_key = |prefix: &str| {
+            format!(
+                "{prefix}{}{:020}",
+                blake3::hash(self.target.as_bytes()),
+                self.position
+            )
         };
-        format!(
-            "{prefix}{}{:020}",
-            blake3::hash(self.target.as_bytes()),
-            self.position
-        )
+        match &self.state {
+            State::Ready(at) => due_key(&self.target, *at, self.position),
+            State::Deferred { not_before_ms, .. } => {
+                due_key(&self.target, *not_before_ms, self.position)
+            }
+            State::Blocked(reason) => match reason.as_str() {
+                BINDING_CHANGED => inactive_key(RECHECK),
+                "source_unavailable" | "revision_changed" => {
+                    inactive_key(&source_recheck_prefix(&self.candidate))
+                }
+                _ => inactive_key("x"),
+            },
+            _ => inactive_key("x"),
+        }
     }
 
     fn decode(row: &rows::Model) -> Result<Self> {
@@ -370,6 +398,7 @@ impl Queue {
                     reason,
                 }
             }
+            Outcome::Unsent => task.ready(now),
             Outcome::Cancelled if !lease.dispatched => task.ready(now),
             Outcome::Unknown if task.pending.is_some() => return Err(Error::Conflict),
             Outcome::Cancelled | Outcome::Unknown => State::Unknown,
@@ -521,8 +550,11 @@ impl ManagementStore {
             let mut insert = Vec::new();
             let mut reopened = false;
             for (candidate, id) in candidates.iter().zip(ids) {
-                if let Some(key) = known.insert(id.clone(), String::new()) {
-                    if cursor.is_some() && key.starts_with(RECHECK) {
+                if let Some(key) = known.get_mut(&id) {
+                    if cursor.is_some()
+                        && key.starts_with(RECHECK)
+                        && !key.starts_with(&source_recheck_prefix(candidate))
+                    {
                         let (row, mut task) = Task::load(&tx, &id).await?;
                         // Losing a receipt to compaction never widens the original authorization.
                         let scope = task.candidate.subscription_id.take();
@@ -533,10 +565,12 @@ impl ManagementStore {
                         let ready = task.ready(now);
                         queue.stats.transition(&mut task, ready)?;
                         task.save(&tx, &row).await?;
+                        key.clear();
                         reopened = true;
                     }
                     continue;
                 }
+                known.insert(id.clone(), String::new());
                 queue.stats.ready += 1;
                 let task = Task {
                     target: target.into(),
@@ -711,6 +745,7 @@ impl ManagementStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -731,6 +766,18 @@ mod tests {
             hash: blake3::hash(bytes).to_hex().to_string(),
             size: bytes.len() as u64,
             media_type: "image/png".into(),
+        }
+    }
+
+    fn pending() -> Pending {
+        let bytes = b"verified";
+        Pending {
+            command_id: id(),
+            account_ref: id(),
+            quota_account_ref: Some(id()),
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            file: file(bytes),
+            metadata: serde_json::json!({"width": 2100, "height": 3000}),
         }
     }
 
@@ -808,11 +855,7 @@ mod tests {
             b.quality_mark_dispatched(&active).await,
             Err(Error::Conflict)
         ));
-        let pending = Pending {
-            file_id: id(),
-            file: file(b"verified"),
-            metadata: serde_json::json!({"width": 2100, "height": 3000}),
-        };
+        let pending = pending();
         a.quality_stage(&active, pending.clone()).await.unwrap();
         assert_eq!(
             stats(&b).await,
@@ -863,6 +906,77 @@ mod tests {
         schema::check_offline(&store.connection).await.unwrap();
         drop(store);
         platform.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn staging_requires_canonical_ids_and_lowercase_sha256() {
+        let (_platform, store) = open("sqlite::memory:", &Arc::new(AtomicI64::new(NOW))).await;
+        store
+            .quality_seed(SPACE, PROVIDER, TARGET, &[page("1")], None)
+            .await
+            .unwrap();
+        let active = claim(&store).await.unwrap();
+        store.quality_mark_dispatched(&active).await.unwrap();
+        let valid = pending();
+        for invalid in [
+            "",
+            "00000000-0000-0000-0000-000000000000",
+            "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+        ] {
+            for bad in [
+                Pending {
+                    command_id: invalid.into(),
+                    ..valid.clone()
+                },
+                Pending {
+                    account_ref: invalid.into(),
+                    ..valid.clone()
+                },
+                Pending {
+                    quota_account_ref: Some(invalid.into()),
+                    ..valid.clone()
+                },
+            ] {
+                assert!(matches!(
+                    store.quality_stage(&active, bad).await,
+                    Err(Error::Invalid(_))
+                ));
+            }
+        }
+        for sha256 in [
+            "0".repeat(63),
+            "0".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            let bad = Pending {
+                sha256,
+                ..valid.clone()
+            };
+            assert!(matches!(
+                store.quality_stage(&active, bad).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert_eq!(stats(&store).await.pending, 0);
+        let single_account = Pending {
+            quota_account_ref: None,
+            ..valid
+        };
+        store
+            .quality_stage(&active, single_account.clone())
+            .await
+            .unwrap();
+        store
+            .quality_settle(&active, Outcome::Cancelled)
+            .await
+            .unwrap();
+        let retry = claim(&store).await.unwrap();
+        assert_eq!(retry.pending, Some(single_account));
+        assert!(matches!(
+            store.quality_mark_dispatched(&retry).await,
+            Err(Error::Conflict)
+        ));
     }
 
     #[tokio::test]
@@ -1128,11 +1242,7 @@ mod tests {
                 .unwrap(),
             3
         );
-        let pending = Pending {
-            file_id: id(),
-            file: file(b"verified"),
-            metadata: serde_json::json!({"width": 3000}),
-        };
+        let pending = pending();
         for (index, reason) in [BINDING_CHANGED, "denied", BINDING_CHANGED]
             .into_iter()
             .enumerate()
@@ -1204,6 +1314,122 @@ mod tests {
             .await
             .unwrap();
         assert!(claim(&store).await.is_none());
+        schema::check_offline(&store.connection).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn source_blocks_require_a_changed_url_in_a_fresh_scan() {
+        let (_platform, store) = open("sqlite::memory:", &Arc::new(AtomicI64::new(NOW))).await;
+        let mut batch = [page("1"), page("2"), page("3"), page("4")];
+        store
+            .quality_seed(SPACE, PROVIDER, TARGET, &batch, None)
+            .await
+            .unwrap();
+        for outcome in [
+            Outcome::Blocked("source_unavailable".into()),
+            Outcome::Blocked("revision_changed".into()),
+            Outcome::Blocked("source_invalid".into()),
+            Outcome::Unknown,
+        ] {
+            let active = claim(&store).await.unwrap();
+            store.quality_mark_dispatched(&active).await.unwrap();
+            store.quality_settle(&active, outcome).await.unwrap();
+        }
+        let scopes = [
+            batch[0].subscription_id.take(),
+            batch[1].subscription_id.replace(id()),
+        ];
+        for candidate in &mut batch {
+            candidate.file_id = id();
+        }
+        store
+            .quality_seed(SPACE, PROVIDER, TARGET, &batch, Some(("", "next")))
+            .await
+            .unwrap();
+        assert!(claim(&store).await.is_none());
+
+        // A publication with the replacement URL cannot reopen a blocked page.
+        let mut scan = vec![batch[0].clone()];
+        for candidate in &mut batch {
+            candidate.source_url = "https://catalog.example/work/new".into();
+        }
+        store
+            .quality_seed(SPACE, PROVIDER, TARGET, &batch, None)
+            .await
+            .unwrap();
+        assert!(claim(&store).await.is_none());
+        // The first occurrence still has the old URL. Accept the fresh hit once.
+        scan.extend_from_slice(&batch);
+        scan.push(batch[0].clone());
+        assert_eq!(
+            store
+                .quality_seed(SPACE, PROVIDER, TARGET, &scan, Some(("next", "")))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            stats(&store).await,
+            Stats {
+                ready: 2,
+                blocked: 1,
+                unknown: 1,
+                ..Stats::default()
+            }
+        );
+        for (candidate, scope) in batch.iter_mut().zip(scopes) {
+            candidate.subscription_id = scope;
+            let retry = claim(&store).await.unwrap();
+            assert_eq!(retry.candidate, *candidate);
+            store
+                .quality_settle(&retry, Outcome::Succeeded)
+                .await
+                .unwrap();
+        }
+        assert!(claim(&store).await.is_none());
+        schema::check_offline(&store.connection).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmed_unsent_releases_a_marked_dispatch_only_for_its_lease() {
+        let (_platform, store) = open("sqlite::memory:", &Arc::new(AtomicI64::new(NOW))).await;
+        store
+            .quality_seed(SPACE, PROVIDER, TARGET, &[page("1")], None)
+            .await
+            .unwrap();
+        let active = claim(&store).await.unwrap();
+        store.quality_mark_dispatched(&active).await.unwrap();
+        store
+            .quality_settle(&active, Outcome::Unsent)
+            .await
+            .unwrap();
+        assert_eq!(
+            stats(&store).await,
+            Stats {
+                ready: 1,
+                ..Stats::default()
+            }
+        );
+
+        let retry = claim(&store).await.unwrap();
+        assert_eq!(retry.id, active.id);
+        store.quality_mark_dispatched(&retry).await.unwrap();
+        assert!(matches!(
+            store.quality_settle(&active, Outcome::Unsent).await,
+            Err(Error::Conflict)
+        ));
+        store
+            .quality_settle(&retry, Outcome::Cancelled)
+            .await
+            .unwrap();
+        assert!(claim(&store).await.is_none());
+        assert_eq!(
+            stats(&store).await,
+            Stats {
+                unknown: 1,
+                ..Stats::default()
+            }
+        );
         schema::check_offline(&store.connection).await.unwrap();
     }
 
