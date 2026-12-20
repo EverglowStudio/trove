@@ -123,6 +123,13 @@ const SUB_BLOCK_LABELS = Object.freeze({
   ambiguous_account: "存在多个就绪账号，请在下方选择要绑定的账号。"
 });
 
+// The native bridge splits namespace:target at the first colon. The entire
+// adapter ID, including any internal colons, belongs to the provider's target.
+function subscriptionCreatorId(author) {
+  const target = author.canonical_creator_id || (!author.needs_refresh_for_id && author.handle);
+  return target ? `${author.provider}:${target}` : null;
+}
+
 export function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
   if (bytes < 1024) return `${bytes} B`;
@@ -595,6 +602,7 @@ export function initUnifiedUi({
       chosenAccount
     );
 
+    const creatorId = subscriptionCreatorId(authorDescriptor);
     const statusBadge = el("author-sub-status");
     const subState = authorSubscription?.status ?? "not_subscribed";
     if (subState === "active") {
@@ -604,7 +612,7 @@ export function initUnifiedUi({
       statusBadge.textContent = "已暂停";
       statusBadge.dataset.tone = "pending";
     } else {
-      statusBadge.textContent = "未订阅";
+      statusBadge.textContent = creatorId ? "未订阅" : "待识别";
       statusBadge.dataset.tone = "neutral";
     }
 
@@ -620,9 +628,9 @@ export function initUnifiedUi({
     if (!elig.eligible && elig.block_reason) {
       blockEl.hidden = false;
       blockEl.textContent = SUB_BLOCK_LABELS[elig.block_reason] ?? `暂不可订阅 (${elig.block_reason})`;
-    } else if (authorDescriptor.needs_refresh_for_id && !authorDescriptor.canonical_creator_id) {
+    } else if (!creatorId) {
       blockEl.hidden = false;
-      blockEl.textContent = "未观测到稳定数字身份，提交将由远端目标节点解析规范 ID 或刷新页面获取。";
+      blockEl.textContent = "尚未确认作者的数字 ID。请刷新作者主页，加载完成后再打开 Trove。";
     } else {
       blockEl.hidden = true;
       blockEl.textContent = "";
@@ -720,7 +728,6 @@ export function initUnifiedUi({
       }
     }
 
-    const creatorId = authorDescriptor.canonical_creator_id || authorDescriptor.handle || null;
     const submitBtn = el("author-sub-submit");
     if (submitBtn) {
       submitBtn.textContent = subState === "not_subscribed" ? "添加订阅" : "更新订阅";
@@ -2668,7 +2675,8 @@ export function initUnifiedUi({
       null
     );
     authorSubscription = null;
-    if (bridgeConnected && authorDescriptor.canonical_creator_id) {
+    const creatorId = subscriptionCreatorId(authorDescriptor);
+    if (bridgeConnected && creatorId) {
       try {
         const resp = await api.runtime.sendMessage({
           type: "bridge_rpc",
@@ -2676,14 +2684,16 @@ export function initUnifiedUi({
             kind: "query_subscription",
             target_node_id: targetNodeId,
             provider: authorDescriptor.provider,
-            canonical_creator_id: authorDescriptor.canonical_creator_id
+            canonical_creator_id: creatorId
           }
         });
+        if (!authorDescriptor || subscriptionCreatorId(authorDescriptor) !== creatorId
+            || (effectiveSubscriptionNodeId() || null) !== targetNodeId) return;
         if (resp?.result?.type === "subscription_status") {
           authorEligibility = resp.result.eligibility ?? authorEligibility;
           authorSubscription = resp.result.subscription ?? null;
           if (authorSubscription?.include_tags?.length) {
-            const merged = new Set([...authorSubscription.include_tags, ...authorDescriptor.prefill_tags]);
+            const merged = new Set([...authorSubscription.include_tags, ...(authorDescriptor.prefill_tags ?? [])]);
             authorTags = [...merged];
             authorTagMode = authorSubscription.include_tag_mode ?? authorTagMode;
           }
@@ -2892,6 +2902,7 @@ export function initUnifiedUi({
 
   function needsObservationUpgrade() {
     if (!currentTab?.url || !/^https?:/.test(currentTab.url)) return false;
+    if (authorDescriptor?.needs_refresh_for_id && !authorDescriptor.canonical_creator_id) return true;
     return Boolean(currentDescriptor?.refreshHint) || currentItems.length === 0;
   }
 
@@ -3170,6 +3181,8 @@ export function initUnifiedUi({
 
   el("author-sub-submit")?.addEventListener("click", async () => {
     if (!authorDescriptor || submitting) return;
+    const creatorId = subscriptionCreatorId(authorDescriptor);
+    if (!creatorId) return;
     const targetNodeId = el("author-sub-node")?.value || effectiveSubscriptionNodeId();
     const accountId = el("author-sub-account")?.value || authorEligibility?.resolved_account_id || null;
     const initialWindow = el("author-sub-window")?.value || "current_month";
@@ -3178,11 +3191,6 @@ export function initUnifiedUi({
     renderAuthorBar();
     try {
       const isUpdate = authorSubscription && authorSubscription.status !== "not_subscribed" && authorSubscription.subscription_id;
-      const creatorId = authorDescriptor.canonical_creator_id || authorDescriptor.handle || null;
-      if (!isUpdate && !creatorId) {
-        if (feedback) feedback.textContent = "缺少有效的作者身份标识，无法创建订阅。";
-        return;
-      }
       const action = isUpdate
         ? {
           kind: "update_subscription",
@@ -3214,7 +3222,10 @@ export function initUnifiedUi({
       } else {
         const reason = resp?.result?.block_reason;
         if (feedback) {
-          feedback.textContent = (reason && SUB_BLOCK_LABELS[reason]) || `操作失败 (${resp?.result?.code ?? "unavailable"})`;
+          feedback.textContent = (reason && SUB_BLOCK_LABELS[reason])
+            || (resp?.result?.code === "failed"
+              ? "未能确认远端订阅。请点击“刷新扫描”核对订阅状态，再决定是否重试。"
+              : `操作失败 (${resp?.result?.code ?? "unavailable"})`);
         }
       }
     } finally {

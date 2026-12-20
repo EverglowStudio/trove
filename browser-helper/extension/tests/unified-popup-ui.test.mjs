@@ -578,6 +578,8 @@ test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, pa
   await elements.get("author-sub-submit").emit("click");
   const createRpc = rpcs.find((r) => r.kind === "create_subscription");
   assert.ok(createRpc);
+  assert.equal(createRpc.canonical_creator_id, "trove.site-alpha:site-alpha:creator:42");
+  assert.equal(rpcs.find((r) => r.kind === "query_subscription").canonical_creator_id, createRpc.canonical_creator_id);
   assert.equal(createRpc.target_node_id, "nas-remote-1");
   assert.equal(createRpc.initial_window, "current_month");
   assert.deepEqual(createRpc.include_tags, ["illustration", "sketch"]);
@@ -2908,7 +2910,7 @@ test("hardening regressions: sprite takes precedence over uncropped image URL, d
   assert.equal(submittedCaptures[0].media[1].url, "https://cdn.gallery.example/720.mp4");
   assert.equal(submittedCaptures[0].media[1].source_key, "sk-mp4-720");
 
-  // 4) Valid `descriptor.author` with provider + handle IS allowed as fallback and submits `handle` (never `display_name`)!
+  // A handle is usable only if the adapter does not require a stable ID.
   mode = "valid_handle_author";
   await controller.scanCurrentPage();
   assert.equal(controller.getState().authorDescriptor.handle, "verified_creator");
@@ -2916,8 +2918,63 @@ test("hardening regressions: sprite takes precedence over uncropped image URL, d
   await elements.get("author-sub-submit").emit("click");
   const subRpc = rpcs.find((r) => r.kind === "create_subscription");
   assert.ok(subRpc);
-  assert.equal(subRpc.canonical_creator_id, "verified_creator");
-  assert.notEqual(subRpc.canonical_creator_id, "Verified Display Name");
+  assert.equal(subRpc.canonical_creator_id, "trove.site-alpha:verified_creator");
+});
+
+test("an unresolved author cannot submit a handle, then a rescan queries and creates the full numeric target", async (t) => {
+  resetSiteAdapters();
+  t.after(() => resetSiteAdapters());
+  let observedId = null;
+  registerSiteAdapter({
+    id: "site-alpha",
+    provider: "trove.site-alpha",
+    matchesUrl: (url) => url.hostname === "alpha.example",
+    resolveAuthor: () => ({
+      handle: "artist",
+      display_name: "Author",
+      canonical_creator_id: observedId,
+      needs_refresh_for_id: !observedId
+    }),
+    extractCapture: () => ({ viewKind: "gallery", items: [] })
+  });
+  const { elements, doc } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  const requests = [];
+  const api = {
+    tabs: { async query() { return [{ id: 30, url: "https://alpha.example/artist" }]; } },
+    scripting: { async executeScript() { return []; } },
+    runtime: {
+      async sendMessage({ type, action }) {
+        if (type === "bridge_snapshot") return { connected: true, state };
+        if (action?.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+        if (action?.kind === "query_subscription" || action?.kind === "create_subscription") {
+          requests.push(action);
+          if (action.kind === "query_subscription") return { result: { type: "subscription_status" } };
+          return { result: { type: "subscription_updated", subscription: { status: "active", subscription_id: "artist-id" } } };
+        }
+        return {};
+      }
+    }
+  };
+  const ui = initUnifiedUi({ doc, api, win: { location: { search: "" } } });
+  await ui.ready;
+  const submit = elements.get("author-sub-submit");
+  assert.equal(submit.disabled, true);
+  assert.match(elements.get("author-sub-block").textContent, /刷新/);
+  await submit.emit("click");
+  assert.deepEqual(requests, []);
+
+  observedId = "site-alpha:user-id:1928374650123456789";
+  await ui.scanCurrentPage();
+  assert.equal(elements.get("author-sub-block").hidden, true);
+  assert.equal(submit.disabled, false);
+  await submit.emit("click");
+  assert.deepEqual(requests.map(({ kind, canonical_creator_id }) => [kind, canonical_creator_id]), [
+    ["query_subscription", "trove.site-alpha:site-alpha:user-id:1928374650123456789"],
+    ["create_subscription", "trove.site-alpha:site-alpha:user-id:1928374650123456789"]
+  ]);
+  assert.equal(requests[1].account_id, "acc-1");
+  assert.equal(elements.get("author-sub-status").textContent, "已启用");
 });
 
 test("580px action popup is NOT misclassified as sidepanel, ?view=sidepanel is detected accurately, and HLS master auto-probe avoids child-playlist duplicate collisions", async (t) => {
