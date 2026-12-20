@@ -169,6 +169,7 @@ mod paging;
 mod pinned_import_days;
 mod refresh_scope;
 mod rule_hot_swap;
+mod same_day;
 mod similar_media;
 mod snapshots;
 use snapshots::{now_ns, snapshot_tree};
