@@ -582,6 +582,31 @@ async fn check_publication(
             retained.completed = Some(completed.clone());
             validate_publication(&retained, row)?;
         }
+        JobRecord::CompactingUnsuccessful(settled) | JobRecord::CompactedUnsuccessful(settled) => {
+            if plan.proof.is_some() || plan.completed.is_some() {
+                return Err(Error::Schema);
+            }
+            if let Some(saved) = &plan.job {
+                match saved {
+                    JobRecord::Full(saved) => {
+                        if saved.revision > settled.revision
+                            || (saved.state.is_terminal() && saved.state != settled.state)
+                        {
+                            return Err(Error::Schema);
+                        }
+                    }
+                    JobRecord::CompactingUnsuccessful(saved)
+                    | JobRecord::CompactedUnsuccessful(saved) => {
+                        if saved != settled {
+                            return Err(Error::Schema);
+                        }
+                    }
+                    JobRecord::Compacting(_) | JobRecord::Compacted(_) => {
+                        return Err(Error::Schema);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

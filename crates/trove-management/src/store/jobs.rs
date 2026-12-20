@@ -1399,7 +1399,13 @@ impl ManagementStore {
             .and_where(Expr::col(("b", "command_id")).gt(after))
             .and_where(Expr::col(("r", "command_id")).is_null())
             .and_where(Expr::col(("j", "target_node")).eq(&self.node_id))
-            .and_where(Expr::col(("j", "details")).is_not_in(["compacting", "compacted"]))
+            .and_where(Expr::col(("j", "details")).is_not_in([
+                "compacting",
+                "compacted",
+                "compacting_settled_full",
+                "compacting_archived",
+                "compacted_unsuccessful",
+            ]))
             .cond_where(actionable)
             .order_by(("b", "command_id"), Order::Asc)
             .limit(u64::from(limit));

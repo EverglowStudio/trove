@@ -980,6 +980,8 @@ async fn run(
         let attempt = match record {
             JobRecord::Full(snapshot) => snapshot.attempt,
             JobRecord::Compacting(_) | JobRecord::Compacted(_) => i64::MAX as u64,
+            JobRecord::CompactingUnsuccessful(receipt)
+            | JobRecord::CompactedUnsuccessful(receipt) => receipt.attempt,
         };
         if attempt > 0 {
             let retirement: Result<()> = async {

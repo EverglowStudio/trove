@@ -3522,6 +3522,10 @@ impl ManagementStore {
                 | weft_ingest::jobs::JobRecord::Compacted(_) => {
                     return Err(failed_precondition("completed job cannot be resumed"));
                 }
+                weft_ingest::jobs::JobRecord::CompactingUnsuccessful(_)
+                | weft_ingest::jobs::JobRecord::CompactedUnsuccessful(_) => {
+                    return Err(failed_precondition("terminal job cannot be resumed"));
+                }
                 weft_ingest::jobs::JobRecord::Full(snapshot) => {
                     match snapshot.state {
                         JobState::Completed | JobState::Cancelled | JobState::Failed => {
@@ -3627,6 +3631,119 @@ impl ManagementStore {
             }
             history.update(&tx).await?;
             Ok(true)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Collect candidate command IDs whose `archived_unsuccessful` job details must stay
+    /// intact during bounded archive eviction, evaluated against one read-consistent
+    /// snapshot of `trove_subscription_runtime` and `KIND_SUBSCRIPTION_RUNTIME_EXT`:
+    /// - any candidate referenced directly by a subscription's `active_command_id`
+    ///   (regardless of whether `ext.last_run_proof` is present),
+    /// - any candidate referenced by a subscription's `retained_run_proofs`
+    ///   (or `active_run_proof`), and
+    /// - any candidate referenced by `ext.last_run_proof` while that subscription
+    ///   is uncheckpointed with pending retries (`verified_retry_scan`).
+    ///
+    /// Callers must hold `self.subscription_gate` while invoking this helper so the
+    /// snapshot serializes with concurrent subscription run starts and settlements,
+    /// and release the gate before performing ingest compaction.
+    pub(crate) async fn protected_archived_run_commands_for(
+        &self,
+        candidates: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        use sea_orm::{AccessMode, DbBackend, IsolationLevel, TransactionTrait};
+
+        if candidates.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let tx = if self.connection.get_database_backend() == DbBackend::Postgres {
+            self.connection
+                .begin_with_config(
+                    Some(IsolationLevel::RepeatableRead),
+                    Some(AccessMode::ReadOnly),
+                )
+                .await?
+        } else {
+            self.connection.begin().await?
+        };
+        let result = async {
+            let mut protected = BTreeSet::new();
+
+            // Protect any candidate referenced as an active subscription command
+            // independently of `KIND_SUBSCRIPTION_RUNTIME_EXT` / `last_run_proof`.
+            let active_matches: Vec<Option<String>> = states::Entity::find()
+                .select_only()
+                .column(states::Column::ActiveCommandId)
+                .filter(states::Column::ActiveCommandId.is_in(candidates.iter().cloned()))
+                .into_tuple::<Option<String>>()
+                .all(&tx)
+                .await?;
+            for cmd in active_matches.into_iter().flatten() {
+                protected.insert(cmd);
+            }
+
+            let mut after = String::new();
+            loop {
+                let page = rows::Entity::find()
+                    .filter(rows::Column::Kind.eq(records::KIND_SUBSCRIPTION_RUNTIME_EXT))
+                    .filter(rows::Column::Id.gt(&after))
+                    .order_by_asc(rows::Column::Id)
+                    .limit(u64::from(MAX_PAGE))
+                    .all(&tx)
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                let full = page.len() == MAX_PAGE as usize;
+                let mut last_proof_candidates = Vec::new();
+                for row in page {
+                    after = row.id;
+                    let ext: SubscriptionRuntimeExt = records::decode_ext(&row.payload)?;
+                    ext.validate()?;
+                    if let Some(active) = &ext.active_run_proof
+                        && candidates.contains(&active.command_id)
+                    {
+                        protected.insert(active.command_id.clone());
+                    }
+                    for cmd in ext.retained_run_proofs.keys() {
+                        if candidates.contains(cmd) {
+                            protected.insert(cmd.clone());
+                        }
+                    }
+                    if let Some(proof) = ext.last_run_proof
+                        && candidates.contains(&proof.command_id)
+                    {
+                        last_proof_candidates.push((ext.subscription_item_id, proof.command_id));
+                    }
+                }
+                if !last_proof_candidates.is_empty() {
+                    let ids: Vec<String> = last_proof_candidates
+                        .iter()
+                        .map(|(item_id, _)| item_id.clone())
+                        .collect();
+                    let runtimes: BTreeMap<String, states::Model> = states::Entity::find()
+                        .filter(states::Column::SubscriptionItemId.is_in(ids))
+                        .all(&tx)
+                        .await?
+                        .into_iter()
+                        .map(|model| (model.subscription_item_id.clone(), model))
+                        .collect();
+                    for (item_id, command_id) in last_proof_candidates {
+                        if let Some(state) = runtimes.get(&item_id)
+                            && state.checkpoint_bytes.is_empty()
+                            && !retry_queue(state)?.is_empty()
+                        {
+                            protected.insert(command_id);
+                        }
+                    }
+                }
+                if !full {
+                    break;
+                }
+            }
+            Ok(protected)
         }
         .await;
         finish(tx, result).await

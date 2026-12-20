@@ -21,6 +21,8 @@ mod plugin_usage;
 mod plugins;
 mod processing;
 mod progress;
+#[cfg(test)]
+mod quota_recovery_tests;
 #[path = "placement/release/admission.rs"]
 mod release_admission;
 pub mod subscription_pull;
@@ -2660,6 +2662,9 @@ impl Management {
                 JobRecord::Compacting(_) | JobRecord::Compacted(_) => {
                     return Err(failed_precondition("completed job cannot be resumed"));
                 }
+                JobRecord::CompactingUnsuccessful(_) | JobRecord::CompactedUnsuccessful(_) => {
+                    return Err(failed_precondition("terminal job cannot be resumed"));
+                }
                 JobRecord::Full(snapshot) => match snapshot.state {
                     JobState::Completed | JobState::Cancelled | JobState::Failed => {
                         return Err(failed_precondition("terminal job cannot be resumed"));
@@ -3868,7 +3873,11 @@ impl Management {
                 JobRecord::Full(snapshot) => {
                     Some(u32::try_from(snapshot.attempt).unwrap_or(u32::MAX))
                 }
-                _ => None,
+                JobRecord::CompactingUnsuccessful(receipt)
+                | JobRecord::CompactedUnsuccessful(receipt) => {
+                    Some(u32::try_from(receipt.attempt).unwrap_or(u32::MAX))
+                }
+                JobRecord::Compacting(_) | JobRecord::Compacted(_) => None,
             })
             .unwrap_or(1);
         for target in &mut targets {
@@ -4339,7 +4348,7 @@ fn job_wire(
         can_retry: binding.request.incremental.is_none()
             && binding.placement.is_none()
             && binding.replaced_by_command_id.is_none()
-            && record.state() == JobState::Failed
+            && matches!(record, JobRecord::Full(snapshot) if snapshot.state == JobState::Failed)
             && (binding.capture_replay.is_some() || binding.recovery_start.is_some()),
         replaced_by_command_id: binding.replaced_by_command_id.clone(),
         replaces_command_id: binding.replaces_command_id.clone(),
@@ -4381,6 +4390,23 @@ fn job_wire(
                 JobRecord::Compacting(_) => job::CompactedResult::Compacting(receipt.into()),
                 _ => job::CompactedResult::Compacted(receipt.into()),
             });
+        }
+        JobRecord::CompactingUnsuccessful(receipt) | JobRecord::CompactedUnsuccessful(receipt) => {
+            value.can_retry = false;
+            value.attempt = Some(receipt.attempt);
+            value.revision = Some(receipt.revision);
+            value.targets = receipt.targets;
+            value.published_files = receipt.published_files;
+            value.published_bytes = receipt.published_bytes;
+            value.confirmed_skips = receipt.confirmed_skips;
+            value.skip_counts = crate::skips::wire(&receipt.skip_counts);
+            value.failure_kind = receipt.failure.as_ref().map(|f| format!("{:?}", f.kind));
+            value.failure = receipt
+                .failure
+                .clone()
+                .map(operations::results::public_failure)
+                .into();
+            value.compacted_result = None;
         }
     }
     Ok(value)

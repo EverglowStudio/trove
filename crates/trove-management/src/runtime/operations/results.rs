@@ -852,6 +852,7 @@ impl Management {
                 total: job_summary.targets,
                 confirmed_skips: job_summary.confirmed_skips,
                 skip_counts: job_summary.skip_counts,
+                attempt: job_summary.attempt,
                 ..Default::default()
             };
             return self

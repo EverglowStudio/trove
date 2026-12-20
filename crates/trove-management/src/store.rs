@@ -75,6 +75,9 @@ pub(crate) fn executor(defaults: Option<&ExecutionDefaults>) -> Result<String> {
 }
 
 /// Borrows the platform pools. It does not close the database or start workers.
+#[cfg(test)]
+pub(crate) type CompactionTestHook = Box<dyn FnMut(&str) -> Option<Error> + Send>;
+
 #[derive(Clone)]
 pub struct ManagementStore {
     pub(crate) connection: DatabaseConnection,
@@ -112,6 +115,8 @@ pub struct ManagementStore {
     #[cfg(test)]
     pub(crate) body_conflict_write_hooks:
         std::sync::Arc<std::sync::Mutex<crate::store::records::BodyConflictWriteHooks>>,
+    #[cfg(test)]
+    pub(crate) compaction_test_hook: std::sync::Arc<std::sync::Mutex<Option<CompactionTestHook>>>,
 }
 
 fn system_clock() -> std::sync::Arc<dyn Fn() -> i64 + Send + Sync> {
@@ -240,6 +245,8 @@ impl ManagementStore {
             background_auto_cancel_paused: Default::default(),
             #[cfg(test)]
             body_conflict_write_hooks: Default::default(),
+            #[cfg(test)]
+            compaction_test_hook: Default::default(),
             job_budget: JobBudget::default(),
             node_id: Self::recovery_node(connection).await?,
             connection: connection.clone(),
@@ -307,6 +314,8 @@ impl ManagementStore {
             background_auto_cancel_paused: Default::default(),
             #[cfg(test)]
             body_conflict_write_hooks: Default::default(),
+            #[cfg(test)]
+            compaction_test_hook: Default::default(),
             job_budget,
             connection: store.connection().clone(),
             poll_connection: store.read_connection().clone(),
@@ -354,6 +363,8 @@ impl ManagementStore {
             background_auto_cancel_paused: Default::default(),
             #[cfg(test)]
             body_conflict_write_hooks: Default::default(),
+            #[cfg(test)]
+            compaction_test_hook: Default::default(),
             job_budget,
             connection: platform.connection().clone(),
             poll_connection: platform.read_connection().clone(),

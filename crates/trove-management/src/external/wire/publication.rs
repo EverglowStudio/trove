@@ -239,6 +239,37 @@ impl From<j::JobSnapshot> for a::PublicationSnapshot {
         }
     }
 }
+impl From<j::SettledJobReceipt> for a::PublicationSnapshot {
+    fn from(v: j::SettledJobReceipt) -> Self {
+        let state = match v.state {
+            j::JobState::Pending => 1,
+            j::JobState::Running => 2,
+            j::JobState::Paused => 3,
+            j::JobState::Completed => 4,
+            j::JobState::Cancelled => 5,
+            j::JobState::Failed => 6,
+        };
+        Self {
+            request: None.into(),
+            request_digest: v.request_digest,
+            state: state.into(),
+            attempt: v.attempt,
+            worker_id: None,
+            lease_until_ms: None,
+            revision: v.revision,
+            root_target: v.root_target,
+            candidate_checkpoint: v.candidate_checkpoint,
+            confirmed_skips: v.confirmed_skips,
+            skip_counts: crate::skips::wire(&v.skip_counts),
+            targets: v.targets,
+            placements: v.placements,
+            published_files: v.published_files,
+            published_bytes: v.published_bytes,
+            failure: v.failure.map(Into::into).into(),
+            ..Default::default()
+        }
+    }
+}
 impl From<j::JobRecord> for a::PublicationJobRecord {
     fn from(v: j::JobRecord) -> Self {
         use a::publication_job_record::Record;
@@ -250,6 +281,10 @@ impl From<j::JobRecord> for a::PublicationJobRecord {
                 }
                 j::JobRecord::Compacted(v) => {
                     Record::Compacted(a::PublicationCompleted::from(v).into())
+                }
+                j::JobRecord::CompactingUnsuccessful(v)
+                | j::JobRecord::CompactedUnsuccessful(v) => {
+                    Record::Full(a::PublicationSnapshot::from(*v).into())
                 }
             }),
             ..Default::default()

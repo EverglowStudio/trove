@@ -267,6 +267,13 @@ impl HandoffJournal {
     }
 }
 
+fn is_terminal_unsuccessful_compacted_record(record: &JobRecord) -> bool {
+    matches!(
+        record,
+        JobRecord::CompactingUnsuccessful(_) | JobRecord::CompactedUnsuccessful(_)
+    )
+}
+
 #[derive(Clone, Debug)]
 struct TrackedTransfer {
     transfer_id: String,
@@ -2076,7 +2083,11 @@ impl RollingController {
                     continue;
                 }
 
-                if !adoptable || record_opt.is_none() {
+                if !adoptable
+                    || record_opt
+                        .as_ref()
+                        .is_none_or(is_terminal_unsuccessful_compacted_record)
+                {
                     self.settle_published_or_obsolete_worker(&job_key, &state, writer_epoch, false)
                         .await?;
                     continue;
@@ -2187,6 +2198,22 @@ impl RollingController {
                 } else {
                     unsettled.push(transfer);
                 }
+            }
+
+            if record_opt
+                .as_ref()
+                .is_none_or(is_terminal_unsuccessful_compacted_record)
+            {
+                for transfer in &unsettled {
+                    self.settle_published_or_obsolete_worker(
+                        &job_key,
+                        transfer,
+                        writer_epoch,
+                        false,
+                    )
+                    .await?;
+                }
+                continue;
             }
 
             let Some(primary) = unsettled.first() else {
@@ -2314,6 +2341,24 @@ impl RollingController {
                             None
                         }
                     }
+                    Ok(record) if is_terminal_unsuccessful_compacted_record(&record) => {
+                        for transfer in &unsettled {
+                            let target_published = self
+                                .is_target_durably_published(&job_key, &record, transfer)
+                                .await?;
+                            if target_published {
+                                self.owner.notify_storage_changed().await?;
+                            }
+                            self.settle_published_or_obsolete_worker(
+                                &job_key,
+                                transfer,
+                                writer_epoch,
+                                target_published,
+                            )
+                            .await?;
+                        }
+                        None
+                    }
                     Ok(JobRecord::Full(snapshot)) if snapshot.state == JobState::Cancelled => {
                         for transfer in &unsettled {
                             self.settle_published_or_obsolete_worker(
@@ -2342,6 +2387,96 @@ impl RollingController {
                         ));
                     }
                     Err(JobError::NotFound) => None,
+                    Err(err) => {
+                        return Err(ConnectError::unavailable(format!(
+                            "job query failed during transfer adoption: {err}"
+                        )));
+                    }
+                },
+                Err(JobError::Invalid(reason)) => match jobs.query(&job_key).await {
+                    Ok(record) if is_terminal_unsuccessful_compacted_record(&record) => {
+                        for transfer in &unsettled {
+                            let target_published = self
+                                .is_target_durably_published(&job_key, &record, transfer)
+                                .await?;
+                            if target_published {
+                                self.owner.notify_storage_changed().await?;
+                            }
+                            self.settle_published_or_obsolete_worker(
+                                &job_key,
+                                transfer,
+                                writer_epoch,
+                                target_published,
+                            )
+                            .await?;
+                        }
+                        None
+                    }
+                    Ok(record) if record.state() == JobState::Completed => {
+                        for transfer in &unsettled {
+                            let target_published = self
+                                .is_target_durably_published(&job_key, &record, transfer)
+                                .await?;
+                            if target_published {
+                                self.owner.notify_storage_changed().await?;
+                                self.settle_published_or_obsolete_worker(
+                                    &job_key,
+                                    transfer,
+                                    writer_epoch,
+                                    true,
+                                )
+                                .await?;
+                            } else if transfer.state == TransferPhase::ReadyToPublish {
+                                tracked_states.push(transfer.clone());
+                            }
+                        }
+                        None
+                    }
+                    Ok(JobRecord::Full(snapshot))
+                        if reason == "job details are compacting or compacted"
+                            && matches!(snapshot.state, JobState::Failed | JobState::Cancelled) =>
+                    {
+                        let record = JobRecord::Full(snapshot);
+                        for transfer in &unsettled {
+                            let target_published = self
+                                .is_target_durably_published(&job_key, &record, transfer)
+                                .await?;
+                            if target_published {
+                                self.owner.notify_storage_changed().await?;
+                            }
+                            self.settle_published_or_obsolete_worker(
+                                &job_key,
+                                transfer,
+                                writer_epoch,
+                                target_published,
+                            )
+                            .await?;
+                        }
+                        None
+                    }
+                    Ok(_) => {
+                        return Err(ConnectError::unavailable(format!(
+                            "job lease adoption failed: {}",
+                            JobError::Invalid(reason)
+                        )));
+                    }
+                    Err(JobError::Fenced) => {
+                        return Err(ConnectError::failed_precondition(
+                            "job query fenced during transfer adoption",
+                        ));
+                    }
+                    Err(JobError::NotFound) => {
+                        for transfer in &unsettled {
+                            self.settle_published_or_obsolete_worker(
+                                &job_key,
+                                transfer,
+                                writer_epoch,
+                                false,
+                            )
+                            .await?;
+                        }
+                        None
+                    }
                     Err(err) => {
                         return Err(ConnectError::unavailable(format!(
                             "job query failed during transfer adoption: {err}"
@@ -4493,5 +4628,885 @@ mod tests {
             .map(|v| v.to_str().unwrap().to_owned())
             .collect();
         assert_eq!(values, vec!["10", "300", "45"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rolling_promotion_settles_compacted_and_compacting_unsuccessful_transfers_without_lease_adoption()
+     {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::UnixListener,
+        };
+        use trove_host::rolling::{TransferRequest, TransferResponse};
+        use trove_management::api::{Mutation, Record, Source, Submit, record};
+        use weft_ingest::{
+            Config as IngestConfig, JobBudget, JobFailure,
+            jobs::{DiscoveryPage, FailureKind, SourceTarget, publish_job_target},
+        };
+        use weft_storage::items::ItemFile;
+
+        async fn spawn_mock_worker(
+            transfers_dir: &Path,
+            state: TransferState,
+        ) -> (
+            Arc<Mutex<Vec<&'static str>>>,
+            CancellationToken,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let manifest_path = transfers_dir.join(format!("{}.json", state.transfer_id));
+            fs::write(&manifest_path, serde_json::to_vec(&state).unwrap()).unwrap();
+            let listener = UnixListener::bind(&state.socket_path).unwrap();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let stop = CancellationToken::new();
+            let task = tokio::spawn({
+                let log = log.clone();
+                let stop = stop.clone();
+                async move {
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = stop.cancelled() => break,
+                            res = listener.accept() => res,
+                        };
+                        let Ok((mut stream, _)) = accepted else {
+                            break;
+                        };
+                        let state = state.clone();
+                        let log = log.clone();
+                        tokio::spawn(async move {
+                            let mut hdr = [0u8; 4];
+                            while stream.read_exact(&mut hdr).await.is_ok() {
+                                let len = u32::from_be_bytes(hdr) as usize;
+                                let mut buf = vec![0u8; len];
+                                if stream.read_exact(&mut buf).await.is_err() {
+                                    break;
+                                }
+                                let Ok(req) = serde_json::from_slice::<TransferRequest>(&buf)
+                                else {
+                                    break;
+                                };
+                                let mut reply_state = state.clone();
+                                match req {
+                                    TransferRequest::Status => {
+                                        log.lock().unwrap().push("status");
+                                    }
+                                    TransferRequest::Attach { .. } => {
+                                        log.lock().unwrap().push("attach");
+                                    }
+                                    TransferRequest::UpdateLease { .. } => {
+                                        log.lock().unwrap().push("update_lease");
+                                    }
+                                    TransferRequest::AttachDetachedRoute { .. } => {
+                                        log.lock().unwrap().push("attach_route");
+                                    }
+                                    TransferRequest::AckPublished { .. } => {
+                                        log.lock().unwrap().push("ack_published");
+                                        reply_state.state = TransferPhase::Acknowledged;
+                                    }
+                                    TransferRequest::Cancel { .. } => {
+                                        log.lock().unwrap().push("cancel");
+                                        reply_state.state = TransferPhase::Cancelled;
+                                    }
+                                }
+                                let payload = serde_json::to_vec(&TransferResponse::Ok {
+                                    state: reply_state,
+                                })
+                                .unwrap();
+                                let reply_len = u32::try_from(payload.len()).unwrap();
+                                if stream.write_all(&reply_len.to_be_bytes()).await.is_err()
+                                    || stream.write_all(&payload).await.is_err()
+                                    || stream.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            (log, stop, task)
+        }
+
+        fn make_transfer(
+            transfers_dir: &Path,
+            transfer_id: &str,
+            command_id: &str,
+            target_key: &str,
+            phase: TransferPhase,
+        ) -> TransferState {
+            TransferState {
+                transfer_id: transfer_id.into(),
+                namespace: "trove".into(),
+                command_id: command_id.into(),
+                target_key: target_key.into(),
+                attempt: 1,
+                request_id: format!("req-{transfer_id}"),
+                claim_worker_id: "host-prev".into(),
+                claim_token: Some("a".repeat(64)),
+                plugin_id: "fixture.rolling".into(),
+                artifact: "v1".into(),
+                executor: "builtin".into(),
+                account_id: None,
+                subscription_item_id: None,
+                run_kind: "file".into(),
+                worker_pid: std::process::id(),
+                stage_path: transfers_dir.join(format!("{transfer_id}.part")),
+                stage_name: format!("{transfer_id}.part"),
+                chunks_path: transfers_dir.join(format!("{transfer_id}.chunks")),
+                socket_path: transfers_dir.join(format!("{transfer_id}.sock")),
+                state: phase,
+                bytes_received: 16,
+                staged_bytes: 16,
+                expected_bytes: Some(16),
+                sha256: None,
+                blake3: None,
+                target_id: None,
+                error: None,
+                error_code: None,
+                error_retry_after: Vec::new(),
+                error_details: Vec::new(),
+                detached_route: None,
+                owner_epoch: 1,
+                updated_at_ms: 1_700_000_000_000,
+            }
+        }
+
+        async fn sync_owner_fence(owner: &Owner, fence: WriterFence) {
+            owner
+                .storage(move |store| {
+                    Box::pin(async move {
+                        store.set_writer_fence(fence);
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+        }
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let volume_id = uuid::Uuid::now_v7();
+        fs::write(
+            dir.path().join(".trove-volume-id"),
+            format!("{volume_id}\n"),
+        )
+        .unwrap();
+        let data_root = dir.path().join("library");
+        let slots_dir = dir.path().join("slots");
+        fs::create_dir_all(&slots_dir).unwrap();
+        let volume = crate::config::volume::Volume {
+            id: volume_id,
+            test_reserve: Some(0),
+        };
+        let layout = Arc::new(Layout::open(data_root.clone(), true, &volume).unwrap());
+        let transfers_dir = layout.root.join("transfers");
+        fs::create_dir_all(&transfers_dir).unwrap();
+
+        let db_url = format!(
+            "sqlite:{}?mode=rwc",
+            dir.path().join("rolling-compacted.sqlite").display()
+        );
+        let owner = Owner::open(&db_url).await.unwrap();
+        let platform = Arc::new(Store::open(&db_url).await.unwrap());
+        let mut store = ManagementStore::open_with_job_budget(&platform, JobBudget::default())
+            .await
+            .unwrap();
+        store.attach_owner(&owner);
+        let file_store = FileStore::open(layout.root.join("cas")).unwrap();
+        let files = Arc::new(ManagedFiles::new(file_store.clone()));
+        let host = Arc::new(Host::new());
+        let ingest = Arc::new(
+            IngestRuntime::open(
+                platform.clone(),
+                files.clone(),
+                layout.root.join("staging"),
+                IngestConfig {
+                    provider_capacity: host.capacity(),
+                    lease_ms: 60_000,
+                    call_timeout: Duration::from_secs(60),
+                    max_staging_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let logging = Arc::new(Logging::open(layout.root.join("logs"), "info").unwrap());
+        let management = Management::new(
+            store.clone(),
+            platform.clone(),
+            ingest.clone(),
+            host.clone(),
+            None,
+            logging.clone(),
+        );
+        let node_id = owner.identity().to_owned();
+        let library = trove_core::library::Library::local(owner.clone(), "rolling-test");
+        library.catalog().initialize().await.unwrap();
+
+        let source_id = uuid::Uuid::now_v7().to_string();
+        management
+            .store
+            .mutate(Mutation {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                record: Some(Record {
+                    value: Some(record::Value::Source(
+                        Source {
+                            id: source_id.clone(),
+                            workspace_id: "rolling-test".into(),
+                            provider: "fixture.rolling".into(),
+                            remote_id: "src-1".into(),
+                            label: "Rolling test source".into(),
+                            entry_name: "Rolling test".into(),
+                            enabled: true,
+                            execution_node_id: node_id.clone(),
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let config = Config {
+            workspace_id: "rolling-test".into(),
+            data_root: layout.root.clone(),
+            database_url_file: dir.path().join("db-url"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            health_listen: "127.0.0.1:0".parse().unwrap(),
+            volume,
+            plugins_file: None,
+            subscription_pull: None,
+            private_pull_sources: Vec::new(),
+            tls_cert_file: dir.path().join("tls.crt"),
+            tls_key_file: dir.path().join("tls.key"),
+            token_file: dir.path().join("token"),
+            management_token_file: None,
+            provider_capacity: host.capacity(),
+            staging_bytes: 2 * 1024 * 1024,
+            log_filter: "info".into(),
+            routes: None,
+            retention: None,
+            execution: None,
+            writeback: None,
+            account_pull_issuer: None,
+            legacy_import_shells: Vec::new(),
+        };
+
+        let shared_management = Arc::new(RwLock::new(management.clone()));
+        let (promoted_tx, _promoted_rx) = watch::channel(false);
+        let stop = CancellationToken::new();
+        let controller = Arc::new(RollingController {
+            self_weak: std::sync::OnceLock::new(),
+            slot: "blue".into(),
+            slots_dir,
+            instance_id: "host-new".into(),
+            build_digest: "test-digest".into(),
+            binary_sha256: "test-sha".into(),
+            worker_binary: PathBuf::from("/bin/true"),
+            shared_capacity_limit: DEFAULT_SHARED_CAPACITY_LIMIT,
+            config,
+            layout: layout.clone(),
+            platform: platform.clone(),
+            owner: owner.clone(),
+            file_store,
+            ingest: ingest.clone(),
+            preview: None,
+            remux: None,
+            account_private: Arc::new(|_| Ok(())),
+            management_authorizer: None,
+            account_pull_issuer: None,
+            shared_management,
+            plugin_endpoints: RwLock::new(BTreeMap::new()),
+            active_transfers: Mutex::new(BTreeMap::new()),
+            attribution: Arc::new(AttributionState {
+                instance_id: "host-new".into(),
+                build_digest: "test-digest".into(),
+                writer_epoch: Arc::new(AtomicU64::new(0)),
+                inflight_requests: Arc::new(AtomicU64::new(0)),
+                active_connections: Arc::new(AtomicU64::new(0)),
+            }),
+            health_state: Arc::new(health::RollingHealthState {
+                management: Arc::new(RwLock::new(management.clone())),
+                is_active: Arc::new(AtomicBool::new(false)),
+                standby_ready: Arc::new(AtomicBool::new(false)),
+            }),
+            worker_supervisor_socket: Arc::new(RwLock::new(None)),
+            promoted_tx,
+            process_stop: stop.clone(),
+            lifecycle: AsyncMutex::new(()),
+            role_state: Mutex::new(RoleState {
+                role: HostRole::Standby,
+                reader_gate: ReaderGate::Closed,
+                writer_epoch: 0,
+                last_observed_pg_epoch: 0,
+                last_observed_pg_holder_id: String::new(),
+                standby_ready: true,
+                drained_cleanly: false,
+                adopted_transfers: 0,
+            }),
+            activation: AsyncMutex::new(ActivationState {
+                ever_activated: false,
+                standby_routes: None,
+                active_routes: None,
+                pending_manifest: None,
+                pull_peer: None,
+                transport_handle: None,
+                slot_policy_bridge: None,
+                root_policy_bridge: None,
+                mac_pair: None,
+                retention_pair: None,
+                execution_pairs: Vec::new(),
+                receiver: None,
+                execution: None,
+            }),
+        });
+        let _ = controller.self_weak.set(Arc::downgrade(&controller));
+
+        let submit_adoptable = |cmd_id: &str| {
+            let mgmt = management.clone();
+            let src = source_id.clone();
+            let cmd = cmd_id.to_owned();
+            async move {
+                // `start: Some(true)` persists `recovery_start = Some(...)` so
+                // `is_job_handoff_adoptable` is `true`, even without a registered plugin.
+                let _ = mgmt
+                    .submit(Submit {
+                        command_id: cmd.clone(),
+                        source_id: src,
+                        artifact: "v1".into(),
+                        max_file_bytes: 1024 * 1024,
+                        start: Some(true),
+                        ..Default::default()
+                    })
+                    .await;
+                JobKey {
+                    namespace: "trove".into(),
+                    command_id: cmd,
+                }
+            }
+        };
+
+        let jobs = ingest.jobs();
+
+        // 1) Adoptable job compacted into `JobRecord::CompactedUnsuccessful`.
+        let key_compacted = submit_adoptable(&uuid::Uuid::now_v7().to_string()).await;
+        assert!(controller.is_job_handoff_adoptable(&key_compacted).await);
+        {
+            let tx = weft_storage::ledger::begin(platform.connection())
+                .await
+                .unwrap();
+            JobStore::retain_details_in_transaction(&tx, &key_compacted)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let claim = jobs
+            .claim(&key_compacted, &node_id, "host-prev", 60_000)
+            .await
+            .unwrap();
+        jobs.fail(
+            &claim,
+            JobFailure {
+                kind: FailureKind::Provider,
+                operation: "ingest".into(),
+                detail: "provider Connect code: Unavailable".into(),
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let tx = weft_storage::ledger::begin(platform.connection())
+                .await
+                .unwrap();
+            JobStore::settle_unsuccessful_in_transaction(&tx, &key_compacted)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        ingest.compact_unsuccessful(&key_compacted).await.unwrap();
+        assert!(matches!(
+            jobs.query(&key_compacted).await.unwrap(),
+            JobRecord::CompactedUnsuccessful(_)
+        ));
+
+        // 2) Adoptable job interrupted mid-compaction (`JobRecord::CompactingUnsuccessful`)
+        //    with one independently verifiable published target row still present and one
+        //    unsettled target row.
+        let mut compacting_fixture: Option<(JobKey, String, String)> = None;
+        let writer_epoch = u64::try_from(
+            platform
+                .promote_writer_epoch(None, "host-new")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        sync_owner_fence(
+            &owner,
+            WriterFence::Active {
+                epoch: i64::try_from(writer_epoch).unwrap(),
+                holder_id: "host-new".into(),
+            },
+        )
+        .await;
+        let platform_reader = Arc::new(Store::open(&db_url).await.unwrap());
+        let reader_jobs = JobStore::new(&platform_reader);
+
+        for attempt in 0..3usize {
+            let key_c = submit_adoptable(&uuid::Uuid::now_v7().to_string()).await;
+            assert!(controller.is_job_handoff_adoptable(&key_c).await);
+            {
+                let tx = weft_storage::ledger::begin(platform.connection())
+                    .await
+                    .unwrap();
+                JobStore::retain_details_in_transaction(&tx, &key_c)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            }
+            let claim = jobs
+                .claim(&key_c, &node_id, "host-prev", 60_000)
+                .await
+                .unwrap();
+            let root = SourceTarget {
+                id: format!("root-{attempt}-{}", key_c.command_id),
+                name: "root".into(),
+                directory: true,
+                size: None,
+                version: "v1".into(),
+                public_metadata: Vec::new(),
+            };
+            let root_target = jobs.record_root(&claim, root).await.unwrap();
+            jobs.pin_publication(&claim, &root_target.key)
+                .await
+                .unwrap();
+            jobs.prepare(&claim, &root_target.key, None).await.unwrap();
+            publish_job_target(&platform, &claim, &root_target.key)
+                .await
+                .unwrap();
+
+            // Record 2,000 child targets across pages so `compact_unsuccessful` spans ~17
+            // bounded transactions (deleting placements in tx 1 and 128 targets per tx).
+            let mut target_keys = Vec::with_capacity(2_000);
+            let mut cursor: Vec<u8> = Vec::new();
+            for batch_idx in 0..16usize {
+                let batch_targets: Vec<SourceTarget> = (0..125usize)
+                    .map(|i| {
+                        let idx = batch_idx * 125 + i;
+                        SourceTarget {
+                            id: format!("child-{attempt}-{idx:04}"),
+                            name: format!("child-{idx:04}.bin"),
+                            directory: false,
+                            size: Some(16),
+                            version: "v1".into(),
+                            public_metadata: Vec::new(),
+                        }
+                    })
+                    .collect();
+                let next_cursor_bytes = format!("page-{}", batch_idx + 1).into_bytes();
+                let recorded = jobs
+                    .record_page(
+                        &claim,
+                        &root_target.key,
+                        &cursor,
+                        DiscoveryPage {
+                            targets: &batch_targets,
+                            next_cursor: if batch_idx + 1 < 16 {
+                                next_cursor_bytes.as_slice()
+                            } else {
+                                &[]
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                cursor = next_cursor_bytes;
+                target_keys.extend(recorded.into_iter().map(|t| t.key));
+            }
+            target_keys.sort();
+            // Publish & project the lexicographically LAST target so it stays present during
+            // early `compact_unsuccessful` deletion pages.
+            let published_target_key = target_keys.last().unwrap().clone();
+            let unsettled_target_key = target_keys[target_keys.len() - 2].clone();
+            jobs.pin_publication(&claim, &published_target_key)
+                .await
+                .unwrap();
+            let payload_path = dir.path().join(format!("pub-{attempt}.bin"));
+            fs::write(&payload_path, b"0123456789abcdef").unwrap();
+            let manifest = files.import_file(&payload_path).await.unwrap();
+            let item_file = ItemFile {
+                hash: manifest.hash.clone(),
+                size: manifest.size,
+                media_type: "application/octet-stream".into(),
+            };
+            let stage = format!("{}.part", uuid::Uuid::now_v7());
+            jobs.start_staging(&claim, &published_target_key, &stage)
+                .await
+                .unwrap();
+            jobs.progress(&claim, &published_target_key, &stage, item_file.size)
+                .await
+                .unwrap();
+            jobs.prepare(&claim, &published_target_key, Some(item_file.clone()))
+                .await
+                .unwrap();
+            jobs.sealed(
+                &claim,
+                &published_target_key,
+                &item_file.hash,
+                item_file.size,
+            )
+            .await
+            .unwrap();
+            publish_job_target(&platform, &claim, &published_target_key)
+                .await
+                .unwrap();
+            jobs.mark_projected(&key_c, &published_target_key)
+                .await
+                .unwrap();
+            jobs.fail(
+                &claim,
+                JobFailure {
+                    kind: FailureKind::Provider,
+                    operation: "ingest".into(),
+                    detail: "provider Connect code: Unavailable".into(),
+                },
+            )
+            .await
+            .unwrap();
+            {
+                let tx = weft_storage::ledger::begin(platform.connection())
+                    .await
+                    .unwrap();
+                JobStore::settle_unsuccessful_in_transaction(&tx, &key_c)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            }
+
+            // Interrupt `compact_unsuccessful` cleanly between transactions as soon as tx 1
+            // commits `CompactingUnsuccessful` (leaving the published target row intact).
+            let compact_task = tokio::spawn({
+                let jobs = jobs.clone();
+                let key_c = key_c.clone();
+                async move { jobs.compact_unsuccessful(&key_c).await }
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if matches!(
+                    reader_jobs.query(&key_c).await,
+                    Ok(JobRecord::CompactingUnsuccessful(_))
+                ) {
+                    compact_task.abort();
+                    break;
+                }
+                if compact_task.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let _ = compact_task.await;
+            if matches!(
+                jobs.query(&key_c).await.unwrap(),
+                JobRecord::CompactingUnsuccessful(_)
+            ) && JobStore::target_connection(
+                platform.connection(),
+                &key_c,
+                &published_target_key,
+            )
+            .await
+            .is_ok_and(|t| t.item_id.is_some())
+            {
+                compacting_fixture = Some((key_c, published_target_key, unsettled_target_key));
+                break;
+            }
+        }
+        let (key_compacting, compacting_pub_tk, compacting_unsettled_tk) = compacting_fixture
+            .expect("captured real CompactingUnsuccessful job with published target");
+
+        // 3) Adoptable job in `ArchivedUnsuccessful` (`JobRecord::Full(Failed)` whose
+        //    `adopt_lease_for_handoff` returns `JobError::Invalid("job details are compacting or compacted")`).
+        let key_archived = submit_adoptable(&uuid::Uuid::now_v7().to_string()).await;
+        assert!(controller.is_job_handoff_adoptable(&key_archived).await);
+        {
+            let tx = weft_storage::ledger::begin(platform.connection())
+                .await
+                .unwrap();
+            JobStore::retain_details_in_transaction(&tx, &key_archived)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let claim = jobs
+            .claim(&key_archived, &node_id, "host-prev", 60_000)
+            .await
+            .unwrap();
+        let root_a = SourceTarget {
+            id: format!("root-arch-{}", key_archived.command_id),
+            name: "root".into(),
+            directory: true,
+            size: None,
+            version: "v1".into(),
+            public_metadata: Vec::new(),
+        };
+        let root_a_target = jobs.record_root(&claim, root_a).await.unwrap();
+        jobs.pin_publication(&claim, &root_a_target.key)
+            .await
+            .unwrap();
+        jobs.prepare(&claim, &root_a_target.key, None)
+            .await
+            .unwrap();
+        publish_job_target(&platform, &claim, &root_a_target.key)
+            .await
+            .unwrap();
+        let arch_children = vec![
+            SourceTarget {
+                id: "arch-pub".into(),
+                name: "arch-pub.bin".into(),
+                directory: false,
+                size: Some(16),
+                version: "v1".into(),
+                public_metadata: Vec::new(),
+            },
+            SourceTarget {
+                id: "arch-unsettled".into(),
+                name: "arch-unsettled.bin".into(),
+                directory: false,
+                size: Some(16),
+                version: "v1".into(),
+                public_metadata: Vec::new(),
+            },
+        ];
+        let arch_targets = jobs
+            .record_page(
+                &claim,
+                &root_a_target.key,
+                &[],
+                DiscoveryPage {
+                    targets: &arch_children,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let arch_pub_tk = arch_targets[0].key.clone();
+        let arch_unsettled_tk = arch_targets[1].key.clone();
+        jobs.pin_publication(&claim, &arch_pub_tk).await.unwrap();
+        let arch_payload = dir.path().join("arch-pub.bin");
+        fs::write(&arch_payload, b"fedcba9876543210").unwrap();
+        let arch_manifest = files.import_file(&arch_payload).await.unwrap();
+        let arch_item_file = ItemFile {
+            hash: arch_manifest.hash.clone(),
+            size: arch_manifest.size,
+            media_type: "application/octet-stream".into(),
+        };
+        let arch_stage = format!("{}.part", uuid::Uuid::now_v7());
+        jobs.start_staging(&claim, &arch_pub_tk, &arch_stage)
+            .await
+            .unwrap();
+        jobs.progress(&claim, &arch_pub_tk, &arch_stage, arch_item_file.size)
+            .await
+            .unwrap();
+        jobs.prepare(&claim, &arch_pub_tk, Some(arch_item_file.clone()))
+            .await
+            .unwrap();
+        jobs.sealed(
+            &claim,
+            &arch_pub_tk,
+            &arch_item_file.hash,
+            arch_item_file.size,
+        )
+        .await
+        .unwrap();
+        publish_job_target(&platform, &claim, &arch_pub_tk)
+            .await
+            .unwrap();
+        jobs.mark_projected(&key_archived, &arch_pub_tk)
+            .await
+            .unwrap();
+        jobs.fail(
+            &claim,
+            JobFailure {
+                kind: FailureKind::Provider,
+                operation: "ingest".into(),
+                detail: "provider Connect code: Unavailable".into(),
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let tx = weft_storage::ledger::begin(platform.connection())
+                .await
+                .unwrap();
+            assert!(
+                JobStore::settle_unsuccessful_in_transaction(&tx, &key_archived)
+                    .await
+                    .unwrap()
+            );
+            tx.commit().await.unwrap();
+        }
+
+        // Phase A: `scan_and_attach_transfers` must settle/cancel obsolete workers for
+        // `CompactedUnsuccessful` and `CompactingUnsuccessful`, preserve independently
+        // verified publication acknowledgement on the published target, and exclude them
+        // from `adopted_job_keys`, `protected_stages`, and `attached_list`.
+        let st_compacted = make_transfer(
+            &transfers_dir,
+            "xfer-scan-compacted",
+            &key_compacted.command_id,
+            "tk-compacted",
+            TransferPhase::Running,
+        );
+        let st_compacting_pub = make_transfer(
+            &transfers_dir,
+            "xfer-scan-compacting-pub",
+            &key_compacting.command_id,
+            &compacting_pub_tk,
+            TransferPhase::ReadyToPublish,
+        );
+        let st_compacting_unsettled = make_transfer(
+            &transfers_dir,
+            "xfer-scan-compacting-unsettled",
+            &key_compacting.command_id,
+            &compacting_unsettled_tk,
+            TransferPhase::Running,
+        );
+        let (log_c, stop_c, task_c) = spawn_mock_worker(&transfers_dir, st_compacted.clone()).await;
+        let (log_cp, stop_cp, task_cp) =
+            spawn_mock_worker(&transfers_dir, st_compacting_pub.clone()).await;
+        let (log_cu, stop_cu, task_cu) =
+            spawn_mock_worker(&transfers_dir, st_compacting_unsettled.clone()).await;
+
+        let (protected_stages, adopted_job_keys, attached_list) = controller
+            .scan_and_attach_transfers(writer_epoch)
+            .await
+            .expect(
+                "scan_and_attach_transfers must succeed cleanly for compacted unsuccessful jobs",
+            );
+        assert!(protected_stages.is_empty());
+        assert!(adopted_job_keys.is_empty());
+        assert!(attached_list.is_empty());
+        assert!(log_c.lock().unwrap().contains(&"cancel"));
+        assert!(!log_c.lock().unwrap().contains(&"ack_published"));
+        assert!(!log_c.lock().unwrap().contains(&"update_lease"));
+        assert!(log_cp.lock().unwrap().contains(&"ack_published"));
+        assert!(!log_cp.lock().unwrap().contains(&"cancel"));
+        assert!(log_cu.lock().unwrap().contains(&"cancel"));
+        assert!(!log_cu.lock().unwrap().contains(&"ack_published"));
+
+        for (s, t) in [(stop_c, task_c), (stop_cp, task_cp), (stop_cu, task_cu)] {
+            s.cancel();
+            let _ = t.await;
+        }
+
+        // Phase B: `adopt_job_leases_for_transfers` revalidation must ALSO classify
+        // `CompactedUnsuccessful`, `CompactingUnsuccessful`, and `ArchivedUnsuccessful`
+        // as non-adoptable without calling `adopt_lease_for_handoff()` to abort promotion
+        // with `JobError::Invalid`, preserving independently verified publication acks and
+        // excluding them from `adopted_claims` and `tracked_states`.
+        let d_compacted = make_transfer(
+            &transfers_dir,
+            "xfer-adopt-compacted",
+            &key_compacted.command_id,
+            "tk-compacted",
+            TransferPhase::ReadyToPublish,
+        );
+        let d_compacting_pub = make_transfer(
+            &transfers_dir,
+            "xfer-adopt-compacting-pub",
+            &key_compacting.command_id,
+            &compacting_pub_tk,
+            TransferPhase::ReadyToPublish,
+        );
+        let d_compacting_unsettled = make_transfer(
+            &transfers_dir,
+            "xfer-adopt-compacting-unsettled",
+            &key_compacting.command_id,
+            &compacting_unsettled_tk,
+            TransferPhase::ReadyToPublish,
+        );
+        let d_archived_pub = make_transfer(
+            &transfers_dir,
+            "xfer-adopt-archived-pub",
+            &key_archived.command_id,
+            &arch_pub_tk,
+            TransferPhase::ReadyToPublish,
+        );
+        let d_archived_unsettled = make_transfer(
+            &transfers_dir,
+            "xfer-adopt-archived-unsettled",
+            &key_archived.command_id,
+            &arch_unsettled_tk,
+            TransferPhase::ReadyToPublish,
+        );
+        let (dl_c, ds_c, dt_c) = spawn_mock_worker(&transfers_dir, d_compacted.clone()).await;
+        let (dl_cp, ds_cp, dt_cp) =
+            spawn_mock_worker(&transfers_dir, d_compacting_pub.clone()).await;
+        let (dl_cu, ds_cu, dt_cu) =
+            spawn_mock_worker(&transfers_dir, d_compacting_unsettled.clone()).await;
+        let (dl_ap, ds_ap, dt_ap) = spawn_mock_worker(&transfers_dir, d_archived_pub.clone()).await;
+        let (dl_au, ds_au, dt_au) =
+            spawn_mock_worker(&transfers_dir, d_archived_unsettled.clone()).await;
+
+        let (adopted_claims, tracked_states) = controller
+            .adopt_job_leases_for_transfers(
+                vec![
+                    d_compacted,
+                    d_compacting_pub,
+                    d_compacting_unsettled,
+                    d_archived_pub,
+                    d_archived_unsettled,
+                ],
+                writer_epoch,
+                None,
+            )
+            .await
+            .expect(
+                "adopt_job_leases_for_transfers must never abort promotion with JobError::Invalid",
+            );
+        assert!(adopted_claims.is_empty());
+        assert!(tracked_states.is_empty());
+        assert!(dl_c.lock().unwrap().contains(&"cancel"));
+        assert!(!dl_c.lock().unwrap().contains(&"update_lease"));
+        assert!(dl_cp.lock().unwrap().contains(&"ack_published"));
+        assert!(!dl_cp.lock().unwrap().contains(&"cancel"));
+        assert!(dl_cu.lock().unwrap().contains(&"cancel"));
+        assert!(dl_ap.lock().unwrap().contains(&"ack_published"));
+        assert!(!dl_ap.lock().unwrap().contains(&"cancel"));
+        assert!(dl_au.lock().unwrap().contains(&"cancel"));
+
+        for (s, t) in [
+            (ds_c, dt_c),
+            (ds_cp, dt_cp),
+            (ds_cu, dt_cu),
+            (ds_ap, dt_ap),
+            (ds_au, dt_au),
+        ] {
+            s.cancel();
+            let _ = t.await;
+        }
+
+        // Cleanup handles cleanly.
+        stop.cancel();
+        management.close().await.unwrap();
+        drop(controller);
+        drop(management);
+        drop(ingest);
+        drop(store);
+        drop(reader_jobs);
+        Arc::try_unwrap(platform_reader)
+            .ok()
+            .expect("sole reader platform reference")
+            .close()
+            .await
+            .unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .expect("sole platform reference")
+            .close()
+            .await
+            .unwrap();
+        owner.close().await.unwrap();
     }
 }

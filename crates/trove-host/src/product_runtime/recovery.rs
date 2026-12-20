@@ -45,6 +45,7 @@ async fn maintain(store: &Store) -> Result<()> {
     loop {
         let page = weft_ingest::jobs::resume_offline_job_compactions(
             store.connection(),
+            &store.writer_fence(),
             after.clone(),
             128,
         )

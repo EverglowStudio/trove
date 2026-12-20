@@ -177,6 +177,9 @@ async fn compacted(
                 match ingest.query(&key).await.unwrap() {
                     JobRecord::Compacted(_) => return key,
                     JobRecord::Compacting(_) => {}
+                    JobRecord::CompactingUnsuccessful(_) | JobRecord::CompactedUnsuccessful(_) => {
+                        panic!("subscription run compacted unsuccessfully: {:?}", run.error);
+                    }
                     JobRecord::Full(job) => {
                         last_state = Some((
                             run.state.clone(),

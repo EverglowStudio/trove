@@ -20,7 +20,142 @@ use std::{
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
 use trove_core::library::{Library, catalog::SubscriptionItem};
-use weft_ingest::jobs::{FailureKind, JobSnapshot};
+use weft_ingest::jobs::{FailureKind, JobDetailsState, JobSnapshot, MAX_ARCHIVE_ROWS};
+
+const COMPACTION_BATCH_LIMIT: u32 = store::MAX_PAGE;
+const MIN_ADMISSION_HEADROOM: usize = 64;
+const ARCHIVE_TARGET_ROWS: usize = (MAX_ARCHIVE_ROWS as usize) / 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactionErrorAction {
+    /// Skip this command and continue advancing the keyset cursor.
+    Skip,
+    /// Stop the pass because this owner epoch is stopping or closed.
+    StopEpoch,
+    /// Defer remaining compaction because ingest or job capacity is saturated.
+    DeferCapacity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactionPassOutcome {
+    /// No immediate re-schedule needed (drained or stopped).
+    Idle,
+    /// A bounded batch completed productively and more eligible work remains.
+    MoreWork,
+    /// Deferred due to capacity saturation; stop remaining passes without self-notifying.
+    DeferredCapacity,
+}
+
+fn job_error_is_fenced(error: &weft_ingest::jobs::JobError) -> bool {
+    use weft_ingest::jobs::JobError;
+    match error {
+        JobError::Fenced | JobError::Item(weft_storage::items::ItemError::Fenced) => true,
+        JobError::Cleanup { primary, cleanup } => {
+            job_error_is_fenced(primary) || job_error_is_fenced(cleanup)
+        }
+        _ => false,
+    }
+}
+
+fn ingest_error_is_fenced(error: &weft_ingest::Error) -> bool {
+    match error {
+        weft_ingest::Error::Fenced
+        | weft_ingest::Error::Storage(weft_storage::StoreError::Fenced)
+        | weft_ingest::Error::Item(weft_storage::items::ItemError::Fenced) => true,
+        weft_ingest::Error::Job(job) => job_error_is_fenced(job),
+        weft_ingest::Error::Cleanup { cause, cleanup } => {
+            ingest_error_is_fenced(cause) || ingest_error_is_fenced(cleanup)
+        }
+        _ => false,
+    }
+}
+
+fn compaction_error_is_fenced(error: &Error) -> bool {
+    match error {
+        Error::Fenced | Error::Store(weft_storage::StoreError::Fenced) => true,
+        Error::Job(job) => job_error_is_fenced(job),
+        Error::Ingest(ingest) => ingest_error_is_fenced(ingest),
+        Error::Cleanup { cause, cleanup } => {
+            compaction_error_is_fenced(cause) || compaction_error_is_fenced(cleanup)
+        }
+        _ => error.is_fenced(),
+    }
+}
+
+fn compaction_error_has_non_fenced_cleanup_fault(error: &Error) -> bool {
+    use weft_ingest::jobs::JobError;
+    match error {
+        Error::Cleanup { cause, cleanup } => {
+            !compaction_error_is_fenced(cause) || !compaction_error_is_fenced(cleanup)
+        }
+        Error::Job(JobError::Cleanup { primary, cleanup }) => {
+            !job_error_is_fenced(primary) || !job_error_is_fenced(cleanup)
+        }
+        Error::Ingest(weft_ingest::Error::Cleanup { cause, cleanup }) => {
+            !ingest_error_is_fenced(cause) || !ingest_error_is_fenced(cleanup)
+        }
+        Error::Ingest(weft_ingest::Error::Job(JobError::Cleanup { primary, cleanup })) => {
+            !job_error_is_fenced(primary) || !job_error_is_fenced(cleanup)
+        }
+        _ => false,
+    }
+}
+
+fn compaction_error_is_infra_fault(error: &Error) -> bool {
+    use weft_ingest::jobs::JobError;
+    use weft_storage::items::ItemError;
+    matches!(
+        error,
+        Error::Database(_)
+            | Error::Cleanup { .. }
+            | Error::Store(_)
+            | Error::Io(_)
+            | Error::Schema
+            | Error::Worker(_)
+            | Error::WorkerLost
+            | Error::Job(
+                JobError::Database(_)
+                    | JobError::Cleanup { .. }
+                    | JobError::Schema
+                    | JobError::Item(ItemError::Database(_) | ItemError::Schema | ItemError::Crdt),
+            )
+            | Error::Ingest(
+                weft_ingest::Error::Storage(_)
+                    | weft_ingest::Error::Cleanup { .. }
+                    | weft_ingest::Error::Io(_)
+                    | weft_ingest::Error::Cas(_)
+                    | weft_ingest::Error::Worker(_)
+                    | weft_ingest::Error::Item(
+                        ItemError::Database(_) | ItemError::Schema | ItemError::Crdt
+                    )
+                    | weft_ingest::Error::Job(
+                        JobError::Database(_)
+                            | JobError::Cleanup { .. }
+                            | JobError::Schema
+                            | JobError::Item(
+                                ItemError::Database(_) | ItemError::Schema | ItemError::Crdt
+                            ),
+                    ),
+            )
+    )
+}
+
+fn compaction_error_is_capacity(error: &Error) -> bool {
+    use weft_ingest::jobs::JobError;
+    use weft_storage::items::ItemError;
+    matches!(
+        error,
+        Error::Capacity
+            | Error::Job(JobError::Capacity | JobError::Item(ItemError::Capacity))
+            | Error::Ingest(
+                weft_ingest::Error::Capacity
+                    | weft_ingest::Error::Item(ItemError::Capacity)
+                    | weft_ingest::Error::Job(
+                        JobError::Capacity | JobError::Item(ItemError::Capacity)
+                    )
+            )
+    )
+}
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
@@ -429,7 +564,10 @@ impl Management {
             let stop = stop.clone();
             let failures = self.failures.clone();
             let record_check = move |error: Error, operation| {
-                if error.is_fenced() {
+                if compaction_error_is_fenced(&error) {
+                    if compaction_error_has_non_fenced_cleanup_fault(&error) {
+                        retain_shutdown_failure(&failures, error, operation);
+                    }
                     tracing::debug!(
                         target: "trove::management",
                         operation,
@@ -751,66 +889,586 @@ impl Management {
         }
     }
 
+    fn remove_completed_execution(&self, command_id: &str) {
+        let mut admission = self.admission.lock().expect("management admission");
+        if admission
+            .executions
+            .get(command_id)
+            .is_some_and(|execution| execution.done.completed().is_some())
+        {
+            admission.executions.remove(command_id);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_compaction_test_error(&self, command_id: &str) -> Option<Error> {
+        let mut guard = self
+            .store
+            .compaction_test_hook
+            .lock()
+            .expect("compaction test hook");
+        guard.as_mut().and_then(|hook| hook(command_id))
+    }
+
+    /// Classify a compaction error.
+    ///
+    /// - Returns `Err(Error::Fenced)` immediately when fenced, first retaining any
+    ///   non-fenced cleanup failure attached to the error.
+    /// - Retains infrastructure / DB / storage / cleanup failures BEFORE applying the
+    ///   `is_epoch_stopped()` check so shutdown races never discard faults.
+    /// - Distinguishes capacity deferral (`DeferCapacity`) from productive batch
+    ///   exhaustion so callers never self-notify `schedule_changed` into a spin loop.
+    pub(crate) fn handle_compaction_error(
+        &self,
+        command_id: &str,
+        error: Error,
+        operation: &'static str,
+    ) -> Result<CompactionErrorAction> {
+        if compaction_error_is_fenced(&error) {
+            if compaction_error_has_non_fenced_cleanup_fault(&error) {
+                self.retain_fault(error, operation);
+            }
+            return Err(Error::Fenced);
+        }
+        if compaction_error_is_infra_fault(&error) {
+            self.retain_fault(error, operation);
+            return Ok(if self.is_epoch_stopped() {
+                CompactionErrorAction::StopEpoch
+            } else {
+                CompactionErrorAction::Skip
+            });
+        }
+        if self.is_epoch_stopped()
+            || matches!(
+                error,
+                Error::Closed | Error::Ingest(weft_ingest::Error::Closed)
+            )
+        {
+            return Ok(CompactionErrorAction::StopEpoch);
+        }
+        if compaction_error_is_capacity(&error) {
+            return Ok(CompactionErrorAction::DeferCapacity);
+        }
+        use weft_ingest::jobs::JobError;
+        if matches!(
+            &error,
+            Error::Conflict
+                | Error::Job(JobError::Conflict)
+                | Error::Ingest(weft_ingest::Error::Job(JobError::Conflict))
+        ) {
+            tracing::debug!(
+                target: "trove::management",
+                job_id = %command_id,
+                operation,
+                "skipping ineligible job during compaction pass"
+            );
+            return Ok(CompactionErrorAction::Skip);
+        }
+        Failure::record(error, operation);
+        Ok(CompactionErrorAction::Skip)
+    }
+
     pub(crate) async fn compact_subscriptions(&self) -> Result<()> {
-        let pending = runs::Entity::find()
+        if self.compact_subscriptions_pass().await? {
+            self.store.schedule_changed.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn compact_subscriptions_pass(&self) -> Result<bool> {
+        if self.is_epoch_stopped() {
+            return Ok(false);
+        }
+        let mut more_work = false;
+
+        // Pass 1: Crash recovery — resume interrupted `compacting`,
+        // `compacting_settled_full`, and `compacting_archived` jobs first.
+        match self.resume_interrupted_compactions().await? {
+            CompactionPassOutcome::Idle => {}
+            CompactionPassOutcome::MoreWork => more_work = true,
+            CompactionPassOutcome::DeferredCapacity => return Ok(false),
+        }
+        if self.is_epoch_stopped() {
+            return Ok(false);
+        }
+
+        // Compact finished completed subscription runs (`compact_pending = true`),
+        // indexing retained results before retiring ingest detail rows.
+        match self.compact_pending_completed_subscriptions().await? {
+            CompactionPassOutcome::Idle => {}
+            CompactionPassOutcome::MoreWork => more_work = true,
+            CompactionPassOutcome::DeferredCapacity => return Ok(false),
+        }
+        if self.is_epoch_stopped() {
+            return Ok(false);
+        }
+
+        // Pass 2: Immediate `accepted` deadlock recovery — drain `settled_full`
+        // oldest-first (`command_id ASC`) via `compact_unsuccessful`.
+        match self.drain_settled_full_unsuccessful().await? {
+            CompactionPassOutcome::Idle => {}
+            CompactionPassOutcome::MoreWork => more_work = true,
+            CompactionPassOutcome::DeferredCapacity => return Ok(false),
+        }
+        if self.is_epoch_stopped() {
+            return Ok(false);
+        }
+
+        // Pass 3: Bounded `archived_rows` eviction — evict oldest eligible
+        // `archived_unsuccessful` jobs down to `ARCHIVE_TARGET_ROWS` while keeping
+        // any command referenced by active runs, uncheckpointed retry proofs, or
+        // `retained_run_proofs`.
+        match self.evict_archived_unsuccessful().await? {
+            CompactionPassOutcome::Idle => {}
+            CompactionPassOutcome::MoreWork => more_work = true,
+            CompactionPassOutcome::DeferredCapacity => return Ok(false),
+        }
+        if self.is_epoch_stopped() {
+            return Ok(false);
+        }
+
+        Ok(more_work)
+    }
+
+    async fn resume_interrupted_compactions(&self) -> Result<CompactionPassOutcome> {
+        let jobs = self.ingest.jobs();
+        let mut more_work = false;
+
+        {
+            let mut after = String::new();
+            let mut completed_resumed = 0usize;
+            while completed_resumed < COMPACTION_BATCH_LIMIT as usize {
+                if self.is_epoch_stopped() {
+                    return Ok(CompactionPassOutcome::Idle);
+                }
+                let batch = jobs
+                    .list_jobs_by_details(
+                        "trove",
+                        JobDetailsState::Compacting,
+                        &after,
+                        COMPACTION_BATCH_LIMIT,
+                    )
+                    .await?;
+                if batch.is_empty() {
+                    break;
+                }
+                let batch_full = batch.len() == COMPACTION_BATCH_LIMIT as usize;
+                for key in batch {
+                    if self.is_epoch_stopped() {
+                        return Ok(CompactionPassOutcome::Idle);
+                    }
+                    after.clone_from(&key.command_id);
+                    match self.ingest.compact_completed(&key).await {
+                        Ok(_) => {
+                            completed_resumed += 1;
+                            self.remove_completed_execution(&key.command_id);
+                            if completed_resumed >= COMPACTION_BATCH_LIMIT as usize {
+                                break;
+                            }
+                        }
+                        Err(error) => match self.handle_compaction_error(
+                            &key.command_id,
+                            error.into(),
+                            "resume_compacting",
+                        )? {
+                            CompactionErrorAction::Skip => {}
+                            CompactionErrorAction::StopEpoch => {
+                                return Ok(CompactionPassOutcome::Idle);
+                            }
+                            CompactionErrorAction::DeferCapacity => {
+                                return Ok(CompactionPassOutcome::DeferredCapacity);
+                            }
+                        },
+                    }
+                }
+                if !batch_full {
+                    break;
+                }
+            }
+            if completed_resumed >= COMPACTION_BATCH_LIMIT as usize
+                && !jobs
+                    .list_jobs_by_details("trove", JobDetailsState::Compacting, &after, 1)
+                    .await?
+                    .is_empty()
+            {
+                more_work = true;
+            }
+        }
+
+        for details in [
+            JobDetailsState::CompactingSettledFull,
+            JobDetailsState::CompactingArchived,
+        ] {
+            let mut after = String::new();
+            let mut resumed = 0usize;
+            while resumed < COMPACTION_BATCH_LIMIT as usize {
+                if self.is_epoch_stopped() {
+                    return Ok(CompactionPassOutcome::Idle);
+                }
+                let batch = jobs
+                    .list_jobs_by_details("trove", details, &after, COMPACTION_BATCH_LIMIT)
+                    .await?;
+                if batch.is_empty() {
+                    break;
+                }
+                let batch_full = batch.len() == COMPACTION_BATCH_LIMIT as usize;
+                for key in batch {
+                    if self.is_epoch_stopped() {
+                        return Ok(CompactionPassOutcome::Idle);
+                    }
+                    after.clone_from(&key.command_id);
+                    match self.ingest.compact_unsuccessful(&key).await {
+                        Ok(_) => {
+                            resumed += 1;
+                            self.remove_completed_execution(&key.command_id);
+                            if resumed >= COMPACTION_BATCH_LIMIT as usize {
+                                break;
+                            }
+                        }
+                        Err(error) => match self.handle_compaction_error(
+                            &key.command_id,
+                            error.into(),
+                            "resume_compacting_unsuccessful",
+                        )? {
+                            CompactionErrorAction::Skip => {}
+                            CompactionErrorAction::StopEpoch => {
+                                return Ok(CompactionPassOutcome::Idle);
+                            }
+                            CompactionErrorAction::DeferCapacity => {
+                                return Ok(CompactionPassOutcome::DeferredCapacity);
+                            }
+                        },
+                    }
+                }
+                if !batch_full {
+                    break;
+                }
+            }
+            if resumed >= COMPACTION_BATCH_LIMIT as usize
+                && !jobs
+                    .list_jobs_by_details("trove", details, &after, 1)
+                    .await?
+                    .is_empty()
+            {
+                more_work = true;
+            }
+        }
+        Ok(if more_work {
+            CompactionPassOutcome::MoreWork
+        } else {
+            CompactionPassOutcome::Idle
+        })
+    }
+
+    async fn compact_pending_completed_subscriptions(&self) -> Result<CompactionPassOutcome> {
+        let mut after = String::new();
+        let mut compacted = 0usize;
+        while compacted < COMPACTION_BATCH_LIMIT as usize {
+            if self.is_epoch_stopped() {
+                return Ok(CompactionPassOutcome::Idle);
+            }
+            let pending = runs::Entity::find()
+                .select_only()
+                .column(runs::Column::CommandId)
+                .filter(runs::Column::CompactPending.eq(true))
+                .filter(runs::Column::FinishedAtMs.is_not_null())
+                .filter(runs::Column::CommandId.gt(&after))
+                .order_by_asc(runs::Column::CommandId)
+                .limit(u64::from(COMPACTION_BATCH_LIMIT))
+                .into_tuple::<String>()
+                .all(&self.store.connection)
+                .await?;
+            if pending.is_empty() {
+                return Ok(CompactionPassOutcome::Idle);
+            }
+            let batch_full = pending.len() == COMPACTION_BATCH_LIMIT as usize;
+            for id in pending {
+                if self.is_epoch_stopped() {
+                    return Ok(CompactionPassOutcome::Idle);
+                }
+                after.clone_from(&id);
+                #[cfg(test)]
+                let outcome = if let Some(error) = self.take_compaction_test_error(&id) {
+                    Err(error)
+                } else {
+                    self.compact_job_with_results(&store::job_key(&id)?).await
+                };
+                #[cfg(not(test))]
+                let outcome = self.compact_job_with_results(&store::job_key(&id)?).await;
+                if let Err(error) = outcome {
+                    match self.handle_compaction_error(&id, error, "compact_subscription")? {
+                        CompactionErrorAction::Skip => continue,
+                        CompactionErrorAction::StopEpoch => {
+                            return Ok(CompactionPassOutcome::Idle);
+                        }
+                        CompactionErrorAction::DeferCapacity => {
+                            return Ok(CompactionPassOutcome::DeferredCapacity);
+                        }
+                    }
+                }
+                let tx = self.store.begin().await?;
+                let result = async {
+                    ManagementStore::lock(&tx).await?;
+                    runs::Entity::update_many()
+                        .col_expr(runs::Column::CompactPending, Expr::val(false))
+                        .filter(runs::Column::CommandId.eq(&id))
+                        .exec(&tx)
+                        .await?;
+                    Ok(())
+                }
+                .await;
+                store::finish(tx, result).await?;
+                compacted += 1;
+                self.remove_completed_execution(&id);
+                if compacted >= COMPACTION_BATCH_LIMIT as usize {
+                    break;
+                }
+            }
+            if !batch_full {
+                return Ok(CompactionPassOutcome::Idle);
+            }
+        }
+        let has_more = !runs::Entity::find()
             .select_only()
             .column(runs::Column::CommandId)
             .filter(runs::Column::CompactPending.eq(true))
             .filter(runs::Column::FinishedAtMs.is_not_null())
+            .filter(runs::Column::CommandId.gt(&after))
             .order_by_asc(runs::Column::CommandId)
-            .limit(u64::from(store::MAX_PAGE))
+            .limit(1)
             .into_tuple::<String>()
             .all(&self.store.connection)
-            .await?;
-        for id in pending {
-            if let Err(error) = self.compact_job_with_results(&store::job_key(&id)?).await {
-                if error.is_fenced() {
-                    return Err(Error::Fenced);
+            .await?
+            .is_empty();
+        Ok(if has_more {
+            CompactionPassOutcome::MoreWork
+        } else {
+            CompactionPassOutcome::Idle
+        })
+    }
+
+    async fn drain_settled_full_unsuccessful(&self) -> Result<CompactionPassOutcome> {
+        let jobs = self.ingest.jobs();
+        let budget = self.store.job_budget();
+        let max_jobs = budget.max_jobs() as usize;
+        let headroom_target = max_jobs.saturating_sub(MIN_ADMISSION_HEADROOM);
+        let mut after = String::new();
+        let mut total_compacted = 0usize;
+
+        loop {
+            if self.is_epoch_stopped() {
+                return Ok(CompactionPassOutcome::Idle);
+            }
+            let batch = jobs
+                .list_jobs_by_details(
+                    "trove",
+                    JobDetailsState::SettledFull,
+                    &after,
+                    COMPACTION_BATCH_LIMIT,
+                )
+                .await?;
+            if batch.is_empty() {
+                if total_compacted > 0 {
+                    let usage = jobs.quota_usage(budget).await?;
+                    tracing::info!(
+                        target: "trove::management",
+                        compacted = total_compacted,
+                        accepted = usage.accepted,
+                        max_jobs = usage.max_jobs,
+                        "drained settled unsuccessful jobs"
+                    );
                 }
-                // A failed index transaction leaves compact_pending set. Retain
-                // its fault across retries, even when shutdown raced the write.
-                use weft_ingest::jobs::JobError;
-                if matches!(
-                    &error,
-                    Error::Database(_)
-                        | Error::Cleanup { .. }
-                        | Error::Store(_)
-                        | Error::Job(JobError::Database(_) | JobError::Cleanup { .. })
-                        | Error::Ingest(
-                            weft_ingest::Error::Storage(_)
-                                | weft_ingest::Error::Job(
-                                    JobError::Database(_) | JobError::Cleanup { .. }
-                                )
-                        )
-                ) {
-                    self.retain_fault(error, "compact_subscription");
-                } else if !self.is_epoch_stopped() {
-                    Failure::record(error, "compact_subscription");
-                }
+                return Ok(CompactionPassOutcome::Idle);
+            }
+            let batch_full = batch.len() == COMPACTION_BATCH_LIMIT as usize;
+            let mut stopped_early = false;
+            for key in batch {
                 if self.is_epoch_stopped() {
-                    return Ok(());
+                    return Ok(CompactionPassOutcome::Idle);
                 }
-                continue;
+                after.clone_from(&key.command_id);
+                #[cfg(test)]
+                let outcome = if let Some(error) = self.take_compaction_test_error(&key.command_id)
+                {
+                    Err(error)
+                } else {
+                    self.ingest
+                        .compact_unsuccessful(&key)
+                        .await
+                        .map(|_| ())
+                        .map_err(Error::from)
+                };
+                #[cfg(not(test))]
+                let outcome = self
+                    .ingest
+                    .compact_unsuccessful(&key)
+                    .await
+                    .map(|_| ())
+                    .map_err(Error::from);
+                match outcome {
+                    Ok(()) => {
+                        total_compacted += 1;
+                        self.remove_completed_execution(&key.command_id);
+                        if total_compacted >= COMPACTION_BATCH_LIMIT as usize {
+                            let usage = jobs.quota_usage(budget).await?;
+                            if usage.accepted < max_jobs && usage.accepted < headroom_target {
+                                stopped_early = true;
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => match self.handle_compaction_error(
+                        &key.command_id,
+                        error,
+                        "compact_settled_unsuccessful",
+                    )? {
+                        CompactionErrorAction::Skip => {}
+                        CompactionErrorAction::StopEpoch => {
+                            return Ok(CompactionPassOutcome::Idle);
+                        }
+                        CompactionErrorAction::DeferCapacity => {
+                            return Ok(CompactionPassOutcome::DeferredCapacity);
+                        }
+                    },
+                }
             }
-            let tx = self.store.begin().await?;
-            let result = async {
-                ManagementStore::lock(&tx).await?;
-                runs::Entity::update_many()
-                    .col_expr(runs::Column::CompactPending, Expr::val(false))
-                    .filter(runs::Column::CommandId.eq(&id))
-                    .exec(&tx)
-                    .await?;
-                Ok(())
+            if stopped_early {
+                let usage = jobs.quota_usage(budget).await?;
+                let more_remaining = !jobs
+                    .list_jobs_by_details("trove", JobDetailsState::SettledFull, &after, 1)
+                    .await?
+                    .is_empty();
+                tracing::info!(
+                    target: "trove::management",
+                    compacted = total_compacted,
+                    accepted = usage.accepted,
+                    max_jobs = usage.max_jobs,
+                    more_remaining,
+                    "drained settled unsuccessful job batch"
+                );
+                return Ok(if more_remaining {
+                    CompactionPassOutcome::MoreWork
+                } else {
+                    CompactionPassOutcome::Idle
+                });
             }
-            .await;
-            store::finish(tx, result).await?;
-            self.admission
-                .lock()
-                .expect("management admission")
-                .executions
-                .remove(&id);
+            if !batch_full {
+                if total_compacted > 0 {
+                    let usage = jobs.quota_usage(budget).await?;
+                    tracing::info!(
+                        target: "trove::management",
+                        compacted = total_compacted,
+                        accepted = usage.accepted,
+                        max_jobs = usage.max_jobs,
+                        "drained settled unsuccessful jobs"
+                    );
+                }
+                return Ok(CompactionPassOutcome::Idle);
+            }
+            // If we have not yet compacted a full bounded batch (for example because
+            // ineligible `settled_full` jobs returned `Conflict`) OR admission headroom
+            // is still below `MIN_ADMISSION_HEADROOM`, advance past `after` immediately.
         }
-        Ok(())
+    }
+
+    async fn evict_archived_unsuccessful(&self) -> Result<CompactionPassOutcome> {
+        let jobs = self.ingest.jobs();
+        let budget = self.store.job_budget();
+        let mut current_archived = jobs.quota_usage(budget).await?.archived_rows;
+        if current_archived <= ARCHIVE_TARGET_ROWS {
+            return Ok(CompactionPassOutcome::Idle);
+        }
+        let mut after = String::new();
+        let mut compacted = 0usize;
+
+        while current_archived > ARCHIVE_TARGET_ROWS && compacted < COMPACTION_BATCH_LIMIT as usize
+        {
+            if self.is_epoch_stopped() {
+                return Ok(CompactionPassOutcome::Idle);
+            }
+            // Enumerate the candidate page FIRST, then validate protection for those
+            // candidates against one read-consistent `runtime` + `ext` snapshot under
+            // `subscription_gate`, and release the gate BEFORE awaiting ingest compaction.
+            let batch = jobs
+                .list_jobs_by_details(
+                    "trove",
+                    JobDetailsState::ArchivedUnsuccessful,
+                    &after,
+                    COMPACTION_BATCH_LIMIT,
+                )
+                .await?;
+            if batch.is_empty() {
+                break;
+            }
+            let batch_full = batch.len() == COMPACTION_BATCH_LIMIT as usize;
+            let candidate_ids: BTreeSet<String> =
+                batch.iter().map(|key| key.command_id.clone()).collect();
+            let protected = {
+                let _gate = self.store.subscription_gate.lock().await;
+                self.store
+                    .protected_archived_run_commands_for(&candidate_ids)
+                    .await?
+            };
+            for key in batch {
+                if self.is_epoch_stopped() {
+                    return Ok(CompactionPassOutcome::Idle);
+                }
+                after.clone_from(&key.command_id);
+                if protected.contains(&key.command_id) {
+                    continue;
+                }
+                match self.ingest.compact_unsuccessful(&key).await {
+                    Ok(_) => {
+                        compacted += 1;
+                        self.remove_completed_execution(&key.command_id);
+                        current_archived = jobs.quota_usage(budget).await?.archived_rows;
+                        if current_archived <= ARCHIVE_TARGET_ROWS
+                            || compacted >= COMPACTION_BATCH_LIMIT as usize
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) => match self.handle_compaction_error(
+                        &key.command_id,
+                        error.into(),
+                        "evict_archived_unsuccessful",
+                    )? {
+                        CompactionErrorAction::Skip => {}
+                        CompactionErrorAction::StopEpoch => {
+                            return Ok(CompactionPassOutcome::Idle);
+                        }
+                        CompactionErrorAction::DeferCapacity => {
+                            return Ok(CompactionPassOutcome::DeferredCapacity);
+                        }
+                    },
+                }
+            }
+            if !batch_full {
+                break;
+            }
+        }
+
+        let more_remaining = current_archived > ARCHIVE_TARGET_ROWS
+            && compacted > 0
+            && !jobs
+                .list_jobs_by_details("trove", JobDetailsState::ArchivedUnsuccessful, &after, 1)
+                .await?
+                .is_empty();
+        if compacted > 0 {
+            tracing::info!(
+                target: "trove::management",
+                compacted,
+                archived_rows = current_archived,
+                target_rows = ARCHIVE_TARGET_ROWS,
+                more_remaining,
+                "evicted archived unsuccessful jobs"
+            );
+        }
+        Ok(if more_remaining {
+            CompactionPassOutcome::MoreWork
+        } else {
+            CompactionPassOutcome::Idle
+        })
     }
 
     pub(super) fn supports_pair(&self, plugin: &RegisteredPlugin) -> bool {
