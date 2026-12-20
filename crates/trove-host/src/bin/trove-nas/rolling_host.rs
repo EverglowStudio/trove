@@ -562,11 +562,11 @@ impl RollingController {
 
         let logs = layout.root.join("logs");
         let filter = config.log_filter.clone();
-        let lock_name = format!("host-{}.lock", options.slot);
-        let file_prefix = format!("host-{}", options.slot);
+        let file_prefix = ManagementStore::rolling_log_prefix(&options.slot)?;
+        let lock_name = format!("{file_prefix}.lock");
         let logging = Arc::new(
             tokio::task::spawn_blocking(move || {
-                Logging::open_named(logs, &filter, &lock_name, &file_prefix)
+                Logging::open_named(logs, &filter, &lock_name, file_prefix)
             })
             .await??,
         );
@@ -757,6 +757,7 @@ impl RollingController {
             Some(scratch_location),
             trove_management::scratch::resolve_db_volume_shared_path(),
         );
+        store.bind_rolling_logs(&options.slot)?;
         let promotion_policy = config.promotion_policy()?;
 
         let standby_management = Management::new_standby(

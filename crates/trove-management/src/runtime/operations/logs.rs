@@ -52,8 +52,13 @@ struct Segment {
     size: u64,
 }
 
-fn identity(meta: &Metadata) -> String {
+fn identity(meta: &Metadata, rolling_prefix: Option<&str>) -> String {
     let mut hash = blake3::Hasher::new();
+    // A rotation keeps the same slot. Never accept a cursor from another
+    // slot even if the filesystem reuses an inode. Keep ordinary IDs intact.
+    if let Some(prefix) = rolling_prefix {
+        hash.update(prefix.as_bytes());
+    }
     hash.update(&meta.dev().to_le_bytes());
     hash.update(&meta.ino().to_le_bytes());
     if let Ok(birth) = meta.created()
@@ -64,7 +69,7 @@ fn identity(meta: &Metadata) -> String {
     hash.finalize().to_hex()[..32].to_owned()
 }
 
-fn open(path: &Path) -> Result<Option<Segment>> {
+fn open(path: &Path, rolling_prefix: Option<&str>) -> Result<Option<Segment>> {
     // The writer owns these fixed names. Refuse links and never block on a FIFO.
     let file = match OpenOptions::new()
         .read(true)
@@ -80,24 +85,31 @@ fn open(path: &Path) -> Result<Option<Segment>> {
     }
     Ok(Some(Segment {
         file,
-        id: identity(&meta),
+        id: identity(&meta, rolling_prefix),
         size: meta.len(),
     }))
 }
 
-fn retained(dir: &Path) -> Result<Vec<Segment>> {
-    let paths: Vec<_> = std::iter::once(dir.join(ACTIVE_FILE))
-        .chain((1..=HISTORY_FILES).map(|index| dir.join(format!("host.{index}.jsonl"))))
+fn retained(dir: &Path, rolling_prefix: Option<&'static str>) -> Result<Vec<Segment>> {
+    let active = match rolling_prefix {
+        Some(prefix) => dir.join(format!("{prefix}.jsonl")),
+        None => dir.join(ACTIVE_FILE),
+    };
+    let paths: Vec<_> = std::iter::once(active.clone())
+        .chain((1..=HISTORY_FILES).map(|index| active.with_extension(format!("{index}.jsonl"))))
         .collect();
     // A writer renames oldest-first. Recheck each opened identity in reverse
     // order, including missing names, so a valid gap and a concurrent rotation
     // both preserve the exact order of the retained records.
     for _ in 0..4 {
-        let segments: Vec<_> = paths.iter().map(|path| open(path)).collect::<Result<_>>()?;
+        let segments: Vec<_> = paths
+            .iter()
+            .map(|path| open(path, rolling_prefix))
+            .collect::<Result<_>>()?;
         if segments.iter().any(Option::is_some) {
             let mut stable = true;
             for (path, segment) in paths.iter().zip(&segments).rev() {
-                let observed = open(path)?;
+                let observed = open(path, rolling_prefix)?;
                 if observed.as_ref().map(|s| &s.id) != segment.as_ref().map(|s| &s.id) {
                     stable = false;
                     break;
@@ -131,8 +143,8 @@ fn seek_cursor(segment: &mut Segment, offset: u64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn tail_start(dir: &Path, after: Option<Cursor>) -> Result<Cursor> {
-    let mut segments = retained(dir)?;
+pub(super) fn tail_start(index: &LogIndex, dir: &Path, after: Option<Cursor>) -> Result<Cursor> {
+    let mut segments = index.retained(dir)?;
     if let Some(cursor) = after {
         let file = segments
             .iter_mut()

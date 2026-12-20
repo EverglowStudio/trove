@@ -105,11 +105,11 @@ fn page_limit(limit: u32) -> Result<u32> {
 }
 
 impl Management {
-    fn log_directory(&self) -> Result<PathBuf> {
+    fn log_reader(&self) -> Result<(PathBuf, LogIndex)> {
         self.store
             .operations
             .as_ref()
-            .map(|p| p.logs.clone())
+            .map(|p| (p.logs.clone(), self.log_index.for_host(p)))
             .ok_or(Error::NotFound)
     }
 
@@ -122,9 +122,8 @@ impl Management {
         let after = logs::Cursor::parse(&request.after)?;
         let filter = request.filter.into_option().unwrap_or_default();
         record::validate(&filter)?;
-        let dir = self.log_directory()?;
+        let (dir, index) = self.log_reader()?;
         let filter_provider = filter.provider_id.is_some();
-        let index = self.log_index.clone();
         if request.tail {
             if let Some(provider_id) = filter.provider_id.as_deref()
                 && !provider_is_known(&self.store, &self.plugins, provider_id).await?
@@ -195,14 +194,14 @@ impl Management {
         let after = logs::Cursor::parse(&request.after)?;
         let filter = request.filter.into_option().unwrap_or_default();
         record::validate(&filter)?;
-        let dir = self.log_directory()?;
-        let (dir, position) = tokio::task::spawn_blocking(move || {
-            logs::tail_start(&dir, after).map(|position| (dir, position))
+        let (dir, index) = self.log_reader()?;
+        let (dir, index, position) = tokio::task::spawn_blocking(move || {
+            logs::tail_start(&index, &dir, after).map(|position| (dir, index, position))
         })
         .await??;
         let stop = self.stop.child_token();
         let tail = Tail {
-            index: self.log_index.clone(),
+            index,
             dir,
             filter,
             position,

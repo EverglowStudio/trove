@@ -40,7 +40,10 @@ impl JobIdentity {
 type Segments = HashMap<String, Arc<Mutex<Prefix>>>;
 
 #[derive(Clone, Default)]
-pub(crate) struct LogIndex(Arc<Mutex<Segments>>);
+pub(crate) struct LogIndex {
+    segments: Arc<Mutex<Segments>>,
+    rolling_prefix: Option<&'static str>,
+}
 
 struct Prefix {
     // Keep the inode alive even on filesystems without a creation timestamp.
@@ -101,9 +104,16 @@ fn job_record(line: &[u8]) -> Result<Option<(JobIdentity, i64)>> {
 }
 
 impl LogIndex {
+    pub(in crate::runtime::operations) fn for_host(&self, paths: &crate::store::HostPaths) -> Self {
+        Self {
+            segments: self.segments.clone(),
+            rolling_prefix: paths.rolling_log_prefix,
+        }
+    }
+
     pub(super) fn retained(&self, dir: &Path) -> Result<Vec<Segment>> {
-        let segments = retained(dir)?;
-        self.0
+        let segments = retained(dir, self.rolling_prefix)?;
+        self.segments
             .lock()
             .expect("log index")
             .retain(|id, _| segments.iter().any(|s| s.id == *id));
@@ -111,7 +121,7 @@ impl LogIndex {
     }
 
     fn prefix(&self, segment: &Segment) -> Result<Arc<Mutex<Prefix>>> {
-        let mut cache = self.0.lock().expect("log index");
+        let mut cache = self.segments.lock().expect("log index");
         if let Some(existing) = cache.get(&segment.id) {
             return Ok(existing.clone());
         }

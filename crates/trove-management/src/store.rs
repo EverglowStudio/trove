@@ -53,6 +53,7 @@ pub(crate) struct CredentialSnapshot {
 #[derive(Clone)]
 pub(crate) struct HostPaths {
     pub(crate) logs: std::path::PathBuf,
+    pub(crate) rolling_log_prefix: Option<&'static str>,
     pub(crate) cas: std::path::PathBuf,
     pub(crate) scratch: Option<crate::scratch::ScratchLocation>,
     pub(crate) database_volume_shared_path: Option<std::path::PathBuf>,
@@ -481,10 +482,32 @@ impl ManagementStore {
     ) {
         self.operations = Some(HostPaths {
             logs,
+            rolling_log_prefix: None,
             cas,
             scratch,
             database_volume_shared_path,
         });
+    }
+
+    /// Fixed names shared by the rolling writer and its management reader.
+    pub fn rolling_log_prefix(slot: &str) -> Result<&'static str> {
+        match slot {
+            "blue" => Ok("host-blue"),
+            "green" => Ok("host-green"),
+            "primary" => Ok("host-primary"),
+            _ => Err(Error::Invalid("invalid rolling log slot")),
+        }
+    }
+
+    /// Bind the host's own slot before cloning the store into Management.
+    pub fn bind_rolling_logs(&mut self, slot: &str) -> Result<()> {
+        let prefix = Self::rolling_log_prefix(slot)?;
+        let paths = self
+            .operations
+            .as_mut()
+            .ok_or(Error::Invalid("host operations not configured"))?;
+        paths.rolling_log_prefix = Some(prefix);
+        Ok(())
     }
 
     pub fn job_budget(&self) -> JobBudget {
