@@ -47,25 +47,18 @@ impl Catalog<'_> {
         };
         let external_id = member_identity.external_id()?;
         let key = external_id.key()?;
-        let existing = self
-            .lookup(
-                Some(ARTIFACT_TYPE.into()),
-                external_id.clone(),
-                String::new(),
-                2,
-            )
-            .await?;
-        let existing = match existing.entries.as_slice() {
-            [] => None,
-            [entry] if entry.item.kind == ItemContentKind::Metadata => {
-                Some(self.library.get(entry.item.id.clone()).await?)
-            }
-            _ => {
-                return Err(ConnectError::failed_precondition(
-                    "ambiguous publication member",
-                ));
-            }
+        let existing = self.publication_artifact(&external_id).await?;
+        let existing_entries = if let Some(artifact) = &existing {
+            self.publication_bindings(&artifact.summary.id).await?
+        } else {
+            Vec::new()
         };
+        let variant_key = variant_key_override
+            .or(media_input.variant_key.as_deref())
+            .unwrap_or(facts::DEFAULT_VARIANT_KEY);
+        if quality::skip_replay(media_input, variant_key, &existing_entries, file)? {
+            return Ok(());
+        }
         let effective_provider =
             if public.work.site_provider.is_some() || publication.view_source(provider).is_some() {
                 source_provider.to_owned()
@@ -225,9 +218,6 @@ impl Catalog<'_> {
             )
             .await?;
         }
-        let variant_key = variant_key_override
-            .or(media_input.variant_key.as_deref())
-            .unwrap_or(facts::DEFAULT_VARIANT_KEY);
         let binding = Facts {
             times: import_times(
                 &source,
@@ -245,6 +235,7 @@ impl Catalog<'_> {
         self.bind_publication_member(
             artifact,
             file,
+            &existing_entries,
             BindingPublication {
                 name: &media_input.name,
                 member_external_id: &external_id,
@@ -680,7 +671,59 @@ impl Catalog<'_> {
         Ok(())
     }
 
-    async fn ensure_file_claimed(
+    pub(super) async fn publication_artifact(
+        &self,
+        external_id: &ExternalId,
+    ) -> Result<Option<Item>, ConnectError> {
+        let existing = self
+            .lookup(
+                Some(ARTIFACT_TYPE.into()),
+                external_id.clone(),
+                String::new(),
+                2,
+            )
+            .await?;
+        Ok(match existing.entries.as_slice() {
+            [] => None,
+            [entry] if entry.item.kind == ItemContentKind::Metadata => {
+                Some(self.library.get(entry.item.id.clone()).await?)
+            }
+            _ => {
+                return Err(ConnectError::failed_precondition(
+                    "ambiguous publication member",
+                ));
+            }
+        })
+    }
+
+    pub(super) async fn publication_bindings(
+        &self,
+        parent: &str,
+    ) -> Result<Vec<crate::library::ItemEntry>, ConnectError> {
+        let page = self
+            .library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: parent.to_owned(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                128,
+            )
+            .await?;
+        if page.has_more {
+            return Err(ConnectError::resource_exhausted(
+                "artifact representation budget exceeded",
+            ));
+        }
+        Ok(page.entries)
+    }
+
+    pub(super) async fn ensure_file_claimed(
         &self,
         target_file: &Item,
         expected_file_ext: &ExternalId,
@@ -755,6 +798,7 @@ impl Catalog<'_> {
         &self,
         artifact: ItemRef,
         file: &Item,
+        existing_entries: &[crate::library::ItemEntry],
         publication: BindingPublication<'_>,
         plan: &mut PublicationPlan,
     ) -> Result<(), ConnectError> {
@@ -771,32 +815,6 @@ impl Catalog<'_> {
         } = publication;
         let expected_file_ext = identity::file_external_id(member_external_id, variant_key)?;
         let expected_file_key = expected_file_ext.key()?;
-
-        let existing_entries = if let ItemRef::Id(parent) = &artifact {
-            let page = self
-                .library
-                .query(
-                    ItemQuery {
-                        scope: ItemQueryScope::Children {
-                            parent: parent.clone(),
-                            relation: ARTIFACT_FILE_RELATION.into(),
-                        },
-                        predicate: Default::default(),
-                        order: Vec::new(),
-                    },
-                    String::new(),
-                    128,
-                )
-                .await?;
-            if page.has_more {
-                return Err(ConnectError::resource_exhausted(
-                    "artifact representation budget exceeded",
-                ));
-            }
-            page.entries
-        } else {
-            Vec::new()
-        };
 
         let mut matching: Vec<_> = existing_entries
             .iter()
@@ -824,7 +842,7 @@ impl Catalog<'_> {
                 .any(|entry| entry.edge.as_ref().is_some_and(edge_is_preferred));
             let is_preferred = explicit_preferred.unwrap_or(!any_preferred);
             if is_preferred {
-                clear_other_preferred(&existing_entries, None, &BTreeSet::new(), mutations);
+                clear_other_preferred(existing_entries, None, &BTreeSet::new(), mutations);
             }
             assertion
                 .properties
@@ -938,7 +956,7 @@ impl Catalog<'_> {
         });
         if is_preferred {
             clear_other_preferred(
-                &existing_entries,
+                existing_entries,
                 Some(edge.id.as_str()),
                 &unlinked_edges,
                 mutations,

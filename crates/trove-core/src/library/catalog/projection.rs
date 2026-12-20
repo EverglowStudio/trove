@@ -3,6 +3,12 @@ mod batches;
 mod members;
 mod patch;
 mod promote;
+mod quality;
+
+pub use quality::{
+    QUALITY_DIRECT, QUALITY_KEY, QUALITY_REVISION_KEY, QUALITY_VERIFIED, RESIZED_VARIANT,
+    SOURCE_VARIANT,
+};
 
 pub use super::facts::{
     LOCKED_FIELDS_PROPERTY, MAX_EXT_BYTES, MAX_SUMMARY_BYTES, SUMMARY_PROPERTY,

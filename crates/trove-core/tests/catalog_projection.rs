@@ -6,6 +6,8 @@ mod browser_site;
 mod budget;
 #[path = "catalog_projection/hardening.rs"]
 mod hardening;
+#[path = "catalog_projection/quality.rs"]
+mod quality;
 #[path = "catalog_projection/retry.rs"]
 mod retry;
 
