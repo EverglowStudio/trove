@@ -2058,6 +2058,100 @@ mod tests {
         ExecutedEntry::plain(entry, false)
     }
 
+    // Isolate the cost after hydration. The full allocator is independent of
+    // the streaming sort, spill files and slot overrides under test.
+    #[test]
+    #[ignore = "offline same-day sibling naming and paging measurement"]
+    fn same_day_materialization_scale() {
+        use std::time::Instant;
+        for total in [10_000usize, 41_651] {
+            let mut source = Vec::with_capacity(total);
+            source.push(dir_entry("other", "other", 1_782_835_200_000_000_000));
+            for index in 1..total {
+                let uuid = |kind: u8| format!("00000000-0000-4000-800{kind}-{index:012}");
+                let name = match index {
+                    1 | 2 => "fixture. shared.mp4".to_owned(),
+                    n if n == total - 2 => "fixture. shared (2).mp4".to_owned(),
+                    n if n == total - 1 => "fixture. shared.mp4".to_owned(),
+                    _ => format!("fixture. video-{index:05}.mp4"),
+                };
+                let mut item = file_entry(&uuid(4), &name, 0);
+                item.entry.identity = EntryIdentity::Representation {
+                    work: uuid(1),
+                    artifact: uuid(2),
+                    binding: uuid(3),
+                    file: uuid(4),
+                    alias: None,
+                };
+                item.entry.mtime_ns = None;
+                if let ViewTarget::File { item } = &mut item.entry.target {
+                    item.file = Some(ItemFile {
+                        hash: format!("{index:064x}"),
+                        size: 1024,
+                        media_type: "video/mp4".into(),
+                    });
+                }
+                item.collision_key = Some(
+                    DateCollisionKey::for_representation(
+                        &item.entry,
+                        Some(1_782_835_200_000 + (total - index) as i64),
+                        uuid(2),
+                        None,
+                    )
+                    .unwrap(),
+                );
+                source.push(item);
+            }
+            let mut expected = source.clone();
+            date_names::assign_materialized(&mut expected).unwrap();
+            let expected: Vec<_> = expected.into_iter().map(|item| item.entry).collect();
+            assert_eq!(expected[1].name, "fixture. shared (4).mp4");
+            assert_eq!(expected[2].name, "fixture. shared (3).mp4");
+            let mut pages = source.into_iter();
+            let start = Instant::now();
+            let mut builder =
+                DirectoryMaterializer::new(NamingMode::DateNames, MaterializeBudget::default());
+            for _ in (0..total).step_by(128) {
+                builder
+                    .push_page(pages.by_ref().take(128).collect())
+                    .unwrap();
+            }
+            let buffered = start.elapsed();
+            let directory = builder.finish(test_generation()).unwrap();
+            let finished = start.elapsed();
+            let first = directory.read_page(0, 128).unwrap();
+            let first_elapsed = start.elapsed();
+            assert_eq!(first, expected[..128]);
+            let warm = Instant::now();
+            let replay = directory.read_page(0, 128).unwrap();
+            let replay_elapsed = warm.elapsed();
+            assert_eq!(replay, first);
+            let rest = Instant::now();
+            for offset in (128..total).step_by(128) {
+                assert_eq!(
+                    directory.read_page(offset, 128).unwrap(),
+                    expected[offset..(offset + 128).min(total)]
+                );
+            }
+            let continued = rest.elapsed();
+            assert_eq!(directory.len(), total);
+            assert!(directory.stats().peak_buffer_bytes <= DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES);
+            for index in [1, 2, 128, total - 2, total - 1] {
+                let item = &expected[index];
+                assert_eq!(
+                    directory.lookup_name(&item.name).unwrap().as_ref(),
+                    Some(item)
+                );
+            }
+            eprintln!(
+                "date-type hydrated={total} pages={} buffer={buffered:?} finish={:?} first128={first_elapsed:?} replay128={replay_elapsed:?} rest={continued:?} stats={:?}",
+                total.div_ceil(128),
+                finished - buffered,
+                directory.stats()
+            );
+        }
+    }
+
     #[test]
     fn streaming_spill_date_names_late_page_literal_and_earlier_sort_key_exact_parity() {
         // Page 1: two `a.jpg` entries with middle/late sort keys, a directory
