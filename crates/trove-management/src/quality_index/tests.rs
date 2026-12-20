@@ -197,3 +197,84 @@ async fn original_is_not_proof_and_reconciliation_is_bound_to_the_exact_page_and
         assert_eq!(f.scan(&proof).await.satisfied, 1);
     }
 }
+
+#[tokio::test]
+async fn legacy_receipt_proves_only_the_projected_file_and_archive_wins_across_versions() {
+    use weft_ingest::jobs::{JobStore, SourceTarget, SubmitJob, publish_job_target};
+
+    let f = Fixture::new().await;
+    let empty = Evidence::default();
+    let jobs = JobStore::new(&f.platform);
+    let file = f.file(b"legacy direct").await;
+    let request = SubmitJob {
+        key: store::job_key(&uuid::Uuid::now_v7().to_string()).unwrap(),
+        publication_scope: "single-page".into(),
+        target_node: f.platform.identity().await.unwrap(),
+        plugin_id: PROVIDER.into(),
+        artifact: "v1".into(),
+        space: f.library.space(),
+        parent_item_id: None,
+        source: WORK.into(),
+        incremental: None,
+        expected_root: None,
+        name: "page.jpg".into(),
+        max_file_bytes: 1024,
+    };
+    jobs.submit(request.clone()).await.unwrap();
+    let claim = jobs
+        .claim(&request.key, &request.target_node, "fixture", 60_000)
+        .await
+        .unwrap();
+    let envelope = page(7);
+    let key = jobs
+        .record_root(
+            &claim,
+            SourceTarget {
+                id: "selected-page".into(),
+                name: request.name.clone(),
+                version: "v1".into(),
+                size: Some(file.size),
+                directory: false,
+                public_metadata: serde_json::to_vec(&envelope).unwrap(),
+            },
+        )
+        .await
+        .unwrap()
+        .key;
+    let stage = format!("{}.part", uuid::Uuid::now_v7());
+    jobs.pin_publication(&claim, &key).await.unwrap();
+    jobs.start_staging(&claim, &key, &stage).await.unwrap();
+    jobs.progress(&claim, &key, &stage, file.size)
+        .await
+        .unwrap();
+    jobs.prepare(&claim, &key, Some(file.clone()))
+        .await
+        .unwrap();
+    jobs.sealed(&claim, &key, &file.hash, file.size)
+        .await
+        .unwrap();
+    let receipt = publish_job_target(&f.platform, &claim, &key).await.unwrap();
+    jobs.complete(&claim).await.unwrap();
+    f.project(&receipt.object.item_id, &envelope).await;
+    jobs.mark_projected(&request.key, &key).await.unwrap();
+    f.publish(b"legacy direct", page(8)).await;
+    let page = f.scan(&empty).await;
+    assert_eq!(page.unknown, 1);
+    let [candidate] = page.candidates.as_slice() else {
+        panic!("{page:?}")
+    };
+    assert_eq!(candidate.file_id, receipt.object.item_id);
+    assert_eq!(candidate.revision, None);
+    assert_eq!(candidate.member_key, "book-18:page:7");
+    assert!(f.current(candidate, &empty).await);
+
+    let mut archive = envelope;
+    archive["media"]["variant_key"] = "alternate".into();
+    archive["media"]["is_preferred"] = false.into();
+    f.publish(b"local archive", archive).await;
+    let proof = [row(7, b"local archive", "archive")].into_iter().collect();
+    let page = f.scan(&proof).await;
+    assert_eq!(page.satisfied, 1);
+    assert!(page.candidates.is_empty());
+    assert!(!f.current(candidate, &proof).await);
+}
