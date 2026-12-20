@@ -1012,54 +1012,7 @@ impl<R: QueryRead> ViewRead for R {
         owners: Vec<PropertyOwner>,
         generation: &ViewGeneration,
     ) -> Result<Vec<PropertyRow>, ConnectError> {
-        if owners.len() > 128 {
-            return Err(plan::invalid("hydration owner budget exceeded"));
-        }
-        let expected = ItemReadVersion {
-            epoch: generation.epoch.clone(),
-            change_head: generation.change_head,
-        };
-        let page = self
-            .properties_raw(ReadItemProperties {
-                space: self.space(),
-                request: ItemPropertyReadRequest {
-                    owners: owners
-                        .into_iter()
-                        .map(|owner| match owner {
-                            PropertyOwner::Item { id } => ItemPropertyOwner::Item { id },
-                            PropertyOwner::Edge { id } => ItemPropertyOwner::Edge { id },
-                        })
-                        .collect(),
-                    paths: HYDRATION_PATHS
-                        .iter()
-                        .map(|path| vec![(*path).into()])
-                        .collect(),
-                    expected: expected.clone(),
-                },
-            })
-            .await?;
-        if page.version != expected {
-            return Err(plan::stale());
-        }
-        page.entries
-            .into_iter()
-            .map(|entry| {
-                let owner = match entry.owner {
-                    ItemPropertyOwner::Item { id } => PropertyOwner::Item { id },
-                    ItemPropertyOwner::Edge { id } => PropertyOwner::Edge { id },
-                };
-                let mut properties = ItemProperties::new();
-                for value in entry.values {
-                    if value.path.len() != 1 || !HYDRATION_PATHS.contains(&value.path[0].as_str()) {
-                        return Err(plan::invalid("unexpected hydration path"));
-                    }
-                    if let Some(value_data) = value.value {
-                        properties.insert(value.path[0].clone(), value_data);
-                    }
-                }
-                Ok(PropertyRow { owner, properties })
-            })
-            .collect()
+        read_properties(self, owners, generation, &HYDRATION_PATHS).await
     }
 
     async fn creator_names(
@@ -1801,6 +1754,56 @@ impl<R: QueryRead> ViewRead for R {
     ) -> Result<ClusterMemberPage, ConnectError> {
         read_cluster_members(self, selection, relation, order_path, after, limit).await
     }
+}
+
+pub(super) async fn read_properties<R: QueryRead>(
+    reader: &R,
+    owners: Vec<PropertyOwner>,
+    generation: &ViewGeneration,
+    paths: &[&str],
+) -> Result<Vec<PropertyRow>, ConnectError> {
+    if owners.len() > 128 {
+        return Err(plan::invalid("hydration owner budget exceeded"));
+    }
+    let expected = read_version(generation);
+    let page = reader
+        .properties_raw(ReadItemProperties {
+            space: reader.space(),
+            request: ItemPropertyReadRequest {
+                owners: owners
+                    .into_iter()
+                    .map(|owner| match owner {
+                        PropertyOwner::Item { id } => ItemPropertyOwner::Item { id },
+                        PropertyOwner::Edge { id } => ItemPropertyOwner::Edge { id },
+                    })
+                    .collect(),
+                paths: paths.iter().map(|path| vec![(*path).into()]).collect(),
+                expected: expected.clone(),
+            },
+        })
+        .await?;
+    if page.version != expected {
+        return Err(plan::stale());
+    }
+    page.entries
+        .into_iter()
+        .map(|entry| {
+            let owner = match entry.owner {
+                ItemPropertyOwner::Item { id } => PropertyOwner::Item { id },
+                ItemPropertyOwner::Edge { id } => PropertyOwner::Edge { id },
+            };
+            let mut properties = ItemProperties::new();
+            for value in entry.values {
+                if value.path.len() != 1 || !paths.contains(&value.path[0].as_str()) {
+                    return Err(plan::invalid("unexpected hydration path"));
+                }
+                if let Some(value_data) = value.value {
+                    properties.insert(value.path[0].clone(), value_data);
+                }
+            }
+            Ok(PropertyRow { owner, properties })
+        })
+        .collect()
 }
 
 async fn hydrate_unit_properties<R: QueryRead>(

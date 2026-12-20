@@ -12,6 +12,24 @@ use weft_core::{
 };
 use weft_storage::{ItemReadSnapshot, Store};
 
+// Work and Artifact fields used by name_facts, creator selection and
+// collision ordering. Binding witnesses carry their own edge properties.
+const REPRESENTATION_PATHS: [&str; 10] = {
+    use crate::library::catalog::facts::*;
+    [
+        SOURCE_REL_PATH,
+        SOURCE_PROVIDER,
+        SOURCE_HOST,
+        MEDIA_MIME,
+        MEDIA_ROLE,
+        PAGE_ORDINAL,
+        VARIANT_KEY,
+        PRESENTATION_FACTS,
+        DATE_FACTS,
+        TimeField::FirstImport.property(),
+    ]
+};
+
 const MAX_PINNED_COUNTS: usize = 512;
 const MAX_PINNED_HYDRATION: usize = 4096;
 
@@ -119,7 +137,16 @@ impl<'a> ViewCompiler<'a> {
 
     pub fn views(&self, plan: &ViewPlan) -> Result<Views<'_, Self>, ConnectError> {
         plan.check_read_state(&self.state)?;
-        Views::from_saved(self, plan.clone())
+        let mut views = Views::from_saved(self, plan.clone())?;
+        views.representation_properties = Some(|reader, owners, generation| {
+            Box::pin(read::read_properties(
+                reader,
+                owners,
+                generation,
+                &REPRESENTATION_PATHS,
+            ))
+        });
+        Ok(views)
     }
 
     async fn read<T, F>(&self, operation: F) -> Result<T, ConnectError>
@@ -602,6 +629,164 @@ mod tests {
     use super::*;
     use crate::library::Library;
     use weft_core::ErrorCode;
+
+    async fn check_representation_projection(count: usize, rounds: usize) {
+        use crate::library::catalog::facts::*;
+        use read::{PropertyOwner, ViewRead};
+        use std::time::Instant;
+
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", temp.path().join("projection.sqlite").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let library = Library::local(owner.clone(), "projection");
+        library.catalog().initialize().await.unwrap();
+        let mutations = (0..count)
+            .map(|index| ItemMutation::Create {
+                temp_id: format!("item-{index}"),
+                title: format!("video-{index}"),
+                kind: ItemContentKind::Metadata,
+                types: vec![],
+                properties: if index == 0 {
+                    Default::default()
+                } else {
+                    [
+                        (SOURCE_REL_PATH.into(), "folder/clip.mp4".into()),
+                        (SOURCE_PROVIDER.into(), "fixture".into()),
+                        (SOURCE_HOST.into(), "example.invalid".into()),
+                        (MEDIA_MIME.into(), "video/mp4".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (PAGE_ORDINAL.into(), (index as i64).into()),
+                        (VARIANT_KEY.into(), "default".into()),
+                        (
+                            PRESENTATION_FACTS.into(),
+                            serde_json::json!({"original_name":"clip.mp4","mime_observations":[]}),
+                        ),
+                        (DATE_FACTS.into(), serde_json::json!({})),
+                        (
+                            TimeField::FirstImport.property().into(),
+                            1_782_921_600_000i64.into(),
+                        ),
+                        (MEDIA_KIND.into(), "video".into()),
+                        (
+                            TimeField::LatestImport.property().into(),
+                            1_783_008_000_000i64.into(),
+                        ),
+                    ]
+                    .into()
+                },
+                file: None,
+            })
+            .collect();
+        let created = library.apply("seed".into(), None, mutations).await.unwrap();
+        let owners: Vec<_> = created
+            .created_items
+            .into_values()
+            .map(|id| PropertyOwner::Item { id })
+            .collect();
+        let plan = library
+            .views()
+            .unwrap()
+            .open(&presets::date_type().identity)
+            .await
+            .unwrap();
+        let mut timings = [Vec::new(), Vec::new()];
+        for round in 0..rounds {
+            let cache = ViewCompilationCache::default();
+            let reader = ViewCompiler::with_cache(
+                owner.clone(),
+                library.space(),
+                (&created.state).into(),
+                &cache,
+            );
+            let compiled = reader.views(&plan).unwrap();
+            let narrow = compiled.representation_properties.unwrap();
+            let mut results = [vec![], vec![]];
+            // Alternate the first projection on the same committed input.
+            for mode in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                results[mode] = if mode == 0 {
+                    reader
+                        .properties(owners.clone(), &plan.generation)
+                        .await
+                        .unwrap()
+                } else {
+                    narrow(&reader, owners.clone(), &plan.generation)
+                        .await
+                        .unwrap()
+                };
+                timings[mode].push(start.elapsed());
+            }
+            let [mut full, projected] = results;
+            assert!(projected[0].properties.is_empty());
+            assert_eq!(projected[1].properties.len(), 10);
+            assert_eq!(full[1].properties[MEDIA_KIND], "video");
+            for row in &mut full {
+                row.properties
+                    .retain(|key, _| REPRESENTATION_PATHS.contains(&key.as_str()));
+            }
+            assert_eq!(projected, full);
+            assert_eq!(
+                narrow(&reader, owners.clone(), &plan.generation)
+                    .await
+                    .unwrap(),
+                projected
+            );
+            let retained: usize = cache
+                .hydration
+                .properties
+                .lock()
+                .unwrap()
+                .values()
+                .map(Vec::len)
+                .sum();
+            assert_eq!(
+                retained,
+                count * (read::HYDRATION_PATHS.len() + REPRESENTATION_PATHS.len())
+            );
+            if round == 0 {
+                let mut stale = plan.generation.clone();
+                stale.change_head += 1;
+                assert_eq!(
+                    narrow(&reader, owners.clone(), &stale)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::Aborted
+                );
+                assert_eq!(
+                    narrow(&reader, vec![owners[0].clone(); 129], &plan.generation)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::InvalidArgument
+                );
+            }
+        }
+        for (paths, mut samples) in [read::HYDRATION_PATHS.len(), REPRESENTATION_PATHS.len()]
+            .into_iter()
+            .zip(timings)
+        {
+            samples.sort_unstable();
+            eprintln!(
+                "representation owners={count} pairs={rounds} paths={paths} p50={:?} p95={:?} max={:?}",
+                samples[rounds.div_ceil(2) - 1],
+                samples[(rounds * 95).div_ceil(100) - 1],
+                samples[rounds - 1],
+            );
+        }
+        owner.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn representation_projection_keeps_cache_scope_missing_fields_and_version_checks() {
+        Box::pin(check_representation_projection(2, 2)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "offline same-input property hydration measurement"]
+    async fn representation_projection_scale() {
+        Box::pin(check_representation_projection(128, 30)).await;
+    }
 
     #[tokio::test]
     async fn compiler_checks_the_input_head_on_generic_queries() {

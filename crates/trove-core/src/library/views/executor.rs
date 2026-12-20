@@ -259,6 +259,15 @@ impl ViewPlan {
     }
 }
 
+// Bind a narrow projection to compiled reads without changing the general
+// ViewRead property contract or sharing a cache between readers.
+type RepresentationProperties<R> =
+    for<'r> fn(
+        &'r R,
+        Vec<PropertyOwner>,
+        &'r ViewGeneration,
+    ) -> futures::future::BoxFuture<'r, Result<Vec<PropertyRow>, ConnectError>>;
+
 /// A short-lived reader borrowing the Library. Requests never retain a database
 /// transaction, background worker, or unbounded list of members between pages.
 pub struct Views<'a, R: ViewRead> {
@@ -266,6 +275,7 @@ pub struct Views<'a, R: ViewRead> {
     registry: QueryRegistry,
     definitions: Vec<ViewDefinition>,
     saved: Option<ViewPlan>,
+    pub(super) representation_properties: Option<RepresentationProperties<R>>,
     retained_group_mtimes: Option<&'a BTreeMap<Vec<u8>, i64>>,
 }
 
@@ -289,6 +299,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             registry,
             definitions,
             saved: None,
+            representation_properties: None,
             retained_group_mtimes: None,
         })
     }
@@ -300,6 +311,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             registry: QueryRegistry::default(),
             definitions: vec![plan.definition.clone()],
             saved: Some(plan),
+            representation_properties: None,
             retained_group_mtimes: None,
         })
     }
@@ -3037,10 +3049,14 @@ impl<R: ViewRead> Views<'_, R> {
                 .map(|id| PropertyOwner::Item { id })
                 .collect();
             for chunk in owners.chunks(128) {
-                let batch = self
-                    .reader
-                    .properties(chunk.to_vec(), &plan.generation)
-                    .await?;
+                let batch = match self.representation_properties {
+                    Some(read) => read(self.reader, chunk.to_vec(), &plan.generation).await?,
+                    None => {
+                        self.reader
+                            .properties(chunk.to_vec(), &plan.generation)
+                            .await?
+                    }
+                };
                 for row in batch {
                     if let PropertyOwner::Item { id } = row.owner {
                         item_props.insert(id, row.properties);
