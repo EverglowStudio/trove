@@ -147,6 +147,14 @@ async fn restart(host: TestHost, plugin: &Pages, now: i64) -> TestHost {
     host
 }
 
+async fn wait_for_describe(host: &TestHost, calls: &mut mpsc::UnboundedReceiver<String>) {
+    let _ticks = host.management.start_history_scheduler_for_test(SPACE);
+    tokio::time::timeout(Duration::from_secs(12), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[test]
 fn single_request_survives_restart_and_continuous_finishes_the_other_page() {
     run_import_contract(success);
@@ -205,23 +213,7 @@ async fn interrupted(reply: Reply) {
     let (mut plugin, mut calls) = pages(reply);
     let (host, _) = prepare(&plugin, NOW + 600_000).await;
     if matches!(reply, Reply::WaitForCancellation) {
-        let _ticks = host.management.start_history_scheduler_for_test(SPACE);
-        tokio::time::timeout(Duration::from_secs(12), calls.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        // Inspect the persisted lease while Describe is still awaiting its reply.
-        // A restarted owner after lease expiry must already treat it as dispatched.
-        let observer = host
-            .management
-            .store
-            .clone()
-            .with_clock(Arc::new(|| NOW + 900_001));
-        let stats = observer
-            .quality_stats(SPACE, PROVIDER, "source")
-            .await
-            .unwrap();
-        assert_eq!((stats.unknown, stats.ready), (1, 1), "{stats:?}");
+        wait_for_describe(&host, &mut calls).await;
         tokio::time::timeout(Duration::from_secs(8), host.management.close())
             .await
             .unwrap()
@@ -235,6 +227,11 @@ async fn interrupted(reply: Reply) {
 
     plugin.reply = Reply::Source;
     let host = restart(host, &plugin, NOW + 300_001).await;
+    assert_no_replay(host).await;
+    assert!(calls.try_recv().is_err());
+}
+
+async fn assert_no_replay(host: TestHost) {
     let replay = status(&host).await;
     assert_eq!(replay["mode"], "single");
     assert_eq!(replay["single_consumed"], true, "{replay}");
@@ -242,7 +239,51 @@ async fn interrupted(reply: Reply) {
     assert_eq!(replay["queue"]["ready"], 1);
     assert_eq!(replay["queue"]["succeeded"], 0);
     host.close().await;
-    assert!(calls.try_recv().is_err());
+}
+
+#[test]
+fn single_request_is_durable_before_describe_can_return() {
+    run_import_contract(|| {
+        let (mut plugin, mut calls) = pages(Reply::WaitForCancellation);
+        let root = lose_owner(&plugin, &mut calls);
+        plugin.reply = Reply::Source;
+        recover_owner(root, plugin);
+        assert!(calls.try_recv().is_err());
+    });
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn lose_owner(
+    plugin: &Pages,
+    calls: &mut mpsc::UnboundedReceiver<String>,
+) -> tempfile::TempDir {
+    let (host, _) = prepare(plugin, NOW + 1_800_000).await;
+    wait_for_describe(&host, calls).await;
+    // Drop this runtime with Describe in flight. No graceful close, settlement or status write.
+    host._root
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn recover_owner(root: tempfile::TempDir, plugin: Pages) {
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(NOW + 1));
+    let now = clock.clone();
+    let mut host = TestHost::open_with_clock(
+        root,
+        Some(Arc::new(move || now.load(Ordering::SeqCst))),
+        None,
+    )
+    .await;
+    let store = &host.management.store;
+    let stats = store
+        .quality_stats(SPACE, PROVIDER, "source")
+        .await
+        .unwrap();
+    assert_eq!((stats.leased, stats.ready), (1, 1), "{stats:?}");
+    store.recover_dispatches_on_owner_start().await.unwrap();
+    // Both the abandoned provider window and the page lease expire before the permit.
+    clock.store(NOW + 900_001, Ordering::SeqCst);
+    host.attach_plugin(plugin).await;
+    assert_no_replay(host).await;
 }
 
 #[test]
