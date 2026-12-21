@@ -31,7 +31,7 @@ fn allowance_action_accepts_only_host_owned_deadline_and_route_with_both_account
     let lease = route();
     let expires_at_ms = 1_800_000_000_123i64;
     let action = request(&pair, &lease, expires_at_ms).unwrap();
-    assert_eq!(action.action, "trove.quality_allowance.v1");
+    assert_eq!(action.action, "trove.quality_allowance.v2");
     assert!(action.payload.is_empty());
     assert!(!action.invocation.is_set());
     assert_eq!(
@@ -65,8 +65,8 @@ fn allowance_action_accepts_only_host_owned_deadline_and_route_with_both_account
 
 fn payload() -> Value {
     json!({
-        "version":1, "same_member":true, "views_used":99, "views_limit":100,
-        "views_reserve":5, "balance_lower":0, "balance_unit":10, "balance_reserve":25,
+        "version":2, "same_member":true, "views_used":99, "views_limit":50_000,
+        "views_reserve":10_000, "balance_lower":0, "balance_unit":10, "balance_reserve":25,
     })
 }
 
@@ -94,6 +94,11 @@ fn allowance_reports_low_balances_but_rejects_invalid_or_identifying_fields() {
         serde_json::to_value(decode(&valid).unwrap()).unwrap(),
         valid
     );
+    // A valid observation can leave no capacity for an upgrade.
+    let mut exhausted = valid.clone();
+    exhausted["views_limit"] = json!(10_000);
+    exhausted["views_used"] = json!(10_000);
+    assert_eq!(decode(&exhausted).unwrap().views_used, 10_000);
     // A conservative lower bound may be the first integer inside a
     // rounded interval, rather than a multiple of the display unit.
     let mut rounded = valid.clone();
@@ -101,11 +106,14 @@ fn allowance_reports_low_balances_but_rejects_invalid_or_identifying_fields() {
     rounded["balance_unit"] = json!(1_000);
     assert_eq!(decode(&rounded).unwrap().balance_lower, 12_001);
     for (key, value) in [
-        ("version", json!(2)),
+        ("version", json!(1)),
+        ("version", json!(3)),
         ("same_member", json!(false)),
-        ("views_used", json!(101)),
+        ("views_used", json!(50_001)),
         ("views_limit", json!(0)),
-        ("views_reserve", json!(101)),
+        ("views_limit", json!(9_999)),
+        ("views_reserve", json!(9_999)),
+        ("views_reserve", json!(10_001)),
         ("balance_lower", json!(-1)),
         ("balance_unit", json!(0)),
         ("balance_reserve", json!(-1)),
@@ -131,9 +139,9 @@ fn allowance_requires_a_compact_bounded_object_and_an_invocation() {
     missing.invocation = Default::default();
     assert!(Allowance::decode(missing).is_err());
     for invalid in [
-        valid.replacen('{', "{\"version\":1,", 1),
+        valid.replacen('{', "{\"version\":2,", 1),
         format!("{valid}\n"),
-        "[1,true,99,100,5,0,10,25]".into(),
+        "[2,true,99,50000,10000,0,10,25]".into(),
         valid.replace("25", "18446744073709551616"),
         "{".repeat(MAX_PAYLOAD + 1),
     ] {

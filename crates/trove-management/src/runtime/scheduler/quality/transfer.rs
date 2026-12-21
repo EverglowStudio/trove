@@ -117,6 +117,7 @@ pub(super) struct Allowance {
     views_used: u64,
     views_limit: u64,
     views_reserve: u64,
+    // Balance fields are observations only and never authorize a transfer.
     balance_lower: u64,
     balance_unit: u64,
     balance_reserve: u64,
@@ -332,6 +333,7 @@ impl PageRun<'_> {
         input.insert(
             "quality_upgrade".into(),
             json!({
+                "policy": "views_only_v2",
                 "work_key": c.work_key, "member_key": c.member_key,
                 "source_url": c.source_url, "revision": c.revision, "expected_hash": c.file.hash,
             }),

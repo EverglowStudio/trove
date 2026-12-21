@@ -4,7 +4,7 @@ use weft_plugin_host::Error as HostError;
 use weft_plugin_sdk::{ActionRequest, ActionResponse};
 use weft_route::RouteLease;
 
-const ACTION: &str = "trove.quality_allowance.v1";
+const ACTION: &str = "trove.quality_allowance.v2";
 const EXPIRY_KEY: &str = "allowance_expires_at_ms";
 const MAX_PAYLOAD: usize = 512;
 
@@ -138,11 +138,11 @@ impl Allowance {
             return Err(Error::Schema);
         }
         let value: Self = serde_json::from_slice(&response.payload).map_err(|_| Error::Schema)?;
-        if value.version != 1
+        if value.version != 2
             || !value.same_member
-            || value.views_limit == 0
+            || value.views_reserve != 10_000
             || value.views_used > value.views_limit
-            || value.views_reserve > value.views_limit
+            || value.views_limit < value.views_reserve
             || value.balance_unit == 0
         {
             return Err(Error::Schema);

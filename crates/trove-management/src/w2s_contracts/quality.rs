@@ -47,6 +47,7 @@ impl Plugin for Fixture {
         let source = !input["quality_upgrade"].is_null();
         let body = if source { ORIGINAL } else { READING };
         if source {
+            assert_eq!(input["quality_upgrade"]["policy"], "views_only_v2");
             assert!(request.describe_only && request.page_size == 1);
             assert_eq!(
                 input["quality_upgrade"]["expected_hash"],
@@ -94,6 +95,7 @@ impl Plugin for Fixture {
         let body = if input["quality_upgrade"].is_null() {
             READING
         } else {
+            assert_eq!(input["quality_upgrade"]["policy"], "views_only_v2");
             ORIGINAL
         };
         assert_eq!(request.offset, 0);

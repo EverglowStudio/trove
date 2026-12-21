@@ -10,10 +10,12 @@ struct Probe {
 enum Response {
     Success,
     Limited(bool),
-    Block(
-        tokio::sync::mpsc::UnboundedSender<String>,
-        Arc<tokio::sync::Notify>,
-    ),
+    Block {
+        ready: tokio::sync::mpsc::UnboundedSender<String>,
+        resume: Arc<tokio::sync::Notify>,
+        version: u8,
+        reserve: u64,
+    },
 }
 
 impl Plugin for Probe {
@@ -45,7 +47,7 @@ impl Plugin for Probe {
         request: ActionRequest,
     ) -> std::result::Result<ActionResponse, ConnectError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(request.action, "trove.quality_allowance.v1");
+        assert_eq!(request.action, "trove.quality_allowance.v2");
         assert!(request.payload.is_empty());
         assert_eq!(call.invocation.account_ref.as_ref(), Some(&self.account));
         let input: Value = serde_json::from_slice(&request.context).unwrap();
@@ -57,8 +59,8 @@ impl Plugin for Probe {
         assert_eq!(input["quality_account"].as_object().unwrap().len(), 2);
         assert!(input["allowance_expires_at_ms"].as_i64().unwrap() > 0);
         assert_eq!(input.as_object().unwrap().len(), 5);
-        match &self.response {
-            Response::Success => {}
+        let (version, reserve) = match &self.response {
+            Response::Success => (2, 10_000),
             Response::Limited(with_delay) => {
                 let mut error = ConnectError::resource_exhausted("quality_rate_limited");
                 if *with_delay {
@@ -68,21 +70,26 @@ impl Plugin for Probe {
                 }
                 return Err(error);
             }
-            Response::Block(ready, resume) => {
+            Response::Block {
+                ready,
+                resume,
+                version,
+                reserve,
+            } => {
                 ready
                     .send(input["route"]["lease_id"].as_str().unwrap().into())
                     .unwrap();
                 tokio::select! {
                     _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("stopped")),
-                    _ = resume.notified() => {}
+                    _ = resume.notified() => (*version, *reserve),
                 }
             }
-        }
+        };
         Ok(ActionResponse {
             invocation: Some(call.invocation).into(),
             payload: serde_json::to_vec(&json!({
-                "version":1,"same_member":true,"views_used":99,"views_limit":100,
-                "views_reserve":5,"balance_lower":0,"balance_unit":10,"balance_reserve":25
+                "version":version,"same_member":true,"views_used":99,"views_limit":50_000,
+                "views_reserve":reserve,"balance_lower":0,"balance_unit":10,"balance_reserve":25
             }))
             .unwrap(),
             ..Default::default()
@@ -145,6 +152,8 @@ async fn probe() {
     assert!(!bytes.contains("session=") && !bytes.contains(&account) && !bytes.contains(&budget));
     let report: Value = serde_json::from_str(&bytes).unwrap();
     assert_eq!(report["state"], "checked");
+    assert_eq!(report["allowance"]["version"], 2);
+    assert_eq!(report["allowance"]["views_reserve"], 10_000);
     assert_eq!(report["allowance"]["views_used"], 99);
     assert_eq!(report["allowance"]["balance_lower"], 0);
     let pending = id();
@@ -224,6 +233,8 @@ fn allowance_preserves_shared_limits_and_drains_revoked_calls() {
         "stopped",
         "missing",
         "revoked",
+        "legacy",
+        "wrong_reserve",
     ] {
         run_import_contract(move || admission(scenario));
     }
@@ -265,7 +276,16 @@ async fn admission(scenario: &'static str) {
                 .unwrap();
             Response::Success
         }
-        _ => Response::Block(tx, resume.clone()),
+        _ => Response::Block {
+            ready: tx,
+            resume: resume.clone(),
+            version: if scenario == "legacy" { 1 } else { 2 },
+            reserve: if scenario == "wrong_reserve" {
+                5_000
+            } else {
+                10_000
+            },
+        },
     };
     host.attach_plugin(Probe {
         calls: calls.clone(),
@@ -324,7 +344,7 @@ async fn admission(scenario: &'static str) {
                     .delete_credential(&budget, 2, &id())
                     .await
                     .unwrap();
-            } else {
+            } else if scenario == "revoked" {
                 std::fs::remove_file(host._root.path().join("quality-backfill.json")).unwrap();
             }
             resume.notify_one();
