@@ -16,14 +16,30 @@ const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 // Every credential used by a data call observes the same generation and
 // real provider cooldowns. Quality-specific quota waits belong to this lane.
+struct Deadline {
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    expires_at_ms: i64,
+}
+
 #[derive(Default)]
 struct Admission {
+    deadline: Option<Deadline>,
     calls: Vec<Arc<ProviderCalls>>,
     dispatched: AtomicBool,
 }
 
 impl DataCallPolicy for Admission {
     fn admit(&self) -> std::result::Result<(), connectrpc::ConnectError> {
+        // The host also calls admit after waiting for an executor. Once
+        // Describe is sent, local reads of its pinned bytes may finish.
+        if !self.dispatched.load(Ordering::Acquire)
+            && let Some(deadline) = &self.deadline
+            && (deadline.clock)() >= deadline.expires_at_ms
+        {
+            return Err(connectrpc::ConnectError::failed_precondition(
+                "quality request expired",
+            ));
+        }
         self.calls.iter().try_for_each(|call| call.admit())
     }
 
@@ -58,6 +74,10 @@ impl Admission {
     ) -> Result<bool> {
         let manifest = plugin.manifest();
         let store = &manager.store;
+        self.deadline = config.single_request.as_ref().map(|request| Deadline {
+            clock: store.clock(),
+            expires_at_ms: request.expires_at_ms,
+        });
         let executor = store::executor(store.plugin_defaults.read().await.as_ref())?;
         for account in config.accounts() {
             let calls = ProviderCalls::attach(
@@ -227,17 +247,15 @@ impl Plan {
 impl PageRun<'_> {
     async fn credentials(&self) -> Result<Credentials> {
         let config = &self.plan.config;
-        let load = |account| {
-            self.manager
-                .store
-                .credential_snapshot(account, &config.provider)
-        };
+        let store = &self.manager.store;
+        if let Some(id) = config.quota_account_ref.as_deref() {
+            return allowance::snapshots(store, config, id).await;
+        }
         Ok(Credentials {
-            content: load(&config.account_ref).await?,
-            budget: match config.quota_account_ref.as_deref() {
-                Some(account) => Some(load(account).await?),
-                None => None,
-            },
+            content: store
+                .credential_snapshot(&config.account_ref, &config.provider)
+                .await?,
+            budget: None,
         })
     }
 
@@ -340,11 +358,29 @@ impl PageRun<'_> {
             .store
             .quality_mark_dispatched(self.claim)
             .await?;
-        if self.stop.is_cancelled()
+        *phase = Phase::Unsent;
+        #[cfg(test)]
+        {
+            let after = self
+                .manager
+                .allowance_claim_hook
+                .lock()
+                .expect("quality claim")
+                .take();
+            if let Some(after) = after {
+                after().await;
+            }
+        }
+        // Both durable writes can race a policy change or revocation. Read
+        // the account revisions under one fence as the last await before RPC.
+        let root = self.plan.root.clone();
+        let current = tokio::task::spawn_blocking(move || Config::load(&root)).await??;
+        if current.as_ref() != Some(config)
+            || &self.credentials().await? != credentials
+            || self.stop.is_cancelled()
             || permit.cancellation().is_cancelled()
             || !self.plan.may_send(self.manager.store.now_ms())
         {
-            *phase = Phase::Unsent;
             return Err(Error::Disabled);
         }
         *phase = Phase::Dispatched;
@@ -489,5 +525,32 @@ fn read_request(entry: Target, context: Vec<u8>) -> ReadRequest {
         target: Some(entry).into(),
         context,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicI64;
+
+    #[test]
+    fn deadline_applies_after_waiting_for_dispatch_but_not_to_pin_reads() {
+        let now = Arc::new(AtomicI64::new(9));
+        let clock = now.clone();
+        let gate = Admission {
+            deadline: Some(Deadline {
+                clock: Arc::new(move || clock.load(Ordering::SeqCst)),
+                expires_at_ms: 10,
+            }),
+            ..Default::default()
+        };
+        gate.admit().unwrap();
+        now.store(10, Ordering::SeqCst);
+        assert!(gate.admit().is_err());
+        now.store(9, Ordering::SeqCst);
+        gate.admit().unwrap();
+        gate.dispatched();
+        now.store(11, Ordering::SeqCst);
+        gate.admit().unwrap();
     }
 }

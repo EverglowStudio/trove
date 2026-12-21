@@ -304,3 +304,44 @@ async fn expired() {
     host.close().await;
     assert!(calls.try_recv().is_err());
 }
+
+#[test]
+fn a_durable_single_claim_rechecks_both_accounts_and_the_policy() {
+    run_import_contract(revoke);
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn revoke() {
+    for operation in 0..3 {
+        let (plugin, mut calls) = pages(Reply::Source);
+        let (host, content) = prepare(&plugin, NOW + 600_000).await;
+        let quota = create_account(&host.management.store, PROVIDER, "budget")
+            .await
+            .account
+            .id
+            .to_string();
+        let path = host._root.path().join("quality-backfill.json");
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        policy["quota_account_ref"] = json!(quota);
+        std::fs::write(&path, policy.to_string()).unwrap();
+        let manager = Arc::downgrade(&host.management);
+        let key = if operation == 0 { content } else { quota };
+        *host.management.allowance_claim_hook.lock().unwrap() = Some(Arc::new(move || {
+            let host = manager.upgrade().unwrap();
+            let key = key.clone();
+            let path = path.clone();
+            Box::pin(async move {
+                if operation == 2 {
+                    std::fs::remove_file(path).unwrap();
+                } else {
+                    host.store.delete_credential(&key, 1, &id()).await.unwrap();
+                }
+            })
+        }));
+        let report = status(&host).await;
+        assert_eq!(report["single_consumed"], true, "{report}");
+        assert_eq!(report["queue"]["ready"], 2, "{report}");
+        assert!(calls.try_recv().is_err());
+        host.close().await;
+    }
+}

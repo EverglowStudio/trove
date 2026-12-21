@@ -198,6 +198,16 @@ pub(crate) async fn recheck(
     evidence: &Evidence,
 ) -> Result<bool> {
     let before = library.state().await.map_err(catalog)?;
+    recheck_from(library, store, candidate, evidence, before).await
+}
+
+async fn recheck_from(
+    library: &Library,
+    store: &ManagementStore,
+    candidate: &Candidate,
+    evidence: &Evidence,
+    before: trove_core::library::ItemSpaceState,
+) -> Result<bool> {
     let member = member_id(
         &candidate.provider,
         &candidate.work_key,
@@ -239,7 +249,12 @@ pub(crate) async fn recheck(
         return Ok(false);
     }
     let after = library.state().await.map_err(catalog)?;
-    Ok(before.epoch == after.epoch && before.change_head == after.change_head)
+    // A matching candidate observed across a moving snapshot is inconclusive.
+    // Keep staged bytes retriable instead of declaring a binding change.
+    if before.epoch != after.epoch || before.change_head != after.change_head {
+        return Err(Error::Conflict);
+    }
+    Ok(true)
 }
 
 fn external(provider: &str, value: &str) -> Result<ExternalId> {

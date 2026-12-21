@@ -221,8 +221,14 @@ async fn upgrade(
         u64::from(evidence_path.is_none())
     );
     assert_eq!(initial.revision.is_none(), evidence_path.is_some());
-    let config = json!({"mode":"continuous","evidence":evidence_path, "workspace":SPACE,"execution_node_id":store.node_id,
+    let mut config = json!({"mode":"continuous","evidence":evidence_path, "workspace":SPACE,"execution_node_id":store.node_id,
         "provider":provider,"account_ref":account, "quota_account_ref":quota,"route":"direct"});
+    // The external historical sample exercises the exact-evidence single path.
+    if evidence_path.is_some() {
+        config["mode"] = json!("single");
+        config["single_request"] =
+            json!({"request_id":id(),"expires_at_ms":store.now_ms()+120_000});
+    }
     let root = host._root.path();
     std::fs::write(
         root.join("quality-backfill.json"),

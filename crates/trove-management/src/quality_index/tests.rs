@@ -280,3 +280,20 @@ async fn legacy_receipt_proves_only_the_projected_file_and_archive_wins_across_v
     );
     assert!(!f.current(candidate, &proof).await);
 }
+
+#[tokio::test]
+async fn concurrent_inventory_growth_defers_instead_of_blocking_the_same_candidate() {
+    let f = Fixture::new().await;
+    let mut hint = row(3, b"same", "direct");
+    hint.source_url = Some(URL.into());
+    let proof = Evidence::from_iter([hint]);
+    f.publish(b"same", page(3)).await;
+    let c = f.scan(&proof).await.candidates.pop().unwrap();
+    let before = f.library.state().await.unwrap();
+    f.publish(b"other", page(8)).await;
+    assert!(matches!(
+        recheck_from(&f.library, &f.store, &c, &proof, before).await,
+        Err(Error::Conflict)
+    ));
+    assert!(f.current(&c, &proof).await);
+}
