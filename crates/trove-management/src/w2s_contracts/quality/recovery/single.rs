@@ -7,6 +7,19 @@ const MEMBERS: [&str; 2] = ["book:page:1", "book:page:2"];
 #[derive(Clone)]
 struct Pages {
     describes: mpsc::UnboundedSender<String>,
+    reply: Reply,
+}
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Source,
+    Uncertain,
+    WaitForCancellation,
+}
+
+fn pages(reply: Reply) -> (Pages, mpsc::UnboundedReceiver<String>) {
+    let (describes, calls) = mpsc::unbounded_channel();
+    (Pages { describes, reply }, calls)
 }
 
 fn bytes(member: &str, source: bool) -> Vec<u8> {
@@ -35,6 +48,18 @@ impl Plugin for Pages {
                 input["quality_upgrade"]["expected_hash"],
                 blake3::hash(&bytes(&member, false)).to_hex().as_str()
             );
+            match self.reply {
+                Reply::Source => {}
+                Reply::Uncertain => {
+                    return Err(ConnectError::failed_precondition(
+                        "quality_charge_uncertain",
+                    ));
+                }
+                Reply::WaitForCancellation => {
+                    call.cancelled.cancelled().await;
+                    return Err(ConnectError::canceled("stopped"));
+                }
+            }
         }
         let ordinal = MEMBERS.iter().position(|key| *key == member).unwrap() + 1;
         let body = bytes(&member, source);
@@ -129,8 +154,7 @@ fn single_request_survives_restart_and_continuous_finishes_the_other_page() {
 
 #[tokio::main(flavor = "current_thread")]
 async fn success() {
-    let (describes, mut calls) = mpsc::unbounded_channel();
-    let plugin = Pages { describes };
+    let (plugin, mut calls) = pages(Reply::Source);
     let (host, account) = prepare(&plugin, NOW + 600_000).await;
     let first = status(&host).await;
     assert_eq!(first["mode"], "single");
@@ -166,5 +190,76 @@ async fn success() {
     assert_eq!(page.verified, 2, "{page:?}");
     host.close().await;
     assert_ne!(calls.try_recv().unwrap(), member);
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
+fn single_request_never_replays_after_an_uncertain_charge_or_cancellation() {
+    for reply in [Reply::Uncertain, Reply::WaitForCancellation] {
+        run_import_contract(move || interrupted(reply));
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn interrupted(reply: Reply) {
+    let (mut plugin, mut calls) = pages(reply);
+    let (host, _) = prepare(&plugin, NOW + 600_000).await;
+    if matches!(reply, Reply::WaitForCancellation) {
+        let _ticks = host.management.start_history_scheduler_for_test(SPACE);
+        tokio::time::timeout(Duration::from_secs(12), calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Inspect the persisted lease while Describe is still awaiting its reply.
+        // A restarted owner after lease expiry must already treat it as dispatched.
+        let observer = host
+            .management
+            .store
+            .clone()
+            .with_clock(Arc::new(|| NOW + 900_001));
+        let stats = observer
+            .quality_stats(SPACE, PROVIDER, "source")
+            .await
+            .unwrap();
+        assert_eq!((stats.unknown, stats.ready), (1, 1), "{stats:?}");
+        tokio::time::timeout(Duration::from_secs(8), host.management.close())
+            .await
+            .unwrap()
+            .unwrap();
+    } else {
+        let uncertain = status(&host).await;
+        calls.try_recv().unwrap();
+        assert_eq!(uncertain["single_consumed"], true, "{uncertain}");
+        assert_eq!(uncertain["queue"]["unknown"], 1);
+    }
+
+    plugin.reply = Reply::Source;
+    let host = restart(host, &plugin, NOW + 300_001).await;
+    let replay = status(&host).await;
+    assert_eq!(replay["mode"], "single");
+    assert_eq!(replay["single_consumed"], true, "{replay}");
+    assert_eq!(replay["queue"]["unknown"], 1);
+    assert_eq!(replay["queue"]["ready"], 1);
+    assert_eq!(replay["queue"]["succeeded"], 0);
+    host.close().await;
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
+fn expired_single_request_leaves_both_candidates_ready() {
+    run_import_contract(expired);
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn expired() {
+    let (plugin, mut calls) = pages(Reply::Source);
+    let (host, _) = prepare(&plugin, NOW + 300_001).await;
+    let host = restart(host, &plugin, NOW + 300_001).await;
+    let report = status(&host).await;
+    assert_eq!(report["mode"], "single");
+    assert_eq!(report["single_consumed"], false, "{report}");
+    assert_eq!(report["queue"]["ready"], 2);
+    assert_eq!(report["queue"]["succeeded"], 0);
+    host.close().await;
     assert!(calls.try_recv().is_err());
 }
