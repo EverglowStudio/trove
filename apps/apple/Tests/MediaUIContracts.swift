@@ -272,11 +272,20 @@ final class MediaUIContracts: XCTestCase {
         }
     }
 
-    private func eventually(_ predicate: @MainActor () -> Bool) async throws {
+    private func eventually(
+        file: StaticString = #filePath, line: UInt = #line,
+        _ predicate: @MainActor () -> Bool
+    ) async throws {
         let deadline = ContinuousClock.now + .seconds(15)
         while !predicate() {
             guard ContinuousClock.now < deadline else {
-                XCTFail("Timed out waiting for real media source, decoder or drain")
+                let detail = image.map { image in
+                    let current = image.pipeline.snapshot()
+                    return ", image=\(image.state.phase)/\(current.phase), generation=\(current.generation), "
+                        + "submitted=\(String(describing: current.submitted?.generation)), "
+                        + "viewport=\(String(describing: current.viewport)), draws=\(image.pipeline.drawSubmissions)"
+                } ?? ""
+                XCTFail("Timed out waiting for real media source, decoder or drain\(detail)", file: file, line: line)
                 throw NSError(domain: "MediaUIContracts", code: 1)
             }
             try await Task.sleep(for: .milliseconds(10))

@@ -94,9 +94,12 @@ final class AppleImagePipeline {
 
     private func render() async throws {
         if let rendering { return try await rendering.value }
-        let task = Task { try await self.renderLatest() }
+        let task = Task { @MainActor in
+            // Clear before the task completes. A resize can arrive before its waiter resumes.
+            defer { self.rendering = nil }
+            try await self.renderLatest()
+        }
         rendering = task
-        defer { rendering = nil }
         try await task.value
     }
 
