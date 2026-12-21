@@ -993,9 +993,14 @@ async fn localize_native_in_tx(
 
     let old_slice = old_ownership.unwrap_or(&[]);
     if old_slice.is_empty()
-        && let [owner] = new_ownership.owners.as_slice()
+        && let [owner] = new_ownership.owners.as_mut_slice()
         && let Some(day) = Box::pin(stable_channel_day(tx, space, plan, summary, owner)).await?
     {
+        // A stable, visible collection selects the first, exclusive branch.
+        // The retained creator does not own an occurrence on either side.
+        if !owner.collection_ids.is_empty() {
+            owner.creator_ids.clear();
+        }
         new_ownership
             .channel_days_by_work
             .insert(owner.work_id.clone(), day);
@@ -1342,8 +1347,7 @@ async fn stable_channel_day(
     if !is_representation_edit(summary)
         || !summary.touched_item_ids.contains(&owner.work_id)
         || owner.include_unowned
-        || owner.creator_ids.len() != 1
-        || !owner.collection_ids.is_empty()
+        || (owner.collection_ids.is_empty() && owner.creator_ids.len() != 1)
         || !matches!(
             provider_layout(plan, owner.provider.as_deref()),
             Some(presets::NativeViewLayout::ChannelDateFlat)
@@ -1354,6 +1358,27 @@ async fn stable_channel_day(
         return Ok(None);
     }
     let work = &owner.work_id;
+    if !owner.collection_ids.is_empty() {
+        // Ownership retains hidden edges and coalesces repeated parents.
+        // Require exactly one live assertion before pruning the creator arm.
+        let edges = publication_edges_to(tx, space, work, IN_COLLECTION_RELATION, None, 2).await?;
+        let [edge] = edges.as_slice() else {
+            return Ok(None);
+        };
+        if !edge.alive
+            || !edge.visible
+            || owner.collection_ids.len() != 1
+            || !owner.collection_ids.contains(&edge.parent)
+        {
+            return Ok(None);
+        }
+        let Some(collection) = publication_item(tx, space, &edge.parent).await? else {
+            return Ok(None);
+        };
+        if !typed(&collection.summary, COLLECTION_TYPE) {
+            return Ok(None);
+        }
+    }
     let Some(unit) = publication_item(tx, space, work).await? else {
         return Ok(None);
     };
