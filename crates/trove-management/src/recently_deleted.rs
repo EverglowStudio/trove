@@ -5,6 +5,7 @@ pub(crate) mod ownership;
 mod promotion;
 mod publication;
 pub mod reclamation;
+mod reuse;
 pub(crate) mod schema;
 pub mod suppression_export;
 #[cfg(test)]
@@ -331,6 +332,10 @@ pub(crate) const SUBSCRIBED_MEMBER_EXCLUSION: weft_ingest::jobs::TargetExclusion
         identity: subscription_member_key,
         excluded: subscription_member_excluded,
         before_publish: Some(subscription_member_reserve_in_transaction),
+        reuse: Some(weft_ingest::jobs::TargetReuse {
+            key: reuse::key,
+            candidates: reuse::candidates,
+        }),
     };
 
 fn subscription_member_key(
@@ -399,56 +404,16 @@ fn subscription_member_key(
             .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
         (work_key, member_key, DEFAULT_VARIANT_KEY.to_owned())
     } else {
-        match PublicationMetadata::parse(&source.public_metadata) {
-            Ok(meta) => {
-                let Ok(effective_scope) =
-                    meta.effective_account_scope(&request.plugin_id, &AccountScope::Shared)
-                else {
-                    return ownership::encode_unparsed_target_identity(&target_key)
-                        .map(Some)
-                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
-                };
-                if meta
-                    .validate_namespaces(&request.plugin_id, &effective_scope)
-                    .is_err()
-                {
-                    // Unauthorized or cross-provider envelopes must route through Unparsed
-                    // so they never reserve a publication slot before projection rejects them.
-                    return ownership::encode_unparsed_target_identity(&target_key)
-                        .map(Some)
-                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
-                }
-                // Only a directory can project a work without publishing a file.
-                // Unknown byte length does not make a file a metadata-only target.
-                if !meta.has_media() {
-                    if source.directory {
-                        return Ok(None);
-                    }
-                    return ownership::encode_unparsed_target_identity(&target_key)
-                        .map(Some)
-                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
-                }
-                let Ok(work_key) = meta
-                    .work_external_id_scoped(&request.plugin_id, &effective_scope)
-                    .and_then(|id| id.key())
-                else {
-                    return ownership::encode_unparsed_target_identity(&target_key)
-                        .map(Some)
-                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
-                };
-                let Ok(member_key) = meta
-                    .member_external_id_scoped(&request.plugin_id, &effective_scope)
-                    .and_then(|id| id.key())
-                else {
-                    return ownership::encode_unparsed_target_identity(&target_key)
-                        .map(Some)
-                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
-                };
-                let variant_key = meta.variant_key().to_owned();
-                (work_key, member_key, variant_key)
-            }
-            // Invalid envelopes still guard already-bound publication slots before `SetFile`.
-            Err(_) => {
+        // Use the same validated account, work and attachment as projection and
+        // cross-source reuse. A malformed envelope must still guard bound slots.
+        match crate::runtime::scheduler::publications::resolve_target_owner(
+            &request.plugin_id,
+            None,
+            source,
+        ) {
+            Ok(Some(owner)) => (owner.work_key, owner.member_key, owner.variant_key),
+            Ok(None) if source.directory => return Ok(None),
+            Ok(None) | Err(_) => {
                 return ownership::encode_unparsed_target_identity(&target_key)
                     .map(Some)
                     .map_err(|_| weft_ingest::jobs::JobError::Schema);

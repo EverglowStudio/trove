@@ -398,6 +398,7 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
             staged_bytes: 32,
             high_water_bytes: 32,
             intent: Some(PublishIntent {
+                reused_from: None,
                 file: Some(file.file.clone()),
                 digest: "b".repeat(64),
             }),

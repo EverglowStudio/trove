@@ -477,3 +477,116 @@ async fn check_publish_guard(host: &TestHost, reference: &PublicationRef, rescan
     }
     tx.commit().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_file_before_initial_scan_reuses_bytes_without_consuming_the_subscription() {
+    let mut host = TestHost::open_with_time(
+        tempfile::tempdir_in("/tmp").unwrap(),
+        Some(utc_ms("2026-12-15T00:00:00Z")),
+    )
+    .await;
+    let (listings, requests) = mpsc::channel();
+    let (calls, events) = mpsc::channel();
+    host.attach_plugin(RescanPlugin {
+        history: HistoryPlugin {
+            provider: CAPABLE_PROVIDER,
+            listings,
+            read_barrier: None,
+        },
+        rescan: Rescan::Other,
+        changed: Arc::new(AtomicBool::new(false)),
+        calls,
+    })
+    .await;
+    let key = history_subscription(&host, SOURCE, None, &[]).await;
+    let m = &host.management;
+    let source_id = id();
+    m.store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Source(
+                    Source {
+                        id: source_id.clone(),
+                        workspace_id: SPACE.into(),
+                        provider: CAPABLE_PROVIDER.into(),
+                        execution_node_id: m.store.node_id.clone(),
+                        remote_id: FILE.into(),
+                        label: "Manual attachment".into(),
+                        entry_name: "earlier.bin".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let command_id = id();
+    m.submit(Submit {
+        command_id: command_id.clone(),
+        source_id,
+        artifact: "v1".into(),
+        max_file_bytes: 1024,
+        start: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let done = m
+        .start(Start {
+            command_id,
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Direct(true)),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(done.state, "completed");
+    assert_eq!(done.published_files, 1);
+    assert_eq!(
+        events.try_iter().filter(|event| *event == "read").count(),
+        1
+    );
+    assert!(requests.try_recv().is_err());
+    let state = async || {
+        m.get_subscription(key.clone())
+            .await
+            .unwrap()
+            .runtime
+            .into_option()
+            .unwrap()
+    };
+    assert!(state().await.checkpoint.is_empty());
+
+    m.check_subscription_mode_for_test(SPACE, &key.item_id, false)
+        .await
+        .unwrap();
+    let request = requests.try_recv().unwrap();
+    assert!(request.incremental.start.is_none());
+    let context: Value = serde_json::from_slice(&request.context).unwrap();
+    assert_eq!(context["retry_keys"], json!([FILE]));
+    assert!(context.get("completed_target_keys").is_none());
+    assert_eq!(state().await.checkpoint, HEAD);
+    assert!(!events.try_iter().any(|event| event == "read"));
+    let history = m
+        .store
+        .subscription_history(&key, "", 1, true)
+        .await
+        .unwrap();
+    assert_eq!(history.runs[0].published, 1);
+    assert_eq!(history.runs[0].skipped, 0);
+    assert_persisted_file(&host).await;
+    host.close().await;
+}
