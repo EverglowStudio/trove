@@ -182,7 +182,7 @@ def sources(offline: bool = False) -> dict:
         for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
         if (ROOT / name).is_file()
     }
-    for name in ("trove-core", "trove-ffi"):
+    for name in ("trove-core", "trove-ffi", "trove-ui", "trove-host", "trove-management"):
         inputs.update({f"crates/{name}/{path}": value
                        for path, value in hashes(ROOT / "crates" / name).items()})
     return {"trove": {"root": str(ROOT), "revision": output(["git", "rev-parse", "HEAD"])}, "platform": platform_git, "platform_source": source,
