@@ -994,7 +994,7 @@ async fn localize_native_in_tx(
     let old_slice = old_ownership.unwrap_or(&[]);
     if old_slice.is_empty()
         && let [owner] = new_ownership.owners.as_slice()
-        && let Some(day) = stable_channel_day(tx, space, plan, summary, owner).await?
+        && let Some(day) = Box::pin(stable_channel_day(tx, space, plan, summary, owner)).await?
     {
         new_ownership
             .channel_days_by_work
@@ -1292,6 +1292,31 @@ async fn read_works_ownership_in_tx(
     Ok(Some(out))
 }
 
+/// An existing binding was edited in place. No owner, scalar calendar
+/// field, membership or file bytes could have changed in this summary.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_representation_edit(summary: &ItemChangeSummary) -> bool {
+    use crate::library::catalog::facts::{DATE_FACTS, PRESENTATION_FACTS, SOURCE_KEY};
+
+    summary.existing_edges_changed
+        && !summary.edge_reparented
+        && summary.added_edges.is_empty()
+        && summary.relations.len() == 1
+        && summary.relations.contains(ARTIFACT_FILE_RELATION)
+        && summary.edge_endpoint_ids.len() == 2
+        && !summary.files_changed
+        && !summary.lifecycle_membership
+        && summary.membership_item_ids.is_empty()
+        && summary.created_item_ids.is_empty()
+        && summary.touched_item_ids.len() == 2
+        && summary.title_item_ids.is_subset(&summary.touched_item_ids)
+        && !summary.untyped_titles
+        && summary.properties.iter().all(|key| {
+            matches!(key.as_str(), DATE_FACTS | PRESENTATION_FACTS | SOURCE_KEY)
+                || key == TimeField::BindingImported.property()
+        })
+}
+
 /// A same-parent edit to the sole representation can change a file name
 /// or its ordering, but cannot vacate a calendar bucket selected by a Work
 /// timestamp. Prove this from the entire summary and the retained graph.
@@ -1305,27 +1330,17 @@ async fn stable_channel_day(
     summary: &ItemChangeSummary,
     owner: &NativeWorkOwnership,
 ) -> ItemResult<Option<DateGroupKey>> {
-    use crate::library::catalog::facts::{
-        DATE_FACTS, DISPLAY_UNIT_REF, PRESENTATION_FACTS, SOURCE_KEY,
-    };
+    use crate::library::catalog::{CATALOG_TYPE, facts::DISPLAY_UNIT_REF};
+    use weft_core::items::{ItemContentKind, ItemSummary};
 
-    if !summary.existing_edges_changed
-        || summary.edge_reparented
-        || !summary.added_edges.is_empty()
-        || summary.relations.len() != 1
-        || !summary.relations.contains(ARTIFACT_FILE_RELATION)
-        || summary.edge_endpoint_ids.len() != 2
-        || summary.files_changed
-        || summary.lifecycle_membership
-        || !summary.membership_item_ids.is_empty()
-        || !summary.created_item_ids.is_empty()
-        || !summary.title_item_ids.is_empty()
-        || summary.touched_item_ids.len() != 2
+    let typed = |item: &ItemSummary, role: &str| {
+        item.kind == ItemContentKind::Metadata
+            && item.alive
+            && item.types.iter().any(|ty| ty == role)
+            && item.types.iter().all(|ty| ty == role || ty == CATALOG_TYPE)
+    };
+    if !is_representation_edit(summary)
         || !summary.touched_item_ids.contains(&owner.work_id)
-        || !summary.properties.iter().all(|key| {
-            matches!(key.as_str(), DATE_FACTS | PRESENTATION_FACTS | SOURCE_KEY)
-                || key == TimeField::BindingImported.property()
-        })
         || owner.include_unowned
         || owner.creator_ids.len() != 1
         || !owner.collection_ids.is_empty()
@@ -1342,6 +1357,9 @@ async fn stable_channel_day(
     let Some(unit) = publication_item(tx, space, work).await? else {
         return Ok(None);
     };
+    if !typed(&unit.summary, WORK_TYPE) {
+        return Ok(None);
+    }
     let Some(day) = unit_channel_day(&unit.properties, &plan.definition.dates) else {
         return Ok(None);
     };
@@ -1360,9 +1378,7 @@ async fn stable_channel_day(
     let Some(member) = publication_item(tx, space, artifact).await? else {
         return Ok(None);
     };
-    if !member.summary.types.iter().any(|ty| ty == ARTIFACT_TYPE)
-        || member.properties.contains_key(DISPLAY_UNIT_REF)
-    {
+    if !typed(&member.summary, ARTIFACT_TYPE) {
         return Ok(None);
     }
     let bindings =
@@ -1373,6 +1389,10 @@ async fn stable_channel_day(
     if !binding.visible
         || summary.touched_item_ids.contains(&binding.child)
         || !summary.edge_endpoint_ids.contains(&binding.child)
+        || binding
+            .properties
+            .get(DISPLAY_UNIT_REF)
+            .is_some_and(|v| v.as_str() != Some(work.as_str()))
     {
         return Ok(None);
     }
@@ -1381,6 +1401,18 @@ async fn stable_channel_day(
         let parents = publication_edges_to(tx, space, child, &edge.relation, None, 2).await?;
         if !matches!(parents.as_slice(), [parent] if parent.id == edge.id) {
             return Ok(None);
+        }
+    }
+    // The day is rebuilt with all of its siblings, so file-name collisions
+    // are resolved again. A title naming another channel is not day-local.
+    for item in &summary.title_item_ids {
+        for relation in [AUTHORED_RELATION, IN_COLLECTION_RELATION] {
+            if !publication_edges_from(tx, space, item, relation, None, 1)
+                .await?
+                .is_empty()
+            {
+                return Ok(None);
+            }
         }
     }
     Ok(Some(day))
