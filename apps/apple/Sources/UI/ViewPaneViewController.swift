@@ -278,8 +278,45 @@ final class ViewPaneViewController: UIViewController {
         }
     }
 
+    // Opt-in process launch measurement. Record only the first real, interactive
+    // viewport, never a query completion, loading placeholder or raw library data.
+    private static var awaitingFirstViewport = ProcessInfo.processInfo.environment["TROVE_MEASURE_LAUNCH"] == "1"
+    private var launchCheckScheduled = false
+
+    private func checkLaunchViewport() {
+        guard Self.awaitingFirstViewport, !launchCheckScheduled, viewIfLoaded?.window != nil else { return }
+        launchCheckScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            launchCheckScheduled = false
+            guard Self.awaitingFirstViewport, let window = viewIfLoaded?.window, window.isKeyWindow,
+                  let snapshot = currentSnapshot, snapshot.phase == .ready, !snapshot.rows.isEmpty,
+                  searchToggleButton.isEnabled else { return }
+            let point = searchToggleButton.convert(
+                CGPoint(x: searchToggleButton.bounds.midX, y: searchToggleButton.bounds.midY), to: window
+            )
+            guard window.hitTest(point, with: nil)?.isDescendant(of: searchToggleButton) == true else { return }
+            let visible: Bool
+            switch snapshot.layout {
+            case .list: visible = !listCollectionView.visibleCells.isEmpty
+            case .gallery: visible = !galleryCollectionView.visibleCells.isEmpty
+            case .column: visible = columnViews.contains { !$0.columnTableView.visibleCells.isEmpty }
+            }
+            guard visible else { return }
+            Self.awaitingFirstViewport = false
+            let event = "TroveInteractiveViewport \(ProcessInfo.processInfo.systemUptime)\n"
+            FileHandle.standardError.write(Data(event.utf8))
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        checkLaunchViewport()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        checkLaunchViewport()
         updateInspectorVisibility()
 
         let contentWidth = Double(contentArea.bounds.width)
@@ -1399,6 +1436,7 @@ final class ViewPaneViewController: UIViewController {
 
         // 3A-P1-8: Sync context changes back to Workspace so split clones & restart preserve full context.
         syncContextToWorkspaceIfChanged(snapshot)
+        checkLaunchViewport()
     }
 
     private func configureRerandomizeControl(for snapshot: ViewSnapshot) {
