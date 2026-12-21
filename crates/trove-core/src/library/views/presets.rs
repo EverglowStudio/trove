@@ -360,6 +360,9 @@ pub struct ProviderManifestMetadata {
     /// Supports isolated, account-authorized upgrades of a published file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quality_upgrade: bool,
+    /// Supports the views-only v2 policy for upgrades and allowance checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quality_views_only_v2: bool,
 }
 
 impl ProviderManifestMetadata {

@@ -349,6 +349,7 @@ fn capable_metadata() -> ProviderManifestMetadata {
         view: None,
         discovery_stats: false,
         quality_upgrade: false,
+        quality_views_only_v2: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![SubscriptionTargetCapabilities {
@@ -4420,6 +4421,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
         view: None,
         discovery_stats: false,
         quality_upgrade: false,
+        quality_views_only_v2: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![

@@ -133,6 +133,7 @@ impl RollingProvider {
             view: None,
             discovery_stats: false,
             quality_upgrade: false,
+            quality_views_only_v2: false,
             diagnostics: Vec::new(),
             subscriptions: Some(ProviderSubscriptionCapabilities {
                 targets: vec![SubscriptionTargetCapabilities {

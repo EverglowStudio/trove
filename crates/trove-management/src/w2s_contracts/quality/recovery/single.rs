@@ -6,6 +6,7 @@ const MEMBERS: [&str; 2] = ["book:page:1", "book:page:2"];
 
 #[derive(Clone)]
 struct Pages {
+    manifest: Manifest,
     describes: mpsc::UnboundedSender<String>,
     reply: Reply,
 }
@@ -19,7 +20,15 @@ enum Reply {
 
 fn pages(reply: Reply) -> (Pages, mpsc::UnboundedReceiver<String>) {
     let (describes, calls) = mpsc::unbounded_channel();
-    (Pages { describes, reply }, calls)
+    let manifest = Fixture(Arc::default(), None).manifest();
+    (
+        Pages {
+            manifest,
+            describes,
+            reply,
+        },
+        calls,
+    )
 }
 
 fn bytes(member: &str, source: bool) -> Vec<u8> {
@@ -29,7 +38,7 @@ fn bytes(member: &str, source: bool) -> Vec<u8> {
 
 impl Plugin for Pages {
     fn manifest(&self) -> Manifest {
-        Fixture(Arc::default(), None).manifest()
+        self.manifest.clone()
     }
 
     async fn discover_stream(
@@ -153,6 +162,52 @@ async fn wait_for_describe(host: &TestHost, calls: &mut mpsc::UnboundedReceiver<
         .await
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn single_request_waits_for_both_capabilities_across_provider_upgrades() {
+    run_import_contract(mixed_versions);
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn mixed_versions() {
+    let (mut plugin, mut calls) = pages(Reply::Source);
+    let supported = plugin.manifest.metadata.clone();
+    let legacy = ProviderManifestMetadata {
+        quality_upgrade: true,
+        ..Default::default()
+    };
+    plugin.manifest.metadata = serde_json::to_vec(&legacy).unwrap();
+    assert_eq!(
+        plugin.manifest.metadata.as_slice(),
+        br#"{"quality_upgrade":true}"#
+    );
+    // Ordinary import still creates both candidates on the legacy generation.
+    let (host, _) = prepare(&plugin, NOW + 900_000).await;
+    let check_deferred = |report: Value, count: u64| {
+        assert_eq!(report["single_consumed"], false, "{report}");
+        assert_eq!(report["queue"]["deferred"], count, "{report}");
+        assert_eq!(report["queue"]["unknown"], 0, "{report}");
+    };
+    check_deferred(status(&host).await, 1);
+    assert!(calls.try_recv().is_err());
+
+    plugin.manifest.artifact = "v2".into();
+    plugin.manifest.metadata = br#"{"quality_views_only_v2":true}"#.to_vec();
+    let host = restart(host, &plugin, NOW + 300_001).await;
+    check_deferred(status(&host).await, 2);
+    assert!(calls.try_recv().is_err());
+
+    plugin.manifest.artifact = "v3".into();
+    plugin.manifest.metadata = supported;
+    let host = restart(host, &plugin, NOW + 600_002).await;
+    let report = status(&host).await;
+    assert_eq!(report["single_consumed"], true, "{report}");
+    assert_eq!(report["queue"]["succeeded"], 1, "{report}");
+    assert_eq!(report["queue"]["unknown"], 0);
+    host.close().await;
+    assert!(MEMBERS.contains(&calls.try_recv().unwrap().as_str()));
+    assert!(calls.try_recv().is_err());
 }
 
 #[test]

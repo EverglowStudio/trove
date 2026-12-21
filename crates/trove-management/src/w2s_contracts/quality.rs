@@ -31,6 +31,7 @@ impl Plugin for Fixture {
             artifact: "v1".into(),
             metadata: serde_json::to_vec(&ProviderManifestMetadata {
                 quality_upgrade: true,
+                quality_views_only_v2: true,
                 ..Default::default()
             })
             .unwrap(),

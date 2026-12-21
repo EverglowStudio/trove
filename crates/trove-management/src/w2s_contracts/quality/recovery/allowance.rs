@@ -8,6 +8,7 @@ struct Probe {
 }
 
 enum Response {
+    LegacyManifest,
     Success,
     Limited(bool),
     Block {
@@ -21,6 +22,9 @@ enum Response {
 impl Plugin for Probe {
     fn manifest(&self) -> Manifest {
         let mut manifest = Fixture(self.calls.clone(), None).manifest();
+        if matches!(self.response, Response::LegacyManifest) {
+            manifest.metadata = br#"{"quality_upgrade":true}"#.to_vec();
+        }
         manifest.capabilities.push("action".into());
         manifest
     }
@@ -60,6 +64,7 @@ impl Plugin for Probe {
         assert!(input["allowance_expires_at_ms"].as_i64().unwrap() > 0);
         assert_eq!(input.as_object().unwrap().len(), 5);
         let (version, reserve) = match &self.response {
+            Response::LegacyManifest => panic!("legacy provider received an allowance request"),
             Response::Success => (2, 10_000),
             Response::Limited(with_delay) => {
                 let mut error = ConnectError::resource_exhausted("quality_rate_limited");
@@ -233,6 +238,7 @@ fn allowance_preserves_shared_limits_and_drains_revoked_calls() {
         "stopped",
         "missing",
         "revoked",
+        "legacy_manifest",
         "legacy",
         "wrong_reserve",
     ] {
@@ -267,6 +273,7 @@ async fn admission(scenario: &'static str) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let resume = Arc::new(tokio::sync::Notify::new());
     let response = match scenario {
+        "legacy_manifest" => Response::LegacyManifest,
         "limited" | "bare_limit" => Response::Limited(scenario == "limited"),
         "missing" => {
             host.management
@@ -293,6 +300,14 @@ async fn admission(scenario: &'static str) {
         response,
     })
     .await;
+    if scenario == "legacy_manifest" {
+        let report = status(&host).await;
+        assert_eq!(report["allowance_error"], false, "{report}");
+        assert!(!receipt.try_exists().unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        host.close().await;
+        return;
+    }
     if matches!(scenario, "limited" | "bare_limit" | "missing") {
         let report = status(&host).await;
         assert_eq!(report["inventory"]["candidates"], 0);

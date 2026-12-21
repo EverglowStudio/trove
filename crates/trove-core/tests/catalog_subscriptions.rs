@@ -1336,6 +1336,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
         view: None,
         discovery_stats: false,
         quality_upgrade: false,
+        quality_views_only_v2: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![
@@ -1436,6 +1437,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
         view: None,
         discovery_stats: false,
         quality_upgrade: false,
+        quality_views_only_v2: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![SubscriptionTargetCapabilities {
@@ -1458,6 +1460,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
         view: None,
         discovery_stats: false,
         quality_upgrade: false,
+        quality_views_only_v2: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![

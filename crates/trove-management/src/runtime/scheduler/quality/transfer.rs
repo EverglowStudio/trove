@@ -130,15 +130,12 @@ struct Credentials {
 }
 
 impl Plan {
-    async fn quality_plugin(&self, manager: &Management) -> Result<PluginHandle> {
+    async fn quality_plugin(&self, manager: &Management) -> Result<Option<PluginHandle>> {
         let plugin = manager.ensure_healthy_plugin(&self.config.provider).await?;
-        if !ProviderManifestMetadata::parse(&plugin.manifest().metadata)
-            .map_err(catalog_error)?
-            .quality_upgrade
-        {
-            return Err(Error::Disabled);
-        }
-        Ok(plugin)
+        // Check the pinned generation before either one-shot authorization is claimed.
+        let metadata =
+            ProviderManifestMetadata::parse(&plugin.manifest().metadata).map_err(catalog_error)?;
+        Ok((metadata.quality_upgrade && metadata.quality_views_only_v2).then_some(plugin))
     }
 
     async fn acquire(
@@ -183,10 +180,13 @@ impl Plan {
         if stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let plugin = self
+        let Some(plugin) = self
             .quality_plugin(manager)
             .await
-            .map_err(allowance::safe_error)?;
+            .map_err(allowance::safe_error)?
+        else {
+            return Ok(None);
+        };
         if !plugin
             .manifest()
             .capabilities
@@ -277,7 +277,11 @@ impl PageRun<'_> {
 
     pub(super) async fn download(&self, phase: &mut Phase) -> Result<Pending> {
         let config = &self.plan.config;
-        let plugin = self.plan.quality_plugin(self.manager).await?;
+        let plugin = self
+            .plan
+            .quality_plugin(self.manager)
+            .await?
+            .ok_or(Error::Disabled)?;
         let credentials = self.credentials().await?;
         let (attempt, permit) = self
             .plan
