@@ -214,24 +214,141 @@ async fn account_with(host: &TestHost, provider: &str, name: &str, payload: &Val
 
 #[test]
 fn allowance_preserves_shared_limits_and_drains_revoked_calls() {
-    run_import_contract(admission);
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn admission() {
+    // The deadline case advances Tokio time. Each scenario must start
+    // with a fresh clock for the SDK's real socket handshake.
     for scenario in [
         "limited",
         "bare_limit",
+        "expired",
         "changed",
         "stopped",
         "missing",
         "revoked",
     ] {
-        let now = 1_800_000_000_000;
-        let mut host =
-            TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+        run_import_contract(move || admission(scenario));
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn admission(scenario: &'static str) {
+    let now = 1_800_000_000_000;
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let account = create_account(&host.management.store, PROVIDER, "content")
+        .await
+        .account
+        .id
+        .to_string();
+    let budget = account_with(
+        &host,
+        PROVIDER,
+        "budget",
+        &json!({"version":1,"cookie":"session=budget"}),
+    )
+    .await;
+    let receipt = configure_check(&host, PROVIDER, &account, &budget);
+    if scenario == "expired" {
+        let path = host._root.path().join("quality-backfill.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["allowance_check"]["expires_at_ms"] = json!(now + 60_000);
+        std::fs::write(&path, config.to_string()).unwrap();
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let response = match scenario {
+        "limited" | "bare_limit" => Response::Limited(scenario == "limited"),
+        "missing" => {
+            host.management
+                .store
+                .delete_credential(&budget, 2, &id())
+                .await
+                .unwrap();
+            Response::Success
+        }
+        _ => Response::Block(tx, resume.clone()),
+    };
+    host.attach_plugin(Probe {
+        calls: calls.clone(),
+        account: budget.clone(),
+        response,
+    })
+    .await;
+    if matches!(scenario, "limited" | "bare_limit" | "missing") {
+        assert_eq!(status(&host).await["inventory"]["candidates"], 0);
+        for key in [&account, &budget] {
+            let held = host
+                .management
+                .store
+                .check_account_hold(SPACE, PROVIDER, key)
+                .await
+                .unwrap();
+            assert_eq!(
+                held,
+                match scenario {
+                    "limited" => Some(71_000),
+                    "bare_limit" => Some(300_000),
+                    _ => None,
+                }
+            );
+        }
+    } else {
+        let _ticks = host.management.start_history_scheduler_for_test(SPACE);
+        let lease = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let token = host._routes.watch_lease(lease.clone()).await.unwrap();
+        assert!(!token.is_cancelled());
+        let pending: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+        assert_eq!(pending["state"], "unconfirmed");
+        if scenario == "expired" {
+            // The route is already live. Expire the local request before
+            // the transport timeout without releasing the provider gate.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(61)).await;
+            tokio::time::resume();
+            assert_eq!(status(&host).await["queue"]["ready"], 0);
+        } else if scenario == "stopped" {
+            tokio::time::timeout(Duration::from_secs(8), host.management.close())
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            if scenario == "changed" {
+                host.management
+                    .store
+                    .delete_credential(&budget, 2, &id())
+                    .await
+                    .unwrap();
+            } else {
+                std::fs::remove_file(host._root.path().join("quality-backfill.json")).unwrap();
+            }
+            resume.notify_one();
+            assert_eq!(status(&host).await["queue"]["ready"], 0);
+        }
+        assert!(host._routes.watch_lease(lease).await.is_err());
+    }
+    let report: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+    assert_eq!(report["state"], "failed", "{scenario}");
+    assert!(report.get("allowance").is_none());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        usize::from(scenario != "missing")
+    );
+    host.close().await;
+}
+
+#[test]
+fn revocation_during_the_receipt_write_prevents_both_outbound_calls() {
+    run_import_contract(revoke_before_dispatch);
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn revoke_before_dispatch() {
+    for revoke_budget in [false, true] {
+        let mut host = TestHost::open().await;
         let calls = Arc::new(AtomicUsize::new(0));
-        let account = create_account(&host.management.store, PROVIDER, "content")
+        let content = create_account(&host.management.store, PROVIDER, "content")
             .await
             .account
             .id
@@ -243,82 +360,51 @@ async fn admission() {
             &json!({"version":1,"cookie":"session=budget"}),
         )
         .await;
-        let receipt = configure_check(&host, PROVIDER, &account, &budget);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let resume = Arc::new(tokio::sync::Notify::new());
-        let response = match scenario {
-            "limited" | "bare_limit" => Response::Limited(scenario == "limited"),
-            "missing" => {
-                host.management
-                    .store
-                    .delete_credential(&budget, 2, &id())
-                    .await
-                    .unwrap();
-                Response::Success
-            }
-            _ => Response::Block(tx, resume.clone()),
-        };
+        let path = configure_check(&host, PROVIDER, &content, &budget);
         host.attach_plugin(Probe {
             calls: calls.clone(),
             account: budget.clone(),
-            response,
+            response: Response::Success,
         })
         .await;
-        if matches!(scenario, "limited" | "bare_limit" | "missing") {
-            assert_eq!(status(&host).await["inventory"]["candidates"], 0);
-            for key in [&account, &budget] {
-                let held = host
-                    .management
-                    .store
-                    .check_account_hold(SPACE, PROVIDER, key)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    held,
-                    match scenario {
-                        "limited" => Some(71_000),
-                        "bare_limit" => Some(300_000),
-                        _ => None,
-                    }
-                );
-            }
+        let (key, rev) = if revoke_budget {
+            (budget, 2)
         } else {
-            let _ticks = host.management.start_history_scheduler_for_test(SPACE);
-            let lease = tokio::time::timeout(Duration::from_secs(8), rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            let token = host._routes.watch_lease(lease.clone()).await.unwrap();
-            assert!(!token.is_cancelled());
-            let pending: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
-            assert_eq!(pending["state"], "unconfirmed");
-            if scenario == "stopped" {
-                tokio::time::timeout(Duration::from_secs(8), host.management.close())
+            (content, 1)
+        };
+        let manager = Arc::downgrade(&host.management);
+        let receipt = path.clone();
+        let removed = Arc::new(tokio::sync::Notify::new());
+        let completed = removed.clone();
+        *host.management.allowance_claim_hook.lock().unwrap() = Some(Arc::new(move || {
+            let host = manager.upgrade().unwrap();
+            let key = key.clone();
+            let receipt = receipt.clone();
+            let completed = completed.clone();
+            Box::pin(async move {
+                let pending: Value =
+                    serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
+                assert_eq!(pending["state"], "unconfirmed");
+                host.store
+                    .delete_credential(&key, rev, &id())
                     .await
-                    .unwrap()
                     .unwrap();
-            } else {
-                if scenario == "changed" {
-                    host.management
-                        .store
-                        .delete_credential(&budget, 2, &id())
-                        .await
-                        .unwrap();
-                } else {
-                    std::fs::remove_file(host._root.path().join("quality-backfill.json")).unwrap();
-                }
-                resume.notify_one();
-                assert_eq!(status(&host).await["queue"]["ready"], 0);
-            }
-            assert!(host._routes.watch_lease(lease).await.is_err());
-        }
-        let report: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
-        assert_eq!(report["state"], "failed", "{scenario}");
-        assert!(report.get("allowance").is_none());
+                completed.notify_one();
+            })
+        }));
+        let preview = status(&host).await;
+        tokio::time::timeout(Duration::from_secs(1), removed.notified())
+            .await
+            .unwrap();
+        assert_eq!(preview["queue"]["ready"], 0);
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            usize::from(scenario != "missing")
+            0,
+            "received stale credentials"
         );
+        let status: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(status["state"], "failed");
+        assert!(status.get("allowance").is_none());
         host.close().await;
     }
 }

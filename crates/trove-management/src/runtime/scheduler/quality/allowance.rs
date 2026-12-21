@@ -49,6 +49,8 @@ fn persist(path: &std::path::Path, value: &serde_json::Value, initial: bool) -> 
 pub(super) struct Receipt {
     path: PathBuf,
     claimed: bool,
+    #[cfg(test)]
+    after_claim: Option<crate::runtime::AsyncTestHook>,
 }
 
 impl Receipt {
@@ -64,6 +66,10 @@ impl Receipt {
         .await??;
         if !self.claimed {
             return Err(Error::Conflict);
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.after_claim.take() {
+            hook().await;
         }
         Ok(())
     }
@@ -129,6 +135,12 @@ impl Plan {
         let mut receipt = Receipt {
             path,
             claimed: false,
+            #[cfg(test)]
+            after_claim: manager
+                .allowance_claim_hook
+                .lock()
+                .expect("allowance claim")
+                .take(),
         };
         // Enforce the same authorization deadline while queued for a route
         // and during the RPC. Drain cancellation before releasing either slot.

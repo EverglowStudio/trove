@@ -545,6 +545,8 @@ pub struct Management {
     #[cfg(test)]
     pub(crate) retry_after_bind_hook: Arc<Mutex<Option<AsyncTestHook>>>,
     #[cfg(test)]
+    pub(crate) allowance_claim_hook: Mutex<Option<AsyncTestHook>>,
+    #[cfg(test)]
     pub(crate) start_before_remember_hook: Arc<Mutex<Option<AsyncTestHook>>>,
     #[cfg(test)]
     pub(crate) start_before_insert_hook: Arc<Mutex<Option<AsyncTestHook>>>,
@@ -1164,6 +1166,8 @@ impl Management {
             active_projection_repair_loops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             retry_after_bind_hook: Default::default(),
+            #[cfg(test)]
+            allowance_claim_hook: Default::default(),
             #[cfg(test)]
             start_before_remember_hook: Default::default(),
             #[cfg(test)]
