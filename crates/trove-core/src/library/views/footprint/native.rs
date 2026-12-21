@@ -159,14 +159,14 @@ impl ViewPlan {
         old_ownership: &[NativeWorkOwnership],
         new_ownership: &[NativeWorkOwnership],
     ) -> Option<NativePartitionedRefresh> {
-        self.native_partitions_with_created_days(old_ownership, new_ownership, &BTreeMap::new())
+        self.native_partitions_with_days(old_ownership, new_ownership, &BTreeMap::new())
     }
 
-    fn native_partitions_with_created_days(
+    fn native_partitions_with_days(
         &self,
         old_ownership: &[NativeWorkOwnership],
         new_ownership: &[NativeWorkOwnership],
-        created_days: &BTreeMap<String, DateGroupKey>,
+        channel_days_by_work: &BTreeMap<String, DateGroupKey>,
     ) -> Option<NativePartitionedRefresh> {
         if !self.has_partitioned_native(&self.root) {
             return None;
@@ -267,7 +267,7 @@ impl ViewPlan {
                     &provider_dir,
                     &branch.next,
                     owner,
-                    created_days.get(&owner.work_id).copied(),
+                    channel_days_by_work.get(&owner.work_id).copied(),
                     &mut channel_days,
                     &mut dirty_subtrees,
                 )?;
@@ -356,7 +356,7 @@ fn mark_registered_provider_subtrees(
     provider_dir: &DirectoryKey,
     provider_node: &Node,
     owner: &NativeWorkOwnership,
-    created_day: Option<DateGroupKey>,
+    work_day: Option<DateGroupKey>,
     channel_days: &mut Vec<ChannelDay>,
     dirty_subtrees: &mut BTreeMap<String, DirectoryKey>,
 ) -> Option<()> {
@@ -494,7 +494,7 @@ fn mark_registered_provider_subtrees(
                             GroupValue::Item { id: id.clone() },
                             days,
                         );
-                        if let Some(key) = created_day
+                        if let Some(key) = work_day
                             && let Operation::Group {
                                 key:
                                     Grouping::Calendar {
@@ -985,17 +985,25 @@ async fn localize_native_in_tx(
     };
 
     let work_vec: Vec<String> = candidate_works.into_iter().collect();
-    let Some(new_ownership) =
+    let Some(mut new_ownership) =
         read_works_ownership_in_tx(tx, space, version, plan, &work_vec, &opts).await?
     else {
         return Ok(NativeRefreshPlan::Full);
     };
 
     let old_slice = old_ownership.unwrap_or(&[]);
-    let Some(partitions) = plan.native_partitions_with_created_days(
+    if old_slice.is_empty()
+        && let [owner] = new_ownership.owners.as_slice()
+        && let Some(day) = stable_channel_day(tx, space, plan, summary, owner).await?
+    {
+        new_ownership
+            .channel_days_by_work
+            .insert(owner.work_id.clone(), day);
+    }
+    let Some(partitions) = plan.native_partitions_with_days(
         old_slice,
         &new_ownership.owners,
-        &new_ownership.created_days,
+        &new_ownership.channel_days_by_work,
     ) else {
         return Ok(NativeRefreshPlan::Full);
     };
@@ -1020,13 +1028,13 @@ struct OwnershipReadOptions {
     old_owned_works: BTreeSet<String>,
 }
 
-// Keep creation evidence local to this summary. A saved or caller-supplied
+// Keep the day proof local to this summary. A saved or caller-supplied
 // ownership record can never authorize a day-only refresh.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct OwnershipSnapshot {
     owners: Vec<NativeWorkOwnership>,
-    created_days: BTreeMap<String, DateGroupKey>,
+    channel_days_by_work: BTreeMap<String, DateGroupKey>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1169,14 +1177,14 @@ async fn read_works_ownership_in_tx(
                 } else if item.summary.alive
                     && opts.created_work_ids.contains(work_id)
                     && !opts.old_owned_works.contains(work_id)
-                    && let Some(day) = created_channel_day(&item.properties, &plan.definition.dates)
+                    && let Some(day) = unit_channel_day(&item.properties, &plan.definition.dates)
                 {
                     // The creator arm excludes Works with a live collection.
                     // Only a new Work has no previous arm to invalidate.
                     if has_live_collection {
                         owner.creator_ids.clear();
                     }
-                    out.created_days.insert(work_id.clone(), day);
+                    out.channel_days_by_work.insert(work_id.clone(), day);
                 }
             }
             Some(presets::NativeViewLayout::SourceTree) => {
@@ -1284,11 +1292,105 @@ async fn read_works_ownership_in_tx(
     Ok(Some(out))
 }
 
+/// A same-parent edit to the sole representation can change a file name
+/// or its ordering, but cannot vacate a calendar bucket selected by a Work
+/// timestamp. Prove this from the entire summary and the retained graph.
+/// In particular a filtered Work, a changed arm or an Artifact-derived day
+/// must still rebuild the channel, including its old calendar.
+#[cfg(not(target_arch = "wasm32"))]
+async fn stable_channel_day(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    plan: &ViewPlan,
+    summary: &ItemChangeSummary,
+    owner: &NativeWorkOwnership,
+) -> ItemResult<Option<DateGroupKey>> {
+    use crate::library::catalog::facts::{
+        DATE_FACTS, DISPLAY_UNIT_REF, PRESENTATION_FACTS, SOURCE_KEY,
+    };
+
+    if !summary.existing_edges_changed
+        || summary.edge_reparented
+        || !summary.added_edges.is_empty()
+        || summary.relations.len() != 1
+        || !summary.relations.contains(ARTIFACT_FILE_RELATION)
+        || summary.edge_endpoint_ids.len() != 2
+        || summary.files_changed
+        || summary.lifecycle_membership
+        || !summary.membership_item_ids.is_empty()
+        || !summary.created_item_ids.is_empty()
+        || !summary.title_item_ids.is_empty()
+        || summary.touched_item_ids.len() != 2
+        || !summary.touched_item_ids.contains(&owner.work_id)
+        || !summary.properties.iter().all(|key| {
+            matches!(key.as_str(), DATE_FACTS | PRESENTATION_FACTS | SOURCE_KEY)
+                || key == TimeField::BindingImported.property()
+        })
+        || owner.include_unowned
+        || owner.creator_ids.len() != 1
+        || !owner.collection_ids.is_empty()
+        || !matches!(
+            provider_layout(plan, owner.provider.as_deref()),
+            Some(presets::NativeViewLayout::ChannelDateFlat)
+        )
+        || !matches!(&plan.matching.query.predicate, ItemPredicate::Filter { filter }
+            if filter.types == [WORK_TYPE] && filter.properties.is_empty())
+    {
+        return Ok(None);
+    }
+    let work = &owner.work_id;
+    let Some(unit) = publication_item(tx, space, work).await? else {
+        return Ok(None);
+    };
+    let Some(day) = unit_channel_day(&unit.properties, &plan.definition.dates) else {
+        return Ok(None);
+    };
+    let links = publication_edges_from(tx, space, work, WORK_ARTIFACT_RELATION, None, 2).await?;
+    let [link] = links.as_slice() else {
+        return Ok(None);
+    };
+    let artifact = &link.child;
+    if !link.visible
+        || artifact == work
+        || !summary.touched_item_ids.contains(artifact)
+        || !summary.edge_endpoint_ids.contains(artifact)
+    {
+        return Ok(None);
+    }
+    let Some(member) = publication_item(tx, space, artifact).await? else {
+        return Ok(None);
+    };
+    if !member.summary.types.iter().any(|ty| ty == ARTIFACT_TYPE)
+        || member.properties.contains_key(DISPLAY_UNIT_REF)
+    {
+        return Ok(None);
+    }
+    let bindings =
+        publication_edges_from(tx, space, artifact, ARTIFACT_FILE_RELATION, None, 2).await?;
+    let [binding] = bindings.as_slice() else {
+        return Ok(None);
+    };
+    if !binding.visible
+        || summary.touched_item_ids.contains(&binding.child)
+        || !summary.edge_endpoint_ids.contains(&binding.child)
+    {
+        return Ok(None);
+    }
+    // Refuse shared or ambiguous reverse paths, including retained tombstones.
+    for (child, edge) in [(artifact, link), (&binding.child, binding)] {
+        let parents = publication_edges_to(tx, space, child, &edge.relation, None, 2).await?;
+        if !matches!(parents.as_slice(), [parent] if parent.id == edge.id) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(day))
+}
+
 /// Only the leading Work-owned fields of `native_dates` are independent of
 /// branch witnesses. Within each field an instant outranks a civil day.
 /// An invalid fact or a required Artifact reduction leaves the channel dirty.
 #[cfg(not(target_arch = "wasm32"))]
-fn created_channel_day(
+fn unit_channel_day(
     properties: &crate::library::ItemProperties,
     dates: &DatePolicy,
 ) -> Option<DateGroupKey> {

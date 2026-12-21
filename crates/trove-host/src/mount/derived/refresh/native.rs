@@ -456,8 +456,8 @@ pub(in crate::mount::derived) async fn ancestors(
         {
             grouped_providers.insert(raw);
         }
-        // Only the native localizer can emit a day as a dirty subtree. It
-        // requires a created Work and a decisive unit date. A broader dirty
+        // Day-only refreshes require a new Work or a proven same-day
+        // representation edit with a decisive Work date. A broader dirty
         // scope from ANY summary page overrides that proof below.
         if dirty_subtrees.contains(raw)
             && let [_, provider, _, channel, day] = key.groups.as_slice()
@@ -554,9 +554,8 @@ pub(in crate::mount::derived) async fn ancestors(
         if additions[&channel].len() > MAX_NEW_DAYS {
             continue;
         }
-        // Only created Works with proven unit dates produce day-only dirty
-        // subtrees. Confirm absent days against the exact saved query before
-        // inserting them (filtered Works need not produce a visible day).
+        // Same-day edits retain the installed day. Confirm new days against
+        // the saved query since a filtered Work can be invisible.
         let key: DirectoryKey = decode(&channel, MAX_DERIVED_KEY_BYTES)?;
         let mut ordered = BTreeMap::new();
         for day in days {
