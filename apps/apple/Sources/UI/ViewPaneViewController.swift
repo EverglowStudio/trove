@@ -3068,10 +3068,11 @@ private final class CompactListRowCell: UICollectionViewCell {
         onTriggerRowAction: ((ViewRow, AvailableAction, String?) -> Void)?
     ) -> [UIButton] {
         actions.map { action in
+            let input = action.input?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var config = UIButton.Configuration.tinted()
             config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
             config.cornerStyle = .capsule
-            config.title = Self.labelForRowAction(action)
+            config.title = Self.labelForRowAction(action.key, input: input)
             config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
                 var attrs = incoming
                 attrs.font = .systemFont(ofSize: 11, weight: .semibold)
@@ -3086,16 +3087,9 @@ private final class CompactListRowCell: UICollectionViewCell {
             btn.setContentHuggingPriority(.required, for: .horizontal)
             btn.heightAnchor.constraint(lessThanOrEqualToConstant: 24).isActive = true
 
-            let defaultPayload = Self.defaultPayloadJson(for: action)
-            btn.addAction(UIAction { _ in
-                guard isEnabled else { return }
-                onTriggerRowAction?(row, action, defaultPayload)
-            }, for: .touchUpInside)
-
-            // Secondary menu for unparameterized `work.rate` so users can also pick 1..5 stars or Clear.
-            if (action.key == "work.rate" || action.key == "rate_work")
-                && (action.input?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            {
+            // The Rust registry's bare input descriptors carry no rating value.
+            let isRating = action.key == "work.rate" || action.key == "rate_work"
+            if isRating && (input.isEmpty || input == "stars" || input == "preset") {
                 var menuItems: [UIAction] = (1...5).reversed().map { stars in
                     UIAction(title: "\(stars) ★") { _ in
                         guard isEnabled else { return }
@@ -3107,40 +3101,31 @@ private final class CompactListRowCell: UICollectionViewCell {
                     onTriggerRowAction?(row, action, #"{"clear":true}"#)
                 })
                 btn.menu = UIMenu(title: "Rate Work", children: menuItems)
+                btn.showsMenuAsPrimaryAction = true
+            } else {
+                // Leave explicit action.input values for Rust to parse.
+                let isClear = action.key == "work.clearRating" || action.key == "work.clear_rating"
+                let payload = isClear && input.isEmpty ? #"{"clear":true}"# : nil
+                btn.addAction(UIAction { _ in
+                    guard isEnabled else { return }
+                    onTriggerRowAction?(row, action, payload)
+                }, for: .touchUpInside)
             }
             return btn
         }
     }
 
-    private static func labelForRowAction(_ action: AvailableAction) -> String {
-        switch action.key {
+    private static func labelForRowAction(_ key: String, input: String) -> String {
+        switch key {
         case "work.rate", "rate_work":
-            if let input = action.input?.trimmingCharacters(in: .whitespacesAndNewlines), !input.isEmpty {
-                if let stars = Int(input), (1...5).contains(stars) {
-                    return "★\(stars)"
-                }
-                return "★"
+            if let stars = Int(input), (1...5).contains(stars) {
+                return "★\(stars)"
             }
-            return "★5"
+            return "★"
         case "work.clearRating", "work.clear_rating":
             return "Clear"
         default:
-            return action.key.split(separator: ".").last.map { String($0).capitalized } ?? action.key
-        }
-    }
-
-    private static func defaultPayloadJson(for action: AvailableAction) -> String? {
-        if let input = action.input?.trimmingCharacters(in: .whitespacesAndNewlines), !input.isEmpty {
-            // Rust parses `action.input` automatically when `payload_json` is nil.
-            return nil
-        }
-        switch action.key {
-        case "work.rate", "rate_work":
-            return #"{"stars":5}"#
-        case "work.clearRating", "work.clear_rating":
-            return #"{"clear":true}"#
-        default:
-            return nil
+            return key.split(separator: ".").last.map { String($0).capitalized } ?? key
         }
     }
 }

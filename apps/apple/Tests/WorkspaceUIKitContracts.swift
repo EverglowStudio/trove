@@ -1813,7 +1813,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
             } else if let exact = obj["rating100"] as? Int {
                 input = .exact(Int64(exact))
             } else {
-                input = .stars(5)
+                throw UiError(code: .invalidArgument, message: "Missing explicit rating value")
             }
         } else if let preset = action.input, let stars = UInt8(preset.trimmingCharacters(in: .whitespacesAndNewlines)), (1...5).contains(stars) {
             input = .stars(stars)
@@ -6212,6 +6212,80 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     // MARK: Wave S4A-5 (A05): Custom View `presentation.columns` (Wide & Compact) & Row `availableActions` Execution
 
+    func testS4AA05RowRatingButtonRequiresExplicitMenuSelection() async throws {
+        let initial = ViewSnapshot(sessionId: "sess-view-1", viewId: "recent_imports", title: "Works")
+        let driver = ContractViewDriver(initial: initial)
+        let app = ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()),
+            views: [initial.sessionId: driver]
+        )
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1",
+            sessionId: initial.sessionId, viewId: initial.viewId
+        )
+        _ = try mountInWindow(pane, size: CGSize(width: 800, height: 600))
+        try await eventually { pane.currentSnapshot != nil }
+
+        func rowButton(id: String, key: String) throws -> UIButton {
+            pane.view.layoutIfNeeded()
+            pane.compactListCollectionView.layoutIfNeeded()
+            let cell = try XCTUnwrap(pane.compactListCollectionView.cellForItem(at: IndexPath(item: 0, section: 0)))
+            return try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.\(id).\(key)", in: cell) as? UIButton)
+        }
+
+        let cases: [(source: ViewSourceKind, key: String, input: String?, choice: String?, rating: Int64?)] = [
+            (.works, "work.clearRating", nil, nil, nil),
+            (.works, "work.clear_rating", nil, nil, nil),
+            (.works, "work.rate", nil, "1 ★", 20),
+            (.works, "work.rate", "stars", "2 ★", 40),
+            (.works, "work.rate", "  ", "3 ★", 60),
+            (.works, "work.rate", "preset", "4 ★", 80),
+            (.search, "work.rate", "stars", "5 ★", 100),
+            (.search, "work.rate", "stars", "Clear Rating", nil),
+        ]
+        for (index, test) in cases.enumerated() {
+            let id = "row-\(index)"
+            app.actionCenter.setWorkState(workId: id, rating100: 60, versionCounter: 1)
+            let row = ViewRow(
+                rowId: id, workId: id, title: id,
+                availableActions: [AvailableAction(key: test.key, scope: .row, enabled: true, disabledReason: nil, input: test.input)],
+                currentRating100: 60, workVersion: app.actionCenter.currentVersion(for: id)
+            )
+            try driver.pushCustomSnapshot { old in
+                ViewSnapshot(sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                             sourceKind: test.source, generation: old.generation + 1, rows: [row])
+            }
+            try await eventually { pane.currentSnapshot?.rows.first?.rowId == id }
+            let button = try rowButton(id: id, key: test.key)
+            XCTAssertTrue(button.isEnabled)
+            if let choice = test.choice {
+                XCTAssertEqual(button.configuration?.title, "★")
+                XCTAssertTrue(button.showsMenuAsPrimaryAction)
+                let actions = try XCTUnwrap(button.menu).children.compactMap { $0 as? UIAction }
+                XCTAssertEqual(actions.map(\.title), ["5 ★", "4 ★", "3 ★", "2 ★", "1 ★", "Clear Rating"])
+                button.sendActions(for: [.primaryActionTriggered, .touchUpInside])
+                button.sendAction(try XCTUnwrap(actions.first { $0.title == choice }))
+            } else {
+                XCTAssertNil(button.menu)
+                button.sendActions(for: .touchUpInside)
+            }
+            try await eventually { app.actionCenter.committedReceipts.last?.workId == id }
+            let dispatches = app.actionCenter.rowActionDispatches.filter { $0.rowId == id }
+            XCTAssertEqual(dispatches.count, 1, "Opening the menu must not dispatch a rating")
+            XCTAssertEqual(dispatches.first?.actionKey, test.key)
+            let expectedPayload = test.rating.map { #"{"stars":\#($0 / 20)}"# } ?? #"{"clear":true}"#
+            XCTAssertEqual(dispatches.first?.payloadJson, expectedPayload)
+            XCTAssertEqual(app.actionCenter.currentRating(for: id), test.rating)
+        }
+
+        _ = await host.setReadOnlyCeiling(true)
+        try await eventually { pane.currentSnapshot?.readOnlyCeiling == true }
+        let readOnlyRow = try XCTUnwrap(pane.currentSnapshot?.rows.first)
+        XCTAssertFalse(try rowButton(id: readOnlyRow.rowId, key: "work.rate").isEnabled)
+    }
+
     func testS4AA05CustomViewPresentationColumnsWideCompactAndRowAvailableActionsExecution() async throws {
         let defaultWideCols = [
             ListColumnSpec(fieldKey: "work.title", label: "Title", width: 220, minWidth: 140, sortable: true, compactPriority: 0),
@@ -6302,6 +6376,8 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertFalse(allLabelTexts(in: cusWideCell).joined(separator: " ").contains("StudioSource"), "A05: Custom wide row MUST hide work.source")
         let wideActionBtn = try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.w-row-1.work.rate", in: cusWideCell) as? UIButton)
         XCTAssertTrue(wideActionBtn.isEnabled)
+        XCTAssertNil(wideActionBtn.menu)
+        XCTAssertFalse(wideActionBtn.showsMenuAsPrimaryAction)
         XCTAssertNil(findView(withAccessibilityId: "trove.row.action.w-row-1.work.rate", in: defWideCell))
 
         // 2. Tap the custom view's row action button -> executes through ActionCenter & receives a real confirmed write receipt!
@@ -6310,6 +6386,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
             appDriver.actionCenter.committedReceipts.contains(where: { $0.workId == "work-a05" && $0.newRating100 == 100 })
         }
         XCTAssertEqual(appDriver.actionCenter.rowActionDispatches.first?.actionKey, "work.rate")
+        XCTAssertNil(appDriver.actionCenter.rowActionDispatches.first?.payloadJson)
         XCTAssertEqual(appDriver.actionCenter.currentRating(for: "work-a05"), 100)
 
         // 3. COMPACT layout comparison: force both views into compact mode -> Default shows `"StudioSource"`, Custom STILL HIDES `"StudioSource"` AND keeps row action button!
