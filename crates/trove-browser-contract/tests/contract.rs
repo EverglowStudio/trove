@@ -275,6 +275,11 @@ fn optional_page_metadata_selected_asset_ids_and_observed_snapshot_are_backward_
 
     // ObservedSnapshot is accepted for site providers and rejected for generic browser.
     let snapshot = ObservedSnapshot {
+        references: Some(trove_browser_contract::ObservedReferences {
+            reply_to: Some("work-41".into()),
+            quotes: Some("work-17".into()),
+            ..Default::default()
+        }),
         schema: "work_snapshot_v1".into(),
         work_id: "work-42".into(),
         canonical_url: "https://site.invalid/works/42".into(),
@@ -317,6 +322,13 @@ fn optional_page_metadata_selected_asset_ids_and_observed_snapshot_are_backward_
             },
         ],
     };
+
+    let mut contradictory = snapshot.clone();
+    contradictory.references.as_mut().unwrap().is_reply = Some(false);
+    assert_eq!(contradictory.validate(), Err(Error::Invalid));
+    let mut circular = snapshot.clone();
+    circular.references.as_mut().unwrap().quotes = Some(snapshot.work_id.clone());
+    assert_eq!(circular.validate(), Err(Error::Invalid));
 
     let mut browser_with_snapshot = base.clone();
     browser_with_snapshot.observed_snapshot = Some(snapshot.clone());

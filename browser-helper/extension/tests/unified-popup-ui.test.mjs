@@ -3340,6 +3340,8 @@ test("unified popup auto-rescans when tab_observations_updated upgrades fallback
   await new Promise((r) => setImmediate(r));
   assert.equal(sniffReads, 1);
 
+  await elements.get("ui-toggle-all").emit("click");
+  assert.deepEqual(ui.getState().selectedIds, []);
   // Passive observation arrives for current tab -> popup upgrades live with zero manual refresh!
   observations = [{
     adapterId: "obs-upgrade",
@@ -3363,6 +3365,7 @@ test("unified popup auto-rescans when tab_observations_updated upgrades fallback
   assert.equal(elements.get("ui-route-badge").textContent, "API 零请求观测");
   assert.equal(elements.get("capture-refresh-hint").hidden, true);
 
+  assert.deepEqual(ui.getState().selectedIds, [], "new evidence must not undo explicit deselection");
   // Once upgraded (refreshHint === null and items present), further pushes do NOT rescan or reset selection.
   runtimeListeners[0]({ type: "tab_observations_updated", tabId: 77 });
   await new Promise((r) => setImmediate(r));

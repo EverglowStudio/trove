@@ -78,6 +78,43 @@ pub struct ObservedAsset {
     pub index: Option<u32>,
 }
 
+/// Direct references only. An absent flag means the observation is inconclusive.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedReferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quotes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_reply: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_quote: Option<bool>,
+}
+
+impl ObservedReferences {
+    pub fn identifiers(&self) -> impl Iterator<Item = &str> {
+        [
+            self.conversation_id.as_deref(),
+            self.reply_to.as_deref(),
+            self.reply_author.as_deref(),
+            self.quotes.as_deref(),
+            self.quote_author.as_deref(),
+            self.author_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 /// Site-agnostic structured work/asset projection passively observed from a
 /// page session by a site adapter. Never carries secrets or raw headers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +134,8 @@ pub struct ObservedSnapshot {
     pub published_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<ObservedReferences>,
     pub assets: Vec<ObservedAsset>,
 }
 
@@ -183,6 +222,22 @@ impl ObservedSnapshot {
         }
         schema_id(&self.schema)?;
         compact_token(&self.work_id, 256)?;
+        if let Some(r) = &self.references {
+            for id in r.identifiers() {
+                compact_token(id, 256)?;
+            }
+            if r.reply_to.as_ref() == Some(&self.work_id)
+                || r.quotes.as_ref() == Some(&self.work_id)
+                || (r.is_reply == Some(false) && (r.reply_to.is_some() || r.reply_author.is_some()))
+                || (r.is_quote == Some(false) && (r.quotes.is_some() || r.quote_author.is_some()))
+                || r.author_id
+                    .as_ref()
+                    .zip(self.author.as_ref())
+                    .is_some_and(|(id, author)| id != &author.id)
+            {
+                return Err(Error::Invalid);
+            }
+        }
         validate_public_url(&self.canonical_url)?;
         if let Some(author) = &self.author {
             author.validate()?;

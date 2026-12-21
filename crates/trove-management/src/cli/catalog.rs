@@ -112,6 +112,8 @@ enum CatalogCommand {
         #[command(flatten)]
         page: Page,
     },
+    #[command(about = "stdin 读取 ItemQueryPageRequest，按页读取作品属性和总数")]
+    WorksPage,
     #[command(
         about = "stdin 读取 scope/predicate/order；Children/Parents 用 ScopeEdge 筛选逐边断言"
     )]
@@ -244,6 +246,7 @@ impl CatalogArgs {
             | CatalogCommand::AuthorWorks { .. }
             | CatalogCommand::TagWorks { .. }
             | CatalogCommand::Works { .. }
+            | CatalogCommand::WorksPage
             | CatalogCommand::Query { .. }
             | CatalogCommand::Issues { .. }
             | CatalogCommand::Stats { .. }
@@ -480,6 +483,7 @@ async fn execute(
         CatalogCommand::TagWorks { tag_id, page } => {
             output(&catalog.works_by_tag(tag_id, page.after, page.limit).await?)
         }
+        CatalogCommand::WorksPage => output(&catalog.works_page(stdin_json()?).await?),
         CatalogCommand::Works { page } => output(
             &catalog
                 .works(stdin_query()?, page.after, page.limit)

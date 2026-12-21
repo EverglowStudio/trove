@@ -872,3 +872,16 @@ test("sub-frame webRequest responses never overwrite or conflict with top-level 
     ["https://cdn.example/embedded.mp4"]
   );
 });
+
+test("passive references preserve negative evidence and never truncate external IDs", () => {
+  const { snapshot } = sanitizePassiveObservation({
+    work_id: "post:42",
+    references: {
+      conversation_id: "post:4", reply_to: "post:40", is_quote: false,
+      quotes: "q".repeat(257), reply_author: "invalid id", headers: { cookie: "secret" }
+    }
+  });
+  assert.deepEqual(snapshot.references, {
+    conversation_id: "post:4", reply_to: "post:40", is_quote: false
+  });
+});

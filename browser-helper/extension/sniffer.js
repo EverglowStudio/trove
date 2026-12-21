@@ -1,4 +1,4 @@
-import { networkUrl } from "./protocol.js";
+import { observedReferences, networkUrl } from "./protocol.js";
 
 export const DEFAULT_MIN_IMAGE_DIMENSION = 200;
 export const MAX_OBSERVATION_ITEM_BYTES = 64 * 1024;
@@ -76,6 +76,8 @@ export function sanitizePassiveObservation(raw) {
   }
   const workId = cleanSingleLine(raw.work_id, 256);
   if (workId) out.work_id = workId;
+  const references = observedReferences(raw.references);
+  if (references && workId) out.references = references;
   const title = cleanSingleLine(raw.title, 1024);
   if (title) out.title = title;
   const summary = cleanBoundedText(raw.summary, 8192);

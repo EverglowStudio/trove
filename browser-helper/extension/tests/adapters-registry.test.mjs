@@ -198,6 +198,7 @@ test("sanitizeCaptureDescriptor preserves Rust ObservedSnapshot work_snapshot_v1
   const snapshot = {
     schema: "work_snapshot_v1",
     work_id: "site-a:post:42",
+    references: { reply_to: "site-a:post:40", is_quote: false, token: "must-strip" },
     canonical_url: "https://site-a.example/author_a/status/42",
     author: {
       id: "123456789",
@@ -239,6 +240,7 @@ test("sanitizeCaptureDescriptor preserves Rust ObservedSnapshot work_snapshot_v1
   assert.deepEqual(desc.observedSnapshot, {
     schema: "work_snapshot_v1",
     work_id: "site-a:post:42",
+    references: { reply_to: "site-a:post:40", is_quote: false },
     canonical_url: "https://site-a.example/author_a/status/42",
     author: {
       id: "123456789",

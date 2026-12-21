@@ -111,3 +111,17 @@ export function validateCaptureReceipt(value, id, expiresAt, count) {
   }
   return value;
 }
+
+// Keep the same allowlist on both sides of the per-tab observation buffer.
+// A shortened identifier could refer to another work, so never truncate it.
+export function observedReferences(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const refs = {};
+  for (const key of ["conversation_id", "reply_to", "reply_author", "quotes", "quote_author", "author_id"]) {
+    if (typeof raw[key] === "string" && /^[a-zA-Z0-9_.:-]{1,256}$/.test(raw[key])) refs[key] = raw[key];
+  }
+  for (const key of ["is_reply", "is_quote"]) {
+    if (typeof raw[key] === "boolean") refs[key] = raw[key];
+  }
+  return Object.keys(refs).length ? refs : null;
+}

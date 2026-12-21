@@ -647,6 +647,7 @@ fn whole_snapshot_and_partial_selection_site_captures_admit_cleanly() {
     cap.media.clear();
     cap.selected_asset_ids = vec!["p0".into()];
     cap.observed_snapshot = Some(ObservedSnapshot {
+        references: None,
         schema: "work_snapshot_v1".into(),
         work_id: "work-42".into(),
         canonical_url: "https://capture.invalid/work/42".into(),
@@ -1147,6 +1148,7 @@ async fn fallback_node_account_resolution_enforces_origin_ambiguity_snapshot_and
     // 5. Passive observed_snapshot MUST NEVER attach node account credentials.
     let mut with_snapshot = cap.clone();
     with_snapshot.observed_snapshot = Some(ObservedSnapshot {
+        references: None,
         schema: "work_snapshot_v1".into(),
         work_id: "w-1".into(),
         canonical_url: "https://origin-a.invalid/works/100".into(),
@@ -1686,6 +1688,7 @@ async fn capture_replay_spec_strictly_rejects_secret_headers_and_round_trips_bin
 
         let mut bad_snap = capture("alpha");
         bad_snap.observed_snapshot = Some(trove_browser_contract::ObservedSnapshot {
+            references: None,
             schema: "work_snapshot_v1".into(),
             work_id: "w-1".into(),
             canonical_url: "https://capture.invalid/work/1".into(),

@@ -333,9 +333,15 @@ impl CaptureReplaySpec {
             body,
             published_at,
             tags,
+            references,
             assets,
         }) = observed_snapshot
         {
+            if let Some(refs) = references {
+                for id in refs.identifiers() {
+                    check_public_text(id, "capture replay reference id")?;
+                }
+            }
             check_public_text(schema, "capture replay snapshot schema")?;
             check_public_text(work_id, "capture replay snapshot work_id")?;
             check_public_url(canonical_url, "capture replay snapshot canonical_url")?;

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 pub use snapshot::{
     CapturedPageMetadata, MAX_OBSERVED_ASSETS, MAX_OBSERVED_SNAPSHOT_BYTES, MAX_PAGE_SUMMARY_BYTES,
     MAX_PAGE_TAGS, MAX_SELECTED_ASSETS, ObservedAsset, ObservedAssetKind, ObservedAuthor,
-    ObservedSnapshot,
+    ObservedReferences, ObservedSnapshot,
 };
 pub use validation::{http_url, text, unix_ms};
 

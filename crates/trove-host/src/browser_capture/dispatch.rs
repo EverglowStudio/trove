@@ -820,6 +820,7 @@ mod tests {
     #[test]
     fn partial_selection_and_observed_snapshot_dispatch_only_selected_assets_with_work_meta() {
         let snapshot = ObservedSnapshot {
+            references: None,
             schema: "work_snapshot_v1".into(),
             work_id: "work-100".into(),
             canonical_url: "https://site.invalid/works/100".into(),
@@ -999,6 +1000,7 @@ mod tests {
             });
         }
         let snapshot = ObservedSnapshot {
+            references: None,
             schema: "work_snapshot_v1".into(),
             work_id: "work-oversized".into(),
             canonical_url: "https://origin-a.invalid/works/oversized".into(),

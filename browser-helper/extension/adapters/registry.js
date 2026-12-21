@@ -1,4 +1,4 @@
-import { networkUrl, pageUrl } from "../protocol.js";
+import { observedReferences, networkUrl, pageUrl } from "../protocol.js";
 import { registerPageAdapter, resetPageAdapters } from "../page-capture.js";
 
 const ADAPTER_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -593,6 +593,8 @@ function sanitizeObservedSnapshot(raw) {
   }
   const workId = cleanSingleLine(raw.work_id, 256);
   if (workId) out.work_id = workId;
+  const references = observedReferences(raw.references);
+  if (references && workId) out.references = references;
   const canonicalUrl = safeHttpUrl(raw.canonical_url);
   if (canonicalUrl) out.canonical_url = canonicalUrl;
   if (raw.author && typeof raw.author === "object" && !Array.isArray(raw.author)) {

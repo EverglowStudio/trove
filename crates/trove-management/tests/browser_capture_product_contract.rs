@@ -1440,6 +1440,7 @@ async fn snapshotless_cookieless_capture_attaches_origin_bound_node_account_and_
     // 3. Passive `observed_snapshot.is_some()` capture on matching origin MUST NEVER attach node credentials.
     seen.lock().unwrap().clear();
     let snapshot = ObservedSnapshot {
+        references: None,
         schema: "work_snapshot_v1".into(),
         work_id: "w3".into(),
         canonical_url: "https://origin-a.invalid/works/w3".into(),

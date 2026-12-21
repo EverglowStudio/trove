@@ -2081,6 +2081,7 @@ export function initUnifiedUi({
       pill.addEventListener("click", (event) => {
         event?.stopPropagation?.();
         applyQualitySelection(item, variant.id);
+        item.manualQualityId = variant.id;
         reconcileSelection(item);
         const probe = hlsProbeStates.get(item.id)?.playlist;
         if (probe?.totalDurationSec && variant.bitrate_bps && !variant.size_bytes) {
@@ -2915,10 +2916,10 @@ export function initUnifiedUi({
     }
     if (obsRescansForRoute >= 3) return;
     obsRescansForRoute += 1;
-    void scanCurrentPage();
+    void scanCurrentPage({ upgrade: true });
   }
 
-  async function scanCurrentPage({ verifyCreatorId = null } = {}) {
+  async function scanCurrentPage({ verifyCreatorId = null, upgrade = false } = {}) {
     const generation = ++scanGeneration;
     scanInFlight = true;
     rescanAfterObservation = false;
@@ -3041,8 +3042,9 @@ export function initUnifiedUi({
         descriptor = { ...descriptor, pageMetadata, page_metadata: pageMetadata };
       }
 
-      const observedAuthor = observedSnapshots.find((snap) => snap?.author)?.author
-        ?? descriptor?.observedSnapshot?.author
+      const observedAuthor = descriptor?.observedSnapshot?.author
+        ?? observedSnapshots.find((snap) => snap?.author
+          && (!descriptor?.workExternalId || snap.work_id === descriptor.workExternalId))?.author
         ?? null;
       const resolvedAuthor = resolveAuthorForUrl(tab.url, { observedAuthor, domSnapshot, descriptor });
       const scannedAuthor = isSubscribableAuthor(resolvedAuthor)
@@ -3055,6 +3057,12 @@ export function initUnifiedUi({
           && scannedContext.documentId === documentId) {
         return !rescanAfterObservation;
       }
+      const sameWork = upgrade && scannedContext?.tabId === tab.id && scannedContext.url === tab.url
+        && scannedContext.documentId === documentId && currentDescriptor?.provider === descriptor.provider
+        && currentDescriptor.workExternalId === descriptor.workExternalId;
+      const previous = new Map(sameWork ? currentItems.map((item) => [item.id, item]) : []);
+      const edits = sameWork && manuallyToggledIds.size > 0;
+      const checked = selectedIds;
       authorDescriptor = scannedAuthor;
       authorTags = [...(authorDescriptor?.prefill_tags ?? [])];
       authorTagMode = authorDescriptor?.default_tag_mode ?? "all";
@@ -3074,16 +3082,25 @@ export function initUnifiedUi({
       currentItems = (descriptor.items ?? []).map((item) => {
         const copy = { ...item };
         if (Array.isArray(copy.qualities) && copy.qualities.length) {
-          applyQualitySelection(copy, copy.selected_quality_id ?? copy.selectedQualityId ?? null);
+          const quality = previous.get(item.id)?.manualQualityId;
+          if (quality && copy.qualities.some((q) => q.id === quality)) copy.manualQualityId = quality;
+          applyQualitySelection(copy, copy.manualQualityId ?? copy.selected_quality_id ?? copy.selectedQualityId ?? null);
         }
         return copy;
       });
       currentViewMode = resolveDefaultViewMode();
       // Default all selectable items checked; initial dedup resolution below will
       // automatically deselect items confirmed published in catalog unless manually toggled.
-      manuallyToggledIds = new Set();
-      autoDeselectedIds = new Set();
-      selectedIds = new Set(selectableItems().map((item) => item.id));
+      if (sameWork) {
+        for (const item of previous.values()) {
+          if (item.deepSearch && !currentItems.some((candidate) => candidate.id === item.id)) currentItems.push(item);
+        }
+      }
+      const ids = selectableItems().map((item) => item.id);
+      // Never expand a hand-picked subset as late observations add attachments.
+      manuallyToggledIds = new Set(edits ? ids.filter((id) => manuallyToggledIds.has(id) || !previous.has(id)) : []);
+      autoDeselectedIds = new Set(edits ? ids.filter((id) => autoDeselectedIds.has(id)) : []);
+      selectedIds = new Set(edits ? ids.filter((id) => checked.has(id)) : ids);
       expandedIds = new Set();
       lastAnchorIndex = null;
       gridDetailItemId = null;
@@ -3106,6 +3123,7 @@ export function initUnifiedUi({
       if (generation !== scanGeneration) return;
       renderCaptureList();
       autoProbeVisibleHlsItems(6);
+      return sameWork;
     } catch {
       if (generation === scanGeneration) renderCaptureList();
     } finally {
@@ -3335,6 +3353,18 @@ export function initUnifiedUi({
     }
 
     if (!currentDescriptor || !currentTab?.url || !scannedContext) return;
+    if (currentDescriptor.refreshHint && matchSiteAdapter(currentTab.url)?.passiveObserver
+        && !currentItems.some((item) => item.deepSearch)) {
+      submitting = true;
+      renderFooter();
+      const stable = await scanCurrentPage({ upgrade: true });
+      submitting = false;
+      renderFooter();
+      if (!stable || !selectedIds.size) {
+        if (feedback) feedback.textContent = "页面或附件已变化，请核对后重新选择。";
+        return;
+      }
+    }
     const allSelectable = selectableItems();
     const chosen = allSelectable.filter((item) => selectedIds.has(item.id));
     click.selection = Math.round(performance.now() - click.start);
