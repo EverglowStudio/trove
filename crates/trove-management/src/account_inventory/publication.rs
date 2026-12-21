@@ -726,17 +726,29 @@ pub(super) async fn prepare_publication<'a>(
         }
     }
     for (target, entry) in desired {
+        let mut effective_rule = rule.clone();
+        if !effective_rule.subscription.manual_only
+            && metadata
+                .and_then(|meta| meta.subscription_capabilities(rule.kind, &entry.target_key))
+                .is_some_and(|caps| caps.manual_only)
+        {
+            effective_rule.subscription.manual_only = true;
+        }
         if let Some(meta) = metadata {
-            meta.validate_subscription_config(rule.kind, &entry.target_key, &rule.subscription)
+            meta.validate_subscription_config(
+                effective_rule.kind,
+                &entry.target_key,
+                &effective_rule.subscription,
+            )
                 .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
-        } else if rule.subscription.initial_window.is_some()
-            || rule.subscription.filters.video_quality.is_some()
+        } else if effective_rule.subscription.initial_window.is_some()
+            || effective_rule.subscription.filters.video_quality.is_some()
         {
             return Err(Error::Invalid(
                 "provider plugin does not declare support for requested subscription options",
             ));
         }
-        let default_window = if rule.subscription.initial_window.is_none() {
+        let default_window = if effective_rule.subscription.initial_window.is_none() {
             metadata
                 .and_then(|meta| meta.subscription_capabilities(rule.kind, &entry.target_key))
                 .and_then(|caps| caps.effective_default_initial_window())
@@ -744,7 +756,7 @@ pub(super) async fn prepare_publication<'a>(
             None
         };
         let draft = make_draft(
-            &rule,
+            &effective_rule,
             provider,
             &entry.target_key,
             entry.display_name.as_deref(),

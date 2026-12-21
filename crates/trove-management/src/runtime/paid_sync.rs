@@ -910,6 +910,10 @@ impl Management {
         let mirror_policy_allows_pause = live_rule
             .as_ref()
             .is_none_or(|r| r.rule.mode == ReconciliationMode::Mirror && r.rule.paid_only);
+        let plugin_metadata = self.plugin_metadata(&preview.provider).await;
+        let rule_manual_only = live_rule
+            .as_ref()
+            .is_some_and(|r| r.rule.subscription.manual_only);
         let library = self.store.library(&preview.workspace_id)?;
 
         {
@@ -924,7 +928,7 @@ impl Management {
                 let status = status_from_i32(item.status)?;
                 let step_outcome = match status {
                     PaidSyncItemStatus::Added => {
-                        let draft = SubscriptionDraft {
+                        let requested_draft = SubscriptionDraft {
                             kind: preview.subscription_kind,
                             title: if item.display_name.is_empty() {
                                 item.target_key.clone()
@@ -939,6 +943,7 @@ impl Management {
                             config: SubscriptionConfig {
                                 enabled: true,
                                 interval_secs: preview.interval_secs,
+                                manual_only: false,
                                 filters: Default::default(),
                                 route_policy: preview.route_policy.clone(),
                                 execution_node_id: self.store.node_id.clone(),
@@ -947,7 +952,21 @@ impl Management {
                                 initial_window: None,
                             },
                         };
-                        draft
+                        let mut resolved_draft = requested_draft.clone();
+                        if rule_manual_only
+                            || plugin_metadata
+                                .as_ref()
+                                .and_then(|meta| {
+                                    meta.subscription_capabilities(
+                                        preview.subscription_kind,
+                                        &item.target_key,
+                                    )
+                                })
+                                .is_some_and(|caps| caps.manual_only)
+                        {
+                            resolved_draft.config.manual_only = true;
+                        }
+                        resolved_draft
                             .validate()
                             .map_err(super::subscriptions::catalog_error)?;
                         let ensure_cmd = deterministic_item_command_id(
@@ -962,7 +981,11 @@ impl Management {
                         )?;
                         let (sub, created) = library
                             .catalog()
-                            .ensure_subscription_outcome(ensure_cmd, draft)
+                            .ensure_subscription_outcome_with_defaults(
+                                ensure_cmd,
+                                &requested_draft,
+                                resolved_draft,
+                            )
                             .await
                             .map_err(super::subscriptions::catalog_error)?;
                         let same_owner = sub.subscription.source_provider == preview.provider
@@ -1279,7 +1302,9 @@ impl Management {
                                                     let _ = self
                                                         .store
                                                         .complete_subscription_enabled_command(
-                                                            &key, &prepared,
+                                                            &key,
+                                                            &prepared,
+                                                            updated.subscription.config.manual_only,
                                                         )
                                                         .await?;
                                                 }
@@ -1657,6 +1682,7 @@ mod tests {
             config: SubscriptionConfig {
                 enabled: true,
                 interval_secs: DEFAULT_INTERVAL_SECS,
+                manual_only: false,
                 filters: Default::default(),
                 route_policy: SubscriptionRoute::Inherit,
                 execution_node_id: node_id.clone(),
@@ -1848,7 +1874,7 @@ mod tests {
             .await
             .unwrap();
         let _ = store
-            .complete_subscription_enabled_command(&pause_key, &prepared)
+            .complete_subscription_enabled_command(&pause_key, &prepared, false)
             .await
             .unwrap();
 

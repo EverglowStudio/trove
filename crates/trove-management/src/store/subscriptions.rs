@@ -13,7 +13,7 @@ use sea_orm::{ActiveModelTrait, IntoActiveModel};
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     catalog::{
-        ResolvedInitialWindow, SUBSCRIPTION_RUN_CONTEXT_KEY, SubscriptionFilters,
+        ResolvedInitialWindow, SUBSCRIPTION_RUN_CONTEXT_KEY, SubscriptionConfig, SubscriptionFilters,
         SubscriptionInitialWindow, SubscriptionItem, SubscriptionRoute, SubscriptionRunContext,
         canonical_rfc3339_utc, subscription_revision_counter,
     },
@@ -97,8 +97,12 @@ fn next_window(
 pub(crate) fn has_pending_preview(row: &states::Model) -> Result<bool> {
     Ok(next_window(&windows(row)?, false).is_some())
 }
-fn scheduled(row: &states::Model, enabled: bool) -> Result<bool> {
-    Ok(row.paused_reason.is_none() && (enabled || has_pending_preview(row)?))
+fn has_pending_window(row: &states::Model, enabled: bool) -> Result<bool> {
+    Ok(next_window(&windows(row)?, enabled).is_some())
+}
+fn scheduled(row: &states::Model, config: &SubscriptionConfig) -> Result<bool> {
+    Ok(row.paused_reason.is_none()
+        && ((config.enabled && !config.manual_only) || has_pending_window(row, config.enabled)?))
 }
 
 fn checkpoint_due_ms(
@@ -463,7 +467,7 @@ impl ManagementStore {
             {
                 return Err(Error::Conflict);
             }
-            if scheduled(&row, item.subscription.config.enabled)? == row.next_check_at_ms.is_some()
+            if scheduled(&row, &item.subscription.config)? == row.next_check_at_ms.is_some()
             {
                 return Ok(row);
             }
@@ -476,7 +480,7 @@ impl ManagementStore {
                 if row.workspace_id != workspace || row.provider_id != draft.source_provider {
                     return Err(Error::Conflict);
                 }
-                let scheduled = scheduled(&row, draft.config.enabled)?;
+                let scheduled = scheduled(&row, &draft.config)?;
                 if scheduled == row.next_check_at_ms.is_some() {
                     return Ok(row);
                 }
@@ -501,7 +505,7 @@ impl ManagementStore {
                 retry_keys: Set(b"[]".to_vec()),
                 skip_keys: Set(b"[]".to_vec()),
                 seeded: Set(false),
-                next_check_at_ms: Set(draft.config.enabled.then_some(now)),
+                next_check_at_ms: Set((draft.config.enabled && !draft.config.manual_only).then_some(now)),
                 active_command_id: Set(None),
                 paused_reason: Set(None),
                 paused_credential_revision: Set(None),
@@ -827,11 +831,24 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn put_backfill(
         &self,
         key: &SubscriptionKey,
         input: PutSubscriptionBackfillRequest,
         now: i64,
+    ) -> Result<()> {
+        self.put_backfill_with_schedule(key, input, now, true, false)
+            .await
+    }
+
+    pub(crate) async fn put_backfill_with_schedule(
+        &self,
+        key: &SubscriptionKey,
+        input: PutSubscriptionBackfillRequest,
+        now: i64,
+        enabled: bool,
+        manual_only: bool,
     ) -> Result<()> {
         uuid(&input.window_id)?;
         if input.after == history::MARKER {
@@ -909,12 +926,15 @@ impl ManagementStore {
             let credential_paused = row.paused_reason.is_some();
             let mut model = row.into_active_model();
             model.backfill_windows = Set(history::pack_for_admission(&queue)?);
+            let has_queued = next_window(&queue, enabled).is_some();
             if !archive
                 && !credential_paused
-                && (is_preview || model.next_check_at_ms.as_ref().is_some())
+                && (is_preview || has_queued || model.next_check_at_ms.as_ref().is_some())
             {
                 model.next_check_at_ms =
                     Set(Some(earliest_check(&tx, &key.item_id, now, None).await?));
+            } else if archive && manual_only && !credential_paused && !has_queued {
+                model.next_check_at_ms = Set(None);
             }
             model.update(&tx).await?;
             Ok(())
@@ -2080,7 +2100,7 @@ impl ManagementStore {
             if !config.enabled || state.paused_reason.is_some() {
                 return Ok(None);
             }
-        } else if !scheduled(&state, config.enabled)?
+        } else if !scheduled(&state, config)?
             || state.next_check_at_ms.is_none_or(|due| due > now)
         {
             return Ok(None);
@@ -2142,6 +2162,9 @@ impl ManagementStore {
         } else {
             next_window(&queue, config.enabled).cloned()
         };
+        if config.manual_only && matches!(admission, Admission::Scheduled) && window.is_none() {
+            return Ok(None);
+        }
         let dry = window.as_ref().is_some_and(|w| w.dry_run);
         let process = if dry {
             None
@@ -2764,9 +2787,12 @@ impl ManagementStore {
                 }
             }
             let mut history = current.into_active_model();
+            let wake = reuse
+                || !item.subscription.config.manual_only
+                || has_pending_window(&row, item.subscription.config.enabled)?;
             let mut runtime = row.into_active_model();
             runtime.paused_reason = Set(None);
-            runtime.next_check_at_ms = Set(Some(now));
+            runtime.next_check_at_ms = Set(wake.then_some(now));
             if reuse {
                 runtime.active_command_id = Set(Some(run.command_id.clone()));
                 history.finished_at_ms = Set(None);
@@ -2869,6 +2895,7 @@ impl ManagementStore {
         &self,
         key: &SubscriptionKey,
         prepared: &records::SubscriptionEnabledCommandReceipt,
+        manual_only: bool,
     ) -> Result<Option<String>> {
         let tx = self.begin().await?;
         let result = async {
@@ -2901,11 +2928,12 @@ impl ManagementStore {
             }
             let now = self.now_ms();
             let active_command_id = row.active_command_id.clone();
+            let wake = !manual_only || has_pending_window(&row, prepared.enabled)?;
             let mut runtime = row.into_active_model();
             runtime.paused_reason = Set(None);
             runtime.paused_credential_revision = Set(None);
             runtime.active_command_id = Set(None);
-            runtime.next_check_at_ms = Set(Some(now));
+            runtime.next_check_at_ms = Set(wake.then_some(now));
             runtime.update(&tx).await?;
             let mut reclaim = None;
             if let Some(abandoned_id) = active_command_id {
@@ -3210,16 +3238,31 @@ impl ManagementStore {
                 outcome.files.all_expected_published_and_projected;
             let next = item.and_then(|item| {
                 let config = &item.subscription.config;
-                let pending = next_window(&queue, config.enabled).is_some();
+                let pending_window = next_window(&queue, config.enabled);
+                let pending = pending_window.is_some();
+                let independent_pending_window = pending_window
+                    .is_some_and(|window| current.window_id.as_deref() != Some(window.window_id.as_str()));
                 if pause || (!config.enabled && !pending) {
                     None
                 } else if automatic {
-                    // A credential pause clears the ordinary due time.
-                    Some(state.next_check_at_ms.unwrap_or(now))
+                    if config.manual_only && !pending {
+                        None
+                    } else {
+                        // A credential pause clears the ordinary due time.
+                        Some(state.next_check_at_ms.unwrap_or(now))
+                    }
                 } else if let Some((decision, _)) = decision {
-                    Some(now.saturating_add(decision.wait_ms))
-                } else if (completed || outcome.state == "previewed") && pending {
+                    if config.manual_only && !pending {
+                        None
+                    } else {
+                        Some(now.saturating_add(decision.wait_ms))
+                    }
+                } else if ((completed || outcome.state == "previewed") && pending)
+                    || (config.manual_only && independent_pending_window)
+                {
                     Some(now)
+                } else if config.manual_only {
+                    None
                 } else {
                     let due = now.saturating_add(i64::from(config.interval_secs) * 1000);
                     if ordinary

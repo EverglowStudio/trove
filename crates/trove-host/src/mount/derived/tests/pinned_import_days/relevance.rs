@@ -83,6 +83,7 @@ impl DateFixture {
                     config: SubscriptionConfig {
                         enabled: false,
                         interval_secs: 3600,
+                        manual_only: false,
                         filters: Default::default(),
                         route_policy: Default::default(),
                         execution_node_id: "fixture-node".into(),
@@ -852,6 +853,7 @@ async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_autho
                 config: SubscriptionConfig {
                     enabled: true,
                     interval_secs: 3600,
+                    manual_only: false,
                     filters: Default::default(),
                     route_policy: Default::default(),
                     execution_node_id: "fixture-node".into(),

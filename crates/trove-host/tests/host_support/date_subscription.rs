@@ -112,6 +112,7 @@ async fn prepare(
         config: SubscriptionConfig {
             enabled: false,
             interval_secs: 3600,
+            manual_only: false,
             execution_node_id: node.into(),
             parent_item_id: None,
             account_ref: Some(account),

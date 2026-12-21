@@ -3947,6 +3947,7 @@ fn build_subscription_draft(
         config: SubscriptionConfig {
             enabled: true,
             interval_secs: 3600,
+            manual_only: false,
             filters: SubscriptionFilters {
                 include_tag_mode: (!include_tags.is_empty())
                     .then(|| to_core_tag_mode(include_tag_mode)),

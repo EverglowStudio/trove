@@ -283,6 +283,7 @@ async fn unified_identity_reconciles_historical_slug_live_plugin_and_subscriptio
                 config: SubscriptionConfig {
                     enabled: true,
                     interval_secs: 3600,
+                    manual_only: false,
                     filters: SubscriptionFilters::default(),
                     route_policy: SubscriptionRoute::Direct,
                     execution_node_id: "node-a".into(),
@@ -2645,6 +2646,7 @@ async fn subscription_binding_rejects_legacy_missing_publication_provider_and_bi
         config: SubscriptionConfig {
             enabled: true,
             interval_secs: 3600,
+            manual_only: false,
             filters: SubscriptionFilters::default(),
             route_policy: SubscriptionRoute::Direct,
             execution_node_id: "node-a".into(),

@@ -135,6 +135,7 @@ async fn ensure_disabled(h: &Harness, source: &str) -> (SubscriptionKey, Subscri
         config: SubscriptionConfig {
             enabled: false,
             interval_secs: 3600,
+            manual_only: false,
             execution_node_id: "fixture-peer".into(),
             parent_item_id: None,
             account_ref: None,

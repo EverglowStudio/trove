@@ -187,6 +187,7 @@ fn sample_subscription_draft(provider: &str, account_id: &str, target: &str) -> 
         config: SubscriptionConfig {
             enabled: true,
             interval_secs: 3600,
+            manual_only: false,
             filters: SubscriptionFilters::default(),
             route_policy: SubscriptionRoute::Direct,
             execution_node_id: "node-1".into(),

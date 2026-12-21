@@ -218,6 +218,7 @@ fn sample_rule(
         subscription: SubscriptionConfig {
             enabled: true,
             interval_secs: 86_400,
+            manual_only: false,
             account_ref: Some(account_id.to_string()),
             execution_node_id: store.node_id.clone(),
             route_policy: SubscriptionRoute::Direct,
@@ -395,6 +396,7 @@ async fn create_subscription(
         config: SubscriptionConfig {
             enabled: true,
             interval_secs: 3600,
+            manual_only: false,
             account_ref: Some(account_id.to_string()),
             execution_node_id: store.node_id.clone(),
             route_policy: SubscriptionRoute::Direct,
@@ -3182,6 +3184,7 @@ fn rolling_plugin_metadata() -> ProviderManifestMetadata {
                 retry_scan: false,
                 continuous_history: true,
                 history_target: true,
+                manual_only: false,
             }],
         }),
     }
@@ -3753,6 +3756,7 @@ async fn create_history_capable_subscription(
         config: SubscriptionConfig {
             enabled,
             interval_secs: 3600,
+            manual_only: false,
             account_ref: Some(account_id.to_string()),
             execution_node_id: mgmt.store.node_id.clone(),
             route_policy: SubscriptionRoute::Direct,

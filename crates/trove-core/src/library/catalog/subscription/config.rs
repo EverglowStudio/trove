@@ -253,6 +253,8 @@ impl SubscriptionRoute {
 pub struct SubscriptionConfig {
     pub enabled: bool,
     pub interval_secs: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_only: bool,
     #[serde(default)]
     pub filters: SubscriptionFilters,
     #[serde(default, skip_serializing_if = "SubscriptionRoute::is_inherit")]

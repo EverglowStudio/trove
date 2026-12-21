@@ -366,6 +366,7 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
             config: SubscriptionConfig {
                 enabled: true,
                 interval_secs: 3600,
+                manual_only: false,
                 filters: SubscriptionFilters::default(),
                 route_policy: SubscriptionRoute::Direct,
                 execution_node_id: h.platform.identity().await.unwrap(),

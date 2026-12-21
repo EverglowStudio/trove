@@ -343,6 +343,7 @@ impl Plugin for SyntheticPlugin {
                     retry_scan: false,
                     continuous_history: false,
                     history_target: false,
+                    manual_only: false,
                 }],
             }),
         })
@@ -857,6 +858,7 @@ impl TestHost {
             config: SubscriptionConfig {
                 enabled,
                 interval_secs: 3600,
+                manual_only: false,
                 filters: Default::default(),
                 route_policy,
                 execution_node_id: self.node_id.clone(),
@@ -3419,6 +3421,7 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
                     subscription: SubscriptionConfig {
                         enabled: true,
                         interval_secs: 3600,
+                        manual_only: false,
                         filters: Default::default(),
                         route_policy: SubscriptionRoute::Inherit,
                         execution_node_id: host.node_id.clone(),
@@ -3666,6 +3669,7 @@ async fn p0_05_paid_sync_capability_identity_isolation_and_managed_pause_guards(
                 config: SubscriptionConfig {
                     enabled: true,
                     interval_secs: 3600,
+                    manual_only: false,
                     filters: Default::default(),
                     route_policy: SubscriptionRoute::Inherit,
                     execution_node_id: host.node_id.clone(),
@@ -3691,6 +3695,7 @@ async fn p0_05_paid_sync_capability_identity_isolation_and_managed_pause_guards(
                 config: SubscriptionConfig {
                     enabled: true,
                     interval_secs: 3600,
+                    manual_only: false,
                     filters: Default::default(),
                     route_policy: SubscriptionRoute::Inherit,
                     execution_node_id: host.node_id.clone(),
@@ -3716,6 +3721,7 @@ async fn p0_05_paid_sync_capability_identity_isolation_and_managed_pause_guards(
                 config: SubscriptionConfig {
                     enabled: true,
                     interval_secs: 3600,
+                    manual_only: false,
                     filters: Default::default(),
                     route_policy: SubscriptionRoute::Inherit,
                     execution_node_id: host.node_id.clone(),
@@ -3973,6 +3979,7 @@ async fn p0_05_paid_sync_capability_identity_isolation_and_managed_pause_guards(
                     subscription: SubscriptionConfig {
                         enabled: true,
                         interval_secs: 3600,
+                        manual_only: false,
                         filters: Default::default(),
                         route_policy: SubscriptionRoute::Inherit,
                         execution_node_id: host.node_id.clone(),
@@ -4449,6 +4456,7 @@ async fn c03_indeterminate_paid_rows_mark_preview_incomplete_and_protect_local_s
                     subscription: SubscriptionConfig {
                         enabled: true,
                         interval_secs: 3600,
+                        manual_only: false,
                         filters: Default::default(),
                         route_policy: SubscriptionRoute::Inherit,
                         execution_node_id: host.node_id.clone(),

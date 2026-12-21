@@ -372,6 +372,7 @@ fn capable_metadata() -> ProviderManifestMetadata {
                 retry_scan: false,
                 continuous_history: false,
                 history_target: false,
+                manual_only: false,
             }],
         }),
     }
@@ -394,6 +395,7 @@ pub(crate) fn base_draft(
         config: SubscriptionConfig {
             enabled: true,
             interval_secs: 3600,
+            manual_only: false,
             filters: SubscriptionFilters::default(),
             route_policy: SubscriptionRoute::Direct,
             execution_node_id: node_id.into(),
@@ -4439,6 +4441,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
                     retry_scan: false,
                     continuous_history: false,
                     history_target: false,
+                    manual_only: false,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::PublicIdentity,
@@ -4451,6 +4454,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
                     retry_scan: false,
                     continuous_history: false,
                     history_target: false,
+                    manual_only: false,
                 },
             ],
         }),

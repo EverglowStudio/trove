@@ -327,6 +327,20 @@ impl Catalog<'_> {
             .await
     }
 
+    /// Ensure a subscription returning `(item, created)` whose idempotency digest
+    /// binds `requested` while a fresh creation applies `resolved` defaults.
+    pub async fn ensure_subscription_outcome_with_defaults(
+        &self,
+        command_id: String,
+        requested: &SubscriptionDraft,
+        resolved: SubscriptionDraft,
+    ) -> Result<(SubscriptionItem, bool), ConnectError> {
+        let intent =
+            self.subscription_intent(&command_id, "trove:subscription:ensure", requested)?;
+        self.subscription_command_outcome(intent, || self.prepare_binding(&resolved))
+            .await
+    }
+
     async fn prepare_binding(
         &self,
         draft: &SubscriptionDraft,

@@ -580,8 +580,16 @@ impl Worker {
             };
             if !rule.include_targets.is_empty() {
                 for target in &rule.include_targets {
+                    let mut effective_subscription = rule.subscription.clone();
+                    if !effective_subscription.manual_only
+                        && metadata
+                            .subscription_capabilities(rule.kind, target)
+                            .is_some_and(|caps| caps.manual_only)
+                    {
+                        effective_subscription.manual_only = true;
+                    }
                     metadata
-                        .validate_subscription_config(rule.kind, target, &rule.subscription)
+                        .validate_subscription_config(rule.kind, target, &effective_subscription)
                         .map_err(|error| Error::Catalog(Arc::new(error)))?;
                 }
             } else {

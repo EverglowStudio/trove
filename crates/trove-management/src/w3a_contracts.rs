@@ -433,6 +433,7 @@ fn mock_target_caps() -> SubscriptionTargetCapabilities {
         retry_scan: false,
         continuous_history: false,
         history_target: false,
+        manual_only: false,
     }
 }
 
@@ -1230,6 +1231,7 @@ impl VirtualHost {
             subscription: SubscriptionConfig {
                 enabled: true,
                 interval_secs: 86_400,
+                manual_only: false,
                 account_ref: Some(account_id.to_string()),
                 execution_node_id: self.management.store.node_id.clone(),
                 route_policy: SubscriptionRoute::Direct,
@@ -2817,6 +2819,7 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
                 config: SubscriptionConfig {
                     enabled: true,
                     interval_secs: 3600,
+                    manual_only: false,
                     account_ref: Some(acc_a.to_string()),
                     execution_node_id: host.management.store.node_id.clone(),
                     route_policy: SubscriptionRoute::Direct,
@@ -7237,6 +7240,7 @@ async fn w3a_p1_whoami_guards_inflight_wake_and_mirror_filter_exclusion() {
                     config: SubscriptionConfig {
                         enabled: true,
                         interval_secs: 86_400,
+                        manual_only: false,
                         account_ref: Some(acc_subrun.to_string()),
                         execution_node_id: host.management.store.node_id.clone(),
                         route_policy: SubscriptionRoute::Direct,

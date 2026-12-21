@@ -8,6 +8,9 @@ use trove_core::library::{
         facts::{MediaKind, SOURCE_PROVIDER},
         *,
     },
+    views::presets::{
+        ProviderManifestMetadata, ProviderSubscriptionCapabilities, SubscriptionTargetCapabilities,
+    },
 };
 use weft_core::{ErrorCode, items::MAX_ITEM_PROPERTIES_BYTES, service::Owner};
 
@@ -23,6 +26,7 @@ fn draft(kind: SubscriptionKind, remote: &str) -> SubscriptionDraft {
         config: SubscriptionConfig {
             enabled: false,
             interval_secs: 3600,
+            manual_only: false,
             filters: SubscriptionFilters::default(),
             route_policy: SubscriptionRoute::Direct,
             execution_node_id: "node-a".into(),
@@ -291,6 +295,59 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
     );
     drop(library);
     owner.close().await.unwrap();
+}
+
+#[test]
+fn manual_only_subscription_config_and_target_capability_contracts() {
+    let mut cfg = draft(SubscriptionKind::Collection, "collection:manual").config;
+    assert!(!cfg.manual_only);
+    let default_json = serde_json::to_value(&cfg).unwrap();
+    assert!(default_json.get("manual_only").is_none());
+    let decoded_default: SubscriptionConfig = serde_json::from_value(default_json).unwrap();
+    assert!(!decoded_default.manual_only);
+
+    cfg.manual_only = true;
+    let manual_json = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(manual_json["manual_only"], json!(true));
+    let decoded_manual: SubscriptionConfig = serde_json::from_value(manual_json).unwrap();
+    assert!(decoded_manual.manual_only);
+
+    let manual_cap = SubscriptionTargetCapabilities {
+        kind: SubscriptionKind::Collection,
+        target_prefix: Some("manual:".into()),
+        initial_windows: vec![],
+        default_initial_window: None,
+        video_qualities: vec![],
+        filter_rebind: false,
+        author_username: false,
+        retry_scan: false,
+        continuous_history: false,
+        history_target: false,
+        manual_only: true,
+    };
+    let meta = ProviderManifestMetadata {
+        subscriptions: Some(ProviderSubscriptionCapabilities {
+            targets: vec![manual_cap.clone()],
+        }),
+        ..Default::default()
+    };
+    meta.validate().unwrap();
+    let mut periodic_cfg = cfg.clone();
+    periodic_cfg.manual_only = false;
+    assert!(
+        meta.validate_subscription_config(
+            SubscriptionKind::Collection,
+            "manual:orders",
+            &periodic_cfg,
+        )
+        .is_err()
+    );
+    meta.validate_subscription_config(SubscriptionKind::Collection, "manual:orders", &cfg)
+        .unwrap();
+
+    let mut invalid_cap = manual_cap;
+    invalid_cap.continuous_history = true;
+    assert!(invalid_cap.validate().is_err());
 }
 
 #[tokio::test]
@@ -1360,6 +1417,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     retry_scan: false,
                     continuous_history: true,
                     history_target: true,
+                    manual_only: false,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::PublicIdentity,
@@ -1372,6 +1430,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     retry_scan: false,
                     continuous_history: false,
                     history_target: false,
+                    manual_only: false,
                 },
             ],
         }),
@@ -1451,6 +1510,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                 retry_scan: false,
                 continuous_history: false,
                 history_target: false,
+                manual_only: false,
             }],
         }),
     };
@@ -1475,6 +1535,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     retry_scan: false,
                     continuous_history: false,
                     history_target: false,
+                    manual_only: false,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::Collection,
@@ -1487,6 +1548,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     retry_scan: false,
                     continuous_history: false,
                     history_target: false,
+                    manual_only: false,
                 },
             ],
         }),

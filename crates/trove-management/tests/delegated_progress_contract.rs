@@ -79,6 +79,7 @@ fn delegated_subscription_draft(worker_node: &str) -> SubscriptionDraft {
         config: SubscriptionConfig {
             enabled: true,
             interval_secs: 3600,
+            manual_only: false,
             execution_node_id: worker_node.into(),
             parent_item_id: None,
             account_ref: None,

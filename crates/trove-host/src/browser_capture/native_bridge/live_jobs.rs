@@ -2824,6 +2824,7 @@ mod tests {
             config: trove_core::library::catalog::SubscriptionConfig {
                 enabled: true,
                 interval_secs: 3600,
+                manual_only: false,
                 execution_node_id: "delegated-worker-node".into(),
                 parent_item_id: None,
                 account_ref: None,

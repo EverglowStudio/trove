@@ -25,6 +25,9 @@ pub(super) fn select(
     caps: Option<&SubscriptionTargetCapabilities>,
     now: i64,
 ) -> Result<Option<SubscriptionBackfillWindow>> {
+    if item.subscription.config.manual_only {
+        return Ok(None);
+    }
     let Some(caps) = caps.filter(|caps| caps.continuous_history) else {
         return Ok(None);
     };

@@ -6866,6 +6866,7 @@ enum SubscriptionRoute: Sendable, Codable, Equatable, Hashable {
 struct SubscriptionConfig: Sendable, Codable, Equatable, Hashable {
     let enabled: Bool
     let intervalSecs: UInt32
+    let manualOnly: Bool
     let filters: SubscriptionFilters
     let routePolicy: SubscriptionRoute
     let executionNodeId: String
@@ -6876,6 +6877,7 @@ struct SubscriptionConfig: Sendable, Codable, Equatable, Hashable {
     enum CodingKeys: String, CodingKey {
         case enabled
         case intervalSecs = "interval_secs"
+        case manualOnly = "manual_only"
         case filters
         case routePolicy = "route_policy"
         case executionNodeId = "execution_node_id"
@@ -6887,6 +6889,7 @@ struct SubscriptionConfig: Sendable, Codable, Equatable, Hashable {
     init(
         enabled: Bool = true,
         intervalSecs: UInt32 = 3600,
+        manualOnly: Bool = false,
         filters: SubscriptionFilters = .init(),
         routePolicy: SubscriptionRoute = .inherit,
         executionNodeId: String = "local",
@@ -6896,6 +6899,7 @@ struct SubscriptionConfig: Sendable, Codable, Equatable, Hashable {
     ) {
         self.enabled = enabled
         self.intervalSecs = intervalSecs
+        self.manualOnly = manualOnly
         self.filters = filters
         self.routePolicy = routePolicy
         self.executionNodeId = executionNodeId
@@ -6908,6 +6912,7 @@ struct SubscriptionConfig: Sendable, Codable, Equatable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decode(Bool.self, forKey: .enabled)
         intervalSecs = try c.decode(UInt32.self, forKey: .intervalSecs)
+        manualOnly = try c.decodeIfPresent(Bool.self, forKey: .manualOnly) ?? false
         filters = try c.decodeIfPresent(SubscriptionFilters.self, forKey: .filters) ?? .init()
         routePolicy = try c.decodeIfPresent(SubscriptionRoute.self, forKey: .routePolicy) ?? .inherit
         executionNodeId = try c.decode(String.self, forKey: .executionNodeId)
@@ -6920,6 +6925,9 @@ struct SubscriptionConfig: Sendable, Codable, Equatable, Hashable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(enabled, forKey: .enabled)
         try c.encode(intervalSecs, forKey: .intervalSecs)
+        if manualOnly {
+            try c.encode(manualOnly, forKey: .manualOnly)
+        }
         try c.encode(filters, forKey: .filters)
         if routePolicy != .inherit {
             try c.encode(routePolicy, forKey: .routePolicy)
@@ -6957,6 +6965,7 @@ struct SubscriptionTargetCapabilities: Sendable, Codable, Equatable, Hashable {
     let retryScan: Bool
     let continuousHistory: Bool
     let historyTarget: Bool
+    let manualOnly: Bool
 
     enum CodingKeys: String, CodingKey {
         case kind
@@ -6969,6 +6978,7 @@ struct SubscriptionTargetCapabilities: Sendable, Codable, Equatable, Hashable {
         case retryScan = "retry_scan"
         case continuousHistory = "continuous_history"
         case historyTarget = "history_target"
+        case manualOnly = "manual_only"
     }
 
     init(
@@ -6981,7 +6991,8 @@ struct SubscriptionTargetCapabilities: Sendable, Codable, Equatable, Hashable {
         authorUsername: Bool = false,
         retryScan: Bool = false,
         continuousHistory: Bool = false,
-        historyTarget: Bool = false
+        historyTarget: Bool = false,
+        manualOnly: Bool = false
     ) {
         self.kind = kind
         self.targetPrefix = targetPrefix
@@ -6993,6 +7004,7 @@ struct SubscriptionTargetCapabilities: Sendable, Codable, Equatable, Hashable {
         self.retryScan = retryScan
         self.continuousHistory = continuousHistory
         self.historyTarget = historyTarget
+        self.manualOnly = manualOnly
     }
 
     init(from decoder: Decoder) throws {
@@ -7007,6 +7019,7 @@ struct SubscriptionTargetCapabilities: Sendable, Codable, Equatable, Hashable {
         retryScan = try c.decodeIfPresent(Bool.self, forKey: .retryScan) ?? false
         continuousHistory = try c.decodeIfPresent(Bool.self, forKey: .continuousHistory) ?? false
         historyTarget = try c.decodeIfPresent(Bool.self, forKey: .historyTarget) ?? false
+        manualOnly = try c.decodeIfPresent(Bool.self, forKey: .manualOnly) ?? false
     }
 }
 

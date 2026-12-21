@@ -1536,9 +1536,16 @@ final class SubscriptionEditorSheetViewController: UIViewController {
             ?? routes?.nodeId
             ?? "local"
 
+        let createKind: SubscriptionKind = kindSegmentedControl.selectedSegmentIndex == 1 ? .collection : .publicIdentity
+        let createTarget = (targetField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultManualOnly = group.manifestMetadata?.subscriptions?
+            .forTarget(kind: createKind, target: createTarget)?
+            .manualOnly ?? false
+
         let config = SubscriptionConfig(
             enabled: enabledSwitch.isOn,
             intervalSecs: interval,
+            manualOnly: existingRow?.draft.config.manualOnly ?? defaultManualOnly,
             filters: filters,
             routePolicy: chosenRoute,
             executionNodeId: executionNodeId,

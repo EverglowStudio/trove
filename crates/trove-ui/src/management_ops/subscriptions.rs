@@ -1036,7 +1036,22 @@ impl Feature for SubscriptionOps {
                         cx.fact(SubscriptionOpsFact::ValidationRejected { reason: msg });
                         return;
                     };
-                    if let Err(err) = validate_subscription_draft(group, draft) {
+                    let mut effective_draft = draft.clone();
+                    if !effective_draft.config.manual_only
+                        && group
+                            .manifest_metadata
+                            .as_ref()
+                            .and_then(|meta| {
+                                meta.subscription_capabilities(
+                                    effective_draft.kind,
+                                    &effective_draft.external_id.value,
+                                )
+                            })
+                            .is_some_and(|caps| caps.manual_only)
+                    {
+                        effective_draft.config.manual_only = true;
+                    }
+                    if let Err(err) = validate_subscription_draft(group, &effective_draft) {
                         self.last_error = Some(err.clone());
                         cx.fact(SubscriptionOpsFact::ValidationRejected {
                             reason: err.message,
@@ -1047,7 +1062,7 @@ impl Feature for SubscriptionOps {
                     cx.run(SubscriptionOpsWork::EnsureSubscription {
                         command_id: command_id.clone(),
                         workspace_id: self.workspace_id.clone(),
-                        draft: draft.clone(),
+                        draft: effective_draft,
                     });
                 }
                 SubscriptionOpsIntent::EditSubscriptionDraft {

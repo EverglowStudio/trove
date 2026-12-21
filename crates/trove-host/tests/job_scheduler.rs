@@ -422,6 +422,7 @@ async fn subscription_incremental_check_and_idle_cpu() {
         config: SubscriptionConfig {
             enabled: false,
             interval_secs: 3600,
+            manual_only: false,
             execution_node_id: owner.identity().into(),
             route_policy: SubscriptionRoute::Direct,
             account_ref: None,

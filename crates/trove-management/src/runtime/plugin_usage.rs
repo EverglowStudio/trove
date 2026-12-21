@@ -803,6 +803,7 @@ mod tests {
                 config: SubscriptionConfig {
                     enabled,
                     interval_secs: 3600,
+                    manual_only: false,
                     filters: Default::default(),
                     route_policy: SubscriptionRoute::Direct,
                     execution_node_id: node.into(),

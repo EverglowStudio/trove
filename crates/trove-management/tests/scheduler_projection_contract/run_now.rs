@@ -1,5 +1,7 @@
 use super::*;
-use trove_management::api::{RunSubscriptionNowReceipt, RunSubscriptionNowRequest};
+use trove_management::api::{
+    PutSubscriptionBackfillRequest, RunSubscriptionNowReceipt, RunSubscriptionNowRequest,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn run_now_cli_admits_one_ordinary_check_and_replays_after_restart() {
@@ -279,6 +281,253 @@ async fn run_now_does_not_reuse_an_occurrence_frozen_for_another_parent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn manual_only_subscription_skips_periodic_polling_and_supports_run_now_and_backfill() {
+    let h = Harness::database(None).await;
+    let draft = SubscriptionDraft {
+        kind: SubscriptionKind::Collection,
+        title: "Manual Collection".into(),
+        external_id: ExternalId {
+            namespace: "fixture".into(),
+            value: "manual:orders".into(),
+        },
+        source_provider: "management-fixture".into(),
+        config: SubscriptionConfig {
+            enabled: true,
+            interval_secs: 60,
+            manual_only: true,
+            filters: Default::default(),
+            route_policy: SubscriptionRoute::Direct,
+            execution_node_id: "fixture-peer".into(),
+            parent_item_id: None,
+            account_ref: None,
+            initial_window: None,
+        },
+    };
+    draft.validate().unwrap();
+    let created = h
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = created.key.into_option().unwrap();
+    assert!(created.runtime.next_check_at_ms.is_none());
+
+    h.management.start_scheduler(SPACE);
+    h.management.wake_subscription_scheduler();
+    tokio::task::yield_now().await;
+
+    let observed = h.management.get_subscription(key.clone()).await.unwrap();
+    assert!(observed.runtime.next_check_at_ms.is_none());
+    assert!(observed.runtime.active_command_id.is_none());
+    let initial_runs = h
+        .management
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(key.clone()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .runs;
+    assert!(initial_runs.is_empty());
+
+    // Explicit Run Now succeeds even while next_run_at_ms == None.
+    let receipt = h
+        .management
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            expected_revision: created.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, "accepted");
+    let (claim, root) = claim_root(&h, &key).await;
+    h.ingest
+        .jobs()
+        .record_page(
+            &claim,
+            &root.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[],
+                candidate_checkpoint: b"cp-manual-1",
+                confirmed_skips: 0,
+                skip_counts: Default::default(),
+                targets: &[],
+                checkpoints: &[],
+            },
+        )
+        .await
+        .unwrap();
+    h.ingest.jobs().complete(&claim).await.unwrap();
+    h.management.wake_subscription_scheduler();
+    until(async || (run_state(&h, &key).await.0 == "completed").then_some(())).await;
+
+    let after_manual = h.management.get_subscription(key.clone()).await.unwrap();
+    assert_eq!(after_manual.runtime.checkpoint, b"cp-manual-1");
+    assert!(after_manual.runtime.next_check_at_ms.is_none());
+
+    // Queuing an explicit backfill window wakes the scheduler for that window only,
+    // then returns next_run_at_ms back to None once settled.
+    let win_id = id();
+    let after_queue = h
+        .management
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: win_id.clone(),
+            after: b"old-start".to_vec(),
+            through: b"old-end".to_vec(),
+            dry_run: false,
+            archive: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(after_queue.runtime.next_check_at_ms.is_some());
+
+    let (bf_claim, bf_root) = claim_root(&h, &key).await;
+    h.ingest
+        .jobs()
+        .record_page(
+            &bf_claim,
+            &bf_root.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[],
+                candidate_checkpoint: b"cp-manual-1",
+                confirmed_skips: 0,
+                skip_counts: Default::default(),
+                targets: &[],
+                checkpoints: &[],
+            },
+        )
+        .await
+        .unwrap();
+    h.ingest.jobs().complete(&bf_claim).await.unwrap();
+    h.management.wake_subscription_scheduler();
+    until(async || {
+        (h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .filter(|r| r.state == "completed")
+            .count()
+            == 2
+            && h.management
+                .get_subscription(key.clone())
+                .await
+                .unwrap()
+                .runtime
+                .next_check_at_ms
+                .is_none())
+            .then_some(())
+    })
+    .await;
+
+    let settled = h.management.get_subscription(key.clone()).await.unwrap();
+    assert!(settled.runtime.next_check_at_ms.is_none());
+    assert!(settled.runtime.active_command_id.is_none());
+
+    // Cancelling an active Run Now must preserve wakeup for a separately queued backfill
+    // window without requiring `get_subscription` to repair runtime scheduling state.
+    let cancel_receipt = h
+        .management
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            expected_revision: settled.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancel_receipt.status, "accepted");
+    let (_cancel_claim, _cancel_root) = claim_root(&h, &key).await;
+    let queued_during_run = id();
+    h.management
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: queued_during_run.clone(),
+            after: b"win-2-start".to_vec(),
+            through: b"win-2-end".to_vec(),
+            dry_run: false,
+            archive: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.management
+        .cancel(&cancel_receipt.run_command_id)
+        .await
+        .unwrap();
+    h.management.wake_subscription_scheduler();
+    until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .any(|r| r.command_id == cancel_receipt.run_command_id && r.state == "cancelled")
+            .then_some(())
+    })
+    .await;
+    let (bf2_claim, bf2_root) = claim_root(&h, &key).await;
+    h.ingest
+        .jobs()
+        .record_page(
+            &bf2_claim,
+            &bf2_root.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[],
+                candidate_checkpoint: b"cp-manual-1",
+                confirmed_skips: 0,
+                skip_counts: Default::default(),
+                targets: &[],
+                checkpoints: &[],
+            },
+        )
+        .await
+        .unwrap();
+    h.ingest.jobs().complete(&bf2_claim).await.unwrap();
+    h.management.wake_subscription_scheduler();
+    until(async || {
+        (h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .filter(|r| r.state == "completed")
+            .count()
+            == 3)
+            .then_some(())
+    })
+    .await;
+    let final_state = h.management.get_subscription(key.clone()).await.unwrap();
+    assert!(final_state.runtime.next_check_at_ms.is_none());
+    assert!(final_state.runtime.active_command_id.is_none());
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn run_now_due_schedule_keeps_waiting_for_a_usable_route() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -294,6 +543,7 @@ async fn run_now_due_schedule_keeps_waiting_for_a_usable_route() {
         config: SubscriptionConfig {
             enabled: true,
             interval_secs: 3600,
+            manual_only: false,
             execution_node_id: h.platform.identity().await.unwrap(),
             parent_item_id: None,
             account_ref: None,

@@ -922,6 +922,7 @@ async fn quarantined_backfill_settles_unclaimed_job() {
         config: SubscriptionConfig {
             enabled: false,
             interval_secs: 3600,
+            manual_only: false,
             execution_node_id: h.platform.identity().await.unwrap(),
             parent_item_id: None,
             account_ref: None,

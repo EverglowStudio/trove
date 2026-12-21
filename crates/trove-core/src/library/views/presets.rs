@@ -231,12 +231,20 @@ pub struct SubscriptionTargetCapabilities {
     /// Needs the trusted subscription root on every call of an automatic history job.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history_target: bool,
+    /// Disables automatic periodic polling; runs only on explicit manual triggers or queued backfill windows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_only: bool,
 }
 
 impl SubscriptionTargetCapabilities {
     pub fn validate(&self) -> Result<(), weft_core::ConnectError> {
         if self.history_target && !self.continuous_history {
             return Err(plan::invalid("history target requires continuous history"));
+        }
+        if self.manual_only && self.continuous_history {
+            return Err(plan::invalid(
+                "manual-only target cannot enable automatic continuous history",
+            ));
         }
         if let Some(prefix) = &self.target_prefix
             && (prefix.is_empty()
@@ -422,6 +430,11 @@ impl ProviderManifestMetadata {
         {
             return Err(plan::invalid(
                 "provider target does not support requested video_quality",
+            ));
+        }
+        if caps.is_some_and(|rule| rule.manual_only) && !config.manual_only {
+            return Err(plan::invalid(
+                "provider target requires manual_only subscription configuration",
             ));
         }
         Ok(())

@@ -5699,6 +5699,7 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
         config: trove_core::library::catalog::SubscriptionConfig {
             enabled: true,
             interval_secs: 3600,
+            manual_only: false,
             filters: Default::default(),
             route_policy: trove_core::library::catalog::SubscriptionRoute::Inherit,
             execution_node_id: owner.identity().to_owned(),
@@ -5963,6 +5964,7 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
         config: trove_core::library::catalog::SubscriptionConfig {
             enabled: true,
             interval_secs: 3600,
+            manual_only: false,
             filters: Default::default(),
             route_policy: trove_core::library::catalog::SubscriptionRoute::Inherit,
             execution_node_id: remote_owner.identity().to_owned(),

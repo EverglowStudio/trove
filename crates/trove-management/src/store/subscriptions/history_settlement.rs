@@ -369,6 +369,7 @@ mod tests {
                 config: SubscriptionConfig {
                     enabled: true,
                     interval_secs: 600,
+                    manual_only: false,
                     filters: Default::default(),
                     route_policy: SubscriptionRoute::Direct,
                     execution_node_id: store.node_id.clone(),

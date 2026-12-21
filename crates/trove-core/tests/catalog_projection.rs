@@ -746,6 +746,7 @@ async fn independent_sqlite_owners_bind_the_same_author_during_projection() {
         config: SubscriptionConfig {
             enabled: false,
             interval_secs: 3600,
+            manual_only: false,
             filters: SubscriptionFilters::default(),
             route_policy: SubscriptionRoute::Direct,
             execution_node_id: "node-a".into(),
@@ -1484,6 +1485,7 @@ async fn subscription_and_projection_preserve_plugin_and_view_providers_when_dis
         config: SubscriptionConfig {
             enabled: false,
             interval_secs: 3600,
+            manual_only: false,
             filters: SubscriptionFilters::default(),
             route_policy: SubscriptionRoute::Direct,
             execution_node_id: "node-a".into(),

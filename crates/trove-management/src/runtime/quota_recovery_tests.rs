@@ -184,6 +184,7 @@ impl Plugin for RecoveryPlugin {
             retry_scan: false,
             continuous_history: true,
             history_target: true,
+            manual_only: false,
         };
         let meta = ProviderManifestMetadata {
             subscriptions: Some(ProviderSubscriptionCapabilities {
@@ -513,6 +514,7 @@ async fn create_subscription(
         config: SubscriptionConfig {
             enabled,
             interval_secs: 3600,
+            manual_only: false,
             account_ref: account_id.map(|id| id.to_string()),
             execution_node_id: management.store.node_id.clone(),
             route_policy: SubscriptionRoute::Direct,
@@ -969,6 +971,7 @@ async fn exercise_production_deadlock_recovery(url: &str, root: &Path) {
                 subscription: SubscriptionConfig {
                     enabled: true,
                     interval_secs: 86_400,
+                    manual_only: false,
                     account_ref: Some(account_id.to_string()),
                     execution_node_id: store.node_id.clone(),
                     route_policy: SubscriptionRoute::Direct,

@@ -263,7 +263,10 @@ impl Management {
         self.store.schedule_changed.notify_one();
     }
 
-    async fn plugin_metadata(&self, provider_id: &str) -> Option<ProviderManifestMetadata> {
+    pub(super) async fn plugin_metadata(
+        &self,
+        provider_id: &str,
+    ) -> Option<ProviderManifestMetadata> {
         self.plugins
             .lock()
             .await
@@ -374,6 +377,16 @@ impl Management {
         }
         let mut resolved = requested.clone();
         let metadata = self.plugin_metadata(&resolved.source_provider).await;
+        if !resolved.config.manual_only
+            && metadata
+                .as_ref()
+                .and_then(|meta| {
+                    meta.subscription_capabilities(resolved.kind, &resolved.external_id.value)
+                })
+                .is_some_and(|caps| caps.manual_only)
+        {
+            resolved.config.manual_only = true;
+        }
         if resolved.config.initial_window.is_some()
             || resolved.config.filters.video_quality.is_some()
         {
@@ -513,6 +526,11 @@ impl Management {
         {
             return Err(Error::Invalid(
                 "provider target does not support requested video_quality",
+            ));
+        }
+        if target_caps.is_some_and(|caps| caps.manual_only) && !requested_config.manual_only {
+            return Err(Error::Invalid(
+                "provider target requires manual_only subscription configuration",
             ));
         }
         if ext
@@ -681,7 +699,11 @@ impl Management {
                 None
             } else {
                 self.store
-                    .complete_subscription_enabled_command(&key, &prepared)
+                    .complete_subscription_enabled_command(
+                        &key,
+                        &prepared,
+                        item.subscription.config.manual_only,
+                    )
                     .await?
             };
             let entry = self.subscription_receipt(&library, item).await?;
@@ -1349,7 +1371,15 @@ impl Management {
         self.store
             .observe_subscription(&key.workspace_id, &item, now)
             .await?;
-        self.store.put_backfill(&key, r, now).await?;
+        self.store
+            .put_backfill_with_schedule(
+                &key,
+                r,
+                now,
+                item.subscription.config.enabled,
+                item.subscription.config.manual_only,
+            )
+            .await?;
         self.wake_subscription_scheduler();
         let state = state_in(&self.store.connection, &key).await?;
         self.enrich_subscription_entry(&key.workspace_id, item, runtime_wire(&state)?)

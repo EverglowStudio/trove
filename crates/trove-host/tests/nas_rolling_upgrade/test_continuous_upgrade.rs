@@ -1074,6 +1074,7 @@ async fn ensure_sub_with_interval(
         config: SubscriptionConfig {
             enabled,
             interval_secs,
+            manual_only: false,
             filters: SubscriptionFilters::default(),
             route_policy: SubscriptionRoute::Direct,
             execution_node_id: node_id.into(),

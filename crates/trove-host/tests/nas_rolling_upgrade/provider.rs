@@ -156,6 +156,7 @@ impl RollingProvider {
                     retry_scan: false,
                     continuous_history: true,
                     history_target: true,
+                    manual_only: false,
                 }],
             }),
         };

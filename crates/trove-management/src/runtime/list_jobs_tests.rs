@@ -188,6 +188,7 @@ async fn run_list_jobs_matrix(db_url: &str, cas_dir: &Path) {
         config: SubscriptionConfig {
             enabled: true,
             interval_secs: 3600,
+            manual_only: false,
             account_ref: None,
             execution_node_id: store.node_id.clone(),
             route_policy: SubscriptionRoute::Direct,
