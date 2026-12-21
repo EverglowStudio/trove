@@ -198,6 +198,7 @@ async fn native_detach(mounted: &MountHost, stop: &CancellationToken) -> Exit {
 /// The admission slot owns the completion, not an individual API observer.
 #[derive(Clone)]
 pub(crate) struct Lifetime {
+    read_peer: Option<(String, weft_file_cache::ReadPeer)>,
     opening: Opening,
     done: weft_core::task::Owned<Result<Exit>>,
     replaced: CancellationToken,
@@ -233,6 +234,10 @@ impl Lifetime {
         initialize: bool,
     ) -> Self {
         let mount_id = config.mount_id.clone();
+        let read_peer = config
+            .remote
+            .as_ref()
+            .map(|volume| (config.workspace_id.clone(), volume.read_peer().clone()));
         let mut lifetime = Self::spawn(move |signals| async move {
             run(
                 &files,
@@ -253,6 +258,7 @@ impl Lifetime {
             .await
         });
         lifetime.mount_id = Some(mount_id);
+        lifetime.read_peer = read_peer;
         lifetime
     }
 
@@ -272,6 +278,7 @@ impl Lifetime {
             namespace: namespace_tx,
         }));
         Self {
+            read_peer: None,
             opening: weft_core::task::Owned::observe(
                 async move {
                     opening
@@ -288,6 +295,17 @@ impl Lifetime {
             namespace: namespace_rx,
             mount_id: None,
         }
+    }
+
+    pub(crate) fn file_source(&self) -> Option<crate::transport::MountFileSource> {
+        let (workspace, peer) = self.read_peer.as_ref()?;
+        let cache = self.mounted.borrow().as_ref()?.read_cache();
+        Some(crate::transport::MountFileSource {
+            workspace: workspace.clone(),
+            peer: peer.clone(),
+            cache,
+            stop: self.stop.clone(),
+        })
     }
 
     pub(crate) fn request_close(&self) {

@@ -609,17 +609,25 @@ impl TroveHost {
             Some(remux) => remux.register(router),
             None => router,
         };
-        let ticket_authorizer =
-            local_ticket_authorizer(self.files.owner(), self.file_grants.clone());
-        let file_http =
-            FileHttp::with_ticket_authorizer(self.files.files().store(), ticket_authorizer);
-        *self.file_http.lock().expect("Trove host file_http") = Some(file_http.clone());
-        let file_authorizer = local_file_authorizer(self.files.owner(), self.file_grants.clone());
+        #[cfg(target_os = "macos")]
+        let source = admission
+            .mount
+            .as_ref()
+            .and_then(crate::mount::Lifetime::file_source);
+        #[cfg(not(target_os = "macos"))]
+        let source = None;
+        let access = local_file_access(
+            self.files.owner(),
+            self.files.files().store(),
+            self.file_grants.clone(),
+            source,
+        );
+        *self.file_http.lock().expect("Trove host file_http") = Some(access.http.clone());
         let core = tokio::spawn(
             weft_core::server::serve_unix_service_with_files(
                 platform,
                 weft_core::rpc::configured_service(router),
-                Some(UnixFileAccess::scoped(file_http, file_authorizer)),
+                Some(access),
                 platform_stop.clone(),
             )
             .with_subscriber(self.files.logging().dispatch()),
@@ -942,10 +950,68 @@ fn authorize_workspace_grant(
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BoundLocalTicketScope {
+    peer_size: Option<u64>,
     grant_scope: String,
     workspace_id: String,
     space_epoch: String,
     lineage: Vec<(String, u64)>,
+}
+
+pub(crate) struct MountFileSource {
+    pub workspace: String,
+    pub peer: weft_file_cache::ReadPeer,
+    pub cache: Arc<weft_file_cache::FileCache>,
+    pub stop: tokio_util::sync::CancellationToken,
+}
+
+fn local_file_access(
+    owner: Arc<Owner>,
+    store: weft_core::files::FileStore,
+    grants: Arc<FileWorkspaceGrants>,
+    mount: Option<MountFileSource>,
+) -> UnixFileAccess {
+    let validator = local_ticket_authorizer(owner.clone(), grants.clone());
+    let workspace = mount.as_ref().map(|source| source.workspace.clone());
+    let authorize = local_file_authorizer(owner, grants, workspace);
+    let http = match mount {
+        None => FileHttp::with_ticket_authorizer(store, validator),
+        Some(source) => {
+            let source = Arc::new(source);
+            FileHttp::with_scoped_source(
+                store,
+                validator,
+                Arc::new(move |hash, encoded| {
+                    let source = source.clone();
+                    let hash = hash.to_owned();
+                    let bound = serde_json::from_str::<BoundLocalTicketScope>(encoded);
+                    Box::pin(async move {
+                        let bound = bound
+                            .map_err(|_| ConnectError::permission_denied("invalid file scope"))?;
+                        let Some(size) = bound.peer_size else {
+                            return Ok(None);
+                        };
+                        if source.stop.is_cancelled() || bound.workspace_id != source.workspace {
+                            return Err(ConnectError::permission_denied(
+                                "inactive mount file scope",
+                            )
+                            .into());
+                        }
+                        let scope = weft_core::peer::PeerScope {
+                            app_id: "trove".into(),
+                            workspace_id: bound.workspace_id,
+                        };
+                        let manifest = weft_core::files::Manifest { hash, size };
+                        source
+                            .peer
+                            .scoped_file(&scope, manifest, source.cache.clone())
+                            .await
+                            .map(Some)
+                    })
+                }),
+            )
+        }
+    };
+    UnixFileAccess::scoped(http, authorize)
 }
 
 /// Per-blob UDS file authorizer verifying that the caller presents an active
@@ -958,11 +1024,13 @@ struct BoundLocalTicketScope {
 fn local_file_authorizer(
     owner: Arc<Owner>,
     grants: Arc<FileWorkspaceGrants>,
+    mount_workspace: Option<String>,
 ) -> FileScopeAuthorizer {
     Arc::new(move |ctx, hash| {
         let owner = owner.clone();
         let grants = grants.clone();
         let hash = hash.to_owned();
+        let mount_workspace = mount_workspace.clone();
         let auth_result = authorize_workspace_grant(ctx, &grants);
         Box::pin(async move {
             let (trusted_workspace, grant_scope) = auth_result?;
@@ -975,12 +1043,24 @@ fn local_file_authorizer(
                 app_id: "trove".into(),
                 workspace_id: trusted_workspace.clone(),
             };
-            let Some(auth) = owner.authorize_ready_file_hash(space, hash).await? else {
+            let binding = match owner
+                .authorize_ready_file_hash(space.clone(), hash.clone())
+                .await?
+            {
+                Some(auth) => Some((None, auth)),
+                None if mount_workspace.as_ref() == Some(&trusted_workspace) => owner
+                    .missing_file_binding(space, hash)
+                    .await?
+                    .map(|(size, auth)| (Some(size), auth)),
+                None => None,
+            };
+            let Some((peer_size, auth)) = binding else {
                 return Err(ConnectError::permission_denied(
-                    "blob is not bound to an authorized ready file item",
+                    "blob is not bound to an authorized file item",
                 ));
             };
             let encoded = serde_json::to_string(&BoundLocalTicketScope {
+                peer_size,
                 grant_scope: grant_scope.clone(),
                 workspace_id: trusted_workspace,
                 space_epoch: auth.space_epoch,
@@ -1028,10 +1108,18 @@ fn local_ticket_authorizer(
                 space_epoch: bound.space_epoch,
                 lineage: bound.lineage,
             };
-            match owner
-                .verify_file_hash_authorization(space, hash, expected)
-                .await
-            {
+            let valid = match bound.peer_size {
+                Some(size) => owner
+                    .missing_file_binding(space, hash)
+                    .await
+                    .map(|binding| binding == Some((size, expected))),
+                None => {
+                    owner
+                        .verify_file_hash_authorization(space, hash, expected)
+                        .await
+                }
+            };
+            match valid {
                 Ok(true) => true,
                 Ok(false) => {
                     if let Some(raw) = raw_scope.as_deref() {
@@ -1263,7 +1351,7 @@ mod tests {
         let grants = Arc::new(FileWorkspaceGrants::default());
         let grant_a = grants.issue("ws-a").unwrap();
         let grant_b = grants.issue("ws-b").unwrap();
-        let file_auth = local_file_authorizer(owner.clone(), grants.clone());
+        let file_auth = local_file_authorizer(owner.clone(), grants.clone(), None);
         let ticket_auth = local_ticket_authorizer(owner.clone(), grants.clone());
 
         let ctx_a = ctx_with_grant("ws-a", &grant_a);
@@ -1383,3 +1471,6 @@ mod tests {
         owner.close().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod mount_read;
