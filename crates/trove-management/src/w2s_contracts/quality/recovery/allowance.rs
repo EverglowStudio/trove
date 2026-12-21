@@ -292,6 +292,7 @@ async fn admission(scenario: &'static str) {
             );
         }
     } else {
+        assert!(!host._root.path().join("quality-status.json").exists());
         let _ticks = host.management.start_history_scheduler_for_test(SPACE);
         let lease = tokio::time::timeout(Duration::from_secs(8), rx.recv())
             .await
@@ -307,7 +308,7 @@ async fn admission(scenario: &'static str) {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(61)).await;
             tokio::time::resume();
-            assert_eq!(status(&host).await["queue"]["ready"], 0);
+            assert_eq!(await_report(&host, scenario).await["queue"]["ready"], 0);
         } else if scenario == "stopped" {
             tokio::time::timeout(Duration::from_secs(8), host.management.close())
                 .await
@@ -324,7 +325,7 @@ async fn admission(scenario: &'static str) {
                 std::fs::remove_file(host._root.path().join("quality-backfill.json")).unwrap();
             }
             resume.notify_one();
-            assert_eq!(status(&host).await["queue"]["ready"], 0);
+            assert_eq!(await_report(&host, scenario).await["queue"]["ready"], 0);
         }
         assert!(host._routes.watch_lease(lease).await.is_err());
     }

@@ -22,6 +22,13 @@ async fn status(host: &TestHost) -> Value {
         std::fs::remove_file(&path).unwrap();
     }
     let _ticks = host.management.start_history_scheduler_for_test(SPACE);
+    await_report(host, "quality tick").await
+}
+
+// Once a scheduler is already running, it can finish its only tick while
+// the test is releasing the provider. Never remove that tick's report.
+async fn await_report(host: &TestHost, scenario: &str) -> Value {
+    let path = host._root.path().join("quality-status.json");
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             if let Ok(bytes) = tokio::fs::read(&path).await {
@@ -31,7 +38,7 @@ async fn status(host: &TestHost) -> Value {
         }
     })
     .await
-    .unwrap()
+    .unwrap_or_else(|_| panic!("no quality report for {scenario}"))
 }
 
 #[test]
