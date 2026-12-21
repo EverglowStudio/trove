@@ -88,13 +88,19 @@ fn allowance_reports_low_balances_but_rejects_invalid_or_identifying_fields() {
         serde_json::to_value(decode(&valid).unwrap()).unwrap(),
         valid
     );
+    // A conservative lower bound may be the first integer inside a
+    // rounded interval, rather than a multiple of the display unit.
+    let mut rounded = valid.clone();
+    rounded["balance_lower"] = json!(12_001);
+    rounded["balance_unit"] = json!(1_000);
+    assert_eq!(decode(&rounded).unwrap().balance_lower, 12_001);
     for (key, value) in [
         ("version", json!(2)),
         ("same_member", json!(false)),
         ("views_used", json!(101)),
         ("views_limit", json!(0)),
         ("views_reserve", json!(101)),
-        ("balance_lower", json!(19)),
+        ("balance_lower", json!(-1)),
         ("balance_unit", json!(0)),
         ("balance_reserve", json!(-1)),
         ("balance_reserve", json!(1.5)),

@@ -4,6 +4,16 @@ use weft_plugin_sdk::{ActionRequest, ActionResponse};
 struct Probe {
     calls: Arc<AtomicUsize>,
     account: String,
+    response: Response,
+}
+
+enum Response {
+    Success,
+    Limited,
+    Block(
+        tokio::sync::mpsc::UnboundedSender<String>,
+        Arc<tokio::sync::Notify>,
+    ),
 }
 
 impl Plugin for Probe {
@@ -46,6 +56,25 @@ impl Plugin for Probe {
         assert_eq!(input["quality_account"]["version"], 1);
         assert_eq!(input["quality_account"].as_object().unwrap().len(), 2);
         assert_eq!(input.as_object().unwrap().len(), 4);
+        match &self.response {
+            Response::Success => {}
+            Response::Limited => {
+                let mut error = ConnectError::resource_exhausted("quality_rate_limited");
+                error
+                    .trailers_mut()
+                    .insert("retry-after", "71".parse().unwrap());
+                return Err(error);
+            }
+            Response::Block(ready, resume) => {
+                ready
+                    .send(input["route"]["lease_id"].as_str().unwrap().into())
+                    .unwrap();
+                tokio::select! {
+                    _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("stopped")),
+                    _ = resume.notified() => {}
+                }
+            }
+        }
         Ok(ActionResponse {
             invocation: Some(call.invocation).into(),
             payload: serde_json::to_vec(&json!({
@@ -101,6 +130,7 @@ async fn probe() {
     let plugin = || Probe {
         calls: calls.clone(),
         account: account.clone(),
+        response: Response::Success,
     };
     host.attach_plugin(plugin()).await;
     write(&config);
@@ -133,5 +163,190 @@ async fn probe() {
         r#"{"state":"unconfirmed"}"#
     );
     assert!(!receipt(&expired).exists());
+    // A different plugin instance cannot spend the next request before the
+    // previous generation's protected window expires.
+    let second = id();
+    config["allowance_check"] = json!({"request_id":second, "expires_at_ms":now+600_000});
+    for (elapsed, expected) in [(100_000, 1), (300_001, 2)] {
+        host = TestHost::open_with_time(host.close().await, Some(now + elapsed)).await;
+        host.attach_plugin(plugin()).await;
+        write(&config);
+        assert_eq!(status(&host).await["queue"]["ready"], 0);
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
+        assert_eq!(receipt(&second).exists(), expected == 2);
+    }
+    host.close().await;
+}
+
+fn configure_check(
+    host: &TestHost,
+    provider: &str,
+    account: &str,
+    budget: &str,
+) -> std::path::PathBuf {
+    let store = &host.management.store;
+    let request = id();
+    let config = json!({"mode":"preview","workspace":SPACE,
+        "execution_node_id":store.node_id,"provider":provider,
+        "account_ref":account,"quota_account_ref":budget,"route":"direct",
+        "allowance_check":{"request_id":request,"expires_at_ms":store.now_ms()+600_000}});
+    let root = host._root.path();
+    std::fs::write(root.join("quality-backfill.json"), config.to_string()).unwrap();
+    root.join(format!("quality-allowance-{request}.json"))
+}
+
+async fn account_with(host: &TestHost, provider: &str, name: &str, payload: &Value) -> String {
+    let store = &host.management.store;
+    let key = create_account(store, provider, name)
+        .await
+        .account
+        .id
+        .to_string();
+    store
+        .put_credential(&key, 1, serde_json::to_vec(payload).unwrap(), &id())
+        .await
+        .unwrap();
+    key
+}
+
+#[test]
+fn allowance_preserves_shared_limits_and_drains_revoked_calls() {
+    run_import_contract(admission);
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn admission() {
+    for scenario in ["limited", "changed", "stopped", "missing", "revoked"] {
+        let now = 1_800_000_000_000;
+        let mut host =
+            TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let account = create_account(&host.management.store, PROVIDER, "content")
+            .await
+            .account
+            .id
+            .to_string();
+        let budget = account_with(
+            &host,
+            PROVIDER,
+            "budget",
+            &json!({"version":1,"cookie":"session=budget"}),
+        )
+        .await;
+        let receipt = configure_check(&host, PROVIDER, &account, &budget);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let response = match scenario {
+            "limited" => Response::Limited,
+            "missing" => {
+                host.management
+                    .store
+                    .delete_credential(&budget, 2, &id())
+                    .await
+                    .unwrap();
+                Response::Success
+            }
+            _ => Response::Block(tx, resume.clone()),
+        };
+        host.attach_plugin(Probe {
+            calls: calls.clone(),
+            account: account.clone(),
+            response,
+        })
+        .await;
+        if matches!(scenario, "limited" | "missing") {
+            assert_eq!(status(&host).await["inventory"]["candidates"], 0);
+            for key in [&account, &budget] {
+                let held = host
+                    .management
+                    .store
+                    .check_account_hold(SPACE, PROVIDER, key)
+                    .await
+                    .unwrap();
+                assert_eq!(held, (scenario == "limited").then_some(71_000));
+            }
+        } else {
+            let _ticks = host.management.start_history_scheduler_for_test(SPACE);
+            let lease = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let token = host._routes.watch_lease(lease.clone()).await.unwrap();
+            assert!(!token.is_cancelled());
+            let pending: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+            assert_eq!(pending["state"], "unconfirmed");
+            if scenario == "stopped" {
+                tokio::time::timeout(Duration::from_secs(8), host.management.close())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            } else {
+                if scenario == "changed" {
+                    host.management
+                        .store
+                        .delete_credential(&budget, 2, &id())
+                        .await
+                        .unwrap();
+                } else {
+                    std::fs::remove_file(host._root.path().join("quality-backfill.json")).unwrap();
+                }
+                resume.notify_one();
+                assert_eq!(status(&host).await["queue"]["ready"], 0);
+            }
+            assert!(host._routes.watch_lease(lease).await.is_err());
+        }
+        let report: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+        assert_eq!(report["state"], "failed", "{scenario}");
+        assert!(report.get("allowance").is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            usize::from(scenario != "missing")
+        );
+        host.close().await;
+    }
+}
+
+#[test]
+#[ignore = "requires a provider executable and two loopback origins"]
+fn allowance_external_provider_roundtrip() {
+    run_import_contract(external);
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn external() {
+    #[derive(Deserialize)]
+    struct Sample {
+        provider: String,
+        artifact: String,
+        executable: std::path::PathBuf,
+        content: Value,
+        budget: Value,
+        expected: Value,
+    }
+    let sample: Sample = serde_json::from_slice(
+        &std::fs::read(std::env::var_os("TROVE_TEST_QUALITY_SAMPLE").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let host = TestHost::open().await;
+    let mut registration =
+        Registration::executable(&sample.provider, &sample.artifact, sample.executable);
+    let Endpoint::Executable(exec) = &mut registration.endpoint else {
+        unreachable!()
+    };
+    exec.env.insert(
+        "TROVE_QUALITY_DIR".into(),
+        host._root.path().as_os_str().into(),
+    );
+    let handle = host.host.register(registration).await.unwrap();
+    host.management.attach_plugin(handle, None).await.unwrap();
+    let account = account_with(&host, &sample.provider, "content", &sample.content).await;
+    let budget = account_with(&host, &sample.provider, "budget", &sample.budget).await;
+    let receipt = configure_check(&host, &sample.provider, &account, &budget);
+    let preview = status(&host).await;
+    assert_eq!(preview["inventory"]["candidates"], 0);
+    assert_eq!(preview["queue"]["ready"], 0);
+    let report: Value = serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(report["state"], "checked");
+    assert_eq!(report["allowance"], sample.expected);
     host.close().await;
 }

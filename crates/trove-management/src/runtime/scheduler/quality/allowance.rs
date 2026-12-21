@@ -44,7 +44,59 @@ fn persist(path: &std::path::Path, value: &serde_json::Value, initial: bool) -> 
     Ok(true)
 }
 
+// An instance-generation fence can still postpone an otherwise eligible
+// request. Never consume the one-shot authorization while waiting for it.
+pub(super) struct Receipt {
+    path: PathBuf,
+    claimed: bool,
+}
+
+impl Receipt {
+    pub(super) async fn claim(&mut self, started: i64) -> Result<()> {
+        let path = self.path.clone();
+        self.claimed = tokio::task::spawn_blocking(move || {
+            persist(
+                &path,
+                &serde_json::json!({"state":"unconfirmed","started_at_ms":started}),
+                true,
+            )
+        })
+        .await??;
+        if !self.claimed {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    async fn finish(self, status: serde_json::Value) -> Result<()> {
+        // A preparation failure must never overwrite another owner's receipt.
+        tokio::task::spawn_blocking(move || persist(&self.path, &status, !self.claimed)).await??;
+        Ok(())
+    }
+}
+
 impl Plan {
+    pub(super) async fn check_authorized(
+        &self,
+        manager: &Management,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let check = self
+            .config
+            .allowance_check
+            .as_ref()
+            .ok_or(Error::Disabled)?;
+        let root = self.root.clone();
+        let current = tokio::task::spawn_blocking(move || Config::load(&root)).await??;
+        if current.as_ref() != Some(&self.config)
+            || stop.is_cancelled()
+            || manager.store.now_ms() >= check.expires_at_ms
+        {
+            return Err(Error::Disabled);
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_allowance(
         &self,
         manager: &Management,
@@ -57,7 +109,10 @@ impl Plan {
             return Ok(true);
         };
         let store = &manager.store;
-        if store.now_ms() >= check.expires_at_ms {
+        let path = self
+            .root
+            .join(format!("quality-allowance-{}.json", check.request_id));
+        if store.now_ms() >= check.expires_at_ms || tokio::fs::try_exists(&path).await? {
             return Ok(true);
         }
         if store
@@ -70,41 +125,21 @@ impl Plan {
         let Some(_guards) = self.account_guards(manager, library, reserve, stop).await? else {
             return Ok(false);
         };
-        // Revalidate local authorization after waiting for both accounts.
-        // Persist before dispatch: interruption leaves an explicit unknown
-        // outcome, never an instruction to repeat the request on restart.
-        let root = self.root.clone();
-        let current = tokio::task::spawn_blocking(move || Config::load(&root)).await??;
-        if current.as_ref() != Some(config) {
-            return Ok(true);
-        }
-        let path = self
-            .root
-            .join(format!("quality-allowance-{}.json", check.request_id));
-        let pending = path.clone();
-        let started = store.now_ms();
-        if !tokio::task::spawn_blocking(move || {
-            persist(
-                &pending,
-                &serde_json::json!({"state":"unconfirmed", "started_at_ms":started}),
-                true,
-            )
-        })
-        .await??
-            || stop.is_cancelled()
-            || store.now_ms() >= check.expires_at_ms
-        {
-            return Ok(true);
-        }
-        let result = self.read_allowance(manager, stop).await;
+        self.check_authorized(manager, stop).await?;
+        let mut receipt = Receipt {
+            path,
+            claimed: false,
+        };
+        let result = self.read_allowance(manager, stop, &mut receipt).await;
         let observed = store.now_ms();
         let status = match result {
-            Ok(value) => {
+            Ok(None) => return Ok(false),
+            Ok(Some(value)) => {
                 serde_json::json!({"state":"checked", "observed_ms":observed, "allowance":value})
             }
             Err(_) => serde_json::json!({"state":"failed", "observed_ms":observed}),
         };
-        tokio::task::spawn_blocking(move || persist(&path, &status, false)).await??;
+        receipt.finish(status).await?;
         Ok(true)
     }
 }

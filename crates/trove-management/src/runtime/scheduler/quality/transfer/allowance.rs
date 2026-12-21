@@ -143,7 +143,6 @@ impl Allowance {
             || value.views_used > value.views_limit
             || value.views_reserve > value.views_limit
             || value.balance_unit == 0
-            || !value.balance_lower.is_multiple_of(value.balance_unit)
         {
             return Err(Error::Schema);
         }

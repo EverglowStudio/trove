@@ -50,12 +50,12 @@ impl DataCallPolicy for Admission {
 }
 
 impl Admission {
-    async fn enter(
+    async fn try_enter(
         &mut self,
         manager: &Management,
         config: &Config,
         plugin: &PluginHandle,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let manifest = plugin.manifest();
         let store = &manager.store;
         let executor = store::executor(store.plugin_defaults.read().await.as_ref())?;
@@ -74,11 +74,11 @@ impl Admission {
                 .await?
                 .is_some()
             {
-                return Err(Error::Conflict);
+                return Ok(false);
             }
             self.calls.push(calls);
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn drain<T>(&self, mut result: Result<T>) -> Result<T> {
@@ -148,7 +148,8 @@ impl Plan {
         &self,
         manager: &Management,
         stop: &CancellationToken,
-    ) -> Result<Allowance> {
+        receipt: &mut super::allowance::Receipt,
+    ) -> Result<Option<Allowance>> {
         let config = &self.config;
         let budget = config.quota_account_ref.as_deref().ok_or(Error::Disabled)?;
         store::uuid(&config.account_ref)?;
@@ -175,11 +176,15 @@ impl Plan {
         let (attempt, permit) = self.acquire(manager, stop).await?;
         let mut admission = Admission::default();
         let result = async {
-            admission.enter(manager, config, &plugin).await?;
+            if !admission.try_enter(manager, config, &plugin).await? {
+                return Ok(None);
+            }
             let request = allowance::request(&snapshots, permit.lease())?;
             if snapshots != allowance::snapshots(&manager.store, config, budget).await? {
                 return Err(Error::Conflict);
             }
+            receipt.claim(manager.store.now_ms()).await?;
+            self.check_authorized(manager, stop).await?;
             let response = admission
                 .action(&plugin, &attempt, request, &permit, stop)
                 .await?;
@@ -189,7 +194,8 @@ impl Plan {
             if stop.is_cancelled() || permit.cancellation().is_cancelled() {
                 return Err(Error::Closed);
             }
-            Allowance::decode(response)
+            self.check_authorized(manager, stop).await?;
+            Allowance::decode(response).map(Some)
         }
         .await;
         // This ephemeral request ID is never reused or replayed.
@@ -244,10 +250,13 @@ impl PageRun<'_> {
         let (attempt, permit) = self.plan.acquire(self.manager, self.stop).await?;
         let mut admission = Arc::new(Admission::default());
         let result = async {
-            Arc::get_mut(&mut admission)
+            if !Arc::get_mut(&mut admission)
                 .expect("unbound policy")
-                .enter(self.manager, config, &plugin)
-                .await?;
+                .try_enter(self.manager, config, &plugin)
+                .await?
+            {
+                return Err(Error::Conflict);
+            }
             attempt.bind_data_policy(admission.clone())?;
             let revoked = permit.cancellation();
             let mut transfer =
