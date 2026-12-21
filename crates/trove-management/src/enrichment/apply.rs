@@ -1443,10 +1443,35 @@ impl EnrichmentEngine {
                 let (patch, dec_writes, tags, authors) =
                     build_lane_b_patch(&lane_b_decs, candidates_by_id)?;
                 let temp_prefix = format!("eb-{cas_attempt}-{idx}");
-                let planned = catalog
-                    .plan_work_metadata_patch(work_id, &patch, None, Some(&temp_prefix))
-                    .await
-                    .map_err(catalog_err)?;
+                let planned = if let Some(refs) = patch.ext_set.get("references") {
+                    let row = lane_b_decs
+                        .iter()
+                        .find(|d| d.field_path == "ext.references")
+                        .and_then(|d| d.chosen_candidate_id.as_ref())
+                        .and_then(|id| candidates_by_id.get(id))
+                        .ok_or(Error::Schema)?;
+                    let evidence: super::EnrichmentCandidatePatch =
+                        serde_json::from_str(&row.patch_json).map_err(|_| Error::Schema)?;
+                    if !super::preview::reference_matches(&work, row, &evidence)
+                        || evidence.ext.get("references") != Some(refs)
+                    {
+                        return Err(Error::Schema);
+                    }
+                    catalog
+                        .plan_provider_work_metadata_patch(
+                            work_id,
+                            &patch,
+                            None,
+                            Some(&temp_prefix),
+                            evidence.provider_id.as_deref().ok_or(Error::Schema)?,
+                        )
+                        .await
+                } else {
+                    catalog
+                        .plan_work_metadata_patch(work_id, &patch, None, Some(&temp_prefix))
+                        .await
+                }
+                .map_err(catalog_err)?;
                 report.locked_fields_skipped += planned.skipped_locked_fields.len();
 
                 let mut muts = planned.mutations;
@@ -2025,7 +2050,7 @@ fn split_lane_a_patch(patch: &WorkMetadataPatch) -> Vec<(Vec<String>, WorkMetada
 }
 
 pub(crate) fn is_lane_a_field(field_path: &str) -> bool {
-    field_path.starts_with("ext.")
+    (field_path.starts_with("ext.") && field_path != "ext.references")
         || matches!(
             field_path,
             "summary" | "body" | "body_format" | "user_note" | "locked_fields"
@@ -2142,6 +2167,9 @@ fn build_lane_b_patch(
         let val: Value =
             serde_json::from_str(&dec.proposed_value_json).map_err(|_| Error::Schema)?;
         match dec.field_path.as_str() {
+            "ext.references" => {
+                patch.ext_set.insert("references".to_owned(), val);
+            }
             "title" => {
                 if let Some(s) = val.as_str() {
                     patch.title = Some(s.to_owned());
@@ -2192,6 +2220,7 @@ fn build_combined_patch(
         .collect();
     let (mut combined, mut writes) = build_lane_a_patch(&lane_a_decs, candidates)?;
     let (b_patch, b_writes, tags, authors) = build_lane_b_patch(&lane_b_decs, candidates)?;
+    combined.ext_set.extend(b_patch.ext_set);
     combined.title = b_patch.title;
     combined.published_at = b_patch.published_at;
     combined.published_at_ms = b_patch.published_at_ms;

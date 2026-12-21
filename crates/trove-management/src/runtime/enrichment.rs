@@ -931,6 +931,22 @@ impl Management {
 
         let mut rel_mutations: Vec<ItemMutation> = Vec::new();
         let mut rel_applied_fields: Vec<String> = Vec::new();
+        // Only an explicit source assertion may turn an operator-supplied
+        // reference patch into graph edges. Use the same plan for dry-run.
+        if let (Some(provider), Some(refs)) = (
+            request.assertion_provider.as_deref(),
+            patch.ext_set.get("references"),
+        ) && !facts::is_field_locked(&locked, "ext.references")
+            && !facts::is_field_locked(&locked, "ext")
+        {
+            rel_mutations = catalog
+                .provider_reference_mutations(&request.item_id, &item.properties, refs, provider)
+                .await
+                .map_err(catalog_err)?;
+            if !rel_mutations.is_empty() {
+                rel_applied_fields.push("ext.references".to_owned());
+            }
+        }
         if !tags.is_empty() {
             let before = rel_mutations.len();
             append_tag_mutations(

@@ -594,7 +594,7 @@ impl EnrichmentEngine {
                 }
             }
 
-            // --- `ext.<key>` scalar sub-keys (always Lane A pure-meta!) ---
+            // Provider references can create edges and must use the graph lane.
             let mut ext_keys = BTreeSet::new();
             for cand in &eligible {
                 for key in cand.patch.ext.keys() {
@@ -603,8 +603,15 @@ impl EnrichmentEngine {
             }
             for ext_key in ext_keys {
                 let field_path = format!("ext.{ext_key}");
+                let references = ext_key == "references";
+                if references && request.pure_meta_only {
+                    continue;
+                }
                 let mut field_cands: Vec<(&DecodedCandidate, Value)> = Vec::new();
                 for cand in &eligible {
+                    if references && !reference_matches(work, &cand.row, &cand.patch) {
+                        continue;
+                    }
                     if let Some(val) = cand.patch.ext.get(&ext_key) {
                         field_cands.push((cand, val.clone()));
                     }
@@ -635,6 +642,9 @@ impl EnrichmentEngine {
                     .await?;
                 if let Some(item) = outcome {
                     match item.action.as_str() {
+                        "auto_apply" | "manual_apply" if references => {
+                            work_lane_b_fields.push(field_path)
+                        }
                         "auto_apply" | "manual_apply" => work_lane_a_fields.push(field_path),
                         "skip_locked" => locked_skipped_count += 1,
                         "skip_owned" => owned_skipped_count += 1,
@@ -1444,8 +1454,41 @@ impl EnrichmentEngine {
     }
 }
 
+// Extension objects from sidecars and approximate matches are never evidence
+// for graph edges. Check the live identity again on apply.
+pub(super) fn reference_matches(
+    work: &Item,
+    row: &candidate::Model,
+    patch: &EnrichmentCandidatePatch,
+) -> bool {
+    use trove_core::library::catalog::{EXTERNAL_ID_PROPERTY, ExternalId};
+    if row.source_kind != "provider_lookup" || row.work_item_id != work.summary.id {
+        return false;
+    }
+    let Some(external) = work
+        .properties
+        .get(EXTERNAL_ID_PROPERTY)
+        .and_then(Value::as_str)
+        .and_then(|raw| ExternalId::from_key(raw).ok())
+    else {
+        return false;
+    };
+    let Some(provider) = patch.provider_id.as_deref() else {
+        return false;
+    };
+    let Ok(scope) = identity::AccountScope::from_optional(patch.account_scope.as_deref()) else {
+        return false;
+    };
+    patch.canonical_work_external_id.as_deref() == Some(external.value.as_str())
+        && [scope, identity::AccountScope::Shared].iter().any(|scope| {
+            identity::canonical_entity_namespace(provider, scope)
+                .is_ok_and(|id| id == external.namespace)
+        })
+}
+
 fn is_lane_a_field(field_path: &str) -> bool {
-    matches!(field_path, "summary" | "body" | "body_format") || field_path.starts_with("ext.")
+    matches!(field_path, "summary" | "body" | "body_format")
+        || (field_path.starts_with("ext.") && field_path != "ext.references")
 }
 
 fn extract_scalar_value(patch: &EnrichmentCandidatePatch, field_path: &str) -> Option<Value> {
