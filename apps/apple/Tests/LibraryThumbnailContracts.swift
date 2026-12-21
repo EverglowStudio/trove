@@ -317,8 +317,10 @@ final class LibraryThumbnailContracts: XCTestCase {
         let surfaces = try entries.map { try surface($0, in: presentation) }
         for surface in surfaces { XCTAssertGreaterThan(surface.media.snapshot().budget.decodedBytes, 0) }
         let file = try XCTUnwrap(entries[0].file)
-        let original = try await presentation.library.openItem(itemId: entries[0].itemId,
-            expectedHash: file.hash, expectedSize: file.size)
+        // Four aliases share one item. Select the precise entry as the product does.
+        let original = try await presentation.library.openEntry(entry: entries[0])
+        XCTAssertEqual(original.info().file, file)
+        XCTAssertEqual(original.info().representation, .original)
         self.original = original
         let selection = try presentation.library.selectImage(original: original)
         self.selection = selection
