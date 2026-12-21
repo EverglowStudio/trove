@@ -13,6 +13,7 @@ struct LibraryConfiguration {
 @MainActor
 final class LibraryPresentation: ObservableObject {
     let library: TroveLibrary
+    let location: LibraryLocation
     let thumbnails: LibraryThumbnailPresentation
     let capture: LibraryCapturePresentation
     @Published private(set) var state: LibraryView
@@ -43,6 +44,7 @@ final class LibraryPresentation: ObservableObject {
 
     private init(library: TroveLibrary, location: LibraryLocation, scopedRoot: URL?) {
         self.library = library
+        self.location = location
         let initial = library.snapshot()
         thumbnails = LibraryThumbnailPresentation(library: library, initial: initial.thumbnails)
         capture = LibraryCapturePresentation(library: library, location: location)

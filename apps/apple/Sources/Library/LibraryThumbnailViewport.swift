@@ -226,6 +226,9 @@ final class LibraryDirectoryViewController: UIViewController, UIScrollViewDelega
         }
         measurements = nextMeasurements
         onMeasurementsChanged?(nextMeasurements)
+        // Local Apple libraries cannot derive thumbnails. An unsupported request
+        // would become the library's first error even when only browsing files.
+        guard case .pair = presentation.location else { return }
         if frames.isEmpty {
             presentation.thumbnails.withdraw()
         } else {

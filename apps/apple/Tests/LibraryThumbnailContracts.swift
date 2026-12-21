@@ -178,6 +178,30 @@ final class LibraryThumbnailContracts: XCTestCase {
         if let failure { throw failure }
     }
 
+    func testLocalDirectoryShowsImageRowWithoutRequestingUnsupportedThumbnails() async throws {
+        let fixture = try LibraryThumbnailFixture.read("TROVE_M12_LIBRARY_MANIFEST")
+        let model = MediaModel()
+        self.model = model
+        model.openLibrary(try fixture.configuration(paired: false))
+        try await eventually("local library opened") { !model.transitioning && model.library != nil }
+        let presentation = try XCTUnwrap(model.library)
+        self.presentation = presentation
+        try await folder(fixture, in: presentation)
+        let image = try XCTUnwrap(presentation.state.entries.first { $0.itemId == fixture.imageItemId })
+        let visibility = ThumbnailContractVisibility()
+        try mount(ThumbnailContractDirectoryViewController(model: model, presentation: presentation, visibility: visibility))
+        try await eventually("local image row measured") {
+            visibility.measurements[image.rowIdentity]?.frame.isEmpty == false
+        }
+        let thumbnails = presentation.library.snapshot().thumbnails
+        XCTAssertFalse(thumbnails.validationPending)
+        XCTAssertTrue(thumbnails.rows.isEmpty)
+        model.closeLibrary()
+        try await eventually("mixed local directory closed") { !model.transitioning && model.library == nil }
+        XCTAssertNil(model.hostError)
+        XCTAssertNil(try XCTUnwrap(model.libraryCloseReport).firstError)
+    }
+
     func testLocalThumbnailKeepsUnsupportedAndOwnedCloseResult() async throws {
         let fixture = try LibraryThumbnailFixture.read("TROVE_M12_LIBRARY_MANIFEST")
         let presentation = try await open(fixture, paired: false)
