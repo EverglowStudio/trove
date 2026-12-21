@@ -854,6 +854,7 @@ final class UiHostController {
 
     /// Invoked when the user opens the Targets & Execution Node configuration sheet.
     var onOpenTargetConfiguration: (() -> Void)?
+    var onReconnectLocalService: (@MainActor @Sendable () -> Void)?
 
     /// Optional error presentation hook for surfacing fatal quit/dispatch errors to the active scene.
     var onErrorPresented: ((String) -> Void)?

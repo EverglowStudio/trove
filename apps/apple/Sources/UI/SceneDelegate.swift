@@ -80,6 +80,16 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let factory = hostFactory
         launchTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            if let previous = self.hostController {
+                let report = await previous.closeAll()
+                guard !Task.isCancelled, !self.isShuttingDown else { return }
+                guard report.clean else {
+                    loading.showError("The previous library session couldn’t close safely. Quit Trove before reconnecting.")
+                    return
+                }
+                self.hostController = nil
+                self.workspaceRootController = nil
+            }
             do {
                 let host: UiHostController
                 if let factory {
@@ -109,6 +119,25 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.hostController = host
         host.onErrorPresented = { [weak self] message in
             self?.presentErrorAlert(title: "Trove Error", message: message)
+        }
+        if let config = host.launchConfiguration, config.platformSock != nil,
+           config.managementSock != nil, config.pairingId == nil, config.fileGrantToken == nil {
+            host.onReconnectLocalService = { [weak self, weak host] in
+                guard let self, let host, self.hostController === host, !self.isShuttingDown else { return }
+                // Reopen only the same service. Preserve restrictions applied after launch.
+                guard let saved = TroveTargetProfile.load() else {
+                    self.startLaunch(configuration: config)
+                    return
+                }
+                let updated = TroveLaunchConfiguration.fromProcessArguments(savedProfile: saved)
+                if updated.platformSock == config.platformSock, updated.managementSock == config.managementSock,
+                   updated.workspaceId == config.workspaceId, updated.pairingId == nil,
+                   updated.fileGrantToken == nil, !config.readOnlyCeiling || updated.readOnlyCeiling {
+                    self.startLaunch(configuration: updated)
+                } else {
+                    self.presentErrorAlert(title: "Library Settings Changed", message: "Reopen Trove to use the new connection settings.")
+                }
+            }
         }
         let root = WorkspaceRootViewController(host: host)
         self.workspaceRootController = root
@@ -705,6 +734,27 @@ final class TargetConfigurationViewController: UIViewController {
         contentStack.addArrangedSubview(makeSectionHeader("Active Target & Sync"))
         contentStack.addArrangedSubview(activeTargetLabel)
         contentStack.addArrangedSubview(syncStatusLabel)
+        if let reconnect = host?.onReconnectLocalService {
+            var configuration = UIButton.Configuration.tinted()
+            configuration.title = "Reconnect Local Library"
+            configuration.image = UIImage(systemName: "arrow.clockwise")
+            configuration.imagePadding = 6
+            let button = UIButton(configuration: configuration, primaryAction: UIAction { [weak self] _ in
+                guard let self, !self.isApplyingChanges else { return }
+                let prompt = UIAlertController(
+                    title: "Reconnect to this library?",
+                    message: "Playback will stop and unapplied settings will be discarded. The mounted volume will stay connected.",
+                    preferredStyle: .alert
+                )
+                prompt.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+                prompt.addAction(UIAlertAction(title: "Reconnect", style: .default) { [weak self] _ in
+                    self?.dismiss(animated: true, completion: reconnect)
+                })
+                self.present(prompt, animated: true)
+            })
+            button.accessibilityIdentifier = "trove.target-config.reconnect-local"
+            contentStack.addArrangedSubview(button)
+        }
         contentStack.addArrangedSubview(syncNowButton)
 
         contentStack.addArrangedSubview(makeSectionHeader("Media / Library Target"))
