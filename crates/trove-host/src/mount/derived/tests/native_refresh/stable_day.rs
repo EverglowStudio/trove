@@ -126,6 +126,12 @@ async fn filtered_binding(h: &NativeHarness) -> DerivedBinding {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Creator,
+    Collection,
+}
+
 async fn refresh_day(
     h: &NativeHarness,
     snapshot: &DerivedSnapshot<'_>,
@@ -133,6 +139,7 @@ async fn refresh_day(
     artifact: String,
     file: &str,
     edit: Edit,
+    channel: Channel,
 ) -> Entry {
     let previous = current_binding(&h.catalog, &h.mount_id).await;
     let from = previous.input.version.clone();
@@ -200,6 +207,10 @@ async fn refresh_day(
         assert_eq!(dirty_subtrees.len(), 1);
         let day: DirectoryKey =
             decode(dirty_subtrees.first().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
+        let branch = match channel {
+            Channel::Creator => "creators",
+            Channel::Collection => "collections",
+        };
         let groups: Vec<_> = day.groups.iter().map(|g| &g.value).collect();
         assert!(
             matches!(groups.as_slice(), [
@@ -208,7 +219,7 @@ async fn refresh_day(
             GroupValue::Branch { id: kind },
             GroupValue::Item { .. },
             GroupValue::Date { key: DateGroupKey::Day { year: 2026, month: 7, day: 2 } }
-        ] if arm == "registered" && provider == "beta" && kind == "creators"),
+        ] if arm == "registered" && provider == "beta" && kind == branch),
             "only the existing Work's day should be recursive, got {day:?}"
         );
     } else {
@@ -244,25 +255,71 @@ async fn refresh_day(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn existing_representation_resync_rebuilds_only_its_published_day() {
-    Box::pin(exercise(Edit::Stable)).await;
+    Box::pin(exercise(Edit::Stable, Channel::Creator)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retitled_work_and_artifact_share_other_days_but_recompute_same_day_names() {
-    Box::pin(exercise(Edit::Retitle)).await;
+    Box::pin(exercise(Edit::Retitle, Channel::Creator)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn published_day_move_with_the_same_resync_evicts_the_old_day() {
-    Box::pin(exercise(Edit::Move)).await;
+    Box::pin(exercise(Edit::Move, Channel::Creator)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hidden_representation_with_the_same_resync_cannot_reuse_the_channel() {
-    Box::pin(exercise(Edit::Unlink)).await;
+    Box::pin(exercise(Edit::Unlink, Channel::Creator)).await;
 }
 
-async fn exercise(edit: Edit) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collection_precedes_creator_and_reuses_other_days_on_retitle() {
+    Box::pin(exercise(Edit::Retitle, Channel::Collection)).await;
+}
+
+async fn group_in_collection(h: &NativeHarness, work: &str, sibling: String) {
+    use trove_core::library::catalog::{COLLECTION_TYPE, IN_COLLECTION_RELATION};
+    let (earlier, _) = Box::pin(publish_work_media(
+        &h.library,
+        &h.host.files().owner(),
+        &h.scratch,
+        "beta",
+        "creator-b",
+        "Creator B",
+        "other",
+        "Control",
+        "control-clip",
+        "control.mp4",
+        "video",
+        b"control",
+        JULY_01,
+    ))
+    .await;
+    let mut mutations = vec![ItemMutation::Create {
+        temp_id: "group".into(),
+        kind: ItemContentKind::Metadata,
+        types: vec![COLLECTION_TYPE.into()],
+        title: "Series".into(),
+        properties: Default::default(),
+        file: None,
+    }];
+    for child in [earlier, work.to_owned(), sibling] {
+        mutations.push(ItemMutation::Link {
+            temp_id: id(),
+            parent: ItemRef::Temp("group".into()),
+            child: ItemRef::Id(child),
+            relation: IN_COLLECTION_RELATION.into(),
+            types: vec![],
+            name: String::new(),
+            properties: Default::default(),
+            order: ItemOrderTarget::End,
+        });
+    }
+    h.library.apply(id(), None, mutations).await.unwrap();
+}
+
+async fn exercise(edit: Edit, channel: Channel) {
     let mut providers = native_providers();
     providers[1].layout = NativeViewLayout::ChannelDateFlat;
     let mut h = Box::pin(NativeHarness::with_providers(providers)).await;
@@ -286,7 +343,7 @@ async fn exercise(edit: Edit) {
     let catalog = &h.catalog;
     let mount = &h.mount_id;
     if edit == Edit::Retitle {
-        Box::pin(publish_work_media(
+        let (sibling, _) = Box::pin(publish_work_media(
             &h.library,
             &h.host.files().owner(),
             &h.scratch,
@@ -302,6 +359,9 @@ async fn exercise(edit: Edit) {
             JULY_02,
         ))
         .await;
+        if channel == Channel::Collection {
+            Box::pin(group_in_collection(&h, &work, sibling)).await;
+        }
     }
     let baseline = h
         .namespace
@@ -317,7 +377,10 @@ async fn exercise(edit: Edit) {
     ))
     .await;
     drop(baseline);
-    let control = "Beta/Creator B/2026-07-01";
+    let control = match channel {
+        Channel::Creator => "Beta/Creator B/2026-07-01",
+        Channel::Collection => "Beta/Series/2026-07-01",
+    };
     let day = lookup_path(catalog, mount, &h.root, control).await;
     let before = first_child(catalog, mount, &day).await;
     let published = h.library.get(work.clone()).await.unwrap();
@@ -345,7 +408,10 @@ async fn exercise(edit: Edit) {
         };
         assert_channel(&dirty_subtrees);
     }
-    h.root = Box::pin(refresh_day(&h, &snapshot, work, artifact, &file, edit)).await;
+    h.root = Box::pin(refresh_day(
+        &h, &snapshot, work, artifact, &file, edit, channel,
+    ))
+    .await;
     let day = lookup_path(catalog, mount, &h.root, control).await;
     let after = first_child(catalog, mount, &day).await;
     assert_eq!(after.file_id, before.file_id);
@@ -368,7 +434,10 @@ async fn exercise(edit: Edit) {
             );
             "Beta/Creator B/2026-07-03"
         } else {
-            "Beta/Creator B/2026-07-02"
+            match channel {
+                Channel::Creator => "Beta/Creator B/2026-07-02",
+                Channel::Collection => "Beta/Series/2026-07-02",
+            }
         };
         let updated = lookup_path(catalog, mount, &h.root, path).await;
         let entries = catalog
