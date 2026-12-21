@@ -7,7 +7,7 @@ use std::{fs::File, io::Write};
 #[serde(deny_unknown_fields)]
 pub(super) struct Check {
     request_id: String,
-    expires_at_ms: i64,
+    pub(super) expires_at_ms: i64,
 }
 
 impl Check {
@@ -130,7 +130,25 @@ impl Plan {
             path,
             claimed: false,
         };
-        let result = self.read_allowance(manager, stop, &mut receipt).await;
+        // Enforce the same authorization deadline while queued for a route
+        // and during the RPC. Drain cancellation before releasing either slot.
+        let left = check.expires_at_ms.saturating_sub(store.now_ms());
+        if left <= 0 {
+            return Ok(true);
+        }
+        let result = {
+            let cancel = stop.child_token();
+            let operation = self.read_allowance(manager, &cancel, &mut receipt);
+            tokio::pin!(operation);
+            tokio::select! { biased;
+                _ = tokio::time::sleep(Duration::from_millis(left as u64)) => {
+                    cancel.cancel();
+                    let _ = operation.await;
+                    Err(Error::Closed)
+                }
+                result = &mut operation => result,
+            }
+        };
         let observed = store.now_ms();
         let status = match result {
             Ok(None) => return Ok(false),

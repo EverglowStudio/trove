@@ -9,7 +9,7 @@ struct Probe {
 
 enum Response {
     Success,
-    Limited,
+    Limited(bool),
     Block(
         tokio::sync::mpsc::UnboundedSender<String>,
         Arc<tokio::sync::Notify>,
@@ -55,14 +55,17 @@ impl Plugin for Probe {
         assert_eq!(input["version"], 1);
         assert_eq!(input["quality_account"]["version"], 1);
         assert_eq!(input["quality_account"].as_object().unwrap().len(), 2);
-        assert_eq!(input.as_object().unwrap().len(), 4);
+        assert!(input["allowance_expires_at_ms"].as_i64().unwrap() > 0);
+        assert_eq!(input.as_object().unwrap().len(), 5);
         match &self.response {
             Response::Success => {}
-            Response::Limited => {
+            Response::Limited(with_delay) => {
                 let mut error = ConnectError::resource_exhausted("quality_rate_limited");
-                error
-                    .trailers_mut()
-                    .insert("retry-after", "71".parse().unwrap());
+                if *with_delay {
+                    error
+                        .trailers_mut()
+                        .insert("retry-after", "71".parse().unwrap());
+                }
                 return Err(error);
             }
             Response::Block(ready, resume) => {
@@ -129,7 +132,7 @@ async fn probe() {
     };
     let plugin = || Probe {
         calls: calls.clone(),
-        account: account.clone(),
+        account: budget.clone(),
         response: Response::Success,
     };
     host.attach_plugin(plugin()).await;
@@ -216,7 +219,14 @@ fn allowance_preserves_shared_limits_and_drains_revoked_calls() {
 
 #[tokio::main(flavor = "current_thread")]
 async fn admission() {
-    for scenario in ["limited", "changed", "stopped", "missing", "revoked"] {
+    for scenario in [
+        "limited",
+        "bare_limit",
+        "changed",
+        "stopped",
+        "missing",
+        "revoked",
+    ] {
         let now = 1_800_000_000_000;
         let mut host =
             TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
@@ -237,7 +247,7 @@ async fn admission() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let resume = Arc::new(tokio::sync::Notify::new());
         let response = match scenario {
-            "limited" => Response::Limited,
+            "limited" | "bare_limit" => Response::Limited(scenario == "limited"),
             "missing" => {
                 host.management
                     .store
@@ -250,11 +260,11 @@ async fn admission() {
         };
         host.attach_plugin(Probe {
             calls: calls.clone(),
-            account: account.clone(),
+            account: budget.clone(),
             response,
         })
         .await;
-        if matches!(scenario, "limited" | "missing") {
+        if matches!(scenario, "limited" | "bare_limit" | "missing") {
             assert_eq!(status(&host).await["inventory"]["candidates"], 0);
             for key in [&account, &budget] {
                 let held = host
@@ -263,7 +273,14 @@ async fn admission() {
                     .check_account_hold(SPACE, PROVIDER, key)
                     .await
                     .unwrap();
-                assert_eq!(held, (scenario == "limited").then_some(71_000));
+                assert_eq!(
+                    held,
+                    match scenario {
+                        "limited" => Some(71_000),
+                        "bare_limit" => Some(300_000),
+                        _ => None,
+                    }
+                );
             }
         } else {
             let _ticks = host.management.start_history_scheduler_for_test(SPACE);

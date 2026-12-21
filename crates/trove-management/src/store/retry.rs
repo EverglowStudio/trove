@@ -229,7 +229,7 @@ pub(crate) fn server_wait_ms(error: &Error, now: i64) -> i64 {
 }
 
 pub(crate) fn rpc_wait_ms(rpc: &ConnectError, now: i64) -> i64 {
-    [rpc.response_headers(), rpc.trailers()]
+    let wait = [rpc.response_headers(), rpc.trailers()]
         .into_iter()
         .flat_map(|headers| headers.get_all("retry-after"))
         .filter_map(|value| {
@@ -247,7 +247,17 @@ pub(crate) fn rpc_wait_ms(rpc: &ConnectError, now: i64) -> i64 {
             )
         })
         .max()
-        .unwrap_or(0)
+        .unwrap_or(0);
+    // The exact explicit quality limit is shared across both account
+    // windows. Local budget deferrals must not delay ordinary imports.
+    if wait == 0
+        && rpc.code == ErrorCode::ResourceExhausted
+        && rpc.message.as_deref() == Some("quality_rate_limited")
+    {
+        COOLDOWN_MS
+    } else {
+        wait
+    }
 }
 
 #[cfg(test)]
