@@ -627,7 +627,7 @@ async function bootServiceWorkerInstance(t, { localStore, sessionStore, onNative
   const chromeMock = {
     runtime: {
       id: extId,
-      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.21" }),
+      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.22" }),
       getURL: (p) => `chrome-extension://${extId}/${p}`,
       reload: () => {},
       connectNative: () => createNativePort(),
