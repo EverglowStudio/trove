@@ -27,6 +27,7 @@ mod channel_history;
 mod clean_name_upgrade;
 mod mixed_analysis;
 mod progress;
+mod stable_day;
 mod startup;
 
 const JULY_01: i64 = 1_782_835_200_000;
