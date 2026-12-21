@@ -1,4 +1,5 @@
-//! One admitted attempt owns the route and the provider snapshot from Describe through Read.
+//! Each admitted quality operation owns its route, provider generation and account windows.
+mod allowance;
 use super::*;
 use crate::store::provider_calls::ProviderCalls;
 use serde_json::{Value, json};
@@ -48,10 +49,160 @@ impl DataCallPolicy for Admission {
     }
 }
 
+impl Admission {
+    async fn enter(
+        &mut self,
+        manager: &Management,
+        config: &Config,
+        plugin: &PluginHandle,
+    ) -> Result<()> {
+        let manifest = plugin.manifest();
+        let store = &manager.store;
+        let executor = store::executor(store.plugin_defaults.read().await.as_ref())?;
+        for account in config.accounts() {
+            let calls = ProviderCalls::attach(
+                store,
+                &config.workspace,
+                &config.provider,
+                account,
+                manager.diagnostics.clone(),
+            )
+            .await?;
+            calls.bind_manifest(&manifest.metadata)?;
+            if calls
+                .enter_window(&executor, &manifest.artifact, &manifest.instance_id)
+                .await?
+                .is_some()
+            {
+                return Err(Error::Conflict);
+            }
+            self.calls.push(calls);
+        }
+        Ok(())
+    }
+
+    async fn drain<T>(&self, mut result: Result<T>) -> Result<T> {
+        for calls in &self.calls {
+            result = Error::combine(result, calls.drain().await);
+        }
+        result
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Allowance {
+    version: u8,
+    same_member: bool,
+    views_used: u64,
+    views_limit: u64,
+    views_reserve: u64,
+    balance_lower: u64,
+    balance_unit: u64,
+    balance_reserve: u64,
+}
+
 #[derive(PartialEq, Eq)]
 struct Credentials {
     content: store::CredentialSnapshot,
     budget: Option<store::CredentialSnapshot>,
+}
+
+impl Plan {
+    async fn quality_plugin(&self, manager: &Management) -> Result<PluginHandle> {
+        let plugin = manager.ensure_healthy_plugin(&self.config.provider).await?;
+        if !ProviderManifestMetadata::parse(&plugin.manifest().metadata)
+            .map_err(catalog_error)?
+            .quality_upgrade
+        {
+            return Err(Error::Disabled);
+        }
+        Ok(plugin)
+    }
+
+    async fn acquire(
+        &self,
+        manager: &Management,
+        stop: &CancellationToken,
+    ) -> Result<(Attempt, RoutePermit)> {
+        let config = &self.config;
+        let attempt = Attempt::new(uuid::Uuid::now_v7().to_string(), 1)?;
+        attempt.bind_account_ref(Some(&config.account_ref))?;
+        let invocation = attempt.invocation();
+        let routes = manager.routes_runtime().ok_or(Error::Disabled)?;
+        let permit = routes
+            .acquire(
+                AcquireRoute {
+                    plugin_id: config.provider.clone(),
+                    request_id: invocation.request_id,
+                    attempt: invocation.attempt,
+                    selection: config.selection()?,
+                },
+                stop.child_token(),
+            )
+            .await?;
+        Ok((attempt, permit))
+    }
+
+    pub(super) async fn read_allowance(
+        &self,
+        manager: &Management,
+        stop: &CancellationToken,
+    ) -> Result<Allowance> {
+        let config = &self.config;
+        let budget = config.quota_account_ref.as_deref().ok_or(Error::Disabled)?;
+        store::uuid(&config.account_ref)?;
+        store::uuid(budget)?;
+        if budget == config.account_ref {
+            return Err(Error::Invalid("duplicate quality account"));
+        }
+        if stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let plugin = self
+            .quality_plugin(manager)
+            .await
+            .map_err(allowance::safe_error)?;
+        if !plugin
+            .manifest()
+            .capabilities
+            .iter()
+            .any(|name| name == "action")
+        {
+            return Err(Error::Disabled);
+        }
+        let snapshots = allowance::snapshots(&manager.store, config, budget).await?;
+        let (attempt, permit) = self.acquire(manager, stop).await?;
+        let mut admission = Admission::default();
+        let result = async {
+            admission.enter(manager, config, &plugin).await?;
+            let request = allowance::request(&snapshots, permit.lease())?;
+            if snapshots != allowance::snapshots(&manager.store, config, budget).await? {
+                return Err(Error::Conflict);
+            }
+            let response = admission
+                .action(&plugin, &attempt, request, &permit, stop)
+                .await?;
+            if snapshots != allowance::snapshots(&manager.store, config, budget).await? {
+                return Err(Error::Conflict);
+            }
+            if stop.is_cancelled() || permit.cancellation().is_cancelled() {
+                return Err(Error::Closed);
+            }
+            Allowance::decode(response)
+        }
+        .await;
+        // This ephemeral request ID is never reused or replayed.
+        let result = Error::combine(
+            result,
+            permit.release_and_retire().await.map_err(Error::from),
+        );
+        let value = admission.drain(result).await?;
+        if stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        Ok(value)
+    }
 }
 
 impl PageRun<'_> {
@@ -88,56 +239,15 @@ impl PageRun<'_> {
 
     pub(super) async fn download(&self, phase: &mut Phase) -> Result<Pending> {
         let config = &self.plan.config;
-        let plugin = self.manager.ensure_healthy_plugin(&config.provider).await?;
-        if !ProviderManifestMetadata::parse(&plugin.manifest().metadata)
-            .map_err(catalog_error)?
-            .quality_upgrade
-        {
-            return Err(Error::Disabled);
-        }
+        let plugin = self.plan.quality_plugin(self.manager).await?;
         let credentials = self.credentials().await?;
-        let attempt = Attempt::new(uuid::Uuid::now_v7().to_string(), 1)?;
-        attempt.bind_account_ref(Some(&config.account_ref))?;
-        let invocation = attempt.invocation();
-        let routes = self.manager.routes_runtime().ok_or(Error::Disabled)?;
-        let permit = routes
-            .acquire(
-                AcquireRoute {
-                    plugin_id: config.provider.clone(),
-                    request_id: invocation.request_id,
-                    attempt: invocation.attempt,
-                    selection: config.selection()?,
-                },
-                self.stop.child_token(),
-            )
-            .await?;
+        let (attempt, permit) = self.plan.acquire(self.manager, self.stop).await?;
         let mut admission = Arc::new(Admission::default());
         let result = async {
-            let manifest = plugin.manifest();
-            let store = &self.manager.store;
-            let executor = store::executor(store.plugin_defaults.read().await.as_ref())?;
-            for account in config.accounts() {
-                let calls = ProviderCalls::attach(
-                    store,
-                    &config.workspace,
-                    &config.provider,
-                    account,
-                    self.manager.diagnostics.clone(),
-                )
+            Arc::get_mut(&mut admission)
+                .expect("unbound policy")
+                .enter(self.manager, config, &plugin)
                 .await?;
-                calls.bind_manifest(&manifest.metadata)?;
-                if calls
-                    .enter_window(&executor, &manifest.artifact, &manifest.instance_id)
-                    .await?
-                    .is_some()
-                {
-                    return Err(Error::Conflict);
-                }
-                Arc::get_mut(&mut admission)
-                    .expect("unbound policy")
-                    .calls
-                    .push(calls);
-            }
             attempt.bind_data_policy(admission.clone())?;
             let revoked = permit.cancellation();
             let mut transfer =
@@ -152,11 +262,8 @@ impl PageRun<'_> {
         if matches!(*phase, Phase::Dispatched) && !admission.dispatched.load(Ordering::Acquire) {
             *phase = Phase::Unsent;
         }
-        let mut result = Error::combine(result, permit.release().await.map_err(Error::from));
-        for calls in &admission.calls {
-            result = Error::combine(result, calls.drain().await);
-        }
-        result
+        let result = Error::combine(result, permit.release().await.map_err(Error::from));
+        admission.drain(result).await
     }
 
     async fn transfer(
