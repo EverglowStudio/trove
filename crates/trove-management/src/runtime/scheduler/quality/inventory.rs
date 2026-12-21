@@ -16,6 +16,8 @@ struct Totals {
 }
 
 struct Pass {
+    allowance_done: bool,
+    allowance_error: bool,
     plan: Plan,
     totals: Totals,
     after: String,
@@ -23,8 +25,8 @@ struct Pass {
     rescan: i64,
 }
 
-impl Pass {
-    fn open(root: PathBuf, workspace: &str, node: &str) -> Result<Option<Self>> {
+impl Config {
+    pub(super) fn load(root: &std::path::Path) -> Result<Option<Self>> {
         let file = match std::fs::File::open(root.join("quality-backfill.json")) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -35,11 +37,23 @@ impl Pass {
         }
         let config: Config =
             serde_json::from_reader(file).map_err(|_| Error::Invalid("invalid quality policy"))?;
+        Ok(Some(config))
+    }
+}
+
+impl Pass {
+    fn open(root: PathBuf, workspace: &str, node: &str) -> Result<Option<Self>> {
+        let Some(config) = Config::load(&root)? else {
+            return Ok(None);
+        };
         if config.workspace != workspace || config.execution_node_id != node {
             return Ok(None);
         }
         store::text(&config.provider, 128)?;
-        if config.mode == Mode::Continuous {
+        if let Some(check) = &config.allowance_check {
+            check.validate(&config)?;
+        }
+        if config.mode == Mode::Continuous || config.allowance_check.is_some() {
             config.selection()?;
             for account in config.accounts() {
                 store::uuid(account)?;
@@ -68,6 +82,8 @@ impl Pass {
             Evidence::default()
         };
         Ok(Some(Self {
+            allowance_error: false,
+            allowance_done: config.allowance_check.is_none(),
             plan: Plan {
                 config,
                 root,
@@ -148,6 +164,17 @@ impl Pass {
         stop: &CancellationToken,
     ) -> Result<bool> {
         let store = &manager.store;
+        if !self.allowance_done {
+            self.allowance_done =
+                match Box::pin(self.plan.check_allowance(manager, library, reserve, stop)).await {
+                    Ok(done) => done,
+                    Err(_) => {
+                        // The optional check must never delay the local inventory on I/O failure.
+                        self.allowance_error = true;
+                        true
+                    }
+                };
+        }
         if self.rescan <= store.now_ms() {
             self.scan(store, library).await?;
         }
@@ -171,6 +198,7 @@ impl Pass {
             .await?;
         let status = serde_json::json!({
             "mode": config.mode, "provider": provider, "observed_ms": store.now_ms(),
+            "allowance_error": self.allowance_error,
             "inventory": self.totals, "partial": self.partial || !self.after.is_empty(),
             "queue": stats, "paused_until_ms": wait, "rescan_ms": self.rescan,
         });

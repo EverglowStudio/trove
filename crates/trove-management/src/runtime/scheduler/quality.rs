@@ -1,4 +1,5 @@
 //! A separate, opt-in background lane. It never owns a subscription checkpoint.
+mod allowance;
 mod inventory;
 mod publication;
 mod transfer;
@@ -24,7 +25,7 @@ enum Mode {
     Continuous,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Config {
     mode: Mode,
@@ -34,6 +35,7 @@ struct Config {
     #[serde(default)]
     account_ref: String,
     quota_account_ref: Option<String>,
+    allowance_check: Option<allowance::Check>,
     #[serde(default)]
     route: SubscriptionRoute,
     evidence: Option<PathBuf>,
@@ -228,19 +230,19 @@ impl Plan {
             .join(format!("quality-{}.part", pending.command_id))
     }
 
-    async fn advance(
+    async fn account_guards(
         &self,
         manager: &Management,
         library: &Library,
         reserve: u128,
         stop: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<AccountRunGuard>>> {
         let store = &manager.store;
         let config = &self.config;
         let workspace = &config.workspace;
         let provider = &config.provider;
         if stop.is_cancelled() || !manager.has_background_space(reserve).await? {
-            return Ok(());
+            return Ok(None);
         }
         let mut guards = Vec::new();
         for account in config.accounts() {
@@ -252,15 +254,32 @@ impl Plan {
                     .await?
                     .is_some()
             {
-                return Ok(());
+                return Ok(None);
             }
             let Ok(guard) =
                 manager.try_acquire_account_slot(account, "quality", RunKind::Exclusive, None)
             else {
-                return Ok(());
+                return Ok(None);
             };
             guards.push(guard);
         }
+        Ok(Some(guards))
+    }
+
+    async fn advance(
+        &self,
+        manager: &Management,
+        library: &Library,
+        reserve: u128,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let store = &manager.store;
+        let config = &self.config;
+        let workspace = &config.workspace;
+        let provider = &config.provider;
+        let Some(_guards) = self.account_guards(manager, library, reserve, stop).await? else {
+            return Ok(());
+        };
         let Some(claim) = store
             .quality_claim(workspace, provider, SOURCE_VARIANT, LEASE_MS)
             .await?

@@ -1,3 +1,4 @@
+mod allowance;
 use super::*;
 use crate::store::quality::{Outcome, Pending};
 use sha2::{Digest, Sha256};
