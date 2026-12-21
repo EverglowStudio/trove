@@ -558,6 +558,9 @@ impl Management {
         let stop = self.current_active_token();
         let store = self.store.clone();
         let platform = self.platform.clone();
+        // Discovery installs the Catalog indexes concurrently with dispatch.
+        // Only the quality lane needs this barrier, once per scheduler epoch.
+        let (indexes_installed, mut indexes) = tokio::sync::oneshot::channel();
         // Only this loop dispatches checks and owns account slots and completion observers.
         let dispatch = {
             let workspace = workspace.clone();
@@ -620,6 +623,7 @@ impl Management {
                         }
                         false
                     };
+                let mut catalog_ready = false;
                 let mut quality = quality::Runner::default();
                 let mut rounds = history::Rounds::default();
                 let mut alarm = None;
@@ -632,6 +636,7 @@ impl Management {
                     let mut reserved = None;
                     tokio::select! { biased;
                         _=stop.cancelled()=>break,
+                        Ok(()) = &mut indexes, if !catalog_ready => catalog_ready = true,
                         Some(joined)=pending.join_next(),if !pending.is_empty()=>{
                             if !joined_check(&mut active, &mut rounds, joined.map_err(Error::from)?) {
                                 continue;
@@ -826,7 +831,9 @@ impl Management {
                         }
                     }
                     rounds.admitted(admissions.history_providers, now);
-                    if let Err(error) = quality.schedule(&manager, &library, reserve, &stop) {
+                    if catalog_ready
+                        && let Err(error) = quality.schedule(&manager, &library, reserve, &stop)
+                    {
                         Failure::record(error, "quality_backfill");
                     }
                     // Settlement can expose a nearer deadline even without a full scan.
@@ -866,7 +873,7 @@ impl Management {
             async move {
                 tokio::try_join!(
                     dispatch,
-                    discovery::watch(&store, &platform, &workspace, &stop)
+                    discovery::watch(&store, &platform, &workspace, &stop, indexes_installed)
                 )?;
                 Ok(())
             },

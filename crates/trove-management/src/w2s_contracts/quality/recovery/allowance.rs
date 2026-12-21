@@ -274,7 +274,10 @@ async fn admission(scenario: &'static str) {
     })
     .await;
     if matches!(scenario, "limited" | "bare_limit" | "missing") {
-        assert_eq!(status(&host).await["inventory"]["candidates"], 0);
+        let report = status(&host).await;
+        assert_eq!(report["inventory"]["candidates"], 0);
+        assert_eq!(report["observed_ms"], now);
+        assert_eq!(report["partial"], false);
         for key in [&account, &budget] {
             let held = host
                 .management
@@ -386,6 +389,20 @@ async fn revoke_before_dispatch() {
                 let pending: Value =
                     serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
                 assert_eq!(pending["state"], "unconfirmed");
+                // A fresh workspace must support the actual indexed inventory
+                // query before the scheduler can claim the allowance.
+                let library = host.store.library(SPACE).unwrap();
+                let page = scan(
+                    &library,
+                    &host.store,
+                    PROVIDER,
+                    "",
+                    128,
+                    &Evidence::default(),
+                )
+                .await
+                .unwrap();
+                assert!(page.candidates.is_empty() && page.next.is_none());
                 host.store
                     .delete_credential(&key, rev, &id())
                     .await

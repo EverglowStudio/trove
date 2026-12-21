@@ -12,7 +12,9 @@ pub(super) async fn watch(
     platform: &Store,
     workspace: &str,
     stop: &CancellationToken,
+    indexes_installed: tokio::sync::oneshot::Sender<()>,
 ) -> Result<()> {
+    let mut indexes_installed = Some(indexes_installed);
     let mut cursor = None;
     let mut timer = tokio::time::interval(Duration::from_secs(2));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -25,7 +27,15 @@ pub(super) async fn watch(
         let Ok(library) = store.library(workspace) else {
             continue;
         };
-        if let Err(error) = refresh(store, platform, &library, &mut cursor, stop).await
+        if let Err(error) = refresh(
+            store,
+            platform,
+            &library,
+            &mut cursor,
+            stop,
+            &mut indexes_installed,
+        )
+        .await
             && !stop.is_cancelled()
             && !error.is_fenced()
         {
@@ -40,6 +50,7 @@ async fn refresh(
     library: &Library,
     cursor: &mut Option<ItemReadVersion>,
     stop: &CancellationToken,
+    indexes_installed: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<()> {
     if cursor.is_none() {
         library
@@ -47,6 +58,11 @@ async fn refresh(
             .initialize()
             .await
             .map_err(catalog_error)?;
+        // No need to wait for the full subscription walk. On initialization
+        // failure the next refresh still owns the signal.
+        if let Some(ready) = indexes_installed.take() {
+            let _ = ready.send(());
+        }
     }
     let space = library.space();
     let latest = ItemReadVersion::from(&library.state().await.map_err(catalog_error)?);
