@@ -5383,6 +5383,37 @@ final class WorkspaceUIKitContracts: XCTestCase {
         )
     }
 
+    func testReplacementLaunchWaitsForCancelledLibraryToClose() async throws {
+        let scene = TroveSceneDelegate()
+        let (hold, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var opening: UiHostController?
+        var replacement: UiHostController?
+        scene.hostFactory = { config in
+            let snapshot = WorkspaceSnapshot(
+                workspaceId: config.workspaceId, activeTabId: "", activeFixedEntry: nil, focusedPaneId: nil,
+                activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: [], unpinnedTabs: [], fixedBottom: [], tabs: [:], closed: false
+            )
+            let driver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: snapshot))
+            let host = try UiHostController(appDriver: driver, launchConfiguration: config)
+            if config.workspaceId == "first" {
+                opening = host
+                for await _ in hold { break }
+            } else {
+                XCTAssertTrue(try XCTUnwrap(opening).isClosed)
+                replacement = host
+            }
+            return host
+        }
+        scene.startLaunch(configuration: TroveLaunchConfiguration(workspaceId: "first"))
+        try await eventually { opening != nil }
+        scene.startLaunch(configuration: TroveLaunchConfiguration(workspaceId: "second"))
+        try await eventually { replacement != nil && scene.hostController === replacement }
+        let report = await scene.cooperativeCloseAll()
+        XCTAssertTrue(report.clean)
+        XCTAssertTrue(try XCTUnwrap(replacement).isClosed)
+    }
+
     // MARK: P1-10: Cooperative Quit Drains In-Flight `launchTask` & Reports Auxiliary Library Close Errors
 
     func testP1CooperativeQuitDrainsInFlightLaunchTaskAndReportsAuxiliaryLibraryCloseErrors() async throws {
@@ -5401,11 +5432,13 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let remoteSpy = SpyAuxiliaryLibraryHandle(firstError: "remote sync flush interrupted", cleanupErrors: ["remote WAL lock"])
         let pairedMgmtSpy = SpyAuxiliaryLibraryHandle(firstError: "paired management socket timeout")
 
+        let (hold, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
         var createdLateHost: UiHostController?
         var factoryEntered = false
         sceneDelegate.hostFactory = { cfg in
             factoryEntered = true
-            try? await Task.sleep(for: .milliseconds(80))
+            for await _ in hold { break }
             let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
             let lateHost = try UiHostController(appDriver: appDriver, launchConfiguration: cfg)
             lateHost.registerAuxiliaryCloseableLibrariesForTesting(

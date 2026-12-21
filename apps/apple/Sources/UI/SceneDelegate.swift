@@ -63,7 +63,9 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     /// Launches the unified Trove workspace directly for BOTH regular no-argument launches
     /// (restoring or creating the local synced library workspace) AND explicit CLI socket/root launches.
     func startLaunch(configuration config: TroveLaunchConfiguration) {
-        launchTask?.cancel()
+        guard !isShuttingDown else { return }
+        let pendingLaunch = launchTask
+        pendingLaunch?.cancel()
         let initialStatus = config.platformSock != nil
             ? "Connecting to Library…"
             : "Restoring Local Synced Library…"
@@ -79,7 +81,14 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
         let factory = hostFactory
         launchTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            // A cancelled open can still return an owned library. Join its drain
+            // before a replacement opens the same store or acquires a new grant.
+            await pendingLaunch?.value
+            guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
+            guard self.lateLaunchCloseErrors.isEmpty else {
+                loading.showError("Trove couldn’t finish closing the previous library. Quit Trove before reconnecting.")
+                return
+            }
             if let previous = self.hostController {
                 let report = await previous.closeAll()
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
@@ -216,7 +225,6 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         let task = Task<UiCloseReport, Never> { @MainActor in
             self.isShuttingDown = true
-            self.lateLaunchCloseErrors.removeAll()
             let pendingLaunch = self.launchTask
             pendingLaunch?.cancel()
             if let pendingLaunch {
