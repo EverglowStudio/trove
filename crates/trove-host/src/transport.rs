@@ -679,6 +679,17 @@ impl TroveHost {
 
     /// The daemon selects this result against SIGINT/SIGTERM, then always closes.
     pub async fn wait_stopped(&self) -> Result<()> {
+        self.wait_serving(false).await
+    }
+
+    /// A shared library owner outlives a clean native detach. A mount fault
+    /// or any host service failure still reaches the daemon immediately.
+    #[cfg(target_os = "macos")]
+    pub async fn wait_shared_stopped(&self) -> Result<()> {
+        self.wait_serving(true).await
+    }
+
+    async fn wait_serving(&self, _keep_serving: bool) -> Result<()> {
         let capture = self
             .admission
             .lock()
@@ -691,13 +702,6 @@ impl TroveHost {
             .expect("Trove host admission")
             .automatic
             .clone();
-        #[cfg(target_os = "macos")]
-        let mount = self
-            .admission
-            .lock()
-            .expect("Trove host admission")
-            .mount
-            .clone();
         let done = self
             .admission
             .lock()
@@ -705,6 +709,10 @@ impl TroveHost {
             .transport
             .clone()
             .ok_or(Error::Invalid("listeners have not started"))?;
+        #[cfg(target_os = "macos")]
+        let mount = self.wait_serving_mount(_keep_serving);
+        #[cfg(not(target_os = "macos"))]
+        let mount = futures::future::pending::<Result<()>>();
         tokio::select! {
             result = done => result,
             result = async move {
@@ -720,13 +728,7 @@ impl TroveHost {
                 }
             } => result,
             error = file_services_failure(&self.files) => Err(error),
-            result = async move {
-                #[cfg(target_os = "macos")]
-                if let Some(mount) = mount {
-                    return mount.wait_stopped().await;
-                }
-                futures::future::pending::<Result<()>>().await
-            } => result,
+            result = mount => result,
         }
     }
 }

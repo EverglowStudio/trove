@@ -257,6 +257,9 @@ impl Command {
 #[cfg(target_os = "macos")]
 #[derive(ClapArgs)]
 struct MountArgs {
+    /// Keep serving the local library after a clean Finder eject.
+    #[arg(long)]
+    keep_serving_after_detach: bool,
     #[command(flatten)]
     runtime: RunArgs,
     /// Private JSON mapping the local Item workspace to an authenticated NAS read peer.
@@ -790,13 +793,20 @@ async fn run(
                         cursor: ProgressCursor::Serving,
                     })?;
                 }
+                let serving = async {
+                    #[cfg(target_os = "macos")]
+                    if command.mount().is_some_and(|(args, _)| args.keep_serving_after_detach) {
+                        return host.wait_shared_stopped().await;
+                    }
+                    host.wait_stopped().await
+                };
                 #[cfg(target_os = "macos")]
                 if let Some(path) = &command.runtime().expect("run command").subscription_pull {
-                    return pull::serve(path, &host, &mut signals, args.staging_bytes, status).await;
+                    return pull::serve(path, &host, &mut signals, args.staging_bytes, status, serving).await;
                 }
                 weft_host::announce(status).map_err(Error::from)?;
                 tokio::select! {
-                    result = host.wait_stopped() => result,
+                    result = serving => result,
                     _ = signals.wait() => {
                         signal_shutdown = true;
                         Ok(())
@@ -1101,6 +1111,24 @@ mod tests {
             .chain(extra.iter().copied()),
         )
         .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shared_mount_requires_explicit_opt_in() {
+        for command in ["mount-init", "mount"] {
+            let ordinary = mount_args(command, &[]);
+            let shared = mount_args(command, &["--keep-serving-after-detach"]);
+            assert!(
+                !ordinary
+                    .command
+                    .mount()
+                    .unwrap()
+                    .0
+                    .keep_serving_after_detach
+            );
+            assert!(shared.command.mount().unwrap().0.keep_serving_after_detach);
+        }
     }
 
     #[cfg(target_os = "macos")]

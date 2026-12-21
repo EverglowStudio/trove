@@ -16,7 +16,7 @@ pub use trash::RemoteVolume;
 mod tests;
 mod transport;
 
-use crate::{Completion, Error, Result, TroveHost};
+use crate::{Error, Result, TroveHost};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -181,11 +181,26 @@ pub struct Mounted {
 
 type Opening = weft_core::task::Owned<Result<Mounted>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exit {
+    NativeDetach,
+    Stopped,
+}
+
+async fn native_detach(mounted: &MountHost, stop: &CancellationToken) -> Exit {
+    mounted.wait_native_detach().await;
+    // Wake deferred view refreshes before joining the publisher. This token
+    // belongs to the mount alone, never to the UDS or the library owner.
+    stop.cancel();
+    Exit::NativeDetach
+}
+
 /// The admission slot owns the completion, not an individual API observer.
 #[derive(Clone)]
 pub(crate) struct Lifetime {
     opening: Opening,
-    done: Completion,
+    done: weft_core::task::Owned<Result<Exit>>,
+    replaced: CancellationToken,
     stop: CancellationToken,
     failure: watch::Receiver<Option<Error>>,
     mounted: watch::Receiver<Option<Arc<MountHost>>>,
@@ -241,7 +256,7 @@ impl Lifetime {
         lifetime
     }
 
-    fn spawn<F: Future<Output = Result<()>> + Send + 'static>(
+    fn spawn<F: Future<Output = Result<Exit>> + Send + 'static>(
         worker: impl FnOnce(Signals) -> F,
     ) -> Self {
         let stop = CancellationToken::new();
@@ -266,6 +281,7 @@ impl Lifetime {
                 Error::task_lost,
             ),
             done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
+            replaced: CancellationToken::new(),
             stop,
             failure: failed,
             mounted: attached,
@@ -280,10 +296,10 @@ impl Lifetime {
 
     pub(crate) async fn close(&self) -> Result<()> {
         self.request_close();
-        self.done.clone().await
+        self.done.clone().await.map(|_| ())
     }
 
-    pub(crate) async fn wait_stopped(&self) -> Result<()> {
+    async fn wait_stopped(&self) -> Result<Exit> {
         let mut failure = self.failure.clone();
         tokio::select! {
             result = self.done.clone() => result,
@@ -489,7 +505,13 @@ impl TroveHost {
         let workspace_id = config.workspace_id.clone();
         let opening = {
             let mut admission = self.admission.lock().expect("Trove host admission");
-            if admission.close.is_some() || admission.mount.is_some() {
+            if admission.close.is_some()
+                || admission.mount.as_ref().is_some_and(|previous| {
+                    initialize
+                        || previous.mount_id.as_ref() != Some(&config.mount_id)
+                        || !matches!(previous.done.completed(), Some(Ok(Exit::NativeDetach)))
+                })
+            {
                 return Err(Error::Invalid("mount already started or host closing"));
             }
             let mount = Lifetime::start(
@@ -502,11 +524,31 @@ impl TroveHost {
                 initialize,
             );
             let opening = mount.opening.clone();
-            admission.mount = Some(mount);
+            if let Some(previous) = admission.mount.replace(mount) {
+                previous.replaced.cancel();
+            }
             opening
         };
         let _ = self.ensure_search_warmup(Some(workspace_id));
         Ok(opening)
+    }
+
+    pub(crate) async fn wait_serving_mount(&self, keep_serving: bool) -> Result<()> {
+        loop {
+            let mount = self
+                .admission
+                .lock()
+                .expect("Trove host admission")
+                .mount
+                .clone();
+            let Some(mount) = mount else {
+                return std::future::pending().await;
+            };
+            match mount.wait_stopped().await? {
+                Exit::NativeDetach if keep_serving => mount.replaced.cancelled().await,
+                _ => return Ok(()),
+            }
+        }
     }
 
     /// Observe mount/transport failure even when the optional UDSs are not used.
@@ -519,7 +561,7 @@ impl TroveHost {
             .clone()
             .ok_or(Error::Invalid("mount has not started"))?;
         tokio::select! {
-            result = mount.wait_stopped() => result,
+            result = mount.wait_stopped() => result.map(|_| ()),
             error = crate::transport::file_services_failure(&self.files) => Err(error),
         }
     }
@@ -545,7 +587,7 @@ async fn run<M, U, R>(
     signals: Signals,
     commands: MountCommands<M, U, R>,
     service_failure: impl Future<Output = Error>,
-) -> Result<()>
+) -> Result<Exit>
 where
     M: AsyncFnOnce(&Path, &transport::Resource, CancellationToken) -> Result<()>,
     U: AsyncFnOnce(&Path, &transport::Resource) -> filesystem::UnmountOutcome,
@@ -651,6 +693,7 @@ where
         tracing::info!(target: "trove::mount", operation = "attach", outcome = "ready", mount_key, session_key);
     }
     let _ = ready.send(result.clone());
+    let mut exit = Exit::Stopped;
     let (mut result, trigger) = match result {
         Ok(_) => {
             let mounted = host.as_ref().expect("attached host");
@@ -688,6 +731,10 @@ where
                 tokio::select! { biased;
                     error = &mut service_failure => break (Err(error), "file_services"),
                     _ = stop.cancelled() => break (Ok(()), "requested"),
+                    detached = native_detach(mounted, &stop) => {
+                        exit = detached;
+                        break (Ok(()), "native_detach");
+                    }
                     result = &mut private_directory => break (result, "private_directory"),
                     result = &mut rule_switcher => break (result, "rule_switch"),
                     error = mounted.wait_failure() => break (Err(error.into()), "mount_host"),
@@ -729,7 +776,9 @@ where
         retain_failure(&failure, &result);
     }
     let mut still_busy_owned = false;
-    if attempted {
+    // FSKit is already executing unmount and awaiting the Detach reply.
+    // Do not issue another unmount against that in-flight native callback.
+    if attempted && exit != Exit::NativeDetach {
         let connection = listener.as_ref().expect("attempted mount listener");
         // A failed command can still have installed a volume. The exact private
         // resource in the actual table is the authority for our cleanup scope.
@@ -776,7 +825,7 @@ where
     }
     retain_failure(&failure, &result);
     shutdown.finish(&result);
-    result
+    result.map(|()| exit)
 }
 
 fn retain_failure(failure: &watch::Sender<Option<Error>>, result: &Result<()>) {

@@ -60,6 +60,7 @@ pub(super) async fn serve(
     signals: &mut weft_host::Signals,
     staging_bytes: u64,
     status: serde_json::Value,
+    serving: impl Future<Output = trove_host::Result<()>>,
 ) -> trove_host::Result<()> {
     let result = (|| {
         let config: Config = private_file::json(config)?;
@@ -84,7 +85,7 @@ pub(super) async fn serve(
     tokio::pin!(running);
     let result = tokio::select! {
         result = &mut running => return result.map_err(Error::from),
-        result = host.wait_stopped() => result,
+        result = serving => result,
         _ = signals.wait() => Ok(()),
     };
     stop.cancel();

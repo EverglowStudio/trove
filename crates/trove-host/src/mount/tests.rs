@@ -8,6 +8,112 @@ mod callback_loss;
 mod offline;
 
 #[tokio::test]
+async fn shared_mount_keeps_uds_after_native_detach_and_observes_reopen_failure() {
+    use trove_management::{api, rpc};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let host = TroveHost::initialize(library(&temp.path().join("library")))
+        .await
+        .unwrap();
+    // A missing directory rejects the subsequent reopen before any OS command.
+    let config = config(&host, temp.path().join("missing")).await;
+    let mounted = host
+        .files()
+        .initialize_mount(config.options())
+        .await
+        .unwrap();
+    let listener = transport::Listener::start(mounted.clone(), &config.mount_id)
+        .await
+        .unwrap();
+    let client = weft_mount_bridge::MountClient::authenticated_loopback(
+        &format!("http://{}", listener.resource.address),
+        &listener.resource.token,
+    )
+    .unwrap();
+    let info = client
+        .bootstrap(weft_mount_bridge::BootstrapRequest {
+            mount_id: config.mount_id.clone(),
+            process: weft_file_host::mount::extension_process_identity(
+                std::process::id(),
+                uuid::Uuid::now_v7().to_string(),
+            )
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+
+    // Probe only. Exercise the real native RPC and owned close without
+    // constructing Mounted or installing a volume.
+    let mut lifetime = Lifetime::spawn(move |signals| async move {
+        let exit = native_detach(&mounted, &signals.stop).await;
+        assert!(signals.stop.is_cancelled());
+        mounted.close().await?;
+        listener.close().await?;
+        Ok(exit)
+    });
+    lifetime.mount_id = Some(config.mount_id.clone());
+    host.admission.lock().unwrap().mount = Some(lifetime);
+    let endpoints = host.listen().unwrap();
+    let management = rpc::connect(&endpoints.management).await.unwrap();
+    let mut serving = Box::pin(host.wait_shared_stopped());
+    assert!(futures::poll!(&mut serving).is_pending());
+    assert!(host.start_mount(config.clone(), false).is_err());
+    let status = || async {
+        management
+            .get_log_status(api::Empty::default())
+            .await
+            .unwrap()
+            .into_owned()
+            .state
+    };
+    assert_eq!(status().await, "running");
+    client.detach(info.session).await.unwrap();
+    client.close_transport().await;
+    host.wait_mount_stopped().await.unwrap();
+    host.wait_stopped().await.unwrap();
+    assert!(futures::poll!(&mut serving).is_pending());
+    assert_eq!(status().await, "running");
+    tokio::net::UnixStream::connect(&endpoints.platform)
+        .await
+        .unwrap();
+    drop(management);
+
+    assert!(host.start_mount(config.clone(), true).is_err());
+    let mut other = config.clone();
+    other.mount_id = uuid::Uuid::now_v7().to_string();
+    assert!(host.start_mount(other, false).is_err());
+    assert!(matches!(host.open_mount(config).await, Err(Error::Io(_))));
+    assert!(matches!(serving.await, Err(Error::Io(_))));
+    assert!(matches!(host.close().await, Err(Error::Io(_))));
+}
+
+#[tokio::test]
+async fn shared_mount_explicit_shutdown_joins_native_drain() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let host = TroveHost::initialize(library(&temp.path().join("library")))
+        .await
+        .unwrap();
+    let (release, drain) = oneshot::channel();
+    let lifetime = Lifetime::spawn(|signals| async move {
+        signals.stop.cancelled().await;
+        drain.await.unwrap();
+        Ok(Exit::Stopped)
+    });
+    host.admission.lock().unwrap().mount = Some(lifetime.clone());
+    host.listen().unwrap();
+    let mut serving = Box::pin(host.wait_shared_stopped());
+    assert!(futures::poll!(&mut serving).is_pending());
+    let mut close = Box::pin(host.close());
+    assert!(futures::poll!(&mut close).is_pending());
+    lifetime.stop.cancelled().await;
+    assert!(lifetime.done.completed().is_none());
+    release.send(()).unwrap();
+    close.await.unwrap();
+    assert_eq!(lifetime.done.await.unwrap(), Exit::Stopped);
+    host.wait_serving_mount(true).await.unwrap();
+}
+
+#[tokio::test]
 async fn startup_view_window_survives_the_first_subscription_and_drops_without_receivers() {
     let temp = tempfile::tempdir().unwrap();
     let host = TroveHost::initialize(library(&temp.path().join("library")))
@@ -579,7 +685,7 @@ async fn standalone_wait_observes_the_owner_route_worker_before_mount_drain() {
     let mount = Lifetime::spawn(|signals| async move {
         signals.stop.cancelled().await;
         drop(signals);
-        Ok(())
+        Ok(Exit::Stopped)
     });
     host.admission.lock().unwrap().mount = Some(mount.clone());
     // A failed durable attempt ends the real, attached route supervisor while
