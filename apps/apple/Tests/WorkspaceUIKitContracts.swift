@@ -3565,6 +3565,16 @@ final class WorkspaceUIKitContracts: XCTestCase {
         try await eventually { vp.currentSnapshot?.listColumns.isCompact == false }
         XCTAssertFalse(vp.stickyListHeader.isHidden)
         XCTAssertEqual(vp.currentSnapshot?.listColumns.visibleColumns.map(\.fieldKey), ["title", "rating", "author"])
+
+        let persisted = try XCTUnwrap(host.loadListColumnPreferences(forViewId: "recent_imports"))
+        XCTAssertEqual(persisted.columns.map(\.fieldKey), ["title", "rating", "author"])
+        let search = ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Search", layout: .list, rows: [],
+            search: SearchUiState(isActive: true, inputExpanded: false, queryText: "Work", readiness: .ready, restoreContext: nil),
+            listColumns: viewSnap.listColumns
+        )
+        host.saveListColumnPreferences(from: search, forViewId: "recent_imports")
+        XCTAssertEqual(host.loadListColumnPreferences(forViewId: "recent_imports")?.columns, persisted.columns)
     }
 
     // MARK: A02: Column Multi-Level Drilldown & Narrow Ancestor Collapse

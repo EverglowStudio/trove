@@ -1827,7 +1827,10 @@ final class UiHostController {
         return "trove.listColumnPrefs.\(wsId).\(viewId)"
     }
 
-    func saveListColumnPreferences(_ prefs: ListColumnPreferences, forViewId viewId: String) {
+    func saveListColumnPreferences(from snapshot: ViewSnapshot, forViewId viewId: String) {
+        // Search has its own transient columns. Never overwrite the underlying view.
+        guard !snapshot.search.isActive else { return }
+        let prefs = ListColumnPreferences(columns: snapshot.listColumns.visibleColumns)
         guard !prefs.columns.isEmpty, let json = try? UiJson.encode(prefs) else { return }
         UserDefaults.standard.set(json, forKey: listColumnPrefsDefaultsKey(forViewId: viewId))
     }

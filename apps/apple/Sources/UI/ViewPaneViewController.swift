@@ -909,10 +909,7 @@ final class ViewPaneViewController: UIViewController {
                     .resizeListColumn(fieldKey: fieldKey, width: newWidth)
                 ) {
                     // 3A-P1-13: Persist updated column preferences for restart recovery.
-                    self.host.saveListColumnPreferences(
-                        ListColumnPreferences(columns: updated.listColumns.visibleColumns),
-                        forViewId: self.viewId
-                    )
+                    self.host.saveListColumnPreferences(from: updated, forViewId: self.viewId)
                 }
             }
         }
@@ -924,10 +921,7 @@ final class ViewPaneViewController: UIViewController {
                     sessionId: self.sessionId,
                     .reorderListColumn(fromIndex: fromIdx, toIndex: toIdx)
                 ) {
-                    self.host.saveListColumnPreferences(
-                        ListColumnPreferences(columns: updated.listColumns.visibleColumns),
-                        forViewId: self.viewId
-                    )
+                    self.host.saveListColumnPreferences(from: updated, forViewId: self.viewId)
                 }
             }
         }
