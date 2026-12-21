@@ -574,6 +574,51 @@ impl Catalog<'_> {
         Ok(Some(body_id))
     }
 
+    /// Plan a trusted provider lookup. The caller must verify the provenance
+    /// of the references candidate before selecting this entry point. Ordinary
+    /// patch and sidecar paths never promote extension data into assertions.
+    pub async fn plan_provider_work_metadata_patch(
+        &self,
+        work_id: &str,
+        patch: &WorkMetadataPatch,
+        expected_body_version: Option<&WorkBodyVersion>,
+        temp_id_prefix: Option<&str>,
+        provider: &str,
+    ) -> Result<PlannedWorkMetadataPatch, ConnectError> {
+        let mut planned = self
+            .plan_work_metadata_patch(work_id, patch, expected_body_version, temp_id_prefix)
+            .await?;
+        let Some(value) = patch.ext_set.get("references") else {
+            return Ok(planned);
+        };
+        if planned
+            .skipped_locked_fields
+            .iter()
+            .any(|key| matches!(key.as_str(), "ext" | "ext.references"))
+        {
+            return Ok(planned);
+        }
+        let mutations = self
+            .reference_patch_mutations(
+                work_id,
+                &planned.previous_work_properties,
+                value,
+                provider,
+                Some(temp_id_prefix.unwrap_or("work")),
+            )
+            .await?;
+        if !mutations.is_empty()
+            && !planned
+                .applied_fields
+                .iter()
+                .any(|field| field == "ext.references")
+        {
+            planned.applied_fields.push("ext.references".into());
+        }
+        planned.mutations.extend(mutations);
+        Ok(planned)
+    }
+
     /// Plan the graph mutations and optional body write for a `WorkMetadataPatch`
     /// against an existing `trove:work`, enforcing `trove:locked_fields` (unless
     /// `patch.force_locked == true`), privacy gates, and positive `WorkBodyVersion` CAS.

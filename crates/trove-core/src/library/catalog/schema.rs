@@ -243,6 +243,11 @@ pub(super) async fn assert_v4_compatible(library: &Library) -> Result<(), Connec
         return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
     }
     installed_items(&existing, schema().mutations()?, INCOMPATIBLE_CATALOG)?;
+    installed_items(
+        &existing,
+        work_references().mutations()?,
+        INCOMPATIBLE_CATALOG,
+    )?;
     similarity_ready(library, &existing, true).await?;
     Ok(())
 }
@@ -311,6 +316,29 @@ pub(super) fn enrichment_properties() -> SchemaSet {
         ItemSchemaCardinality::Many,
         false,
     );
+    set
+}
+
+/// Only unresolved targets need a reverse index. Keep the v4 seed immutable.
+pub(super) fn work_references() -> SchemaSet {
+    let mut set = SchemaSet::new("trove:catalog:work-references:v1");
+    set.property(
+        projection::WORK_REFERENCES_PROPERTY,
+        ItemSchemaValueType::Object,
+        ItemSchemaCardinality::One,
+        false,
+    );
+    for key in [
+        projection::PENDING_REPLY_PROPERTY,
+        projection::PENDING_QUOTE_PROPERTY,
+    ] {
+        set.property(
+            key,
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::One,
+            true,
+        );
+    }
     set
 }
 

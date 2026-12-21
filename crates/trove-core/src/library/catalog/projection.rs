@@ -4,6 +4,11 @@ mod members;
 mod patch;
 mod promote;
 mod quality;
+mod references;
+
+pub use references::{
+    PENDING_QUOTE_PROPERTY, PENDING_REPLY_PROPERTY, WORK_REFERENCES_PROPERTY, WorkReferences,
+};
 
 pub use quality::{
     QUALITY_ARCHIVE, QUALITY_DIRECT, QUALITY_KEY, QUALITY_REVISION_KEY, QUALITY_VERIFIED,
@@ -447,6 +452,12 @@ impl PublicTag {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublicWork {
+    #[serde(
+        default,
+        deserialize_with = "present_object",
+        skip_serializing_if = "Option::is_none"
+    )]
+    references: Option<WorkReferences>,
     #[serde(deserialize_with = "object")]
     external_id: ExternalId,
     title: String,
@@ -656,6 +667,7 @@ impl<'a> PublishedFile<'a> {
 enum EdgePresentation<'a> {
     Plain,
     CreatorRole(&'a str),
+    RelatedWork(&'a str),
 }
 
 fn derive_source_host(source_host: Option<&str>, source_url: Option<&str>) -> Option<String> {
@@ -967,6 +979,9 @@ impl PublicationMetadata {
         }
         validate_and_dedup_authors(&mut metadata.authors)?;
         metadata.work.external_id.key()?;
+        if let Some(references) = &metadata.work.references {
+            references.validate(&metadata.work.external_id)?;
+        }
         nonempty(&metadata.work.title, MAX_ITEM_TITLE_BYTES, "work title")?;
         facts::validate_public_text(&metadata.work.title, "work title")?;
         if let Some(value) = &metadata.work.published_at {
@@ -1058,6 +1073,7 @@ impl PublicationMetadata {
             author: None,
             authors: Vec::new(),
             work: PublicWork {
+                references: None,
                 external_id: external_id.clone(),
                 title: name.into(),
                 published_at: None,
@@ -1155,6 +1171,7 @@ impl PublicationMetadata {
             author: None,
             authors: Vec::new(),
             work: PublicWork {
+                references: None,
                 external_id: work_external_id,
                 title: name.into(),
                 published_at: None,
@@ -3632,6 +3649,19 @@ impl Catalog<'_> {
             }
             ItemRef::Temp(_) => BTreeSet::new(),
         };
+        self.plan_work_references(
+            provider,
+            &work,
+            &scoped_work_ext,
+            public
+                .work
+                .references
+                .as_ref()
+                .filter(|_| !facts::is_field_locked(&existing_work_locked, "ext.references")),
+            plan,
+        )
+        .await?;
+
         let body_locked = facts::is_field_locked(&existing_work_locked, "body");
         let body_format_locked = facts::is_field_locked(&existing_work_locked, "body_format");
         let authors_locked = facts::is_field_locked(&existing_work_locked, "authors");
@@ -3907,12 +3937,19 @@ impl Catalog<'_> {
         presentation: EdgePresentation<'_>,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
-        let role = match presentation {
-            EdgePresentation::Plain => None,
-            EdgePresentation::CreatorRole(role) => Some(role),
+        let (role, kind) = match presentation {
+            EdgePresentation::Plain => (None, None),
+            EdgePresentation::CreatorRole(role) => (Some(role), None),
+            EdgePresentation::RelatedWork(kind) => (None, Some(kind)),
         };
         if let (ItemRef::Id(parent_id), ItemRef::Id(child_id)) = (parent, child) {
-            let mut properties = vec![equal(SOURCE_PROPERTY, ItemScalar::String(provider.into()))];
+            let mut properties = match kind {
+                Some(kind) => vec![equal(
+                    RELATION_KIND_PROPERTY,
+                    ItemScalar::String(kind.into()),
+                )],
+                None => vec![equal(SOURCE_PROPERTY, ItemScalar::String(provider.into()))],
+            };
             if let Some(role) = role {
                 properties.push(equal(ROLE_PROPERTY, ItemScalar::String(role.into())));
             }
@@ -3964,7 +4001,10 @@ impl Catalog<'_> {
                 source: provider.into(),
                 confirmed: false,
                 role: role.map(str::to_owned),
-                properties: Default::default(),
+                properties: kind
+                    .into_iter()
+                    .map(|value| (RELATION_KIND_PROPERTY.into(), value.into()))
+                    .collect(),
             },
         )?;
         mutations.push(mutation);

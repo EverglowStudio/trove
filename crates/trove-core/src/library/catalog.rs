@@ -175,6 +175,9 @@ fn reserved(properties: &ItemProperties) -> Result<(), ConnectError> {
         CONFIRMED_PROPERTY,
         ROLE_PROPERTY,
         SUBSCRIPTION_CONFIG_PROPERTY,
+        projection::WORK_REFERENCES_PROPERTY,
+        projection::PENDING_REPLY_PROPERTY,
+        projection::PENDING_QUOTE_PROPERTY,
     ]
     .iter()
     .any(|key| properties.contains_key(*key))
@@ -440,6 +443,10 @@ impl<'a> Catalog<'a> {
         self.library
             .client
             .item_apply(schema::media_similarity_v3().command(space.clone())?)
+            .await?;
+        self.library
+            .client
+            .item_apply(schema::work_references().command(space.clone())?)
             .await?;
         let installed = self
             .library
