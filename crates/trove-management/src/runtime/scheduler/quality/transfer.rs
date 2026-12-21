@@ -375,7 +375,7 @@ impl PageRun<'_> {
         // the account revisions under one fence as the last await before RPC.
         let root = self.plan.root.clone();
         let current = tokio::task::spawn_blocking(move || Config::load(&root)).await??;
-        if current.as_ref() != Some(config)
+        if current.as_ref() != Some(&self.plan.config)
             || &self.credentials().await? != credentials
             || self.stop.is_cancelled()
             || permit.cancellation().is_cancelled()
