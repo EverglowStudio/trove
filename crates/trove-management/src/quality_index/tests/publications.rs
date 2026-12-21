@@ -332,7 +332,7 @@ async fn unrelated_unresolved_targets_do_not_block_registration_or_recheck() {
     let (item, key, object) = f.subscribed(direct(3), true).await;
     let lease = f
         .store
-        .quality_claim("inventory", PROVIDER, "source", 60_000)
+        .quality_claim("inventory", PROVIDER, "source", 60_000, None)
         .await
         .unwrap()
         .expect("newly projected page must be registered immediately");

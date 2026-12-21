@@ -71,6 +71,45 @@ impl FromIterator<EvidenceRow> for Evidence {
 }
 
 impl Evidence {
+    /// Look up a bounded set of exact members for a first authorization. Hints
+    /// never replace live provenance, exclusion or current-file checks.
+    pub(crate) async fn sample(
+        &self,
+        library: &Library,
+        store: &ManagementStore,
+        provider: &str,
+    ) -> Result<Option<Candidate>> {
+        let mut hints = self
+            .0
+            .values()
+            .flatten()
+            .filter(|r| !r.archive() && identity::providers_equivalent(&r.provider, provider))
+            .collect::<Vec<_>>();
+        hints.sort_unstable_by_key(|r| (&r.work_key, &r.member_key, &r.blake3));
+        for row in hints.into_iter().take(32) {
+            let Ok(id) = member_id(provider, &row.work_key, &row.member_key) else {
+                continue;
+            };
+            let entries = library
+                .catalog()
+                .lookup(Some(ARTIFACT_TYPE.into()), id, String::new(), 2)
+                .await
+                .map_err(catalog)?;
+            let [entry] = entries.entries.as_slice() else {
+                continue;
+            };
+            if let Status::Upgrade(c) =
+                classify(library, store, provider, &entry.item.id, self).await?
+                && c.work_key == row.work_key
+                && c.member_key == row.member_key
+                && c.file.hash == row.blake3
+            {
+                return Ok(Some(*c));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn lookup(&self, member: &Member<'_>, hash: &str) -> Option<&EvidenceRow> {
         let slug = identity::canonical_provider_slug(member.provider).ok()?;
         self.0

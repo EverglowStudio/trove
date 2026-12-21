@@ -2,6 +2,7 @@
 mod allowance;
 mod inventory;
 mod publication;
+mod single;
 mod transfer;
 
 use super::*;
@@ -22,6 +23,7 @@ const LEASE_MS: i64 = 15 * 60 * 1000;
 #[serde(rename_all = "snake_case")]
 enum Mode {
     Preview,
+    Single,
     Continuous,
 }
 
@@ -36,6 +38,7 @@ struct Config {
     account_ref: String,
     quota_account_ref: Option<String>,
     allowance_check: Option<allowance::Check>,
+    single_request: Option<allowance::Check>,
     #[serde(default)]
     route: SubscriptionRoute,
     evidence: Option<PathBuf>,
@@ -272,6 +275,7 @@ impl Plan {
         library: &Library,
         reserve: u128,
         stop: &CancellationToken,
+        staged_only: Option<&str>,
     ) -> Result<()> {
         let store = &manager.store;
         let config = &self.config;
@@ -280,10 +284,10 @@ impl Plan {
         let Some(_guards) = self.account_guards(manager, library, reserve, stop).await? else {
             return Ok(());
         };
-        let Some(claim) = store
-            .quality_claim(workspace, provider, SOURCE_VARIANT, LEASE_MS)
-            .await?
-        else {
+        let claim = store
+            .quality_claim(workspace, provider, SOURCE_VARIANT, LEASE_MS, staged_only)
+            .await?;
+        let Some(claim) = claim else {
             return Ok(());
         };
         Box::pin(

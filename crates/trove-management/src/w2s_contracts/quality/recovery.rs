@@ -57,7 +57,7 @@ async fn recovery() {
     assert_eq!(preview["queue"]["ready"], 1);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let claim = store
-        .quality_claim(SPACE, PROVIDER, "source", 60_000)
+        .quality_claim(SPACE, PROVIDER, "source", 60_000, None)
         .await
         .unwrap()
         .unwrap();

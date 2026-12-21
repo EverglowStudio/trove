@@ -16,6 +16,7 @@ struct Totals {
 }
 
 struct Pass {
+    sample_evidence: bool,
     allowance_done: bool,
     allowance_error: bool,
     plan: Plan,
@@ -50,10 +51,11 @@ impl Pass {
             return Ok(None);
         }
         store::text(&config.provider, 128)?;
+        config.validate_single()?;
         if let Some(check) = &config.allowance_check {
             check.validate(&config)?;
         }
-        if config.mode == Mode::Continuous || config.allowance_check.is_some() {
+        if config.mode != Mode::Preview || config.allowance_check.is_some() {
             config.selection()?;
             for account in config.accounts() {
                 store::uuid(account)?;
@@ -83,6 +85,7 @@ impl Pass {
         };
         Ok(Some(Self {
             allowance_error: false,
+            sample_evidence: config.mode == Mode::Single && config.evidence.is_some(),
             allowance_done: config.allowance_check.is_none(),
             plan: Plan {
                 config,
@@ -109,6 +112,19 @@ impl Pass {
             }
             self.partial = !self.after.is_empty();
         }
+        // Probe approved direct evidence before walking an entire library. A
+        // single request never advances the continuous cursor or changes other pages.
+        if std::mem::take(&mut self.sample_evidence)
+            && let Some(candidate) = self.plan.evidence.sample(library, store, provider).await?
+        {
+            store
+                .quality_seed(workspace, provider, SOURCE_VARIANT, &[candidate], None)
+                .await?;
+            self.partial = true;
+            self.totals.candidates = 1;
+            self.totals.readable = 1;
+            return Ok(());
+        }
         let page = quality_index::scan(
             library,
             store,
@@ -120,7 +136,11 @@ impl Pass {
         .await?;
         let next = page.next.unwrap_or_default();
         self.totals.local_choices += page.local.len() as u64;
-        if config.mode == Mode::Continuous {
+        if config.mode == Mode::Single {
+            store
+                .quality_seed(workspace, provider, SOURCE_VARIANT, &page.candidates, None)
+                .await?;
+        } else if config.mode == Mode::Continuous {
             for choice in &page.local {
                 if quality_index::prefer_local(library, store, choice, &self.plan.evidence)
                     .await
@@ -175,7 +195,9 @@ impl Pass {
                     }
                 };
         }
-        if self.rescan <= store.now_ms() {
+        let consumed = self.plan.single_target().await?;
+        let may_send = consumed.is_none() && self.plan.may_send(store.now_ms());
+        if self.rescan <= store.now_ms() && (may_send || self.plan.config.mode == Mode::Preview) {
             self.scan(store, library).await?;
         }
         let config = &self.plan.config;
@@ -187,8 +209,15 @@ impl Pass {
         let mut stats = store
             .quality_stats(workspace, provider, SOURCE_VARIANT)
             .await?;
-        if config.mode == Mode::Continuous && paused.is_none() && stats.ready + stats.deferred > 0 {
-            Box::pin(self.plan.advance(manager, library, reserve, stop)).await?;
+        if paused.is_none()
+            && ((may_send && stats.ready + stats.deferred + stats.leased > 0)
+                || (consumed.is_some() && stats.pending + stats.leased > 0))
+        {
+            Box::pin(
+                self.plan
+                    .advance(manager, library, reserve, stop, consumed.as_deref()),
+            )
+            .await?;
             stats = store
                 .quality_stats(workspace, provider, SOURCE_VARIANT)
                 .await?;
@@ -196,10 +225,12 @@ impl Pass {
         let wait = store
             .quality_paused_until(workspace, provider, SOURCE_VARIANT)
             .await?;
+        let consumed = consumed.is_some() || self.plan.single_target().await?.is_some();
         let status = serde_json::json!({
+            "single_consumed": consumed,
             "mode": config.mode, "provider": provider, "observed_ms": store.now_ms(),
             "allowance_error": self.allowance_error,
-            "inventory": self.totals, "partial": self.partial || !self.after.is_empty(),
+            "inventory": self.totals, "partial": config.mode == Mode::Single || self.partial || !self.after.is_empty(),
             "queue": stats, "paused_until_ms": wait, "rescan_ms": self.rescan,
         });
         let root = self.plan.root.clone();
@@ -212,7 +243,9 @@ impl Pass {
             Ok(())
         })
         .await??;
-        Ok(!self.after.is_empty() || (stats.ready > 0 && wait.is_none()))
+        Ok(!consumed
+            && (may_send || config.mode == Mode::Preview)
+            && (!self.after.is_empty() || (stats.ready > 0 && wait.is_none() && may_send)))
     }
 }
 

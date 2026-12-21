@@ -212,10 +212,25 @@ async fn original_is_not_proof_and_reconciliation_is_bound_to_the_exact_page_and
         panic!("{result:?}")
     };
     assert_eq!(candidate.member_key, "book-18:page:5");
+    assert_eq!(
+        proof
+            .sample(&f.library, &f.store, PROVIDER)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(candidate)
+    );
     assert!(f.current(candidate, &proof).await);
     let archive = row(5, b"same bytes", "archive");
     for rows in [[archive.clone(), eligible.clone()], [eligible, archive]] {
-        let proof = rows.into_iter().collect();
+        let proof: Evidence = rows.into_iter().collect();
+        assert!(
+            proof
+                .sample(&f.library, &f.store, PROVIDER)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(!f.current(candidate, &proof).await);
         assert_eq!(f.scan(&proof).await.satisfied, 1);
     }

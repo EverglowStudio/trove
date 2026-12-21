@@ -121,7 +121,21 @@ Check `quality-status.json` beside the policy. It reports the last inventory,
 whether that pass is partial, queue counts and the account pause deadline.
 The pending count is a subset of unfinished entries.
 
-To authorize requests, set `mode` to `continuous`, add an enabled account UUID
+For an initial verification, set `mode` to `single` and add
+`"single_request": {"request_id": "<new UUID>", "expires_at_ms": <deadline>}`.
+Use the same account and route settings as continuous mode. Remove any
+`allowance_check`. This mode prioritizes up to 32 exact direct-evidence lookups,
+then scans the catalog without moving the continuous cursor. The provider can
+receive **at most one** upgrade Describe for this request. Before dispatch, the
+owner durably creates a private, non-replaceable receipt on the shared volume.
+Keep it across restarts and handoffs. A spent request can only resume publishing
+the same staged bytes. Check `single_consumed`, the task outcome, provider
+reservations and the published bytes independently. Consumption alone does not
+establish a successful transfer or a charge. Never issue another request to
+retry an ambiguous one.
+
+After verification, remove `single_request` and select `continuous`. For
+either active mode, add an enabled account UUID
 as `account_ref`, and set `route` to `"direct"`, `{"node":"id"}` or
 `{"pool":"id"}`. A provider can require an additional independently authorized
 `quota_account_ref` under the same provider. The host injects both sessions

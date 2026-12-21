@@ -332,11 +332,21 @@ impl PageRun<'_> {
         {
             return Err(Error::Conflict);
         }
+        self.plan
+            .consume_single(self.manager, &self.claim.id)
+            .await?;
         // Describe may spend quota, even if no descriptor ever reaches the host.
         self.manager
             .store
             .quality_mark_dispatched(self.claim)
             .await?;
+        if self.stop.is_cancelled()
+            || permit.cancellation().is_cancelled()
+            || !self.plan.may_send(self.manager.store.now_ms())
+        {
+            *phase = Phase::Unsent;
+            return Err(Error::Disabled);
+        }
         *phase = Phase::Dispatched;
         let entry = match plugin
             .describe_when_ready(

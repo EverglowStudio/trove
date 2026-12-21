@@ -411,6 +411,7 @@ impl Queue {
         tx: &DatabaseTransaction,
         now: i64,
         lease_ms: i64,
+        staged_only: Option<&str>,
     ) -> Result<Option<Claim>> {
         if let Some(lease) = &self.lease {
             if lease.expires_at_ms > now {
@@ -425,18 +426,18 @@ impl Queue {
         if self.paused_until_ms > now || self.stats.ready + self.stats.deferred == 0 {
             return Ok(None);
         }
-        let Some(row) = rows::Entity::find()
+        let mut query = rows::Entity::find()
             .filter(rows::Column::Kind.eq(TASK))
             .filter(rows::Column::Workspace.eq(&self.workspace))
             .filter(rows::Column::Provider.eq(&self.provider))
             .filter(rows::Column::RemoteKey.between(
                 due_key(&self.target, 0, 0),
                 due_key(&self.target, now, u64::MAX),
-            ))
-            .order_by_asc(rows::Column::RemoteKey)
-            .one(tx)
-            .await?
-        else {
+            ));
+        if let Some(id) = staged_only {
+            query = query.filter(rows::Column::Id.eq(id));
+        }
+        let Some(row) = query.order_by_asc(rows::Column::RemoteKey).one(tx).await? else {
             return Ok(None);
         };
         let mut task = Task::decode(&row)?;
@@ -444,6 +445,9 @@ impl Queue {
             || !matches!(task.state, State::Ready(_) | State::Deferred { .. })
         {
             return Err(Error::Schema);
+        }
+        if staged_only.is_some() && task.pending.is_none() {
+            return Ok(None);
         }
         self.stats.transition(&mut task, State::Leased)?;
         let token = ::uuid::Uuid::now_v7().to_string();
@@ -658,12 +662,15 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    /// A consumed single request may recover its lease and resume publication
+    /// of the exact staged task, but cannot take a new download off the queue.
     pub(crate) async fn quality_claim(
         &self,
         workspace: &str,
         provider: &str,
         target: &str,
         lease_ms: i64,
+        staged_only: Option<&str>,
     ) -> Result<Option<Claim>> {
         if lease_ms <= 0 {
             return Err(Error::Invalid("positive quality lease required"));
@@ -673,7 +680,7 @@ impl ManagementStore {
             Self::lock(&tx).await?;
             let mut queue = Queue::load(&tx, workspace, provider, target).await?;
             queue
-                .claim(&tx, std::cmp::max(self.now_ms(), 0), lease_ms)
+                .claim(&tx, std::cmp::max(self.now_ms(), 0), lease_ms, staged_only)
                 .await
         }
         .await;
@@ -810,9 +817,59 @@ mod tests {
 
     async fn claim(store: &ManagementStore) -> Option<Claim> {
         store
-            .quality_claim(SPACE, PROVIDER, TARGET, 100)
+            .quality_claim(SPACE, PROVIDER, TARGET, 100, None)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn spent_single_can_only_lease_its_staged_task_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("single.db").display());
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let (platform, store) = open(&url, &clock).await;
+        let pages = [page("one"), page("two")];
+        store
+            .quality_seed(SPACE, PROVIDER, TARGET, &pages, None)
+            .await
+            .unwrap();
+        let a = claim(&store).await.unwrap();
+        let id = a.id.clone();
+        store.quality_mark_dispatched(&a).await.unwrap();
+        let staged = pending();
+        store.quality_stage(&a, staged.clone()).await.unwrap();
+        drop(store);
+        drop(platform);
+        clock.store(NOW + 1000, Ordering::SeqCst);
+        let (_platform, store) = open(&url, &clock).await;
+        let untouched = task_id(SPACE, TARGET, &pages[1]).unwrap();
+        assert!(
+            store
+                .quality_claim(SPACE, PROVIDER, TARGET, 100, Some(&untouched))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let same = store
+            .quality_claim(SPACE, PROVIDER, TARGET, 100, Some(&id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.pending, Some(staged));
+        assert!(store.quality_mark_dispatched(&same).await.is_err());
+        store
+            .quality_settle(&same, Outcome::Succeeded)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .quality_claim(SPACE, PROVIDER, TARGET, 100, Some(&id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(stats(&store).await.ready, 1);
+        assert_eq!(claim(&store).await.unwrap().id, untouched);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

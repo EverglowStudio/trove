@@ -6,7 +6,7 @@ use std::{fs::File, io::Write};
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Check {
-    request_id: String,
+    pub(super) request_id: String,
     pub(super) expires_at_ms: i64,
 }
 
@@ -23,7 +23,11 @@ impl Check {
     }
 }
 
-fn persist(path: &std::path::Path, value: &serde_json::Value, initial: bool) -> Result<bool> {
+pub(super) fn persist(
+    path: &std::path::Path,
+    value: &serde_json::Value,
+    initial: bool,
+) -> Result<bool> {
     let dir = path.parent().ok_or(Error::Schema)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(&mut temp, value).map_err(|_| Error::Schema)?;
