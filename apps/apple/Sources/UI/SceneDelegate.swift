@@ -29,8 +29,35 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let window = UIWindow(windowScene: windowScene)
         self.window = window
 
-        let config = TroveLaunchConfiguration.fromProcessArguments()
-        startLaunch(configuration: config)
+        launchWorkspace()
+    }
+
+    private func launchWorkspace() {
+        let arguments = ProcessInfo.processInfo.arguments
+        let saved = TroveTargetProfile.load()
+        #if targetEnvironment(macCatalyst)
+        let profile: TroveTargetProfile?
+        do {
+            profile = try MacMountTarget.launchProfile(arguments: arguments, saved: saved)
+        } catch {
+            let status = TroveLaunchStatusViewController(
+                statusText: "Checking Library…",
+                onRetry: { [weak self] in self?.launchWorkspace() },
+                onConfigureTargets: { [weak self] in
+                    self?.presentInitialTargetConfiguration(current: TroveLaunchConfiguration())
+                },
+                onOpenStandalone: { [weak self] in self?.mountStandaloneMediaHost() }
+            )
+            window?.rootViewController = status
+            window?.makeKeyAndVisible()
+            status.loadViewIfNeeded()
+            status.showError("The mounted library configuration could not be read. Check the mount settings or choose another library.")
+            return
+        }
+        #else
+        let profile = saved
+        #endif
+        startLaunch(configuration: .fromProcessArguments(arguments, savedProfile: profile))
     }
 
     /// Launches the unified Trove workspace directly for BOTH regular no-argument launches
@@ -38,13 +65,11 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     func startLaunch(configuration config: TroveLaunchConfiguration) {
         launchTask?.cancel()
         let initialStatus = config.platformSock != nil
-            ? "Connecting to Trove Daemon…"
+            ? "Connecting to Library…"
             : "Restoring Local Synced Library…"
         let loading = TroveLaunchStatusViewController(
             statusText: initialStatus,
-            detailText: config.platformSock
-                ?? config.libraryRoot
-                ?? TroveLaunchConfiguration.defaultLocalLibraryRoot(storeDir: config.storeDir),
+            detailText: config.workspaceId,
             onRetry: { [weak self] in self?.startLaunch(configuration: config) },
             onConfigureTargets: { [weak self] in self?.presentInitialTargetConfiguration(current: config) },
             onOpenStandalone: { [weak self] in self?.mountStandaloneMediaHost() }
@@ -72,7 +97,9 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 self.attachHostController(host)
             } catch {
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
-                loading.showError("Failed to open workspace: \(error.localizedDescription)")
+                loading.showError(config.platformSock != nil
+                    ? "Couldn’t connect to the library. Check that its service is running and retry, or choose another library."
+                    : "Couldn’t open the local library. Check its location and access permissions, then retry.")
             }
         }
     }
@@ -273,7 +300,7 @@ final class TroveLaunchStatusViewController: UIViewController {
         spinner.startAnimating()
 
         var retryConfig = UIButton.Configuration.filled()
-        retryConfig.title = "Retry Local Library"
+        retryConfig.title = "Retry"
         retryButton.configuration = retryConfig
         retryButton.accessibilityIdentifier = "trove.launch.retry"
         retryButton.isHidden = true
