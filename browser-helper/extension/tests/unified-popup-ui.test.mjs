@@ -335,8 +335,11 @@ test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, pa
   t.after(() => resetSiteAdapters());
   resetSiteAdapters();
 
+  let lateReferences;
+  let onUpdated;
   registerSiteAdapter({
     id: "site-alpha",
+    refreshWorkOnSubmit: true,
     provider: "trove.site-alpha",
     matchesUrl: (url) => url.hostname === "alpha.example",
     resolveAuthor(url) {
@@ -365,6 +368,7 @@ test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, pa
         },
         observedSnapshot: {
           work_id: "alpha:work:100",
+          references: lateReferences,
           title: "Observed Multi-Page Work",
           assets: [
             { asset_id: "p0", url: "https://cdn.alpha.example/p0.jpg", kind: "image", display_name: "page-0.jpg" },
@@ -413,6 +417,7 @@ test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, pa
 
   const fakeApi = {
     tabs: {
+      onUpdated: { addListener(fn) { onUpdated = fn; } },
       async query() {
         return [{ id: 55, windowId: 9, url: "https://alpha.example/creators/42/tags/illustration", title: "Creator 42" }];
       }
@@ -424,7 +429,9 @@ test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, pa
       }
     },
     scripting: {
-      async executeScript() { return []; }
+      async executeScript() {
+        return [{ result: { page_metadata: { summary: "prior work", canonical_url: "https://alpha.example/old" } } }];
+      }
     },
     runtime: {
       async sendMessage(message) {
@@ -561,11 +568,17 @@ test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, pa
   checkboxes[0].checked = false;
   await checkboxes[0].emit("change");
   assert.equal(elements.get("ui-import-selected").textContent, "导入选中 (1)");
+  onUpdated(55, { status: "complete" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(controller.getState().selectedIds, ["p1"]);
+  lateReferences = { reply_to: "alpha:work:98", quotes: "alpha:work:99" };
   await elements.get("ui-import-selected").emit("click");
   const submitRpc = rpcs.find((r) => r.kind === "submit_capture");
   assert.ok(submitRpc);
   assert.equal(submitRpc.target_node_id, "mac-local");
   assert.deepEqual(submitRpc.capture.selected_asset_ids, ["p1"]);
+  assert.deepEqual(submitRpc.capture.observed_snapshot.references, lateReferences);
+  assert.equal(submitRpc.capture.page_metadata.summary, undefined);
   assert.equal(submitRpc.capture.page_metadata.title, "Observed Multi-Page Work");
   assert.equal(submitRpc.capture.media.length, 1);
 

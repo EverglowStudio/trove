@@ -3034,7 +3034,8 @@ export function initUnifiedUi({
 
       // Site-specific observations are authoritative. Fill missing fields only
       // from this document, without replacing provider identity or media keys.
-      if (adapter && domSnapshot?.page_metadata && (!domSnapshot.url || domSnapshot.url === tab.url)) {
+      if (adapter && !(adapter.refreshWorkOnSubmit && descriptor.viewKind === "work_detail")
+          && domSnapshot?.page_metadata && (!domSnapshot.url || domSnapshot.url === tab.url)) {
         const pageMetadata = { ...domSnapshot.page_metadata };
         for (const [key, value] of Object.entries(descriptor.pageMetadata ?? {})) {
           if (value && (!Array.isArray(value) || value.length)) pageMetadata[key] = value;
@@ -3353,14 +3354,22 @@ export function initUnifiedUi({
     }
 
     if (!currentDescriptor || !currentTab?.url || !scannedContext) return;
-    if (currentDescriptor.refreshHint && matchSiteAdapter(currentTab.url)?.passiveObserver
-        && !currentItems.some((item) => item.deepSearch)) {
+    const adapter = matchSiteAdapter(currentTab.url);
+    const refreshWork = adapter?.refreshWorkOnSubmit && currentDescriptor.viewKind === "work_detail";
+    if (refreshWork || (currentDescriptor.refreshHint && adapter?.passiveObserver
+        && !currentItems.some((item) => item.deepSearch))) {
+      const requested = currentItems.filter((item) => selectedIds.has(item.id));
+      const hadSnapshot = Boolean(currentDescriptor.observedSnapshot);
+      const node = effectiveCaptureNodeId();
       submitting = true;
       renderFooter();
       const stable = await scanCurrentPage({ upgrade: true });
       submitting = false;
       renderFooter();
-      if (!stable || !selectedIds.size) {
+      const lostChoice = requested.some((old) =>
+        (hadSnapshot || old.deepSearch) && !currentItems.some((item) =>
+          item.id === old.id && (!old.manualQualityId || item.manualQualityId === old.manualQualityId)));
+      if (!stable || !selectedIds.size || lostChoice || node !== effectiveCaptureNodeId()) {
         if (feedback) feedback.textContent = "页面或附件已变化，请核对后重新选择。";
         return;
       }
@@ -3638,7 +3647,11 @@ export function initUnifiedUi({
   };
   const onTabUpdated = (tabId, changeInfo) => {
     if (tabId !== currentTab?.id) return;
-    if (changeInfo?.status === "loading" || changeInfo?.status === "complete" || typeof changeInfo?.url === "string") {
+    if (changeInfo?.status === "complete" && (!changeInfo.url || changeInfo.url === scannedContext?.url)) {
+      if (!submitting) void scanCurrentPage({ upgrade: true });
+      return;
+    }
+    if (changeInfo?.status === "loading" || typeof changeInfo?.url === "string") {
       invalidateScanState();
       void scanCurrentPage();
     }

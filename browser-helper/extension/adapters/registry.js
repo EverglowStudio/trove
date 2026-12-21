@@ -772,6 +772,7 @@ export function registerSiteAdapter(adapter) {
     matchesUrl: adapter.matchesUrl,
     resolveAuthor: adapter.resolveAuthor ?? null,
     extractCapture: wrappedExtract,
+    refreshWorkOnSubmit: adapter.refreshWorkOnSubmit === true,
     importStatus: status ? Object.freeze({ ...status, matches: Object.freeze([...status.matches]) }) : null,
     passiveObserver: adapter.passiveObserver ? Object.freeze({ ...adapter.passiveObserver }) : null,
     pageAdapter: adapter.pageAdapter ?? null
