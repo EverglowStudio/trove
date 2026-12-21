@@ -124,10 +124,11 @@ impl Plan {
         &self,
         manager: &Management,
         stop: &CancellationToken,
+        account_ref: &str,
     ) -> Result<(Attempt, RoutePermit)> {
         let config = &self.config;
         let attempt = Attempt::new(uuid::Uuid::now_v7().to_string(), 1)?;
-        attempt.bind_account_ref(Some(&config.account_ref))?;
+        attempt.bind_account_ref(Some(account_ref))?;
         let invocation = attempt.invocation();
         let routes = manager.routes_runtime().ok_or(Error::Disabled)?;
         let permit = routes
@@ -151,6 +152,7 @@ impl Plan {
         receipt: &mut super::allowance::Receipt,
     ) -> Result<Option<Allowance>> {
         let config = &self.config;
+        let check = config.allowance_check.as_ref().ok_or(Error::Disabled)?;
         let budget = config.quota_account_ref.as_deref().ok_or(Error::Disabled)?;
         store::uuid(&config.account_ref)?;
         store::uuid(budget)?;
@@ -173,25 +175,36 @@ impl Plan {
             return Err(Error::Disabled);
         }
         let snapshots = allowance::snapshots(&manager.store, config, budget).await?;
-        let (attempt, permit) = self.acquire(manager, stop).await?;
+        // Only the quota account makes a network request for this action.
+        // Match its ordinary provider bucket while protecting both windows.
+        let (attempt, permit) = self.acquire(manager, stop, budget).await?;
         let mut admission = Admission::default();
         let result = async {
             if !admission.try_enter(manager, config, &plugin).await? {
                 return Ok(None);
             }
-            let request = allowance::request(&snapshots, permit.lease())?;
-            if snapshots != allowance::snapshots(&manager.store, config, budget).await? {
-                return Err(Error::Conflict);
-            }
+            let request = allowance::request(&snapshots, permit.lease(), check.expires_at_ms)?;
+            let revoked = permit.cancellation();
             receipt.claim(manager.store.now_ms()).await?;
             self.check_authorized(manager, stop).await?;
-            let response = admission
-                .action(&plugin, &attempt, request, &permit, stop)
-                .await?;
+            // Both the durable claim and policy reload may race a credential
+            // change. Keep this the final asynchronous step before dispatch.
             if snapshots != allowance::snapshots(&manager.store, config, budget).await? {
                 return Err(Error::Conflict);
             }
-            if stop.is_cancelled() || permit.cancellation().is_cancelled() {
+            admission.start_action(&manager.store, check.expires_at_ms, stop, &revoked)?;
+            let call = plugin.action(&attempt, request, TIMEOUT);
+            tokio::pin!(call);
+            let response = tokio::select! { biased;
+                _ = stop.cancelled() => { attempt.cancel(); call.await }
+                _ = revoked.cancelled() => { attempt.cancel(); call.await }
+                result = &mut call => result,
+            }
+            .map_err(|error| admission.action_error(error))?;
+            if snapshots != allowance::snapshots(&manager.store, config, budget).await? {
+                return Err(Error::Conflict);
+            }
+            if stop.is_cancelled() || revoked.is_cancelled() {
                 return Err(Error::Closed);
             }
             self.check_authorized(manager, stop).await?;
@@ -247,7 +260,10 @@ impl PageRun<'_> {
         let config = &self.plan.config;
         let plugin = self.plan.quality_plugin(self.manager).await?;
         let credentials = self.credentials().await?;
-        let (attempt, permit) = self.plan.acquire(self.manager, self.stop).await?;
+        let (attempt, permit) = self
+            .plan
+            .acquire(self.manager, self.stop, &config.account_ref)
+            .await?;
         let mut admission = Arc::new(Admission::default());
         let result = async {
             if !Arc::get_mut(&mut admission)

@@ -23,38 +23,44 @@ fn route() -> RouteLease {
 }
 
 #[test]
-fn allowance_action_only_carries_the_two_accounts_and_permitted_route() {
+fn allowance_action_accepts_only_host_owned_deadline_and_route_with_both_accounts() {
     let mut pair = Credentials {
         content: fixture(1),
         budget: Some(fixture(2)),
     };
     let lease = route();
-    let action = request(&pair, &lease).unwrap();
+    let expires_at_ms = 1_800_000_000_123i64;
+    let action = request(&pair, &lease, expires_at_ms).unwrap();
     assert_eq!(action.action, "trove.quality_allowance.v1");
     assert!(action.payload.is_empty());
     assert!(!action.invocation.is_set());
     assert_eq!(
         serde_json::from_slice::<Value>(&action.context).unwrap(),
-        json!({"fixture":1,"quality_account":{"fixture":2},"route":lease})
+        json!({
+            "fixture":1, "quality_account":{"fixture":2}, "route":lease,
+            "allowance_expires_at_ms":expires_at_ms
+        })
     );
     for key in [
         "route",
         "quality_account",
         "quality_upgrade",
+        "allowance_expires_at_ms",
         "skip_keys",
         "retry_scan",
         "retry_keys",
     ] {
         let mut invalid = fixture(3);
-        invalid.payload = serde_json::to_vec(&json!({(key): []})).unwrap();
+        invalid.payload =
+            serde_json::to_vec(&json!({"fixture":3, (key): expires_at_ms + 1})).unwrap();
         pair.budget = Some(invalid);
-        assert!(request(&pair, &lease).is_err());
+        assert!(request(&pair, &lease, expires_at_ms).is_err());
         std::mem::swap(&mut pair.content, pair.budget.as_mut().unwrap());
-        assert!(request(&pair, &lease).is_err());
+        assert!(request(&pair, &lease, expires_at_ms).is_err());
         pair.content = fixture(1);
     }
     pair.budget = None;
-    assert!(request(&pair, &lease).is_err());
+    assert!(request(&pair, &lease, expires_at_ms).is_err());
 }
 
 fn payload() -> Value {
@@ -152,20 +158,14 @@ fn allowance_discards_remote_text_and_headers_even_on_combined_failures() {
     assert!(!format!("{safe:?}").contains("unexpected"));
 }
 
-#[tokio::test]
-async fn allowance_keeps_retry_after_for_both_accounts_across_window_release() {
-    let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
-    let store = ManagementStore::open(&platform)
-        .await
-        .unwrap()
-        .with_clock(Arc::new(|| 1000));
+async fn open_windows(store: &ManagementStore) -> (Admission, [String; 2]) {
     let accounts = [
         uuid::Uuid::now_v7().to_string(),
         uuid::Uuid::now_v7().to_string(),
     ];
     let mut admission = Admission::default();
     for account in &accounts {
-        let calls = ProviderCalls::attach(&store, "space", "fixture", account, Default::default())
+        let calls = ProviderCalls::attach(store, "space", "fixture", account, Default::default())
             .await
             .unwrap();
         assert!(
@@ -177,8 +177,19 @@ async fn allowance_keeps_retry_after_for_both_accounts_across_window_release() {
         );
         admission.calls.push(calls);
     }
-    admission.admit().unwrap();
-    admission.dispatched();
+    (admission, accounts)
+}
+
+#[tokio::test]
+async fn allowance_keeps_retry_after_for_both_accounts_across_window_release() {
+    let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform)
+        .await
+        .unwrap()
+        .with_clock(Arc::new(|| 1000));
+    let (admission, accounts) = open_windows(&store).await;
+    let live = CancellationToken::new();
+    admission.start_action(&store, 1001, &live, &live).unwrap();
     let mut refusal = connectrpc::ConnectError::resource_exhausted("quality_rate_limited");
     refusal
         .trailers_mut()
@@ -188,7 +199,7 @@ async fn allowance_keeps_retry_after_for_both_accounts_across_window_release() {
         observation: Arc::new(HostError::Closed),
     });
     assert_eq!(failure.code(), connectrpc::ErrorCode::ResourceExhausted);
-    assert!(admission.admit().is_err());
+    assert!(admission.start_action(&store, 1001, &live, &live).is_err());
     admission.drain(Ok(())).await.unwrap();
     assert!(admission.calls.iter().all(|call| !call.has_open_window()));
     let reopened = ManagementStore::open(&platform)
@@ -204,4 +215,45 @@ async fn allowance_keeps_retry_after_for_both_accounts_across_window_release() {
             Some(71_000)
         );
     }
+}
+
+#[tokio::test]
+async fn allowance_does_not_charge_windows_on_stop_revocation_or_expiry_at_dispatch() {
+    let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(999));
+    let store = ManagementStore::open(&platform).await.unwrap().with_clock({
+        let now = now.clone();
+        Arc::new(move || now.load(Ordering::Acquire))
+    });
+    let (admission, _) = open_windows(&store).await;
+    let live = CancellationToken::new();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        admission.start_action(&store, 1000, &cancelled, &live),
+        Err(Error::Closed)
+    ));
+    assert!(matches!(
+        admission.start_action(&store, 1000, &live, &cancelled),
+        Err(Error::Closed)
+    ));
+    // The authorization was valid during preparation but expires at the final check.
+    now.store(1000, Ordering::Release);
+    assert!(matches!(
+        admission.start_action(&store, 1000, &live, &live),
+        Err(Error::Disabled)
+    ));
+    assert!(!admission.dispatched.load(Ordering::Acquire));
+    admission.drain(Ok(())).await.unwrap();
+    // No request was sent. A different generation can use both accounts immediately.
+    for calls in &admission.calls {
+        assert!(
+            calls
+                .enter_window("host", "v2", "next")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    admission.drain(Ok(())).await.unwrap();
 }

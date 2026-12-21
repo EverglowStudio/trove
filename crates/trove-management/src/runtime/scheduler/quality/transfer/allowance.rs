@@ -5,6 +5,7 @@ use weft_plugin_sdk::{ActionRequest, ActionResponse};
 use weft_route::RouteLease;
 
 const ACTION: &str = "trove.quality_allowance.v1";
+const EXPIRY_KEY: &str = "allowance_expires_at_ms";
 const MAX_PAYLOAD: usize = 512;
 
 pub(super) async fn snapshots(
@@ -35,6 +36,7 @@ fn account(snapshot: &store::CredentialSnapshot) -> Result<serde_json::Map<Strin
     let input = store::credential_context(&snapshot.payload)?;
     if input.is_empty()
         || [
+            EXPIRY_KEY,
             "skip_keys",
             "retry_keys",
             "completed_target_keys",
@@ -50,10 +52,15 @@ fn account(snapshot: &store::CredentialSnapshot) -> Result<serde_json::Map<Strin
     Ok(input)
 }
 
-pub(super) fn request(credentials: &Credentials, route: &RouteLease) -> Result<ActionRequest> {
+pub(super) fn request(
+    credentials: &Credentials,
+    route: &RouteLease,
+    expires_at_ms: i64,
+) -> Result<ActionRequest> {
     let mut input = account(&credentials.content)?;
     let budget = account(credentials.budget.as_ref().ok_or(Error::Disabled)?)?;
     input.insert("quality_account".into(), Value::Object(budget));
+    input.insert(EXPIRY_KEY.into(), Value::from(expires_at_ms));
     input.insert(
         "route".into(),
         serde_json::to_value(route).map_err(|_| Error::Schema)?,
@@ -75,7 +82,7 @@ pub(super) fn safe_error(error: Error) -> Error {
 }
 
 impl Admission {
-    fn action_error(&self, error: HostError) -> Error {
+    pub(super) fn action_error(&self, error: HostError) -> Error {
         // Observe only the primary failure, even if the SDK also failed to drain.
         let mut primary = &error;
         while let HostError::CallCleanup { cause, .. } | HostError::CallObservation { cause, .. } =
@@ -89,30 +96,24 @@ impl Admission {
         safe_error(error.into())
     }
 
-    pub(super) async fn action(
+    pub(super) fn start_action(
         &self,
-        plugin: &PluginHandle,
-        attempt: &Attempt,
-        request: ActionRequest,
-        permit: &RoutePermit,
+        store: &ManagementStore,
+        expires_at_ms: i64,
         stop: &CancellationToken,
-    ) -> Result<ActionResponse> {
-        let revoked = permit.cancellation();
+        revoked: &CancellationToken,
+    ) -> Result<()> {
+        // Weft's Action has no DataCallPolicy hook. Recheck the host deadline
+        // and cancellation after admission, before charging either window.
+        self.admit().map_err(HostError::from)?;
         if stop.is_cancelled() || revoked.is_cancelled() {
             return Err(Error::Closed);
         }
-        // Weft's Action has no DataCallPolicy hook. Count even an ambiguous
-        // dispatch against both generation windows, and never retry it here.
-        self.admit().map_err(HostError::from)?;
+        if store.now_ms() >= expires_at_ms {
+            return Err(Error::Disabled);
+        }
         self.dispatched();
-        let call = plugin.action(attempt, request, Duration::from_secs(30));
-        tokio::pin!(call);
-        let result = tokio::select! { biased;
-            _ = stop.cancelled() => { attempt.cancel(); call.await }
-            _ = revoked.cancelled() => { attempt.cancel(); call.await }
-            result = &mut call => result,
-        };
-        result.map_err(|error| self.action_error(error))
+        Ok(())
     }
 }
 
