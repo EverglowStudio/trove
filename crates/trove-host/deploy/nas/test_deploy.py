@@ -2027,6 +2027,193 @@ class RollingHostUpgrade(unittest.TestCase):
                 return json.dumps({"socket": self.active_sup_socket, "switched": True}).encode()
         raise AssertionError(f"unexpected docker call: {args}")
 
+    def _formal(self):
+        import datetime as dt
+
+        class Clock(dt.datetime):
+            @classmethod
+            def now(cls, tz):
+                return cls(2030, 1, 1, tzinfo=tz) + dt.timedelta(seconds=self.clock)
+
+        deploy = self.root / "deploy"
+        deploy.write_bytes(Path(__file__).with_name("deploy").read_bytes())
+        deploy.chmod(0o700)
+        self.images[self.pg_img] = dict(Id=self.pg_img, Architecture="amd64", Os="linux")
+        self.ns.update(SCRIPT=deploy, image_ids=lambda: set(self.images),
+                       datetime=SimpleNamespace(datetime=Clock, timezone=dt.timezone, timedelta=dt.timedelta))
+        reg = self.ns["marker"]
+        reg.write_text(json.dumps(dict(json.loads(reg.read_text()), deploy_sha256=self.ns["sha256_file"](deploy))))
+        self.ns["write_committed_slot"](self.ns["build_committed_slot"](self.ns["read_env"](self.root / "releases/r1.env")))
+        (self.root / "releases/r2.env").unlink()
+
+        def public(key):
+            subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.base / key],
+                           timeout=5, check=True, env={})
+            return " ".join((self.base / (key + ".pub")).read_text().split()[:2])
+
+        self.policy = dict(writer_id="b" * 64, writer_generation=3, public_key=public("operator"),
+                           writer_public_key=public("writer"))
+        self.policy_file = self.registry / "trove-nas-authority.json"
+        self.book = self.registry / "trove-nas-operations.json"
+        self.ns["write"](self.policy_file, json.dumps(self.policy))
+        self.ns["write"](self.book, json.dumps({"format": 1, "operations": {}}))
+        self.grant = SimpleNamespace(operation_id="one", project="test", session="sess-roll", release="r2",
+                                     dry_run=True, apply=False, rollback_target=False, drain_timeout=30, analyzer_image=None)
+        self.request = dict(writer_id="b" * 64, candidate=dict(nas_image=self.img_b, revision=self.rev_b,
+                           manifest_sha256="3" * 64), expires_at="2030-01-01T00:10:00Z")
+        plan = self._formal_call("rolling-prepare")
+        self.assertEqual(plan["operation_state"], "prepared")
+        self.grant.dry_run, self.grant.apply = False, True
+        del self.request["expires_at"]
+        self.request["approval"] = dict(plan_sha256=plan["plan_sha256"], writer_generation=3, evidence_sha256="5" * 64)
+        self.request["signature"] = self._sign("operator", "")
+        self.request["writer_signature"] = self._sign("writer", "-stage")
+        self.assertEqual(self._formal_call("rolling-prepare")["operation_state"], "staged")
+        self.request["writer_signature"] = self._sign("writer", "-switch")
+
+    def _sign(self, name, suffix):
+        return subprocess.run(["/usr/bin/ssh-keygen", "-q", "-Y", "sign", "-n", self.ns["HANDOFF_NAMESPACE"] + suffix,
+                               "-f", self.base / name], check=True, env={}, timeout=5, stdout=subprocess.PIPE,
+                              input=(json.dumps(self.request["approval"], sort_keys=True) + "\n").encode()).stdout.decode()
+
+    def _formal_call(self, action="rolling-deploy"):
+        self.ns["facts"] = {}
+        with io.BufferedReader(io.BytesIO(json.dumps(self.request).encode() + b"\n")) as stream, \
+                patch.dict(self.ns, SOURCE=stream), self.ns["managed_analyzer_policy"](True):
+            self.ns["HostHandoff"](self.grant).operate(action)
+            return self.ns["facts"].copy()
+
+    def test_formal_stale_writer_and_stale_epoch_during_warmup(self):
+        self._formal()
+        self.db_holder = "other"
+        with self.assertRaisesRegex(self.refused, "active_slot_not_writer"):
+            self._formal_call()
+        self.db_holder = self.lock_holder
+        real = self.ns["compose_rolling"]
+        def rotate(*a, **kw):
+            real(*a, **kw)
+            self.ns["write"](self.policy_file, json.dumps(dict(self.policy, writer_generation=4)), replace=True)
+        with patch.dict(self.ns, compose_rolling=rotate), self.assertRaisesRegex(self.refused, "writer_not_designated"):
+            self._formal_call()
+        self.assertEqual(self.epoch, 10)
+        self.assertEqual(self.lock_holder, "inst-a-1")
+        self.assertFalse(any(ev[0] in ("host-handoff-prepare", "host-promote") for ev in self.events))
+        self.assertTrue(self._formal_call("rolling-status")["reconciliation_required"])
+
+    def test_formal_stale_stage_and_expiry_638_seconds(self):
+        self._formal()
+        env = self.root / "releases/r2.env"
+        original = env.read_bytes()
+        env.chmod(0o600)
+        env.write_bytes(original + b"# changed\n")
+        with self.assertRaisesRegex(self.refused, "handoff_stage_changed"):
+            self._formal_call()
+        env.write_bytes(original)
+        env.chmod(0o400)
+        self._advance(638)
+        with self.assertRaisesRegex(self.refused, "approval_expired"):
+            self._formal_call()
+        self.assertEqual(self._formal_call("rolling-status")["operation_state"], "staged")
+        self.assertEqual(self.epoch, 10)
+        self.assertFalse(self.compose_starts)
+
+    def test_formal_commit_without_reply_reopens_durable_result_without_replaying(self):
+        self._formal()
+        self.slot_meta["test-nas-blue-1"].update(inflight_requests=2, active_connections=1)
+        with patch.dict(self.ns, drain_old_slot_and_stop=lambda *_: sys.exit(91)), self.assertRaises(SystemExit):
+            self._formal_call()
+        self.assertEqual(self.epoch, 11)
+        self.assertTrue(self.containers["test-nas-blue-1"]["State"]["Running"])
+        self.assertEqual(self._formal_call("rolling-status")["operation_state"], "committed")
+        self._advance(638)
+        self.assertTrue(self._formal_call("rolling-status")["current_matches"])
+        with self.assertRaisesRegex(self.refused, "operation_unavailable"):
+            self._formal_call()
+        self.assertEqual(self.epoch, 11)
+        self.assertEqual(self.dual_writes, [])
+
+    def test_formal_ambiguous_promotion_preserves_journal_and_no_automatic_rollback(self):
+        self._formal()
+        self.faults = {"fail_healthcheck_once": True, "candidate_writes_on_promote": True}
+        with self.assertRaisesRegex(self.refused, "candidate_healthcheck_failed"):
+            self._formal_call()
+        self.assertEqual(self.epoch, 11)
+        self.assertIn("write-b-epoch-11", self.confirmed_writes)
+        self.assertEqual(self.ns["pending_rollback"]()["phase"], "switched")
+        self.assertEqual(self.ns["pointer"]("current"), "r1")
+        self.assertEqual(self.slot_meta["test-nas-green-1"]["role"], "active")
+        self.assertTrue(self.containers["analyzer-1"]["State"]["Running"])
+        self.assertEqual(self.dual_writes, [])
+        observation = self._formal_call("rolling-status")
+        self.assertEqual((observation["pending_phase"], observation["observed_slot"]), ("switched", "green"))
+        self.assertFalse(observation["current_matches"])
+        self.assertTrue(observation["reconciliation_required"])
+        with self.assertRaisesRegex(self.refused, "operation_unavailable"):
+            self._formal_call()
+        self.assertEqual(self.epoch, 11)
+
+    def test_formal_slot_commit_before_ledger_commit_is_observation_only(self):
+        self._formal()
+        handoff = self.ns["HostHandoff"]
+        record = handoff.record
+        def lost_receipt(owner, state, **details):
+            if state == "committed":
+                raise SystemExit(92)
+            record(owner, state, **details)
+        with patch.object(handoff, "record", lost_receipt), self.assertRaises(SystemExit):
+            self._formal_call()
+        self.assertEqual(self.ns["pointer"]("current"), "r2")
+        before = self.book.read_bytes()
+        report = self._formal_call("rolling-status")
+        self.assertEqual(report["operation_state"], "promoted")
+        self.assertTrue(report["current_matches"])
+        self.assertTrue(report["reconciliation_required"])
+        self.assertNotIn("committed_epoch", report)
+        self.assertEqual(self.book.read_bytes(), before)
+        with self.assertRaisesRegex(self.refused, "operation_unavailable"):
+            self._formal_call()
+        self.assertEqual(self.epoch, 11)
+
+    def test_formal_warmup_compatibility_failure_cannot_stop_old_host(self):
+        self._formal()
+        self.faults = {"warmup_exit": True}
+        with self.assertRaisesRegex(self.refused, "candidate_warmup_failed"):
+            self._formal_call()
+        self.assertTrue(self.containers["test-nas-blue-1"]["State"]["Running"])
+        self.assertFalse(any(ev[0] == "host-handoff-prepare" for ev in self.events))
+        self.assertEqual(self.ns["pointer"]("current"), "r1")
+        self.assertEqual(self.lock_holder, "inst-a-1")
+        self.assertEqual(self._formal_call("rolling-status")["operation_state"], "switching")
+
+    def test_formal_unknown_connections_do_not_stop_a_demoted_slot(self):
+        self._formal()
+        old = "test-nas-blue-1"
+        del self.slot_meta[old]["active_connections"]
+        result = self._formal_call()
+        self.assertTrue(result["old_slot_draining"])
+        self.assertTrue(self.containers[old]["State"]["Running"])
+        self.assertEqual(self.slot_meta[old]["role"], "demoted")
+        self.assertEqual(self.epoch, 11)
+        self.assertEqual(self.dual_writes, [])
+
+    def test_formal_corrupt_grant_or_slot_evidence_blocks_before_mutation(self):
+        self._formal()
+        original = self.book.read_bytes()
+        for field in ("stage_signature", "signature", "plan_sha256"):
+            with self.subTest(field=field):
+                ledger = json.loads(original)
+                ledger["operations"]["one"][field] = "invalid"
+                self.book.write_text(json.dumps(ledger))
+                with self.assertRaises(self.refused):
+                    self._formal_call()
+                self.assertFalse(self.compose_starts)
+        self.book.write_bytes(original)
+        self.slot_meta["test-nas-blue-1"]["writer_epoch"] += 1
+        self.epoch += 1
+        with self.assertRaisesRegex(self.refused, "handoff_target_changed"):
+            self._formal_call()
+        self.assertFalse(self.compose_starts)
+
     def test_compose_rolling_template_and_timeout_constants(self):
         self.assertEqual(self.ns["WARMUP_TIMEOUT"], 120)
         self.assertEqual(self.ns["HANDOFF_TIMEOUT"], 30)
