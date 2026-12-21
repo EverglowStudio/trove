@@ -3484,3 +3484,63 @@ async fn p1_8_cli_catalog_promote_exits_nonzero_and_outputs_valid_json_on_confli
 
     harness.close().await;
 }
+
+#[tokio::test]
+async fn explicit_references_preview_before_landing_and_preserve_unresolved_targets() {
+    let harness = RpcHarness::open_local(PromotionSourcePolicy::standard(), None).await;
+    let client = harness.client().await;
+    let (work_id, _, _) = harness
+        .create_work_with_file(
+            "provider-a",
+            PROVIDER_A,
+            "provider-a:post:42",
+            "Original",
+            "42.mp4",
+            b"original clip",
+            None,
+        )
+        .await;
+    let refs = json!({"conversation_id":"provider-a:post:1","reply_to":"provider-a:post:41","quotes":"provider-a:post:3","is_quote":true,"is_reply":true});
+    let request = |dry_run| PatchCatalogMetadataRequest {
+        workspace_id: WORKSPACE.into(),
+        item_id: work_id.clone(),
+        assertion_provider: Some(PROVIDER_A.into()),
+        ext_set_json: Some(serde_json::to_vec(&json!({"references":refs})).unwrap()),
+        dry_run,
+        ..Default::default()
+    };
+    let before = harness.library().state().await.unwrap().applied_version;
+    assert!(
+        client
+            .patch_catalog_metadata(request(true))
+            .await
+            .unwrap()
+            .into_owned()
+            .changed
+    );
+    assert_eq!(
+        harness.library().state().await.unwrap().applied_version,
+        before
+    );
+    assert!(
+        client
+            .patch_catalog_metadata(request(false))
+            .await
+            .unwrap()
+            .into_owned()
+            .changed
+    );
+    let work = harness.library().get(work_id.clone()).await.unwrap();
+    assert_eq!(work.properties["trove:work_references"], refs);
+    assert!(work.properties.contains_key("trove:pending_reply"));
+    assert!(work.properties.contains_key("trove:pending_quote"));
+    assert!(
+        !client
+            .patch_catalog_metadata(request(false))
+            .await
+            .unwrap()
+            .into_owned()
+            .changed
+    );
+    harness.close().await;
+}

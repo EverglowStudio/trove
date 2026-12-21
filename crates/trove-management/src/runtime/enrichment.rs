@@ -936,8 +936,9 @@ impl Management {
         if let (Some(provider), Some(refs)) = (
             request.assertion_provider.as_deref(),
             patch.ext_set.get("references"),
-        ) && !facts::is_field_locked(&locked, "ext.references")
-            && !facts::is_field_locked(&locked, "ext")
+        ) && (patch.force_locked
+            || (!facts::is_field_locked(&locked, "ext.references")
+                && !facts::is_field_locked(&locked, "ext")))
         {
             rel_mutations = catalog
                 .provider_reference_mutations(&request.item_id, &item.properties, refs, provider)

@@ -619,13 +619,7 @@ impl EnrichmentEngine {
                 if field_cands.is_empty() {
                     continue;
                 }
-                let base_val = work
-                    .properties
-                    .get(facts::EXT_PROPERTY)
-                    .and_then(Value::as_object)
-                    .and_then(|m| m.get(&ext_key))
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                let base_val = read_live_scalar_value(work, existing_body_text, &field_path);
                 let outcome = self
                     .settle_scalar_field(
                         &request.run_id,
@@ -1518,13 +1512,31 @@ pub(crate) fn read_live_scalar_value(
     field_path: &str,
 ) -> Value {
     if let Some(ext_key) = field_path.strip_prefix("ext.") {
-        return work
+        let stored = work
             .properties
             .get(facts::EXT_PROPERTY)
             .and_then(Value::as_object)
             .and_then(|m| m.get(ext_key))
             .cloned()
             .unwrap_or(Value::Null);
+        if ext_key == "references" {
+            // Equal untrusted extension data cannot suppress graph promotion.
+            // Compare both representations on apply to detect intervening edits.
+            use trove_core::library::catalog::projection::WORK_REFERENCES_PROPERTY;
+            let projected = work.properties.get(WORK_REFERENCES_PROPERTY);
+            if !stored
+                .as_object()
+                .zip(projected.and_then(Value::as_object))
+                .is_some_and(|(reported, actual)| {
+                    reported
+                        .iter()
+                        .all(|(key, value)| actual.get(key) == Some(value))
+                })
+            {
+                return serde_json::json!([stored, projected]);
+            }
+        }
+        return stored;
     }
     match field_path {
         "title" => Value::String(work.summary.title.clone()),
