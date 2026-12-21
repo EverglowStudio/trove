@@ -2843,7 +2843,7 @@ async fn native_channel_partial_with_paged_history_matches_full() {
         ))
         .await;
     }
-    Box::pin(publish_work_media(
+    let (work, file) = Box::pin(publish_work_media(
         &h.library,
         &owner,
         &h.scratch,
@@ -2907,6 +2907,7 @@ async fn native_channel_partial_with_paged_history_matches_full() {
     ))
     .await;
     drop(snapshot);
+    Box::pin(stable_day::paged_resync(&mut h, &work, &file)).await;
     h.close().await;
 }
 

@@ -4,7 +4,15 @@ use trove_core::library::catalog::facts::{PRESENTATION_FACTS, SOURCE_KEY};
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
 use weft_storage::items::ItemChangeDelta;
 
-async fn resync(h: &NativeHarness, work: &str, file: &str) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    Stable,
+    Retitle,
+    Move,
+    Unlink,
+}
+
+async fn resync(h: &NativeHarness, work: &str, file: &str, edit: Edit) -> String {
     let parents = h
         .library
         .query(
@@ -29,7 +37,7 @@ async fn resync(h: &NativeHarness, work: &str, file: &str) -> String {
         h.library.get(artifact.clone()).await.unwrap().properties[PRESENTATION_FACTS].clone();
     presentation["original_name"] = "updated.mp4".into();
     let imported = TimeField::BindingImported.property();
-    let changes = vec![
+    let mut changes = vec![
         ItemMutation::SetProperty {
             item: ItemRef::Id(work.into()),
             key: SOURCE_KEY.into(),
@@ -40,18 +48,82 @@ async fn resync(h: &NativeHarness, work: &str, file: &str) -> String {
             key: PRESENTATION_FACTS.into(),
             value: Some(presentation),
         },
-        ItemMutation::EditEdgeProperties {
-            edge_id: entry.edge.as_ref().unwrap().id.clone(),
+    ];
+    let edge_id = entry.edge.as_ref().unwrap().id.clone();
+    if edit == Edit::Retitle {
+        for (item, title) in [(work, "Collision"), (artifact.as_str(), "updated.mp4")] {
+            changes.push(ItemMutation::SetTitle {
+                item: ItemRef::Id(item.into()),
+                title: title.into(),
+            });
+        }
+    }
+    if edit == Edit::Unlink {
+        changes.push(ItemMutation::Unlink { edge_id });
+    } else {
+        changes.push(ItemMutation::EditEdgeProperties {
+            edge_id,
             mutations: vec![ItemPropertyMutation::MapSet {
                 path: vec![],
                 key: imported.into(),
                 value: ItemPropertyValue::Json((JULY_02 + 1_000).into()),
             }],
-        },
-    ];
+        });
+    }
+    if edit == Edit::Move {
+        changes.push(ItemMutation::SetProperty {
+            item: ItemRef::Id(work.into()),
+            key: TimeField::Published.property().into(),
+            value: Some((JULY_02 + DAY_MS).into()),
+        });
+    }
     h.library.apply(id(), None, changes).await.unwrap();
 
     artifact.clone()
+}
+
+fn assert_channel(dirty_subtrees: &BTreeSet<Vec<u8>>) {
+    assert_eq!(dirty_subtrees.len(), 1);
+    let dir: DirectoryKey = decode(dirty_subtrees.first().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
+    let groups = dir.groups.iter().map(|g| &g.value).collect::<Vec<_>>();
+    assert!(matches!(groups.as_slice(), [
+        GroupValue::Branch { id: arm }, GroupValue::Branch { id: provider },
+        GroupValue::Branch { id: kind }, GroupValue::Item { .. }
+    ] if arm == "registered" && provider == "beta" && kind == "creators"));
+}
+
+async fn filtered_binding(h: &NativeHarness) -> DerivedBinding {
+    let def = decode_plan(&h.request.plan).unwrap().definition;
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: def.query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::And {
+            predicates: vec![
+                trove_core::library::ItemFilter {
+                    types: vec![WORK_TYPE.into()],
+                    properties: vec![],
+                }
+                .into(),
+                ItemPredicate::PropertyState {
+                    property: SOURCE_KEY.into(),
+                    state: trove_core::library::ItemPropertyState::Present,
+                },
+            ],
+        }
+        .into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .unwrap();
+    let state = h.library.state().await.unwrap();
+    let plan = ViewPlan::new(def, &registry, &state).unwrap();
+    DerivedBinding {
+        generation_id: id(),
+        plan: mount_plan(&plan, &plan.root).unwrap(),
+        input: DerivedInputVersion {
+            space: h.library.space(),
+            version: (&state).into(),
+        },
+    }
 }
 
 async fn refresh_day(
@@ -60,6 +132,7 @@ async fn refresh_day(
     work: String,
     artifact: String,
     file: &str,
+    edit: Edit,
 ) -> Entry {
     let previous = current_binding(&h.catalog, &h.mount_id).await;
     let from = previous.input.version.clone();
@@ -83,7 +156,12 @@ async fn refresh_day(
         .unwrap();
     assert!(summary.existing_edges_changed && !summary.edge_reparented);
     assert!(summary.created_item_ids.is_empty() && summary.added_edges.is_empty());
-    assert!(summary.title_item_ids.is_empty() && summary.membership_item_ids.is_empty());
+    assert!(summary.membership_item_ids.is_empty());
+    if edit == Edit::Retitle {
+        assert_eq!(summary.title_item_ids, summary.touched_item_ids);
+    } else {
+        assert!(summary.title_item_ids.is_empty());
+    }
     assert_eq!(
         summary.relations,
         BTreeSet::from([ARTIFACT_FILE_RELATION.into()])
@@ -96,16 +174,14 @@ async fn refresh_day(
         summary.edge_endpoint_ids,
         BTreeSet::from([artifact, file.into()])
     );
-    assert_eq!(
-        summary.properties,
-        [
-            SOURCE_KEY,
-            PRESENTATION_FACTS,
-            TimeField::BindingImported.property()
-        ]
-        .map(String::from)
-        .into()
-    );
+    let mut properties = BTreeSet::from([SOURCE_KEY.to_owned(), PRESENTATION_FACTS.to_owned()]);
+    if edit != Edit::Unlink {
+        properties.insert(TimeField::BindingImported.property().into());
+    }
+    if edit == Edit::Move {
+        properties.insert(TimeField::Published.property().into());
+    }
+    assert_eq!(summary.properties, properties);
 
     let DerivedRefresh::Partial {
         plan,
@@ -120,19 +196,24 @@ async fn refresh_day(
     else {
         panic!("expected a partial refresh for an existing representation")
     };
-    assert_eq!(dirty_subtrees.len(), 1);
-    let day: DirectoryKey = decode(dirty_subtrees.first().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
-    let groups: Vec<_> = day.groups.iter().map(|g| &g.value).collect();
-    assert!(
-        matches!(groups.as_slice(), [
+    if matches!(edit, Edit::Stable | Edit::Retitle) {
+        assert_eq!(dirty_subtrees.len(), 1);
+        let day: DirectoryKey =
+            decode(dirty_subtrees.first().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
+        let groups: Vec<_> = day.groups.iter().map(|g| &g.value).collect();
+        assert!(
+            matches!(groups.as_slice(), [
             GroupValue::Branch { id: arm },
             GroupValue::Branch { id: provider },
             GroupValue::Branch { id: kind },
             GroupValue::Item { .. },
             GroupValue::Date { key: DateGroupKey::Day { year: 2026, month: 7, day: 2 } }
         ] if arm == "registered" && provider == "beta" && kind == "creators"),
-        "only the existing Work's day should be recursive, got {day:?}"
-    );
+            "only the existing Work's day should be recursive, got {day:?}"
+        );
+    } else {
+        assert_channel(&dirty_subtrees);
+    }
 
     let candidate = h
         .catalog
@@ -163,6 +244,25 @@ async fn refresh_day(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn existing_representation_resync_rebuilds_only_its_published_day() {
+    Box::pin(exercise(Edit::Stable)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retitled_work_and_artifact_share_other_days_but_recompute_same_day_names() {
+    Box::pin(exercise(Edit::Retitle)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn published_day_move_with_the_same_resync_evicts_the_old_day() {
+    Box::pin(exercise(Edit::Move)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_representation_with_the_same_resync_cannot_reuse_the_channel() {
+    Box::pin(exercise(Edit::Unlink)).await;
+}
+
+async fn exercise(edit: Edit) {
     let mut providers = native_providers();
     providers[1].layout = NativeViewLayout::ChannelDateFlat;
     let mut h = Box::pin(NativeHarness::with_providers(providers)).await;
@@ -185,6 +285,24 @@ async fn existing_representation_resync_rebuilds_only_its_published_day() {
     .await;
     let catalog = &h.catalog;
     let mount = &h.mount_id;
+    if edit == Edit::Retitle {
+        Box::pin(publish_work_media(
+            &h.library,
+            &h.host.files().owner(),
+            &h.scratch,
+            "beta",
+            "creator-b",
+            "Creator B",
+            "sibling",
+            "Collision",
+            "sibling-clip",
+            "updated.mp4",
+            "video",
+            b"sibling",
+            JULY_02,
+        ))
+        .await;
+    }
     let baseline = h
         .namespace
         .pin(&h.request.plan, &h.space)
@@ -208,25 +326,62 @@ async fn existing_representation_resync_rebuilds_only_its_published_day() {
         Some(JULY_02)
     );
 
-    let artifact = Box::pin(resync(&h, &work, &file)).await;
+    let filtered = Box::pin(filtered_binding(&h)).await;
+    let artifact = Box::pin(resync(&h, &work, &file, edit)).await;
     let snapshot = h
         .namespace
         .pin(&h.request.plan, &h.space)
         .await
         .unwrap()
         .unwrap();
-    h.root = Box::pin(refresh_day(&h, &snapshot, work, artifact, &file)).await;
+    if edit == Edit::Stable {
+        let DerivedRefresh::Partial { dirty_subtrees, .. } = h
+            .namespace
+            .plan_refresh(&filtered, &snapshot.input)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a channel refresh for a filtered Work");
+        };
+        assert_channel(&dirty_subtrees);
+    }
+    h.root = Box::pin(refresh_day(&h, &snapshot, work, artifact, &file, edit)).await;
     let day = lookup_path(catalog, mount, &h.root, control).await;
     let after = first_child(catalog, mount, &day).await;
     assert_eq!(after.file_id, before.file_id);
-    assert!(weft_mount_catalog::shared_occurrence_ordinal(after.occurrence_id).is_some());
-    let updated = lookup_path(catalog, mount, &h.root, "Beta/Creator B/2026-07-02").await;
-    assert_eq!(
-        first_child(catalog, mount, &updated)
+    if matches!(edit, Edit::Stable | Edit::Retitle) {
+        assert!(weft_mount_catalog::shared_occurrence_ordinal(after.occurrence_id).is_some());
+    }
+    if edit != Edit::Unlink {
+        let path = if edit == Edit::Move {
+            let channel = lookup_path(catalog, mount, &h.root, "Beta/Creator B").await;
+            let days = catalog
+                .page(mount, channel.occurrence_id, "", 16)
+                .await
+                .unwrap();
+            assert_eq!(
+                days.entries
+                    .iter()
+                    .map(|e| e.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["2026-07-03", "2026-07-01"]
+            );
+            "Beta/Creator B/2026-07-03"
+        } else {
+            "Beta/Creator B/2026-07-02"
+        };
+        let updated = lookup_path(catalog, mount, &h.root, path).await;
+        let entries = catalog
+            .page(mount, updated.occurrence_id, "", 16)
             .await
-            .canonical_item_id,
-        file
-    );
+            .unwrap()
+            .entries;
+        assert_eq!(entries.len(), if edit == Edit::Retitle { 2 } else { 1 });
+        assert!(entries.iter().any(|entry| entry.canonical_item_id == file));
+        if edit == Edit::Retitle {
+            assert_ne!(entries[0].name, entries[1].name);
+        }
+    }
     h.root = Box::pin(assert_matches_full(
         catalog,
         mount,
@@ -238,4 +393,41 @@ async fn existing_representation_resync_rebuilds_only_its_published_day() {
     .await;
     drop(snapshot);
     h.close().await;
+}
+
+/// Reuse the paged fixture and compare the installed result to a fresh
+/// compilation at the same pin. Include planning and installation in timing.
+pub(super) async fn paged_resync(h: &mut NativeHarness, work: &str, file: &str) {
+    Box::pin(resync(h, work, file, Edit::Stable)).await;
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = h.namespace.materialization_count();
+    let start = std::time::Instant::now();
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root.clone(),
+        &["beta"],
+    ))
+    .await;
+    let materializations = h.namespace.materialization_count() - before;
+    eprintln!(
+        "native in-place representation, 132 days: {:?}, {materializations} materializations",
+        start.elapsed()
+    );
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root.clone(),
+        h.compile_floor_ns,
+    ))
+    .await;
 }
