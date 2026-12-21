@@ -7,9 +7,10 @@ use super::{
 use crate::{runtime::scheduler::publications::resolve_target_owner, store};
 use futures::future::BoxFuture;
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect,
 };
-use trove_core::library::catalog::identity;
+use trove_core::library::catalog::{identity, projection::QUALITY_REVISION_KEY};
 use weft_ingest::jobs::{JobError, JobResult, PublicationRef, SourceTarget, SubmitJob};
 
 fn attachment(request: &SubmitJob, source: &SourceTarget) -> Option<LogicalFileOwner> {
@@ -18,6 +19,17 @@ fn attachment(request: &SubmitJob, source: &SourceTarget) -> Option<LogicalFileO
         || source.public_metadata.is_empty()
         || identity::is_local_provider(&request.plugin_id)
         || identity::is_browser_provider(&request.plugin_id)
+    {
+        return None;
+    }
+    // Quality upgrades have an independent revision authority. Even a
+    // malformed or null revision must not fall back to source.version.
+    let metadata: serde_json::Value = serde_json::from_slice(&source.public_metadata).ok()?;
+    if metadata
+        .get("media")?
+        .get("ext")
+        .and_then(|ext| ext.get(QUALITY_REVISION_KEY))
+        .is_some()
     {
         return None;
     }
@@ -32,6 +44,14 @@ pub(super) fn key(request: &SubmitJob, source: &SourceTarget) -> JobResult<Optio
     let Some(owner) = attachment(request, source) else {
         return Ok(None);
     };
+    Ok(Some(owner_key(request, source, &owner)?))
+}
+
+fn owner_key(
+    request: &SubmitJob,
+    source: &SourceTarget,
+    owner: &LogicalFileOwner,
+) -> JobResult<String> {
     // The canonical member includes provider, account scope, work and media.
     // Source-specific target IDs and job commands can differ between entries.
     let bytes = serde_json::to_vec(&(
@@ -40,14 +60,53 @@ pub(super) fn key(request: &SubmitJob, source: &SourceTarget) -> JobResult<Optio
         &request.space.app_id,
         &request.space.workspace_id,
         &request.target_node,
-        owner.source_provider,
-        owner.work_key,
-        owner.member_key,
-        owner.variant_key,
+        &owner.source_provider,
+        &owner.work_key,
+        &owner.member_key,
+        &owner.variant_key,
         &source.version,
     ))
     .map_err(|_| JobError::Schema)?;
-    Ok(Some(blake3::hash(&bytes).to_hex().to_string()))
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn slot(reference: &PublicationRef) -> String {
+    let bytes = serde_json::to_vec(reference).expect("publication reference");
+    blake3::hash(&bytes).to_hex().to_string()
+}
+
+pub(super) async fn record(
+    tx: &DatabaseTransaction,
+    request: &SubmitJob,
+    source: &SourceTarget,
+    reference: &PublicationRef,
+) -> JobResult<()> {
+    if identity::is_local_provider(&request.plugin_id)
+        || identity::is_browser_provider(&request.plugin_id)
+    {
+        return Ok(());
+    }
+    let proof = key(request, source)?;
+    // Replaying the same ledger version can reuse its existing bytes. Missing
+    // revision metadata on replay must not reauthorize a previously revoked
+    // or unproven version. The hook runs before the ledger object is updated.
+    if proof.is_some() {
+        let mut existing =
+            super::publication_file_query(request, &reference.target_key, &source.version);
+        existing.column(sea_orm::sea_query::Alias::new("file_hash"));
+        if tx.query_one(&existing).await?.is_some() {
+            return Ok(());
+        }
+    }
+    store::records::record_attachment_reuse(
+        tx,
+        &request.space.workspace_id,
+        &request.plugin_id,
+        &slot(reference),
+        proof.as_deref(),
+    )
+    .await
+    .map_err(map_exclusion_error)
 }
 
 pub(super) fn candidates<'a>(
@@ -60,6 +119,7 @@ pub(super) fn candidates<'a>(
         let Some(owner) = attachment(request, source) else {
             return Ok(Vec::new());
         };
+        let expected = owner_key(request, source, &owner)?;
         let workspace = &request.space.workspace_id;
         if ManagementStore::recently_deleted_excludes_variant_in_transaction(
             tx,
@@ -98,13 +158,28 @@ pub(super) fn candidates<'a>(
         if rows.len() > store::MAX_PAGE as usize {
             return Ok(Vec::new());
         }
-        Ok(rows
+        let references: Vec<_> = rows
             .into_iter()
             .map(|row| PublicationRef {
                 namespace: row.namespace,
                 publication_scope: row.publication_scope,
                 target_key: row.target_key,
             })
+            .collect();
+        let slots: Vec<_> = references.iter().map(slot).collect();
+        let verified = store::records::verified_attachment_slots(
+            tx,
+            workspace,
+            &request.plugin_id,
+            &slots,
+            &expected,
+        )
+        .await
+        .map_err(map_exclusion_error)?;
+        Ok(references
+            .into_iter()
+            .zip(slots)
+            .filter_map(|(reference, id)| verified.contains(&id).then_some(reference))
             .collect())
     })
 }
@@ -178,6 +253,54 @@ mod tests {
         assert_ne!(key(&job, &original).unwrap(), expected);
         job.plugin_id = "trove.foreign".into();
         assert_eq!(key(&job, &original).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn quality_revisions_never_lend_or_borrow_even_at_the_same_source_version() {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let manual = request("manual", false);
+        let subscription = request("subscription", true);
+        let plain = target("105", "1", "original", "a");
+        let revised = |revision: &str| {
+            let mut file = plain.clone();
+            let mut meta: serde_json::Value =
+                serde_json::from_slice(&file.public_metadata).unwrap();
+            meta["media"]["ext"] = serde_json::json!({"quality_revision":revision});
+            file.public_metadata = serde_json::to_vec(&meta).unwrap();
+            file
+        };
+        let first = revised("r1");
+        let second = revised("r2");
+        assert!(attachment(&manual, &plain).is_some());
+        assert!(
+            resolve_target_owner(&manual.plugin_id, None, &first)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(key(&manual, &first).unwrap(), None);
+        assert_eq!(key(&subscription, &second).unwrap(), None);
+        let guard = SUBSCRIBED_MEMBER_EXCLUSION;
+        let tx = store.begin().await.unwrap();
+        for file in [&plain, &first] {
+            let identity = (guard.identity)(&manual, file).unwrap().unwrap();
+            (guard.before_publish.unwrap())(&tx, &manual, file, &identity)
+                .await
+                .unwrap();
+            for incoming in [&first, &second] {
+                assert!(
+                    candidates(&tx, &subscription, incoming)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            assert_eq!(
+                candidates(&tx, &subscription, &plain).await.unwrap().len(),
+                usize::from(file == &plain)
+            );
+        }
+        tx.commit().await.unwrap();
     }
 
     #[tokio::test]

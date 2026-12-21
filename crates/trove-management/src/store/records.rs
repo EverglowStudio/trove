@@ -1096,6 +1096,46 @@ pub(crate) async fn record_job_error(
     }
 }
 
+const KIND_ATTACHMENT_REUSE: &str = "attachment-reuse";
+
+/// Publication owners alone do not attest the quality revision. Only an
+/// explicit proof from the publication transaction can authorize lending.
+pub(crate) async fn record_attachment_reuse(
+    tx: &DatabaseTransaction,
+    workspace: &str,
+    provider: &str,
+    slot: &str,
+    key: Option<&str>,
+) -> Result<()> {
+    match key {
+        Some(key) => {
+            upsert_ext_in(tx, KIND_ATTACHMENT_REUSE, workspace, provider, slot, &key).await
+        }
+        None => delete_ext_in(tx, KIND_ATTACHMENT_REUSE, workspace, provider, slot).await,
+    }
+}
+
+pub(crate) async fn verified_attachment_slots(
+    tx: &DatabaseTransaction,
+    workspace: &str,
+    provider: &str,
+    slots: &[String],
+    key: &str,
+) -> Result<BTreeSet<String>> {
+    if slots.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let rows = rows::Entity::find()
+        .filter(rows::Column::Kind.eq(KIND_ATTACHMENT_REUSE))
+        .filter(rows::Column::Workspace.eq(workspace))
+        .filter(rows::Column::Provider.eq(provider))
+        .filter(rows::Column::RemoteKey.is_in(slots.iter().cloned()))
+        .filter(rows::Column::Payload.eq(encode_ext(&key)?))
+        .all(tx)
+        .await?;
+    Ok(rows.into_iter().map(|row| row.remote_key).collect())
+}
+
 pub(crate) const KIND_JOB_RESULTS: &str = "job-results";
 pub(crate) const KIND_JOB_RESULT_PAGE: &str = "job-result-page";
 
@@ -1106,6 +1146,7 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
             | super::quality::QUEUE
             | super::quality::TASK
             | KIND_PROVIDER_HOLD
+            | KIND_ATTACHMENT_REUSE
             | KIND_PROVIDER_WINDOW
             | KIND_JOB_RESULTS
             | KIND_JOB_RESULT_PAGE
@@ -3016,6 +3057,13 @@ pub(super) async fn validate_offline_row(
     match row.kind.as_str() {
         super::quality::QUEUE => super::quality::validate_queue(connection, row).await,
         KIND_PROVIDER_HOLD | KIND_PROVIDER_WINDOW => provider_hold::validate_row(row),
+        KIND_ATTACHMENT_REUSE => {
+            let key: String = decode_ext(&row.payload)?;
+            for digest in [&row.remote_key, &key] {
+                blake3::Hash::from_hex(digest).map_err(|_| Error::Schema)?;
+            }
+            Ok(())
+        }
         KIND_JOB_ERROR => {
             if !row.workspace.is_empty() || !row.provider.is_empty() {
                 return Err(Error::Schema);

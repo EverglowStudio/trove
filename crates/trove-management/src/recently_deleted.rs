@@ -731,6 +731,7 @@ fn subscription_member_reserve_in_transaction<'a>(
                 )
                 .await
                 .map_err(map_exclusion_error)?;
+                reuse::record(tx, request, source, &reference).await?;
                 Ok(None)
             }
             ownership::ParsedTargetIdentity::Unparsed { .. }
@@ -739,6 +740,24 @@ fn subscription_member_reserve_in_transaction<'a>(
             }
         }
     })
+}
+
+fn publication_file_query(
+    request: &weft_ingest::jobs::SubmitJob,
+    target_key: &str,
+    version: &str,
+) -> sea_orm::sea_query::SelectStatement {
+    use sea_orm::sea_query::{Alias, ExprTrait, Query};
+    let mut q = Query::select();
+    q.from(Alias::new("weft_publication_object"))
+        .and_where(Expr::col(Alias::new("namespace")).eq(request.key.namespace.as_str()))
+        .and_where(
+            Expr::col(Alias::new("publication_scope")).eq(request.publication_scope.as_str()),
+        )
+        .and_where(Expr::col(Alias::new("target_key")).eq(target_key))
+        .and_where(Expr::col(Alias::new("source_version")).eq(version))
+        .and_where(Expr::col(Alias::new("kind")).eq("file"));
+    q
 }
 
 async fn subscription_completed_target_in_transaction(
@@ -790,17 +809,8 @@ async fn subscription_completed_target_in_transaction(
     }
     // The completion map is bounded and can outlive local file availability.
     // Recheck the exact ledger version under the same publication transaction.
-    use sea_orm::sea_query::{Alias, ExprTrait, Query};
-    let mut q = Query::select();
-    q.columns(["file", "file_hash"].map(Alias::new))
-        .from(Alias::new("weft_publication_object"))
-        .and_where(Expr::col(Alias::new("namespace")).eq(request.key.namespace.as_str()))
-        .and_where(
-            Expr::col(Alias::new("publication_scope")).eq(request.publication_scope.as_str()),
-        )
-        .and_where(Expr::col(Alias::new("target_key")).eq(target_key))
-        .and_where(Expr::col(Alias::new("source_version")).eq(target.source.version.as_str()))
-        .and_where(Expr::col(Alias::new("kind")).eq("file"));
+    let mut q = publication_file_query(request, target_key, &target.source.version);
+    q.columns(["file", "file_hash"].map(sea_orm::sea_query::Alias::new));
     let Some(row) = tx.query_one(&q).await? else {
         return Ok(None);
     };
