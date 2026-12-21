@@ -97,10 +97,9 @@ fn assert_created_summary(
         [CATALOG_TYPE, TAG_TYPE].map(String::from).into()
     );
     if retitled_artifact {
-        assert_eq!(
-            s.title_item_ids,
-            [artifact, tags[0]].map(String::from).into()
-        );
+        let mut titles = s.created_item_ids.clone();
+        assert!(titles.insert(artifact.into()));
+        assert_eq!(s.title_item_ids, titles);
         assert_eq!(
             s.title_types,
             [ARTIFACT_TYPE, CATALOG_TYPE, TAG_TYPE]
@@ -149,6 +148,7 @@ enum CalendarEdit {
     TagTitleOnly,
     TwoTagTitles,
     TagAndArtifactTitle,
+    TwoTagsAndArtifactTitle,
     ProviderRegrouping,
     TouchedTagProviderRegrouping,
 }
@@ -166,6 +166,11 @@ async fn two_new_tags_refresh_only_the_retained_day() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_tag_and_artifact_title_refresh_only_the_two_retained_days() {
     Box::pin(check_calendar(CalendarEdit::TagAndArtifactTitle)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_new_tags_and_artifact_title_refresh_only_the_two_retained_days() {
+    Box::pin(check_calendar(CalendarEdit::TwoTagsAndArtifactTitle)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -200,11 +205,17 @@ async fn check_calendar(case: CalendarEdit) {
         case,
         CalendarEdit::TagTitleOnly | CalendarEdit::TwoTagTitles
     );
+    let two_tags = matches!(
+        case,
+        CalendarEdit::TwoTagTitles | CalendarEdit::TwoTagsAndArtifactTitle
+    );
     let touched_tag = matches!(case, CalendarEdit::TouchedTagProviderRegrouping);
     let regroup = touched_tag || matches!(case, CalendarEdit::ProviderRegrouping);
     let (days, expected_files, expected_reads): (&[u8], usize, usize) = match case {
         CalendarEdit::TagTitleOnly | CalendarEdit::TwoTagTitles => (&[2], 2, 3),
-        CalendarEdit::TagAndArtifactTitle => (&[2, 3], 15, 6),
+        CalendarEdit::TagAndArtifactTitle | CalendarEdit::TwoTagsAndArtifactTitle => {
+            (&[2, 3], 15, 6)
+        }
         CalendarEdit::ProviderRegrouping | CalendarEdit::TouchedTagProviderRegrouping => {
             (&[2, 3], 16, 7)
         }
@@ -225,6 +236,9 @@ async fn check_calendar(case: CalendarEdit) {
     } else {
         create_tag_and_resync(&work, &artifact, &binding)
     };
+    if two_tags {
+        changes.extend(multiple::second_tag(&work));
+    }
     let b;
     let mut pages = vec![("2026-07-02/", &a.1)];
     if tag_title_only {
@@ -234,9 +248,6 @@ async fn check_calendar(case: CalendarEdit) {
             .await
             .unwrap();
         changes.retain(|mutation| !matches!(mutation, ItemMutation::SetTitle { .. }));
-        if matches!(case, CalendarEdit::TwoTagTitles) {
-            changes.extend(multiple::second_tag(&work));
-        }
     } else {
         b = f.stage_file("second.jpg", JULY_02 + DAY_MS).await;
         project_page(&f, &b, JULY_02 + DAY_MS, "second.jpg", 2, "Album").await;
@@ -319,7 +330,7 @@ async fn check_calendar(case: CalendarEdit) {
         updated::assert_touched_summary(&summary, &work, &artifact, &a.0, &f.tag, true);
     } else {
         let mut tags = vec![edit.created_items["fresh"].as_str()];
-        if matches!(case, CalendarEdit::TwoTagTitles) {
+        if two_tags {
             tags.push(&edit.created_items["second"]);
         }
         assert_created_summary(&summary, &work, &artifact, &a.0, &tags, !tag_title_only);
@@ -329,6 +340,14 @@ async fn check_calendar(case: CalendarEdit) {
     if touched_tag {
         // A source provider edit cannot replace a required property.
         assert!(mismatch.properties.remove(PUBLICATION_PROVIDER));
+    } else if matches!(case, CalendarEdit::TwoTagsAndArtifactTitle) {
+        // The right count and types alone cannot prove which IDs were renamed.
+        assert!(
+            mismatch
+                .title_item_ids
+                .remove(&edit.created_items["second"])
+        );
+        assert!(mismatch.title_item_ids.insert(work.clone()));
     } else if tag_title_only {
         assert!(mismatch.title_types.insert(ARTIFACT_TYPE.into()));
     } else {

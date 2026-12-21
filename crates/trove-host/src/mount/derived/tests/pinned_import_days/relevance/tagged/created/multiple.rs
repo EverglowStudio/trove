@@ -25,18 +25,18 @@ async fn two_new_tags_reject_ambiguous_or_mixed_edges_and_titles() {
         DifferentParent,
         Parallel,
         ExistingTag,
-        ArtifactTitle,
+        WorkAndArtifactTitles,
     }
     for edit in [
         Edit::DifferentParent,
         Edit::Parallel,
         Edit::ExistingTag,
-        Edit::ArtifactTitle,
+        Edit::WorkAndArtifactTitles,
     ] {
         let f = DateFixture::new().await;
         let (work, artifact, binding) = f.representation(&f.old_file).await;
         let mut changes = create_tag_and_resync(&work, &artifact, &binding);
-        if !matches!(edit, Edit::ArtifactTitle) {
+        if !matches!(edit, Edit::WorkAndArtifactTitles) {
             changes.retain(|m| !matches!(m, ItemMutation::SetTitle { .. }));
         }
         let [tag, mut link] = second_tag(&work);
@@ -59,7 +59,10 @@ async fn two_new_tags_reject_ambiguous_or_mixed_edges_and_titles() {
             Edit::DifferentParent => *parent = ItemRef::Id(artifact),
             Edit::ExistingTag => *child = ItemRef::Id(f.tag.clone()),
             Edit::Parallel => *temp_id = "parallel".into(),
-            Edit::ArtifactTitle => {}
+            Edit::WorkAndArtifactTitles => changes.push(ItemMutation::SetTitle {
+                item: ItemRef::Id(work),
+                title: "Another Work".into(),
+            }),
         }
         changes.push(link);
         assert_full(&f, changes).await;

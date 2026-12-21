@@ -230,8 +230,9 @@ impl TaggedBinding {
                 && exactly(&summary.title_types, &[CATALOG_TYPE, TAG_TYPE, WORK_TYPE])
         } else {
             (titles == created && exactly(&summary.title_types, &[CATALOG_TYPE, TAG_TYPE]))
-                || (created.len() == 1
-                    && titles.len() == 2
+                // Every new Tag is verified separately. The only extra title
+                // allowed here belongs to the same retained Artifact.
+                || (titles.len() == created.len() + 1
                     && created.is_subset(titles)
                     && titles.contains(&self.artifact)
                     && exactly(
