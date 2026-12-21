@@ -2027,7 +2027,7 @@ class RollingHostUpgrade(unittest.TestCase):
                 return json.dumps({"socket": self.active_sup_socket, "switched": True}).encode()
         raise AssertionError(f"unexpected docker call: {args}")
 
-    def _formal(self):
+    def _formal(self, drain_timeout=30):
         import datetime as dt
 
         class Clock(dt.datetime):
@@ -2057,15 +2057,23 @@ class RollingHostUpgrade(unittest.TestCase):
         self.book = self.registry / "trove-nas-operations.json"
         self.ns["write"](self.policy_file, json.dumps(self.policy))
         self.ns["write"](self.book, json.dumps({"format": 1, "operations": {}}))
-        self.grant = SimpleNamespace(operation_id="one", project="test", session="sess-roll", release="r2",
-                                     dry_run=True, apply=False, rollback_target=False, drain_timeout=30, analyzer_image=None)
-        self.request = dict(writer_id="b" * 64, candidate=dict(nas_image=self.img_b, revision=self.rev_b,
-                           manifest_sha256="3" * 64), expires_at="2030-01-01T00:10:00Z")
+        self._formal_stage("one", "r2", drain_timeout)
+
+    def _formal_stage(self, operation, release, drain_timeout=1, evidence=None):
+        self.grant = SimpleNamespace(operation_id=operation, project="test", session="sess-roll", release=release,
+                                     dry_run=True, apply=False, rollback_target=release is None,
+                                     drain_timeout=drain_timeout, analyzer_image=None)
+        candidate = None
+        if release:
+            image, revision = (self.img_b, self.rev_b) if release == "r2" else (self.img_a, self.rev_a)
+            candidate = dict(nas_image=image, revision=revision, manifest_sha256="3" * 64)
+        self.request = dict(writer_id=self.policy["writer_id"], candidate=candidate, expires_at="2030-01-01T00:10:00Z")
         plan = self._formal_call("rolling-prepare")
         self.assertEqual(plan["operation_state"], "prepared")
         self.grant.dry_run, self.grant.apply = False, True
         del self.request["expires_at"]
-        self.request["approval"] = dict(plan_sha256=plan["plan_sha256"], writer_generation=3, evidence_sha256="5" * 64)
+        self.request["approval"] = dict(plan_sha256=plan["plan_sha256"], writer_generation=3,
+                                        evidence_sha256=evidence or self.ns["operation_digest"](operation))
         self.request["signature"] = self._sign("operator", "")
         self.request["writer_signature"] = self._sign("writer", "-stage")
         self.assertEqual(self._formal_call("rolling-prepare")["operation_state"], "staged")
@@ -2124,6 +2132,7 @@ class RollingHostUpgrade(unittest.TestCase):
             self._formal_call()
         self.assertEqual(self.epoch, 11)
         self.assertTrue(self.containers["test-nas-blue-1"]["State"]["Running"])
+        self.assertEqual(self._restartable_slots(), ["green"])
         self.assertEqual(self._formal_call("rolling-status")["operation_state"], "committed")
         self._advance(638)
         self.assertTrue(self._formal_call("rolling-status")["current_matches"])
@@ -2131,6 +2140,50 @@ class RollingHostUpgrade(unittest.TestCase):
             self._formal_call()
         self.assertEqual(self.epoch, 11)
         self.assertEqual(self.dual_writes, [])
+
+    def _restartable_slots(self):
+        # A restarted standby can elect itself from the committed slot file.
+        return [meta["slot"] for cid, meta in self.slot_meta.items()
+                if self.ns["restart_policy"](self.containers[cid]) != "no"]
+
+    def test_formal_failed_restart_fence_cannot_demote_or_promote(self):
+        self._formal()
+        self.faults = {"fail_update_policy_cid": "test-nas-blue-1"}
+        with self.assertRaisesRegex(self.refused, "old_restart_policy_unproven"):
+            self._formal_call()
+        self.assertEqual(self._restartable_slots(), ["blue"])
+        self.assertFalse(any(ev[0] in ("host-handoff-prepare", "host-promote", "ingress-switch")
+                             for ev in self.events))
+        self.assertEqual(self.lock_holder, "inst-a-1")
+        self.assertEqual(self.epoch, 10)
+
+    def test_formal_expiry_during_promotion_prevents_ingress_cutover(self):
+        self._formal()
+        self._advance(599)
+        self.faults = {"promote_delay_s": 2, "candidate_writes_on_promote": True}
+        with self.assertRaisesRegex(self.refused, "approval_expired"):
+            self._formal_call()
+        self.assertEqual(self.epoch, 11)
+        self.assertIn("write-b-epoch-11", self.confirmed_writes)
+        self.assertEqual(self.ns["pending_rollback"]()["phase"], "promoted")
+        self.assertFalse(any(ev[0] in ("ingress-switch", "host-resume") for ev in self.events))
+        self.assertEqual(self.ingress_slot, "blue")
+        self.assertEqual(self._restartable_slots(), [])
+        self.assertEqual(self.dual_writes, [])
+        self.assertTrue(self._formal_call("rolling-status")["reconciliation_required"])
+
+    def test_formal_lost_demotion_reply_never_resumes_or_promotes(self):
+        self._formal(drain_timeout=1)
+        self.faults = {"timeout_prepare_after_demote": True}
+        with self.assertRaisesRegex(self.refused, "old_writer_unproven"):
+            self._formal_call()
+        self.assertFalse(any(ev[0] in ("host-resume", "host-promote", "ingress-switch", "stop")
+                             for ev in self.events))
+        self.assertEqual(self.ns["pending_rollback"]()["phase"], "pre_demote")
+        self.assertEqual(self._restartable_slots(), [])
+        self.assertTrue(self.ingress_held)
+        with self.assertRaisesRegex(self.refused, "handoff_reconciliation_required"):
+            self._formal_stage("blocked", "r2")
 
     def test_formal_ambiguous_promotion_preserves_journal_and_no_automatic_rollback(self):
         self._formal()
@@ -2142,6 +2195,10 @@ class RollingHostUpgrade(unittest.TestCase):
         self.assertEqual(self.ns["pending_rollback"]()["phase"], "switched")
         self.assertEqual(self.ns["pointer"]("current"), "r1")
         self.assertEqual(self.slot_meta["test-nas-green-1"]["role"], "active")
+        self.assertEqual(self.ns["read_committed_slot"]()["active_slot"], "blue")
+        self.assertEqual(self._restartable_slots(), [])
+        self.assertLess(self.events.index(("update", "test-nas-blue-1", "no")),
+                        next(i for i, ev in enumerate(self.events) if ev[0] == "host-handoff-prepare"))
         self.assertTrue(self.containers["analyzer-1"]["State"]["Running"])
         self.assertEqual(self.dual_writes, [])
         observation = self._formal_call("rolling-status")
@@ -2183,7 +2240,100 @@ class RollingHostUpgrade(unittest.TestCase):
         self.assertFalse(any(ev[0] == "host-handoff-prepare" for ev in self.events))
         self.assertEqual(self.ns["pointer"]("current"), "r1")
         self.assertEqual(self.lock_holder, "inst-a-1")
-        self.assertEqual(self._formal_call("rolling-status")["operation_state"], "switching")
+        self.assertEqual(self._formal_call("rolling-status")["operation_state"], "rejected")
+        self.faults.clear()
+        self._formal_stage("recovered", "r2")
+        self.assertEqual(self._formal_call()["operation_state"], "verified")
+
+    def test_formal_signed_timeout_bounds_prepare_and_preserves_long_connections(self):
+        self._formal(drain_timeout=1)
+        old = "test-nas-blue-1"
+        self.slot_meta[old].update(inflight_requests=2, active_connections=1)
+        self.assertTrue(self._formal_call()["old_slot_draining"])
+        self.assertIn(("host-handoff-prepare", old, "1000"), self.events)
+        self.assertEqual(self.clock, 1)
+        self.assertNotIn(("stop", old), self.events)
+        self.assertEqual(self._restartable_slots(), ["green"])
+
+    def _busy_formal_slot(self):
+        self._formal(drain_timeout=1)
+        self.slot_meta["test-nas-blue-1"]["active_connections"] = 1
+        self.assertTrue(self._formal_call()["old_slot_draining"])
+        self._formal_stage("busy", "r3")
+        self.events.clear()
+
+    def test_formal_busy_rejects_once_and_requires_new_authorization_for_upgrade(self):
+        self._busy_formal_slot()
+        before = self.clock
+        with self.assertRaisesRegex(self.refused, "candidate_slot_busy"):
+            self._formal_call()
+        self.assertEqual(self.clock - before, 1)
+        self.assertFalse(any(ev[0] in ("stop", "host-handoff-prepare", "host-promote") for ev in self.events))
+        receipt = self._formal_call("rolling-status")
+        self.assertEqual((receipt["operation_state"], receipt["reason"]), ("rejected", "candidate_slot_busy"))
+        self.assertTrue(receipt["consumed"])
+        self.assertFalse(receipt["reconciliation_required"])
+        self.assertEqual(self.epoch, 11)
+        self.assertIsNone(self.ns["pending_rollback"]())
+        self.slot_meta["test-nas-blue-1"]["active_connections"] = 0
+        with self.assertRaisesRegex(self.refused, "operation_unavailable"):
+            self._formal_call()
+        with self.assertRaisesRegex(self.refused, "authorization_used"):
+            self._formal_stage("reuse", "r3", evidence=self.request["approval"]["evidence_sha256"])
+        self._formal_stage("recovered", "r3")
+        self.assertEqual(self._formal_call()["release"], "r3")
+        self.assertEqual(self.epoch, 12)
+        self.assertEqual(self.dual_writes, [])
+
+    def test_formal_busy_allows_independently_authorized_rollback_after_drain(self):
+        self._busy_formal_slot()
+        with self.assertRaisesRegex(self.refused, "candidate_slot_busy"):
+            self._formal_call()
+        self.slot_meta["test-nas-blue-1"]["active_connections"] = 0
+        self._formal_stage("back", None)
+        self.assertEqual(self._formal_call("rolling-rollback")["release"], "r1")
+        self.assertEqual(self.epoch, 12)
+        self.assertEqual(self.dual_writes, [])
+
+    def test_formal_expiry_during_busy_wait_still_records_the_refusal(self):
+        self._busy_formal_slot()
+        self._advance(599 - self.clock)
+        with self.assertRaisesRegex(self.refused, "candidate_slot_busy"):
+            self._formal_call()
+        self.assertEqual(self.clock, 600)
+        self.assertEqual(self._formal_call("rolling-status")["operation_state"], "rejected")
+        self.assertFalse(any(ev[0] in ("stop", "host-handoff-prepare", "host-promote") for ev in self.events))
+
+    def test_formal_uncertain_drain_cannot_release_the_operation(self):
+        self._busy_formal_slot()
+        del self.slot_meta["test-nas-blue-1"]["active_connections"]
+        with self.assertRaisesRegex(self.refused, "candidate_slot_busy"):
+            self._formal_call()
+        self.assertNotIn(("stop", "test-nas-blue-1"), self.events)
+        self.slot_meta["test-nas-blue-1"]["active_connections"] = 0
+        self.assertTrue(self._formal_call("rolling-status")["reconciliation_required"])
+        with self.assertRaisesRegex(self.refused, "handoff_reconciliation_required"):
+            self._formal_stage("blocked", "r3")
+        self.assertEqual(self.epoch, 11)
+
+    def test_formal_lost_stop_reply_cannot_be_classified_as_a_busy_refusal(self):
+        self._busy_formal_slot()
+        self.slot_meta["test-nas-blue-1"]["active_connections"] = 0
+
+        def lost(*args, **kwargs):
+            reply = self.fake_docker(*args, **kwargs)
+            if args[0] == "stop":
+                self.assertEqual(args[1:3], ("-t", "1"))
+                self.assertLessEqual(kwargs["timeout"], 1)
+                raise subprocess.TimeoutExpired(args, 1)
+            return reply
+
+        with patch.dict(self.ns, docker=lost), self.assertRaisesRegex(self.refused, "candidate_slot_busy"):
+            self._formal_call()
+        self.assertIn(("stop", "test-nas-blue-1"), self.events)
+        self.assertTrue(self._formal_call("rolling-status")["reconciliation_required"])
+        with self.assertRaisesRegex(self.refused, "handoff_reconciliation_required"):
+            self._formal_stage("blocked", "r3")
 
     def test_formal_unknown_connections_do_not_stop_a_demoted_slot(self):
         self._formal()

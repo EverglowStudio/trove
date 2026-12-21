@@ -1,6 +1,6 @@
 #!/bin/sh
 # trove-nas-deploy-protocol: 1
-# trove-nas-handoff: 1
+# trove-nas-handoff: 2
 # Protocol 1 requires plugin rollout, host drain and checked script replacement.
 # Run in the deployment directory. FD 3 carries streamed images or release assets.
 set -eu
@@ -4188,7 +4188,7 @@ def verify_single_active_writer(old_host, old_status, cand_host=None, cand_slot=
     return True
 
 
-def reconcile_leftover_candidate(old_host, old_slot, old_status, existing_cand, candidate_slot):
+def reconcile_leftover_candidate(old_host, old_slot, old_status, existing_cand, candidate_slot, grace, handoff):
     check(existing_cand["Id"] != old_host["Id"], "candidate_slot_busy")
     committed = read_committed_slot()
     check(committed is not None and committed["active_slot"] == old_slot, "candidate_slot_busy")
@@ -4210,10 +4210,13 @@ def reconcile_leftover_candidate(old_host, old_slot, old_status, existing_cand, 
           and cand_status["holds_root_lock"] is False
           and (cand_status["role"] in ("demoted", "standby") or cand_status["writer_epoch"] < auth_epoch),
           "candidate_slot_busy")
-    drain_result = drain_old_slot_and_stop(existing_cand, candidate_slot)
+    drain_result = drain_old_slot_and_stop(existing_cand, candidate_slot, grace)
     if not drain_result["stopped"]:
         facts["leftover_slot_draining"] = True
         facts["leftover_slot_drain"] = drain_result
+        if handoff and not drain_result["drained"] and (
+                drain_result["inflight_requests"] or drain_result["active_connections"]):
+            handoff.reject_before_switch("candidate_slot_busy", old_status, existing_cand)
         raise Refused("candidate_slot_busy")
     facts["leftover_candidate_reconciled"] = existing_cand["Id"]
     return drain_result
@@ -4389,7 +4392,7 @@ def slot_plugin_list(cid, deadline=None):
     return [(p.get("pluginId", p.get("plugin_id")), p["artifact"]) for p in json.loads(raw).get("plugins", [])]
 
 
-def prove_old_demoted(old_host, old_status, timeout):
+def prove_old_demoted(old_host, old_status, timeout, *, allow_recovery=True):
     cid = old_host["Id"]
     old_slot = old_status["slot"]
 
@@ -4402,6 +4405,8 @@ def prove_old_demoted(old_host, old_status, timeout):
         return st.get("Running") is False and st.get("Status") == "exited" and restart_policy(cur) == "no"
 
     def try_resume():
+        if not allow_recovery:
+            return
         try:
             cur = inspect_host(old_host, timeout=5)
             if cur["State"].get("Running"):
@@ -4415,7 +4420,7 @@ def prove_old_demoted(old_host, old_status, timeout):
     try:
         reply = rollout_exec(cid, "host-handoff-prepare", int(timeout * 1000), timeout=timeout)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, Refused):
-        if is_exit_proven():
+        if allow_recovery and is_exit_proven():
             return {"role": "exited", "holds_root_lock": False, "writer_epoch": old_status["writer_epoch"],
                     "instance_id": old_status["instance_id"], "slot": old_slot}
         try_resume()
@@ -4429,7 +4434,7 @@ def prove_old_demoted(old_host, old_status, timeout):
     try:
         recheck = validate_host_status(rollout_exec(cid, "host-status", timeout=min(10, timeout)), old_slot)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, Refused):
-        if is_exit_proven():
+        if allow_recovery and is_exit_proven():
             return reply
         try_resume()
         return None
@@ -4632,42 +4637,37 @@ def rollback_after_handoff(old_release, previous_release, old_host, old_slot, ca
         raise
 
 
-def drain_old_slot_and_stop(old_host, old_slot):
-    deadline = time.monotonic() + DRAIN_GRACE
+def drain_old_slot_and_stop(old_host, old_slot, grace):
+    deadline = time.monotonic() + grace
     cid = old_host["Id"]
     last_inflight = None
     last_connections = None
     drained = False
 
-    def counters():
-        st = validate_host_status(rollout_exec(cid, "host-status", timeout=5), old_slot)
-        check(st["role"] in ("demoted", "standby") and st["holds_root_lock"] is False, "old_writer_unproven")
-        active = st.get("inflight_requests"), st.get("active_connections")
-        check(all(type(value) is int and value >= 0 for value in active), "invalid_host_status")
-        return active
+    def probe_timeout():
+        return min(5, time_left(deadline))
 
-    while True:
-        with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
-            cur = inspect_host(old_host, timeout=5)
+    while time.monotonic() < deadline:
+        try:
+            cur = inspect_host(old_host, timeout=probe_timeout())
             if not cur["State"].get("Running"):
                 return {"drained": True, "stopped": True, "inflight_requests": 0, "active_connections": 0}
-            last_inflight, last_connections = counters()
+            if restart_policy(cur) != "no":
+                update_policy(cid, "no", probe_timeout())
+                check(restart_policy(inspect_host(old_host, timeout=probe_timeout())) == "no",
+                      "old_restart_policy_unproven")
+            st = validate_host_status(rollout_exec(cid, "host-status", timeout=probe_timeout()), old_slot)
+            check(st["role"] in ("demoted", "standby") and st["holds_root_lock"] is False, "old_writer_unproven")
+            last_inflight, last_connections = st.get("inflight_requests"), st.get("active_connections")
+            check(all(type(value) is int and value >= 0 for value in (last_inflight, last_connections)),
+                  "invalid_host_status")
             if last_inflight == 0 and last_connections == 0:
                 drained = True
                 break
-        if time.monotonic() >= deadline:
-            break
+        except (OSError, subprocess.SubprocessError, Refused):
+            # A stale positive sample cannot prove a clean refusal.
+            last_inflight = last_connections = None
         time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
-    with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
-        update_policy(cid, "no", 5)
-    if not drained:
-        with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
-            cur = inspect_host(old_host, timeout=5)
-            if not cur["State"].get("Running"):
-                return {"drained": True, "stopped": True, "inflight_requests": 0, "active_connections": 0}
-            last_inflight, last_connections = counters()
-            if last_inflight == 0 and last_connections == 0:
-                drained = True
     if not drained:
         return {
             "drained": False,
@@ -4677,8 +4677,8 @@ def drain_old_slot_and_stop(old_host, old_slot):
         }
     stopped = False
     with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
-        docker("stop", "-t", str(DRAIN_GRACE), cid, timeout=DRAIN_GRACE + 10)
-        cur = inspect_host(old_host, timeout=5)
+        docker("stop", "-t", str(grace), cid, timeout=time_left(deadline))
+        cur = inspect_host(old_host, timeout=probe_timeout())
         stopped = not cur["State"].get("Running")
     return {
         "drained": True,
@@ -4860,10 +4860,11 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT,
             rollout_exec(old_host["Id"], "host-status", timeout=HANDOFF_TIMEOUT), old_slot)
         check(old_status["role"] == "active" and old_status["holds_root_lock"] is True, "active_slot_not_writer")
         existing_cand = service_container(selected, slot_service(candidate_slot))
+        grace = drain_timeout if handoff else DRAIN_GRACE
         if handoff:
             handoff.fence(old_host, old_status, before_analyzers)
         if existing_cand and existing_cand["State"]["Running"]:
-            reconcile_leftover_candidate(old_host, old_slot, old_status, existing_cand, candidate_slot)
+            reconcile_leftover_candidate(old_host, old_slot, old_status, existing_cand, candidate_slot, grace, handoff)
         old_epoch = old_status["writer_epoch"]
         old_instance_id = old_status["instance_id"]
         old_build_digest = old_status["build_digest"]
@@ -4918,6 +4919,9 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT,
                 # An unresponsive or unexpectedly active candidate cannot be
                 # force-removed on the strength of a forward-only approval.
                 facts["candidate_cleanup_deferred"] = True
+                if (isinstance(exc, Refused) and str(exc) == "candidate_warmup_failed" and cand_host
+                        and inspect_host(cand_host)["State"].get("Status") == "exited"):
+                    handoff.reject_before_switch(str(exc), old_status, cand_host)
             elif cand_host is not None:
                 cleanup_candidate_container(cand_host["Id"])
             else:
@@ -4938,6 +4942,14 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT,
         inspect_host(cand_host, timeout=5)
         if handoff:
             handoff.fence(old_host, old_status, pre_analyzers)
+            # Until the slot commit, a reboot could elect the old writer from
+            # the old pointer even after the new writer has accepted writes.
+            # Disable restart without stopping any of its live connections.
+            update_policy(old_host["Id"], "no", 5)
+            if restart_policy(inspect_host(old_host)) != "no":
+                handoff.reject_before_switch("old_restart_policy_unproven", old_status, cand_host)
+                raise Refused("old_restart_policy_unproven")
+            handoff.check_writer()
         pending = dict(
             mode="rolling",
             phase="pre_demote",
@@ -4958,14 +4970,20 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT,
         )
         save_pending_rollback(pending)
 
-        hold_max_ms = compute_ingress_hold_ms(HANDOFF_TIMEOUT, PROMOTE_TIMEOUT)
+        prepare_timeout = drain_timeout if handoff else HANDOFF_TIMEOUT
+        hold_max_ms = compute_ingress_hold_ms(prepare_timeout, PROMOTE_TIMEOUT)
         hold_active = False
         hold_deadline = None
         try:
+            if handoff:
+                handoff.check_writer()
             hold_deadline = acquire_ingress_hold(ingress_host["Id"], hold_max_ms, timeout=HANDOFF_TIMEOUT)
             hold_active = True
             facts["ingress_hold_max_ms"] = hold_max_ms
         except BaseException:
+            if handoff:
+                facts.update(reconciliation_required=True, rolled_back=False)
+                raise
             single_writer_proven = verify_single_active_writer(old_host, old_status, cand_host, candidate_slot)
             hold_released = release_ingress_hold(ingress_host["Id"]) if single_writer_proven else False
             if single_writer_proven and hold_released:
@@ -4988,8 +5006,13 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT,
         try:
             if handoff:
                 handoff.fence(old_host, old_status, pre_analyzers)
-            demoted = prove_old_demoted(old_host, old_status, HANDOFF_TIMEOUT)
+            demoted = prove_old_demoted(old_host, old_status, prepare_timeout, allow_recovery=handoff is None)
+            if handoff:
+                check(demoted is not None, "old_writer_unproven")
         except BaseException:
+            if handoff:
+                facts.update(reconciliation_required=True, rolled_back=False)
+                raise
             if verify_single_active_writer(old_host, old_status, cand_host, candidate_slot):
                 release_ingress_hold(ingress_host["Id"])
             raise
@@ -5023,6 +5046,7 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT,
                 hold_deadline = acquire_ingress_hold(ingress_host["Id"], hold_max_ms, timeout=HANDOFF_TIMEOUT)
                 facts["ingress_hold_renewed"] = True
             if handoff:
+                check(restart_policy(inspect_host(old_host)) == "no", "old_restart_policy_unproven")
                 handoff.check_writer()
             promoted = validate_host_status(rollout_exec(
                 cand_host["Id"], "host-promote",
@@ -5046,6 +5070,8 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT,
             if hold_deadline is not None and (hold_deadline - time.monotonic()) < 10:
                 hold_deadline = acquire_ingress_hold(ingress_host["Id"], hold_max_ms, timeout=HANDOFF_TIMEOUT)
                 facts["ingress_hold_renewed"] = True
+            if handoff:
+                handoff.check_writer()
             sw = rollout_exec(ingress_host["Id"], "ingress-switch", candidate_slot, "--hold-ms", "5000",
                               timeout=HANDOFF_TIMEOUT)
             check(isinstance(sw, dict) and sw.get("active_slot") == candidate_slot, "ingress_switch_failed")
@@ -5105,7 +5131,7 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT,
         if handoff:
             handoff.record("committed")
         # Post-commit bounded drain grace & stop old slot (preserving image & release for rollback).
-        drain_result = drain_old_slot_and_stop(old_host, old_slot)
+        drain_result = drain_old_slot_and_stop(old_host, old_slot, grace)
         _, final_analyzers = rolling_containers()
         verify_analyzers_unchanged(before_analyzers, final_analyzers)
         record_analyzer_facts(final_analyzers)
@@ -5932,6 +5958,8 @@ def check_window(plan):
 class HostHandoff:
     """One signed transition between active slots, under both deployment locks."""
 
+    NONBLOCKING = ("prepared", "rejected", "verified")
+
     def __init__(self, args):
         query = getattr(args, "action", None) == "rolling-status" and args.session is None
         check(session and session.get("ephemeral") is False and (query or args.session == session["session"])
@@ -5966,7 +5994,27 @@ class HostHandoff:
         check(operation_digest(authority()) == self.plan["authority_sha256"], "writer_not_designated")
         check_window(self.plan)
 
-    def fence(self, host, status, analyzers):
+    def reject_before_switch(self, reason, old_status, candidate):
+        # Only explicit refusals before the journal/hold can consume a grant
+        # without blocking a new one. Never infer this outcome on reconnect.
+        selected, analyzers = rolling_containers()
+        slot, host = resolve_active_slot(selected)
+        _, ingress = resolve_active_ingress(selected)
+        peer = service_container(selected, slot_service(other_slot(slot)))
+        check(self.row["state"] == "switching" and not pending_rollback()
+              and active_slot_pointer() == slot == old_status["slot"]
+              and peer and peer["Id"] == candidate["Id"] and restart_policy(peer) == "no"
+              and verify_single_active_writer(host, old_status, peer, other_slot(slot))
+              and query_ingress_status(ingress["Id"]).get("active_slot") == slot,
+              "handoff_reconciliation_required")
+        # The window may have closed while waiting for a connection. Recording
+        # a proven refusal does not grant another action under that window.
+        self.verify_before(host, old_status, analyzers)
+        check(authority() == self.policy, "writer_not_designated")
+        self.record("rejected", reason=reason)
+        facts.update(reason=reason, reconciliation_required=False)
+
+    def verify_before(self, host, status, analyzers):
         check(writer_snapshot(host, status["slot"]) == self.plan["before"]
               and operation_digest(analyzers) == self.plan["analyzers_sha256"]
               and sha256_file(root / "config/nas.json") == self.plan["config_sha256"]
@@ -5974,6 +6022,9 @@ class HostHandoff:
               and sha256_file(env_path(self.plan["current"])) == self.plan["current_sha256"]
               and pointer("current") == self.plan["current"] and read_committed_slot() == self.plan["committed_slot"],
               "handoff_target_changed")
+
+    def fence(self, host, status, analyzers):
+        self.verify_before(host, status, analyzers)
         self.check_writer()
 
     def verify_promotion(self, candidate, slot, status, ingress):
@@ -6043,7 +6094,7 @@ class HostHandoff:
                   and (old["writer_generation"] != self.policy["writer_generation"]
                        or old["authority_sha256"] == operation_digest(self.policy)), "invalid_handoff_history")
             if old["target"] == self.target and key != a.operation_id:
-                check(row["state"] in ("prepared", "verified"), "handoff_reconciliation_required")
+                check(row["state"] in self.NONBLOCKING, "handoff_reconciliation_required")
         preparing = action == "rolling-prepare"
         rollback = a.rollback_target if preparing else action in ("rollback", "rolling-rollback")
         if a.dry_run:
@@ -6104,9 +6155,11 @@ class HostHandoff:
         check(self.row, "unknown_operation")
         state = self.row["state"]
         facts.update(operation_id=self.args.operation_id, operation_state=state, plan_sha256=self.row["plan_sha256"],
-                     consumed=state != "prepared", reconciliation_required=state not in ("prepared", "verified"))
+                     consumed=state != "prepared", reconciliation_required=state not in self.NONBLOCKING)
         if state == "prepared":
             facts["plan"] = self.plan
+        if state == "rejected":
+            facts["reason"] = self.row["reason"]
         if state in ("committed", "verified"):
             facts.update(committed_epoch=self.row["epoch"], transfers_at_commit=self.row["transfers"])
         if state == "verified":
@@ -6201,15 +6254,15 @@ def locked(action, args):
     host_action = action in ("rolling-deploy", "host-rollout", "rolling-rollback", "deploy", "rollback")
     if handoff_action:
         check(session and (not host_action or is_rolling_stack()), "formal_rolling_session_required")
-    elif host_action and is_rolling_stack():
+    elif (host_action or action in ("import-image", "stage")) and is_rolling_stack():
         if action == "deploy":
             check(args.rolling, "rolling_deploy_required")
         if action in ("rollback", "rolling-rollback") and not pending_rollback():
             check(release, "missing_previous_release")
             check(is_rolling_release_env(read_env(env_path(release))), "legacy_release_rollback_refused")
-        # Never let an old client, a direct script call, or an alias promote
-        # a live formal writer without a grant. Cold boot has its own stopped-
-        # services proof and ephemeral stacks are identified by the registry.
+        # Signed preparation calls import_image and stage inside the lock.
+        # Block legacy uploads before they can claim an image or release name.
+        # Only the registered session can attest isolation or a cold start.
         check(session and (session.get("ephemeral") is True or (
               not active_slot_pointer() and not read_committed_slot() and not pending_rollback())),
               "handoff_approval_required")
@@ -6339,7 +6392,7 @@ def locked(action, args):
                          db_volume_shared_path=values.get("TROVE_NAS_DB_VOLUME_SHARED_PATH") or None,
                          images=sorted(image_ids()))
             if is_rolling_stack():
-                facts.update(rolling=True, active_slot=active_slot_pointer(), handoff_protocol=1)
+                facts.update(rolling=True, active_slot=active_slot_pointer(), handoff_protocol=2)
                 if committed := read_committed_slot():
                     facts["committed_slot"] = committed
             if current:
