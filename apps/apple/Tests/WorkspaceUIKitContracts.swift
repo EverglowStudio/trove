@@ -5109,6 +5109,9 @@ final class WorkspaceUIKitContracts: XCTestCase {
         try await eventually {
             firstHost.connectionSnapshot != nil && firstHost.connectionSnapshot?.phase != .connecting
         }
+        XCTAssertNil(firstHost.lastErrorMessage)
+        XCTAssertFalse(firstHost.viewsCatalog.builtin.isEmpty)
+        XCTAssertTrue(firstHost.viewsCatalog.persisted.isEmpty)
         let close1 = await firstHost.closeAll()
         XCTAssertTrue(close1.clean, "First bootstrap host must close cleanly: \(close1.errors)")
 
@@ -5118,6 +5121,9 @@ final class WorkspaceUIKitContracts: XCTestCase {
         try await eventually {
             reopenedHost.connectionSnapshot != nil && reopenedHost.connectionSnapshot?.phase != .connecting
         }
+        XCTAssertNil(reopenedHost.lastErrorMessage)
+        XCTAssertFalse(reopenedHost.viewsCatalog.builtin.isEmpty)
+        XCTAssertTrue(reopenedHost.viewsCatalog.persisted.isEmpty)
         let close2 = await reopenedHost.closeAll()
         XCTAssertTrue(close2.clean, "Reopened local host must close cleanly: \(close2.errors)")
     }

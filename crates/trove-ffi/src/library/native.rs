@@ -149,10 +149,24 @@ pub async fn initialize_local(root: String, workspace: String) -> Result<Arc<Tro
         let host = TroveHost::initialize(config(root))
             .await
             .map_err(|_| LibraryError::Host)?;
+        if let Err(error) = initialize_local_schema(&host, &workspace).await {
+            host.close().await.map_err(|_| LibraryError::Host)?;
+            return Err(error);
+        }
         assemble(Host::Owned(host), workspace, LibraryLocation::Local).await
     })
     .await
     .map_err(|_| LibraryError::Worker)?
+}
+
+async fn initialize_local_schema(host: &TroveHost, workspace: &str) -> Result<()> {
+    let library = trove_core::library::Library::local(host.files().owner(), workspace);
+    if !library.catalog().initialize().await?.receipt.durable
+        || !library.view_store().initialize().await?.receipt.durable
+    {
+        return Err(LibraryError::Storage);
+    }
+    Ok(())
 }
 
 pub async fn from_host(
