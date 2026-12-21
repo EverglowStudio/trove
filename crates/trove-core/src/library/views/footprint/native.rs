@@ -993,17 +993,23 @@ async fn localize_native_in_tx(
 
     let old_slice = old_ownership.unwrap_or(&[]);
     if old_slice.is_empty()
-        && let [owner] = new_ownership.owners.as_mut_slice()
-        && let Some(day) = Box::pin(stable_channel_day(tx, space, plan, summary, owner)).await?
+        && let Some(days) = Box::pin(stable_channel_days(
+            tx,
+            space,
+            plan,
+            summary,
+            &new_ownership.owners,
+        ))
+        .await?
     {
-        // A stable, visible collection selects the first, exclusive branch.
-        // The retained creator does not own an occurrence on either side.
-        if !owner.collection_ids.is_empty() {
-            owner.creator_ids.clear();
+        // Commit only a complete proof. A stable collection excludes the
+        // creator branch on both sides of the refresh.
+        for owner in &mut new_ownership.owners {
+            if !owner.collection_ids.is_empty() {
+                owner.creator_ids.clear();
+            }
         }
-        new_ownership
-            .channel_days_by_work
-            .insert(owner.work_id.clone(), day);
+        new_ownership.channel_days_by_work.extend(days);
     }
     let Some(partitions) = plan.native_partitions_with_days(
         old_slice,
@@ -1297,29 +1303,81 @@ async fn read_works_ownership_in_tx(
     Ok(Some(out))
 }
 
-/// An existing binding was edited in place. No owner, scalar calendar
+/// Only existing bindings were edited in place. No owner, scalar calendar
 /// field, membership or file bytes could have changed in this summary.
 #[cfg(not(target_arch = "wasm32"))]
-fn is_representation_edit(summary: &ItemChangeSummary) -> bool {
+fn is_representation_edit(summary: &ItemChangeSummary, works: usize) -> bool {
     use crate::library::catalog::facts::{DATE_FACTS, PRESENTATION_FACTS, SOURCE_KEY};
 
-    summary.existing_edges_changed
+    // Bound the extra probes per Work by the existing summary budget:
+    // three metadata reads, five edge lookups and four title role checks.
+    (1..=MAX_CHANGE_SUMMARY_IDS / 12).contains(&works)
+        && summary.existing_edges_changed
         && !summary.edge_reparented
         && summary.added_edges.is_empty()
         && summary.relations.len() == 1
         && summary.relations.contains(ARTIFACT_FILE_RELATION)
-        && summary.edge_endpoint_ids.len() == 2
+        && summary.edge_endpoint_ids.len() == 2 * works
         && !summary.files_changed
         && !summary.lifecycle_membership
         && summary.membership_item_ids.is_empty()
         && summary.created_item_ids.is_empty()
-        && summary.touched_item_ids.len() == 2
+        && summary.touched_item_ids.len() == 2 * works
         && summary.title_item_ids.is_subset(&summary.touched_item_ids)
         && !summary.untyped_titles
         && summary.properties.iter().all(|key| {
             matches!(key.as_str(), DATE_FACTS | PRESENTATION_FACTS | SOURCE_KEY)
                 || key == TimeField::BindingImported.property()
         })
+}
+
+/// A coalesced summary has sets of IDs, not a pairing between them. Match
+/// each touched Work and Artifact to exactly one retained Artifact/File pair.
+/// An ambiguous or unrelated change keeps the original channel scope.
+#[cfg(not(target_arch = "wasm32"))]
+async fn stable_channel_days(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    plan: &ViewPlan,
+    summary: &ItemChangeSummary,
+    owners: &[NativeWorkOwnership],
+) -> ItemResult<Option<BTreeMap<String, DateGroupKey>>> {
+    if !is_representation_edit(summary, owners.len())
+        || !matches!(&plan.matching.query.predicate, ItemPredicate::Filter { filter }
+            if filter.types == [WORK_TYPE] && filter.properties.is_empty())
+    {
+        return Ok(None);
+    }
+    let mut touched = summary.touched_item_ids.clone();
+    let mut endpoints = summary.edge_endpoint_ids.clone();
+    let mut days = BTreeMap::new();
+    for owner in owners {
+        let Some((day, artifact, file)) = stable_channel_day(tx, space, plan, owner).await? else {
+            return Ok(None);
+        };
+        if !touched.remove(&owner.work_id)
+            || !touched.remove(&artifact)
+            || !endpoints.remove(&artifact)
+            || !endpoints.remove(&file)
+            || summary.touched_item_ids.contains(&file)
+        {
+            return Ok(None);
+        }
+        days.insert(owner.work_id.clone(), day);
+    }
+    // The day is rebuilt with all of its siblings, so file-name collisions
+    // are resolved again. A title naming another channel is not day-local.
+    for item in &summary.title_item_ids {
+        for relation in [AUTHORED_RELATION, IN_COLLECTION_RELATION] {
+            if !publication_edges_from(tx, space, item, relation, None, 1)
+                .await?
+                .is_empty()
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(days))
 }
 
 /// A same-parent edit to the sole representation can change a file name
@@ -1332,9 +1390,8 @@ async fn stable_channel_day(
     tx: &DatabaseTransaction,
     space: &ItemSpaceKey,
     plan: &ViewPlan,
-    summary: &ItemChangeSummary,
     owner: &NativeWorkOwnership,
-) -> ItemResult<Option<DateGroupKey>> {
+) -> ItemResult<Option<(DateGroupKey, String, String)>> {
     use crate::library::catalog::{CATALOG_TYPE, facts::DISPLAY_UNIT_REF};
     use weft_core::items::{ItemContentKind, ItemSummary};
 
@@ -1344,16 +1401,12 @@ async fn stable_channel_day(
             && item.types.iter().any(|ty| ty == role)
             && item.types.iter().all(|ty| ty == role || ty == CATALOG_TYPE)
     };
-    if !is_representation_edit(summary)
-        || !summary.touched_item_ids.contains(&owner.work_id)
-        || owner.include_unowned
+    if owner.include_unowned
         || (owner.collection_ids.is_empty() && owner.creator_ids.len() != 1)
         || !matches!(
             provider_layout(plan, owner.provider.as_deref()),
             Some(presets::NativeViewLayout::ChannelDateFlat)
         )
-        || !matches!(&plan.matching.query.predicate, ItemPredicate::Filter { filter }
-            if filter.types == [WORK_TYPE] && filter.properties.is_empty())
     {
         return Ok(None);
     }
@@ -1393,11 +1446,7 @@ async fn stable_channel_day(
         return Ok(None);
     };
     let artifact = &link.child;
-    if !link.visible
-        || artifact == work
-        || !summary.touched_item_ids.contains(artifact)
-        || !summary.edge_endpoint_ids.contains(artifact)
-    {
+    if !link.visible || artifact == work {
         return Ok(None);
     }
     let Some(member) = publication_item(tx, space, artifact).await? else {
@@ -1412,8 +1461,6 @@ async fn stable_channel_day(
         return Ok(None);
     };
     if !binding.visible
-        || summary.touched_item_ids.contains(&binding.child)
-        || !summary.edge_endpoint_ids.contains(&binding.child)
         || binding
             .properties
             .get(DISPLAY_UNIT_REF)
@@ -1428,19 +1475,7 @@ async fn stable_channel_day(
             return Ok(None);
         }
     }
-    // The day is rebuilt with all of its siblings, so file-name collisions
-    // are resolved again. A title naming another channel is not day-local.
-    for item in &summary.title_item_ids {
-        for relation in [AUTHORED_RELATION, IN_COLLECTION_RELATION] {
-            if !publication_edges_from(tx, space, item, relation, None, 1)
-                .await?
-                .is_empty()
-            {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(Some(day))
+    Ok(Some((day, artifact.clone(), binding.child.clone())))
 }
 
 /// Only the leading Work-owned fields of `native_dates` are independent of
