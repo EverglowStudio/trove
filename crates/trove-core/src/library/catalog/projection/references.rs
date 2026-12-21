@@ -599,6 +599,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn work_assertions_are_independent_per_source_and_kind() {
+        let owner = weft_core::service::Owner::open("sqlite::memory:")
+            .await
+            .unwrap();
+        let lib = Library::local(owner.clone(), "work-assertions");
+        let catalog = lib.catalog();
+        catalog.initialize().await.unwrap();
+        let target = publish(&catalog, "alice", 1, Value::Null).await;
+        let source = publish(&catalog, "alice", 2, Value::Null).await;
+        for (kind, origin) in [
+            ("reply_to", "manual"),
+            ("quotes", "manual"),
+            ("quotes", "archive"),
+        ] {
+            catalog
+                .link(
+                    format!("seed-{kind}-{origin}"),
+                    RELATED_WORK_RELATION.into(),
+                    source.clone(),
+                    target.clone(),
+                    Assertion {
+                        source: origin.into(),
+                        confirmed: true,
+                        role: None,
+                        properties: [(RELATION_KIND_PROPERTY.into(), kind.into())].into(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let refs = json!({"reply_to":"alpha:post:1", "quotes":"alpha:post:1"});
+        for _ in 0..2 {
+            assert_eq!(publish(&catalog, "alice", 2, refs.clone()).await, source);
+            let mut assertions = Vec::new();
+            for entry in catalog
+                .children_all(&source, RELATED_WORK_RELATION)
+                .await
+                .unwrap()
+            {
+                assert_eq!(entry.item.id, target);
+                let props = entry.edge.unwrap().properties;
+                assertions.push((
+                    props[RELATION_KIND_PROPERTY].as_str().unwrap().to_owned(),
+                    props[SOURCE_PROPERTY].as_str().unwrap().to_owned(),
+                    props[CONFIRMED_PROPERTY].as_bool().unwrap(),
+                ));
+            }
+            assertions.sort();
+            assert_eq!(
+                assertions,
+                vec![
+                    ("quotes".into(), "archive".into(), true),
+                    ("quotes".into(), "manual".into(), true),
+                    ("quotes".into(), "trove.alpha".into(), false),
+                    ("reply_to".into(), "manual".into(), true),
+                    ("reply_to".into(), "trove.alpha".into(), false),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn late_target_resolves_both_kinds_once_only_within_scope() {
         let owner = weft_core::service::Owner::open("sqlite::memory:")
             .await

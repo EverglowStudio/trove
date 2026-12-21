@@ -3943,13 +3943,13 @@ impl Catalog<'_> {
             EdgePresentation::RelatedWork(kind) => (None, Some(kind)),
         };
         if let (ItemRef::Id(parent_id), ItemRef::Id(child_id)) = (parent, child) {
-            let mut properties = match kind {
-                Some(kind) => vec![equal(
+            let mut properties = vec![equal(SOURCE_PROPERTY, ItemScalar::String(provider.into()))];
+            if let Some(kind) = kind {
+                properties.push(equal(
                     RELATION_KIND_PROPERTY,
                     ItemScalar::String(kind.into()),
-                )],
-                None => vec![equal(SOURCE_PROPERTY, ItemScalar::String(provider.into()))],
-            };
+                ));
+            }
             if let Some(role) = role {
                 properties.push(equal(ROLE_PROPERTY, ItemScalar::String(role.into())));
             }
