@@ -24,7 +24,9 @@ mod native {
     const WORKSPACE: &str = "m12-library-contract";
     const PREFIX_BYTES: u64 = 256 * 1024;
     const HELP: &str = "用法：library_fixture ROOT MANIFEST IMAGE_PNG COMIC_CBZ VIDEO_MP4 OPAQUE\n\
-        ROOT 和 MANIFEST 必须尚不存在，父目录必须已存在。四个输入必须为现有文件。\n\
+        或：library_fixture --mixed ROOT MANIFEST IMAGE_PNG VIDEO_MP4 OPAQUE\n\
+        --mixed 在媒体目录放入原图及两个无后缀二进制条目，并为 urlVideo 在 ROOT 内复制无后缀视频。\n\
+        ROOT 和 MANIFEST 必须尚不存在，父目录必须已存在。各输入必须为现有文件。\n\
         IMAGE_PNG：无 EXIF、非动画的 8 位 RGB/RGBA PNG，最多 8 MiB、4×1024×1024 像素。\n\
         COMIC_CBZ：至少两页可解码图像；VIDEO_MP4：Apple 支持且可显示帧的 MP4。\n\
         OPAQUE：至少 256 KiB，不能被现有媒体路由识别为图像、漫画或视频。\n\
@@ -34,7 +36,7 @@ mod native {
         root: PathBuf,
         manifest: PathBuf,
         image: PathBuf,
-        comic: PathBuf,
+        comic: Option<PathBuf>,
         video: PathBuf,
         opaque: PathBuf,
     }
@@ -77,21 +79,27 @@ mod native {
     }
 
     fn inputs(args: Vec<PathBuf>) -> Result<Inputs> {
-        if args.len() != 6 {
-            return Err("six_paths_required");
-        }
-        let root = new_destination(&args[0])?;
-        let manifest = new_destination(&args[1])?;
+        let (root, manifest, image, comic, video, opaque) = match args.as_slice() {
+            [flag, root, manifest, image, video, opaque] if flag == Path::new("--mixed") => {
+                (root, manifest, image, None, video, opaque)
+            }
+            [root, manifest, image, comic, video, opaque] => {
+                (root, manifest, image, Some(comic), video, opaque)
+            }
+            _ => return Err("invalid_arguments"),
+        };
+        let root = new_destination(root)?;
+        let manifest = new_destination(manifest)?;
         if root == manifest {
             return Err("destinations_overlap");
         }
         Ok(Inputs {
             root,
             manifest,
-            image: existing_file(&args[2])?,
-            comic: existing_file(&args[3])?,
-            video: existing_file(&args[4])?,
-            opaque: existing_file(&args[5])?,
+            image: existing_file(image)?,
+            comic: comic.map(|path| existing_file(path)).transpose()?,
+            video: existing_file(video)?,
+            opaque: existing_file(opaque)?,
         })
     }
 
@@ -302,6 +310,50 @@ mod native {
         }))
     }
 
+    async fn import_generic_pair(
+        host: &TroveHost,
+        library: &Library,
+        inputs: &Inputs,
+        media: &str,
+    ) -> Result<(MediaItem, MediaItem)> {
+        let url = inputs.root.join("video");
+        let mut source = fs::File::open(&inputs.video).map_err(|_| "video_open")?;
+        let mut copy = fs::File::create_new(&url).map_err(|_| "video_create")?;
+        std::io::copy(&mut source, &mut copy).map_err(|_| "video_copy")?;
+        drop(copy);
+        let binary = "application/octet-stream";
+        let video = import_ready(host, library, media, "video", "视频", &url, binary).await?;
+        let other = import_ready(
+            host,
+            library,
+            media,
+            "other",
+            "字节",
+            &inputs.opaque,
+            binary,
+        )
+        .await?;
+        Ok((video, other))
+    }
+
+    async fn verify_folder(library: &Library, media: &str, items: &[&MediaItem]) -> Result<()> {
+        let rows = library
+            .children(Some(media.into()), String::new(), 64)
+            .await
+            .map_err(|_| "media_list")?;
+        if rows.has_more
+            || rows.entries.len() != items.len()
+            || !items.iter().all(|item| {
+                rows.entries.iter().any(|entry| {
+                    entry.item.id == item.id && entry.item.file.as_ref() == Some(&item.file)
+                })
+            })
+        {
+            return Err("media_folder_shape");
+        }
+        Ok(())
+    }
+
     async fn populate(host: &TroveHost, library: &Library, inputs: &Inputs) -> Result<Value> {
         let roots = library
             .apply(
@@ -327,13 +379,42 @@ mod native {
             "image/png",
         )
         .await?;
+        let image_bytes = cas_prefix(host, &image.file, image.file.size).await?;
+        let (width, height) = tokio::task::spawn_blocking(move || png_dimensions(image_bytes))
+            .await
+            .map_err(|_| "image_metadata_join")??;
+        let Some(comic_path) = &inputs.comic else {
+            let (video, other) = import_generic_pair(host, library, inputs, media).await?;
+            verify_folder(library, media, &[&image, &video, &other]).await?;
+            let selection = |item: &MediaItem| {
+                json!({
+                    "parentItemId": media,
+                    "pageIndex": 0,
+                    "itemId": item.id,
+                    "hash": item.file.hash,
+                    "size": item.file.size,
+                })
+            };
+            return Ok(json!({
+                "root": text_path(&inputs.root)?,
+                "workspaceId": WORKSPACE,
+                "pageFolderId": pages,
+                "mediaFolderId": media,
+                "imageItemId": image.id,
+                "imageWidth": width,
+                "imageHeight": height,
+                "video": selection(&video),
+                "other": selection(&other),
+                "urlVideo": {"path": text_path(&video.source)?, "size": video.file.size},
+            }));
+        };
         let comic = import_ready(
             host,
             library,
             media,
             "comic",
             "漫画.cbz",
-            &inputs.comic,
+            comic_path,
             "application/vnd.comicbook+zip",
         )
         .await?;
@@ -357,19 +438,7 @@ mod native {
             "application/octet-stream",
         )
         .await?;
-        let rows = library
-            .children(Some(media.clone()), String::new(), 64)
-            .await
-            .map_err(|_| "media_list")?;
-        let actual: BTreeSet<_> = rows.entries.iter().map(|entry| &entry.item.id).collect();
-        let expected = BTreeSet::from([&image.id, &comic.id, &video.id, &opaque.id]);
-        if rows.has_more || rows.entries.len() != 4 || actual != expected {
-            return Err("media_folder_shape");
-        }
-        let image_bytes = cas_prefix(host, &image.file, image.file.size).await?;
-        let (width, height) = tokio::task::spawn_blocking(move || png_dimensions(image_bytes))
-            .await
-            .map_err(|_| "image_metadata_join")??;
+        verify_folder(library, media, &[&image, &comic, &video, &opaque]).await?;
         let prefix = cas_prefix(host, &opaque.file, PREFIX_BYTES).await?;
         Ok(json!({
             "root": text_path(&inputs.root)?,
@@ -433,6 +502,80 @@ mod native {
             return Err("close_incomplete");
         }
         publish(&inputs.manifest, &manifest)
+    }
+
+    #[tokio::test]
+    async fn mixed_manifest_selects_exact_files_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let image = path("image.png");
+        let mut encoder = png::Encoder::new(fs::File::create(&image).unwrap(), 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[1, 2, 3])
+            .unwrap();
+        // The contract here is byte identity and generic routing, independent of decoding.
+        let video = path("video.mp4");
+        fs::write(&video, b"video bytes").unwrap();
+        let other = path("opaque.bin");
+        fs::write(&other, vec![0; PREFIX_BYTES as usize]).unwrap();
+        let manifest = path("manifest.json");
+        let root = path("library");
+        let args = vec![
+            "--mixed".into(),
+            root,
+            manifest.clone(),
+            image,
+            video.clone(),
+            other,
+        ];
+        produce(inputs(args).unwrap()).await.unwrap();
+        let receipt: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        let url = Path::new(receipt["urlVideo"]["path"].as_str().unwrap());
+        assert!(url.extension().is_none());
+        assert_eq!(fs::read(url).unwrap(), fs::read(video).unwrap());
+        assert_eq!(
+            receipt["urlVideo"]["size"],
+            fs::metadata(url).unwrap().len()
+        );
+        assert_eq!(receipt["video"]["size"], receipt["urlVideo"]["size"]);
+        assert_ne!(receipt["video"]["itemId"], receipt["other"]["itemId"]);
+
+        let host = TroveHost::open(config(Path::new(receipt["root"].as_str().unwrap())))
+            .await
+            .unwrap();
+        let client = Client::direct(host.files().owner());
+        let library = Library::new(client.clone(), receipt["workspaceId"].as_str().unwrap());
+        let parent = receipt["mediaFolderId"].as_str().unwrap();
+        let rows = library
+            .children(Some(parent.into()), String::new(), 64)
+            .await
+            .unwrap();
+        assert_eq!(rows.entries.len(), 3);
+        let entry = |id: &Value| rows.entries.iter().find(|row| id == &row.item.id).unwrap();
+        let image = entry(&receipt["imageItemId"]);
+        assert_eq!(image.item.file.as_ref().unwrap().media_type, "image/png");
+        for role in ["video", "other"] {
+            let input = &receipt[role];
+            assert_eq!(input["pageIndex"], 0);
+            assert_eq!(input["parentItemId"], parent);
+            let row = entry(&input["itemId"]);
+            assert!(Path::new(&row.item.title).extension().is_none());
+            assert!(
+                Path::new(&row.edge.as_ref().unwrap().name)
+                    .extension()
+                    .is_none()
+            );
+            let file = row.item.file.as_ref().unwrap();
+            assert_eq!(file.media_type, "application/octet-stream");
+            assert_eq!(input["hash"], file.hash);
+            assert_eq!(input["size"], file.size);
+        }
+        drop(library);
+        assert!(client.close().await);
+        host.close().await.unwrap();
     }
 
     pub fn run() -> ExitCode {
