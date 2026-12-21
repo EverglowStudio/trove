@@ -1084,6 +1084,29 @@ impl ListColumnPreferences {
         }
     }
 
+    fn search_results() -> Self {
+        Self {
+            columns: [
+                ("search.title", "Title", 240.0, 160.0, 0),
+                ("search.rating100", "Rating", 110.0, 88.0, 1),
+                ("search.kind", "Kind", 110.0, 88.0, 2),
+                ("search.snippet", "Snippet", 240.0, 120.0, 3),
+            ]
+            .into_iter()
+            .map(
+                |(key, label, width, min_width, compact_priority)| ListColumnSpec {
+                    field_key: key.into(),
+                    label: label.into(),
+                    width,
+                    min_width,
+                    sortable: false,
+                    compact_priority,
+                },
+            )
+            .collect(),
+        }
+    }
+
     pub fn min_wide_width(&self) -> f64 {
         self.columns.iter().map(|c| c.min_width).sum()
     }
@@ -2458,6 +2481,7 @@ pub struct ViewSession {
     restored_path: Vec<String>,
     column_navigator: Option<ColumnNavigator>,
     list_column_prefs: ListColumnPreferences,
+    search_column_prefs: ListColumnPreferences,
     available_width: f64,
     /// Replaceable slot for query change, search, initial load, refresh, and relocate.
     primary_query_slot: Option<TaskId>,
@@ -2537,6 +2561,7 @@ impl ViewSession {
             restored_path,
             column_navigator,
             list_column_prefs,
+            search_column_prefs: ListColumnPreferences::search_results(),
             available_width: 1000.0,
             primary_query_slot: None,
             next_page_slot: None,
@@ -2607,6 +2632,16 @@ impl ViewSession {
 
     pub fn list_column_preferences(&self) -> &ListColumnPreferences {
         &self.list_column_prefs
+    }
+
+    fn editable_list_columns(&mut self) -> &mut Vec<ListColumnSpec> {
+        if self.search.is_active {
+            return &mut self.search_column_prefs.columns;
+        }
+        self.list_column_prefs = self
+            .list_column_prefs
+            .normalized_for_spec(&self.effective_spec());
+        &mut self.list_column_prefs.columns
     }
 
     pub fn with_list_column_preferences(mut self, prefs: ListColumnPreferences) -> Self {
@@ -3436,7 +3471,7 @@ impl Feature for ViewSession {
         }
         let random_order_rules = random_order_rules_for_spec(&effective);
         let list_columns = if self.search.is_active {
-            self.list_column_prefs
+            self.search_column_prefs
                 .layout_for_width(self.available_width)
         } else {
             self.list_column_prefs
@@ -4203,28 +4238,18 @@ impl Feature for ViewSession {
                     from_index,
                     to_index,
                 } => {
-                    if !self.search.is_active {
-                        let effective = self.effective_spec();
-                        self.list_column_prefs =
-                            self.list_column_prefs.normalized_for_spec(&effective);
-                    }
-                    let len = self.list_column_prefs.columns.len();
+                    let columns = self.editable_list_columns();
+                    let len = columns.len();
                     if *from_index < len && *to_index < len && from_index != to_index {
-                        let col = self.list_column_prefs.columns.remove(*from_index);
-                        self.list_column_prefs.columns.insert(*to_index, col);
+                        let col = columns.remove(*from_index);
+                        columns.insert(*to_index, col);
                         self.revision = self.revision.saturating_add(1);
                     }
                 }
                 ViewIntent::ResizeListColumn { field_key, width } => {
-                    if !self.search.is_active {
-                        let effective = self.effective_spec();
-                        self.list_column_prefs =
-                            self.list_column_prefs.normalized_for_spec(&effective);
-                    }
                     if width.is_finite()
                         && let Some(col) = self
-                            .list_column_prefs
-                            .columns
+                            .editable_list_columns()
                             .iter_mut()
                             .find(|c| c.field_key == *field_key)
                     {

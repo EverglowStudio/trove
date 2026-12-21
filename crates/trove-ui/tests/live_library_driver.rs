@@ -857,6 +857,112 @@ async fn live_action_center_work_rating_clear_historical_and_undo() {
 // 5. Live Search readiness, hit resolution, and orphan Inspector state (A04)
 // ============================================================================
 
+fn assert_search_rating(snapshot: &ViewSnapshot, row_id: &str, expected: Option<i64>) {
+    let row = snapshot.rows.iter().find(|r| r.row_id == row_id).unwrap();
+    assert_eq!(row.current_rating100, expected);
+    let column = snapshot
+        .list_columns
+        .visible_columns
+        .iter()
+        .find(|col| col.field_key == "search.rating100")
+        .expect("search must display its own rating column");
+    assert!(!column.sortable);
+    let field = row
+        .fields
+        .iter()
+        .find(|f| f.key == column.field_key)
+        .unwrap();
+    assert_eq!(field.format, FieldFormat::Rating);
+    assert_eq!(
+        field.value,
+        expected.map_or(FieldDisplayValue::Empty, |value| {
+            FieldDisplayValue::Rating100 { value }
+        })
+    );
+}
+
+#[tokio::test]
+async fn live_search_projects_exact_work_and_file_ratings_in_wide_and_compact_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-search-exact-rating").await;
+    let mut expected = Vec::new();
+    for (name, rating) in [
+        ("Zero", Some(0)),
+        ("Historical", Some(79)),
+        ("Unrated", None),
+    ] {
+        let title = format!("Mountain Lake {name}");
+        let file = format!("{title}.jpg");
+        let (work_id, _, files) = seed_work_with_artifacts(
+            &library,
+            &title,
+            rating,
+            vec![SeededArtifactSpec {
+                title: &file,
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 1,
+                latest_import_ms: Some(DAY_TODAY_MS),
+                first_import_ms: Some(DAY_TODAY_MS),
+                representations: vec![(&file, "orig", true, 4096)],
+            }],
+        )
+        .await;
+        expected.push((format!("search:Work:{work_id}"), rating));
+        expected.push((format!("search:File:{}", files[0]), rating));
+    }
+    warm_search_until_ready(&owner, library.space(), None)
+        .await
+        .unwrap();
+    let mut spec = preset_spec("recent_imports");
+    spec.presentation.fields = vec![ViewFieldDisplay::new("work.title", FieldFormat::Text)];
+    let session = LiveViewSession::start("search-exact", "titles", spec, library).unwrap();
+    let mut updates = session.updates();
+    session
+        .dispatch(ViewIntent::UpdateSearchText {
+            text: "Mountain Lake".into(),
+        })
+        .await
+        .unwrap();
+    let wide = wait_until(&mut updates, |s| {
+        s.search.is_active && s.phase == ViewPhase::Ready
+    })
+    .await;
+    assert!(!wide.list_columns.is_compact);
+    session
+        .dispatch(ViewIntent::ResizeListColumn {
+            field_key: "search.rating100".into(),
+            width: 155.0,
+        })
+        .await
+        .unwrap();
+    session
+        .dispatch(ViewIntent::SetAvailableWidth { width: 220.0 })
+        .await
+        .unwrap();
+    let compact = wait_until(&mut updates, |s| s.list_columns.is_compact).await;
+    assert!(
+        compact
+            .list_columns
+            .visible_columns
+            .iter()
+            .any(|c| c.field_key == "search.rating100" && c.width == 155.0)
+    );
+    for snapshot in [&wide, &compact] {
+        for (id, rating) in &expected {
+            assert_search_rating(snapshot, id, *rating);
+        }
+    }
+    session.dispatch(ViewIntent::ExitSearch).await.unwrap();
+    let restored = wait_until(&mut updates, |s| !s.search.is_active).await;
+    assert_eq!(restored.list_columns.visible_columns.len(), 1);
+    assert_eq!(
+        restored.list_columns.visible_columns[0].field_key,
+        "work.title"
+    );
+    session.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn live_view_session_search_readiness_and_hit_resolution() {
     let dir = tempfile::tempdir().unwrap();
@@ -5132,6 +5238,7 @@ async fn live_dual_unrated_views_search_preserves_order_and_updates_rating_in_pl
             == Some(100)
     })
     .await;
+    assert_search_rating(&snap_b_after_rate, &w2_search_row_id, Some(100));
     let order_after_rate: Vec<String> = snap_b_after_rate
         .rows
         .iter()
@@ -5204,6 +5311,7 @@ async fn live_dual_unrated_views_search_preserves_order_and_updates_rating_in_pl
             .is_some_and(|r| r.current_rating100().is_none())
     })
     .await;
+    assert_search_rating(&snap_b_after_undo, &w2_search_row_id, None);
     let order_after_undo: Vec<String> = snap_b_after_undo
         .rows
         .iter()
@@ -6934,7 +7042,7 @@ async fn live_rating_while_searching_keeps_hit_openable_and_page_2_paginatable()
     )
     .await
     .unwrap();
-    let _ = wait_until(&mut updates, |s| {
+    let rated = wait_until(&mut updates, |s| {
         s.rows
             .iter()
             .find(|r| r.row_id == target_row.row_id)
@@ -6942,6 +7050,7 @@ async fn live_rating_while_searching_keeps_hit_openable_and_page_2_paginatable()
             == Some(100)
     })
     .await;
+    assert_search_rating(&rated, &target_row.row_id, Some(100));
     // Let search index catch up to the post-rating change_head so the original page-1 cursor is now stale!
     warm_search_until_ready(&owner, library.space(), None)
         .await

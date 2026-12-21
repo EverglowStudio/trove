@@ -2330,6 +2330,18 @@ pub async fn fulfill_media_stage_boundary_request(
     )
 }
 
+fn project_search_rating(row: &mut ViewRow, rating100: Option<i64>, version: Option<ItemVersion>) {
+    row.current_rating100 = rating100;
+    row.work_version = version;
+    row.fields.push(RowFieldValue {
+        key: "search.rating100".into(),
+        format: FieldFormat::Rating,
+        value: rating100.map_or(FieldDisplayValue::Empty, |value| {
+            FieldDisplayValue::Rating100 { value }
+        }),
+    });
+}
+
 /// Hydrate a `SearchPage` into a `ResidentPage` with populated `media_ref`, primary
 /// representation bindings, authoritative `current_rating100`, and consistent `work_version`,
 /// failing closed on remote `Unimplemented` (`UiErrorCode::Unsupported`) without swallowing it (G04).
@@ -2408,15 +2420,7 @@ pub async fn try_hydrate_search_page_to_resident(
                             is_directory: false,
                         });
                     }
-                    row.current_rating100 = resolved.rating100;
-                    row.work_version = snapshot_version.clone();
-                    if let Some(rating) = resolved.rating100 {
-                        row.fields.push(RowFieldValue {
-                            key: "search.rating100".into(),
-                            format: FieldFormat::Rating,
-                            value: FieldDisplayValue::Rating100 { value: rating },
-                        });
-                    }
+                    project_search_rating(&mut row, resolved.rating100, snapshot_version.clone());
                 }
             }
             SearchKind::File => {
@@ -2454,15 +2458,7 @@ pub async fn try_hydrate_search_page_to_resident(
                     });
                     if let Some(wb) = single_work {
                         row.work_id = Some(wb.work_id.clone());
-                        row.current_rating100 = wb.rating100;
-                        row.work_version = snapshot_version.clone();
-                        if let Some(rating) = wb.rating100 {
-                            row.fields.push(RowFieldValue {
-                                key: "search.rating100".into(),
-                                format: FieldFormat::Rating,
-                                value: FieldDisplayValue::Rating100 { value: rating },
-                            });
-                        }
+                        project_search_rating(&mut row, wb.rating100, snapshot_version.clone());
                     }
                     if let Some(binding) = &mut row.binding {
                         binding.file_id = Some(file_id);
