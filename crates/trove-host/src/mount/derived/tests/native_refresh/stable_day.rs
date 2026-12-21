@@ -4,6 +4,8 @@ use trove_core::library::catalog::facts::{PRESENTATION_FACTS, SOURCE_KEY};
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
 use weft_storage::items::ItemChangeDelta;
 
+mod merged;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Edit {
     Stable,
@@ -190,6 +192,16 @@ async fn refresh_day(
     }
     assert_eq!(summary.properties, properties);
 
+    Box::pin(install_refresh(h, snapshot, previous, edit, channel)).await
+}
+
+async fn install_refresh(
+    h: &NativeHarness,
+    snapshot: &DerivedSnapshot<'_>,
+    previous: DerivedBinding,
+    edit: Edit,
+    channel: Channel,
+) -> Entry {
     let DerivedRefresh::Partial {
         plan,
         dirty_directories,
@@ -319,6 +331,24 @@ async fn group_in_collection(h: &NativeHarness, work: &str, sibling: String) {
     h.library.apply(id(), None, mutations).await.unwrap();
 }
 
+async fn baseline_root(h: &NativeHarness) -> Entry {
+    let catalog = &h.catalog;
+    let mount = &h.mount_id;
+    let baseline = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    let full = Box::pin(complete_full_native(catalog, mount, &h.request, &baseline)).await;
+    Box::pin(generation::install_generation(
+        catalog,
+        full,
+        Some(h.root.stamp()),
+    ))
+    .await
+}
+
 async fn exercise(edit: Edit, channel: Channel) {
     let mut providers = native_providers();
     providers[1].layout = NativeViewLayout::ChannelDateFlat;
@@ -363,20 +393,7 @@ async fn exercise(edit: Edit, channel: Channel) {
             Box::pin(group_in_collection(&h, &work, sibling)).await;
         }
     }
-    let baseline = h
-        .namespace
-        .pin(&h.request.plan, &h.space)
-        .await
-        .unwrap()
-        .unwrap();
-    let full = Box::pin(complete_full_native(catalog, mount, &h.request, &baseline)).await;
-    h.root = Box::pin(generation::install_generation(
-        catalog,
-        full,
-        Some(h.root.stamp()),
-    ))
-    .await;
-    drop(baseline);
+    h.root = Box::pin(baseline_root(&h)).await;
     let control = match channel {
         Channel::Creator => "Beta/Creator B/2026-07-01",
         Channel::Collection => "Beta/Series/2026-07-01",
