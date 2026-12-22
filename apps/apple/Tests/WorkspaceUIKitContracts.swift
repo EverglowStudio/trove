@@ -3508,6 +3508,38 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     // MARK: A01 + A08: Compact List Density (>= 14 rows at 1024x600), Sticky Header Drag Never Sorts, Narrow Auto-Collapse
 
+    func testPaneTreeRespectsWindowTitleBarWithCollapsedSidebar() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 1024, height: 768))
+        root.additionalSafeAreaInsets.top = 32
+        root.sidebarController.toggleWidthMode()
+        root.view.setNeedsLayout()
+        root.view.layoutIfNeeded()
+        let panes = root.paneTreeController.view!
+        XCTAssertGreaterThanOrEqual(root.view.safeAreaInsets.top, 32)
+        XCTAssertEqual(panes.convert(panes.bounds, to: root.view).minY, root.view.safeAreaInsets.top, accuracy: 0.5)
+    }
+
+    func testActionStripDoesNotEraseManualListWidths() {
+        func fitted(_ title: Double) -> [Double] {
+            let columns = [
+                ListColumnSpec(fieldKey: "title", label: "Title", width: title, minWidth: 160, sortable: true, compactPriority: 0),
+                ListColumnSpec(fieldKey: "date", label: "Date", width: 160, minWidth: 110, sortable: true, compactPriority: 1),
+                ListColumnSpec(fieldKey: "count", label: "Count", width: 72, minWidth: 60, sortable: false, compactPriority: 2),
+            ]
+            return ListColumnWidthFitter.fittedWidths(for: columns, paneWidth: 440, availableWidth: 304)
+        }
+        let before = fitted(250)
+        let after = fitted(170)
+        XCTAssertEqual(before.reduce(0, +), 304, accuracy: 0.01)
+        XCTAssertEqual(after.reduce(0, +), 304, accuracy: 0.01)
+        XCTAssertLessThan(after[0], before[0])
+        XCTAssertGreaterThan(after[1], before[1])
+    }
+
     func testCompactListDensityAndStickyHeaderDragNeverTriggersSortAndNarrowAutoCollapse() async throws {
         let wideCols = [
             ListColumnSpec(fieldKey: "title", label: "Title", width: 260, minWidth: 160, sortable: true, compactPriority: 0),

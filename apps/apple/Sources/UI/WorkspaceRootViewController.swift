@@ -337,7 +337,7 @@ final class WorkspaceRootViewController: UIViewController {
             sidebarDivider.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             sidebarDivider.widthAnchor.constraint(equalToConstant: 1.0 / max(1.0, UIScreen.main.scale)),
 
-            mainContainer.topAnchor.constraint(equalTo: view.topAnchor),
+            mainContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             mainContainer.leadingAnchor.constraint(equalTo: sidebarDivider.trailingAnchor),
             mainContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             mainContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),

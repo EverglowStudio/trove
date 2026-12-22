@@ -1464,7 +1464,7 @@ final class ViewPaneViewController: UIViewController {
         let budget = max(1, fittedListWidth - listActionWidth)
         let compact = layout.isCompact || layout.visibleColumns.isEmpty
         let widths = compact ? [budget] : ListColumnWidthFitter.fittedWidths(
-            for: layout.visibleColumns, availableWidth: budget
+            for: layout.visibleColumns, paneWidth: fittedListWidth, availableWidth: budget
         )
         stickyHeaderView.configure(
             columns: compact ? [] : layout.visibleColumns,
@@ -2896,22 +2896,19 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
 // MARK: - Fitted Column Width Calculation (3A-P1-13: Fits 494pt..640pt Without Horizontal Overflow)
 
 enum ListColumnWidthFitter {
-    static func fittedWidths(for columns: [ListColumnSpec], availableWidth: Double) -> [Double] {
-        guard !columns.isEmpty else { return [] }
+    static func fittedWidths(for columns: [ListColumnSpec], paneWidth: Double, availableWidth: Double) -> [Double] {
         let preferred = columns.map { max($0.minWidth, $0.width) }
-        guard availableWidth > 0 else { return preferred }
         let totalPreferred = preferred.reduce(0, +)
-        guard totalPreferred > availableWidth else { return preferred }
+        guard totalPreferred > availableWidth, availableWidth > 0 else { return preferred }
+
+        // Rust chooses the wide layout against the full pane. Fit preferences there first,
+        // then reserve the row actions without discarding resized widths on narrow panes.
         let totalMin = columns.map(\.minWidth).reduce(0, +)
-        if availableWidth <= totalMin {
-            // Rust's minimums apply to the full pane, before the action strip.
-            return columns.map { $0.minWidth * availableWidth / totalMin }
-        }
-        let excessAvailable = availableWidth - totalMin
-        let totalShrinkable = max(1e-6, totalPreferred - totalMin)
+        let fitted = min(totalPreferred, max(totalMin, paneWidth))
+        let scale = availableWidth / fitted
+        let fraction = totalPreferred > totalMin ? (fitted - totalMin) / (totalPreferred - totalMin) : 0
         return zip(columns, preferred).map { col, pref in
-            let share = (pref - col.minWidth) / totalShrinkable
-            return col.minWidth + excessAvailable * share
+            (col.minWidth + (pref - col.minWidth) * fraction) * scale
         }
     }
 
@@ -3093,7 +3090,11 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
             titleLabel.translatesAutoresizingMaskIntoConstraints = false
             addSubview(titleLabel)
 
-            resizeHandle.backgroundColor = .separator
+            let separator = UIView()
+            separator.translatesAutoresizingMaskIntoConstraints = false
+            separator.backgroundColor = .separator
+            separator.isUserInteractionEnabled = false
+            resizeHandle.addSubview(separator)
             resizeHandle.translatesAutoresizingMaskIntoConstraints = false
             resizeHandle.isUserInteractionEnabled = true
             addSubview(resizeHandle)
@@ -3105,8 +3106,12 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
                 titleLabel.trailingAnchor.constraint(equalTo: resizeHandle.leadingAnchor, constant: -4),
                 titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-                resizeHandle.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-                resizeHandle.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+                separator.widthAnchor.constraint(equalToConstant: 1),
+                separator.centerXAnchor.constraint(equalTo: resizeHandle.centerXAnchor),
+                separator.topAnchor.constraint(equalTo: resizeHandle.topAnchor, constant: 4),
+                separator.bottomAnchor.constraint(equalTo: resizeHandle.bottomAnchor, constant: -4),
+                resizeHandle.topAnchor.constraint(equalTo: topAnchor),
+                resizeHandle.bottomAnchor.constraint(equalTo: bottomAnchor),
                 resizeHandle.trailingAnchor.constraint(equalTo: trailingAnchor),
                 resizeHandle.widthAnchor.constraint(equalToConstant: 8),
             ])
@@ -3118,6 +3123,7 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
             // Require both drag gestures to fail before tap-to-sort can ever fire.
             tap.require(toFail: reorderPan)
             tap.require(toFail: resizePan)
+            reorderPan.require(toFail: resizePan)
 
             addGestureRecognizer(tap)
             addGestureRecognizer(reorderPan)
@@ -3142,10 +3148,10 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
                 suppressNextTap = true
                 initialWidth = spec.width
                 onDragStateChanged?(true)
-            case .ended, .cancelled:
+            case .ended, .cancelled, .failed:
                 let dx = Double(gesture.translation(in: self).x)
                 let newWidth = max(spec.minWidth, initialWidth + dx)
-                onResizeCommitted?(spec.fieldKey, newWidth)
+                if gesture.state == .ended { onResizeCommitted?(spec.fieldKey, newWidth) }
                 onDragStateChanged?(false)
                 DispatchQueue.main.async { [weak self] in self?.suppressNextTap = false }
             default:
@@ -3158,9 +3164,9 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
             case .began:
                 suppressNextTap = true
                 onDragStateChanged?(true)
-            case .ended, .cancelled:
+            case .ended, .cancelled, .failed:
                 let dx = gesture.translation(in: self).x
-                onReorderCommitted?(index, dx)
+                if gesture.state == .ended { onReorderCommitted?(index, dx) }
                 onDragStateChanged?(false)
                 DispatchQueue.main.async { [weak self] in self?.suppressNextTap = false }
             default:
