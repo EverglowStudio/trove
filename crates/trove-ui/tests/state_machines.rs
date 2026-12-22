@@ -9104,7 +9104,16 @@ fn media_stage_eof_pauses_once_and_replays_only_after_rewind() {
     assert!(stage.send(eof(1)).step.effects.is_empty());
     assert!(stage.send(MediaStageIntent::Pause).step.effects.is_empty());
 
-    let replay = stage.send(MediaStageIntent::TogglePlayPause);
+    let late_pause = stage.send(MediaStageIntent::SetPlaybackIntent {
+        media_generation,
+        intent: PlaybackIntent::Paused,
+    });
+    assert!(late_pause.step.effects.is_empty());
+    assert_eq!(late_pause.view.playback_state, PlaybackState::Ended);
+    let replay = stage.send(MediaStageIntent::SetPlaybackIntent {
+        media_generation,
+        intent: PlaybackIntent::Playing,
+    });
     let [
         Effect::Run {
             id,
@@ -9137,7 +9146,7 @@ fn media_stage_eof_pauses_once_and_replays_only_after_rewind() {
     );
 
     let _ = stage.send(MediaStageIntent::Pause);
-    let resume = stage.send(MediaStageIntent::Play);
+    let resume = stage.send(MediaStageIntent::TogglePlayPause);
     assert!(matches!(
         resume.step.effects.as_slice(),
         [Effect::Run {
@@ -9171,11 +9180,117 @@ fn media_stage_eof_pauses_once_and_replays_only_after_rewind() {
     let _ = stage.send(MediaStageIntent::OpenTarget {
         target: sample_media_target("b", None, MediaItemKind::Video),
     });
+    let late_play = stage.send(MediaStageIntent::SetPlaybackIntent {
+        media_generation,
+        intent: PlaybackIntent::Playing,
+    });
+    assert!(late_play.step.effects.is_empty());
+    assert_eq!(late_play.view.playback_intent, PlaybackIntent::Paused);
     let _ = stage.send(MediaStageIntent::Play);
     assert_eq!(
         stage.send(eof(3)).view.playback_state,
         PlaybackState::Playing
     );
+}
+
+#[test]
+fn media_stage_close_preserves_eof_resume_point_and_manual_pause() {
+    for ended in [false, true] {
+        let mut stage = Store::new(MediaStageSession::new("video"));
+        let open = stage.send(MediaStageIntent::OpenTarget {
+            target: sample_media_target("a", None, MediaItemKind::Video),
+        });
+        let media_generation = open.view.media_generation;
+        let before = stage.send(if ended {
+            MediaStageIntent::ObserveEnded {
+                media_generation,
+                backend_generation: 1,
+                position_ms: 9_994,
+                duration_ms: Some(10_000),
+            }
+        } else {
+            MediaStageIntent::ObservePosition {
+                media_generation,
+                position_ms: 9_994,
+                duration_ms: Some(10_000),
+            }
+        });
+        let close = stage.send(MediaStageIntent::Close);
+        assert_eq!(close.view.position_ms, if ended { 0 } else { 9_994 });
+        assert_eq!(close.view.position_is_explicit, ended);
+        assert_eq!(
+            close.view.to_workspace_stage_update("tab", false),
+            before.view.to_workspace_stage_update("tab", false)
+        );
+    }
+}
+
+#[test]
+fn media_stage_early_play_waits_for_restore_seek_and_respects_pause() {
+    for cancel in [false, true] {
+        let mut stage = Store::new(MediaStageSession::new("video"));
+        let restore = stage.send(MediaStageIntent::RestoreTarget {
+            target: sample_media_target("a", None, MediaItemKind::Video),
+            position_ms: 4_000,
+        });
+        let media_generation = restore.view.media_generation;
+        let [Effect::Run { id, .. }] = restore.step.effects.as_slice() else {
+            panic!("expected open")
+        };
+        let early = stage.send(MediaStageIntent::SetPlaybackIntent {
+            media_generation,
+            intent: PlaybackIntent::Playing,
+        });
+        assert_eq!(early.view.playback_intent, PlaybackIntent::Playing);
+        assert_eq!(early.view.playback_state, PlaybackState::Paused);
+        assert!(early.step.effects.is_empty());
+        let _ = stage.receive(
+            *id,
+            MediaStageReply::MediaOpened {
+                media_generation,
+                duration_ms: None,
+            },
+        );
+        let ready = stage.send(MediaStageIntent::ObserveBackendReady {
+            media_generation,
+            duration_ms: Some(10_000),
+        });
+        let [
+            Effect::Run {
+                id,
+                work:
+                    MediaStageWork::SeekMedia {
+                        target_ms: 4_000, ..
+                    },
+            },
+        ] = ready.step.effects.as_slice()
+        else {
+            panic!("expected restore seek")
+        };
+        if cancel {
+            let _ = stage.send(MediaStageIntent::Pause);
+        }
+        let settled = stage.receive(
+            *id,
+            MediaStageReply::SeekCompleted {
+                media_generation,
+                position_ms: 4_000,
+            },
+        );
+        if cancel {
+            assert_eq!(settled.view.playback_state, PlaybackState::Paused);
+            assert!(settled.step.effects.is_empty());
+        } else {
+            assert_eq!(settled.view.playback_state, PlaybackState::Playing);
+            assert!(matches!(
+                settled.step.effects.as_slice(),
+                [Effect::Run {
+                    work: MediaStageWork::SetPlayback { playing: true, .. },
+                    ..
+                }]
+            ));
+        }
+    }
 }
 
 #[test]

@@ -838,6 +838,11 @@ pub enum MediaStageIntent {
     Play,
     Pause,
     TogglePlayPause,
+    /// A gesture may cross audio activation. Apply its original direction only to that item.
+    SetPlaybackIntent {
+        media_generation: u64,
+        intent: PlaybackIntent,
+    },
     Seek {
         target_ms: u64,
     },
@@ -1272,7 +1277,12 @@ impl MediaStageSession {
         if self.playback_state == PlaybackState::Ended {
             self.seek(0, cx);
         }
-        if self.seek_slot.is_some() {
+        // A restored handle is initially paused. Its seek cannot run until the
+        // native reader is ready, even if Play arrived before the handle existed.
+        if self.seek_slot.is_some()
+            || (self.restore_pending_position_ms.is_some()
+                && self.restore_seek_dispatched_generation.is_none())
+        {
             self.play_after_seek = true;
         } else {
             self.playback_state = PlaybackState::Playing;
@@ -2102,6 +2112,18 @@ impl Feature for MediaStageSession {
                     PlaybackIntent::Playing => self.pause(cx),
                     PlaybackIntent::Paused => self.play(cx),
                 },
+                MediaStageIntent::SetPlaybackIntent {
+                    media_generation,
+                    intent,
+                } => {
+                    if *media_generation == self.media_generation && *intent != self.playback_intent
+                    {
+                        match intent {
+                            PlaybackIntent::Playing => self.play(cx),
+                            PlaybackIntent::Paused => self.pause(cx),
+                        }
+                    }
+                }
                 MediaStageIntent::Seek { target_ms } => {
                     if self.current_target.is_some() {
                         self.seek(*target_ms, cx);
@@ -2134,6 +2156,7 @@ impl Feature for MediaStageSession {
                     self.media_generation = self.media_generation.saturating_add(1);
                     self.restore_seek_dispatched_generation = None;
                     let auto_play = self.playback_intent == PlaybackIntent::Playing
+                        && self.restore_pending_position_ms.is_none()
                         && target.media_kind.supports_audio();
                     self.playback_state = if auto_play {
                         PlaybackState::Playing
@@ -2164,8 +2187,13 @@ impl Feature for MediaStageSession {
                             self.restore_pending_position_ms = None;
                             self.position_ms = 0;
                             self.position_is_explicit = true;
+                            self.play_after_seek = false;
+                            if self.playback_intent == PlaybackIntent::Playing {
+                                self.play(cx);
+                            }
                             return;
                         }
+                        self.play_after_seek = self.playback_intent == PlaybackIntent::Playing;
                         self.restore_seek_dispatched_generation = Some(*media_generation);
                         cx.run_latest(
                             &mut self.seek_slot,
@@ -2308,6 +2336,14 @@ impl Feature for MediaStageSession {
                     self.active_native_audio = false;
                     self.pending_open = None;
                     self.invalidate_pending_boundary();
+                    // Once the last frame is gone, the close snapshot must expose
+                    // the same resume position as the live Ended projection.
+                    if self.playback_state == PlaybackState::Ended {
+                        self.position_ms = 0;
+                        self.position_is_explicit = true;
+                    }
+                    self.play_after_seek = false;
+                    self.playback_intent = PlaybackIntent::Paused;
                     self.playback_state = PlaybackState::Paused;
                     self.close_phase = MediaStageClosePhase::DrainingReads;
                     cx.run_latest(

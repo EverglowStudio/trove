@@ -4728,6 +4728,18 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+extension MediaStageSnapshot {
+    func hasSameActiveTarget(as other: MediaStageSnapshot) -> Bool {
+        closePhase == .idle && other.closePhase == .idle &&
+            paneId == other.paneId && mediaGeneration == other.mediaGeneration &&
+            currentTarget != nil && currentTarget == other.currentTarget
+    }
+
+    var playPauseAction: MediaStageIntent {
+        .setPlaybackIntent(mediaGeneration: mediaGeneration, intent: playbackIntent == .playing ? .paused : .playing)
+    }
+}
+
 enum MediaStageIntent: Sendable, Encodable, Equatable {
     case openSequence(sequence: MediaSequence, groupIndex: Int, memberIndex: Int)
     case openTarget(target: MediaOpenTarget)
@@ -4742,7 +4754,7 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
     case navigateNextItem
     case play
     case pause
-    case togglePlayPause
+    case setPlaybackIntent(mediaGeneration: UInt64, intent: PlaybackIntent)
     case seek(targetMs: UInt64)
     case setVolume(volume: Float)
     case setUserMuted(muted: Bool)
@@ -4755,7 +4767,7 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
     case close
 
     enum CodingKeys: String, CodingKey {
-        case kind, sequence, target, volume, muted, error
+        case kind, sequence, target, volume, muted, error, intent
         case groupIndex = "group_index"
         case memberIndex = "member_index"
         case targetMs = "target_ms"
@@ -4802,7 +4814,10 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
         case .navigateNextItem: try c.encode("navigate_next_item", forKey: .kind)
         case .play: try c.encode("play", forKey: .kind)
         case .pause: try c.encode("pause", forKey: .kind)
-        case .togglePlayPause: try c.encode("toggle_play_pause", forKey: .kind)
+        case let .setPlaybackIntent(gen, intent):
+            try c.encode("set_playback_intent", forKey: .kind)
+            try c.encode(gen, forKey: .mediaGeneration)
+            try c.encode(intent, forKey: .intent)
         case let .seek(targetMs):
             try c.encode("seek", forKey: .kind)
             try c.encode(targetMs, forKey: .targetMs)

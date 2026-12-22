@@ -41,6 +41,30 @@ final class MediaUIContracts: XCTestCase {
         XCTAssertEqual(try UiJson.decode(PlaybackState.self, from: #"{"state":"ended"}"#), .ended)
     }
 
+    func testTransportGestureKeepsDirectionAndRejectsReplacedSeekTargets() async throws {
+        func snapshot(_ generation: UInt64, file: String, phase: MediaStageClosePhase = .idle) -> MediaStageSnapshot {
+            let target = MediaOpenTarget(
+                sessionId: "s", queryGeneration: 1, rowId: "row", title: "clip", workId: nil,
+                artifactId: nil, bindingId: nil, fileId: file, expectedHash: "hash", expectedSize: 100,
+                aliasOccurrence: nil, mediaKind: .video
+            )
+            return MediaStageSnapshot(
+                paneId: "pane", mediaGeneration: generation, currentTarget: target,
+                playbackState: .playing, playbackIntent: .playing, closePhase: phase
+            )
+        }
+        let origin = snapshot(7, file: "a")
+        let action = origin.playPauseAction
+        let json = try JSONSerialization.jsonObject(with: Data(UiJson.encode(action).utf8)) as? [String: Any]
+        XCTAssertEqual(json?["kind"] as? String, "set_playback_intent")
+        XCTAssertEqual(json?["media_generation"] as? Int, 7)
+        XCTAssertEqual(json?["intent"] as? String, "paused")
+        XCTAssertTrue(snapshot(7, file: "a").hasSameActiveTarget(as: origin))
+        XCTAssertFalse(snapshot(8, file: "a").hasSameActiveTarget(as: origin))
+        XCTAssertFalse(snapshot(7, file: "b").hasSameActiveTarget(as: origin))
+        XCTAssertFalse(snapshot(7, file: "a", phase: .drainingReads).hasSameActiveTarget(as: origin))
+    }
+
     private func corpus() -> URL {
         if let path = ProcessInfo.processInfo.environment["TROVE_M11_CORPUS"] { return URL(fileURLWithPath: path) }
         return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("M11")

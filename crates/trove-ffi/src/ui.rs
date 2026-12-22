@@ -5107,27 +5107,35 @@ async fn sync_media_stage_binding(
     let Some(target) = snap.current_target.as_ref() else {
         return;
     };
-    let is_playing = matches!(snap.playback_state, PlaybackState::Playing);
-    let restore_pending = snap.restore_pending_position_ms.is_some();
-    let effective_position_ms = snap.restore_pending_position_ms.unwrap_or(snap.position_ms);
-    let next_sig = SyncedStageSignature {
-        tab_id: tab_id.clone(),
-        binding: MediaPaneBinding::from(target),
-        is_playing,
-        position_ms: effective_position_ms,
-        restore_pending,
-        position_is_explicit: snap.position_is_explicit,
-    };
-    if last_synced.as_ref() == Some(&next_sig) {
-        return;
-    }
     let kind_changed_to_audible = last_synced.as_ref().is_some_and(|prev| {
         !prev.binding.media_kind.supports_audio() && target.media_kind.supports_audio()
     });
     let activate_audio = activate_audio_on_transition && kind_changed_to_audible;
-    if let Some(intent) = snap.to_workspace_stage_update(tab_id, activate_audio)
-        && workspace.session.dispatch(intent).await.is_ok()
-    {
+    let Some(intent) = snap.to_workspace_stage_update(tab_id, activate_audio) else {
+        return;
+    };
+    // Deduplicate the actual workspace projection, including EOF's explicit zero.
+    let WorkspaceIntent::UpdateMediaStageState {
+        tab_id,
+        binding: Some(binding),
+        position_ms,
+        is_playing,
+        position_is_explicit,
+        restore_pending,
+        ..
+    } = &intent
+    else {
+        return;
+    };
+    let next_sig = SyncedStageSignature {
+        tab_id: tab_id.clone(),
+        binding: binding.clone(),
+        is_playing: *is_playing,
+        position_ms: *position_ms,
+        restore_pending: *restore_pending,
+        position_is_explicit: *position_is_explicit,
+    };
+    if last_synced.as_ref() != Some(&next_sig) && workspace.session.dispatch(intent).await.is_ok() {
         *last_synced = Some(next_sig);
     }
 }
