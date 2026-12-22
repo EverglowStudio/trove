@@ -316,6 +316,47 @@ final class VideoPresentationContracts: XCTestCase {
         }
     }
 
+    private struct MountRead: Decodable {
+        let startedUnixUs: UInt64
+        let elapsedUs: UInt64
+        let readOk: Bool
+        let cachedBytesBeforeRead: UInt64
+    }
+
+    private func verifyMountReadDuringPlayback(_ session: TroveMediaSession, trigger: URL, from seek: UInt64) async throws {
+        let receipt = trigger.deletingLastPathComponent().appendingPathComponent("shared-read.json")
+        guard !FileManager.default.fileExists(atPath: receipt.path) else { throw Failure.invalidInput }
+        let request = try session.command(command: .play)
+        let deadline = CACurrentMediaTime() + 5
+        func nowUs() -> UInt64 { UInt64(Date().timeIntervalSince1970 * 1_000_000) }
+        var start: (time: UInt64, position: UInt64)?
+        while CACurrentMediaTime() < deadline {
+            let state = session.snapshot()
+            guard state.source == request.source, state.generation == request.generation, state.error == nil
+            else { throw Failure.playback }
+            if let start {
+                guard state.phase == .playing else { throw Failure.playback }
+                if FileManager.default.fileExists(atPath: receipt.path),
+                   let position = state.observedPositionUs, position > start.position {
+                    let read = try JSONDecoder().decode(MountRead.self, from: Data(contentsOf: receipt))
+                    let end = nowUs()
+                    guard read.readOk, read.cachedBytesBeforeRead > 0, read.elapsedUs > 0,
+                          read.startedUnixUs >= start.time, end >= read.startedUnixUs,
+                          end - read.startedUnixUs >= read.elapsedUs else { throw Failure.playback }
+                    print("E03 mount playingUnixUs=\(start.time)..\(end) positionUs=\(start.position)..\(position) readUs=\(read.elapsedUs)")
+                    return
+                }
+            } else if state.phase == .playing, let position = state.observedPositionUs,
+                      position > seek, state.presentedReports > 0 {
+                let time = nowUs()
+                try Data(String(time).utf8).write(to: trigger, options: .withoutOverwriting)
+                start = (time, position)
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw Failure.playback
+    }
+
     private func present(_ input: Input, _ surface: VideoSurface.SurfaceView,
                          _ session: TroveMediaSession, _ openStart: Double, _ concurrentRead: URL? = nil) async throws -> Sample {
         let source = session.snapshot().source
@@ -361,15 +402,14 @@ final class VideoPresentationContracts: XCTestCase {
         do {
             let initial = session.snapshot().generation
             let first = try await awaitFrame(initial, openStart, 0, input.firstRGB)
-            // Signal the separate mount reader between timed intervals, while the original is held.
-            if let concurrentRead {
-                let unixUs = UInt64(Date().timeIntervalSince1970 * 1_000_000)
-                try Data(String(unixUs).utf8).write(to: concurrentRead, options: .withoutOverwriting)
-            }
             let seekStart = CACurrentMediaTime()
             let request = try session.command(command: .seek(positionUs: input.seekUs))
             guard request.source == source, request.generation > initial else { throw Failure.playback }
             let seek = try await awaitFrame(request.generation, seekStart, input.seekUs, input.seekRGB)
+            if let concurrentRead {
+                // Exercise a real playing interval outside both timed samples.
+                try await verifyMountReadDuringPlayback(session, trigger: concurrentRead, from: input.seekUs)
+            }
             result = .success(Sample(openStart: openStart, first: first, seekStart: seekStart, seek: seek))
         } catch { result = .failure(error) }
         backend.apply(try bridge.request(session.command(command: .close)))
