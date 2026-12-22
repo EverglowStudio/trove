@@ -6,6 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod callback_loss;
 mod offline;
+mod shared_lan;
 
 #[tokio::test]
 async fn shared_mount_keeps_uds_after_native_detach_and_observes_reopen_failure() {
@@ -169,9 +170,13 @@ pub(super) async fn config(host: &TroveHost, path: PathBuf) -> Config {
         )
         .await
         .unwrap();
+    mount_config(path, space.workspace_id, root.created_items["root"].clone())
+}
+
+fn mount_config(path: PathBuf, workspace_id: String, root_item_id: String) -> Config {
     Config {
-        workspace_id: space.workspace_id,
-        root_item_id: root.created_items["root"].clone(),
+        workspace_id,
+        root_item_id,
         mount_id: uuid::Uuid::now_v7().to_string(),
         path,
         volume_name: "Trove contract".into(),
