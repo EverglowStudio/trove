@@ -304,6 +304,7 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
     let localManagementAuthorized: Bool?
     let remoteManagementAuthorized: Bool?
     let autoCreateDefaultLocalLibrary: Bool
+    let hasExplicitTarget: Bool
 
     init(
         platformSock: String? = nil,
@@ -325,7 +326,8 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
         readOnlyCeiling: Bool = false,
         localManagementAuthorized: Bool? = nil,
         remoteManagementAuthorized: Bool? = nil,
-        autoCreateDefaultLocalLibrary: Bool = false
+        autoCreateDefaultLocalLibrary: Bool = false,
+        hasExplicitTarget: Bool = false
     ) {
         self.platformSock = platformSock
         self.managementSock = managementSock
@@ -347,6 +349,7 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
         self.localManagementAuthorized = localManagementAuthorized
         self.remoteManagementAuthorized = remoteManagementAuthorized
         self.autoCreateDefaultLocalLibrary = autoCreateDefaultLocalLibrary
+        self.hasExplicitTarget = hasExplicitTarget
     }
 
     static func defaultAppSupportDirectory() -> URL {
@@ -364,10 +367,13 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
 
     static func fromProcessArguments(
         _ arguments: [String] = ProcessInfo.processInfo.arguments,
-        savedProfile: TroveTargetProfile? = TroveTargetProfile.load(),
+        savedProfile saved: TroveTargetProfile? = TroveTargetProfile.load(),
         secretStore: any TroveSecretStore = KeychainSecretStore.shared
     ) -> TroveLaunchConfiguration {
         func value(after flag: String) -> String? {
+            if let inline = arguments.first(where: { $0.hasPrefix(flag + "=") }) {
+                return String(inline.dropFirst(flag.count + 1))
+            }
             guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else {
                 return nil
             }
@@ -381,9 +387,14 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
             .appendingPathComponent("TroveMediaCache", isDirectory: true)
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("TroveMediaCache", isDirectory: true)
 
-        let storeDir = value(after: "-trove-store-dir") ?? appSupport.path
         let explicitPlatformSock = value(after: "-trove-platform-sock")
         let explicitLibraryRoot = value(after: "-trove-library-root")
+        // Keep explicit launches out of the saved workspace, including its command ledger.
+        let target = explicitLibraryRoot ?? explicitPlatformSock
+        // A new target inherits the read-only ceiling, never management grants.
+        let savedProfile = target == nil ? saved : TroveTargetProfile(readOnlyCeiling: saved?.readOnlyCeiling ?? false)
+        let defaultStore = target.map { appSupport.appendingPathComponent("targets/\(fnv1a64Hex($0))") } ?? appSupport
+        let storeDir = value(after: "-trove-store-dir") ?? defaultStore.path
         let profilePlatformSock = savedProfile?.platformSock
         let profileLibraryRoot = savedProfile?.libraryRoot
 
@@ -407,8 +418,12 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
 
         let explicitReadOnly = arguments.contains("-trove-read-only")
         let resolvedWorkspaceId = value(after: "-trove-workspace") ?? savedProfile?.workspaceId ?? "default"
-        let resolvedMgmtToken = value(after: "-trove-management-token")
-            ?? TroveTargetProfile.loadManagementToken(workspaceId: resolvedWorkspaceId, secretStore: secretStore)
+        var resolvedMgmtToken = value(after: "-trove-management-token")
+        if target == nil, resolvedMgmtToken == nil {
+            resolvedMgmtToken = TroveTargetProfile.loadManagementToken(
+                workspaceId: resolvedWorkspaceId, secretStore: secretStore
+            )
+        }
 
         return TroveLaunchConfiguration(
             platformSock: resolvedPlatformSock,
@@ -430,7 +445,8 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
             readOnlyCeiling: explicitReadOnly || (savedProfile?.readOnlyCeiling ?? false),
             localManagementAuthorized: savedProfile?.localManagementAuthorized,
             remoteManagementAuthorized: savedProfile?.remoteManagementAuthorized,
-            autoCreateDefaultLocalLibrary: autoCreateLocal
+            autoCreateDefaultLocalLibrary: autoCreateLocal,
+            hasExplicitTarget: target != nil
         )
     }
 
@@ -1245,7 +1261,8 @@ final class UiHostController {
             readOnlyCeiling: configuration.readOnlyCeiling,
             localManagementAuthorized: configuration.localManagementAuthorized,
             remoteManagementAuthorized: configuration.remoteManagementAuthorized,
-            autoCreateDefaultLocalLibrary: configuration.autoCreateDefaultLocalLibrary
+            autoCreateDefaultLocalLibrary: configuration.autoCreateDefaultLocalLibrary,
+            hasExplicitTarget: configuration.hasExplicitTarget
         )
     }
 

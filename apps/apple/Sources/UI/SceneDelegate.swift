@@ -51,7 +51,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             window?.rootViewController = status
             window?.makeKeyAndVisible()
             status.loadViewIfNeeded()
-            status.showError("The mounted library configuration could not be read. Check the mount settings or choose another library.")
+            status.showError("The library configuration could not be read. Check the launch arguments or mount settings.")
             return
         }
         #else
@@ -541,10 +541,7 @@ final class TargetConfigurationViewController: UIViewController {
             TroveTargetProfile.deleteManagementToken(workspaceId: captured.workspaceId, secretStore: secretStore)
             effectiveManagementToken = nil
         } else {
-            effectiveManagementToken = TroveTargetProfile.loadManagementToken(
-                workspaceId: captured.workspaceId,
-                secretStore: secretStore
-            ) ?? initialConfiguration?.managementToken
+            effectiveManagementToken = currentManagementToken(workspaceId: captured.workspaceId)
         }
         clearManagementTokenRequested = false
         managementTokenField.text = nil
@@ -662,8 +659,19 @@ final class TargetConfigurationViewController: UIViewController {
         makeProfile(from: captureForm())
     }
 
+    // Empty fields on an explicit target must stay empty when the sheet is applied.
+    private var savedTarget: TroveTargetProfile? {
+        initialConfiguration?.hasExplicitTarget == true ? nil : TroveTargetProfile.load(defaults: defaults)
+    }
+
+    private func currentManagementToken(workspaceId: String) -> String? {
+        if initialConfiguration?.hasExplicitTarget == true { return initialConfiguration?.managementToken }
+        return TroveTargetProfile.loadManagementToken(workspaceId: workspaceId, secretStore: secretStore)
+            ?? initialConfiguration?.managementToken
+    }
+
     private func captureForm() -> CapturedTargetForm {
-        let base = TroveTargetProfile.load(defaults: defaults) ?? TroveTargetProfile()
+        let base = savedTarget ?? TroveTargetProfile()
         return CapturedTargetForm(
             workspaceId: initialConfiguration?.workspaceId ?? base.workspaceId,
             libraryRoot: normalizedText(libraryRootField),
@@ -828,7 +836,7 @@ final class TargetConfigurationViewController: UIViewController {
     }
 
     private func populateInitialValues() {
-        let saved = TroveTargetProfile.load(defaults: defaults)
+        let saved = savedTarget
         let workspaceId = initialConfiguration?.workspaceId ?? saved?.workspaceId ?? "default"
         libraryRootField.text = initialConfiguration?.libraryRoot ?? saved?.libraryRoot
         platformSockField.text = initialConfiguration?.platformSock ?? saved?.platformSock
@@ -858,8 +866,7 @@ final class TargetConfigurationViewController: UIViewController {
     }
 
     private func updateTokenPlaceholder(workspaceId: String) {
-        let hasStoredToken = TroveTargetProfile.loadManagementToken(workspaceId: workspaceId, secretStore: secretStore) != nil
-            || !(initialConfiguration?.managementToken ?? "").isEmpty
+        let hasStoredToken = !(currentManagementToken(workspaceId: workspaceId) ?? "").isEmpty
         if hasStoredToken && !clearManagementTokenRequested {
             managementTokenField.placeholder = "Configured (leave blank to keep)"
             clearManagementTokenButton.isHidden = false

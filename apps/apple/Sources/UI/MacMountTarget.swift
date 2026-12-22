@@ -20,7 +20,13 @@ struct MacMountTarget: Decodable {
     static func launchProfile(
         arguments: [String], saved: TroveTargetProfile?, agent: URL = installedURL
     ) throws -> TroveTargetProfile? {
-        guard saved == nil, !arguments.contains(where: { $0.hasPrefix("-trove-") }) else {
+        let root = try value("-trove-library-root", in: arguments)
+        let socket = try value("-trove-platform-sock", in: arguments)
+        guard root == nil || socket == nil else { throw CocoaError(.fileReadCorruptFile) }
+        let flags = arguments.filter { $0.hasPrefix("-trove-") }.map { $0.prefix { $0 != "=" } }
+        guard Set(flags).count == flags.count else { throw CocoaError(.fileReadCorruptFile) }
+        // Keep the saved ceiling for launch resolution, even for an explicit target.
+        guard saved == nil, flags.isEmpty else {
             return saved
         }
         let data: Data
@@ -32,19 +38,31 @@ struct MacMountTarget: Decodable {
         return try PropertyListDecoder().decode(Self.self, from: data).profile()
     }
 
-    private func profile() throws -> TroveTargetProfile {
-        func value(_ flag: String) throws -> String {
-            let matches = arguments.indices.filter { arguments[$0] == flag }
-            guard matches.count == 1, let index = matches.first, index + 1 < arguments.count else {
-                throw CocoaError(.fileReadCorruptFile)
+    private static func value(_ flag: String, in arguments: [String]) throws -> String? {
+        var result: String?
+        for (index, argument) in arguments.enumerated() {
+            guard argument == flag || argument.hasPrefix(flag + "=") else { continue }
+            guard result == nil else { throw CocoaError(.fileReadCorruptFile) }
+            let value: String
+            if argument == flag {
+                guard index + 1 < arguments.count else { throw CocoaError(.fileReadCorruptFile) }
+                value = arguments[index + 1]
+            } else {
+                value = String(argument.dropFirst(flag.count + 1))
             }
-            return arguments[index + 1]
+            guard !value.hasPrefix("-"), !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { throw CocoaError(.fileReadCorruptFile) }
+            result = value
         }
-        let root = try value("--data-root")
-        let workspace = try value("--workspace-id")
-        guard label == Self.label, arguments.first?.hasSuffix("/trove-daemon") == true,
+        return result
+    }
+
+    private func profile() throws -> TroveTargetProfile {
+        guard let root = try Self.value("--data-root", in: arguments),
+              let workspace = try Self.value("--workspace-id", in: arguments),
+              label == Self.label, arguments.first?.hasSuffix("/trove-daemon") == true,
               arguments.contains("mount"), root.hasPrefix("/"), root != "/",
-              !root.contains("\0"), !workspace.isEmpty, !workspace.hasPrefix("-"),
+              !root.contains("\0"),
               !workspace.contains("/"), !workspace.contains("\0"),
               workspace.trimmingCharacters(in: .whitespacesAndNewlines) == workspace
         else { throw CocoaError(.fileReadCorruptFile) }
