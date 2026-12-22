@@ -11,7 +11,7 @@ import XCTest
 /// -trove-store-dir FRESH_DIR -trove-cache-root FRESH_CACHE.
 /// Set TROVE_E03_PLATFORM_SOCK to the same absolute platform socket and pass
 /// TROVE_E03_EPOCH and TROVE_E03_LAKE_FILE from ROOT/macgui22-p5.json.
-/// TROVE_E03_SAMPLES=3 diagnoses the path. Use >=20 for the P95 gate.
+/// TROVE_E03_SAMPLES=3 diagnoses the path. Use >=100 for the P95 gate.
 @MainActor
 final class InteractiveQueryContracts: XCTestCase {
     func testE03InteractiveQueries() async throws {
@@ -22,7 +22,7 @@ final class InteractiveQueryContracts: XCTestCase {
             guard let i = process.arguments.firstIndex(of: flag), i + 1 < process.arguments.count else { return nil }
             return process.arguments[i + 1]
         }
-        guard let count = Int(raw), count == 3 || count >= 20,
+        guard let count = Int(raw), count == 3 || count >= 100,
               let epoch = env["TROVE_E03_EPOCH"], !epoch.isEmpty,
               let file = env["TROVE_E03_LAKE_FILE"], !file.isEmpty,
               let socket = env["TROVE_E03_PLATFORM_SOCK"], socket.hasPrefix("/"), socket.hasSuffix("/platform.sock"),
@@ -189,8 +189,8 @@ final class InteractiveQueryContracts: XCTestCase {
         attachment.name = "E03-\(name).json"
         attachment.lifetime = .keepAlways
         add(attachment)
-        print("E03 metric=\(name) n=\(samples.count) formal=\(samples.count >= 20) p95Ms=\(p95)")
-        if samples.count >= 20 { XCTAssertLessThanOrEqual(p95, 300, name) }
+        print("E03 metric=\(name) n=\(samples.count) formal=\(samples.count >= 100) p95Ms=\(p95)")
+        if samples.count >= 100 { XCTAssertLessThanOrEqual(p95, 300, name) }
     }
 
     // Require a fixture row distinct from the opposite state, even if UIKit reused a cell.

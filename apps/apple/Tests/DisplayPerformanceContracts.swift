@@ -249,7 +249,7 @@ final class DisplayPerformanceContracts: XCTestCase {
         var selection = [Double]()
         var cached = [Double]()
         print("E06 interactions begin epoch=\(Date().timeIntervalSince1970) uptime=\(CACurrentMediaTime())")
-        for _ in 0..<(seconds == 60 ? 30 : 3) {
+        for _ in 0..<(seconds == 60 ? 100 : 3) {
             let paths = collection.indexPathsForVisibleItems.sorted()
             let prior = "trove.view.list.row." + (list.currentSnapshot?.selection ?? "")
             let candidates = paths.dropFirst().dropLast().filter {

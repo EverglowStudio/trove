@@ -72,7 +72,7 @@ private func matches(_ rgb: [UInt8], _ reference: [UInt8], tolerance: Int = 24) 
 }
 
 /// Run alone in a visible, isolated Catalyst host. TROVE_E03_VIDEO_RUNS=3
-/// for diagnosis or >=20 for a threshold run. Default input is VideoFixture.
+/// for diagnosis or >=100 for a threshold run. Default input is VideoFixture.
 /// TROVE_E03_VIDEO_MANIFEST selects a fixed 1080p file instead. JSON fields:
 /// path (absolute), sha256 (lowercase), seekUs, firstRGB and seekRGB (three
 /// 8-bit channels each). Use independently verified, distinct solid center
@@ -103,7 +103,7 @@ final class VideoPresentationContracts: XCTestCase {
     func testE03MetalPresentation() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let runs = environment["TROVE_E03_VIDEO_RUNS"] else { throw XCTSkip("Opt-in E03 video") }
-        let count = try XCTUnwrap(Int(runs).flatMap { $0 == 3 || $0 >= 20 ? $0 : nil })
+        let count = try XCTUnwrap(Int(runs).flatMap { $0 == 3 || $0 >= 100 ? $0 : nil })
         let manifest = environment["TROVE_E03_VIDEO_MANIFEST"]
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
         defer { if manifest == nil { try? FileManager.default.removeItem(at: temporary) } }
@@ -181,7 +181,7 @@ final class VideoPresentationContracts: XCTestCase {
             result["seekP95Ms"] = seek
             result["timingResult"] = count == 3 ? "diagnostic" : (passed ? "pass" : "fail")
             print("E03 file runs=\(count) openP95Ms=\(open) seekP95Ms=\(seek) lanVerified=false")
-            if count >= 20 { XCTAssertTrue(passed, "File presentation P95 exceeded 1 s") }
+            if count >= 100 { XCTAssertTrue(passed, "File presentation P95 exceeded 1 s") }
         }
         let attachment = XCTAttachment(data: try JSONSerialization.data(withJSONObject: result),
                                        uniformTypeIdentifier: "public.json")
