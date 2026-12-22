@@ -9,7 +9,7 @@ use super::*;
 use crate::{
     quality_index::{self, Candidate, Evidence, EvidenceRow},
     runtime::subscriptions::catalog_error,
-    store::quality::{Claim, Outcome, Pending},
+    store::quality::{Claim, Outcome, Pending, Selection},
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -39,6 +39,7 @@ struct Config {
     quota_account_ref: Option<String>,
     allowance_check: Option<allowance::Check>,
     single_request: Option<allowance::Check>,
+    single_task_id: Option<String>,
     #[serde(default)]
     route: SubscriptionRoute,
     evidence: Option<PathBuf>,
@@ -284,8 +285,12 @@ impl Plan {
         let Some(_guards) = self.account_guards(manager, library, reserve, stop).await? else {
             return Ok(());
         };
+        let selection = match staged_only {
+            Some(id) => Some(Selection::Staged(id)),
+            None => config.single_task_id.as_deref().map(Selection::Fresh),
+        };
         let claim = store
-            .quality_claim(workspace, provider, SOURCE_VARIANT, LEASE_MS, staged_only)
+            .quality_claim(workspace, provider, SOURCE_VARIANT, LEASE_MS, selection)
             .await?;
         let Some(claim) = claim else {
             return Ok(());

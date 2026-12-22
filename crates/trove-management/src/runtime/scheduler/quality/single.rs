@@ -11,6 +11,17 @@ struct Used {
 
 impl Config {
     pub(super) fn validate_single(&self) -> Result<()> {
+        if let Some(task) = &self.single_task_id
+            && (self.mode != Mode::Single
+                || !task.strip_prefix("ext:quality-task:").is_some_and(|hex| {
+                    hex.len() == 64
+                        && hex
+                            .bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                }))
+        {
+            return Err(Error::Invalid("invalid single quality task"));
+        }
         match (&self.mode, &self.single_request) {
             (Mode::Single, Some(check))
                 if check.expires_at_ms > 0 && self.allowance_check.is_none() =>
@@ -36,6 +47,63 @@ impl Plan {
         }
     }
 
+    // Only the operator can issue a new, explicitly pinned request. A consumed
+    // permit never selects another task. Success, pending data and uncertain
+    // outcomes keep this pass closed, even if the policy file has been edited.
+    pub(super) async fn refresh_spent(
+        &mut self,
+        store: &ManagementStore,
+        spent: &str,
+    ) -> Result<bool> {
+        if self.config.single_task_id.is_none() {
+            return Ok(false);
+        }
+        let root = self.root.clone();
+        let Some(mut next) = tokio::task::spawn_blocking(move || Config::load(&root)).await??
+        else {
+            return Ok(false);
+        };
+        if next == self.config || next.mode != Mode::Single {
+            return Ok(false);
+        }
+        next.validate_single()?;
+        let (Some(request), Some(task)) = (&next.single_request, &next.single_task_id) else {
+            return Ok(false);
+        };
+        if task == spent
+            || request.expires_at_ms <= store.now_ms()
+            || self
+                .config
+                .single_request
+                .as_ref()
+                .is_some_and(|old| old.request_id == request.request_id)
+        {
+            return Ok(false);
+        }
+        if !store
+            .quality_source_unavailable(
+                &self.config.workspace,
+                &self.config.provider,
+                SOURCE_VARIANT,
+                spent,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        // Compare the entire remaining scope, including future policy fields.
+        let task = next.single_task_id.clone();
+        let request = next.single_request.take();
+        next.single_task_id = self.config.single_task_id.clone();
+        next.single_request = self.config.single_request.clone();
+        if next != self.config {
+            return Ok(false);
+        }
+        self.config.single_task_id = task;
+        self.config.single_request = request;
+        Ok(true)
+    }
+
     fn single_path(&self) -> Result<PathBuf> {
         let check = self.config.single_request.as_ref().ok_or(Error::Disabled)?;
         store::uuid(&check.request_id)?;
@@ -58,6 +126,14 @@ impl Plan {
         }
         let bytes = tokio::fs::read(path).await?;
         let used: Used = serde_json::from_slice(&bytes).map_err(|_| Error::Schema)?;
+        if self
+            .config
+            .single_task_id
+            .as_ref()
+            .is_some_and(|id| id != &used.task)
+        {
+            return Err(Error::Schema);
+        }
         Ok(Some(used.task))
     }
 
@@ -68,7 +144,14 @@ impl Plan {
         let root = self.root.clone();
         let current = tokio::task::spawn_blocking(move || Config::load(&root)).await??;
         let now = manager.store.now_ms();
-        if current.as_ref() != Some(&self.config) || !self.may_send(now) {
+        if current.as_ref() != Some(&self.config)
+            || !self.may_send(now)
+            || self
+                .config
+                .single_task_id
+                .as_deref()
+                .is_some_and(|id| id != task)
+        {
             return Err(Error::Disabled);
         }
         self.reserve_single(task, now).await
@@ -117,6 +200,27 @@ mod tests {
         assert!(single.validate_single().is_err());
         single.single_request = None;
         assert!(single.validate_single().is_err());
+    }
+
+    #[test]
+    fn targeted_permit_rejects_invalid_ids_and_mixed_modes() {
+        let mut single = config("single");
+        for invalid in [
+            "",
+            "ext:quality-task:",
+            &format!("ext:quality-task:{}", "A".repeat(64)),
+            &format!("ext:quality-task:{}", "0".repeat(65)),
+        ] {
+            single.single_task_id = Some(invalid.to_owned());
+            assert!(single.validate_single().is_err());
+        }
+        single.single_task_id = Some(format!("ext:quality-task:{}", "b".repeat(64)));
+        single.validate_single().unwrap();
+        single.single_request = None;
+        for mode in [Mode::Preview, Mode::Continuous] {
+            single.mode = mode;
+            assert!(single.validate_single().is_err());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

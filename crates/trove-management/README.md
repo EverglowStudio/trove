@@ -134,7 +134,18 @@ reservations and the published bytes independently. Consumption alone does not
 establish a successful transfer or a charge. Never issue another request to
 retry an ambiguous one.
 
-After verification, remove `single_request` and select `continuous`. For
+To limit a new request to an existing queue entry, set the top-level
+`single_task_id` to its exact `ext:quality-task:` ID (64 lowercase hex digits
+after the prefix). This disables scanning and seeding. Missing, deferred or
+ineligible entries never select a different page. After an explicit
+`source_unavailable` result, check the actual provider ledger and the old
+binding. Only if the original body was never dispatched may the operator
+atomically supply a new request ID and deadline for a different task in the
+same scope. A running owner accepts this change without a handoff. A successful,
+pending or ambiguous trial is never an authorization to continue. Preserve all
+previous receipts and reservations.
+
+After verification, remove `single_request` and `single_task_id` and select `continuous`. For
 either active mode, add an enabled account UUID
 as `account_ref`, and set `route` to `"direct"`, `{"node":"id"}` or
 `{"pool":"id"}`. A provider can require an additional independently authorized

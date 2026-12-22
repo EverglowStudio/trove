@@ -15,6 +15,7 @@ struct Pages {
 enum Reply {
     Source,
     Uncertain,
+    MissingFirst,
     WaitForCancellation,
 }
 
@@ -58,7 +59,12 @@ impl Plugin for Pages {
                 blake3::hash(&bytes(&member, false)).to_hex().as_str()
             );
             match self.reply {
-                Reply::Source => {}
+                Reply::MissingFirst if member == MEMBERS[0] => {
+                    return Err(ConnectError::failed_precondition(
+                        "quality_source_unavailable",
+                    ));
+                }
+                Reply::Source | Reply::MissingFirst => {}
                 Reply::Uncertain => {
                     return Err(ConnectError::failed_precondition(
                         "quality_charge_uncertain",
@@ -455,6 +461,85 @@ async fn selected_page() {
     assert_eq!(report["single_consumed"], true);
     assert_eq!(report["queue"]["ready"], 1);
     assert_eq!(report["queue"]["succeeded"], 1);
+    host.close().await;
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
+fn single_target_replacement_waits_for_a_distinct_explicit_permit_after_no_source() {
+    run_import_contract(|| {
+        for reply in [Reply::MissingFirst, Reply::Uncertain, Reply::Source] {
+            replace_spent(reply);
+        }
+    });
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn replace_spent(reply: Reply) {
+    let (plugin, mut calls) = pages(reply);
+    let (host, _) = prepare(&plugin, NOW + 900_000).await;
+    let second = selected_id(&host, MEMBERS[1]).await;
+    select_page(&host, &selected_id(&host, MEMBERS[0]).await);
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(NOW));
+    let now = clock.clone();
+    let mut host = TestHost::open_with_clock(
+        host.close().await,
+        Some(Arc::new(move || now.load(Ordering::SeqCst))),
+        None,
+    )
+    .await;
+    host.attach_plugin(plugin).await;
+    let initial = status(&host).await;
+    assert_eq!(initial["single_consumed"], true, "{initial}");
+    assert_eq!(calls.try_recv().unwrap(), MEMBERS[0]);
+    select_page(&host, &second);
+    // Advance the injected clock through runner collection and the next poll.
+    let path = host._root.path().join("quality-status.json");
+    std::fs::remove_file(&path).unwrap();
+    let updated = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            clock
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |t| {
+                    (t < NOW + 750_000).then_some(t + 75_000)
+                })
+                .ok();
+            host.management.store.schedule_changed.notify_one();
+            if let Ok(bytes) = tokio::fs::read(&path).await {
+                let r: Value = serde_json::from_slice(&bytes).unwrap();
+                if r["observed_ms"].as_i64().unwrap() > NOW {
+                    break r;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(updated["single_consumed"], true, "{updated}");
+    host.close().await;
+    if matches!(reply, Reply::MissingFirst) {
+        assert_eq!(updated["queue"]["succeeded"], 1, "{updated}");
+        assert_eq!(updated["queue"]["blocked"], 1);
+        assert_eq!(calls.try_recv().unwrap(), MEMBERS[1]);
+    } else {
+        assert_eq!(updated["queue"]["ready"], 1);
+    }
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
+fn single_target_missing_never_falls_through_to_a_ready_page() {
+    run_import_contract(missing);
+}
+#[tokio::main(flavor = "current_thread")]
+async fn missing() {
+    let (plugin, mut calls) = pages(Reply::Source);
+    let (host, _) = prepare(&plugin, NOW + 600_000).await;
+    select_page(&host, &format!("ext:quality-task:{}", "0".repeat(64)));
+    let report = status(&host).await;
+    assert_eq!(report["single_consumed"], false);
+    assert_eq!(report["queue"]["ready"], 2);
+    assert_eq!(report["queue"]["succeeded"], 0);
     host.close().await;
     assert!(calls.try_recv().is_err());
 }

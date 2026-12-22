@@ -3,7 +3,7 @@
 use super::*;
 use std::{fs::File, io::Write};
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Check {
     pub(super) request_id: String,

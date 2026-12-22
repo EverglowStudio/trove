@@ -195,9 +195,17 @@ impl Pass {
                     }
                 };
         }
-        let consumed = self.plan.single_target().await?;
+        let mut consumed = self.plan.single_target().await?;
+        if let Some(task) = &consumed
+            && self.plan.refresh_spent(store, task).await?
+        {
+            consumed = self.plan.single_target().await?;
+        }
         let may_send = consumed.is_none() && self.plan.may_send(store.now_ms());
-        if self.rescan <= store.now_ms() && (may_send || self.plan.config.mode == Mode::Preview) {
+        if self.plan.config.single_task_id.is_none()
+            && self.rescan <= store.now_ms()
+            && (may_send || self.plan.config.mode == Mode::Preview)
+        {
             self.scan(store, library).await?;
         }
         let config = &self.plan.config;
@@ -243,7 +251,8 @@ impl Pass {
             Ok(())
         })
         .await??;
-        Ok(!consumed
+        Ok(config.single_task_id.is_none()
+            && !consumed
             && (may_send || config.mode == Mode::Preview)
             && (!self.after.is_empty() || (stats.ready > 0 && wait.is_none() && may_send)))
     }

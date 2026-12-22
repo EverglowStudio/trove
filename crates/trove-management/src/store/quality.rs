@@ -28,6 +28,14 @@ pub(crate) struct Pending {
     pub metadata: serde_json::Value,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Selection<'a> {
+    /// A new explicit permit may only fetch this page, never adopt staged data.
+    Fresh(&'a str),
+    /// A spent permit may only finish publishing its previously staged bytes.
+    Staged(&'a str),
+}
+
 #[derive(Debug)]
 pub(crate) struct Claim {
     pub id: String,
@@ -411,7 +419,7 @@ impl Queue {
         tx: &DatabaseTransaction,
         now: i64,
         lease_ms: i64,
-        staged_only: Option<&str>,
+        selection: Option<Selection<'_>>,
     ) -> Result<Option<Claim>> {
         if let Some(lease) = &self.lease {
             if lease.expires_at_ms > now {
@@ -434,7 +442,7 @@ impl Queue {
                 due_key(&self.target, 0, 0),
                 due_key(&self.target, now, u64::MAX),
             ));
-        if let Some(id) = staged_only {
+        if let Some(Selection::Fresh(id) | Selection::Staged(id)) = selection {
             query = query.filter(rows::Column::Id.eq(id));
         }
         let Some(row) = query.order_by_asc(rows::Column::RemoteKey).one(tx).await? else {
@@ -446,7 +454,10 @@ impl Queue {
         {
             return Err(Error::Schema);
         }
-        if staged_only.is_some() && task.pending.is_none() {
+        if matches!(
+            (selection, task.pending.is_some()),
+            (Some(Selection::Staged(_)), false) | (Some(Selection::Fresh(_)), true)
+        ) {
             return Ok(None);
         }
         self.stats.transition(&mut task, State::Leased)?;
@@ -664,13 +675,28 @@ impl ManagementStore {
 
     /// A consumed single request may recover its lease and resume publication
     /// of the exact staged task, but cannot take a new download off the queue.
+    pub(crate) async fn quality_source_unavailable(
+        &self,
+        workspace: &str,
+        provider: &str,
+        target: &str,
+        id: &str,
+    ) -> Result<bool> {
+        let (row, task) = Task::load(&self.connection, id).await?;
+        Ok(row.workspace == workspace
+            && row.provider == provider
+            && task.target == target
+            && task.pending.is_none()
+            && matches!(task.state, State::Blocked(reason) if reason == "source_unavailable"))
+    }
+
     pub(crate) async fn quality_claim(
         &self,
         workspace: &str,
         provider: &str,
         target: &str,
         lease_ms: i64,
-        staged_only: Option<&str>,
+        selection: Option<Selection<'_>>,
     ) -> Result<Option<Claim>> {
         if lease_ms <= 0 {
             return Err(Error::Invalid("positive quality lease required"));
@@ -680,7 +706,7 @@ impl ManagementStore {
             Self::lock(&tx).await?;
             let mut queue = Queue::load(&tx, workspace, provider, target).await?;
             queue
-                .claim(&tx, std::cmp::max(self.now_ms(), 0), lease_ms, staged_only)
+                .claim(&tx, std::cmp::max(self.now_ms(), 0), lease_ms, selection)
                 .await
         }
         .await;
@@ -845,13 +871,26 @@ mod tests {
         let untouched = task_id(SPACE, TARGET, &pages[1]).unwrap();
         assert!(
             store
-                .quality_claim(SPACE, PROVIDER, TARGET, 100, Some(&untouched))
+                .quality_claim(SPACE, PROVIDER, TARGET, 100, Some(Selection::Fresh(&id)))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .quality_claim(
+                    SPACE,
+                    PROVIDER,
+                    TARGET,
+                    100,
+                    Some(Selection::Staged(&untouched))
+                )
                 .await
                 .unwrap()
                 .is_none()
         );
         let same = store
-            .quality_claim(SPACE, PROVIDER, TARGET, 100, Some(&id))
+            .quality_claim(SPACE, PROVIDER, TARGET, 100, Some(Selection::Staged(&id)))
             .await
             .unwrap()
             .unwrap();
@@ -863,7 +902,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .quality_claim(SPACE, PROVIDER, TARGET, 100, Some(&id))
+                .quality_claim(SPACE, PROVIDER, TARGET, 100, Some(Selection::Staged(&id)))
                 .await
                 .unwrap()
                 .is_none()
