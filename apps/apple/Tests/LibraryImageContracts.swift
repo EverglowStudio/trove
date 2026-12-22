@@ -83,6 +83,8 @@ private final class LibraryImageContractSurfaceViewController: UIViewController 
         }
     }
 
+    var imageReader: LibraryImageReaderView? { mountedView as? LibraryImageReaderView }
+
     private func clear() {
         mountedView?.removeFromSuperview()
         mountedView = nil
@@ -355,17 +357,31 @@ final class LibraryImageContracts: XCTestCase {
         image.requestDetail()
         try await eventually(.detailVisible) { image.detail?.prepared == true && image.detail?.image.pipeline.imageView.isHidden == false }
         let old = try XCTUnwrap(image.detail)
+        let controller = try XCTUnwrap(window?.rootViewController as? LibraryImageContractSurfaceViewController)
+        let reader = try XCTUnwrap(controller.imageReader)
+        // Exercise UIKit layout synchronously at each status change, even if
+        // Combine would otherwise coalesce the changes within one run loop.
+        func layoutReader() {
+            reader.refresh()
+            reader.layoutIfNeeded()
+        }
         let before = image.selection.snapshot()
+        layoutReader()
+        XCTAssertTrue(image.selection.snapshot().viewEpoch == before.viewEpoch, "Detail changed the viewport")
         image.zoom(2)
         let zoomed = image.selection.snapshot()
         XCTAssertGreaterThan(zoomed.viewEpoch, before.viewEpoch)
         XCTAssertTrue(old.image.pipeline.imageView.isHidden)
+        layoutReader()
+        XCTAssertTrue(image.selection.snapshot().viewEpoch == zoomed.viewEpoch, "Retiring detail changed the viewport")
         image.requestDetail()
-        try await eventually(.currentDetailVisible) {
+        try await eventually(.currentDetailVisible, expectedEpoch: zoomed.viewEpoch) {
             image.detail?.info.detailEpoch == zoomed.viewEpoch
                 && image.detail?.prepared == true && image.detail?.image.pipeline.imageView.isHidden == false
                 && !image.selection.snapshot().sourceValidationPending
         }
+        layoutReader()
+        XCTAssertTrue(image.selection.snapshot().viewEpoch == zoomed.viewEpoch, "Zoomed detail changed the viewport")
         do {
             _ = try old.output.ensureCurrent(viewEpoch: zoomed.viewEpoch)
             XCTFail("The old Detail must not become current after decode")
@@ -552,7 +568,8 @@ final class LibraryImageContracts: XCTestCase {
         self.window = window
     }
 
-    private func eventually(_ stage: LibraryImageWaitStage, file: StaticString = #filePath, line: UInt = #line,
+    private func eventually(_ stage: LibraryImageWaitStage, expectedEpoch: UInt64? = nil,
+                            file: StaticString = #filePath, line: UInt = #line,
                             _ predicate: @MainActor () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(20)
         while !predicate() {
@@ -562,11 +579,18 @@ final class LibraryImageContracts: XCTestCase {
                 let original = model?.image ?? renderer
                 let state = original?.pipeline.snapshot()
                 let roi = model?.libraryImage ?? image
+                let view = roi?.selection.snapshot()
+                let detail = roi?.detail
+                let epochChanged = expectedEpoch.map { $0 != view?.viewEpoch } ?? false
                 XCTFail("ROI wait stage=\(stage.rawValue) originalViewport=\(state?.viewport != nil) "
                     + "originalMetadata=\(state?.metadata != nil) originalError=\(state?.error != nil) "
                     + "originalDerivative=\(state?.derivative != nil) originalPixels=\(original?.pipeline.imageView.image != nil) "
-                    + "originalMounted=\(original?.pipeline.imageView.window != nil) roiViewport=\(roi?.selection.snapshot().viewport != nil) "
-                    + "roiValidating=\(roi?.selection.snapshot().sourceValidationPending == true)", file: file, line: line)
+                    + "originalMounted=\(original?.pipeline.imageView.window != nil) roiViewport=\(view?.viewport != nil) "
+                    + "roiValidating=\(view?.sourceValidationPending == true) roiEpochChanged=\(epochChanged) "
+                    + "roiLoading=\(view?.phase == .loadingDetail) roiError=\(view?.error != nil || roi?.operationError != nil) "
+                    + "detailPrepared=\(detail?.prepared == true) detailRetiring=\(detail?.retiring == true) "
+                    + "detailMounted=\(detail?.image.pipeline.imageView.window != nil) "
+                    + "detailVisible=\(detail?.image.pipeline.imageView.isHidden == false)", file: file, line: line)
                 throw NSError(domain: "LibraryImageContracts", code: 1)
             }
             try await Task.sleep(for: .milliseconds(10))

@@ -154,7 +154,7 @@ final class LibraryImagePresentation: ObservableObject {
     private var preparing: Task<Void, Error>?
     private var closing: Task<LibraryImageCloseReport, Error>?
     private var surfaces: [ObjectIdentifier: LibraryImageSurface] = [:]
-    private var requests: [UUID: Task<Void, Never>] = [:]
+    private var requests: [UInt64: Task<Void, Never>] = [:]
     private weak var stage: LibraryImageStageView?
 
     init(selection: TroveLibraryImage) {
@@ -195,11 +195,15 @@ final class LibraryImagePresentation: ObservableObject {
         let view = selection.snapshot()
         if let detail, detail.prepared, !detail.retiring,
            (try? detail.output.ensureCurrent(viewEpoch: view.viewEpoch)) != nil { return }
-        let id = makeUUIDv7()
-        requests[id] = Task { @MainActor in
-            defer { self.requests.removeValue(forKey: id) }
+        // Rust can finish the call before UIKit finishes decoding its output.
+        // Keep that epoch occupied through attachment or drain so a duplicate
+        // cannot consume the second detail slot during a view change.
+        let epoch = view.viewEpoch
+        guard requests[epoch] == nil else { return }
+        requests[epoch] = Task { @MainActor in
+            defer { self.requests.removeValue(forKey: epoch) }
             do {
-                let output = try await self.selection.detail(viewEpoch: view.viewEpoch)
+                let output = try await self.selection.detail(viewEpoch: epoch)
                 try await self.accept(output)
                 if self.operationError != nil { self.operationError = nil }
             } catch { self.reportOperation(error) }
@@ -541,12 +545,17 @@ final class LibraryImageReaderView: UIView {
         detailSizeLabel.font = .systemFont(ofSize: 12)
         detailSizeLabel.accessibilityIdentifier = "trove.library-image-detail-size"
         limitedLabel.font = .systemFont(ofSize: 12)
-        limitedLabel.text = "Resolution limited at this zoom"
         limitedLabel.accessibilityIdentifier = "trove.library-image-resolution-limited"
         errorLabel.font = .systemFont(ofSize: 12)
         errorLabel.textColor = .systemRed
         errorLabel.numberOfLines = 0
 
+        // Collapsing a status row resizes the stage. Rust would then advance
+        // the viewport epoch and retire the very detail that changed the row.
+        for label in [dimensionsLabel, previewSizeLabel, detailSizeLabel, limitedLabel] {
+            label.heightAnchor.constraint(equalToConstant: ceil(label.font.lineHeight)).isActive = true
+        }
+        errorLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: ceil(errorLabel.font.lineHeight * 2)).isActive = true
         for view in [phaseLabel, dimensionsLabel, zoomSlider, buttons, previewSizeLabel, detailSizeLabel, limitedLabel, errorLabel] {
             stack.addArrangedSubview(view)
         }
@@ -555,38 +564,23 @@ final class LibraryImageReaderView: UIView {
     func refresh() {
         let state = presentation.state
         phaseLabel.text = String(describing: state.phase)
-        if let meta = state.originalMetadata {
-            dimensionsLabel.text = "\(meta.orientedWidth) × \(meta.orientedHeight)"
-            dimensionsLabel.isHidden = false
-        } else {
-            dimensionsLabel.isHidden = true
-        }
-        if let viewport = state.viewport {
-            zoomSlider.isHidden = false
-            zoomSlider.value = Float(viewport.zoom)
-            fitButton.isEnabled = !presentation.retiring
-            detailButton.isEnabled = !presentation.retiring
-        } else {
-            zoomSlider.isHidden = true
-            fitButton.isEnabled = false
-            detailButton.isEnabled = false
-        }
-        if let preview = presentation.preview {
-            previewSizeLabel.text = "Preview · \(preview.info.outputPixels.width) × \(preview.info.outputPixels.height)"
-            previewSizeLabel.isHidden = false
-        } else {
-            previewSizeLabel.isHidden = true
+        dimensionsLabel.text = state.originalMetadata.map { "\($0.orientedWidth) × \($0.orientedHeight)" }
+        let enabled = state.viewport != nil && !presentation.retiring
+        zoomSlider.isEnabled = enabled
+        if let viewport = state.viewport { zoomSlider.value = Float(viewport.zoom) }
+        fitButton.isEnabled = enabled
+        detailButton.isEnabled = enabled
+        previewSizeLabel.text = presentation.preview.map {
+            "Preview · \($0.info.outputPixels.width) × \($0.info.outputPixels.height)"
         }
         if let detail = presentation.detail, !detail.retiring {
             detailSizeLabel.text = "Detail · \(detail.info.outputPixels.width) × \(detail.info.outputPixels.height)"
-            detailSizeLabel.isHidden = false
         } else {
-            detailSizeLabel.isHidden = true
+            detailSizeLabel.text = nil
         }
-        limitedLabel.isHidden = !presentation.resolutionLimited
+        limitedLabel.text = presentation.resolutionLimited ? "Resolution limited at this zoom" : nil
         let errs = [state.error.map { String(describing: $0) }, presentation.operationError].compactMap { $0 }
         errorLabel.text = errs.joined(separator: "\n")
-        errorLabel.isHidden = errs.isEmpty
     }
 
     @objc private func zoomChanged() { presentation.zoom(Double(zoomSlider.value)) }
