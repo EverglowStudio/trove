@@ -13,6 +13,109 @@ enum SidebarDisplayWidthMode: String, Sendable, Equatable {
     }
 }
 
+/// Keep endpoint identity in the settings affordances without giving node IDs
+/// control of the width of either the pane toolbar or the sidebar.
+struct LibraryConnectionStatus {
+    let badge: String
+    let sidebar: String
+    let details: String
+    let symbol: String
+    let tint: UIColor
+
+    @MainActor
+    init(target: TargetStatusSnapshot?, connection: ConnectionSnapshot?, viewReadOnly: Bool = false) {
+        let remote = target?.libraryIsRemote == true
+        let library = remote ? "Remote Library" : "Local Library"
+        var warnings: [String] = []
+        var icon = remote ? "externaldrive.connected.to.line.below" : "internaldrive"
+        var color = UIColor.secondaryLabel
+        var saved: String?
+
+        if let connection {
+            let pending = connection.pendingSyncCount
+            let conflict = connection.syncCommits.values.contains {
+                if case .conflict = $0.state { return true }
+                return false
+            }
+            if conflict { warnings.append("Sync Conflict") }
+            if connection.closed {
+                warnings.append("Closed")
+            } else {
+                switch connection.phase {
+                case .unauthorized: warnings.append("Unauthorized")
+                case .offline: warnings.append("Offline")
+                case .daemonUnavailable: warnings.append("Daemon Offline")
+                case .connecting: warnings.append("Connecting")
+                case .reconnecting: warnings.append("Reconnecting")
+                case .connected: break
+                }
+            }
+            if pending > 0 { warnings.append("Pending Sync (\(pending))") }
+            if connection.lastError != nil { warnings.append("Connection Error") }
+            if connection.remoteConfirmedCount > 0 {
+                saved = "Remote Confirmed"
+            } else if connection.localSavedCount > 0 {
+                saved = "Local Saved"
+            }
+
+            if conflict || connection.lastError != nil || connection.phase == .unauthorized {
+                icon = "exclamationmark.triangle.fill"
+                color = .systemRed
+            } else if !warnings.isEmpty {
+                icon = connection.closed || connection.phase == .offline || connection.phase == .daemonUnavailable
+                    ? "icloud.slash" : "arrow.triangle.2.circlepath"
+                color = .systemOrange
+            }
+        }
+        if viewReadOnly || target?.readOnlyCeiling == true {
+            if warnings.isEmpty {
+                icon = "lock.fill"
+                color = .systemOrange
+            }
+            warnings.append("Read-Only")
+        }
+
+        var parts = warnings
+        if let saved { parts.append(saved) }
+        var description = [target?.targetSummaryText ?? library]
+        if let connection {
+            let summary = connection.badgeText
+            description.append(summary)
+            for part in parts where !summary.contains(part) && !(part == "Read-Only" && target?.readOnlyCeiling == true) {
+                description.append(part)
+            }
+            if let error = connection.lastError { description.append(error.message) }
+        } else if viewReadOnly && target?.readOnlyCeiling != true {
+            description.append("Read-Only")
+        }
+        if let target {
+            if remote { parts.append(target.libraryNodeId) }
+            if let node = target.managementNodeId, !node.isEmpty, node != target.libraryNodeId {
+                parts.append("Mgmt: \(node)")
+            }
+        }
+        badge = parts.isEmpty ? (remote ? "Remote" : "Local") : parts.joined(separator: " · ")
+        sidebar = warnings.first ?? library
+        details = description.joined(separator: " • ")
+        symbol = icon
+        tint = color
+    }
+
+    @MainActor
+    func apply(to button: UIButton, compact: Bool) {
+        var config = button.configuration ?? .plain()
+        config.title = compact ? nil : sidebar
+        config.image = UIImage(systemName: symbol)
+        config.baseForegroundColor = tint
+        config.titleLineBreakMode = .byTruncatingTail
+        button.configuration = config
+        button.accessibilityLabel = "Library Connection"
+        button.accessibilityValue = details
+        button.accessibilityHint = "Opens connection settings"
+        button.toolTip = details
+    }
+}
+
 /// Pure UIKit 3-state Sidebar driven exclusively by Rust `WorkspaceSnapshot.sidebar` and `viewsCatalog`.
 /// - Top: Icon-Only compact strip (`SidebarPinState.iconOnly`, hover/focus close on split tabs)
 /// - Middle: Normal pinned views (`SidebarPinState.normal`)
@@ -464,42 +567,8 @@ final class SidebarViewController: UIViewController {
     private func updateTargetStatusButton() {
         guard isViewLoaded else { return }
         let isCompact = widthMode == .compactIcons
-        let targetText = currentTargetStatus?.targetSummaryText ?? "Local Library"
-        let syncText = currentConnection?.badgeText
-        let fullText: String
-        if let syncText, !syncText.isEmpty, syncText != "Connected" {
-            fullText = "\(targetText) • \(syncText)"
-        } else {
-            fullText = targetText
-        }
-        var config = targetStatusButton.configuration ?? UIButton.Configuration.plain()
-        config.title = isCompact ? nil : fullText
-        let tint: UIColor
-        if currentTargetStatus?.readOnlyCeiling == true {
-            config.image = UIImage(systemName: "lock.fill")
-            tint = .systemOrange
-        } else if let conn = currentConnection {
-            switch conn.phase {
-            case .connected:
-                config.image = UIImage(systemName: conn.pendingSyncCount > 0 ? "arrow.triangle.2.circlepath" : "checkmark.circle.fill")
-                tint = conn.pendingSyncCount > 0 ? .systemOrange : .systemGreen
-            case .offline, .daemonUnavailable:
-                config.image = UIImage(systemName: "icloud.slash")
-                tint = .systemOrange
-            case .connecting, .reconnecting:
-                config.image = UIImage(systemName: "arrow.triangle.2.circlepath")
-                tint = .systemYellow
-            case .unauthorized:
-                config.image = UIImage(systemName: "exclamationmark.triangle.fill")
-                tint = .systemRed
-            }
-        } else {
-            config.image = UIImage(systemName: "externaldrive.connected.to.line.below")
-            tint = .secondaryLabel
-        }
-        config.baseForegroundColor = tint
-        targetStatusButton.configuration = config
-        targetStatusButton.accessibilityValue = fullText
+        let status = LibraryConnectionStatus(target: currentTargetStatus, connection: currentConnection)
+        status.apply(to: targetStatusButton, compact: isCompact)
     }
 
     private func reloadSnapshot() {

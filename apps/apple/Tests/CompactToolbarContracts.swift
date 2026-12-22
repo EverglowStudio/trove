@@ -1,0 +1,172 @@
+import UIKit
+import XCTest
+@testable import Trove
+
+@MainActor
+final class CompactToolbarContracts: XCTestCase {
+    private let node = String(repeating: "long-local-node-", count: 8)
+
+    private func connection(_ states: [SyncCommitState], phase: ConnectionPhase = .connected,
+                            error: UiError? = nil) -> ConnectionSnapshot {
+        var commits: [String: SyncCommitRecord] = [:]
+        for (index, state) in states.enumerated() {
+            let id = String(index)
+            commits[id] = SyncCommitRecord(commitId: id, state: state, updatedAtMs: UInt64(index))
+        }
+        return ConnectionSnapshot(phase: phase, syncCommits: commits, lastError: error)
+    }
+
+    func testLocalSaveAndDistinctTargetsRemainAccessible() throws {
+        let target = TargetStatusSnapshot(libraryNodeId: node, managementNodeId: node)
+        let saved = connection([.localSaved(localVersion: [])])
+        let status = LibraryConnectionStatus(target: target, connection: saved)
+        let bar = ViewPaneToolbar()
+        bar.apply(status)
+        let badge = bar.connectionBadgeLabel
+        XCTAssertEqual(badge.text, "Local Saved")
+        XCTAssertTrue(badge.accessibilityTraits.contains(.button))
+        XCTAssertTrue(try XCTUnwrap(badge.accessibilityValue).contains(target.targetSummaryText))
+        XCTAssertTrue(try XCTUnwrap(badge.accessibilityValue).contains("Local Saved"))
+        var opened = false
+        badge.onOpen = { opened = true }
+        XCTAssertTrue(badge.accessibilityActivate())
+        XCTAssertTrue(opened)
+
+        let footer = UIButton(type: .system)
+        status.apply(to: footer, compact: false)
+        XCTAssertEqual(footer.configuration?.title, "Local Library")
+        XCTAssertEqual(footer.accessibilityValue, badge.accessibilityValue)
+        status.apply(to: footer, compact: true)
+        XCTAssertNil(footer.configuration?.title)
+        XCTAssertEqual(footer.accessibilityValue, badge.accessibilityValue)
+        XCTAssertNotNil(footer.configuration?.image)
+
+        let split = TargetStatusSnapshot(libraryNodeId: node, remoteSyncConfigured: true,
+                                         remoteSyncNodeId: "nas-main", managementNodeId: "exec-nas")
+        let confirmed = connection([.remoteConfirmed(localVersion: [], confirmedWatermark: "1")])
+        let distinct = LibraryConnectionStatus(target: split, connection: confirmed)
+        bar.apply(distinct)
+        distinct.apply(to: footer, compact: false)
+        XCTAssertTrue(try XCTUnwrap(badge.text).contains("exec-nas"))
+        XCTAssertTrue(try XCTUnwrap(badge.text).contains("Remote Confirmed"))
+        XCTAssertTrue(try XCTUnwrap(footer.accessibilityValue).contains("nas-main"))
+    }
+
+    func testSimultaneousWarningsSurviveConnectionChanges() {
+        let target = TargetStatusSnapshot(readOnlyCeiling: true)
+        let states: [SyncCommitState] = [
+            .conflict(localVersion: [], remoteVersion: nil, reason: "Changed"),
+            .pendingSync(localVersion: []), .pendingSync(localVersion: []),
+        ]
+        let offline = connection(states, phase: .offline, error: UiError(code: .unavailable, message: "Try again"))
+        let status = LibraryConnectionStatus(target: target, connection: offline)
+        for warning in ["Sync Conflict", "Offline", "Pending Sync (2)", "Read-Only", "Connection Error"] {
+            XCTAssertTrue(status.badge.contains(warning), warning)
+            XCTAssertTrue(status.details.contains(warning), warning)
+        }
+        XCTAssertTrue(status.details.contains("Try again"))
+        XCTAssertEqual(status.tint, .systemRed)
+        let denied = LibraryConnectionStatus(target: target, connection: connection([], phase: .unauthorized))
+        XCTAssertTrue(denied.badge.contains("Unauthorized"))
+        XCTAssertEqual(denied.tint, .systemRed)
+        let restricted = LibraryConnectionStatus(target: nil, connection: connection([]), viewReadOnly: true)
+        XCTAssertTrue(restricted.badge.contains("Read-Only"))
+        XCTAssertTrue(restricted.details.contains("Read-Only"))
+    }
+
+    func testLayoutActionsAndWriteCeiling() {
+        let bar = ViewPaneToolbar()
+        var selected: [ViewLayout] = []
+        bar.onSwitchLayout = { selected.append($0) }
+        for (index, layout) in [ViewLayout.list, .gallery, .column].enumerated() {
+            bar.layoutSegmented.selectedSegmentIndex = index
+            bar.layoutSegmented.sendActions(for: .valueChanged)
+            bar.apply(ViewSnapshot(sessionId: "toolbar", viewId: "test", title: "视图", layout: layout))
+            XCTAssertEqual(bar.layoutCompactButton.accessibilityValue, bar.layoutSegmented.titleForSegment(at: index))
+        }
+        XCTAssertEqual(selected, [.list, .gallery, .column])
+        for readOnly in [true, false] {
+            bar.setReadOnly(readOnly)
+            XCTAssertEqual(bar.saveAsButton.isEnabled, !readOnly)
+            XCTAssertEqual(bar.rerandomizeButton.isEnabled, !readOnly)
+        }
+    }
+
+    func testChineseTitleAndHitTargetsAcrossResizes() throws {
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 688, height: 684))
+        let bar = ViewPaneToolbar()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.topAnchor.constraint(equalTo: host.topAnchor),
+            bar.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
+        bar.apply(LibraryConnectionStatus(target: TargetStatusSnapshot(libraryNodeId: node, managementNodeId: node),
+                                          connection: connection([.localSaved(localVersion: [])])))
+
+        // 912 pt window minus the expanded sidebar, the split-pane minimum, then back to wide.
+        for width: CGFloat in [912 - SidebarDisplayWidthMode.expanded.preferredWidth, 300, 460, 1024] {
+            host.frame.size.width = width
+            bar.collapsed = width < 460
+            for mode in ["idle", "editing", "query"] {
+                let query = mode == "idle" ? "" : String(repeating: "中文查询", count: 20)
+                bar.apply(ViewSnapshot(
+                    sessionId: "toolbar", viewId: "test", title: "日用中文视图",
+                    capabilities: ViewCapabilities(canRerandomize: mode != "idle"),
+                    refreshNotice: mode == "idle" ? nil : .seedUpdated(scope: ["test"]),
+                    search: SearchUiState(isActive: mode != "idle", inputExpanded: mode == "editing", queryText: query)
+                ))
+                host.layoutIfNeeded()
+                host.layoutIfNeeded() // Apply any intrinsic height change from wrapping.
+
+                let key = "\(Int(width)) \(mode)"
+                XCTAssertGreaterThanOrEqual(bar.titleLabel.bounds.width, bar.titleLabel.intrinsicContentSize.width, key)
+                XCTAssertFalse(bar.titleLabel.isHidden, key)
+                XCTAssertEqual(bar.titleLabel.text, "日用中文视图", key)
+                XCTAssertEqual(bar.searchField.text, query, key)
+                XCTAssertEqual(bar.searchToggleButton.isHidden, mode != "idle", key)
+                XCTAssertEqual(bar.searchField.isHidden, mode != "editing", key)
+                XCTAssertEqual(bar.searchActivePillButton.isHidden, mode != "query", key)
+                XCTAssertFalse(bar.connectionBadgeLabel.isHidden, key)
+                XCTAssertNotEqual(bar.layoutSegmented.isHidden, bar.layoutCompactButton.isHidden, key)
+                if width >= 688 && mode == "idle" {
+                    XCTAssertEqual(bar.bounds.height, 36, key)
+                    XCTAssertFalse(bar.layoutSegmented.isHidden, key)
+                }
+                var controls: [UIView] = [bar.editViewButton, bar.saveAsButton, bar.inspectorToggleButton,
+                                          bar.connectionBadgeLabel]
+                if bar.layoutSegmented.isHidden {
+                    let menu = try XCTUnwrap(bar.layoutCompactButton.menu)
+                    XCTAssertEqual(menu.children.map(\.title), ["List", "Gallery", "Column"])
+                    XCTAssertTrue(bar.layoutCompactButton.showsMenuAsPrimaryAction)
+                    controls.append(bar.layoutCompactButton)
+                } else {
+                    XCTAssertEqual(bar.layoutSegmented.numberOfSegments, 3)
+                    XCTAssertGreaterThanOrEqual(bar.layoutSegmented.bounds.width, bar.layoutSegmented.intrinsicContentSize.width)
+                    controls.append(bar.layoutSegmented)
+                }
+                if mode == "idle" {
+                    controls.append(bar.searchToggleButton)
+                } else {
+                    let input: UIView = mode == "editing" ? bar.searchField : bar.searchActivePillButton
+                    XCTAssertGreaterThanOrEqual(input.bounds.width, 140, key)
+                    controls += [input, bar.searchExitButton, bar.rerandomizeButton, bar.refreshPillButton]
+                }
+
+                var frames = [bar.titleLabel.frame]
+                for control in controls {
+                    let label = "\(key) \(control.accessibilityIdentifier ?? "?")"
+                    XCTAssertTrue(bar.bounds.contains(control.frame), label)
+                    XCTAssertFalse(frames.contains { $0.intersects(control.frame) }, label)
+                    XCTAssertGreaterThanOrEqual(control.bounds.width, 32, label)
+                    XCTAssertGreaterThanOrEqual(control.bounds.height, 28, label)
+                    let center = CGPoint(x: control.frame.midX, y: control.frame.midY)
+                    XCTAssertTrue(host.hitTest(center, with: nil)?.isDescendant(of: control) == true, label)
+                    frames.append(control.frame)
+                }
+                print("CompactToolbar \(key) height=\(bar.bounds.height) frames=\(frames)")
+            }
+        }
+    }
+}

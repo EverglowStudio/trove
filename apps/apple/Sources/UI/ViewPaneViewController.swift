@@ -14,13 +14,322 @@ struct RenderedViewSection: Equatable, Sendable {
     }
 }
 
+final class ConnectionLabel: UILabel {
+    var onOpen: (() -> Void)?
+
+    override func accessibilityActivate() -> Bool {
+        guard let onOpen else { return false }
+        onOpen()
+        return true
+    }
+
+    @objc func openSettings() {
+        onOpen?()
+    }
+}
+
+final class ViewPaneToolbar: UIView {
+    var onSwitchLayout: ((ViewLayout) -> Void)?
+    var collapsed = false {
+        didSet { if collapsed != oldValue { setNeedsLayout() } }
+    }
+
+    let titleLabel = UILabel()
+    let layoutSegmented = UISegmentedControl(items: ["List", "Gallery", "Column"])
+    let layoutCompactButton = UIButton(type: .system)
+    let searchToggleButton = UIButton(type: .system)
+    let searchActivePillButton = UIButton(type: .system)
+    let searchField = UITextField()
+    let searchExitButton = UIButton(type: .system)
+    let rerandomizeButton = UIButton(type: .system)
+    let editViewButton = UIButton(type: .system)
+    let saveAsButton = UIButton(type: .system)
+    let refreshPillButton = UIButton(type: .system)
+    let connectionBadgeLabel = ConnectionLabel()
+    let inspectorToggleButton = UIButton(type: .system)
+
+    private var lastSubmittedSearchFromSnapshot = ""
+    private let statusTip = UIToolTipInteraction()
+    private let titleTip = UIToolTipInteraction()
+    private var rowCount = 1
+    private static let rowHeight: CGFloat = 36
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: CGFloat(rowCount) * Self.rowHeight)
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .secondarySystemBackground
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        setContentHuggingPriority(.required, for: .vertical)
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .label
+        titleLabel.accessibilityIdentifier = "trove.view.title"
+        titleLabel.isUserInteractionEnabled = true
+        titleLabel.addInteraction(titleTip)
+
+        layoutSegmented.selectedSegmentIndex = 0
+        layoutSegmented.addTarget(self, action: #selector(handleLayoutSegmentedChanged), for: .valueChanged)
+        layoutSegmented.apportionsSegmentWidthsByContent = true
+        layoutSegmented.accessibilityIdentifier = "trove.view.layout-switcher"
+
+        layoutCompactButton.setImage(UIImage(systemName: "square.grid.2x2"), for: .normal)
+        layoutCompactButton.accessibilityLabel = "View Layout"
+        layoutCompactButton.showsMenuAsPrimaryAction = true
+        layoutCompactButton.isHidden = true
+        layoutCompactButton.accessibilityIdentifier = "trove.view.layout-menu"
+        layoutCompactButton.menu = UIMenu(children: [
+            UIAction(title: "List", image: UIImage(systemName: "list.bullet")) { [weak self] _ in self?.onSwitchLayout?(.list) },
+            UIAction(title: "Gallery", image: UIImage(systemName: "square.grid.2x2")) { [weak self] _ in self?.onSwitchLayout?(.gallery) },
+            UIAction(title: "Column", image: UIImage(systemName: "rectangle.split.3x1")) { [weak self] _ in self?.onSwitchLayout?(.column) },
+        ])
+
+        searchToggleButton.setImage(UIImage(systemName: "magnifyingglass"), for: .normal)
+        searchToggleButton.accessibilityIdentifier = "trove.view.search-button"
+        searchToggleButton.accessibilityLabel = "Search"
+
+        searchActivePillButton.setImage(UIImage(systemName: "magnifyingglass"), for: .normal)
+        searchActivePillButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+        searchActivePillButton.titleLabel?.lineBreakMode = .byTruncatingTail
+        searchActivePillButton.layer.cornerRadius = 10
+        searchActivePillButton.backgroundColor = UIColor.tintColor.withAlphaComponent(0.14)
+        searchActivePillButton.isHidden = true
+        searchActivePillButton.accessibilityIdentifier = "trove.view.search-active-pill"
+
+        searchField.placeholder = "Search…"
+        searchField.borderStyle = .roundedRect
+        searchField.font = .systemFont(ofSize: 12)
+        searchField.returnKeyType = .search
+        searchField.clearButtonMode = .whileEditing
+        searchField.isHidden = true
+        searchField.accessibilityIdentifier = "trove.view.search-input"
+
+        searchExitButton.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+        searchExitButton.accessibilityLabel = "Exit Search"
+        searchExitButton.tintColor = .secondaryLabel
+        searchExitButton.isHidden = true
+        searchExitButton.accessibilityIdentifier = "trove.view.search-exit"
+
+        rerandomizeButton.setImage(UIImage(systemName: "shuffle"), for: .normal)
+        rerandomizeButton.isHidden = true
+        rerandomizeButton.accessibilityIdentifier = "trove.view.rerandomize"
+        rerandomizeButton.accessibilityLabel = "Re-randomize"
+
+        editViewButton.setImage(UIImage(systemName: "slider.horizontal.3"), for: .normal)
+        editViewButton.accessibilityLabel = "Edit View"
+        editViewButton.accessibilityIdentifier = "trove.view.edit-view"
+
+        saveAsButton.setImage(UIImage(systemName: "doc.badge.plus"), for: .normal)
+        saveAsButton.accessibilityLabel = "Save As"
+        saveAsButton.accessibilityIdentifier = "trove.view.save-as"
+
+        refreshPillButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .semibold)
+        refreshPillButton.layer.cornerRadius = 10
+        refreshPillButton.backgroundColor = UIColor.tintColor.withAlphaComponent(0.16)
+        refreshPillButton.isHidden = true
+        refreshPillButton.accessibilityIdentifier = "trove.view.refresh-pill"
+
+        connectionBadgeLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        connectionBadgeLabel.textColor = .secondaryLabel
+        connectionBadgeLabel.textAlignment = .center
+        connectionBadgeLabel.numberOfLines = 2
+        connectionBadgeLabel.lineBreakMode = .byTruncatingTail
+        connectionBadgeLabel.clipsToBounds = true
+        connectionBadgeLabel.text = "Local"
+        connectionBadgeLabel.isAccessibilityElement = true
+        connectionBadgeLabel.accessibilityLabel = "Library Connection"
+        connectionBadgeLabel.accessibilityTraits = .button
+        connectionBadgeLabel.accessibilityHint = "Opens connection settings"
+        connectionBadgeLabel.isUserInteractionEnabled = true
+        connectionBadgeLabel.accessibilityIdentifier = "trove.view.connection-badge"
+
+        inspectorToggleButton.setImage(UIImage(systemName: "sidebar.right"), for: .normal)
+        inspectorToggleButton.accessibilityLabel = "Toggle Inspector"
+        inspectorToggleButton.accessibilityIdentifier = "trove.view.inspector-toggle"
+
+        connectionBadgeLabel.addInteraction(statusTip)
+        connectionBadgeLabel.addGestureRecognizer(UITapGestureRecognizer(
+            target: connectionBadgeLabel, action: #selector(ConnectionLabel.openSettings)
+        ))
+        for button in [layoutCompactButton, searchToggleButton, searchExitButton, rerandomizeButton,
+                       editViewButton, saveAsButton, inspectorToggleButton] {
+            button.toolTip = button.accessibilityLabel
+        }
+        for control in [titleLabel, layoutSegmented, layoutCompactButton, searchToggleButton,
+                        searchActivePillButton, searchField, searchExitButton, rerandomizeButton,
+                        refreshPillButton, editViewButton, saveAsButton, connectionBadgeLabel, inspectorToggleButton] {
+            addSubview(control)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func handleLayoutSegmentedChanged() {
+        switch layoutSegmented.selectedSegmentIndex {
+        case 0: onSwitchLayout?(.list)
+        case 1: onSwitchLayout?(.gallery)
+        case 2: onSwitchLayout?(.column)
+        default: break
+        }
+    }
+
+    func apply(_ status: LibraryConnectionStatus) {
+        connectionBadgeLabel.text = status.badge
+        connectionBadgeLabel.accessibilityValue = status.details
+        connectionBadgeLabel.textColor = status.tint
+        statusTip.defaultToolTip = status.details
+        setNeedsLayout()
+    }
+
+    func apply(_ snapshot: ViewSnapshot) {
+        titleLabel.text = snapshot.title
+        titleTip.defaultToolTip = snapshot.title
+        editViewButton.isHidden = !snapshot.capabilities.canEditView
+        rerandomizeButton.isHidden = !snapshot.capabilities.canRerandomize
+        switch snapshot.layout {
+        case .list: layoutSegmented.selectedSegmentIndex = 0
+        case .gallery: layoutSegmented.selectedSegmentIndex = 1
+        case .column: layoutSegmented.selectedSegmentIndex = 2
+        }
+        layoutCompactButton.accessibilityValue = layoutSegmented.titleForSegment(at: layoutSegmented.selectedSegmentIndex)
+
+        // Blur and split-pane clones retain the query pill. Never replace marked IME text.
+        let search = snapshot.search
+        if search.inputExpanded {
+            expandSearchField()
+        } else {
+            searchField.isHidden = true
+            searchToggleButton.isHidden = search.isActive
+            searchActivePillButton.isHidden = !search.isActive
+            searchExitButton.isHidden = !search.isActive
+            if searchField.isFirstResponder { searchField.resignFirstResponder() }
+            if search.isActive {
+                let query = search.queryText.isEmpty ? "Search" : search.queryText
+                searchActivePillButton.setTitle(" \(query) ", for: .normal)
+            } else {
+                searchField.text = ""
+                lastSubmittedSearchFromSnapshot = ""
+            }
+        }
+        if (search.inputExpanded || search.isActive), searchField.markedTextRange == nil,
+           search.queryText != lastSubmittedSearchFromSnapshot {
+            searchField.text = search.queryText
+            lastSubmittedSearchFromSnapshot = search.queryText
+        }
+
+        // Refresh notice pill.
+        if let notice = snapshot.refreshNotice {
+            refreshPillButton.isHidden = false
+            switch notice {
+            case .newItemsAvailable: refreshPillButton.setTitle(" New items ", for: .normal)
+            case .definitionUpdated: refreshPillButton.setTitle(" View updated ", for: .normal)
+            case .seedUpdated: refreshPillButton.setTitle(" Order updated ", for: .normal)
+            case .cursorInvalidated: refreshPillButton.setTitle(" Refresh ", for: .normal)
+            }
+        } else {
+            refreshPillButton.isHidden = true
+        }
+        setNeedsLayout()
+    }
+
+    func setReadOnly(_ readOnly: Bool) {
+        for button in [saveAsButton, rerandomizeButton] {
+            button.isEnabled = !readOnly
+            button.alpha = readOnly ? 0.45 : 1.0
+        }
+    }
+
+    func expandSearchField() {
+        searchToggleButton.isHidden = true
+        searchActivePillButton.isHidden = true
+        searchField.isHidden = false
+        searchExitButton.isHidden = false
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let available = bounds.width - 16
+        guard available > 0 else { return }
+        let gap: CGFloat = 4
+        let button: CGFloat = 32
+        let titleMinimum = min(max(120, ceil(titleLabel.intrinsicContentSize.width)), available * 0.4)
+        let badgeWidth = min(available, max(44, ceil(connectionBadgeLabel.intrinsicContentSize.width) + 8))
+        let actions = [rerandomizeButton, refreshPillButton, editViewButton, saveAsButton, inspectorToggleButton]
+            .filter { !$0.isHidden }
+        let actionWidths = actions.map { $0 === refreshPillButton ? max(button, ceil($0.intrinsicContentSize.width)) : button }
+        let actionsWidth = actionWidths.reduce(0, +) + CGFloat(actions.count) * gap
+        let segmentWidth = max(156, ceil(layoutSegmented.intrinsicContentSize.width))
+        let compact = collapsed || segmentWidth + actionsWidth + gap + button > available
+        layoutSegmented.isHidden = compact
+        layoutCompactButton.isHidden = !compact
+        let layoutWidth = compact ? button : segmentWidth
+        let toolsWidth = layoutWidth + actionsWidth
+        let searching = !searchExitButton.isHidden
+        let spare = available - titleMinimum - toolsWidth - badgeWidth - button - 4 * gap
+        let fieldWidth = min(240, max(140, spare))
+        let searchWidth: CGFloat = searching ? fieldWidth + gap + button : button
+        let singleRow = titleMinimum + toolsWidth + badgeWidth + searchWidth + 3 * gap <= available
+        let separateBadge = badgeWidth + gap + titleMinimum > available
+        let separateSearch = toolsWidth + gap + searchWidth > available
+
+        // Keep the same controls (and the field's first responder) across resizes.
+        // The title takes spare space. Only whole groups wrap, never individual segments.
+        var row = 0
+        var x: CGFloat = 0
+        func place(_ control: UIView, _ width: CGFloat) {
+            let leading = effectiveUserInterfaceLayoutDirection == .rightToLeft ? available - x - width : x
+            control.frame = CGRect(x: 8 + leading, y: CGFloat(row) * Self.rowHeight + 2, width: width, height: 32)
+            x += width + gap
+        }
+        func nextRow() {
+            row += 1
+            x = 0
+        }
+        func placeSearch() {
+            if searching {
+                let width = separateSearch ? min(240, available - gap - button) : fieldWidth
+                place(searchField.isHidden ? searchActivePillButton : searchField, width)
+                place(searchExitButton, button)
+            } else {
+                place(searchToggleButton, button)
+            }
+        }
+        if singleRow {
+            place(titleLabel, available - toolsWidth - searchWidth - badgeWidth - 3 * gap)
+        } else {
+            place(titleLabel, separateBadge ? available : available - badgeWidth - gap)
+            if separateBadge { nextRow() }
+            place(connectionBadgeLabel, separateBadge ? available : badgeWidth)
+            nextRow()
+        }
+        place(compact ? layoutCompactButton : layoutSegmented, layoutWidth)
+        if !separateSearch { placeSearch() }
+        if !singleRow { x = max(x, available - actionsWidth + gap) }
+        for (action, width) in zip(actions, actionWidths) {
+            if x + width > available { nextRow() }
+            place(action, width)
+        }
+        if singleRow { place(connectionBadgeLabel, badgeWidth) }
+        if separateSearch {
+            nextRow()
+            placeSearch()
+        }
+        if rowCount != row + 1 {
+            rowCount = row + 1
+            invalidateIntrinsicContentSize()
+        }
+    }
+}
+
 /// Pure UIKit View Pane supporting Compact List, Gallery, and Column layouts, IME-safe inline `⌘F` search,
 /// sticky wide list column headers (sort / drag-resize / drag-reorder), narrow auto-collapse, bounded
 /// `TroveUiThumbnails` viewport sync, and an embedded pane-local `InspectorViewController`.
 @MainActor
 final class ViewPaneViewController: UIViewController {
     static let compactListRowHeight: CGFloat = 34.0
-    static let toolbarHeight: CGFloat = 36.0
     static let stickyHeaderHeight: CGFloat = 28.0
     static let searchDebounceNanoseconds: UInt64 = 250_000_000
 
@@ -60,8 +369,7 @@ final class ViewPaneViewController: UIViewController {
     private var sessionOpenTask: Task<Void, Never>?
     private var lastReportedWidth: Double = 0
     private var searchDebounceTask: Task<Void, Never>?
-    private var isInspectorManuallyHidden = false
-    private var lastSubmittedSearchFromSnapshot: String = ""
+    private var inspectorVisibilityOverride: Bool?
     private var lastPaginationGeneration: UInt64 = 0
     private var lastNextPageRequestKey: String?
     private var lastPrevPageRequestKey: String?
@@ -80,21 +388,7 @@ final class ViewPaneViewController: UIViewController {
     private var pendingColumnRestore: PendingColumnRestoreTarget?
     private(set) var activeViewConflictError: UiError?
 
-    // Top 36pt single-row toolbar
-    private let toolbarView = UIView()
-    private let titleLabel = UILabel()
-    private let layoutSegmented = UISegmentedControl(items: ["List", "Gallery", "Column"])
-    private let layoutCompactButton = UIButton(type: .system)
-    private let searchToggleButton = UIButton(type: .system)
-    private let searchActivePillButton = UIButton(type: .system)
-    private let searchField = UITextField()
-    private let searchExitButton = UIButton(type: .system)
-    private let rerandomizeButton = UIButton(type: .system)
-    private let editViewButton = UIButton(type: .system)
-    private let saveAsButton = UIButton(type: .system)
-    private let refreshPillButton = UIButton(type: .system)
-    private let connectionBadgeLabel = UILabel()
-    private let inspectorToggleButton = UIButton(type: .system)
+    private let toolbarView = ViewPaneToolbar()
 
     // Banners stack (collapses to 0pt when both phase banner & conflict banner are hidden)
     private let bannersStackView = UIStackView()
@@ -110,7 +404,8 @@ final class ViewPaneViewController: UIViewController {
     private let bodyContainer = UIView()
     private let contentArea = UIView()
     private let inspectorContainer = UIView()
-    private var inspectorWidthConstraint: NSLayoutConstraint!
+    private static let inspectorWidth: CGFloat = 260
+    private var inspectorSpace: NSLayoutConstraint!
 
     // 1) Compact List Mode
     private let listContainer = UIView()
@@ -291,11 +586,11 @@ final class ViewPaneViewController: UIViewController {
             launchCheckScheduled = false
             guard Self.awaitingFirstViewport, let window = viewIfLoaded?.window, window.isKeyWindow,
                   let snapshot = currentSnapshot, snapshot.phase == .ready, !snapshot.rows.isEmpty,
-                  searchToggleButton.isEnabled else { return }
-            let point = searchToggleButton.convert(
-                CGPoint(x: searchToggleButton.bounds.midX, y: searchToggleButton.bounds.midY), to: window
+                  toolbarView.searchToggleButton.isEnabled else { return }
+            let point = toolbarView.searchToggleButton.convert(
+                CGPoint(x: toolbarView.searchToggleButton.bounds.midX, y: toolbarView.searchToggleButton.bounds.midY), to: window
             )
-            guard window.hitTest(point, with: nil)?.isDescendant(of: searchToggleButton) == true else { return }
+            guard window.hitTest(point, with: nil)?.isDescendant(of: toolbarView.searchToggleButton) == true else { return }
             let visible: Bool
             switch snapshot.layout {
             case .list: visible = !listCollectionView.visibleCells.isEmpty
@@ -413,11 +708,7 @@ final class ViewPaneViewController: UIViewController {
 
     func applyDegradation(_ degradation: PaneDegradation) {
         currentDegradation = degradation
-        let collapseTools = degradation.collapsedSearchAndSecondaryTools
-        layoutSegmented.isHidden = collapseTools
-        layoutCompactButton.isHidden = !collapseTools
-        editViewButton.isHidden = collapseTools || !(currentSnapshot?.capabilities.canEditView ?? false)
-        saveAsButton.isHidden = collapseTools
+        toolbarView.collapsed = degradation.collapsedSearchAndSecondaryTools
         updateInspectorVisibility()
     }
 
@@ -426,13 +717,14 @@ final class ViewPaneViewController: UIViewController {
             guard let self else { return }
             await self.sessionOpenTask?.value
             _ = await self.host.dispatchView(sessionId: self.sessionId, .enterSearch)
-            self.expandSearchField(becomeFirstResponder: true)
+            self.toolbarView.expandSearchField()
+            self.toolbarView.searchField.becomeFirstResponder()
         }
     }
 
     func exitSearch() {
         searchDebounceTask?.cancel()
-        searchField.resignFirstResponder()
+        toolbarView.searchField.resignFirstResponder()
         dispatchViewIntent(.exitSearch)
     }
 
@@ -440,11 +732,11 @@ final class ViewPaneViewController: UIViewController {
 
     var compactListCollectionView: UICollectionView { listCollectionView }
     var galleryGridCollectionView: UICollectionView { galleryCollectionView }
-    var inlineSearchTextField: UITextField { searchField }
-    var activeSearchPillButton: UIButton { searchActivePillButton }
-    var toolbarRerandomizeButton: UIButton { rerandomizeButton }
-    var toolbarSaveAsButton: UIButton { saveAsButton }
-    var connectionStatusBadgeLabel: UILabel { connectionBadgeLabel }
+    var inlineSearchTextField: UITextField { toolbarView.searchField }
+    var activeSearchPillButton: UIButton { toolbarView.searchActivePillButton }
+    var toolbarRerandomizeButton: UIButton { toolbarView.rerandomizeButton }
+    var toolbarSaveAsButton: UIButton { toolbarView.saveAsButton }
+    var connectionStatusBadgeLabel: UILabel { toolbarView.connectionBadgeLabel }
     var stickyListHeader: StickyListHeaderView { stickyHeaderView }
     var visiblePhaseBannerText: String? { phaseBannerView.isHidden ? nil : phaseBannerLabel.text }
     var isViewConflictBannerVisible: Bool { !conflictBannerView.isHidden }
@@ -587,10 +879,10 @@ final class ViewPaneViewController: UIViewController {
     /// Direct IME-aware search change entry point (called by UITextField editingChanged & testable directly).
     func handleSearchTextEdited(immediateDebounceForTesting: Bool = false) {
         // IME guard: NEVER dispatch intermediate marked composition text.
-        if searchField.markedTextRange != nil {
+        if toolbarView.searchField.markedTextRange != nil {
             return
         }
-        let text = searchField.text ?? ""
+        let text = toolbarView.searchField.text ?? ""
         searchDebounceTask?.cancel()
         if immediateDebounceForTesting {
             dispatchedSearchTexts.append(text)
@@ -602,8 +894,8 @@ final class ViewPaneViewController: UIViewController {
         searchDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: Self.searchDebounceNanoseconds)
             guard let self, !Task.isCancelled else { return }
-            guard self.searchField.markedTextRange == nil else { return }
-            let committed = self.searchField.text ?? ""
+            guard self.toolbarView.searchField.markedTextRange == nil else { return }
+            let committed = self.toolbarView.searchField.text ?? ""
             self.dispatchedSearchTexts.append(committed)
             _ = await self.host.dispatchView(sessionId: self.sessionId, .updateSearchText(text: committed))
         }
@@ -636,134 +928,21 @@ final class ViewPaneViewController: UIViewController {
 
     private func buildToolbar() {
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
-        toolbarView.backgroundColor = .secondarySystemBackground
         toolbarView.accessibilityIdentifier = "trove.view.toolbar.\(paneId)"
         view.addSubview(toolbarView)
 
-        let stack = UIStackView()
-        stack.axis = .horizontal
-        stack.alignment = .center
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        toolbarView.addSubview(stack)
-
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.textColor = .label
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        titleLabel.accessibilityIdentifier = "trove.view.title"
-
-        layoutSegmented.selectedSegmentIndex = 0
-        layoutSegmented.apportionsSegmentWidthsByContent = true
-        layoutSegmented.accessibilityIdentifier = "trove.view.layout-switcher"
-        layoutSegmented.addTarget(self, action: #selector(handleLayoutSegmentedChanged), for: .valueChanged)
-
-        layoutCompactButton.setImage(UIImage(systemName: "square.grid.2x2"), for: .normal)
-        layoutCompactButton.showsMenuAsPrimaryAction = true
-        layoutCompactButton.isHidden = true
-        layoutCompactButton.accessibilityIdentifier = "trove.view.layout-menu"
-        layoutCompactButton.menu = UIMenu(children: [
-            UIAction(title: "List", image: UIImage(systemName: "list.bullet")) { [weak self] _ in self?.switchLayout(.list) },
-            UIAction(title: "Gallery", image: UIImage(systemName: "square.grid.2x2")) { [weak self] _ in self?.switchLayout(.gallery) },
-            UIAction(title: "Column", image: UIImage(systemName: "rectangle.split.3x1")) { [weak self] _ in self?.switchLayout(.column) },
-        ])
-
-        searchToggleButton.setImage(UIImage(systemName: "magnifyingglass"), for: .normal)
-        searchToggleButton.accessibilityIdentifier = "trove.view.search-button"
-        searchToggleButton.accessibilityLabel = "Search"
-        searchToggleButton.addTarget(self, action: #selector(handleSearchToggleTapped), for: .touchUpInside)
-
-        searchActivePillButton.setImage(UIImage(systemName: "magnifyingglass"), for: .normal)
-        searchActivePillButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
-        searchActivePillButton.layer.cornerRadius = 10
-        searchActivePillButton.backgroundColor = UIColor.tintColor.withAlphaComponent(0.14)
-        searchActivePillButton.isHidden = true
-        searchActivePillButton.accessibilityIdentifier = "trove.view.search-active-pill"
-        searchActivePillButton.addTarget(self, action: #selector(handleSearchToggleTapped), for: .touchUpInside)
-
-        searchField.placeholder = "Search…"
-        searchField.borderStyle = .roundedRect
-        searchField.font = .systemFont(ofSize: 12)
-        searchField.returnKeyType = .search
-        searchField.clearButtonMode = .whileEditing
-        searchField.isHidden = true
-        searchField.delegate = self
-        searchField.accessibilityIdentifier = "trove.view.search-input"
-        searchField.addTarget(self, action: #selector(handleSearchEditingChanged), for: .editingChanged)
-        searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
-        searchField.widthAnchor.constraint(lessThanOrEqualToConstant: 240).isActive = true
-
-        searchExitButton.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
-        searchExitButton.tintColor = .secondaryLabel
-        searchExitButton.isHidden = true
-        searchExitButton.accessibilityIdentifier = "trove.view.search-exit"
-        searchExitButton.addTarget(self, action: #selector(handleSearchExitTapped), for: .touchUpInside)
-
-        rerandomizeButton.setImage(UIImage(systemName: "shuffle"), for: .normal)
-        rerandomizeButton.isHidden = true
-        rerandomizeButton.accessibilityIdentifier = "trove.view.rerandomize"
-        rerandomizeButton.accessibilityLabel = "Re-randomize"
-        rerandomizeButton.addTarget(self, action: #selector(handleRerandomizeTapped), for: .touchUpInside)
-
-        editViewButton.setTitle("Edit", for: .normal)
-        editViewButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
-        editViewButton.accessibilityIdentifier = "trove.view.edit-view"
-        editViewButton.addTarget(self, action: #selector(handleEditViewTapped), for: .touchUpInside)
-
-        saveAsButton.setTitle("Save As", for: .normal)
-        saveAsButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
-        saveAsButton.accessibilityIdentifier = "trove.view.save-as"
-        saveAsButton.addTarget(self, action: #selector(handleSaveAsTapped), for: .touchUpInside)
-
-        refreshPillButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .semibold)
-        refreshPillButton.layer.cornerRadius = 10
-        refreshPillButton.backgroundColor = UIColor.tintColor.withAlphaComponent(0.16)
-        refreshPillButton.isHidden = true
-        refreshPillButton.accessibilityIdentifier = "trove.view.refresh-pill"
-        refreshPillButton.addTarget(self, action: #selector(handleRefreshPillTapped), for: .touchUpInside)
-
-        connectionBadgeLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        connectionBadgeLabel.textColor = .secondaryLabel
-        connectionBadgeLabel.textAlignment = .center
-        connectionBadgeLabel.layer.cornerRadius = 6
-        connectionBadgeLabel.clipsToBounds = true
-        connectionBadgeLabel.text = " Local Library "
-        connectionBadgeLabel.isUserInteractionEnabled = true
-        connectionBadgeLabel.accessibilityIdentifier = "trove.view.connection-badge"
-        let badgeTap = UITapGestureRecognizer(target: self, action: #selector(handleConnectionBadgeTapped))
-        connectionBadgeLabel.addGestureRecognizer(badgeTap)
-
-        inspectorToggleButton.setImage(UIImage(systemName: "sidebar.right"), for: .normal)
-        inspectorToggleButton.accessibilityIdentifier = "trove.view.inspector-toggle"
-        inspectorToggleButton.addTarget(self, action: #selector(handleInspectorToggleTapped), for: .touchUpInside)
-
-        let spacer = UIView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        for v in [
-            titleLabel,
-            layoutSegmented,
-            layoutCompactButton,
-            spacer,
-            searchToggleButton,
-            searchActivePillButton,
-            searchField,
-            searchExitButton,
-            rerandomizeButton,
-            refreshPillButton,
-            editViewButton,
-            saveAsButton,
-            connectionBadgeLabel,
-            inspectorToggleButton,
-        ] {
-            stack.addArrangedSubview(v)
-        }
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: toolbarView.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(equalTo: toolbarView.trailingAnchor, constant: -8),
-            stack.topAnchor.constraint(equalTo: toolbarView.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: toolbarView.bottomAnchor),
-        ])
+        toolbarView.onSwitchLayout = { [weak self] layout in self?.switchLayout(layout) }
+        toolbarView.connectionBadgeLabel.onOpen = { [weak self] in self?.host.onOpenTargetConfiguration?() }
+        toolbarView.searchToggleButton.addTarget(self, action: #selector(handleSearchToggleTapped), for: .touchUpInside)
+        toolbarView.searchActivePillButton.addTarget(self, action: #selector(handleSearchToggleTapped), for: .touchUpInside)
+        toolbarView.searchField.delegate = self
+        toolbarView.searchField.addTarget(self, action: #selector(handleSearchEditingChanged), for: .editingChanged)
+        toolbarView.searchExitButton.addTarget(self, action: #selector(handleSearchExitTapped), for: .touchUpInside)
+        toolbarView.rerandomizeButton.addTarget(self, action: #selector(handleRerandomizeTapped), for: .touchUpInside)
+        toolbarView.editViewButton.addTarget(self, action: #selector(handleEditViewTapped), for: .touchUpInside)
+        toolbarView.saveAsButton.addTarget(self, action: #selector(handleSaveAsTapped), for: .touchUpInside)
+        toolbarView.refreshPillButton.addTarget(self, action: #selector(handleRefreshPillTapped), for: .touchUpInside)
+        toolbarView.inspectorToggleButton.addTarget(self, action: #selector(handleInspectorToggleTapped), for: .touchUpInside)
     }
 
     private func buildPhaseBanner() {
@@ -906,17 +1085,17 @@ final class ViewPaneViewController: UIViewController {
             }
         }
 
-        inspectorWidthConstraint = inspectorContainer.widthAnchor.constraint(equalToConstant: 264)
+        inspectorSpace = contentArea.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor)
         NSLayoutConstraint.activate([
             contentArea.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
             contentArea.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor),
             contentArea.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor),
 
             inspectorContainer.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
-            inspectorContainer.leadingAnchor.constraint(equalTo: contentArea.trailingAnchor),
+            inspectorContainer.widthAnchor.constraint(equalToConstant: Self.inspectorWidth),
             inspectorContainer.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor),
             inspectorContainer.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor),
-            inspectorWidthConstraint,
+            inspectorSpace,
 
             inspectorController.view.topAnchor.constraint(equalTo: inspectorContainer.topAnchor),
             inspectorController.view.leadingAnchor.constraint(equalTo: inspectorContainer.leadingAnchor),
@@ -1169,7 +1348,6 @@ final class ViewPaneViewController: UIViewController {
             toolbarView.topAnchor.constraint(equalTo: view.topAnchor),
             toolbarView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             toolbarView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            toolbarView.heightAnchor.constraint(equalToConstant: Self.toolbarHeight),
 
             bannersStackView.topAnchor.constraint(equalTo: toolbarView.bottomAnchor),
             bannersStackView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -1269,58 +1447,13 @@ final class ViewPaneViewController: UIViewController {
         currentSnapshot = snapshot
         renderedSections = Self.buildRenderedSections(from: snapshot)
 
-        titleLabel.text = snapshot.title
-
-        switch snapshot.layout {
-        case .list: layoutSegmented.selectedSegmentIndex = 0
-        case .gallery: layoutSegmented.selectedSegmentIndex = 1
-        case .column: layoutSegmented.selectedSegmentIndex = 2
+        if previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling {
+            refreshConnectionAndTargetBadge()
         }
-
-        rerandomizeButton.isHidden = !snapshot.capabilities.canRerandomize
         configureRerandomizeControl(for: snapshot)
-        editViewButton.isHidden = currentDegradation.collapsedSearchAndSecondaryTools || !snapshot.capabilities.canEditView
         updateWriteCeilingButtons()
-
         wasSearchActive = snapshot.search.isActive
-
-        // 3A-P1-11 & B01/B08: Drive search field expansion strictly from `snapshot.search.inputExpanded`
-        // so blur or split-pane clone collapses the text field to icon + query badge WITHOUT clearing query state!
-        if snapshot.search.inputExpanded {
-            expandSearchField(becomeFirstResponder: false)
-            if searchField.markedTextRange == nil && snapshot.search.queryText != lastSubmittedSearchFromSnapshot {
-                searchField.text = snapshot.search.queryText
-                lastSubmittedSearchFromSnapshot = snapshot.search.queryText
-            }
-        } else if snapshot.search.isActive {
-            collapseSearchField(clearText: false)
-            searchToggleButton.isHidden = true
-            searchActivePillButton.isHidden = false
-            searchExitButton.isHidden = false
-            let q = snapshot.search.queryText.isEmpty ? "Search" : snapshot.search.queryText
-            searchActivePillButton.setTitle(" \(q) ", for: .normal)
-            if searchField.markedTextRange == nil && snapshot.search.queryText != lastSubmittedSearchFromSnapshot {
-                searchField.text = snapshot.search.queryText
-                lastSubmittedSearchFromSnapshot = snapshot.search.queryText
-            }
-        } else {
-            collapseSearchField(clearText: true)
-            searchActivePillButton.isHidden = true
-            lastSubmittedSearchFromSnapshot = ""
-        }
-
-        // Refresh notice pill.
-        if let notice = snapshot.refreshNotice {
-            refreshPillButton.isHidden = false
-            switch notice {
-            case .newItemsAvailable: refreshPillButton.setTitle(" New items ", for: .normal)
-            case .definitionUpdated: refreshPillButton.setTitle(" View updated ", for: .normal)
-            case .seedUpdated: refreshPillButton.setTitle(" Order updated ", for: .normal)
-            case .cursorInvalidated: refreshPillButton.setTitle(" Refresh ", for: .normal)
-            }
-        } else {
-            refreshPillButton.isHidden = true
-        }
+        toolbarView.apply(snapshot)
 
         // Propagate D06 batch-member highlights for the selected row to the pane-local Inspector.
         if let selId = snapshot.selection,
@@ -1455,11 +1588,11 @@ final class ViewPaneViewController: UIViewController {
                     }
                 }
             }
-            rerandomizeButton.menu = UIMenu(title: "Re-randomize Layer", children: actions)
-            rerandomizeButton.showsMenuAsPrimaryAction = true
+            toolbarView.rerandomizeButton.menu = UIMenu(title: "Re-randomize Layer", children: actions)
+            toolbarView.rerandomizeButton.showsMenuAsPrimaryAction = true
         } else {
-            rerandomizeButton.menu = nil
-            rerandomizeButton.showsMenuAsPrimaryAction = false
+            toolbarView.rerandomizeButton.menu = nil
+            toolbarView.rerandomizeButton.showsMenuAsPrimaryAction = false
         }
     }
 
@@ -1770,10 +1903,7 @@ final class ViewPaneViewController: UIViewController {
 
     private func updateWriteCeilingButtons() {
         let isReadOnly = (currentSnapshot?.readOnlyCeiling ?? false) || (currentTargetStatus?.readOnlyCeiling ?? false)
-        saveAsButton.isEnabled = !isReadOnly
-        saveAsButton.alpha = isReadOnly ? 0.45 : 1.0
-        rerandomizeButton.isEnabled = !isReadOnly
-        rerandomizeButton.alpha = isReadOnly ? 0.45 : 1.0
+        toolbarView.setReadOnly(isReadOnly)
     }
 
     private func renderPhaseBanner(_ snapshot: ViewSnapshot) {
@@ -2070,53 +2200,20 @@ final class ViewPaneViewController: UIViewController {
     }
 
     private func refreshConnectionAndTargetBadge() {
-        let targetText = currentTargetStatus?.targetSummaryText
-        let syncText = currentConnection?.badgeText ?? "Connected"
-        let displayText: String
-        if let targetText, !targetText.isEmpty {
-            displayText = (syncText == "Connected" && (currentConnection?.pendingSyncCount ?? 0) == 0)
-                ? " \(targetText) "
-                : " \(targetText) • \(syncText) "
-        } else {
-            displayText = " \(syncText) "
-        }
-        connectionBadgeLabel.text = displayText
-
-        if currentTargetStatus?.readOnlyCeiling == true {
-            connectionBadgeLabel.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.18)
-            connectionBadgeLabel.textColor = .systemOrange
-            return
-        }
-        guard let snapshot = currentConnection else {
-            connectionBadgeLabel.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.14)
-            connectionBadgeLabel.textColor = .systemGreen
-            return
-        }
-        switch snapshot.phase {
-        case .unauthorized:
-            connectionBadgeLabel.backgroundColor = UIColor.systemRed.withAlphaComponent(0.16)
-            connectionBadgeLabel.textColor = .systemRed
-        case .offline, .daemonUnavailable:
-            connectionBadgeLabel.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.16)
-            connectionBadgeLabel.textColor = .systemOrange
-        case .connecting, .reconnecting:
-            connectionBadgeLabel.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.18)
-            connectionBadgeLabel.textColor = .systemOrange
-        case .connected:
-            if snapshot.pendingSyncCount > 0 {
-                connectionBadgeLabel.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.16)
-                connectionBadgeLabel.textColor = .systemOrange
-            } else {
-                connectionBadgeLabel.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.14)
-                connectionBadgeLabel.textColor = .systemGreen
-            }
-        }
+        toolbarView.apply(LibraryConnectionStatus(
+            target: currentTargetStatus, connection: currentConnection,
+            viewReadOnly: currentSnapshot?.readOnlyCeiling == true
+        ))
     }
 
     private func updateInspectorVisibility() {
-        let shouldShow = !isInspectorManuallyHidden && view.bounds.width >= 660 && !currentDegradation.collapsedSearchAndSecondaryTools
-        inspectorContainer.isHidden = !shouldShow
-        inspectorWidthConstraint.constant = shouldShow ? 260 : 0
+        guard let inspectorSpace else { return }
+        let fitsBesideContent = view.bounds.width >= 660 && !currentDegradation.collapsedSearchAndSecondaryTools
+        let show = inspectorVisibilityOverride ?? fitsBesideContent
+        inspectorContainer.isHidden = !show
+        // A manually opened inspector overlays a narrow pane without shrinking its list to zero.
+        inspectorSpace.constant = show && fitsBesideContent ? -Self.inspectorWidth : 0
+        toolbarView.inspectorToggleButton.accessibilityValue = show ? "Shown" : "Hidden"
     }
 
     // MARK: - Thumbnail Viewport Sync (Gallery)
@@ -2236,28 +2333,6 @@ final class ViewPaneViewController: UIViewController {
         }
     }
 
-    private func expandSearchField(becomeFirstResponder: Bool) {
-        searchToggleButton.isHidden = true
-        searchActivePillButton.isHidden = true
-        searchField.isHidden = false
-        searchExitButton.isHidden = false
-        if becomeFirstResponder {
-            searchField.becomeFirstResponder()
-        }
-    }
-
-    private func collapseSearchField(clearText: Bool = true) {
-        searchField.isHidden = true
-        searchExitButton.isHidden = true
-        searchToggleButton.isHidden = false
-        if searchField.isFirstResponder {
-            searchField.resignFirstResponder()
-        }
-        if clearText {
-            searchField.text = ""
-        }
-    }
-
     private func switchLayout(_ layout: ViewLayout) {
         Task { @MainActor in
             _ = await host.dispatchView(sessionId: sessionId, .setLayout(layout: layout))
@@ -2265,15 +2340,6 @@ final class ViewPaneViewController: UIViewController {
     }
 
     // MARK: - Target-Action Handlers
-
-    @objc private func handleLayoutSegmentedChanged() {
-        switch layoutSegmented.selectedSegmentIndex {
-        case 0: switchLayout(.list)
-        case 1: switchLayout(.gallery)
-        case 2: switchLayout(.column)
-        default: break
-        }
-    }
 
     @objc private func handleSearchToggleTapped() {
         focusSearchBar()
@@ -2313,10 +2379,6 @@ final class ViewPaneViewController: UIViewController {
         }
     }
 
-    @objc private func handleConnectionBadgeTapped() {
-        host.onOpenTargetConfiguration?()
-    }
-
     @objc private func handleRefreshPillTapped() {
         Task { @MainActor in
             _ = await host.dispatchView(sessionId: sessionId, .applyRefresh)
@@ -2324,7 +2386,7 @@ final class ViewPaneViewController: UIViewController {
     }
 
     @objc private func handleInspectorToggleTapped() {
-        isInspectorManuallyHidden.toggle()
+        inspectorVisibilityOverride = inspectorContainer.isHidden
         updateInspectorVisibility()
     }
 
