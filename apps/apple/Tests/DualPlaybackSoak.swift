@@ -29,9 +29,9 @@ final class DualPlaybackSoak: XCTestCase {
         guard condition else { throw UiError(code: .failedPrecondition, message: reason) }
     }
 
-    private func waitFor(_ reason: String, until ready: () -> Bool) async throws {
+    private func waitFor(_ reason: String, until ready: @MainActor () async throws -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(15)
-        while !ready() {
+        while !(try await ready()) {
             try require(ContinuousClock.now < deadline, reason)
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -45,7 +45,10 @@ final class DualPlaybackSoak: XCTestCase {
         try record("plan", [
             "mode": mode, "seconds": seconds, "pid": ProcessInfo.processInfo.processIdentifier,
             "external": ["continuous_import"],
-            "uncovered": ["lost_receipts", "reconnect", "duplicate_side_effects", "separate_scenes",
+            "window": "same_scene_sidebar_uiwindow",
+            "receipt": "discard_save_as_result_and_replay_original_id_in_private_local_library",
+            "uncovered": ["transport_loss", "reconnect", "daemon_write_recovery", "automatic_ledger_recovery",
+                          "separate_scenes",
                           "compositor_pixels", "physical_audio", "global_observer_and_decoder_counts"]
                 + (mode == "smoke" ? ["30m", "200_switches", "rss_growth"] : [])
         ])
@@ -246,6 +249,7 @@ final class DualPlaybackSoak: XCTestCase {
         var tail: [UInt64] = []
         var switches = 0
         var cycles = 0
+        var receiptChecks = 0
         var owner = 1
         try record("start", ["positions_us": initial.map { $0.observedPositionUs ?? 0 },
                              "reports": initial.map { $0.presentedReports }])
@@ -311,8 +315,10 @@ final class DualPlaybackSoak: XCTestCase {
             if elapsed >= 300 && elapsed < 600 { baseline.append(resident) }
             if elapsed >= 1500 && elapsed < 1800 { tail.append(resident) }
             if tick < seconds && tick.isMultiple(of: full ? 60 : 4) {
-                try await cycleTabAndWindow(host, scene, tick)
+                let checkReceipt = cycles == 0
+                try await cycleTabAndWindow(host, scene, tick, checkReceipt: checkReceipt)
                 cycles += 1
+                if checkReceipt { receiptChecks += 1 }
             }
         }
 
@@ -320,9 +326,11 @@ final class DualPlaybackSoak: XCTestCase {
         let advances = previous.indices.map { i in
             (previous[i].observedPositionUs ?? 0) - (initial[i].observedPositionUs ?? 0)
         }
-        try record("end", ["seconds": elapsed, "advances_us": advances, "switches": switches, "cycles": cycles])
-        try require(elapsed >= Double(seconds) && switches >= (full ? 200 : 6) && cycles >= 2,
-                    "Insufficient playback, switches or lifecycle cycles")
+        try record("end", ["seconds": elapsed, "advances_us": advances, "switches": switches,
+                           "cycles": cycles, "window_cycles": cycles, "receipt_checks": receiptChecks])
+        try require(elapsed >= Double(seconds) && switches >= (full ? 200 : 6)
+                    && cycles == (full ? 29 : 2) && receiptChecks == 1,
+                    "Insufficient playback, switches, lifecycle cycles or receipt checks")
         if full {
             try require(baseline.count == 150 && tail.count == 150, "Incomplete RSS windows")
             let first = median(baseline)
@@ -334,29 +342,124 @@ final class DualPlaybackSoak: XCTestCase {
         }
     }
 
-    private func cycleTabAndWindow(_ host: UiHostController, _ scene: UIWindowScene, _ tick: Int) async throws {
+    private func cycleTabAndWindow(_ host: UiHostController, _ scene: UIWindowScene, _ tick: Int,
+                                   checkReceipt: Bool) async throws {
+        weak var window: UIWindow?
+        weak var sidebar: SidebarViewController?
+        do {
+            let auxiliary = UIWindow(windowScene: scene)
+            let controller = SidebarViewController(host: host)
+            window = auxiliary
+            sidebar = controller
+            auxiliary.rootViewController = controller
+            auxiliary.frame = CGRect(x: 0, y: 0, width: 300, height: 540)
+            auxiliary.isHidden = false
+            defer {
+                auxiliary.isHidden = true
+                auxiliary.rootViewController = nil
+                auxiliary.windowScene = nil
+            }
+            controller.view.layoutIfNeeded()
+            try require(!auxiliary.isHidden && scene.windows.contains { $0 === auxiliary }
+                        && controller.view.window === auxiliary && !controller.view.bounds.isEmpty,
+                        "Auxiliary window did not attach at \(tick)s")
+            try record("window_open", ["tick": tick])
+            try await cycleTab(host, tick, checkReceipt: checkReceipt)
+        }
+        try await waitFor("Auxiliary window or sidebar retained at \(tick)s") { window == nil && sidebar == nil }
+        try record("window_released", ["tick": tick])
+    }
+
+    private func cycleTab(_ host: UiHostController, _ tick: Int, checkReceipt: Bool) async throws {
         // Catalyst uses one scene. Exercise a second UIKit window and an unselected
         // Rust tab without pausing playback by navigating away from the split.
-        let auxiliary = UIWindow(windowScene: scene)
-        auxiliary.rootViewController = SidebarViewController(host: host)
-        auxiliary.frame = CGRect(x: 0, y: 0, width: 300, height: 540)
-        auxiliary.isHidden = false
-        defer {
-            auxiliary.isHidden = true
-            auxiliary.rootViewController = nil
-        }
         let id = "aux-\(tick)"
         let opened = await host.dispatchWorkspace(.addViewTab(
             tabId: id, viewId: "recent_imports", title: "Recent", layout: .list, select: false
         ))
-        auxiliary.rootViewController?.view.layoutIfNeeded()
-        try require(opened?.tabs[id] != nil && auxiliary.rootViewController?.view.window === auxiliary,
-                    "Missing auxiliary tab or window")
+        try require(opened?.tabs[id] != nil && opened?.activeTabId == tab, "Missing auxiliary or playback tab")
         let sessionID = try XCTUnwrap(opened?.tabs[id]?.root.collectPanes().first?.viewState?.sessionId)
         try await waitFor("Auxiliary view did not open") { host.viewSnapshot(for: sessionID) != nil }
+        if checkReceipt { try await checkLostReceipt() }
         let closed = await host.dispatchWorkspace(.closeTab(tabId: id))
         try require(closed?.tabs[id] == nil && closed?.activeTabId == tab, "Auxiliary tab did not close")
         try await waitFor("Auxiliary view did not drain") { host.viewSnapshot(for: sessionID) == nil }
+    }
+
+    // The import daemon is read-only. Run the write in a separate disposable Rust
+    // library while the two players, auxiliary window and background tab are live.
+    private func checkLostReceipt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("receipt-\(UUID().uuidString)")
+        let library = try await TroveLibrary.initializeLocal(root: root.path, workspaceId: "default")
+        var failure: Error?
+        do {
+            let app = try TroveUiApp.fromLibrary(library: library, nodeId: "apple-receipt", commandStorePath: nil)
+            do {
+                try await replaySaveAs(app)
+            } catch {
+                failure = error
+            }
+            let report = try await app.close()
+            try require(report.clean && report.errors.isEmpty, "Receipt app did not drain")
+        } catch {
+            failure = error
+        }
+        let report = try await library.close()
+        try require(report.firstError == nil && report.cleanupErrors.isEmpty, "Receipt library did not drain")
+        try FileManager.default.removeItem(at: root)
+        if let failure { throw failure }
+    }
+
+    private func replaySaveAs(_ app: TroveUiApp) async throws {
+        let name = "E04-\(UUIDv7.generate())"
+        func copies() async throws -> [ViewRecord] {
+            let json = try await app.listViewsJson()
+            return try UiJson.decode(ViewListEnvelope.self, from: json).persisted.filter { $0.spec.name == name }
+        }
+        let editor = try await app.openViewEditor(existingViewId: nil, canPublishMounts: false)
+        let accepted = try await editor.dispatchJson(intentJson: UiJson.encode(ViewEditorIntent.saveAs(newName: name)))
+        let pending = try XCTUnwrap(UiJson.decode(ViewEditorSnapshot.self, from: accepted.json).pendingSaveAs)
+        try require(!pending.commandId.isEmpty && pending.newName == name, "Missing accepted Save-As identity")
+        // Keep only the submitted identity. Never consume the first SavedAs fact.
+        // Independently observe persistence before retrying, so a failed first write cannot pass.
+        try await waitFor("Save-As was not committed before retry") { !(try await copies()).isEmpty }
+        let first = try await copies()
+        try require(first.count == 1 && !first[0].itemId.isEmpty, "Expected one committed view before retry")
+        let closed = try await editor.close()
+        try require(closed.clean, "First editor did not drain")
+        try record("receipt_discarded", ["command_id": pending.commandId, "view_id": first[0].itemId])
+
+        // The Swift intent normally lets Rust assign an ID. The Rust wire intent
+        // also accepts the original command_id for idempotent replay after reopen.
+        let reopened = try await app.openViewEditor(existingViewId: nil, canPublishMounts: false)
+        let facts = reopened.facts()
+        let replay = try UiJson.encode(["kind": "save_as", "new_name": name, "command_id": pending.commandId])
+        let retry = try await reopened.dispatchJson(intentJson: replay)
+        let snapshot = try UiJson.decode(ViewEditorSnapshot.self, from: retry.json)
+        try require(snapshot.pendingSaveAs?.commandId == pending.commandId
+                    && snapshot.pendingSaveAs?.spec == pending.spec, "Retry changed the accepted command")
+        try await waitFor("Save-As replay did not settle") {
+            let state = try UiJson.decode(ViewEditorSnapshot.self, from: reopened.snapshot().json)
+            if case let .error(error) = state.phase { throw error }
+            return state.phase == .saved && state.pendingSaveAs == nil
+        }
+        let drained = try await reopened.close()
+        try require(drained.clean, "Reopened editor did not drain")
+        // The Rust fact stream drains buffered events on close.
+        var replies = 0
+        for try await fact in facts {
+            let event = try UiJson.decode(ViewEditorFactEvent.self, from: fact.json)
+            if case let .savedAsNewView(itemId, record, _) = event {
+                try require(itemId == first[0].itemId && record.itemId == itemId,
+                            "Retry returned a different view")
+                replies += 1
+            }
+        }
+        try require(replies == 1, "Expected exactly one Save-As result on replay")
+        let final = try await copies()
+        try require(final == first, "Replay changed or duplicated the saved view")
+        try record("receipt_reconciled", ["command_id": pending.commandId, "view_id": final[0].itemId,
+                                          "copies": final.count, "retry_results": replies])
     }
 
     private func median(_ samples: [UInt64]) -> Double {
