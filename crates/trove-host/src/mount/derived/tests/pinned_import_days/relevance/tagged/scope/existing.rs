@@ -43,7 +43,13 @@ async fn check_existing(edit: Edit) {
     project_page(&f, &second, JULY_02 + DAY_MS, "second.jpg", 2, "Album").await;
     let (work, artifact, binding) = f.representation(&first.0).await;
     let mut changes = resync(&work, &artifact, &binding, &f.tag);
-    refresh_dates(&f, &artifact, &mut changes).await;
+    prepare_facts(
+        &f,
+        &artifact,
+        &mut changes,
+        matches!(edit, Edit::Updated | Edit::Mixed),
+    )
+    .await;
     let tags = prepare_tags(&f, &work, &edit, &mut changes).await;
     match edit {
         Edit::Updated | Edit::Mixed => {
@@ -58,14 +64,16 @@ async fn check_existing(edit: Edit) {
                     }),
             );
         }
-        _ => changes.push(ItemMutation::SetTitle {
-            item: ItemRef::Id(if matches!(edit, Edit::WorkTitle) {
-                work.clone()
-            } else {
-                artifact.clone()
-            }),
-            title: "Revised member".into(),
-        }),
+        _ => {
+            changes.push(ItemMutation::SetTitle {
+                item: ItemRef::Id(if matches!(edit, Edit::WorkTitle) {
+                    work.clone()
+                } else {
+                    artifact.clone()
+                }),
+                title: "Revised member".into(),
+            });
+        }
     }
     let catalog = &f.catalog;
     let mount = &f.config.mount_id;
@@ -169,7 +177,23 @@ fn assert_shape(
             .extend([CATALOG_TYPE, ARTIFACT_TYPE].map(String::from));
     }
     assert_eq!(summary, &expected);
-    assert_eq!(summary.property_paths.len(), 21 + usize::from(updated));
+    assert_eq!(summary.property_paths.len(), 22);
+    for (key, depth, count) in [
+        (DATE_FACTS, 2, 4),
+        (DATE_FACTS, 3, 4),
+        (DATE_FACTS, 4, 5),
+        (PRESENTATION_FACTS, 2, if updated { 3 } else { 4 }),
+    ] {
+        assert_eq!(
+            summary
+                .property_paths
+                .iter()
+                .filter(|path| path.len() == depth && path[0] == key)
+                .count(),
+            count,
+            "{key} at depth {depth}"
+        );
+    }
 }
 
 async fn prepare_tags(
@@ -229,4 +253,59 @@ async fn prepare_tags(
             .unwrap();
     }
     tags
+}
+
+// Keep indexed import times unchanged. Each of four dates changes one field,
+// with two raw timestamp pairs and one source pointer below those fields.
+async fn prepare_facts(
+    f: &DateFixture,
+    artifact: &str,
+    changes: &mut [ItemMutation],
+    updated: bool,
+) {
+    let item = f.library.get(artifact.into()).await.unwrap();
+    let mut dates = item.properties[DATE_FACTS].clone();
+    for name in ["site_observed", "published"] {
+        dates[name] = dates["first_import"].clone();
+        dates[name]["field"] = name.into();
+    }
+    f.library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(artifact.into()),
+                key: DATE_FACTS.into(),
+                value: Some(dates.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+
+    for field in ["first_import", "latest_import"] {
+        dates[field]["raw"] = serde_json::json!({
+            "kind": "epoch_nanoseconds", "value": JULY_02 * 1_000_000
+        });
+    }
+    dates["site_observed"]["source_record"]["field"] = "/publication/observed_ms".into();
+    dates["published"]["import_event_id"] = "refresh".into();
+    for change in changes {
+        if let ItemMutation::SetProperty {
+            key,
+            value: Some(facts),
+            ..
+        } = change
+        {
+            match key.as_str() {
+                DATE_FACTS => *facts = dates.clone(),
+                PRESENTATION_FACTS => {
+                    facts["raw_role"] = "primary".into();
+                    if !updated {
+                        facts["raw_kind"] = "image".into();
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
 }
