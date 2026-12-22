@@ -1567,6 +1567,27 @@ fn first_pane_id(node: &PaneNode) -> PaneId {
 }
 
 #[test]
+fn workspace_late_pane_focus_cannot_override_tab_selection() {
+    let mut store = Store::new(WorkspaceSession::new("ws-focus"));
+    let initial = store.state().view();
+    let recent = first_pane_id(&initial.tabs[TAB_RECENT_IMPORTS].root);
+    let rated = first_pane_id(&initial.tabs[TAB_RATED].root);
+    assert_eq!(initial.focused_pane_id.as_ref(), Some(&recent));
+
+    let selected = store.send(WorkspaceIntent::SelectTab {
+        tab_id: TAB_RATED.into(),
+    });
+    assert_eq!(selected.view.focused_pane_id.as_ref(), Some(&rated));
+
+    let delayed = store.send(WorkspaceIntent::FocusPane {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent,
+    });
+    assert_eq!(delayed.view.active_tab_id, TAB_RATED);
+    assert_eq!(delayed.view.focused_pane_id.as_ref(), Some(&rated));
+}
+
+#[test]
 fn workspace_dual_playback_audio_ownership_ordering() {
     let mut store = Store::new(WorkspaceSession::new("ws-audio"));
 
@@ -1641,8 +1662,9 @@ fn workspace_dual_playback_audio_ownership_ordering() {
     // Clicking list pane MUST NOT change active_audio_pane_id!
     let focus_list = store.send(WorkspaceIntent::FocusPane {
         tab_id: split_tab_id.clone(),
-        pane_id: view_pane_id,
+        pane_id: view_pane_id.clone(),
     });
+    assert_eq!(focus_list.view.focused_pane_id, Some(view_pane_id));
     assert_eq!(
         focus_list.view.active_audio_pane_id.as_deref(),
         Some(media_1_id.as_str())

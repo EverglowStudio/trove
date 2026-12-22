@@ -1,4 +1,5 @@
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 /// Arbitrary binary pane-tree container querying Rust `workspace.computeLayoutJson(width:height:chromeJson:)`
 /// on every layout pass, resize, trait change, and workspace update.
@@ -585,6 +586,7 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
         dropOverlay.isUserInteractionEnabled = false
         addSubview(dropOverlay)
 
+        addGestureRecognizer(PaneFocusRecognizer(target: nil, action: nil))
         addInteraction(UIDragInteraction(delegate: self))
         addInteraction(UIDropInteraction(delegate: self))
     }
@@ -597,12 +599,16 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
         layer.borderWidth = focused ? 1.5 : 0.5
     }
 
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        let hit = super.hitTest(point, with: event)
-        if hit != nil {
-            onFocusRequested?(tabId, paneId)
+    // Hit testing also runs for passive probes. Observe actual touch-downs without
+    // recognizing a gesture that could compete with child controls or scrolling.
+    private final class PaneFocusRecognizer: UIGestureRecognizer {
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            if let wrapper = view as? PaneWrapperView {
+                wrapper.onFocusRequested?(wrapper.tabId, wrapper.paneId)
+            }
+            state = .failed
         }
-        return hit
     }
 
     // MARK: UIDragInteractionDelegate

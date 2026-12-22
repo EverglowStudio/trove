@@ -3818,6 +3818,29 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     // MARK: B02: Exact Layout Solver Math (1000 -> 350/650, 840 -> 300/540, Non-Destructive Narrow Degradation)
 
+    func testPassiveHitTestDoesNotFocusAnotherPane() async throws {
+        let driver = ContractWorkspaceDriver(initial: makeSplitWorkspace())
+        let host = try UiHostController(appDriver: ContractAppDriver(workspace: driver))
+        self.host = host
+        let tree = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        let window = try mountInWindow(tree, size: CGSize(width: 1000, height: 600))
+        let media = try XCTUnwrap(tree.mediaStageController(for: "pane-media-1"))
+        let point = media.view.convert(CGPoint(x: 30, y: 30), to: window)
+        XCTAssertEqual(host.workspaceSnapshot?.focusedPaneId, "pane-view-1")
+
+        let changed = XCTestExpectation(description: "Passive probe changed pane focus")
+        changed.isInverted = true
+        let token = host.observeWorkspace { snapshot in
+            if snapshot.focusedPaneId != "pane-view-1" { changed.fulfill() }
+        }
+        defer { host.removeWorkspaceObserver(token) }
+
+        let hit = try XCTUnwrap(window.hitTest(point, with: nil))
+        XCTAssertTrue(hit.isDescendant(of: media.view))
+        let result = await XCTWaiter.fulfillment(of: [changed], timeout: 0.1)
+        XCTAssertEqual(result, .completed)
+    }
+
     func testLayoutSolverExactFramesAndNonDestructiveNarrowDegradation() async throws {
         let ws = makeSplitWorkspace(ratio: 0.35, mediaPaneCount: 1)
         let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))

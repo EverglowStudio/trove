@@ -2484,7 +2484,10 @@ impl Feature for WorkspaceSession {
                 }
                 WorkspaceIntent::FocusPane { tab_id, pane_id } => {
                     // Focusing a pane NEVER changes `active_audio_pane_id` (§02 & B04)!
-                    if let Some(tab) = self.tabs.get(tab_id)
+                    // A queued interaction can arrive after its pane has left the foreground.
+                    if self.active_fixed_entry.is_none()
+                        && self.active_tab_id == *tab_id
+                        && let Some(tab) = self.tabs.get(tab_id)
                         && tab.root.find_pane(pane_id).is_some()
                     {
                         self.focused_pane_id = Some(pane_id.clone());
