@@ -6467,6 +6467,17 @@ final class WorkspaceUIKitContracts: XCTestCase {
         try await eventually { root.paneTreeController.viewPaneController(for: "pane-evict")?.currentSnapshot?.rows.count == 192 }
         let vp = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-evict"))
 
+        // The first 192 rows can arrive before the measured width hides the sticky
+        // header. Compare two equal viewports, including partially visible rows.
+        try await eventually {
+            root.view.layoutIfNeeded()
+            let width = vp.compactListCollectionView.bounds.width
+            guard let columns = vp.currentSnapshot?.listColumns, width > 0 else { return false }
+            return columns.availableWidth == width && columns.isCompact == (width < columns.minWideWidth)
+                && vp.stickyListHeader.isHidden == columns.isCompact
+        }
+        let pageSizeBefore = vp.compactListCollectionView.bounds.size
+
         // Scroll unselected List down near bottom of Page 3 so `row-170` (index 169) is visibly positioned with a sub-row offset!
         vp.compactListCollectionView.layoutIfNeeded()
         let anchorIndexBefore = IndexPath(item: 169, section: 0) // row-170
@@ -6503,6 +6514,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let visualDeltaAfter = cellTopAfter - vp.compactListCollectionView.contentOffset.y
         let visibleAnchor = try XCTUnwrap(vp.compactListCollectionView.cellForItem(at: IndexPath(item: newIdx, section: 0)))
         XCTAssertEqual(visibleAnchor.accessibilityIdentifier, "trove.view.list.row.row-170")
+        XCTAssertEqual(vp.compactListCollectionView.bounds.size, pageSizeBefore)
         let afterPage = try visibleRows()
         XCTAssertEqual(Set(beforePage.keys), Set(afterPage.keys))
         for (id, position) in beforePage {
