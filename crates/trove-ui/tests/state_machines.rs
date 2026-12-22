@@ -2112,6 +2112,54 @@ fn view_editor_isolated_draft_validation_mount_confirm_occ_and_save_as() {
 // ============================================================================
 
 #[test]
+fn media_open_without_duration_publishes_the_confirmed_reader_once() {
+    let mut stage = rust_state::Hub::new(MediaStageSession::new("opening"));
+    let opening = stage.apply(
+        rust_state::Input::Send(MediaStageIntent::RestoreTarget {
+            target: sample_media_target("file", Some("work"), MediaItemKind::Video),
+            position_ms: 0,
+        }),
+        1,
+    );
+    assert_eq!(opening.view.active_media_generation, None);
+    let id = opening
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work:
+                    MediaStageWork::OpenMedia {
+                        media_generation: 1,
+                        ..
+                    },
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("opening the first reader");
+    let opened = |media_generation| MediaStageReply::MediaOpened {
+        media_generation,
+        duration_ms: None,
+    };
+    let wrong = stage.complete(id, opened(2), 2);
+    assert_eq!(wrong.step.admission, Admission::InvalidReply);
+    assert!(!wrong.changed);
+    assert_eq!(wrong.view.active_media_generation, None);
+    let ready = stage.complete(id, opened(1), 3);
+    assert!(ready.changed);
+    assert_eq!(ready.revision, opening.revision + 1);
+    assert_eq!(ready.view.active_media_generation, Some(1));
+    assert_eq!(ready.view.playback_intent, PlaybackIntent::Paused);
+    assert_eq!(ready.view.duration_ms, None);
+    let duplicate = stage.complete(id, opened(1), 4);
+    assert_eq!(duplicate.step.admission, Admission::Stale);
+    assert!(!duplicate.changed);
+    let close = stage.apply(rust_state::Input::Send(MediaStageIntent::Close), 5);
+    assert_eq!(close.view.active_media_generation, None);
+}
+
+#[test]
 fn media_stage_navigation_rerandomize_stale_rejection_retry_and_close_drain() {
     let seq = MediaSequence::Works {
         groups: vec![
@@ -7638,11 +7686,16 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
         command_id: "cmd-rr-1".into(),
         payload: serde_json::json!({ "new_seed": "seed-111" }),
     });
-    let tid1 = match &r1.step.effects[0] {
+    let (tid1, gen1) = match &r1.step.effects[0] {
         Effect::Run {
             id,
-            work: ViewWork::ReRandomizeView { command_id, .. },
-        } if command_id == "cmd-rr-1" => *id,
+            work:
+                ViewWork::ReRandomizeView {
+                    command_id,
+                    generation,
+                    ..
+                },
+        } if command_id == "cmd-rr-1" => (*id, *generation),
         other => panic!("expected ReRandomizeView cmd-rr-1, got {other:?}"),
     };
     let r2 = store.send(ViewIntent::RunAction {
@@ -7658,15 +7711,20 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
             .any(|e| matches!(e, Effect::Cancel { id } if *id == tid1)),
         "second re-randomize click MUST NOT cancel first durable write task"
     );
-    let tid2 = r2
+    let (tid2, gen2) = r2
         .step
         .effects
         .iter()
         .find_map(|e| match e {
             Effect::Run {
                 id,
-                work: ViewWork::ReRandomizeView { command_id, .. },
-            } if command_id == "cmd-rr-2" => Some(*id),
+                work:
+                    ViewWork::ReRandomizeView {
+                        command_id,
+                        generation,
+                        ..
+                    },
+            } if command_id == "cmd-rr-2" => Some((*id, *generation)),
             _ => None,
         })
         .expect("second ReRandomizeView must be dispatched");
@@ -7675,7 +7733,8 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
     // Advance view generation via layout/query change BEFORE replies arrive ->
     // durable receipts MUST NOT be dropped!
     let _ = store.send(ViewIntent::EnterSearch);
-    let _ = store.send(ViewIntent::ExitSearch);
+    let current = store.send(ViewIntent::ExitSearch);
+    assert!(current.view.generation > gen1 && current.view.generation > gen2);
 
     // 4. First commit succeeds, second commit succeeds with a post-persist refresh_error:
     //    BOTH clear pending_actions, BOTH emit ViewReRandomized, and refresh_error emits RefreshFailed
@@ -7693,30 +7752,39 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
         }
     }
 
-    let done1 = store.receive(
-        tid1,
-        ViewReply::ReRandomized {
-            generation: 1, // strictly stale generation!
-            command_id: "cmd-rr-1".into(),
-            persisted_view_id: Some("01950000-0000-7000-8000-0000000000aa".into()),
-            updated_spec: Box::new(spec1),
-            rerandomized_scope: vec!["similarity".into(), "savingsBand".into()],
-            new_seed: "seed-111".into(),
-            new_version: ver(10),
-            read_version: Some(read_ver(10)),
-            page: Some(ResidentPage {
-                sections: Vec::new(),
-                rows: Vec::new(),
-                next_cursor: None,
-                prev_cursor: None,
-                has_more: false,
-                has_previous: false,
-                verified_definition_version: None,
-            }),
-            total_rows: Some(0),
-            refresh_error: None,
-        },
-    );
+    let first = ViewReply::ReRandomized {
+        generation: gen1,
+        command_id: "cmd-rr-1".into(),
+        persisted_view_id: Some("01950000-0000-7000-8000-0000000000aa".into()),
+        updated_spec: Box::new(spec1),
+        rerandomized_scope: vec!["similarity".into(), "savingsBand".into()],
+        new_seed: "seed-111".into(),
+        new_version: ver(10),
+        read_version: Some(read_ver(10)),
+        page: Some(ResidentPage {
+            sections: Vec::new(),
+            rows: Vec::new(),
+            next_cursor: None,
+            prev_cursor: None,
+            has_more: false,
+            has_previous: false,
+            verified_definition_version: None,
+        }),
+        total_rows: Some(0),
+        refresh_error: None,
+    };
+    // The current page is not the issuer. A forged generation leaves
+    // both durable writes pending, even with the correct task and command IDs.
+    let mut wrong = first.clone();
+    let ViewReply::ReRandomized { generation, .. } = &mut wrong else {
+        unreachable!()
+    };
+    *generation = current.view.generation;
+    let refused = store.receive(tid1, wrong);
+    assert_eq!(refused.step.admission, Admission::InvalidReply);
+    assert_eq!(refused.view.pending_actions, vec!["cmd-rr-1", "cmd-rr-2"]);
+    let done1 = store.receive(tid1, first);
+    assert_eq!(done1.step.admission, Admission::Applied);
     assert_eq!(done1.view.pending_actions, vec!["cmd-rr-2"]);
     assert_eq!(done1.view.definition_version, Some(ver(10)));
     assert!(done1.step.facts.iter().any(|f| matches!(
@@ -7728,7 +7796,7 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
     let done2 = store.receive(
         tid2,
         ViewReply::ReRandomized {
-            generation: 2, // strictly stale generation!
+            generation: gen2,
             command_id: "cmd-rr-2".into(),
             persisted_view_id: Some("01950000-0000-7000-8000-0000000000aa".into()),
             updated_spec: Box::new(spec2),

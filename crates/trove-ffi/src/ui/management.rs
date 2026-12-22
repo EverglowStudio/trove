@@ -1190,11 +1190,10 @@ impl ManagementInner {
         }
         self.fire_on_close();
 
-        let report = UiCloseReport {
+        UiCloseReport {
             clean: errors.is_empty(),
             errors,
-        };
-        report
+        }
     }
 }
 

@@ -65,6 +65,9 @@ test("four visible Library thumbnails keep real pixels through self-publication 
 });
 
 test("real ROI foreground yields a thumbnail while its renderer and lease pump drain", async ({ page, input }) => {
+  // Keep all four thumbnails in the viewport while preview and detail open.
+  // Otherwise scrolling releases their leases before the foreground request.
+  await page.setViewportSize({ width: 1800, height: 3200 });
   test.setTimeout(8 * 240_000 + 60_000);
   await bootLibrary(page, input.roi);
   await thumbnailFolder(page, input);

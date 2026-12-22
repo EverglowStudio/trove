@@ -341,13 +341,17 @@ where
     ) -> Result<(UiWorkState, Option<UiWorkDisposition>), UiFfiError> {
         let rx = self.views.clone();
         let session = self.session.clone();
-        let host = matches!(cmd, Command::Complete(..));
-        self.engine
+        let host = match &cmd {
+            Command::Complete(task, _) => Some(*task),
+            _ => None,
+        };
+        let result = self
+            .engine
             .request(cmd, move |decision, accepted| {
                 let mut snapshot = rx.borrow().as_ref().ok_or(UiFfiError::Closed)?.full.clone();
                 let mut disposition = None;
                 if let Some(result) = decision {
-                    if !host && result.admission != Admission::Applied {
+                    if host.is_none() && result.admission != Admission::Applied {
                         return Err(match result.admission {
                             Admission::Busy => UiFfiError::Unavailable {
                                 message: "acknowledge outstanding work before dispatch".into(),
@@ -372,7 +376,19 @@ where
                     disposition,
                 ))
             })
-            .await?
+            .await;
+        // A child may be withdrawn by cleanup between reading its directive
+        // and receiving the response. Shutdown can then win reply delivery.
+        // Accepted receipts remain owned by the host until acknowledged.
+        if matches!(result, Err(ActorError::Cancelled))
+            && self.close.get().is_some()
+            && host.is_some_and(|task| {
+                self.engine.disposition(task) == rust_state::Disposition::Retired
+            })
+        {
+            return Err(UiFfiError::Closed);
+        }
+        result?
     }
     pub(super) async fn dispatch(
         &self,

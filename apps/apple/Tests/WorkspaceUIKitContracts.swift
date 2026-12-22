@@ -2045,8 +2045,14 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
     }
 }
 
-/// Deterministic `UiMediaStageDriver` executing the exact 3-phase close drain protocol:
-/// `stop_audio` (task 1) -> `release_surfaces` (task 2) -> `await_backend_close` (task 3) -> `closed`.
+// Exercise the same ordered native close requests in tests that attach
+// actual playback backends without exposing the fixture's mutable state.
+func makeContractMediaStageDriver(paneId: String) -> any UiMediaStageDriver {
+    ContractMediaStageDriver(paneId: paneId)
+}
+
+/// Acknowledge stop, surface release and backend closure in order. The
+/// concrete host owns the underlying playback and native resource cleanup.
 private final class ContractMediaStageDriver: UiMediaStageDriver, ReceiptContractDriver, @unchecked Sendable {
     struct State: ContractOwnerState {
         var receipts = ContractReceipts()

@@ -708,6 +708,9 @@ pub enum MediaStageClosePhase {
 pub struct MediaStageSnapshot {
     pub pane_id: PaneId,
     pub media_generation: u64,
+    /// A reader confirmed by MediaOpened and still attachable by this pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_media_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_target: Option<MediaOpenTarget>,
     pub group_index: Option<usize>,
@@ -1584,7 +1587,7 @@ impl Feature for MediaStageSession {
         }
     }
 
-    const SCHEMA: &'static str = "trove.ui.media_stage/v3";
+    const SCHEMA: &'static str = "trove.ui.media_stage/v4";
 
     type Intent = MediaStageIntent;
     type Reply = MediaStageReply;
@@ -1597,6 +1600,13 @@ impl Feature for MediaStageSession {
         MediaStageSnapshot {
             pane_id: self.pane_id.clone(),
             media_generation: self.media_generation,
+            // Native ownership is reserved before opening. The current reader
+            // becomes attachable only after the matching open receipt.
+            active_media_generation: self.active_native_generation.filter(|generation| {
+                *generation == self.media_generation
+                    && self.open_slot.is_none()
+                    && self.retiring_generation.is_none()
+            }),
             current_target: self.current_target.clone(),
             group_index: self.group_index,
             member_index: self.member_index,
@@ -2464,6 +2474,7 @@ mod test_store_tests {
         let initial_view = MediaStageSnapshot {
             pane_id: "media-ts".into(),
             media_generation: 0,
+            active_media_generation: None,
             current_target: None,
             group_index: None,
             member_index: None,

@@ -135,42 +135,66 @@ async fn close_workspace(ws: &trove_ffi::TroveUiWorkspace) -> trove_ffi::UiClose
                     let work:trove_ui::WorkspaceWork=serde_json::from_value(item["work"].clone()).unwrap();
                     let (kind,target)=work.directive().expect("only native requests");
                     let reply=trove_ui::WorkspaceReply::DirectiveCompleted{kind,target:target.to_owned(),error:None};
-                    let status=ws.complete_work_json(task.clone(),serde_json::to_string(&reply).unwrap()).await.unwrap().disposition;
-                    if status!=UiWorkDisposition::Retired {
-                        assert_eq!(status,UiWorkDisposition::Accepted);
-                        assert!(ws.acknowledge_work(task).unwrap());
+                    match ws.complete_work_json(task.clone(),serde_json::to_string(&reply).unwrap()).await {
+                        Ok(result) if result.disposition == UiWorkDisposition::Accepted => {
+                            assert!(ws.acknowledge_work(task.clone()).unwrap());
+                        }
+                        Ok(result) => assert_eq!(result.disposition,UiWorkDisposition::Retired),
+                        Err(trove_ffi::UiFfiError::Closed) => {
+                            assert_eq!(ws.work_disposition(task.clone()).unwrap(),UiWorkDisposition::Retired);
+                            assert!(!ws.acknowledge_work(task.clone()).unwrap());
+                        }
+                        Err(error) => panic!("unexpected close result for {kind:?} {task:?}: {error}"),
                     }
+                    assert_eq!(ws.work_disposition(task).unwrap(),UiWorkDisposition::Retired);
                 }
             }
         }
     }
 }
 
-async fn close_thumbnails(session: &trove_ffi::TroveUiThumbnails) {
-    let close = session.close();
-    tokio::pin!(close);
+// Keep serving the native resource owner while either the workspace or
+// the thumbnail session itself initiates shutdown.
+async fn drain_thumbnails(session: &trove_ffi::TroveUiThumbnails) -> Vec<String> {
     let mut states = session.states();
-    let report = loop {
-        tokio::select! {biased;
-            report=&mut close=>break report,
-            frame=states.next()=>{
-                let Some(frame)=frame else {break close.await};
-                let _=frame.unwrap();
-                let tasks:Vec<serde_json::Value>=serde_json::from_str(&session.pending_work_json().unwrap()).unwrap();
-                for item in tasks {
-                    let task:UiTaskRef=serde_json::from_value(item.clone()).unwrap();
-                    let work:trove_ui::ThumbnailWork=serde_json::from_value(item["work"].clone()).unwrap();
-                    let reply=match work {
-                        trove_ui::ThumbnailWork::ReleaseLease{lease_id,..}=>ThumbnailReply::LeaseReleased{lease_id},
-                        trove_ui::ThumbnailWork::EvictCacheEntry{key}=>ThumbnailReply::CacheEvicted{key},
-                        trove_ui::ThumbnailWork::DecodeThumbnail{..}=>continue,
-                    };
-                    deliver_work!(session,task.task_id,serde_json::to_string(&reply).unwrap(),"thumbnail retirement");
+    let mut releases = Vec::new();
+    while let Some(frame) = states.next().await {
+        frame.unwrap();
+        let tasks: Vec<serde_json::Value> =
+            serde_json::from_str(&session.pending_work_json().unwrap()).unwrap();
+        for item in tasks {
+            let task: UiTaskRef = serde_json::from_value(item.clone()).unwrap();
+            let work: trove_ui::ThumbnailWork =
+                serde_json::from_value(item["work"].clone()).unwrap();
+            let reply = match work {
+                trove_ui::ThumbnailWork::ReleaseLease { lease_id, .. } => {
+                    releases.push(lease_id.clone());
+                    ThumbnailReply::LeaseReleased { lease_id }
                 }
-            }
+                trove_ui::ThumbnailWork::EvictCacheEntry { key } => {
+                    ThumbnailReply::CacheEvicted { key }
+                }
+                trove_ui::ThumbnailWork::DecodeThumbnail { .. } => continue,
+            };
+            deliver_work!(
+                session,
+                task.task_id,
+                serde_json::to_string(&reply).unwrap(),
+                "thumbnail retirement"
+            );
         }
-    };
+    }
+    releases
+}
+
+async fn close_thumbnails(session: &trove_ffi::TroveUiThumbnails) {
+    let (report, _) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(session.close(), drain_thumbnails(session))
+    })
+    .await
+    .expect("thumbnail host drain");
     assert!(report.clean, "{report:?}");
+    assert_eq!(session.pending_work_json().unwrap(), "[]");
 }
 
 const DEADLINE: Duration = Duration::from_secs(15);
@@ -1887,7 +1911,41 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
             }
         });
 
-    workspace
+    assert_ne!(split_tab_1, split_tab_2);
+    let background = workspace
+        .dispatch_json(
+            serde_json::to_string(&WorkspaceIntent::ActivateAudioPane {
+                tab_id: split_tab_1.clone(),
+                pane_id: media_pane_1.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<WorkspaceSnapshot>(&background.json)
+            .unwrap()
+            .active_audio_pane_id,
+        split2_ws.active_audio_pane_id,
+    );
+    for intent in [
+        WorkspaceIntent::SplitPaneAtEdge {
+            source_tab_id: split_tab_2.clone(),
+            source_pane_id: media_pane_2.clone(),
+            target_tab_id: split_tab_1.clone(),
+            target_pane_id: media_pane_1.clone(),
+            edge: trove_ui::DropEdge::Bottom,
+        },
+        WorkspaceIntent::SelectTab {
+            tab_id: split_tab_1.clone(),
+        },
+    ] {
+        workspace
+            .dispatch_json(serde_json::to_string(&intent).unwrap())
+            .await
+            .unwrap();
+    }
+    let first_audio = workspace
         .dispatch_json(
             serde_json::to_string(&WorkspaceIntent::ActivateAudioPane {
                 tab_id: split_tab_1.clone(),
@@ -1897,10 +1955,17 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         )
         .await
         .expect("ActivateAudioPane 1");
+    assert_eq!(
+        serde_json::from_str::<WorkspaceSnapshot>(&first_audio.json)
+            .unwrap()
+            .active_audio_pane_id
+            .as_deref(),
+        Some(media_pane_1.as_str()),
+    );
     let switch_env = workspace
         .dispatch_json(
             serde_json::to_string(&WorkspaceIntent::ActivateAudioPane {
-                tab_id: split_tab_2.clone(),
+                tab_id: split_tab_1.clone(),
                 pane_id: media_pane_2.clone(),
             })
             .unwrap(),
@@ -1949,7 +2014,16 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     let recovered_snap: WorkspaceSnapshot =
         serde_json::from_str(&recovered_ws.snapshot().unwrap().json).unwrap();
     assert_eq!(recovered_snap.active_audio_pane_id, None);
-    close_workspace(&recovered_ws).await;
+    // DrainAllSessions closes the app's non-workspace children, including
+    // the thumbnail window. The lease owner must still be active here.
+    let (recovered_close, releases) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(close_workspace(&recovered_ws), drain_thumbnails(&thumbs))
+    })
+    .await
+    .expect("workspace child drain");
+    assert!(recovered_close.clean, "{recovered_close:?}");
+    assert_eq!(releases, ["lease-png-1"]);
+    assert_eq!(thumbs.pending_work_json().unwrap(), "[]");
 
     // 7. Live PNG deletion on daemon rejects re-open immediately, followed by clean idempotent
     //    close of the primary TroveUiApp and TroveLibrary (cache_closed == true, zero errors).
@@ -3125,6 +3199,11 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         .unwrap();
     let gen2 = open2.generation;
     assert!(gen2 > gen1);
+    // The physical reader is retained until acknowledgement below, while the
+    // public projection must not invite a new attachment to either generation.
+    let retiring: serde_json::Value = serde_json::from_str(&open2.json).unwrap();
+    assert_eq!(retiring["media_generation"].as_u64(), Some(gen2));
+    assert!(retiring.get("active_media_generation").is_none());
     let pending: serde_json::Value =
         serde_json::from_str(&stage.pending_work_json().unwrap()).unwrap();
     let retire_task = pending
@@ -5751,16 +5830,21 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     let activity = ui_app
         .open_activity(Some("nas-1".into()), None)
         .expect("open_activity");
-    let act_snap0: serde_json::Value =
-        serde_json::from_str(&activity.snapshot().unwrap().json).unwrap();
+    let initial_activity = activity.snapshot().unwrap();
+    let act_snap0: serde_json::Value = serde_json::from_str(&initial_activity.json).unwrap();
     assert_eq!(act_snap0["can_control_jobs"], false);
 
     ui_app
         .set_management_authorization(true, false, Some("mac-p1-node".into()))
         .await
         .expect("set_management_authorization");
-    let act_snap1: serde_json::Value =
-        serde_json::from_str(&activity.snapshot().unwrap().json).unwrap();
+    let authorized = activity.snapshot().unwrap();
+    assert!(authorized.view_revision > initial_activity.view_revision);
+    assert_eq!(
+        authorized.pending_revision,
+        initial_activity.pending_revision
+    );
+    let act_snap1: serde_json::Value = serde_json::from_str(&authorized.json).unwrap();
     assert_eq!(act_snap1["can_control_jobs"], true);
 
     // Editor opened AFTER management authorization now receives `allow_management_actions: true`!
@@ -8901,7 +8985,38 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .await
         .expect("record 83_000 ms pause position");
     let persisted_ws_json = ws_init.persist_json().expect("persist workspace json");
-    let _ = close_workspace(&ws_init).await;
+    let opening: Vec<serde_json::Value> =
+        serde_json::from_str(&ws_init.pending_work_json().unwrap()).unwrap();
+    let mut retired = Vec::new();
+    let (mut cloned, mut opened) = (false, false);
+    for item in opening {
+        let work: trove_ui::WorkspaceWork = serde_json::from_value(item["work"].clone()).unwrap();
+        match work {
+            trove_ui::WorkspaceWork::CloneViewSession { .. } => cloned = true,
+            trove_ui::WorkspaceWork::OpenMediaInPane { pane_id, .. } => {
+                assert_eq!(pane_id, media_pane_id);
+                opened = true;
+            }
+            _ => continue,
+        }
+        let task: UiTaskRef = serde_json::from_value(item).unwrap();
+        assert_eq!(
+            ws_init.work_disposition(task.clone()).unwrap(),
+            UiWorkDisposition::Outstanding
+        );
+        retired.push(task);
+    }
+    assert!(cloned && opened);
+    let report = close_workspace(&ws_init).await;
+    assert!(report.clean && report.errors.is_empty(), "{report:?}");
+    assert_eq!(ws_init.pending_work_json().unwrap(), "[]");
+    for task in retired {
+        assert_eq!(
+            ws_init.work_disposition(task.clone()).unwrap(),
+            UiWorkDisposition::Retired
+        );
+        assert!(!ws_init.acknowledge_work(task).unwrap());
+    }
 
     let ws = app
         .open_workspace(Some(persisted_ws_json))

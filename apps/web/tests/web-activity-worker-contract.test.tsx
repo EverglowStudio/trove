@@ -2288,16 +2288,22 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
       });
       expect(client.viewStore.getSnapshot().rows).toHaveLength(1);
 
+      // This immediate 401 invalidates the route before its acknowledgement.
+      // No old-owner decision may be delivered after all domains were cleared.
+      const decisions: (string | null)[] = [];
+      const callsBefore = mgmtCalls;
       revokeMidSession = true;
       await act(async () => {
-        await client.dispatchActivity({
+        await expect(client.dispatchActivity({
           kind: "load_jobs",
           status_filter: null,
           provider_filter: null,
           reset: true,
-        });
+        }, decision => decisions.push(decision))).rejects.toMatchObject({ code: "cancelled" });
         await flushMicrotasks(24);
       });
+      expect(mgmtCalls).toBeGreaterThan(callsBefore);
+      expect(decisions).toEqual([]);
 
       expect(client.connectionStore.getSnapshot().phase).toBe("unauthorized");
       expect(client.viewStore.getSnapshot().rows).toHaveLength(0);

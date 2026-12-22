@@ -23,26 +23,31 @@ declare global {
 async function captureWasmNavigation(page: Page) {
   const inspector = await page.context().newCDPSession(page);
   try {
-    // CDP payload limits belong to this session, not Playwright's internal one.
-    // Bound startup evidence to 64 MiB per response and 96 MiB across the page.
+    // A binding can exceed the inspector buffer. Stream the original response
+    // without issuing a second request or retaining the entire body.
     await inspector.send("Network.enable", { maxResourceBufferSize: 64 * 1024 * 1024, maxTotalBufferSize: 96 * 1024 * 1024 });
-    const body = new Promise<{ url: string; status: number; bytes: Buffer }>((resolve, reject) => {
+    const body = new Promise<{ url: string; status: number; digest: string }>((resolve, reject) => {
+      const hash = createHash("sha256");
       let selected: { requestId: string; url: string; status: number } | null = null;
-      let found = false;
+      let sequence: Promise<void> | undefined;
       inspector.on("Network.responseReceived", event => {
-        if (!found && new URL(event.response.url).pathname.endsWith(".wasm")) {
-          found = true;
-          selected = { requestId: event.requestId, url: event.response.url, status: event.response.status };
-        }
+        if (sequence || !new URL(event.response.url).pathname.endsWith(".wasm")) return;
+        selected = { requestId: event.requestId, url: event.response.url, status: event.response.status };
+        // Chrome emits future chunks after its buffered prefix. Hash both in wire order.
+        sequence = inspector.send("Network.streamResourceContent", { requestId: event.requestId })
+          .then(({ bufferedData }) => { hash.update(bufferedData, "base64"); })
+          .catch(reject);
+      });
+      inspector.on("Network.dataReceived", event => {
+        const chunk = event.data;
+        if (!sequence || event.requestId !== selected?.requestId || !chunk) return;
+        sequence = sequence.then(() => { hash.update(chunk, "base64"); }).catch(reject);
       });
       inspector.on("Network.loadingFinished", event => {
-        if (!selected || event.requestId !== selected.requestId) return;
-        const completed = selected;
+        if (!sequence || !selected || event.requestId !== selected.requestId) return;
+        const { url, status } = selected;
         selected = null;
-        // Read only the completed original request; never reload its URL.
-        void inspector.send("Network.getResponseBody", { requestId: completed.requestId }).then(result => {
-          resolve({ url: completed.url, status: completed.status, bytes: Buffer.from(result.body, result.base64Encoded ? "base64" : "utf8") });
-        }).catch(reject);
+        void sequence.then(() => resolve({ url, status, digest: hash.digest("hex") })).catch(reject);
       });
       inspector.on("Network.loadingFailed", event => {
         if (event.requestId === selected?.requestId) reject(new Error("The original WASM response failed before evidence capture completed."));
@@ -52,7 +57,7 @@ async function captureWasmNavigation(page: Page) {
     const wasm = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(".wasm"));
     const [response, captured] = await Promise.all([wasm, body, page.goto("/")]);
     if (captured.url !== response.url() || captured.status !== response.status()) throw new Error("WASM evidence did not match the page's original response.");
-    return { response, bytes: captured.bytes };
+    return { response, digest: captured.digest };
   } finally {
     // Release the bounded inspector buffer before any authenticated Library I/O.
     await inspector.detach();
@@ -60,13 +65,13 @@ async function captureWasmNavigation(page: Page) {
 }
 
 export async function bootWasm(page: Page): Promise<void> {
-  const { response, bytes } = await captureWasmNavigation(page);
+  const { response, digest } = await captureWasmNavigation(page);
   expect(response.ok()).toBe(true);
   expect(response.headers()["content-type"]).toContain("application/wasm");
   const receipt = JSON.parse(readFileSync(fileURLToPath(new URL("../../../../.artifacts/web/bindings.json", import.meta.url)), "utf8")) as {
     artifacts: { wasm: string; files: Record<string, string> };
   };
-  expect(createHash("sha256").update(bytes).digest("hex")).toBe(receipt.artifacts.files[receipt.artifacts.wasm]);
+  expect(digest).toBe(receipt.artifacts.files[receipt.artifacts.wasm]);
   await expect.poll(() => page.evaluate(() => window.__troveMedia?.inspect().runtime)).toBe("ready");
   expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(true);
 }

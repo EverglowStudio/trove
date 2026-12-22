@@ -1224,29 +1224,6 @@ private final class P3P4NoopInspectorDriver: UiInspectorDriver, @unchecked Senda
     func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
 }
 
-private final class P3P4MediaStageDriver: UiMediaStageDriver, NoHostRequests, @unchecked Sendable {
-    let paneId: String
-    private let box: P3P4LockedBox<UInt64> = P3P4LockedBox(1)
-    private let stateChannel = P3P4StreamChannel<UiSnapshotEnvelope>()
-    private let factChannel = P3P4StreamChannel<UiFactEvent>()
-
-    init(paneId: String) { self.paneId = paneId }
-
-    func snapshot() throws -> UiSnapshotEnvelope {
-        let rev = box.withLock { $0 }
-        return contractEnvelope(revision: rev, generation: 1, json: try UiJson.encode(MediaStageSnapshot(paneId: paneId)))
-    }
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
-    func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
-    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
-    func activeMedia() -> TroveLibraryMedia? { nil }
-    func close() async throws -> UiCloseReport {
-        stateChannel.finish()
-        factChannel.finish()
-        return UiCloseReport(clean: true, errors: [])
-    }
-}
-
 private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
     let ledgerEditor = P3P4LockedBox<ContractViewEditorDriver?>(nil)
     func exportPendingSaveAsLedgerJson() throws -> String {
@@ -1306,7 +1283,7 @@ private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
         return P3P4NoopViewDriver(viewId: "batch:\(runCommandId)", customSnapshot: custom)
     }
     func openInspectorDriver() throws -> any UiInspectorDriver { P3P4NoopInspectorDriver() }
-    func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver { P3P4MediaStageDriver(paneId: paneId) }
+    func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver { makeContractMediaStageDriver(paneId: paneId) }
     func targetStatusJson() throws -> String {
         try UiJson.encode(TargetStatusSnapshot(
             libraryNodeId: "apple-local",

@@ -49,26 +49,38 @@ for (const screen of ["1440x1000", "800x600"]) {
       const actual = await driver.evaluate(() => {
         const popup = chrome.extension.getViews({ type: "popup" })[0];
         const el = (selector) => popup.document.querySelector(selector);
+        const gauge = popup.document.createElement("div");
+        gauge.style.cssText = "position:fixed;visibility:hidden;overflow:scroll;width:100px;height:100px";
+        popup.document.body.append(gauge);
+        const gutter = gauge.offsetWidth - gauge.clientWidth;
+        gauge.remove();
         const scroll = el(".capture-scroll");
         scroll.scrollTop = scroll.scrollHeight;
         const rect = (selector) => el(selector).getBoundingClientRect();
         return {
-          width: popup.innerWidth, height: popup.innerHeight,
+          width: popup.innerWidth, height: popup.innerHeight, gutter,
+          requested: rect("html").width,
           last: rect(".media-tile:last-child").bottom, footer: rect("footer").top,
           bodyHeight: rect("body").height, bodyWidth: rect("body").width
         };
       });
-      assert.equal(actual.width, 580);
-      if (screen === "1440x1000") assert.equal(actual.height, 600);
-      else assert.ok(actual.height > 460 && actual.height < 600);
+      assert.equal(actual.requested, 580);
+      if (screen === "1440x1000") {
+        assert.equal(actual.width, actual.requested);
+        assert.equal(actual.height, 600);
+      } else {
+        // Chrome may reserve one native scrollbar on a height-constrained screen.
+        assert.ok([actual.requested, actual.requested + actual.gutter].includes(actual.width), JSON.stringify(actual));
+        assert.ok(actual.height > 460 && actual.height < 600);
+      }
       assert.equal(actual.bodyHeight, actual.height);
-      assert.equal(actual.bodyWidth, actual.width);
+      assert.equal(actual.bodyWidth, actual.requested);
       assert.ok(actual.last <= actual.footer && actual.last > 0);
       await driver.evaluate(() => {
         const popup = chrome.extension.getViews({ type: "popup" })[0];
         popup.document.documentElement.style.cssText = "width:1400px;height:1000px";
       });
-      await driver.waitForFunction(() => chrome.extension.getViews({ type: "popup" })[0].innerWidth > 580);
+      await driver.waitForFunction(width => chrome.extension.getViews({ type: "popup" })[0].innerWidth > width, actual.width);
       const cap = await driver.evaluate(() => {
         const popup = chrome.extension.getViews({ type: "popup" })[0];
         return [popup.innerWidth, popup.innerHeight];

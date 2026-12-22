@@ -1952,10 +1952,10 @@ describe("Row subscriptions, dispatch receipts and Worker message boundaries", (
     first.setDispatchOverride(async () => ({ ...first.handle.snapshot(), revision: 999n, decisionJson: decision("orphan") }));
     const receipts: (string | null)[] = [];
     const pending = client.dispatchView({ kind: "set_layout", layout: "gallery" }, (value) => receipts.push(value));
-    const rejected = expect(pending).rejects.toMatchObject({ code: "cancelled" });
+    const rejected = pending.then(() => { throw new Error("unexpectedly fulfilled"); }, error => error);
     await flushMicrotasks();
     await client.disconnect();
-    await rejected;
+    expect(await rejected).toMatchObject({ code: "cancelled" });
     await client.connectHttpsRemote(authorized);
     first.pushSnapshot({ ...first.getState(), layout: "gallery" }, 1000);
     await flushMicrotasks();
@@ -2159,12 +2159,12 @@ describe("Rust admission and durable Web command ownership", () => {
     const gate = createDeferred<void>();
     storage.beforeCommit = () => { entered.resolve(); return gate.promise; };
     const pending = third.client.dispatchEditor(save);
-    const refused = expect(pending).rejects.toMatchObject({ code: "unavailable" });
+    const refused = pending.then(() => { throw new Error("unexpectedly fulfilled"); }, error => error);
     await entered.promise;
     const closing = third.client.closeViewEditor();
     await flushMicrotasks();
     gate.resolve();
-    await refused;
+    expect(await refused).toMatchObject({ code: "unavailable" });
     await closing;
     expect(stale.sent).toEqual([]);
     expect(stale.rejected).toHaveLength(1);

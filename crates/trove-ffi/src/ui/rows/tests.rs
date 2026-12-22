@@ -423,3 +423,31 @@ mod subscriptions {
         assert!(slow.next().await.is_none());
     }
 }
+
+#[test]
+fn borrowed_element_ranges_preserve_brackets_escapes_and_opaque_values() {
+    let mut before = view();
+    before["rows"] = json!([row(0), row(1), row(2)]);
+    let mut initial = envelope(&before, 1, 9);
+    initial.json = serde_json::to_string_pretty(&before).unwrap();
+    let prior = Frame::new(initial, Layout::View, SESSION, None).unwrap();
+    let mut after = before.clone();
+    after["rows"][1]["title"] = json!("a string with ], [ and a \"quote\"");
+    after["rows"][1]["opaque"] = json!([u64::MAX, {"nested":[true]}]);
+    after["column_navigator"]["columns"][0]["rows"] = json!([]);
+    let mut next = envelope(&after, 2, 9);
+    next.json = serde_json::to_string_pretty(&after).unwrap();
+    let current = Frame::new(next, Layout::View, SESSION, Some(&prior)).unwrap();
+    let patch = current.read(SESSION, Some(1));
+    assert_eq!(patch.base, Some(1));
+    assert_eq!(patch.lists[0].runs.len(), 3);
+    assert_eq!(patch.lists[0].runs[0].start, Some(0));
+    assert_eq!(patch.lists[0].runs[1].start, None);
+    assert_eq!(patch.lists[0].runs[2].start, Some(2));
+    assert_eq!(merge(&mut before, patch), after);
+
+    let mut duplicate = envelope(&after, 3, 9);
+    duplicate.json = duplicate.json.replace("item-1", r"item-\u0030");
+    assert!(Frame::new(duplicate, Layout::View, SESSION, Some(&current)).is_err());
+    assert_eq!(merge(&mut Value::Null, current.read(SESSION, None)), after);
+}

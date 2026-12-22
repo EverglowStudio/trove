@@ -3,7 +3,7 @@
 use super::{UiFfiError, UiSnapshotEnvelope};
 use futures::stream;
 use rust_runtime::BoxStream;
-use rust_state::{Delta, ListSegment};
+use rust_state::{IndexedRows, ListSegment};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{ops::Range, sync::Arc};
@@ -47,7 +47,7 @@ pub(super) enum Layout {
 #[derive(Deserialize)]
 struct View<'a> {
     #[serde(borrow)]
-    rows: &'a RawValue,
+    rows: Vec<&'a RawValue>,
     #[serde(borrow)]
     column_navigator: Option<Columns<'a>>,
 }
@@ -64,14 +64,14 @@ struct Column<'a> {
     #[serde(borrow)]
     directory_key: Option<&'a RawValue>,
     #[serde(borrow)]
-    rows: &'a RawValue,
+    rows: Vec<&'a RawValue>,
 }
 #[derive(Deserialize)]
 struct Activity<'a> {
     node_id: String,
     workspace_id: String,
     #[serde(borrow)]
-    jobs: &'a RawValue,
+    jobs: Vec<&'a RawValue>,
 }
 #[cfg(unix)]
 #[derive(Deserialize)]
@@ -92,7 +92,7 @@ struct JobKey {
     run_command_id: String,
 }
 
-#[derive(PartialEq, Eq, Clone, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, Hash)]
 enum Key {
     View(String),
     Job(String, String, String, String),
@@ -105,8 +105,9 @@ enum Scope {
 }
 struct Index {
     scope: Scope,
-    array: Range<usize>,
-    rows: Vec<(Key, Range<usize>)>,
+    // Only the elements. The brackets and surrounding whitespace stay in the header.
+    contents: Option<Range<usize>>,
+    indexed: IndexedRows<Arc<Key>, Range<usize>>,
 }
 
 fn invalid() -> UiFfiError {
@@ -131,12 +132,25 @@ fn span(json: &str, value: &RawValue) -> Result<Range<usize>, UiFfiError> {
 }
 
 impl Index {
-    fn new(json: &str, scope: Scope, values: &RawValue) -> Result<Self, UiFfiError> {
-        let array = span(json, values)?;
-        let entries: Vec<&RawValue> =
-            serde_json::from_str(values.get()).map_err(UiFfiError::serialization)?;
+    fn new(
+        json: &str,
+        scope: Scope,
+        entries: Vec<&RawValue>,
+        previous: Option<(&str, &Index)>,
+    ) -> Result<Self, UiFfiError> {
+        let previous = previous.filter(|(_, index)| index.scope == scope);
         let mut rows = Vec::with_capacity(entries.len());
-        for value in entries {
+        for (i, value) in entries.into_iter().enumerate() {
+            let range = span(json, value)?;
+            // Reuse the already decoded identity only for byte-identical rows.
+            // The new index still checks uniqueness, including for a reset.
+            if let Some((text, index)) = previous
+                && let Some((key, prior)) = index.indexed.rows().get(i)
+                && &text[prior.clone()] == value.get()
+            {
+                rows.push((Arc::clone(key), range));
+                continue;
+            }
             let key = if matches!(scope, Scope::Activity(..)) {
                 let job: JobKey =
                     serde_json::from_str(value.get()).map_err(UiFfiError::serialization)?;
@@ -151,30 +165,44 @@ impl Index {
                     serde_json::from_str(value.get()).map_err(UiFfiError::serialization)?;
                 Key::View(row.row_id)
             };
-            rows.push((key, span(json, value)?));
+            rows.push((Arc::new(key), range));
         }
-        let mut keys = std::collections::BTreeSet::new();
-        if rows.iter().any(|(key, _)| !keys.insert(key)) {
-            return Err(invalid());
-        }
-        Ok(Self { scope, array, rows })
+        let contents = rows
+            .first()
+            .zip(rows.last())
+            .map(|(a, b)| a.1.start..b.1.end);
+        let rows = IndexedRows::new(rows).map_err(|_| invalid())?;
+        Ok(Self {
+            scope,
+            contents,
+            indexed: rows,
+        })
     }
 
-    fn activity(json: &str, body: Activity<'_>) -> Result<Vec<Self>, UiFfiError> {
+    fn activity(
+        json: &str,
+        body: Activity<'_>,
+        previous: Option<(&str, &Index)>,
+    ) -> Result<Vec<Self>, UiFfiError> {
         Ok(vec![Self::new(
             json,
             Scope::Activity(body.node_id, body.workspace_id),
             body.jobs,
+            previous,
         )?])
     }
 
-    fn read(json: &str, layout: Layout) -> Result<Vec<Self>, UiFfiError> {
+    fn read(json: &str, layout: Layout, old: Option<&Frame>) -> Result<Vec<Self>, UiFfiError> {
+        let previous = |i: usize| {
+            let frame = old?;
+            Some((frame.full.json.as_str(), frame.indices.get(i)?))
+        };
         match layout {
             Layout::Plain => Ok(vec![]),
             Layout::View => {
                 let view: View<'_> =
                     serde_json::from_str(json).map_err(UiFfiError::serialization)?;
-                let mut indices = vec![Self::new(json, Scope::View, view.rows)?];
+                let mut indices = vec![Self::new(json, Scope::View, view.rows, previous(0))?];
                 if let Some(navigator) = view.column_navigator {
                     for col in navigator.columns {
                         let scope = Scope::Column(
@@ -183,7 +211,7 @@ impl Index {
                             col.generation,
                             col.directory_key.map(|v| v.get().to_owned()),
                         );
-                        indices.push(Self::new(json, scope, col.rows)?);
+                        indices.push(Self::new(json, scope, col.rows, previous(indices.len()))?);
                     }
                 }
                 Ok(indices)
@@ -191,21 +219,15 @@ impl Index {
             Layout::Activity => Self::activity(
                 json,
                 serde_json::from_str(json).map_err(UiFfiError::serialization)?,
+                previous(0),
             ),
             #[cfg(unix)]
             Layout::Management => {
                 let root: Management<'_> =
                     serde_json::from_str(json).map_err(UiFfiError::serialization)?;
-                Self::activity(json, root.activity)
+                Self::activity(json, root.activity, previous(0))
             }
         }
-    }
-
-    fn values<'a>(&'a self, json: &'a str) -> Vec<(&'a Key, &'a str)> {
-        self.rows
-            .iter()
-            .map(|(key, pos)| (key, &json[pos.clone()]))
-            .collect()
     }
 }
 
@@ -225,7 +247,7 @@ impl Frame {
         session: &str,
         old: Option<&Self>,
     ) -> Result<Arc<Self>, UiFfiError> {
-        let indices = Index::read(&snapshot.json, layout)?;
+        let indices = Index::read(&snapshot.json, layout, old)?;
         let mut frame = Self {
             full: snapshot,
             indices,
@@ -251,21 +273,9 @@ impl Frame {
         let mut from = 0;
         let mut lists = Vec::with_capacity(self.indices.len());
         for (i, (before, after)) in prior.indices.iter().zip(&self.indices).enumerate() {
-            let old = before.values(&prior.full.json);
-            let new = after.values(&self.full.json);
-            let delta = Delta::between(
-                self.full.generation,
-                prior.full.revision,
-                &old,
-                self.full.revision,
-                &new,
-                |row| row.0,
-            )
-            .map_err(|_| invalid())?;
-            let plan = delta
-                .segments(self.full.generation, prior.full.revision, &old, |row| row.0)
-                .map_err(|_| invalid())?
-                .ok_or_else(invalid)?;
+            let plan = before.indexed.segments(&after.indexed, |old, new| {
+                prior.full.json[old.clone()] == self.full.json[new.clone()]
+            });
             let mut runs = Vec::with_capacity(plan.len());
             for segment in plan {
                 runs.push(match segment {
@@ -280,7 +290,7 @@ impl Frame {
                             if n > 0 {
                                 json.push(',');
                             }
-                            json.push_str(row.1);
+                            json.push_str(&self.full.json[(*row).clone()]);
                         }
                         json.push(']');
                         UiRowRun {
@@ -293,17 +303,20 @@ impl Frame {
             }
             lists.push(UiRowBatch {
                 column: i.checked_sub(1).map(size).transpose()?,
-                before_count: size(old.len())?,
-                after_count: size(new.len())?,
+                before_count: size(before.indexed.rows().len())?,
+                after_count: size(after.indexed.rows().len())?,
                 runs,
             });
         }
         // JSON object order is immaterial. Walk the byte ranges in wire order.
-        let mut spans: Vec<_> = self.indices.iter().map(|index| &index.array).collect();
+        let mut spans: Vec<_> = self
+            .indices
+            .iter()
+            .filter_map(|index| index.contents.as_ref())
+            .collect();
         spans.sort_unstable_by_key(|range| range.start);
         for range in spans {
             header.push_str(self.full.json.get(from..range.start).ok_or_else(invalid)?);
-            header.push_str("[]");
             from = range.end;
         }
         header.push_str(&self.full.json[from..]);

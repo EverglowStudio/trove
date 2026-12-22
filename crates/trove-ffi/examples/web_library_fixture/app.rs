@@ -142,10 +142,12 @@ async fn serve(
         );
         let mut server = tokio::spawn(serve_ssh_loopback_service(
             listener,
-            rpc::service(Handler::Owner {
-                owner: owner.clone(),
-                allow_proxy: false,
-            }),
+            rpc::service(Handler::for_workspace(
+                owner.clone(),
+                false,
+                "trove",
+                WORKSPACE,
+            )),
             stop.clone(),
             access.with_workspace_files(store.clone(), owner.clone(), "trove", WORKSPACE),
         ));

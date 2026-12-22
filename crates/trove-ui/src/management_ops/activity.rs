@@ -909,6 +909,7 @@ struct SharedObservationEntry {
 #[serde(deny_unknown_fields)]
 pub struct ActivitySnapshot {
     pub node_id: String,
+    pub can_control_jobs: bool,
     pub workspace_id: String,
     pub jobs: Vec<JobRowState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1750,7 +1751,7 @@ impl Feature for ActivitySession {
         }
     }
 
-    const SCHEMA: &'static str = "trove.ui.activity/v3";
+    const SCHEMA: &'static str = "trove.ui.activity/v4";
 
     type Intent = ActivityIntent;
     type Reply = ActivityReply;
@@ -1777,6 +1778,7 @@ impl Feature for ActivitySession {
         });
         ActivitySnapshot {
             node_id: self.node_id.clone(),
+            can_control_jobs: self.can_control_jobs,
             workspace_id: self.workspace_id.clone(),
             jobs,
             next_cursor: self.next_cursor.clone(),

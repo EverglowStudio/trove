@@ -1027,17 +1027,16 @@ impl SaveAsLedgerStore {
                 "command already in flight",
             ));
         }
-        if let Some(existing) = state.entries.get(&command.command_id) {
-            if existing.key != key
+        if let Some(existing) = state.entries.get(&command.command_id)
+            && (existing.key != key
                 || existing.command.source_item_id != command.source_item_id
                 || existing.command.new_name != command.new_name
-                || existing.command.spec != command.spec
-            {
-                return Err(UiError::new(
-                    UiErrorCode::Conflict,
-                    "command id already refers to a different view",
-                ));
-            }
+                || existing.command.spec != command.spec)
+        {
+            return Err(UiError::new(
+                UiErrorCode::Conflict,
+                "command id already refers to a different view",
+            ));
         }
         state.in_flight.insert(command.command_id.clone());
         if let Some(existing) = state.entries.get_mut(&command.command_id) {
@@ -2389,19 +2388,11 @@ impl TroveUiApp {
         let library = self.library.clone();
         let active_media: ActiveStageMedia = Arc::new(Mutex::new(None));
         let drv_media = active_media.clone();
-        let ser_media = active_media.clone();
 
         let session = Arc::new(UiSession::start_from_store(
             Store::new(MediaStageSession::new(pane_id.clone())),
             |v: &MediaStageSnapshot| v.media_generation,
-            move |view, pending_work| {
-                let active_gen = ser_media
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .as_ref()
-                    .map(|(held_gen, _)| *held_gen);
-                serialize_media_stage_snapshot(view, pending_work, active_gen)
-            },
+            serialize_media_stage_snapshot,
             rows::Layout::Plain,
             Delivery::Host {
                 generation: media_host_generation,
@@ -2902,8 +2893,6 @@ impl TroveUiApp {
         let effective_control = can_control_jobs
             .map(|requested| requested && authorized_control)
             .unwrap_or(authorized_control);
-        let can_control_flag = Arc::new(AtomicBool::new(effective_control));
-        let ser_can_control = can_control_flag.clone();
         let core_lib = self.core_library.clone();
         let drv_coord = self.coordinator.clone();
 
@@ -2912,13 +2901,7 @@ impl TroveUiApp {
         let session = UiSession::start_from_store(
             Store::new(initial),
             |_: &ActivitySnapshot| 0,
-            move |view, pending_work| {
-                serialize_activity_snapshot(
-                    view,
-                    pending_work,
-                    ser_can_control.load(Ordering::Acquire),
-                )
-            },
+            serialize_activity_snapshot,
             rows::Layout::Activity,
             Delivery::Host {
                 generation: activity_host_generation,
@@ -2963,7 +2946,6 @@ impl TroveUiApp {
         )?;
         let handle = Arc::new(TroveUiActivity {
             session,
-            can_control_jobs: can_control_flag,
             closed_flag: AtomicBool::new(false),
         });
         self.registry.try_register_activity(&handle)?;
@@ -4394,9 +4376,11 @@ impl TroveUiWorkspace {
         let in_flight = self.in_flight.clone();
         self.session
             .close_once(async move {
-                let _ = session.cleanup(WorkspaceIntent::CloseWorkspace).await;
-                in_flight.wait_zero().await;
                 let mut errors = Vec::new();
+                if let Err(error) = session.cleanup(WorkspaceIntent::CloseWorkspace).await {
+                    errors.push(format!("workspace close was not admitted: {error}"));
+                }
+                in_flight.wait_zero().await;
                 if let Some(err) = workspace_store.last_error() {
                     errors.push(err);
                 }
@@ -4404,11 +4388,15 @@ impl TroveUiWorkspace {
                     let mut drained = drain_errors.lock().unwrap_or_else(|err| err.into_inner());
                     errors.extend(std::mem::take(&mut *drained));
                 }
-                let _ = weft_core::timeout(
+                if weft_core::timeout(
                     MEDIA_STAGE_CLOSE_TIMEOUT,
                     session.wait_until_no_pending_work(session.subscribe_views(), |_| true),
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    errors.push("workspace directives did not drain before shutdown".into());
+                }
                 let shutdown = session.shutdown().await;
                 errors.extend(shutdown.errors);
                 UiCloseReport {
@@ -4689,12 +4677,14 @@ impl TroveUiView {
             _ => serde_json::Value::Null,
         };
         self.session
-            .dispatch(ViewIntent::RunAction {
-                action_key,
-                row_id,
-                command_id,
-                payload,
-            })
+            .dispatch(trove_ui::driver::prepare_view_intent(
+                ViewIntent::RunAction {
+                    action_key,
+                    row_id,
+                    command_id,
+                    payload,
+                },
+            ))
             .await
     }
 
@@ -5591,7 +5581,6 @@ struct JsonMediaStageSnapshot<'a> {
 fn serialize_media_stage_snapshot(
     view: &MediaStageSnapshot,
     pending_work: Directives<'_, MediaStageWork>,
-    active_media_generation: Option<u64>,
 ) -> Result<String, serde_json::Error> {
     let directives = pending_work.items();
     let json_view = JsonMediaStageSnapshot {
@@ -5614,7 +5603,7 @@ fn serialize_media_stage_snapshot(
         has_next_page: view.has_next_page,
         loading_boundary: view.loading_boundary,
         close_phase: &view.close_phase,
-        active_media_generation,
+        active_media_generation: view.active_media_generation,
         pending_work: directives,
     };
     serde_json::to_string(&json_view)
@@ -5688,13 +5677,25 @@ impl TroveUiThumbnails {
         let session = self.session.clone();
         self.session
             .close_once(async move {
-                let _ = session.cleanup(ThumbnailIntent::Close).await;
-                let _ = weft_core::timeout(
+                let mut errors = Vec::new();
+                if let Err(error) = session.cleanup(ThumbnailIntent::Close).await {
+                    errors.push(format!("thumbnail close was not admitted: {error}"));
+                }
+                if weft_core::timeout(
                     MEDIA_STAGE_CLOSE_TIMEOUT,
                     session.wait_until_no_pending_work(session.subscribe_views(), |_| true),
                 )
-                .await;
-                session.shutdown().await
+                .await
+                .is_err()
+                {
+                    errors.push("thumbnail retirement timed out".into());
+                }
+                let report = session.shutdown().await;
+                errors.extend(report.errors);
+                UiCloseReport {
+                    clean: errors.is_empty(),
+                    errors,
+                }
             })
             .await
     }
@@ -6176,13 +6177,12 @@ struct JsonActivitySnapshot<'a> {
 fn serialize_activity_snapshot(
     view: &ActivitySnapshot,
     pending_work: Directives<'_, ActivityWork>,
-    can_control_jobs: bool,
 ) -> Result<String, serde_json::Error> {
     let directives = pending_work.items();
     let json_view = JsonActivitySnapshot {
         node_id: &view.node_id,
         workspace_id: &view.workspace_id,
-        can_control_jobs,
+        can_control_jobs: view.can_control_jobs,
         jobs: &view.jobs,
         next_cursor: view.next_cursor.as_deref(),
         has_more: view.has_more,
@@ -6201,7 +6201,6 @@ fn serialize_activity_snapshot(
 #[derive(uniffi::Object)]
 pub struct TroveUiActivity {
     session: UiSession<ActivitySession>,
-    can_control_jobs: Arc<AtomicBool>,
     closed_flag: AtomicBool,
 }
 
@@ -6239,10 +6238,6 @@ impl TroveUiActivity {
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: ActivityIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
-        if let ActivityIntent::SetManagementCapabilities { can_control_jobs } = intent {
-            self.can_control_jobs
-                .store(can_control_jobs, Ordering::Release);
-        }
         self.session.dispatch(intent).await
     }
 
@@ -6316,8 +6311,6 @@ impl TroveUiActivity {
         &self,
         can_control_jobs: bool,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        self.can_control_jobs
-            .store(can_control_jobs, Ordering::Release);
         self.session
             .dispatch(ActivityIntent::SetManagementCapabilities { can_control_jobs })
             .await
