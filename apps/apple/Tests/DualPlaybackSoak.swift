@@ -70,13 +70,36 @@ final class DualPlaybackSoak: XCTestCase {
 
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("dual-\(UUID().uuidString)")
-        let library = try await TroveLibrary.initializeLocal(root: directory.path, workspaceId: "default")
+        let library: TroveLibrary
+        let workspaceId: String
+        if let socket = env["TROVE_DUAL_PLATFORM_SOCK"] {
+            let args = ProcessInfo.processInfo.arguments
+            func argument(_ flag: String) -> String? {
+                guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+                return args[i + 1]
+            }
+            let management = URL(fileURLWithPath: socket).deletingLastPathComponent()
+                .appendingPathComponent("management.sock").path
+            workspaceId = "macgui22-p5"
+            try require(socket.hasSuffix("/platform.sock") && socket.hasPrefix("/")
+                && argument("-trove-platform-sock") == socket && argument("-trove-management-sock") == management
+                && argument("-trove-workspace") == workspaceId && argument("-trove-management-token") == ""
+                && args.contains("-trove-read-only"), "Unexpected import service")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            library = try await TroveLibrary.connectDaemon(
+                platformSock: socket, managementSock: management, workspaceId: workspaceId,
+                fileGrantToken: nil, mediaCacheRoot: directory.path, location: .local)
+        } else {
+            try require(mode == "smoke", "The long run requires a live import service")
+            workspaceId = "default"
+            library = try await TroveLibrary.initializeLocal(root: directory.path, workspaceId: workspaceId)
+        }
         let host: UiHostController
         do {
             let app = try TroveUiApp.fromLibrary(library: library, nodeId: "apple-dual", commandStorePath: nil)
             do {
                 host = try UiHostController(appDriver: app, library: library, uiApp: app,
-                                            persistedWorkspaceJson: UiJson.encode(workspace()))
+                                            persistedWorkspaceJson: UiJson.encode(workspace(workspaceId)))
             } catch {
                 _ = try await app.close()
                 throw error
@@ -152,7 +175,7 @@ final class DualPlaybackSoak: XCTestCase {
         XCTAssertEqual(sessions.count, 2)
     }
 
-    private func workspace() -> WorkspaceSnapshot {
+    private func workspace(_ workspaceId: String) -> WorkspaceSnapshot {
         func leaf(_ id: String) -> PaneNode {
             .leaf(Pane(paneId: id, kind: .media(MediaPaneState(
                 binding: nil, positionMs: 0, isPlaying: false, wasPlayingBeforeLeave: false,
@@ -165,7 +188,7 @@ final class DualPlaybackSoak: XCTestCase {
             root: .split(id: "split", axis: .horizontal, ratio: 0.5, first: leaf(panes[0]), second: leaf(panes[1]))
         )
         return WorkspaceSnapshot(
-            workspaceId: "default", activeTabId: tab, activeFixedEntry: nil, focusedPaneId: panes[0],
+            workspaceId: workspaceId, activeTabId: tab, activeFixedEntry: nil, focusedPaneId: panes[0],
             activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: [], unpinnedTabs: [tab],
             fixedBottom: [], tabs: [tab: split], closed: false
         )
