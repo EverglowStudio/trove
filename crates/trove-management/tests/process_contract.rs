@@ -969,16 +969,19 @@ async fn explicit_cancel_drains_provider_and_prevents_publication() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_job_cancel_finishes_while_all_provider_slots_stay_occupied() {
     let h = Harness::open().await;
-    let source = source("blocked", h.platform.identity().await.unwrap());
-    h.management
-        .store
-        .mutate(mutation(source.clone()))
-        .await
-        .unwrap();
+    // A repeated source/target waits for its publication slot before Read.
+    // Use independent sources to saturate only the shared provider limit.
+    let node = h.platform.identity().await.unwrap();
+    let blocked_request = async || {
+        let source = source("blocked", node.clone());
+        let request = submit(&source);
+        h.management.store.mutate(mutation(source)).await.unwrap();
+        request
+    };
     let mut running = Vec::new();
     let capacity = h.host.capacity().per_provider();
     for _ in 0..capacity {
-        let request = submit(&source);
+        let request = blocked_request().await;
         h.management.submit(request.clone()).await.unwrap();
         let execution = h
             .management
@@ -992,7 +995,7 @@ async fn queued_job_cancel_finishes_while_all_provider_slots_stay_occupied() {
         running.push((request.command_id, execution));
     }
     route_counts(&h, capacity, 0).await;
-    let request = submit(&source);
+    let request = blocked_request().await;
     h.management.submit(request.clone()).await.unwrap();
     let execution = h
         .management
