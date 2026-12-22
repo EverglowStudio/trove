@@ -87,9 +87,10 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let catalog = library.catalog();
     let initialized = catalog.initialize().await.unwrap();
     // The receipt preserves the 82 base Catalog v4 IDs. The state also includes
-    // five directory, subscription and enrichment declarations and 40 similarity declarations.
+    // five directory, subscription and enrichment declarations, 40 similarity
+    // declarations and three work reference properties.
     assert_eq!(initialized.created_items.len(), 82);
-    assert_eq!(initialized.state.item_count, 127);
+    assert_eq!(initialized.state.item_count, 130);
     assert!(schema::similarity_schema_installed(&library).await.unwrap());
     let registered_types = library
         .query(
@@ -161,11 +162,22 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
                     | facts::SIM_OVERLAP_MS
                     | facts::SIM_MATCH_NOTE
                     | facts::SIM_CANONICALIZE_RECEIPT
+                    | projection::WORK_REFERENCES_PROPERTY
                     | SUBSCRIPTION_CONFIG_PROPERTY
             )
         );
-        if definition.name == SUBSCRIPTION_CONFIG_PROPERTY {
+        if matches!(
+            definition.name.as_str(),
+            SUBSCRIPTION_CONFIG_PROPERTY | projection::WORK_REFERENCES_PROPERTY
+        ) {
             assert_eq!(definition.value_type, ItemSchemaValueType::Object);
+            assert_eq!(definition.cardinality, ItemSchemaCardinality::One);
+        }
+        if matches!(
+            definition.name.as_str(),
+            projection::PENDING_REPLY_PROPERTY | projection::PENDING_QUOTE_PROPERTY
+        ) {
+            assert_eq!(definition.value_type, ItemSchemaValueType::String);
             assert_eq!(definition.cardinality, ItemSchemaCardinality::One);
         }
         if matches!(
@@ -233,6 +245,9 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             facts::MOVED_FROM_BINDINGS_PROPERTY,
             facts::DATE_FACTS,
             facts::PRESENTATION_FACTS,
+            projection::WORK_REFERENCES_PROPERTY,
+            projection::PENDING_REPLY_PROPERTY,
+            projection::PENDING_QUOTE_PROPERTY,
         ]
         .into_iter()
         .chain(
