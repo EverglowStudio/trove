@@ -4809,6 +4809,69 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertFalse(vp.columnView(at: 1) === col1ViewBefore, "Changed parent selection must replace descendant column")
     }
 
+    func testColumnModeReplacesSameNamedDirectoryButPreservesPagedColumn() async throws {
+        let siblings = ["a", "b"].map {
+            ViewRow(rowId: $0, binding: RowBinding(isDirectory: true), title: "Café")
+        }
+        func snapshot(selection: String, key: JSONValue, count: Int) -> ViewSnapshot {
+            let rows = (0..<count).map { ViewRow(rowId: "\(selection)-\($0)", title: "File \($0)") }
+            let parent = ColumnState(columnIndex: 0, title: "Root", rows: siblings, selection: selection)
+            let child = ColumnState(
+                columnIndex: 1, title: "Café", path: ["Café"], directoryKey: key,
+                rows: rows, residentPageCount: count / 40
+            )
+            return ViewSnapshot(
+                sessionId: "sess-view-1", viewId: "recent_imports", title: "Folders",
+                sourceKind: .directory, layout: .column,
+                columnNavigator: ColumnNavigatorSnapshot(
+                    breadcrumbCollapsedAncestors: [], visibleColumnIndices: [0, 1],
+                    columns: [parent, child], inspectorFile: nil
+                )
+            )
+        }
+
+        let first = snapshot(selection: "a", key: .object(["view": .string("native"), "node": .string("a")]), count: 40)
+        let driver = ContractViewDriver(initial: first)
+        let pane = try await mountPagedList(driver)
+        let parent = try XCTUnwrap(pane.columnView(at: 0))
+        let child = try XCTUnwrap(pane.columnView(at: 1))
+        let table = try XCTUnwrap(pane.columnTableView(at: 1))
+        table.layoutIfNeeded()
+        table.setContentOffset(CGPoint(x: 0, y: 240), animated: false)
+
+        try driver.pushCustomSnapshot { _ in
+            snapshot(selection: "a", key: .object(["node": .string("a"), "view": .string("native")]), count: 80)
+        }
+        try await eventually { pane.currentSnapshot?.columnNavigator?.columns.last?.rows.count == 80 }
+        XCTAssertTrue(pane.columnView(at: 1) === child)
+        XCTAssertEqual(table.contentOffset.y, 240, accuracy: 1)
+
+        try driver.pushCustomSnapshot { _ in
+            snapshot(selection: "b", key: .object(["view": .string("native"), "node": .string("b")]), count: 40)
+        }
+        try await eventually { pane.currentSnapshot?.columnNavigator?.columns.first?.selection == "b" }
+        XCTAssertTrue(pane.columnView(at: 0) === parent)
+        XCTAssertFalse(pane.columnView(at: 1) === child)
+        let replacement = try XCTUnwrap(pane.columnTableView(at: 1))
+        XCTAssertEqual(replacement.contentOffset.y, 0, accuracy: 1)
+
+        // Leaving search in the other Café must not restore this directory's fallback offset.
+        pane.view.layoutIfNeeded()
+        replacement.setContentOffset(CGPoint(x: 0, y: 160), animated: false)
+        XCTAssertEqual(replacement.contentOffset.y, 160, accuracy: 1)
+        try driver.pushCustomSnapshot { old in
+            ViewSnapshot(
+                sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                sourceKind: .directory, layout: .column, search: SearchUiState(isActive: true, queryText: "File")
+            )
+        }
+        try await eventually { pane.currentSnapshot?.search.isActive == true }
+        try driver.pushCustomSnapshot { _ in first }
+        try await eventually { pane.currentSnapshot?.columnNavigator?.columns.first?.selection == "a" }
+        let restored = try XCTUnwrap(pane.columnTableView(at: 1))
+        XCTAssertEqual(restored.contentOffset.y, 0, accuracy: 1)
+    }
+
     // MARK: Deliverable 4: Toolbar Save-As Creates New View ID (A05) & Re-Randomize Persists, Syncs Siblings, & Honors Read-Only (G02)
 
     func testToolbarSaveAsCreatesNewViewIdAndRerandomizeRefreshesSiblingsAndRespectsReadOnly() async throws {

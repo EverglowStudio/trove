@@ -425,8 +425,9 @@ final class ViewPaneViewController: UIViewController {
     private var focusingSearch = false
     private(set) var lastKnownViewportAnchor: ViewportAnchorState?
     private var preSearchViewportAnchor: ViewportAnchorState?
+    private typealias ColumnAnchors = [DirectoryColumnIdentity: (rowId: String?, deltaY: CGFloat, fallbackOffsetY: CGFloat)]
     private struct PendingColumnRestoreTarget {
-        var anchorsByKey: [String: (rowId: String?, deltaY: CGFloat, fallbackOffsetY: CGFloat)]
+        var anchorsByKey: ColumnAnchors
         var continuationRequestsSent: Int = 0
         var lastRequestedKeyByColumn: [Int: String] = [:]
     }
@@ -2021,8 +2022,8 @@ final class ViewPaneViewController: UIViewController {
         }
     }
 
-    private func captureCurrentColumnAnchors() -> [String: (rowId: String?, deltaY: CGFloat, fallbackOffsetY: CGFloat)] {
-        var result: [String: (rowId: String?, deltaY: CGFloat, fallbackOffsetY: CGFloat)] = [:]
+    private func captureCurrentColumnAnchors() -> ColumnAnchors {
+        var result: ColumnAnchors = [:]
         for colView in columnViews {
             result[colView.directoryIdentityKey] = colView.captureScrollAnchor()
         }
@@ -2311,12 +2312,12 @@ final class ViewPaneViewController: UIViewController {
             columnLeafCard.removeFromSuperview()
         }
 
-        // Find longest unchanged prefix of columns matching `(columnIndex, path, title)`.
+        // Find the longest prefix of matching directories.
         var prefixCount = 0
         while prefixCount < columnViews.count && prefixCount < desiredStates.count {
             let existing = columnViews[prefixCount]
             let incoming = desiredStates[prefixCount]
-            if existing.directoryIdentityKey == DirectoryColumnView.identityKey(for: incoming) {
+            if existing.directoryIdentityKey == DirectoryColumnIdentity(incoming) {
                 existing.update(columnState: incoming)
                 prefixCount += 1
             } else {
@@ -3837,10 +3838,23 @@ final class GalleryTileCell: UICollectionViewCell {
 
 // MARK: - Single Directory Column View (Incremental Column Layout A02/A07)
 
+private enum DirectoryColumnIdentity: Hashable {
+    case directory(index: Int, key: JSONValue)
+    case display(index: Int, path: [String], title: String)
+
+    init(_ state: ColumnState) {
+        if let key = state.directoryKey {
+            self = .directory(index: state.columnIndex, key: key)
+        } else {
+            self = .display(index: state.columnIndex, path: state.path, title: state.title)
+        }
+    }
+}
+
 @MainActor
 private final class DirectoryColumnView: UIView, UITableViewDataSource, UITableViewDelegate {
     private(set) var columnState: ColumnState
-    var directoryIdentityKey: String { Self.identityKey(for: columnState) }
+    var directoryIdentityKey: DirectoryColumnIdentity { DirectoryColumnIdentity(columnState) }
     var columnTableView: UITableView { tableView }
 
     var onSelectRow: ((Int, ViewRow) -> Void)?
@@ -3854,10 +3868,6 @@ private final class DirectoryColumnView: UIView, UITableViewDataSource, UITableV
     private var lastNextRequestKey: String?
     private var lastPrevRequestKey: String?
     private var isAdjustingScrollOffset = false
-
-    static func identityKey(for state: ColumnState) -> String {
-        "\(state.columnIndex)|\(state.path.joined(separator: "/"))|\(state.title)"
-    }
 
     init(columnState: ColumnState) {
         self.columnState = columnState
