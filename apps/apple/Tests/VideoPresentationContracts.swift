@@ -218,7 +218,7 @@ final class VideoPresentationContracts: XCTestCase {
         catch let error as LibraryError { throw Failure.pairOpen(error) }
         catch { throw Failure.playback }
         var failure: Failure?
-        do { try await collect(input, .library(library, pair, shared: shared), 100) }
+        do { try await collect(input, .library(library, pair, shared: shared), 100, concurrentRead: shared ? directory.appendingPathComponent("trigger") : nil) }
         catch { failure = error as? Failure ?? .playback }
         guard let report = try? await library.close(), report.firstError == nil, report.cleanupErrors.isEmpty,
               report.mediaDrained, report.cacheClosed, report.clientLocalDrained, report.hostClosed == (shared ? nil : true)
@@ -226,7 +226,7 @@ final class VideoPresentationContracts: XCTestCase {
         if let failure { throw failure }
     }
 
-    private func collect(_ input: Input, _ source: Source, _ count: Int) async throws {
+    private func collect(_ input: Input, _ source: Source, _ count: Int, concurrentRead: URL? = nil) async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive })
         // Wait for the launch controller to finish installing the actual Catalyst window.
@@ -246,8 +246,8 @@ final class VideoPresentationContracts: XCTestCase {
         defer { surface.removeFromSuperview() }
         var samples: [Sample] = []
         do {
-            for _ in 0..<count {
-                let sample = try await measure(input, source, surface)
+            for index in 0..<count {
+                let sample = try await measure(input, source, surface, index == 0 ? concurrentRead : nil)
                 samples.append(sample)
                 print("E03 \(source.group) sample=\(samples.count) openMs=\(sample.openMs) seekMs=\(sample.seekMs)")
             }
@@ -284,7 +284,8 @@ final class VideoPresentationContracts: XCTestCase {
         add(attachment)
     }
 
-    private func measure(_ input: Input, _ source: Source, _ surface: VideoSurface.SurfaceView) async throws -> Sample {
+    private func measure(_ input: Input, _ source: Source, _ surface: VideoSurface.SurfaceView,
+                         _ concurrentRead: URL?) async throws -> Sample {
         switch source {
         case let .file(local):
             let start = CACurrentMediaTime()
@@ -308,7 +309,7 @@ final class VideoPresentationContracts: XCTestCase {
                       info.file.hash == pair.hash, info.file.size == pair.size,
                       descriptor.identity == .cas(hash: pair.hash), descriptor.size == pair.size
                 else { throw Failure.version }
-                result = .success(try await present(input, surface, session, start))
+                result = .success(try await present(input, surface, session, start, concurrentRead))
             } catch { result = .failure(error) }
             do { try await selected.close() } catch { throw Failure.incompleteClose }
             return try result.get()
@@ -316,7 +317,7 @@ final class VideoPresentationContracts: XCTestCase {
     }
 
     private func present(_ input: Input, _ surface: VideoSurface.SurfaceView,
-                         _ session: TroveMediaSession, _ openStart: Double) async throws -> Sample {
+                         _ session: TroveMediaSession, _ openStart: Double, _ concurrentRead: URL? = nil) async throws -> Sample {
         let source = session.snapshot().source
         let bridge = TroveVideoBridge(session: session) { _ in XCTFail("E03 backend report failed") }
         let requests: UniFfiStream<BackendRequest>
@@ -360,6 +361,11 @@ final class VideoPresentationContracts: XCTestCase {
         do {
             let initial = session.snapshot().generation
             let first = try await awaitFrame(initial, openStart, 0, input.firstRGB)
+            // Signal the separate mount reader between timed intervals, while the original is held.
+            if let concurrentRead {
+                let unixUs = UInt64(Date().timeIntervalSince1970 * 1_000_000)
+                try Data(String(unixUs).utf8).write(to: concurrentRead, options: .withoutOverwriting)
+            }
             let seekStart = CACurrentMediaTime()
             let request = try session.command(command: .seek(positionUs: input.seekUs))
             guard request.source == source, request.generation > initial else { throw Failure.playback }
