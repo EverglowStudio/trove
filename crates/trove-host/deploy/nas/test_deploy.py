@@ -2223,23 +2223,26 @@ class RollingHostUpgrade(unittest.TestCase):
                 self._formal_call(action)
         self.assertEqual(self.epoch, 11)
 
-    def test_formal_publisher_main_requires_both_locks_and_refuses_aliases(self):
-        self._publisher()
+    def _target_main(self, *args, request=None):
         # Exercise the target parser and lock descriptors on systems without flock(1).
         def flock(command, **kwargs):
             self.assertEqual(command[:2], ["flock", "-n"])
             fcntl.flock(int(command[2]), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+        argv = ["-", str(self.ns["SCRIPT"]), *args, "--project", "test", "--session", "sess-roll"]
+        with patch.object(sys, "argv", argv), patch.object(Path, "cwd", return_value=self.root), \
+                patch.dict(os.environ, TROVE_DEPLOY_REGISTRY=str(self.registry)), \
+                patch.object(subprocess, "run", flock), \
+                io.BufferedReader(io.BytesIO(json.dumps(request).encode() + b"\n")) as stream, \
+                patch.dict(self.ns, SOURCE=stream, facts={}):
+            self.ns["main"]()
+            return self.ns["facts"].copy()
+
+    def test_formal_publisher_main_requires_both_locks_and_refuses_aliases(self):
+        self._publisher()
+
         def invoke(action, mode):
-            argv = ["-", str(self.root / "deploy"), action, "--operation-id", "register", mode,
-                    "--project", "test", "--session", "sess-roll"]
-            with patch.object(sys, "argv", argv), patch.object(Path, "cwd", return_value=self.root), \
-                    patch.dict(os.environ, TROVE_DEPLOY_REGISTRY=str(self.registry)), \
-                    patch.object(subprocess, "run", flock), \
-                    io.BufferedReader(io.BytesIO(json.dumps(self.request).encode() + b"\n")) as stream, \
-                    patch.dict(self.ns, SOURCE=stream):
-                self.ns["main"]()
-                return self.ns["facts"].copy()
+            return self._target_main(action, "--operation-id", "register", mode, request=self.request)
 
         for alias in ("deploy", "rollback", "host-rollout"):
             with self.assertRaisesRegex(self.refused, "invalid_handoff_request"):
@@ -2892,6 +2895,115 @@ class RollingHostUpgrade(unittest.TestCase):
         self.assertEqual(self.ns["read_committed_slot"]()["active_ingress_image"], self.ing_img3)
         self.assertEqual(self.containers["analyzer-1"], analyzer_before)
 
+    def _script_update(self):
+        candidate = self.base / "candidate"
+        candidate.mkdir()
+        for name in ("deploy", "compose.rolling.yaml"):
+            (candidate / name).write_bytes(Path(__file__).with_name(name).read_bytes())
+        script = candidate / "deploy"
+        script.write_bytes(script.read_bytes() + b"\n# candidate\n")
+        self.ns["SCRIPT"] = script
+        return ["enable-rolling", "--from-deploy-sha256", self.ns["sha256_file"](self.root / "deploy"),
+                "--to-deploy-sha256", self.ns["sha256_file"](script),
+                "--to-rolling-compose-sha256", self.ns["sha256_file"](candidate / "compose.rolling.yaml")]
+
+    def test_live_script_upgrade_keeps_current_stack_and_transfers(self):
+        self._publisher()
+        installed = self.root / "deploy"
+        installed.write_bytes(b"#!/bin/sh\n# trove-nas-deploy-protocol: 1\n# trove-nas-handoff: 1\n")
+        marker = self.ns["marker"]
+        reg = json.loads(marker.read_bytes())
+        reg.update(deploy_sha256=self.ns["sha256_file"](installed))
+        marker.write_text(json.dumps(reg))
+        update = self._script_update()
+        controls = [self.root / name for name in ("compose.rolling.yaml", "session-manifest.json", "active_slot", "current")]
+        originals = [(p.stat().st_ino, p.read_bytes()) for p in controls]
+        services = json.loads(json.dumps(self.containers))
+        before = marker.read_bytes(), installed.read_bytes()
+        preview = self._target_main(*update, "--dry-run")
+        self.assertTrue(preview["analyzer"]["verified"])
+        self.assertEqual(preview["from_rolling_compose_sha256"], update[6])
+        self.assertEqual((marker.read_bytes(), installed.read_bytes()), before)
+        self.assertEqual(self._target_main(*update, "--apply")["installed_deploy"], update[4])
+        receipt = json.loads(marker.read_bytes())["rolling_enable_receipt"]
+        self.assertEqual(receipt["from_rolling_compose_sha256"], receipt["to_rolling_compose_sha256"])
+        self.assertEqual(installed.read_bytes(), self.ns["SCRIPT"].read_bytes())
+        after = marker.stat().st_ino, installed.stat().st_ino
+        self._target_main(*update, "--apply")
+        self.assertEqual((marker.stat().st_ino, installed.stat().st_ino), after)
+        self.assertEqual([(p.stat().st_ino, p.read_bytes()) for p in controls], originals)
+        self.assertEqual(self.containers, services)
+        self.assertEqual(self.sup_transfers["test-worker-supervisor-1"], [2, 1, 0])
+        self.assertTrue(all(event[0] == "host-status" for event in self.events))
+        self.assertFalse(self.book.exists())
+
+    def test_live_script_requires_pins_and_rejects_legacy_authority(self):
+        self._publisher()
+        update = self._script_update()
+        marker = self.ns["marker"]
+        before = marker.read_bytes()
+        for mode in ("--dry-run", "--apply"):
+            for i in (1, 3, 5):
+                with self.assertRaisesRegex(self.refused, "rolling_template_checksums_required"):
+                    self._target_main(*update[:i], *update[i + 2:], mode)
+            for name in ("trove-nas-authority.json", "trove-nas-operations.json"):
+                path = self.registry / name
+                self.ns["write"](path, "{}")
+                with self.assertRaisesRegex(self.refused, "legacy_handoff_registry"):
+                    self._target_main(*update, mode)
+                self.assertEqual(path.read_bytes(), b"{}")
+                path.unlink()
+        # A matching checksum does not make an earlier protocol a valid candidate.
+        candidate = self.ns["SCRIPT"]
+        candidate.write_bytes(b"#!/bin/sh\n# trove-nas-handoff: 2\n")
+        update[4] = self.ns["sha256_file"](candidate)
+        with self.assertRaisesRegex(self.refused, "unsupported_handoff_protocol"):
+            self._target_main(*update, "--apply")
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual(self.ns["sha256_file"](self.root / "deploy"), update[2])
+
+    def test_live_script_preserves_registered_publisher_through_interruption(self):
+        self._publisher()
+        self._register()
+        update = self._script_update()
+        marker = self.ns["marker"]
+        policy = json.loads(marker.read_bytes())["rolling_publisher"]
+        book = self.book.read_bytes()
+        write = self.ns["write"]
+
+        def interrupted(path, data, **kwargs):
+            write(path, data, **kwargs)
+            if path == self.root / "deploy":
+                raise OSError("interrupted")
+
+        with patch.dict(self.ns, write=interrupted), self.assertRaisesRegex(OSError, "interrupted"):
+            self._target_main(*update, "--apply")
+        self.assertIn("pending_rolling_enable", json.loads(marker.read_bytes()))
+        self.assertTrue(self._target_main(*update, "--dry-run")["resuming_enable"])
+        self._target_main(*update, "--apply")
+        self.assertEqual(json.loads(marker.read_bytes())["rolling_publisher"], policy)
+        self.assertEqual(self.book.read_bytes(), book)
+        self.ns["SCRIPT"] = self.root / "deploy"
+        self._formal_stage("one", "r2")
+        self.assertEqual(self._formal_call()["operation_state"], "verified")
+
+    def test_live_script_refuses_unresolved_handoff(self):
+        self._publisher()
+        self._register()
+        self._formal_prepare("one", "r2")
+        update = self._script_update()
+        for stage in ("prepared", "staged"):
+            if stage == "staged":
+                with patch.dict(self.ns, SCRIPT=self.root / "deploy"):
+                    self._formal_call("rolling-prepare")
+                self._advance(638)
+            before = self.book.read_bytes(), self.ns["marker"].read_bytes()
+            for mode in ("--dry-run", "--apply"):
+                with self.assertRaisesRegex(self.refused, "handoff_reconciliation_required"):
+                    self._target_main(*update, mode)
+            self.assertEqual((self.book.read_bytes(), self.ns["marker"].read_bytes()), before)
+            self.assertEqual(self.ns["sha256_file"](self.root / "deploy"), update[2])
+
     def prepare_live_template(self):
         # Reconstruct the exact preceding template by removing only the
         # supervisor entry. Neither the NAS slot nor any service may differ.
@@ -3107,7 +3219,7 @@ class RollingHostUpgrade(unittest.TestCase):
             (old + b"# previous version\n", new + b"# previous version\n", old + b"# previous version\n"),
             (old + b"# another source\n", new, old + b"# another source\n"),
             (new, new, old),
-            (new, new, new),
+            (new, new, new + b"# changed session\n"),
             (old, old, old),
         ]:
             installed.write_bytes(source)
@@ -3118,9 +3230,13 @@ class RollingHostUpgrade(unittest.TestCase):
                 self.ns["locked"]("enable-rolling", args)
             self.assertEqual(installed.read_bytes(), source)
             self.assertEqual(self.ns["marker"].read_bytes(), marker)
-        installed.write_bytes(old)
+        installed.write_bytes(new)
         candidate.write_bytes(new)
         args.to_rolling_compose_sha256 = hashlib.sha256(new).hexdigest()
+        session.write_text(json.dumps(dict(json.loads(before), rolling_compose_sha256=args.to_rolling_compose_sha256)))
+        with self.assertRaisesRegex(self.refused, "unsupported_handoff_protocol"):
+            self.ns["locked"]("enable-rolling", args)
+        installed.write_bytes(old)
         session.write_bytes(before)
         self.slot_meta["test-nas-blue-1"]["holds_root_lock"] = False
         with self.assertRaisesRegex(self.refused, "active_slot_not_writer"):

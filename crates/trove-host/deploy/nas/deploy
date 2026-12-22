@@ -1075,7 +1075,7 @@ def enable_rolling(args, reg, releases):
         check(isinstance(receipt, dict)
               and set(receipt) in (receipt_keys, receipt_keys | {from_template})
               and (from_template not in receipt or (
-                  receipt[from_template] == PRE_SUPERVISOR_SCRATCH_SHA256
+                  receipt[from_template] in (PRE_SUPERVISOR_SCRATCH_SHA256, SUPERVISOR_SCRATCH_SHA256)
                   and receipt["to_rolling_compose_sha256"] == SUPERVISOR_SCRATCH_SHA256))
               and all(isinstance(receipt[k], str) and bool(re.fullmatch(r"[0-9a-f]{64}", receipt[k])) for k in receipt),
               "invalid_rolling_enable_receipt")
@@ -1133,15 +1133,23 @@ def enable_rolling(args, reg, releases):
     old, new = PRE_SUPERVISOR_SCRATCH_SHA256, SUPERVISOR_SCRATCH_SHA256
     saved = session.get("rolling_compose_sha256")
     resume_live = pending is not None and from_template in pending
-    fresh = (pending is None and installed_rolling_compose == saved == old
-             and (receipt is None or receipt["to_rolling_compose_sha256"] == old))
-    replay = (receipt_from is not None and receipt.get(from_template) == old
+    fresh = (pending is None and installed_rolling_compose == saved
+             and (saved == old or (saved == new and recorded_deploy != candidate_deploy))
+             and (receipt is None or receipt["to_rolling_compose_sha256"] == saved))
+    replay = (receipt_from is not None and from_template in receipt
               and installed_rolling_compose == saved == new)
+    source_template = pending[from_template] if resume_live else receipt[from_template] if replay else saved
+    script_only = source_template == new
     if resume_live:
-        check(pending[from_template] == old and candidate_rolling_compose == new
-              and (saved, installed_rolling_compose) in ((old, old), (old, new), (new, new))
-              and (installed_rolling_compose == old or installed_deploy == candidate_deploy)
-              and set(pending["dir_identities"]) == set(ROLLING_BINDS), "rolling_enable_conflict")
+        # A script-only retry must still see the same template on both sides.
+        if script_only:
+            check(installed_rolling_compose == saved == new, "rolling_enable_conflict")
+        else:
+            check(source_template == old and (saved, installed_rolling_compose) in ((old, old), (old, new), (new, new))
+                  and (installed_rolling_compose == old or installed_deploy == candidate_deploy),
+                  "rolling_enable_conflict")
+        check(candidate_rolling_compose == new and set(pending["dir_identities"]) == set(ROLLING_BINDS),
+              "rolling_enable_conflict")
 
     containers, networks = resources()
     selected = [c for c in containers if scoped(c)]
@@ -1164,8 +1172,18 @@ def enable_rolling(args, reg, releases):
     if live:
         source_deploy = receipt_from if replay else recorded_deploy
         check(args.to_deploy_sha256 == candidate_deploy and args.to_rolling_compose_sha256 == new
-              and (not args.apply or args.from_deploy_sha256 == source_deploy),
+              and ((not script_only and not args.apply) or args.from_deploy_sha256 == source_deploy),
               "rolling_template_checksums_required")
+        if script_only:
+            def protocols(script):
+                return [line.partition(b":")[2].strip() for line in script.splitlines()[:8]
+                        if line.startswith(b"# trove-nas-handoff:")]
+
+            previous = protocols(installed_deploy_bytes)
+            # Early deployments of this template only declared the deploy protocol.
+            check((previous in ([b"1"], [b"2"], [b"3"]) or (
+                not previous and b"# trove-nas-deploy-protocol: 1" in installed_deploy_bytes.splitlines()[:8]
+            )) and protocols(deploy_bytes) == [b"3"], "unsupported_handoff_protocol")
         check(current and not session.get("pending_image"), "rolling_enable_conflict")
         values = releases[env_path(current)]
         validate_rolling_binds(values)
@@ -1173,7 +1191,7 @@ def enable_rolling(args, reg, releases):
         guard_tree(scratch_root)
         owner = live_template_owner(selected, values)
         record_analyzer_facts(verified)
-        facts.update(live_supervisor_scratch=True, from_rolling_compose_sha256=old,
+        facts.update(live_supervisor_scratch=not script_only, from_rolling_compose_sha256=source_template,
                      from_deploy_sha256=source_deploy, active_slot=owner[0])
     if current:
         cur_vals = releases[env_path(current)]
@@ -1274,7 +1292,7 @@ def enable_rolling(args, reg, releases):
             dir_identities={name: ident for name, (kind, ident) in dir_states.items() if ident is not None},
         )
         if live:
-            pending[from_template] = old
+            pending[from_template] = source_template
         reg["pending_rolling_enable"] = pending
         write(marker, json.dumps(reg), replace=True)
         with history_dir(registry) as reg_fd:
@@ -1335,17 +1353,18 @@ def enable_rolling(args, reg, releases):
             with history_dir(root) as root_fd:
                 os.fsync(root_fd)
 
-        session["rolling"] = True
-        session["rolling_compose_sha256"] = candidate_rolling_compose
-        for name, ident in final_dir_ids.items():
-            session["created_dirs"][name] = ident
-        if legacy_pre_rolling is not None and "legacy_pre_rolling_release" not in session:
-            session["legacy_pre_rolling_release"] = legacy_pre_rolling
-        if not live and "legacy_from_deploy_sha256" not in session:
-            session["legacy_from_deploy_sha256"] = pending["from_deploy_sha256"]
-        session.pop("pending_image", None)
-        mutated_stack = True
-        save_session()
+        if not (live and script_only):
+            session["rolling"] = True
+            session["rolling_compose_sha256"] = candidate_rolling_compose
+            for name, ident in final_dir_ids.items():
+                session["created_dirs"][name] = ident
+            if legacy_pre_rolling is not None and "legacy_pre_rolling_release" not in session:
+                session["legacy_pre_rolling_release"] = legacy_pre_rolling
+            if not live and "legacy_from_deploy_sha256" not in session:
+                session["legacy_from_deploy_sha256"] = pending["from_deploy_sha256"]
+            session.pop("pending_image", None)
+            mutated_stack = True
+            save_session()
 
         reg["rolling"] = True
         reg["deploy_sha256"] = candidate_deploy
@@ -1359,7 +1378,7 @@ def enable_rolling(args, reg, releases):
                 after, analyzers = rolling_containers()
             verify_analyzers_unchanged(verified, analyzers)
             check(live_template_owner(after, values) == owner, "rolling_owner_changed")
-            reg["rolling_enable_receipt"][from_template] = old
+            reg["rolling_enable_receipt"][from_template] = source_template
         reg.pop("pending_rolling_enable", None)
         write(marker, json.dumps(reg), replace=True)
         with history_dir(registry) as reg_fd:
@@ -5927,37 +5946,25 @@ def writer_snapshot(host, slot, status=None):
                                                    status["pid"], status["build_digest"]]))
 
 
+def handoff_utc(value):
+    check(isinstance(value, str) and re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)", value), "approval_expired")
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise Refused("approval_expired") from None
+
+
 def check_window(plan):
     now = datetime.datetime.now(datetime.timezone.utc)
-
-    def utc(value):
-        check(isinstance(value, str) and re.fullmatch(
-            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)", value), "approval_expired")
-        try:
-            return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            raise Refused("approval_expired") from None
-
-    start = utc(plan["created_at"]) if "created_at" in plan else now
-    check(start <= now < utc(plan["expires_at"]), "approval_expired")
+    start = handoff_utc(plan["created_at"]) if "created_at" in plan else now
+    check(start <= now < handoff_utc(plan["expires_at"]), "approval_expired")
 
 
-class HostHandoff:
-    """One publisher-authorized transition between active slots, under both deployment locks."""
-
-    NONBLOCKING = ("prepared", "rejected", "verified")
-
-    def __init__(self, args):
-        query = getattr(args, "action", None) == "rolling-status" and args.session is None
-        check(session and session.get("ephemeral") is False and (query or args.session == session["session"])
-              and args.project == project and is_rolling_stack(), "formal_rolling_session_required")
+class PublisherRegistry:
+    def __init__(self):
         check_handoff_registry()
         self.registration = private_record(marker.name)
-        check(SCRIPT == root / "deploy" and sha256_file(SCRIPT) == self.registration["deploy_sha256"],
-              "wrong_installed_deploy")
-        check(args.operation_id and re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", args.operation_id),
-              "invalid_operation_id")
-        self.args = args
         self.target = operation_digest([project, str(root), session["session"], session["created_dirs"]])
         self.book = registry / ("trove-nas-operations." + project + ".json")
         self.policy = self.registration.get("rolling_publisher")
@@ -5978,6 +5985,36 @@ class HostHandoff:
               and self.ledger["publisher_sha256"] == operation_digest(self.policy)
               and isinstance(self.ledger["operations"], dict), "invalid_handoff_registry")
         self.operations = self.ledger["operations"]
+
+    def check_script_update(self):
+        if self.policy is None:
+            return
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for row in self.operations.values():
+            # An unused preview binds the installed script until it expires.
+            # Once staging starts, expiry never resolves an ambiguous outcome.
+            check(row["state"] in ("verified", "rejected") or (
+                row["state"] == "prepared" and handoff_utc(row["plan"]["expires_at"]) <= now
+            ), "handoff_reconciliation_required")
+
+
+class HostHandoff(PublisherRegistry):
+    """One publisher-authorized transition between active slots, under both deployment locks."""
+
+    NONBLOCKING = ("prepared", "rejected", "verified")
+
+    def __init__(self, args):
+        query = getattr(args, "action", None) == "rolling-status" and args.session is None
+        check(session and session.get("ephemeral") is False and (query or args.session == session["session"])
+              and args.project == project and is_rolling_stack(), "formal_rolling_session_required")
+        super().__init__()
+        check(SCRIPT == root / "deploy" and sha256_file(SCRIPT) == self.registration["deploy_sha256"],
+              "wrong_installed_deploy")
+        check(args.operation_id and re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", args.operation_id),
+              "invalid_operation_id")
+        self.args = args
+        if self.policy is None:
+            return
         self.row = self.operations.get(args.operation_id)
         if self.row is not None:
             self.plan = self.row["plan"]
@@ -6332,7 +6369,9 @@ def locked(action, args):
                 HostHandoff(args).operate(action)
             return
         if action in ("install-deploy", "upgrade-layout", "enable-rolling"):
-            # Even pending image recovery must leave an incompatible installation untouched.
+            # Check before any script replacement or pending image recovery.
+            if reg.get("rolling") is True and session.get("ephemeral") is False:
+                PublisherRegistry().check_script_update()
             releases = rollout_releases()
         is_read_only = plugins_only or action in ("state", "upgrade-layout", "enable-rolling", "profile-material") or (
             action in ("prune", "install-deploy", "history-input") and not args.apply)
