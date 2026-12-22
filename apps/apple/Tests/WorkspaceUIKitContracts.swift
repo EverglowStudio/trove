@@ -5400,7 +5400,9 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let mediaVC = try XCTUnwrap(root.paneTreeController.mediaStageController(for: splitMediaPane.paneId))
         try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "f-vid-3" }
         let timeline = try XCTUnwrap(findView(withAccessibilityId: "trove.video-seek", in: mediaVC.view) as? MediaSeekSlider)
-        let volume = try XCTUnwrap(findView(withAccessibilityId: "trove.media.volume", in: mediaVC.view))
+        let volume = try XCTUnwrap(findView(withAccessibilityId: "trove.media.volume", in: mediaVC.view) as? UISlider)
+        XCTAssertEqual(mediaVC.overrideUserInterfaceStyle, .dark)
+        XCTAssertFalse(volume.isContinuous)
         XCTAssertFalse(timeline.isHidden)
         XCTAssertFalse(volume.isHidden)
         XCTAssertFalse(timeline.isContinuous)

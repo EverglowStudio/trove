@@ -184,6 +184,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        // The canvas and overlays stay black even when the surrounding workspace is light.
+        overrideUserInterfaceStyle = .dark
         view.backgroundColor = .black
         view.accessibilityIdentifier = "trove.media-stage.\(paneId)"
 
@@ -386,7 +388,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         let manualMuted = currentSnapshot?.userMuted ?? false
         let resolvedMuted = manualMuted ? true : effectiveMuted
         self.effectiveMuted = resolvedMuted
-        volumeSlider.value = appliedVolume
+        if !volumeSlider.isTracking { volumeSlider.value = appliedVolume }
         updateAudioControlsAppearance()
         if let backend = videoBackend {
             _ = await backend.setAudio(muted: resolvedMuted, volume: Double(appliedVolume))
@@ -600,7 +602,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
         // Top floating overlay bar
         topOverlayBar.translatesAutoresizingMaskIntoConstraints = false
-        topOverlayBar.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        topOverlayBar.backgroundColor = UIColor.black.withAlphaComponent(0.65)
         view.addSubview(topOverlayBar)
 
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -660,6 +662,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         muteButton.accessibilityIdentifier = "trove.media.mute"
         muteButton.addTarget(self, action: #selector(handleMuteTapped), for: .touchUpInside)
 
+        volumeSlider.isContinuous = false
+        volumeSlider.accessibilityLabel = "Volume"
         volumeSlider.minimumValue = 0
         volumeSlider.maximumValue = 1
         volumeSlider.value = 1
@@ -802,6 +806,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private func applyStageSnapshot(_ snapshot: MediaStageSnapshot) {
         if snapshot.mediaGeneration != currentSnapshot?.mediaGeneration ||
             snapshot.currentTarget?.fileId != currentSnapshot?.currentTarget?.fileId {
+            volumeSlider.cancelTracking(with: nil)
             seekSlider.resetTarget()
         }
         currentSnapshot = snapshot
@@ -853,7 +858,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             effectiveMuted = true
         }
         appliedVolume = snapshot.volume
-        volumeSlider.value = snapshot.volume
+        if !volumeSlider.isTracking { volumeSlider.value = snapshot.volume }
         updateAudioControlsAppearance()
 
         // B05 + S3A P1-5: Keep restored seek armed across delayed open, open failure, and `SeekCompleted`
