@@ -89,7 +89,18 @@ final class DisplayPerformanceContracts: XCTestCase {
         try await scroll(recent, .list, clock, seconds)
 
         _ = await host.dispatchView(sessionId: recent.sessionId, .setLayout(layout: .gallery))
-        try await clock.until("gallery") { visibleRows(recent, .gallery) }
+        do {
+            try await clock.until("gallery") { visibleRows(recent, .gallery) }
+        } catch {
+            let grid = recent.galleryGridCollectionView
+            let state = recent.currentSnapshot
+            print("E06 gallery active=\(host.workspaceSnapshot?.activeTabId == recent.tabId) "
+                + "ready=\(state?.phase == .ready) layout=\(state?.layout == .gallery) "
+                + "visible=\(onScreen(grid)) rows=\(state?.rows.count ?? 0) "
+                + "cells=\(grid.visibleCells.count) stale=\(recent.staleCollectionRequestCount) "
+                + "modal=\(grid.window?.rootViewController?.presentedViewController != nil)")
+            throw error
+        }
         try verifyCollectionSwitch(recent, .gallery)
         try await scroll(recent, .gallery, clock, seconds)
 

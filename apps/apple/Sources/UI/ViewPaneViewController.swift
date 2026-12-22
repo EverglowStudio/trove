@@ -1471,9 +1471,18 @@ final class ViewPaneViewController: UIViewController {
             renderedSections = []
             outgoing.reloadData()
         }
+        // A visible-window acknowledgement updates the scroll anchor, not the cells.
+        // Keep the existing collection and its presentation layer alive while scrolling.
+        let rowsChanged = previousLayout != snapshot.layout
+            || windowChanged || previousSnapshot?.rows != snapshot.rows
+            || previousSnapshot?.sections != snapshot.sections
+        let needsReload = rowsChanged || previousSnapshot?.selection != snapshot.selection
+            || previousSnapshot?.listColumns != snapshot.listColumns
+            || previousSnapshot?.sourceKind != snapshot.sourceKind
+            || previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling
         currentSnapshot = snapshot
-        renderedSections = Self.buildRenderedSections(from: snapshot)
-        activeCollection?.reloadData()
+        if rowsChanged { renderedSections = Self.buildRenderedSections(from: snapshot) }
+        if needsReload { activeCollection?.reloadData() }
 
         if previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling {
             refreshConnectionAndTargetBadge()
@@ -1541,6 +1550,7 @@ final class ViewPaneViewController: UIViewController {
         // A03/A07: Restore visual scroll anchor + pixel offset after exiting search, switching layouts,
         // or relocating a page — NEVER stomping an exact sliding-window eviction compensation!
         if !didCompensateSlidingWindow,
+           rowsChanged || exitingSearch || previousSnapshot?.generation != snapshot.generation,
            snapshot.layout == .list || snapshot.layout == .gallery,
            !snapshot.rows.isEmpty
         {
@@ -1592,7 +1602,7 @@ final class ViewPaneViewController: UIViewController {
             lastRestoredAnchorKey = "\(snapshot.generation)|\(snapshot.layout.rawValue)|\(firstId)|\(effectiveRowId)"
         }
 
-        if snapshot.layout == .gallery {
+        if snapshot.layout == .gallery, rowsChanged || previousSnapshot?.generation != snapshot.generation {
             syncGalleryThumbnailViewport()
         }
         // 3A-P1-8: Sync context changes back to Workspace so split clones & restart preserve full context.
