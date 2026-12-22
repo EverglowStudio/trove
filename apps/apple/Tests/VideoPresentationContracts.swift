@@ -59,6 +59,19 @@ private final class PresentationLayer: CAMetalLayer, WFTMPVFrameProbe {
         }
     }
 
+    func timeoutSummary(generation: UInt64, after start: Double, expected: [UInt8]) -> String {
+        // Inspect one consistent snapshot outside the lock. Callbacks may arrive out of order.
+        let samples = frames.withLock { $0 }
+        guard let latest = samples.max(by: { $0.presented < $1.presented }) else {
+            return "presentations=0 latest=none"
+        }
+        let candidates = samples.filter { $0.generation == generation && $0.acquired >= start }
+        let matching = candidates.filter { matches($0.rgb, expected) }.count
+        return "presentations=\(samples.count) generationAndTimeMatches=\(candidates.count) rgbAlsoMatches=\(matching)"
+            + " latestGeneration=\(latest.generation) latestRGB=\(latest.rgb)"
+            + " acquiredFromStartMs=\((latest.acquired - start) * 1000) presentedFromStartMs=\((latest.presented - start) * 1000)"
+    }
+
     func first(generation: UInt64, after: Double, expected: [UInt8]) -> Presentation? {
         frames.withLock { values in
             values.filter {
@@ -380,6 +393,7 @@ final class VideoPresentationContracts: XCTestCase {
         }
         func awaitFrame(_ generation: UInt64, _ start: Double, _ position: UInt64,
                         _ rgb: [UInt8]) async throws -> Presentation {
+            var last: (phase: MediaPhase, position: UInt64?, reports: UInt64)?
             while CACurrentMediaTime() - start < 15 {
                 guard let window = surface.window, window.isKeyWindow, !window.isHidden,
                       window.windowScene?.activationState == .foregroundActive,
@@ -394,8 +408,16 @@ final class VideoPresentationContracts: XCTestCase {
                    let frame = layer.first(generation: generation, after: start, expected: rgb) {
                     return frame
                 }
+                last = (state.phase, state.observedPositionUs, state.presentedReports)
                 try await Task.sleep(for: .milliseconds(10))
             }
+            let elapsedMs = (CACurrentMediaTime() - start) * 1000
+            let frames = layer.timeoutSummary(generation: generation, after: start, expected: rgb)
+            let snapshot = last.map { poll in
+                "phase=\(poll.phase) observedUs=\(poll.position.map { String($0) } ?? "none") reports=\(poll.reports)"
+            } ?? "snapshot=none"
+            print("E03 missingPresentation operation=\(position == 0 ? "open" : "seek") elapsedMs=\(elapsedMs) timeoutMs=15000"
+                  + " targetGeneration=\(generation) targetUs=\(position) targetRGB=\(rgb) \(snapshot) \(frames)")
             throw Failure.missingPresentation
         }
 
