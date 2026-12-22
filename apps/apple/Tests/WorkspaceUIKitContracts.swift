@@ -6295,7 +6295,22 @@ final class WorkspaceUIKitContracts: XCTestCase {
         vp.compactListCollectionView.setContentOffset(CGPoint(x: 0, y: desiredOffsetY), animated: false)
         vp.compactListCollectionView.layoutIfNeeded()
         let savedVisualDelta = cellTopBefore - vp.compactListCollectionView.contentOffset.y
-        let anchorCell = try XCTUnwrap(vp.compactListCollectionView.cellForItem(at: anchorIndexBefore))
+        // UICollectionView may reassign a cell to a prefetched path during the batch.
+        // Capture the rendered identity and position, not a reference to a reusable cell.
+        func visibleRows() throws -> [String: CGFloat] {
+            let list = vp.compactListCollectionView
+            var positions: [String: CGFloat] = [:]
+            for path in list.indexPathsForVisibleItems {
+                let cell = try XCTUnwrap(list.cellForItem(at: path))
+                let id = try XCTUnwrap(cell.accessibilityIdentifier)
+                let row = try XCTUnwrap(vp.currentSnapshot?.rows[path.item])
+                XCTAssertEqual(id, "trove.view.list.row." + row.rowId)
+                XCTAssertNil(positions.updateValue(cell.frame.minY - list.contentOffset.y, forKey: id))
+            }
+            return positions
+        }
+        let beforePage = try visibleRows()
+        XCTAssertNotNil(beforePage["trove.view.list.row.row-170"])
 
         // Trigger Page 4 load -> Page 1 (`row-001..row-064`) evicts, window shifts to `row-065..row-256`!
         _ = await host.dispatchView(sessionId: "sess-evict", .requestPage(direction: .next))
@@ -6308,7 +6323,11 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let visualDeltaAfter = cellTopAfter - vp.compactListCollectionView.contentOffset.y
         let visibleAnchor = try XCTUnwrap(vp.compactListCollectionView.cellForItem(at: IndexPath(item: newIdx, section: 0)))
         XCTAssertEqual(visibleAnchor.accessibilityIdentifier, "trove.view.list.row.row-170")
-        XCTAssertEqual(visibleAnchor.accessibilityIdentifier, anchorCell.accessibilityIdentifier)
+        let afterPage = try visibleRows()
+        XCTAssertEqual(Set(beforePage.keys), Set(afterPage.keys))
+        for (id, position) in beforePage {
+            XCTAssertEqual(try XCTUnwrap(afterPage[id]), position, accuracy: 1.0, id)
+        }
         XCTAssertEqual(vp.staleCollectionRequestCount, 0)
         XCTAssertEqual(visualDeltaAfter, savedVisualDelta, accuracy: 1.0,
                        "A03/E02: Page-4 eviction MUST compensate contentOffset so visible row-170 stays at the exact same screen Y (zero jump)")
