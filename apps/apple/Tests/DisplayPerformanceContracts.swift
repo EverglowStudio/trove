@@ -90,6 +90,7 @@ final class DisplayPerformanceContracts: XCTestCase {
 
         _ = await host.dispatchView(sessionId: recent.sessionId, .setLayout(layout: .gallery))
         try await clock.until("gallery") { visibleRows(recent, .gallery) }
+        try verifyCollectionSwitch(recent, .gallery)
         try await scroll(recent, .gallery, clock, seconds)
 
         _ = await host.dispatchWorkspace(.selectTab(tabId: tab))
@@ -114,7 +115,42 @@ final class DisplayPerformanceContracts: XCTestCase {
         _ = await host.dispatchView(sessionId: recent.sessionId, .setLayout(layout: .list))
         _ = await host.dispatchWorkspace(.selectTab(tabId: recent.tabId))
         try await clock.until("cached list") { visibleRows(recent, .list) }
+        try verifyCollectionSwitch(recent, .list)
         try await interactions(recent, directory, clock, seconds)
+        XCTAssertEqual(recent.staleCollectionRequestCount, 0)
+    }
+
+    private func verifyCollectionSwitch(_ pane: ViewPaneViewController, _ layout: ViewLayout) throws {
+        let active = try XCTUnwrap(surface(pane, layout) as? UICollectionView)
+        let hidden = layout == .gallery ? pane.compactListCollectionView : pane.galleryGridCollectionView
+        // Exercise the transaction that used to request old paths after scrolling a full window.
+        hidden.collectionViewLayout.invalidateLayout()
+        hidden.layoutIfNeeded()
+        XCTAssertEqual(hidden.numberOfSections, 0)
+        XCTAssertEqual(pane.numberOfSections(in: hidden), 0)
+        XCTAssertTrue(hidden.visibleCells.isEmpty)
+        active.layoutIfNeeded()
+        let sections = pane.renderedSections
+        XCTAssertEqual(active.numberOfSections, sections.count)
+        let snapshot = try XCTUnwrap(pane.currentSnapshot)
+        XCTAssertTrue(sections.flatMap(\.rows).map(\.rowId) == snapshot.rows.map(\.rowId))
+        XCTAssertEqual(pane.staleCollectionRequestCount, 0)
+        for (index, section) in sections.enumerated() {
+            XCTAssertEqual(active.numberOfItems(inSection: index), section.rows.count)
+        }
+        let prefix = layout == .gallery ? "trove.view.gallery.tile." : "trove.view.list.row."
+        XCTAssertFalse(active.visibleCells.isEmpty)
+        for cell in active.visibleCells {
+            let path = try XCTUnwrap(active.indexPath(for: cell))
+            guard sections.indices.contains(path.section), sections[path.section].rows.indices.contains(path.item)
+            else { throw ProbeError("Stale collection index after layout switch") }
+            XCTAssertNotNil(cell.reuseIdentifier)
+            XCTAssertTrue(cell.accessibilityIdentifier == prefix + sections[path.section].rows[path.item].rowId)
+        }
+        for header in active.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionHeader) {
+            XCTAssertNotNil(header.reuseIdentifier)
+            XCTAssertNotEqual(header.accessibilityIdentifier, "trove.view.invalid-section")
+        }
     }
 
     private func scroll(
@@ -305,7 +341,8 @@ private func visibleRows(_ pane: ViewPaneViewController, _ layout: ViewLayout) -
 private func firstRowID(_ pane: ViewPaneViewController, _ view: UIScrollView) -> String? {
     if let collection = view as? UICollectionView {
         guard let path = collection.indexPathsForVisibleItems.min(),
-              let cell = collection.cellForItem(at: path), !cell.isHidden else { return nil }
+              let cell = collection.cellForItem(at: path), !cell.isHidden,
+              cell.accessibilityIdentifier != "trove.view.invalid-row" else { return nil }
         return cell.accessibilityIdentifier
     }
     guard let table = view as? UITableView, let path = table.indexPathsForVisibleRows?.first,

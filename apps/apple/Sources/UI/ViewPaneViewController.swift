@@ -1,3 +1,4 @@
+import OSLog
 import UIKit
 
 /// Contiguous visual section grouping `ViewRow`s under their Rust `SectionSnapshot` headers
@@ -346,6 +347,16 @@ final class ViewPaneViewController: UIViewController {
     private(set) var currentConnection: ConnectionSnapshot?
     private(set) var currentTargetStatus: TargetStatusSnapshot?
     private(set) var currentDegradation: PaneDegradation = .none
+    private(set) var staleCollectionRequestCount = 0
+    private var isApplyingSnapshot = false
+    private var activeCollection: UICollectionView? {
+        switch currentSnapshot?.layout {
+        case .list: return listCollectionView
+        case .gallery: return galleryCollectionView
+        default: return nil
+        }
+    }
+
     private(set) var renderedSections: [RenderedViewSection] = []
 
     /// Auditable count of sort taps triggered on the sticky list header (used to prove drag never fires sort).
@@ -356,6 +367,7 @@ final class ViewPaneViewController: UIViewController {
     /// Gallery zoom tile width (pt) with anchor preservation across zoom changes.
     private(set) var galleryTileWidth: CGFloat = 152.0
     private(set) var lastGalleryAnchorRowId: String?
+    private var lastThumbnailIndices: [Int]?
     private(set) var thumbnailViewportGeneration: UInt64 = 0
 
     let inspectorController: InspectorViewController
@@ -606,6 +618,7 @@ final class ViewPaneViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        syncGalleryThumbnailViewport()
         checkLaunchViewport()
     }
 
@@ -620,7 +633,7 @@ final class ViewPaneViewController: UIViewController {
             dispatchViewIntent(.setAvailableWidth(width: contentWidth))
         }
 
-        if currentSnapshot?.layout == .gallery {
+        if !isApplyingSnapshot, currentSnapshot?.layout == .gallery {
             syncGalleryThumbnailViewport()
         }
     }
@@ -1154,6 +1167,7 @@ final class ViewPaneViewController: UIViewController {
         listCollectionView = UICollectionView(frame: .zero, collectionViewLayout: flow)
         listCollectionView.translatesAutoresizingMaskIntoConstraints = false
         listCollectionView.backgroundColor = .systemBackground
+        listCollectionView.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "InvalidViewRow")
         listCollectionView.dataSource = self
         listCollectionView.delegate = self
         listCollectionView.register(CompactListRowCell.self, forCellWithReuseIdentifier: CompactListRowCell.reuseId)
@@ -1223,6 +1237,7 @@ final class ViewPaneViewController: UIViewController {
         galleryCollectionView = UICollectionView(frame: .zero, collectionViewLayout: flow)
         galleryCollectionView.translatesAutoresizingMaskIntoConstraints = false
         galleryCollectionView.backgroundColor = .systemBackground
+        galleryCollectionView.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "InvalidViewRow")
         galleryCollectionView.dataSource = self
         galleryCollectionView.delegate = self
         galleryCollectionView.register(GalleryTileCell.self, forCellWithReuseIdentifier: GalleryTileCell.reuseId)
@@ -1366,6 +1381,8 @@ final class ViewPaneViewController: UIViewController {
     // MARK: - Snapshot Rendering
 
     private func applyViewSnapshot(_ snapshot: ViewSnapshot) {
+        isApplyingSnapshot = true
+        defer { isApplyingSnapshot = false }
         let previousSnapshot = currentSnapshot
         let previousLayout = previousSnapshot?.layout
         let previousSearchActive = wasSearchActive
@@ -1447,8 +1464,16 @@ final class ViewPaneViewController: UIViewController {
             clearViewConflictBanner()
         }
 
+        // A hidden collection can still lay out its old visible paths at transaction commit.
+        // Retire those paths before publishing the next window, then invalidate the incoming
+        // counts before any chrome or visibility change can force a synchronous layout.
+        if previousLayout != snapshot.layout, let outgoing = activeCollection {
+            renderedSections = []
+            outgoing.reloadData()
+        }
         currentSnapshot = snapshot
         renderedSections = Self.buildRenderedSections(from: snapshot)
+        activeCollection?.reloadData()
 
         if previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling {
             refreshConnectionAndTargetBadge()
@@ -1492,7 +1517,6 @@ final class ViewPaneViewController: UIViewController {
                 activeSortField: snapshot.activeSortField,
                 activeSortDirection: snapshot.activeSortDirection
             )
-            listCollectionView.reloadData()
             if windowOriginShifted {
                 didCompensateSlidingWindow = compensateSlidingWindowOffset(
                     in: listCollectionView,
@@ -1502,7 +1526,6 @@ final class ViewPaneViewController: UIViewController {
             }
 
         case .gallery:
-            galleryCollectionView.reloadData()
             if windowOriginShifted {
                 didCompensateSlidingWindow = compensateSlidingWindowOffset(
                     in: galleryCollectionView,
@@ -1510,7 +1533,6 @@ final class ViewPaneViewController: UIViewController {
                     newRows: snapshot.rows
                 )
             }
-            syncGalleryThumbnailViewport()
 
         case .column:
             renderColumns(snapshot: snapshot, restoredAfterSearchExit: exitingSearch)
@@ -1570,6 +1592,9 @@ final class ViewPaneViewController: UIViewController {
             lastRestoredAnchorKey = "\(snapshot.generation)|\(snapshot.layout.rawValue)|\(firstId)|\(effectiveRowId)"
         }
 
+        if snapshot.layout == .gallery {
+            syncGalleryThumbnailViewport()
+        }
         // 3A-P1-8: Sync context changes back to Workspace so split clones & restart preserve full context.
         syncContextToWorkspaceIfChanged(snapshot)
         checkLaunchViewport()
@@ -2228,7 +2253,7 @@ final class ViewPaneViewController: UIViewController {
         return row.rowId
     }
 
-    private func syncGalleryThumbnailViewport() {
+    private func syncGalleryThumbnailViewport(scrolling: Bool = false) {
         guard let snapshot = currentSnapshot, snapshot.layout == .gallery else { return }
         let rows = snapshot.rows
         guard !rows.isEmpty else {
@@ -2246,6 +2271,10 @@ final class ViewPaneViewController: UIViewController {
             visibleRange = visibleIndices
         }
 
+        // Only scroll callbacks can reuse the preceding window. A new snapshot or zoom
+        // may change file versions or thumbnail tiers even at identical indices.
+        if scrolling, lastThumbnailIndices == visibleRange { return }
+        lastThumbnailIndices = visibleRange
         let visibleRequests = visibleRange.compactMap { idx -> ThumbnailRequest? in
             guard rows.indices.contains(idx) else { return nil }
             return Self.thumbnailRequest(for: rows[idx], tileWidth: galleryTileWidth)
@@ -2272,6 +2301,7 @@ final class ViewPaneViewController: UIViewController {
     }
 
     private func withdrawThumbnailViewport() {
+        lastThumbnailIndices = nil
         thumbnailViewportGeneration += 1
         let paneId = self.paneId
         Task { @MainActor [weak self] in
@@ -2449,17 +2479,24 @@ extension ViewPaneViewController: UITextFieldDelegate {
 
 extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
     func numberOfSections(in collectionView: UICollectionView) -> Int {
-        renderedSections.count
+        collectionView === activeCollection ? renderedSections.count : 0
     }
 
     func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
-        guard renderedSections.indices.contains(section) else { return 0 }
+        guard collectionView === activeCollection, renderedSections.indices.contains(section) else { return 0 }
         return renderedSections[section].rows.count
     }
 
     func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
-        guard let snapshot = currentSnapshot, let row = row(at: indexPath) else {
-            return UICollectionViewCell()
+        guard collectionView === activeCollection, let snapshot = currentSnapshot, let row = row(at: indexPath) else {
+            staleCollectionRequestCount += 1
+            Logger().fault("Collection requested a stale row at section \(indexPath.section), item \(indexPath.item)")
+            let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "InvalidViewRow", for: indexPath)
+            var content = UIListContentConfiguration.cell()
+            content.text = "Row unavailable — refresh the view."
+            cell.contentConfiguration = content
+            cell.accessibilityIdentifier = "trove.view.invalid-row"
+            return cell
         }
         let isSelected = snapshot.selection == row.rowId
 
@@ -2516,16 +2553,17 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
         viewForSupplementaryElementOfKind kind: String,
         at indexPath: IndexPath
     ) -> UICollectionReusableView {
-        guard kind == UICollectionView.elementKindSectionHeader,
-              renderedSections.indices.contains(indexPath.section)
-        else {
-            return UICollectionReusableView()
-        }
         let header = collectionView.dequeueReusableSupplementaryView(
             ofKind: kind,
             withReuseIdentifier: ViewSectionHeaderView.reuseId,
             for: indexPath
         ) as! ViewSectionHeaderView
+        guard collectionView === activeCollection, renderedSections.indices.contains(indexPath.section) else {
+            staleCollectionRequestCount += 1
+            Logger().fault("Collection requested a stale header at section \(indexPath.section)")
+            header.showInvalidSection()
+            return header
+        }
         header.configure(section: renderedSections[indexPath.section])
         return header
     }
@@ -2535,7 +2573,7 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
         layout collectionViewLayout: UICollectionViewLayout,
         referenceSizeForHeaderInSection section: Int
     ) -> CGSize {
-        guard renderedSections.indices.contains(section) else { return .zero }
+        guard collectionView === activeCollection, renderedSections.indices.contains(section) else { return .zero }
         let sec = renderedSections[section]
         guard sec.hasVisibleHeader else { return .zero }
         let height: CGFloat = (!sec.ancestorHeaders.isEmpty && sec.header != nil) ? 48.0 : 28.0
@@ -2543,7 +2581,7 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
-        guard let row = row(at: indexPath) else { return }
+        guard collectionView === activeCollection, let row = row(at: indexPath) else { return }
         selectRowForInspector(row)
     }
 
@@ -2562,9 +2600,9 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isAdjustingScrollOffset, let snapshot = currentSnapshot else { return }
+        guard !isApplyingSnapshot, !isAdjustingScrollOffset, let snapshot = currentSnapshot else { return }
         if scrollView === galleryCollectionView && snapshot.layout == .gallery {
-            syncGalleryThumbnailViewport()
+            syncGalleryThumbnailViewport(scrolling: true)
             reportViewportAnchor(for: galleryCollectionView)
             triggerDirectionalPaginationIfNeeded(for: galleryCollectionView, snapshot: snapshot)
         }
@@ -2945,6 +2983,15 @@ final class ViewSectionHeaderView: UICollectionReusableView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func showInvalidSection() {
+        ancestorContainer.isHidden = true
+        primaryRow.isHidden = false
+        titleLabel.text = "Section unavailable — refresh the view."
+        countLabel.text = nil
+        accessibilityIdentifier = "trove.view.invalid-section"
+        accessibilityLabel = titleLabel.text
+    }
+
     func configure(section: RenderedViewSection) {
         if let firstAncestor = section.ancestorHeaders.first {
             ancestorContainer.isHidden = false
@@ -3022,7 +3069,7 @@ private final class CompactListRowCell: UICollectionViewCell {
         accessibilityIdentifier = "trove.view.list.row.\(row.rowId)"
 
         let rowActions = Self.interactiveRowActions(for: row)
-        let actionButtons = Self.makeRowActionButtons(
+        let actionButtons = bindRowActionButtons(
             row: row,
             actions: rowActions,
             isReadOnlyCeiling: isReadOnlyCeiling,
@@ -3157,31 +3204,46 @@ private final class CompactListRowCell: UICollectionViewCell {
         }
     }
 
-    private static func makeRowActionButtons(
+    private var reusableButtons: [UIButton] = []
+    private static let rowActionID = UIAction.Identifier("trove.row.action")
+
+    private func bindRowActionButtons(
         row: ViewRow,
         actions: [AvailableAction],
         isReadOnlyCeiling: Bool,
         onTriggerRowAction: ((ViewRow, AvailableAction, String?) -> Void)?
     ) -> [UIButton] {
-        actions.map { action in
+        if reusableButtons.count > actions.count {
+            reusableButtons.removeLast(reusableButtons.count - actions.count)
+        }
+        for (index, action) in actions.enumerated() {
             let input = action.input?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            var config = UIButton.Configuration.tinted()
-            config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
-            config.cornerStyle = .capsule
-            config.title = Self.labelForRowAction(action.key, input: input)
-            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-                var attrs = incoming
-                attrs.font = .systemFont(ofSize: 11, weight: .semibold)
-                return attrs
+            let title = Self.labelForRowAction(action.key, input: input)
+            if index == reusableButtons.count {
+                var config = UIButton.Configuration.tinted()
+                config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
+                config.cornerStyle = .capsule
+                config.title = title
+                config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                    var attrs = incoming
+                    attrs.font = .systemFont(ofSize: 11, weight: .semibold)
+                    return attrs
+                }
+                let button = UIButton(configuration: config)
+                button.setContentCompressionResistancePriority(.required, for: .horizontal)
+                button.setContentHuggingPriority(.required, for: .horizontal)
+                button.heightAnchor.constraint(lessThanOrEqualToConstant: 24).isActive = true
+                reusableButtons.append(button)
             }
-            let btn = UIButton(configuration: config)
+            let btn = reusableButtons[index]
+            if btn.configuration?.title != title { btn.configuration?.title = title }
+            // Reuse the control, but keep each menu bound to its original row even if
+            // a presented menu outlives that row's cell.
+            btn.removeAction(identifiedBy: Self.rowActionID, for: .touchUpInside)
             let isEnabled = action.enabled && !isReadOnlyCeiling
             btn.isEnabled = isEnabled
             btn.alpha = isEnabled ? 1.0 : 0.45
             btn.accessibilityIdentifier = "trove.row.action.\(row.rowId).\(action.key)"
-            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
-            btn.setContentHuggingPriority(.required, for: .horizontal)
-            btn.heightAnchor.constraint(lessThanOrEqualToConstant: 24).isActive = true
 
             // The Rust registry's bare input descriptors carry no rating value.
             let isRating = action.key == "work.rate" || action.key == "rate_work"
@@ -3199,16 +3261,18 @@ private final class CompactListRowCell: UICollectionViewCell {
                 btn.menu = UIMenu(title: "Rate Work", children: menuItems)
                 btn.showsMenuAsPrimaryAction = true
             } else {
+                btn.showsMenuAsPrimaryAction = false
+                btn.menu = nil
                 // Leave explicit action.input values for Rust to parse.
                 let isClear = action.key == "work.clearRating" || action.key == "work.clear_rating"
                 let payload = isClear && input.isEmpty ? #"{"clear":true}"# : nil
-                btn.addAction(UIAction { _ in
+                btn.addAction(UIAction(identifier: Self.rowActionID) { _ in
                     guard isEnabled else { return }
                     onTriggerRowAction?(row, action, payload)
                 }, for: .touchUpInside)
             }
-            return btn
         }
+        return reusableButtons
     }
 
     private static func labelForRowAction(_ key: String, input: String) -> String {
