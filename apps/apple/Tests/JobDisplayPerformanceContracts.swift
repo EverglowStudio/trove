@@ -9,8 +9,8 @@ import XCTest
 /// TROVE_JOB_DISPLAY_ROOT (R) in a fresh Catalyst test profile. Before app launch set
 /// -trove-workspace job-display -trove-library-root R/client -trove-store-dir R/store
 /// -trove-cache-root R/cache -trove-management-sock R/management.sock
-/// -trove-management-token "" -trove-platform-sock "" -trove-remote-sync-node ""
-/// Use actual empty arguments to bypass saved credentials and external targets.
+/// -trove-management-token ""
+/// An explicit local root isolates the saved target. Never pass a platform socket.
 /// For the separate cancellation probe, pass --cancel-after-samples to Rust
 /// and TROVE_JOB_DISPLAY_EXPECT_CANCEL=1 to XCTest. Never count it as full ingestion.
 @MainActor
@@ -129,7 +129,7 @@ final class JobDisplayPerformanceContracts: XCTestCase {
         guard let cfg = host.launchConfiguration, host.uiApp != nil, cfg.workspaceId == "job-display",
               cfg.libraryRoot == path + "/client", cfg.storeDir == path + "/store",
               cfg.mediaCacheRoot == path + "/cache", cfg.managementSock == path + "/management.sock",
-              cfg.managementToken == "", cfg.platformSock == nil, cfg.remoteSyncNodeId == "",
+              cfg.managementToken == "", cfg.platformSock == nil, cfg.remoteSyncNodeId == nil,
               cfg.fileGrantToken == nil, cfg.pairingId == nil, cfg.managementPairingId == nil
         else { throw Failure.isolation }
 
