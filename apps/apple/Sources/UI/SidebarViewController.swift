@@ -404,7 +404,7 @@ final class SidebarViewController: UIViewController {
         ) { _, _, _ in }
 
         dataSource = UICollectionViewDiffableDataSource<Section, Item>(collectionView: collectionView) { cv, indexPath, item in
-            if Section(rawValue: indexPath.section) == .iconOnly {
+            if case .tab(_, .iconOnly) = item {
                 return cv.dequeueConfiguredReusableCell(using: iconCellReg, for: indexPath, item: item)
             }
             return cv.dequeueConfiguredReusableCell(using: rowCellReg, for: indexPath, item: item)
@@ -418,7 +418,7 @@ final class SidebarViewController: UIViewController {
 
     private func makeLayout() -> UICollectionViewCompositionalLayout {
         UICollectionViewCompositionalLayout { [weak self] sectionIndex, _ in
-            guard let section = Section(rawValue: sectionIndex) else { return nil }
+            guard let section = self?.dataSource?.snapshot().sectionIdentifiers[safe: sectionIndex] else { return nil }
             let isCompact = self?.widthMode == .compactIcons
 
             if section == .iconOnly {
