@@ -49,7 +49,8 @@ private final class PresentationLayer: CAMetalLayer, WFTMPVFrameProbe {
 
     func sample(generation: UInt64, red: UInt8, green: UInt8, blue: UInt8) {
         let (value, time) = lock.withLock { (acquisitions == 1 ? drawable : nil, acquired) }
-        value?.addPresentedHandler { [frames] result in
+        guard let value, value.layer === self else { return }
+        value.addPresentedHandler { [frames] result in
             let end = result.presentedTime
             guard end >= time, end > 0 else { return }
             let frame = Presentation(generation: generation, rgb: [red, green, blue],
@@ -77,16 +78,57 @@ private func matches(_ rgb: [UInt8], _ reference: [UInt8], tolerance: Int = 24) 
 /// path (absolute), sha256 (lowercase), seekUs, firstRGB and seekRGB (three
 /// 8-bit channels each). Use independently verified, distinct solid center
 /// patches around both timestamps. Hashing warms the input before timing.
-/// This measures file open and the paused seek command, including synchronous
+/// TROVE_E03_PAIR_ROOT selects an isolated client/ and paired.json. Check
+/// 1080p and the sample hash before import, without warming the client.
+/// This measures media open and the paused seek command, including synchronous
 /// GL readback. Transport, physical input and window occlusion need separate evidence.
 @MainActor
 final class VideoPresentationContracts: XCTestCase {
-    private struct Input: Decodable {
+    private struct LocalFile: Decodable {
         let path: String
         let sha256: String
+    }
+
+    private struct Pair: Decodable {
+        let workspaceId: String
+        let pairingId: String
+        let itemId: String
+        let hash: String
+        let size: UInt64
+        let mediaType: String
+    }
+
+    private enum Source {
+        case file(LocalFile)
+        case pair(TroveLibrary, Pair)
+
+        var group: String {
+            switch self {
+            case .file: return "file"
+            case .pair: return "pair"
+            }
+        }
+    }
+
+    private struct Input: Decodable {
         let seekUs: UInt64
         let firstRGB: [UInt8]
         let seekRGB: [UInt8]
+
+        init(data: Data) throws {
+            self = try JSONDecoder().decode(Self.self, from: data)
+            guard seekUs >= 500_000, firstRGB.count == 3, seekRGB.count == 3,
+                  !matches(firstRGB, seekRGB, tolerance: 72),
+                  !matches(firstRGB, [0, 0, 0]), !matches(seekRGB, [0, 0, 0])
+            else { throw Failure.invalidInput }
+        }
+
+        // VideoFixture's center BGRA at frames 0 and 30, converted to RGB.
+        init() {
+            seekUs = 1_000_000
+            firstRGB = [0, 96, 80]
+            seekRGB = [210, 126, 170]
+        }
     }
 
     private struct Sample: Codable {
@@ -98,29 +140,29 @@ final class VideoPresentationContracts: XCTestCase {
         var seekMs: Double { (seek.presented - seekStart) * 1000 }
     }
 
-    private enum Failure: Error { case invalidInput, visibility, playback, missingPresentation, incompleteClose }
+    private enum Failure: Error { case invalidInput, pairOpen, version, visibility, playback, missingPresentation, incompleteClose }
 
     func testE03MetalPresentation() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let runs = environment["TROVE_E03_VIDEO_RUNS"] else { throw XCTSkip("Opt-in E03 video") }
+        guard environment["TROVE_E03_PAIR_ROOT"] == nil else { throw Failure.invalidInput }
         let count = try XCTUnwrap(Int(runs).flatMap { $0 == 3 || $0 >= 100 ? $0 : nil })
         let manifest = environment["TROVE_E03_VIDEO_MANIFEST"]
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
         defer { if manifest == nil { try? FileManager.default.removeItem(at: temporary) } }
         let input: Input
+        let local: LocalFile
         if let manifest {
-            input = try JSONDecoder().decode(Input.self, from: Data(contentsOf: URL(fileURLWithPath: manifest)))
-            guard input.path.hasPrefix("/"), input.seekUs >= 500_000,
-                  input.firstRGB.count == 3, input.seekRGB.count == 3,
-                  !matches(input.firstRGB, input.seekRGB, tolerance: 72),
-                  !matches(input.firstRGB, [0, 0, 0]), !matches(input.seekRGB, [0, 0, 0])
-            else { throw Failure.invalidInput }
-            let url = URL(fileURLWithPath: input.path)
+            let data = try Data(contentsOf: URL(fileURLWithPath: manifest))
+            input = try Input(data: data)
+            local = try JSONDecoder().decode(LocalFile.self, from: data)
+            guard local.path.hasPrefix("/") else { throw Failure.invalidInput }
+            let url = URL(fileURLWithPath: local.path)
             let file = try FileHandle(forReadingFrom: url)
             defer { try? file.close() }
             var digest = SHA256()
             while let bytes = try file.read(upToCount: 262_144), !bytes.isEmpty { digest.update(data: bytes) }
-            guard digest.finalize().map({ String(format: "%02x", $0) }).joined() == input.sha256
+            guard digest.finalize().map({ String(format: "%02x", $0) }).joined() == local.sha256
             else { throw Failure.invalidInput }
             let asset = AVURLAsset(url: url)
             let tracks = try await asset.loadTracks(withMediaType: .video)
@@ -129,11 +171,37 @@ final class VideoPresentationContracts: XCTestCase {
             else { throw Failure.invalidInput }
         } else {
             try await VideoFixture.write(to: temporary)
-            // VideoFixture's center BGRA at frames 0 and 30, converted to RGB.
-            input = Input(path: temporary.path, sha256: "VideoFixture", seekUs: 1_000_000,
-                          firstRGB: [0, 96, 80], seekRGB: [210, 126, 170])
+            local = LocalFile(path: temporary.path, sha256: "VideoFixture")
+            input = Input()
         }
+        try await collect(input, .file(local), count)
+    }
 
+    func testE03PairedMetalPresentation() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let root = environment["TROVE_E03_PAIR_ROOT"] else { throw XCTSkip("Opt-in E03 pair") }
+        guard root.hasPrefix("/"), environment["TROVE_E03_VIDEO_RUNS"] == "100",
+              environment["TROVE_E03_VIDEO_MANIFEST"] == nil else { throw Failure.invalidInput }
+        let directory = URL(fileURLWithPath: root, isDirectory: true)
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("paired.json")),
+              let pair = try? JSONDecoder().decode(Pair.self, from: data),
+              let input = try? Input(data: data), !pair.itemId.isEmpty, pair.size > 0,
+              pair.hash.count == 64, pair.mediaType.hasPrefix("video/")
+        else { throw Failure.invalidInput }
+        guard let library = try? await TroveLibrary.openExisting(
+            root: directory.appendingPathComponent("client").path,
+            workspaceId: pair.workspaceId, location: .pair(pairingId: pair.pairingId)
+        ) else { throw Failure.pairOpen }
+        var failure: Failure?
+        do { try await collect(input, .pair(library, pair), 100) }
+        catch { failure = error as? Failure ?? .playback }
+        guard let report = try? await library.close(), report.firstError == nil, report.cleanupErrors.isEmpty,
+              report.mediaDrained, report.cacheClosed, report.clientLocalDrained, report.hostClosed == true
+        else { throw Failure.incompleteClose }
+        if let failure { throw failure }
+    }
+
+    private func collect(_ input: Input, _ source: Source, _ count: Int) async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive })
         // Wait for the launch controller to finish installing the actual Catalyst window.
@@ -154,25 +222,26 @@ final class VideoPresentationContracts: XCTestCase {
         var samples: [Sample] = []
         do {
             for _ in 0..<count {
-                let sample = try await measure(input, surface)
+                let sample = try await measure(input, source, surface)
                 samples.append(sample)
-                print("E03 file sample=\(samples.count) openMs=\(sample.openMs) seekMs=\(sample.seekMs)")
+                print("E03 \(source.group) sample=\(samples.count) openMs=\(sample.openMs) seekMs=\(sample.seekMs)")
             }
         } catch {
-            try attach(samples, input, count)
+            try attach(samples, input, source, count)
             throw error
         }
-        try attach(samples, input, count)
+        try attach(samples, input, source, count)
     }
 
-    private func attach(_ samples: [Sample], _ input: Input, _ count: Int) throws {
+    private func attach(_ samples: [Sample], _ input: Input, _ source: Source, _ count: Int) throws {
         var result: [String: Any] = [
-            "source": input.sha256, "seekUs": input.seekUs, "lanVerified": false,
+            "source": source.group, "group": source.group, "seekUs": input.seekUs, "lanVerified": false,
             "firstRGB": input.firstRGB, "seekRGB": input.seekRGB,
             "requested": count, "completed": samples.count, "timingResult": "incomplete",
             "samples": try JSONSerialization.jsonObject(with: JSONEncoder().encode(samples)),
             "openMs": samples.map(\.openMs), "seekMs": samples.map(\.seekMs)
         ]
+        if case let .file(local) = source { result["source"] = local.sha256 }
         if samples.count == count {
             func p95(_ values: [Double]) -> Double { values.sorted()[Int(ceil(Double(count) * 0.95)) - 1] }
             let open = p95(samples.map(\.openMs)), seek = p95(samples.map(\.seekMs))
@@ -180,19 +249,47 @@ final class VideoPresentationContracts: XCTestCase {
             result["openP95Ms"] = open
             result["seekP95Ms"] = seek
             result["timingResult"] = count == 3 ? "diagnostic" : (passed ? "pass" : "fail")
-            print("E03 file runs=\(count) openP95Ms=\(open) seekP95Ms=\(seek) lanVerified=false")
-            if count >= 100 { XCTAssertTrue(passed, "File presentation P95 exceeded 1 s") }
+            print("E03 \(source.group) runs=\(count) openP95Ms=\(open) seekP95Ms=\(seek) lanVerified=false")
+            if count >= 100 { XCTAssertTrue(passed, "Video presentation P95 exceeded 1 s") }
         }
         let attachment = XCTAttachment(data: try JSONSerialization.data(withJSONObject: result),
                                        uniformTypeIdentifier: "public.json")
-        attachment.name = "E03-file-presentation"
+        attachment.name = "E03-\(source.group)-presentation"
         attachment.lifetime = .keepAlways
         add(attachment)
     }
 
-    private func measure(_ input: Input, _ surface: VideoSurface.SurfaceView) async throws -> Sample {
-        let openStart = CACurrentMediaTime()
-        let session = try await TroveMediaSession.openFile(path: input.path)
+    private func measure(_ input: Input, _ source: Source, _ surface: VideoSurface.SurfaceView) async throws -> Sample {
+        switch source {
+        case let .file(local):
+            let start = CACurrentMediaTime()
+            let session = try await TroveMediaSession.openFile(path: local.path)
+            return try await present(input, surface, session, start)
+        case let .pair(library, pair):
+            let target = LibraryMediaOpenTarget(
+                itemId: pair.itemId, entryId: pair.itemId, displayName: "E03.mp4",
+                expectedHash: pair.hash, expectedSize: pair.size, mediaType: pair.mediaType)
+            let start = CACurrentMediaTime()
+            guard let selected = try? await library.openMediaTarget(target: target) else { throw Failure.pairOpen }
+            let result: Result<Sample, Error>
+            do {
+                let info = selected.info()
+                let session = selected.media()
+                let descriptor = session.snapshot().source
+                guard info.itemId == pair.itemId, info.representation == .original,
+                      info.file.hash == pair.hash, info.file.size == pair.size,
+                      descriptor.identity == .cas(hash: pair.hash), descriptor.size == pair.size
+                else { throw Failure.version }
+                result = .success(try await present(input, surface, session, start))
+            } catch { result = .failure(error) }
+            do { try await selected.close() } catch { throw Failure.incompleteClose }
+            return try result.get()
+        }
+    }
+
+    private func present(_ input: Input, _ surface: VideoSurface.SurfaceView,
+                         _ session: TroveMediaSession, _ openStart: Double) async throws -> Sample {
+        let source = session.snapshot().source
         let bridge = TroveVideoBridge(session: session) { _ in XCTFail("E03 backend report failed") }
         let requests: UniFfiStream<BackendRequest>
         do { requests = try session.attachBackend() }
@@ -215,10 +312,12 @@ final class VideoPresentationContracts: XCTestCase {
             while CACurrentMediaTime() - start < 15 {
                 guard let window = surface.window, window.isKeyWindow, !window.isHidden,
                       window.windowScene?.activationState == .foregroundActive,
-                      !surface.isHidden, !layer.isHidden, !layer.bounds.isEmpty, layer.superlayer === surface.layer
+                      surface.videoLayer === layer, layer.superlayer === surface.layer,
+                      !surface.isHidden, !layer.isHidden, !layer.bounds.isEmpty
                 else { throw Failure.visibility }
                 let state = session.snapshot()
-                guard state.error == nil, state.generation == generation else { throw Failure.playback }
+                guard state.source == source, state.error == nil, state.generation == generation
+                else { throw Failure.playback }
                 if state.phase == .paused, let observed = state.observedPositionUs,
                    observed.distance(to: position).magnitude < 100_000,
                    let frame = layer.first(generation: generation, after: start, expected: rgb) {
@@ -235,7 +334,7 @@ final class VideoPresentationContracts: XCTestCase {
             let first = try await awaitFrame(initial, openStart, 0, input.firstRGB)
             let seekStart = CACurrentMediaTime()
             let request = try session.command(command: .seek(positionUs: input.seekUs))
-            guard request.generation > initial else { throw Failure.playback }
+            guard request.source == source, request.generation > initial else { throw Failure.playback }
             let seek = try await awaitFrame(request.generation, seekStart, input.seekUs, input.seekRGB)
             result = .success(Sample(openStart: openStart, first: first, seekStart: seekStart, seek: seek))
         } catch { result = .failure(error) }
@@ -248,7 +347,10 @@ final class VideoPresentationContracts: XCTestCase {
             throw error
         }
         try await requests.close()
-        guard close.acknowledged, close.result.firstError == nil, close.result.cleanupErrors.isEmpty,
+        let final = session.snapshot()
+        guard final.phase == .closed, final.budget.resources == 0, final.budget.inFlight == 0,
+              close.acknowledged, close.acknowledgementError == nil, close.result.drained,
+              close.result.firstError == nil, close.result.cleanupErrors.isEmpty,
               close.result.omittedCleanupErrors == 0 else { throw Failure.incompleteClose }
         return try result.get()
     }
