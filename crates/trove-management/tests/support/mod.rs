@@ -413,7 +413,7 @@ impl Plugin for Fixture {
         if request.target.id == partial::LAST {
             progress_gate(&call, b'l').await?;
         }
-        if request.target.id == "blocked" {
+        if request.target.id == "blocked" || request.target.id.starts_with("blocked-slot:") {
             let _event =
                 tokio::net::UnixStream::connect(std::env::var_os("TROVE_FIXTURE_EVENTS").unwrap())
                     .await

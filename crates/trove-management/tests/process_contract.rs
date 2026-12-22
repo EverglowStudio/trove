@@ -973,7 +973,7 @@ async fn queued_job_cancel_finishes_while_all_provider_slots_stay_occupied() {
     // Use independent sources to saturate only the shared provider limit.
     let node = h.platform.identity().await.unwrap();
     let blocked_request = async || {
-        let source = source("blocked", node.clone());
+        let source = source(&format!("blocked-slot:{}", id()), node.clone());
         let request = submit(&source);
         h.management.store.mutate(mutation(source)).await.unwrap();
         request
