@@ -140,7 +140,7 @@ final class VideoPresentationContracts: XCTestCase {
         var seekMs: Double { (seek.presented - seekStart) * 1000 }
     }
 
-    private enum Failure: Error { case invalidInput, pairOpen, version, visibility, playback, missingPresentation, incompleteClose }
+    private enum Failure: Error { case invalidInput, pairOpen(LibraryError), targetOpen(LibraryError), version, visibility, playback, missingPresentation, incompleteClose }
 
     func testE03MetalPresentation() async throws {
         let environment = ProcessInfo.processInfo.environment
@@ -188,10 +188,14 @@ final class VideoPresentationContracts: XCTestCase {
               let input = try? Input(data: data), !pair.itemId.isEmpty, pair.size > 0,
               pair.hash.count == 64, pair.mediaType.hasPrefix("video/")
         else { throw Failure.invalidInput }
-        guard let library = try? await TroveLibrary.openExisting(
-            root: directory.appendingPathComponent("client").path,
-            workspaceId: pair.workspaceId, location: .pair(pairingId: pair.pairingId)
-        ) else { throw Failure.pairOpen }
+        let library: TroveLibrary
+        do {
+            library = try await TroveLibrary.openExisting(
+                root: directory.appendingPathComponent("client").path,
+                workspaceId: pair.workspaceId, location: .pair(pairingId: pair.pairingId)
+            )
+        } catch let error as LibraryError { throw Failure.pairOpen(error) }
+        catch { throw Failure.playback }
         var failure: Failure?
         do { try await collect(input, .pair(library, pair), 100) }
         catch { failure = error as? Failure ?? .playback }
@@ -270,7 +274,10 @@ final class VideoPresentationContracts: XCTestCase {
                 itemId: pair.itemId, entryId: pair.itemId, displayName: "E03.mp4",
                 expectedHash: pair.hash, expectedSize: pair.size, mediaType: pair.mediaType)
             let start = CACurrentMediaTime()
-            guard let selected = try? await library.openMediaTarget(target: target) else { throw Failure.pairOpen }
+            let selected: TroveLibraryMedia
+            do { selected = try await library.openMediaTarget(target: target) }
+            catch let error as LibraryError { throw Failure.targetOpen(error) }
+            catch { throw Failure.playback }
             let result: Result<Sample, Error>
             do {
                 let info = selected.info()
