@@ -2063,6 +2063,8 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
         var revision: UInt64 = 1
         var snapshot: MediaStageSnapshot
         var completedReplies: [String] = []
+        var deferReadDrain = false
+        var phasesAtDriverClose: [MediaStageClosePhase] = []
         var lastBackendClosedAcknowledged: Bool?
         var skippedRustReaderClose: Bool = false
         var sequence: MediaSequence?
@@ -2095,6 +2097,29 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
     var seekTargets: [UInt64] { box.withLock { $0.seekTargets } }
     var restoreTargetPositions: [UInt64] { box.withLock { $0.restoreTargetPositions } }
     var restoreSettledCalls: [(generation: UInt64, positionMs: UInt64)] { box.withLock { $0.restoreSettledCalls } }
+
+    var phasesAtDriverClose: [MediaStageClosePhase] { box.withLock { $0.phasesAtDriverClose } }
+
+    func deferReadDrain() {
+        box.withLock { $0.deferReadDrain = true }
+    }
+
+    func finishReadDrain() throws {
+        let env = try box.withLock { s in
+            let cur = s.snapshot
+            XCTAssertEqual(cur.closePhase, .drainingReads)
+            // A late audio command must not run alongside the teardown work.
+            let stale = PendingMediaStageWork(taskId: 100, work: .applyAudio(paneId: paneId, volume: 0.13, userMuted: false))
+            let stop = PendingMediaStageWork(taskId: 101, work: .stopAudio(paneId: paneId, mediaGeneration: cur.mediaGeneration))
+            s.snapshot = MediaStageSnapshot(
+                paneId: paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                closePhase: .stoppingAudio, pendingWork: [stale, stop]
+            )
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: cur.mediaGeneration, json: try UiJson.encode(s.snapshot))
+        }
+        stateChannel.yield(env)
+    }
 
     func setDeferActiveMediaOpen(_ deferOpen: Bool) {
         box.withLock { $0.deferActiveMediaOpen = deferOpen }
@@ -2490,7 +2515,8 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                         playbackState: .paused, playbackIntent: .paused,
                         positionMs: cur.positionMs, durationMs: cur.durationMs,
                         volume: cur.volume, userMuted: cur.userMuted,
-                        closePhase: .stoppingAudio, pendingWork: [work]
+                        closePhase: s.deferReadDrain ? .drainingReads : .stoppingAudio,
+                        pendingWork: s.deferReadDrain ? [] : [work]
                     )
                 }
             default:
@@ -2573,6 +2599,7 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
 
     func close() async throws -> UiCloseReport {
         let report: UiCloseReport = box.withLock { s in
+            s.phasesAtDriverClose.append(s.snapshot.closePhase)
             if case let .closed(r) = s.snapshot.closePhase {
                 let errs = (r.readErrors + r.backendErrors + r.cleanupErrors).map(\.message)
                 return UiCloseReport(clean: r.isClean, errors: errs)
@@ -4247,6 +4274,61 @@ final class WorkspaceUIKitContracts: XCTestCase {
     }
 
     // MARK: 3A-P0-1: Auth Revocation Invalidates All Sessions, Surfaces & Rejects Further Dispatches
+
+    func testRevocationDuringReadDrainFinishesCloseWithoutRepublishingMedia() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        let pane = "pane-media-1"
+        let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
+        stage.loadViewIfNeeded()
+        let title = try XCTUnwrap(findView(withAccessibilityId: "trove.media.title", in: stage.view) as? UILabel)
+        let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+        let target = MediaOpenTarget(
+            sessionId: "ws", queryGeneration: 1, rowId: "row", title: "Protected", workId: "work",
+            artifactId: nil, bindingId: nil, fileId: "file", expectedHash: "hash", expectedSize: 2048,
+            aliasOccurrence: nil, mediaKind: .video
+        )
+        _ = await host.dispatchMediaStage(paneId: pane, .openTarget(target: target))
+        XCTAssertEqual(title.text, target.title)
+        driver.deferReadDrain()
+
+        // Keep both joins bounded, including on regression (tearDown would otherwise join the stalled close).
+        var report: UiCloseReport?
+        Task { @MainActor in report = await host.closeAll() }
+        try await eventually {
+            stage.currentSnapshot?.closePhase == .drainingReads && stage.isWaitingForTerminalClose
+        }
+        var revoked = false
+        Task { @MainActor in
+            await host.handleAuthorizationRevoked(reason: "Contract test")
+            revoked = true
+        }
+        try await eventually { title.text == "Authorization Revoked" }
+        XCTAssertNil(report)
+        XCTAssertTrue(stage.isWaitingForTerminalClose)
+        XCTAssertFalse(revoked)
+        XCTAssertTrue(driver.phasesAtDriverClose.isEmpty)
+        XCTAssertNil(host.mediaStageSnapshot(for: pane))
+        let volume = stage.appliedVolume
+        var published = 0
+        host.observeMediaStage(paneId: pane) { _ in published += 1 }
+
+        try driver.finishReadDrain()
+        try await eventually { report != nil && revoked }
+        XCTAssertTrue(try XCTUnwrap(report).clean)
+        XCTAssertFalse(driver.phasesAtDriverClose.isEmpty)
+        for phase in driver.phasesAtDriverClose {
+            guard case .closed = phase else { return XCTFail("Driver closed before Rust reached closed") }
+        }
+        XCTAssertEqual(driver.completedReplies, ["audio_stopped", "surfaces_released", "backend_closed"])
+        XCTAssertEqual(published, 0)
+        XCTAssertEqual(stage.appliedVolume, volume)
+        XCTAssertFalse(stage.isWaitingForTerminalClose)
+        XCTAssertEqual(title.text, "Authorization Revoked")
+        XCTAssertNil(stage.currentSnapshot)
+        XCTAssertNil(host.mediaStageSnapshot(for: pane))
+        XCTAssertFalse(host.hasMediaStageDriver(paneId: pane))
+    }
 
     func testAuthorizationRevocationInvalidatesViewsInspectorsThumbnailsAndMedia() async throws {
         let ws = makeSplitWorkspace(ratio: 0.35, mediaPaneCount: 1)

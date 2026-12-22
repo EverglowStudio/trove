@@ -103,7 +103,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     // Idempotent shared close drain (3A-P0-6).
     private var drainTask: Task<[String], Never>?
     private var accumulatedDrainErrors: [String] = []
+    private var reachedTerminalClose = false
     private var closePhaseContinuations: [CheckedContinuation<Void, Never>] = []
+    var isWaitingForTerminalClose: Bool { !closePhaseContinuations.isEmpty }
 
     // Persisted media restore, media-kind workspace sync, + player-focused inspector sync (3A-P1-8, 3A-P1-9, B04/B05, P1-6/P1-7).
     private var hasRestoredPersistedBinding = false
@@ -316,7 +318,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             // duplicate direct `opened.command(.seek)` from Swift during attach! Only keep playback paused
             // while a restore target is pending or when autoPlay is disabled.
             let effectiveRestoreSeekMs = pendingInitialSeekMs ?? currentSnapshot?.restorePendingPositionMs
-            if autoPlay && effectiveRestoreSeekMs == nil {
+            if autoPlay, effectiveRestoreSeekMs == nil, !Task.isCancelled, !host.isAuthorizationRevoked {
                 _ = try? opened.command(command: .play)
             } else {
                 _ = try? opened.command(command: .pause)
@@ -383,6 +385,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     }
 
     func applyAudioState(volume: Float, effectiveMuted: Bool) async {
+        guard !host.isAuthorizationRevoked else { return }
         appliedVolume = max(0.0, min(1.0, volume))
         // Respect manual user_muted precedence strictly.
         let manualMuted = currentSnapshot?.userMuted ?? false
@@ -453,11 +456,11 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
     }
 
-    /// 3A-P0-1: Immediately detaches all protected image/video/comic surfaces and silences audio on auth revocation.
-    func detachProtectedMediaForAuthRevocation() async {
+    /// Invalidate every surface synchronously before the host awaits audio shutdown.
+    func detachProtectedMediaForAuthRevocation() {
         attachTask?.cancel()
         expectedAttachGeneration &+= 1
-        await stopAudioTrackImmediately()
+        currentSnapshot = nil
         releaseAllNativeSurfaces()
         titleLabel.text = "Authorization Revoked"
         errorOverlay.isHidden = false
@@ -521,27 +524,23 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         return accumulatedDrainErrors
     }
 
-    private func isTerminalClosePhase(_ phase: MediaStageClosePhase?) -> Bool {
-        guard let phase else { return false }
-        if case .closed = phase { return true }
-        return false
+    func receiveMediaDrainProgress(phase: MediaStageClosePhase, pendingWork: [PendingMediaStageWork]) {
+        for pending in pendingWork {
+            enqueuePendingWork(pending)
+        }
+        if case .closed = phase {
+            // The terminal reply may precede waiter registration, even after the UI snapshot was cleared.
+            reachedTerminalClose = true
+            resumeClosePhaseWaiters()
+        }
     }
 
     private func waitForTerminalClosePhaseIfNeeded() async {
-        guard host.hasMediaStageDriver(paneId: paneId) else { return }
-        if isTerminalClosePhase(currentSnapshot?.closePhase) {
-            return
-        }
-        // If driver returned `.idle` (e.g. closed or mock that does not transition), don't hang forever.
-        if let phase = currentSnapshot?.closePhase, case .idle = phase {
-            return
-        }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            if isTerminalClosePhase(currentSnapshot?.closePhase) {
-                continuation.resume()
-            } else {
-                closePhaseContinuations.append(continuation)
-            }
+        guard host.hasMediaStageDriver(paneId: paneId), !reachedTerminalClose else { return }
+        // An idle driver did not start a drain. A revoked UI snapshot cannot establish that.
+        if !host.isAuthorizationRevoked, currentSnapshot?.closePhase == .idle { return }
+        await withCheckedContinuation { continuation in
+            closePhaseContinuations.append(continuation)
         }
     }
 
@@ -875,12 +874,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         syncPlayerInspectorTarget(snapshot.currentTarget)
 
         // Feed snapshot.pendingWork into the single deduplicated host-work executor (3A-P0-4).
-        for pending in snapshot.pendingWork {
-            enqueuePendingWork(pending)
-        }
-        if case .closed = snapshot.closePhase {
-            resumeClosePhaseWaiters()
-        }
+        receiveMediaDrainProgress(phase: snapshot.closePhase, pendingWork: snapshot.pendingWork)
 
         // 3A-P1-6: Generation-safe serialized attachment when Rust attaches a new live `TroveLibraryMedia`.
         if let activeGen = snapshot.activeMediaGeneration,
@@ -1045,6 +1039,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     }
 
     private func executePendingWork(_ pending: PendingMediaStageWork) async {
+        // Also fence work queued by facts before revocation while an earlier task was running.
+        guard !host.isAuthorizationRevoked || pending.isNativeDrainWork else { return }
         switch pending.work {
         case let .retireNativeMedia(_, generation):
             // 3A-P0-3: Release ALL native image/comic/video leases & subviews BEFORE Rust closes `prev_media`!

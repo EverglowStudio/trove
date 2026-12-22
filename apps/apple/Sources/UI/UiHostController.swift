@@ -588,7 +588,8 @@ protocol MediaStageDrainParticipant: AnyObject {
     func resumeMediaFromWorkspace(positionMs: UInt64)
     func openMediaBindingFromWorkspace(_ binding: MediaPaneBinding, tabId: String)
     func openMediaSequenceFromWorkspace(_ sequence: MediaSequence, groupIndex: Int, memberIndex: Int, tabId: String)
-    func detachProtectedMediaForAuthRevocation() async
+    func detachProtectedMediaForAuthRevocation()
+    func receiveMediaDrainProgress(phase: MediaStageClosePhase, pendingWork: [PendingMediaStageWork])
     func drainForClose() async -> [String]
 }
 
@@ -606,10 +607,14 @@ extension MediaStageDrainParticipant {
             break
         }
     }
+}
 
-    func detachProtectedMediaForAuthRevocation() async {
-        await stopAudioTrackImmediately()
-        pauseMediaFromWorkspace()
+extension PendingMediaStageWork {
+    var isNativeDrainWork: Bool {
+        switch work {
+        case .retireNativeMedia, .stopAudio, .releaseSurfaces, .awaitBackendClose: true
+        default: false
+        }
     }
 }
 
@@ -2420,14 +2425,21 @@ final class UiHostController {
     }
 
     private func applyMediaStageEnvelope(paneId: String, envelope: UiSnapshotEnvelope) {
-        // In-flight dispatch replies can outlive their cancelled stream and its watermark.
-        guard !isAuthorizationRevoked else { return }
+        guard mediaStageDrivers[paneId] != nil else { return }
         var watermark = mediaStageWatermarks[paneId] ?? EnvelopeWatermark()
         guard watermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
             return
         }
         mediaStageWatermarks[paneId] = watermark
         guard let decoded = try? UiJson.decode(MediaStageSnapshot.self, from: envelope.json) else {
+            return
+        }
+        if isAuthorizationRevoked {
+            // Rust can still be draining reads. Deliver cleanup without caching or publishing protected state.
+            let participant = retiringMediaParticipants[paneId] ?? mediaParticipants[paneId]?.value
+            participant?.receiveMediaDrainProgress(
+                phase: decoded.closePhase, pendingWork: decoded.pendingWork.filter(\.isNativeDrainWork)
+            )
             return
         }
         mediaStageSnapshots[paneId] = decoded
@@ -4641,6 +4653,17 @@ final class UiHostController {
     func handleAuthorizationRevoked(reason: String) async {
         isAuthorizationRevoked = true
         discardAdjacentImages()
+        mediaStageSnapshots.removeAll()
+        // A concurrent close can unregister a pane at the first suspension point.
+        var participantsToDetach = retiringMediaParticipants
+        for (paneId, weakRef) in mediaParticipants {
+            if let participant = weakRef.value {
+                participantsToDetach[paneId] = participant
+            }
+        }
+        for participant in participantsToDetach.values {
+            participant.detachProtectedMediaForAuthRevocation()
+        }
         pendingMediaOpenSourcesByKey.removeAll()
         sequenceOpenedPaneIds.removeAll()
         for (_, task) in inFlightViewOpens {
@@ -4678,6 +4701,9 @@ final class UiHostController {
         viewTasks.values.flatMap { $0 }.forEach { $0.cancel() }
         viewTasks.removeAll()
         viewWatermarks.removeAll()
+        for participant in participantsToDetach.values {
+            await participant.stopAudioTrackImmediately()
+        }
         for (_, driver) in oldViewDrivers {
             _ = try? await driver.close()
         }
@@ -4736,16 +4762,7 @@ final class UiHostController {
             prefetch: []
         ))
 
-        // 7. Immediately detach all protected image/video/comic surfaces and drain active media handles!
-        var participantsToDetach: [String: any MediaStageDrainParticipant] = retiringMediaParticipants
-        for (paneId, weakRef) in mediaParticipants {
-            if let p = weakRef.value {
-                participantsToDetach[paneId] = p
-            }
-        }
-        for (_, participant) in participantsToDetach {
-            await participant.detachProtectedMediaForAuthRevocation()
-        }
+        // 7. Join any close already in progress before releasing the driver.
         for (paneId, participant) in participantsToDetach {
             retiringMediaParticipants[paneId] = participant
             _ = await participant.drainForClose()
@@ -4777,6 +4794,7 @@ final class UiHostController {
         if fact.kind.hasPrefix("work."),
            let pending = try? UiJson.decode(PendingMediaStageWork.self, from: fact.json)
         {
+            guard !isAuthorizationRevoked || pending.isNativeDrainWork else { return }
             for observer in mediaWorkObservers[paneId, default: [:]].values {
                 observer(pending)
             }
