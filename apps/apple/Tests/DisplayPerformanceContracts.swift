@@ -86,12 +86,24 @@ final class DisplayPerformanceContracts: XCTestCase {
             + "unverified=physicalPresentation,hardwareInput,concurrentImport,dividerDrag,thumbnailCompletion")
         _ = await host.dispatchWorkspace(.selectTab(tabId: recent.tabId))
         try await clock.until("recent_imports list with visible works") { visibleRows(recent, .list) }
+        func reportPage(_ point: String) {
+            guard let state = recent.currentSnapshot else { return }
+            let code: String
+            if case let .error(error) = state.phase { code = String(describing: error.code) }
+            else { code = "none" }
+            print("E06 point=\(point) generation=\(state.generation) head=\(state.readVersion?.changeHead ?? 0) "
+                + "ready=\(state.phase == .ready) stale=\(state.phase == .stale) loading=\(state.phase == .loading) "
+                + "disconnected=\(state.phase == .disconnected) notice=\(state.refreshNotice != nil) error=\(code)")
+        }
+        reportPage("beforeList")
         try await scroll(recent, .list, clock, seconds)
+        reportPage("afterList")
 
         _ = await host.dispatchView(sessionId: recent.sessionId, .setLayout(layout: .gallery))
         do {
             try await clock.until("gallery") { visibleRows(recent, .gallery) }
         } catch {
+            reportPage("galleryTimeout")
             let grid = recent.galleryGridCollectionView
             let state = recent.currentSnapshot
             print("E06 gallery active=\(host.workspaceSnapshot?.activeTabId == recent.tabId) "
