@@ -60,11 +60,14 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
     struct State {
         var revision: UInt64 = 1
         var snapshot: WorkspaceSnapshot
+        var resizeCommits: [Bool] = []
     }
 
     private let box: LockedBox<State>
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
     private let factChannel = StreamChannel<UiFactEvent>()
+
+    var resizeCommits: [Bool] { box.withLock { $0.resizeCommits } }
 
     init(initial: WorkspaceSnapshot) {
         self.box = LockedBox(State(revision: 1, snapshot: initial))
@@ -227,8 +230,10 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                 if let tabId = obj["tab_id"] as? String,
                    let splitId = obj["split_id"] as? String,
                    let ratio = obj["ratio"] as? Double,
+                   let commit = obj["commit"] as? Bool,
                    let tab = tabs[tabId]
                 {
+                    s.resizeCommits.append(commit)
                     let updatedRoot = Self.updatingSplitRatio(in: tab.root, splitId: splitId, ratio: ratio)
                     tabs[tabId] = WorkspaceTab(
                         tabId: tab.tabId, title: tab.title, pinState: tab.pinState, kind: tab.kind,
@@ -4379,6 +4384,60 @@ final class WorkspaceUIKitContracts: XCTestCase {
     }
 
     // MARK: 3A-P1-17: Nested Split Divider Ratio & Handle View Retention Across Layouts
+
+    func testMediaDividerHitTestingAdjustmentAndDragCommitAtMinimumWidth() async throws {
+        let driver = ContractWorkspaceDriver(initial: makeSplitWorkspace(ratio: 0.35))
+        let host = try UiHostController(appDriver: ContractAppDriver(workspace: driver))
+        self.host = host
+
+        // Keep the canvas fixed even if Catalyst resizes the test window.
+        let root = UIViewController()
+        _ = try mountInWindow(root, size: CGSize(width: 1000, height: 600))
+        let tree = PaneTreeContainerViewController(host: host)
+        root.addChild(tree)
+        tree.view.frame = CGRect(x: 200, y: 0, width: 712, height: 600)
+        root.view.addSubview(tree.view)
+        tree.didMove(toParent: root)
+        tree.view.layoutIfNeeded()
+
+        let left = try XCTUnwrap(tree.paneController(for: "pane-view-1")?.viewIfLoaded?.superview)
+        let right = try XCTUnwrap(tree.paneController(for: "pane-media-1")?.viewIfLoaded?.superview)
+        let handle = try XCTUnwrap(tree.dividerHandleView(for: "split-root"))
+        XCTAssertEqual(left.frame.width, 300)
+        XCTAssertEqual(right.frame.width, 411)
+        XCTAssertTrue(handle.gestureRecognizers?.contains { $0 is UIPanGestureRecognizer } == true)
+        for offset: CGFloat in [-0.5, 0, 0.5] {
+            let point = handle.convert(CGPoint(x: handle.bounds.midX + offset, y: handle.bounds.midY), to: root.view)
+            XCTAssertTrue(root.view.hitTest(point, with: nil) === handle)
+        }
+
+        // Probe the closest edge of a control on either side of the eight-point handle.
+        for pane in [left, right] {
+            let button = UIButton(type: .system)
+            button.frame = CGRect(x: pane === left ? pane.bounds.width - 28 : 4, y: 20, width: 24, height: 24)
+            pane.addSubview(button)
+            let point = button.convert(CGPoint(x: pane === left ? 23.5 : 0.5, y: 12), to: root.view)
+            XCTAssertTrue(root.view.hitTest(point, with: nil) === button)
+        }
+
+        XCTAssertTrue(handle.isAccessibilityElement)
+        XCTAssertTrue(handle.accessibilityTraits.contains(.adjustable))
+        let initialValue = try XCTUnwrap(handle.accessibilityValue)
+        handle.accessibilityIncrement()
+        try await eventually { left.frame.width > 300 && right.frame.width < 411 }
+        XCTAssertNotEqual(handle.accessibilityValue, initialValue)
+        handle.accessibilityDecrement()
+        try await eventually { left.frame.width <= 301 && right.frame.width >= 410 }
+        XCTAssertEqual(driver.resizeCommits, [true, true])
+
+        handle.updatePan(.changed, locationInCanvas: CGPoint(x: 320, y: 300))
+        try await eventually { left.frame.width == 320 && right.frame.width == 391 }
+        XCTAssertEqual(driver.resizeCommits, [true, true, false])
+        XCTAssertTrue(tree.dividerHandleView(for: "split-root") === handle)
+        handle.updatePan(.ended, locationInCanvas: CGPoint(x: 340, y: 300))
+        try await eventually { left.frame.width == 340 && right.frame.width == 371 }
+        XCTAssertEqual(driver.resizeCommits, [true, true, false, true])
+    }
 
     func testNestedSplitDividerRatioAndHandleRetention() async throws {
         let ws = makeSplitWorkspace(ratio: 0.35, mediaPaneCount: 2)

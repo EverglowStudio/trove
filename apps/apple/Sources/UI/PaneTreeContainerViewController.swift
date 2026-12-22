@@ -452,7 +452,7 @@ final class PaneTreeContainerViewController: UIViewController {
         return max(0.1, min(0.9, raw))
     }
 
-    func dividerHandleView(for splitId: String) -> UIView? {
+    func dividerHandleView(for splitId: String) -> SplitDividerHandleView? {
         dividerViews[splitId]
     }
 
@@ -518,6 +518,20 @@ final class PaneTreeContainerViewController: UIViewController {
                 handle = existing
             } else {
                 let created = SplitDividerHandleView(divider: div, tabId: tabId)
+                created.ratioAtPoint = { [weak self] splitId, axis, point in
+                    self?.computeNestedSplitRatio(splitId: splitId, axis: axis, locationInCanvas: point)
+                }
+                created.onRatioChanged = { [weak self] splitId, activeTabId, ratio, commit in
+                    guard let self else { return }
+                    Task { @MainActor in
+                        _ = await self.host.dispatchWorkspace(.resizeSplit(
+                            tabId: activeTabId,
+                            splitId: splitId,
+                            ratio: ratio,
+                            commit: commit
+                        ))
+                    }
+                }
                 canvasView.addSubview(created)
                 dividerViews[div.splitId] = created
                 handle = created
@@ -525,27 +539,6 @@ final class PaneTreeContainerViewController: UIViewController {
 
             handle.frame = hitRect
             canvasView.bringSubviewToFront(handle)
-            handle.onRatioChanged = { [weak self] splitId, activeTabId, axis, locationInCanvas, commit in
-                guard let self else { return }
-                let clamped: Double
-                if let nested = self.computeNestedSplitRatio(splitId: splitId, axis: axis, locationInCanvas: locationInCanvas) {
-                    clamped = nested
-                } else {
-                    let canvasSize = self.canvasView.bounds.size
-                    let raw = (axis == .horizontal)
-                        ? Double(locationInCanvas.x / max(1, canvasSize.width))
-                        : Double(locationInCanvas.y / max(1, canvasSize.height))
-                    clamped = max(0.1, min(0.9, raw))
-                }
-                Task { @MainActor in
-                    _ = await self.host.dispatchWorkspace(.resizeSplit(
-                        tabId: activeTabId,
-                        splitId: splitId,
-                        ratio: clamped,
-                        commit: commit
-                    ))
-                }
-            }
         }
     }
 
@@ -702,10 +695,11 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
 // MARK: - Interactive Split Divider Handle
 
 @MainActor
-private final class SplitDividerHandleView: UIView {
+final class SplitDividerHandleView: UIView {
     private(set) var divider: ComputedDivider
     private(set) var tabId: String
-    var onRatioChanged: ((String, String, SplitAxis, CGPoint, Bool) -> Void)?
+    fileprivate var ratioAtPoint: ((String, SplitAxis, CGPoint) -> Double?)?
+    fileprivate var onRatioChanged: ((String, String, Double, Bool) -> Void)?
 
     private let line = UIView()
     private var lineConstraints: [NSLayoutConstraint] = []
@@ -717,6 +711,10 @@ private final class SplitDividerHandleView: UIView {
         backgroundColor = .clear
         accessibilityIdentifier = "trove.split-divider.\(divider.splitId)"
 
+        isAccessibilityElement = true
+        accessibilityTraits = .adjustable
+
+        line.isUserInteractionEnabled = false
         line.backgroundColor = .separator
         line.translatesAutoresizingMaskIntoConstraints = false
         addSubview(line)
@@ -739,6 +737,7 @@ private final class SplitDividerHandleView: UIView {
     }
 
     private func installLineConstraints(for axis: SplitAxis) {
+        accessibilityLabel = axis == .horizontal ? "Left pane width" : "Top pane height"
         NSLayoutConstraint.deactivate(lineConstraints)
         if axis == .horizontal {
             lineConstraints = [
@@ -758,16 +757,34 @@ private final class SplitDividerHandleView: UIView {
         NSLayoutConstraint.activate(lineConstraints)
     }
 
+    // Start at the rendered position. A minimum pane width can put the divider
+    // several steps away from the ratio stored in the workspace.
+    private var visibleRatio: Double? {
+        guard superview != nil else { return nil }
+        return ratioAtPoint?(divider.splitId, divider.axis, center)
+    }
+
+    override var accessibilityValue: String? {
+        get { visibleRatio?.formatted(.percent.precision(.fractionLength(0))) }
+        set { super.accessibilityValue = newValue }
+    }
+
+    override func accessibilityIncrement() { adjust(by: 0.05) }
+    override func accessibilityDecrement() { adjust(by: -0.05) }
+
+    private func adjust(by step: Double) {
+        guard let ratio = visibleRatio else { return }
+        onRatioChanged?(divider.splitId, tabId, max(0.1, min(0.9, ratio + step)), true)
+    }
+
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
         guard let container = superview else { return }
-        let location = gesture.location(in: container)
-        switch gesture.state {
-        case .changed:
-            onRatioChanged?(divider.splitId, tabId, divider.axis, location, false)
-        case .ended:
-            onRatioChanged?(divider.splitId, tabId, divider.axis, location, true)
-        default:
-            break
-        }
+        updatePan(gesture.state, locationInCanvas: gesture.location(in: container))
+    }
+
+    func updatePan(_ state: UIGestureRecognizer.State, locationInCanvas: CGPoint) {
+        guard state == .changed || state == .ended,
+              let ratio = ratioAtPoint?(divider.splitId, divider.axis, locationInCanvas) else { return }
+        onRatioChanged?(divider.splitId, tabId, ratio, state == .ended)
     }
 }
