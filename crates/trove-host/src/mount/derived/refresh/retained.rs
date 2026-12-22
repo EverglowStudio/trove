@@ -113,7 +113,6 @@ impl TaggedBinding {
         let endpoints = &summary.edge_endpoint_ids;
         let tag_count = summary.added_edges.len();
         if tag_count > MAX_CHANGE_SUMMARY_IDS - 3
-            || (summary.created_item_ids.is_empty() && tag_count != 1)
             || summary.relations.len() != 2
             || !summary.relations.contains(WORK_TAG_RELATION)
             || summary.edge_reparented
@@ -163,7 +162,15 @@ impl TaggedBinding {
         let valid = if binding.changes_tags() {
             binding.changed_tag_summary(summary)
         } else {
-            summary.title_item_ids.is_empty()
+            // A title edit is covered only on the retained Artifact. The
+            // caller excludes title filters and revisits all Work siblings.
+            (summary.title_item_ids.is_empty()
+                || (!summary.untyped_titles
+                    && summary.title_item_ids.len() == 1
+                    && summary.title_item_ids.contains(&binding.artifact)
+                    && summary.title_types.len() == 2
+                    && summary.title_types.contains(CATALOG_TYPE)
+                    && summary.title_types.contains(ARTIFACT_TYPE)))
                 && summary.properties.iter().all(|key| {
                     matches!(
                         key.as_str(),
@@ -211,7 +218,13 @@ impl TaggedBinding {
             // SOURCE_PROVIDER can regroup an entire creator branch. The plan
             // must also prove provider changes local to the retained days.
             let provider_changed = summary.properties.contains(SOURCE_PROVIDER);
-            return !summary.lifecycle_membership
+            // Every tag in this existing-only batch must be an update.
+            // Keep mixed batches conservative when no Tag was created.
+            return self
+                .tags
+                .values()
+                .all(|change| *change == TagChange::Updated)
+                && !summary.lifecycle_membership
                 && summary.membership_item_ids.is_empty()
                 && summary.membership_types.is_empty()
                 && summary.title_item_ids.is_empty()
