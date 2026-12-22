@@ -36,18 +36,17 @@ final class ViewPaneToolbar: UIView {
 
     private var lastSubmittedSearchFromSnapshot = ""
     private let titleTip = UIToolTipInteraction()
-    private var rowCount = 1
+    private lazy var measuredHeight = heightAnchor.constraint(equalToConstant: Self.rowHeight)
     private static let rowHeight: CGFloat = 36
 
     override var intrinsicContentSize: CGSize {
-        CGSize(width: UIView.noIntrinsicMetric, height: CGFloat(rowCount) * Self.rowHeight)
+        CGSize(width: UIView.noIntrinsicMetric, height: measuredHeight.constant)
     }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .secondarySystemBackground
-        setContentCompressionResistancePriority(.required, for: .vertical)
-        setContentHuggingPriority(.required, for: .vertical)
+        measuredHeight.isActive = true
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         titleLabel.textColor = .label
         titleLabel.accessibilityIdentifier = "trove.view.title"
@@ -237,9 +236,11 @@ final class ViewPaneToolbar: UIView {
     }
 
     private func updateRowCount(_ count: Int) {
-        guard rowCount != count else { return }
-        rowCount = count
+        let height = CGFloat(count) * Self.rowHeight
+        guard measuredHeight.constant != height else { return }
+        measuredHeight.constant = height
         invalidateIntrinsicContentSize()
+        superview?.setNeedsLayout()
     }
 
     override func layoutSubviews() {
