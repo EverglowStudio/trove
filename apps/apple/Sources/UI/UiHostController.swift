@@ -6,7 +6,7 @@ import Security
 import TroveFfiApple
 import UIKit
 
-/// FIFO non-barging `@MainActor` async mutex serializing per-role endpoint attach/reconnect transitions (E01 / P1-1).
+/// FIFO non-barging async mutex for operations that suspend on the main actor.
 @MainActor
 private final class MainActorAsyncLock {
     private var isLocked = false
@@ -822,6 +822,25 @@ final class UiHostController {
     private var viewSnapshots: [String: ViewSnapshot] = [:]
     private var pendingSearchExits: Set<String> = []
     private var viewWatermarks: [String: EnvelopeWatermark] = [:]
+    // One serialized stream/viewport decode per attached driver. Keep only the last applied payload.
+    @MainActor
+    private final class ViewDecoder {
+        let lock = MainActorAsyncLock()
+        var last: DecodedView?
+        // Synchronous replies bypass the lock and can overtake queued or active decodes.
+        final class SynchronousApply {
+            let watermark: EnvelopeWatermark
+            init(_ watermark: EnvelopeWatermark) { self.watermark = watermark }
+        }
+        var lastSynchronousApply: SynchronousApply?
+    }
+
+    private struct DecodedView: Sendable {
+        let json: String
+        let snapshot: ViewSnapshot
+    }
+
+    private var viewDecoders: [String: ViewDecoder] = [:]
     private var viewTasks: [String: [Task<Void, Never>]] = [:]
     /// Coalesces concurrent `ensureViewSession(sessionId:)` calls so split-pane clone & ViewPane load share ONE open (P1-8).
     private var inFlightViewOpens: [String: Task<ViewSnapshot?, Error>] = [:]
@@ -2121,6 +2140,7 @@ final class UiHostController {
             viewTasks.removeValue(forKey: sessionId)?.forEach { $0.cancel() }
             viewSnapshots.removeValue(forKey: sessionId)
             viewWatermarks.removeValue(forKey: sessionId)
+            viewDecoders.removeValue(forKey: sessionId)
             _ = try? await existingDriver.close()
         }
         let driver = try await appDriver.openBatchViewWithContextDriver(
@@ -2150,6 +2170,8 @@ final class UiHostController {
             }
         }
         viewDrivers[sessionId] = driver
+        let decoder = ViewDecoder()
+        viewDecoders[sessionId] = decoder
         if let initial = try? driver.snapshot() {
             applyViewEnvelope(sessionId: sessionId, envelope: initial)
         }
@@ -2159,14 +2181,9 @@ final class UiHostController {
                 for try await envelope in states {
                     guard let self, !Task.isCancelled, !self.isClosed, !self.isAuthorizationRevoked,
                           self.viewDrivers[sessionId] === driver else { break }
-                    guard self.nextViewWatermark(sessionId: sessionId, envelope: envelope) != nil else { continue }
-
-                    // Await one decode at a time. A dispatch reply can advance the watermark while suspended.
-                    let decoded = await Self.decodeStreamedView(envelope.json)
-                    guard !Task.isCancelled, !self.isClosed, !self.isAuthorizationRevoked,
-                          self.viewDrivers[sessionId] === driver else { break }
-                    guard self.acceptViewEnvelope(sessionId: sessionId, envelope: envelope), let decoded else { continue }
-                    self.applyViewSnapshot(sessionId: sessionId, decoded: decoded)
+                    await self.applyAsyncViewEnvelope(
+                        sessionId: sessionId, driver: driver, decoder: decoder, envelope: envelope, fromStream: true
+                    )
                 }
             } catch {}
         }
@@ -2342,8 +2359,32 @@ final class UiHostController {
         mediaStageSnapshots[paneId]
     }
 
-    private nonisolated static func decodeStreamedView(_ json: String) async -> ViewSnapshot? {
-        try? UiJson.decode(ViewSnapshot.self, from: json)
+    private nonisolated static func decodeView(_ json: String, previous: DecodedView?) async -> ViewSnapshot? {
+        // Equal revisions can carry different payloads. Compare the original bytes off the main actor.
+        if let previous, previous.json.utf8.elementsEqual(json.utf8) { return previous.snapshot }
+        return try? UiJson.decode(ViewSnapshot.self, from: json)
+    }
+
+    private func applyAsyncViewEnvelope(
+        sessionId: String, driver: any UiViewDriver, decoder: ViewDecoder,
+        envelope: UiSnapshotEnvelope, fromStream: Bool
+    ) async {
+        let synchronousApply = decoder.lastSynchronousApply
+        await decoder.lock.withLock {
+            guard !isClosed, !isAuthorizationRevoked, !fromStream || !Task.isCancelled,
+                  viewDrivers[sessionId] === driver, viewDecoders[sessionId] === decoder,
+                  let next = nextViewWatermark(sessionId: sessionId, envelope: envelope) else { return }
+
+            let decoded = await Self.decodeView(envelope.json, previous: decoder.last)
+            guard !isClosed, !isAuthorizationRevoked, !fromStream || !Task.isCancelled,
+                  viewDrivers[sessionId] === driver, viewDecoders[sessionId] === decoder else { return }
+            // A synchronous dispatch may have applied a later payload at the same watermark.
+            if let latest = decoder.lastSynchronousApply, latest !== synchronousApply, latest.watermark == next {
+                return
+            }
+            guard acceptViewEnvelope(sessionId: sessionId, envelope: envelope), let decoded else { return }
+            applyViewSnapshot(sessionId: sessionId, decoded: decoded, json: envelope.json)
+        }
     }
 
     private func nextViewWatermark(sessionId: String, envelope: UiSnapshotEnvelope) -> EnvelopeWatermark? {
@@ -2365,10 +2406,14 @@ final class UiHostController {
     private func applyViewEnvelope(sessionId: String, envelope: UiSnapshotEnvelope) {
         guard acceptViewEnvelope(sessionId: sessionId, envelope: envelope),
               let decoded = try? UiJson.decode(ViewSnapshot.self, from: envelope.json) else { return }
-        applyViewSnapshot(sessionId: sessionId, decoded: decoded)
+        if let watermark = viewWatermarks[sessionId] {
+            viewDecoders[sessionId]?.lastSynchronousApply = ViewDecoder.SynchronousApply(watermark)
+        }
+        applyViewSnapshot(sessionId: sessionId, decoded: decoded, json: envelope.json)
     }
 
-    private func applyViewSnapshot(sessionId: String, decoded: ViewSnapshot) {
+    private func applyViewSnapshot(sessionId: String, decoded: ViewSnapshot, json: String) {
+        viewDecoders[sessionId]?.last = DecodedView(json: json, snapshot: decoded)
         let previous = viewSnapshots.updateValue(decoded, forKey: sessionId)
         if pendingSearchExits.contains(sessionId), !decoded.search.isActive, !decoded.search.inputExpanded {
             if decoded.phase != .loading {
@@ -2545,7 +2590,7 @@ final class UiHostController {
         pixelOffset: Double?
     ) async -> ViewSnapshot? {
         guard !isClosed, !isAuthorizationRevoked else { return viewSnapshots[sessionId] }
-        guard let driver = viewDrivers[sessionId] else { return viewSnapshots[sessionId] }
+        guard let driver = viewDrivers[sessionId], let decoder = viewDecoders[sessionId] else { return viewSnapshots[sessionId] }
         let safeOffset = pixelOffset.flatMap { $0.isFinite ? $0 : nil }
         do {
             let envelope = try await driver.setViewportAnchor(
@@ -2553,7 +2598,9 @@ final class UiHostController {
                 visibleRowIds: visibleRowIds,
                 pixelOffset: safeOffset
             )
-            applyViewEnvelope(sessionId: sessionId, envelope: envelope)
+            await applyAsyncViewEnvelope(
+                sessionId: sessionId, driver: driver, decoder: decoder, envelope: envelope, fromStream: false
+            )
             return viewSnapshots[sessionId]
         } catch {
             recordError(error)
@@ -4722,6 +4769,7 @@ final class UiHostController {
         }
         let oldViewDrivers = viewDrivers
         viewDrivers.removeAll()
+        viewDecoders.removeAll()
         viewTasks.values.flatMap { $0 }.forEach { $0.cancel() }
         viewTasks.removeAll()
         viewWatermarks.removeAll()
@@ -4890,6 +4938,7 @@ final class UiHostController {
             viewTasks.removeValue(forKey: sessionId)?.forEach { $0.cancel() }
             viewSnapshots.removeValue(forKey: sessionId)
             viewWatermarks.removeValue(forKey: sessionId)
+            viewDecoders.removeValue(forKey: sessionId)
         }
 
         for paneId in paneIds {
@@ -5007,6 +5056,7 @@ final class UiHostController {
             }
         }
         viewDrivers.removeAll()
+        viewDecoders.removeAll()
         viewTasks.values.flatMap { $0 }.forEach { $0.cancel() }
         viewTasks.removeAll()
 
