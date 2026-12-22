@@ -1192,6 +1192,7 @@ impl Plugin for SyntheticPlugin {
                     retry_scan: false,
                     continuous_history: false,
                     history_target: false,
+                    manual_only: false,
                 }],
             }),
         })
@@ -1605,6 +1606,7 @@ async fn ensure_sub(host: &Arc<TroveHost>, spec: EnsureSubSpec<'_>) -> Subscript
         config: SubscriptionConfig {
             enabled: spec.enabled,
             interval_secs: 3600,
+            manual_only: false,
             filters: Default::default(),
             route_policy: spec.route_policy,
             execution_node_id: spec.node_id.into(),

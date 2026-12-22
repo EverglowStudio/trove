@@ -3132,6 +3132,7 @@ async fn unified_platform_identity_live_publish_reconciles_and_subscription_bind
                     config: SubscriptionConfig {
                         enabled: true,
                         interval_secs: 3600,
+                        manual_only: false,
                         filters: SubscriptionFilters::default(),
                         route_policy: SubscriptionRoute::Direct,
                         execution_node_id: "node-1".into(),
@@ -6848,6 +6849,7 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
                     config: SubscriptionConfig {
                         enabled: true,
                         interval_secs: 3600,
+                        manual_only: false,
                         filters: SubscriptionFilters::default(),
                         route_policy: SubscriptionRoute::Direct,
                         execution_node_id: "node-1".into(),
@@ -6873,6 +6875,7 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
                     config: SubscriptionConfig {
                         enabled: true,
                         interval_secs: 3600,
+                        manual_only: false,
                         filters: SubscriptionFilters::default(),
                         route_policy: SubscriptionRoute::Direct,
                         execution_node_id: "node-1".into(),
