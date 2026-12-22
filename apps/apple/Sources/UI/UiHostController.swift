@@ -2157,8 +2157,16 @@ final class UiHostController {
         let stateTask = Task { @MainActor [weak self] in
             do {
                 for try await envelope in states {
-                    guard let self, !Task.isCancelled else { break }
-                    self.applyViewEnvelope(sessionId: sessionId, envelope: envelope)
+                    guard let self, !Task.isCancelled, !self.isClosed, !self.isAuthorizationRevoked,
+                          self.viewDrivers[sessionId] === driver else { break }
+                    guard self.nextViewWatermark(sessionId: sessionId, envelope: envelope) != nil else { continue }
+
+                    // Await one decode at a time. A dispatch reply can advance the watermark while suspended.
+                    let decoded = await Self.decodeStreamedView(envelope.json)
+                    guard !Task.isCancelled, !self.isClosed, !self.isAuthorizationRevoked,
+                          self.viewDrivers[sessionId] === driver else { break }
+                    guard self.acceptViewEnvelope(sessionId: sessionId, envelope: envelope), let decoded else { continue }
+                    self.applyViewSnapshot(sessionId: sessionId, decoded: decoded)
                 }
             } catch {}
         }
@@ -2334,17 +2342,33 @@ final class UiHostController {
         mediaStageSnapshots[paneId]
     }
 
-    private func applyViewEnvelope(sessionId: String, envelope: UiSnapshotEnvelope) {
-        // In-flight dispatch replies can outlive their cancelled stream and its watermark.
-        guard !isAuthorizationRevoked else { return }
+    private nonisolated static func decodeStreamedView(_ json: String) async -> ViewSnapshot? {
+        try? UiJson.decode(ViewSnapshot.self, from: json)
+    }
+
+    private func nextViewWatermark(sessionId: String, envelope: UiSnapshotEnvelope) -> EnvelopeWatermark? {
         var watermark = viewWatermarks[sessionId] ?? EnvelopeWatermark()
         guard watermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
-            return
+            return nil
         }
+        return watermark
+    }
+
+    private func acceptViewEnvelope(sessionId: String, envelope: UiSnapshotEnvelope) -> Bool {
+        // In-flight dispatch replies can outlive their cancelled stream and its watermark.
+        guard !isAuthorizationRevoked,
+              let watermark = nextViewWatermark(sessionId: sessionId, envelope: envelope) else { return false }
         viewWatermarks[sessionId] = watermark
-        guard let decoded = try? UiJson.decode(ViewSnapshot.self, from: envelope.json) else {
-            return
-        }
+        return true
+    }
+
+    private func applyViewEnvelope(sessionId: String, envelope: UiSnapshotEnvelope) {
+        guard acceptViewEnvelope(sessionId: sessionId, envelope: envelope),
+              let decoded = try? UiJson.decode(ViewSnapshot.self, from: envelope.json) else { return }
+        applyViewSnapshot(sessionId: sessionId, decoded: decoded)
+    }
+
+    private func applyViewSnapshot(sessionId: String, decoded: ViewSnapshot) {
         let previous = viewSnapshots.updateValue(decoded, forKey: sessionId)
         if pendingSearchExits.contains(sessionId), !decoded.search.isActive, !decoded.search.inputExpanded {
             if decoded.phase != .loading {
