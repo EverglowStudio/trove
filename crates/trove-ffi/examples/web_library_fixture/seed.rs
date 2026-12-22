@@ -6,11 +6,17 @@ use std::sync::Arc;
 use trove_core::library::{
     ItemContentKind, ItemFile, ItemMutation, ItemMutationResult, ItemOrderTarget, ItemRef, Library,
 };
-use weft_core::{CancellationToken, client::Client, items::GetItem, service::Owner};
+use weft_core::{
+    CancellationToken, ErrorCode,
+    client::Client,
+    items::{GetItem, LocalFileStatus},
+    service::Owner,
+};
 
 pub struct Seed {
     pub folder: String,
     pub item_id: String,
+    version_ids: [String; 2],
     pub original: ItemFile,
     pub replacement: ItemFile,
 }
@@ -20,6 +26,29 @@ pub fn committed(result: &ItemMutationResult) -> Result<()> {
         return Err(Error::new("Item 提交没有返回 durable/applied receipt"));
     }
     Ok(())
+}
+
+fn media_entry(key: &str, parent: &str, name: &str, file: &ItemFile) -> [ItemMutation; 2] {
+    [
+        ItemMutation::Create {
+            temp_id: key.into(),
+            kind: ItemContentKind::File,
+            types: Vec::new(),
+            title: name.into(),
+            properties: Default::default(),
+            file: Some(file.clone()),
+        },
+        ItemMutation::Link {
+            relation: weft_core::items::DIRECTORY_RELATION.into(),
+            types: Vec::new(),
+            temp_id: format!("{key}-entry"),
+            parent: ItemRef::Id(parent.into()),
+            child: ItemRef::Temp(key.into()),
+            name: name.into(),
+            properties: Default::default(),
+            order: ItemOrderTarget::End,
+        },
+    ]
 }
 
 pub async fn initialize(
@@ -102,42 +131,39 @@ pub async fn initialize(
             .map(|entry| entry.item.id.clone())
             .ok_or_else(|| Error::new("第一页没有真实 Folder"))?;
         check_stop(stop)?;
+        // The selection changes version. Independent entries in another folder keep
+        // both files readable for the pinned-playback test after each SetFile.
+        let versions = &page.entries[1].item.id;
+        let entries = [
+            media_entry("media", &folder, "Library media original video", &original),
+            media_entry("original", versions, "Original version", &original),
+            media_entry("replacement", versions, "Replacement version", &replacement),
+        ];
         let media = library
             .apply(
                 "m12-web-media".into(),
                 Some(created.state.applied_version),
-                vec![
-                    ItemMutation::Create {
-                        temp_id: "media".into(),
-                        kind: ItemContentKind::File,
-                        types: Vec::new(),
-                        title: "Library media original video".into(),
-                        properties: Default::default(),
-                        file: Some(original.clone()),
-                    },
-                    ItemMutation::Link {
-                        relation: weft_core::items::DIRECTORY_RELATION.into(),
-                        types: Vec::new(),
-                        temp_id: "media-entry".into(),
-                        parent: ItemRef::Id(folder.clone()),
-                        child: ItemRef::Temp("media".into()),
-                        name: "Library media original video".into(),
-                        properties: Default::default(),
-                        order: ItemOrderTarget::End,
-                    },
-                ],
+                entries.into_iter().flatten().collect(),
             )
             .await
             .map_err(|_| Error::new("真实媒体 Item/Entry 创建失败"))?;
         committed(&media)?;
-        let item_id = media
-            .created_items
-            .get("media")
-            .cloned()
-            .ok_or_else(|| Error::new("提交未返回媒体 Item"))?;
+        let id = |key: &str| {
+            media
+                .created_items
+                .get(key)
+                .cloned()
+                .ok_or_else(|| Error::new("提交未返回媒体 Item"))
+        };
+        let item_id = id("media")?;
+        let version_ids = [id("original")?, id("replacement")?];
+        if version_ids.contains(&item_id) || version_ids[0] == version_ids[1] {
+            return Err(Error::new("媒体版本需要独立 Item"));
+        }
         Ok(Seed {
             folder,
             item_id,
+            version_ids,
             original,
             replacement,
         })
@@ -146,7 +172,7 @@ pub async fn initialize(
     finish(result, close_client(&client).await)
 }
 
-pub async fn verify(client: &Client, seed: &Seed) -> Result<()> {
+pub async fn verify(client: &Client, owner: &Owner, seed: &Seed) -> Result<()> {
     let library = Library::new(client.clone(), WORKSPACE);
     let roots = library
         .children(None, String::new(), 64)
@@ -188,14 +214,43 @@ pub async fn verify(client: &Client, seed: &Seed) -> Result<()> {
     if current != seed.original {
         return Err(Error::new("认证媒体固定版本不符"));
     }
+    // An imported CAS object and Item metadata alone must not grant read access.
     for file in [&seed.original, &seed.replacement] {
-        let ticket = client
-            .file_open_read(&file.hash, 60)
-            .await
-            .map_err(|_| Error::new("真实 FileService 无法签发版本票据"))?;
-        if ticket.hash != file.hash || ticket.size != file.size {
-            return Err(Error::new("实际 ticket 版本不符"));
+        if !matches!(
+            client.file_open_read(&file.hash, 60).await,
+            Err(error) if error.code == ErrorCode::PermissionDenied
+        ) {
+            return Err(Error::new("未就绪的媒体版本应拒绝读取"));
         }
+    }
+    for (id, file) in [
+        (&seed.item_id, &seed.original),
+        (&seed.version_ids[0], &seed.original),
+        (&seed.version_ids[1], &seed.replacement),
+    ] {
+        let ready = owner
+            .item_mark_local_ready(library.space(), id.clone())
+            .await
+            .map_err(|_| Error::new("媒体版本本地校验失败"))?;
+        if ready.item_id != *id
+            || ready.status != LocalFileStatus::Ready
+            || ready.hash != file.hash
+            || ready.verified_bytes != file.size
+        {
+            return Err(Error::new("本地文件状态与实际版本不符"));
+        }
+    }
+    verify_ticket(client, &seed.original).await?;
+    verify_ticket(client, &seed.replacement).await
+}
+
+pub(super) async fn verify_ticket(client: &Client, file: &ItemFile) -> Result<()> {
+    let ticket = client
+        .file_open_read(&file.hash, 60)
+        .await
+        .map_err(|_| Error::new("真实 FileService 无法为已发布版本签发票据"))?;
+    if ticket.hash != file.hash || ticket.size != file.size {
+        return Err(Error::new("实际 ticket 版本不符"));
     }
     Ok(())
 }

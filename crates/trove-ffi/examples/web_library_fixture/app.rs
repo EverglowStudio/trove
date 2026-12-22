@@ -155,7 +155,7 @@ async fn serve(
         let result = async {
             let client = Client::authenticated_loopback(&loopback_url, &token)
                 .map_err(|_| Error::new("认证 Client 配置失败"))?;
-            let verified = seed::verify(&client, &seeded).await;
+            let verified = seed::verify(&client, &owner, &seeded).await;
             finish(verified, close_client(&client).await)?;
             check_stop(&stop)?;
             let token_file = config.root.join("token");
@@ -277,9 +277,9 @@ async fn change(path: &Path, replace: bool) -> Result<()> {
             ));
         }
         let desired = if replace {
-            control.replacement
+            &control.replacement
         } else {
-            control.original
+            &control.original
         };
         let result = library
             .apply(
@@ -287,12 +287,14 @@ async fn change(path: &Path, replace: bool) -> Result<()> {
                 Some(state.applied_version),
                 vec![ItemMutation::SetFile {
                     item: ItemRef::Id(control.item_id),
-                    file: desired,
+                    file: desired.clone(),
                 }],
             )
             .await
             .map_err(|_| Error::new("真实 Item 替换提交失败"))?;
         seed::committed(&result)?;
+        seed::verify_ticket(&client, &control.original).await?;
+        seed::verify_ticket(&client, &control.replacement).await?;
         // No credential, mutable receipt reconstruction or guessed endpoint is printed.
         Ok(())
     }
