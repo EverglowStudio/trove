@@ -91,6 +91,11 @@ final class AppleImagePipeline {
     func setView(_ view: ImageViewport) async throws {
         // Invalidates before waiting for any previous ImageIO operation to finish.
         _ = try image.setView(view: view)
+        try await renderCurrentView()
+    }
+
+    func renderCurrentView() async throws {
+        guard !isClosed else { throw MediaError.Closed }
         try await load()
         try await render()
     }

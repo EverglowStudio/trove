@@ -121,12 +121,40 @@ final class MediaUIContracts: XCTestCase {
         for (index, pixel) in actual.enumerated() {
             for (channel, value) in pixel.enumerated() { XCTAssertLessThanOrEqual(abs(value - expected[index][channel]), 18) }
         }
-        let generation = image.state.generation
+        let generation = image.pipeline.snapshot().generation
         image.zoom(2)
-        try await eventually { image.state.submitted?.generation == image.state.generation && image.state.generation > generation }
+        let requested = image.pipeline.snapshot().generation
+        XCTAssertGreaterThan(requested, generation)
+        try await eventually {
+            image.state.submitted?.generation == image.state.generation && image.state.generation >= requested
+        }
         XCTAssertEqual(image.state.viewport?.zoom, 2)
         image.zoom(1, centerX: 0.5, centerY: 0.5)
         try await eventually { image.state.viewport?.zoom == 1 && image.state.phase == .submitted }
+        try await closeImage()
+    }
+
+    func testZoomAndLayoutInOneTurnPreserveTheLastViewport() async throws {
+        let image = try await openImage("image/orientation-6.jpg")
+        let original = try XCTUnwrap(image.pipeline.snapshot().viewport)
+        let size = CGSize(width: original.width == 320 ? 321 : 320, height: 240)
+        image.zoom(2, centerX: 0.4, centerY: 0.6)
+        image.resize(size, scale: 1)
+        image.zoom(3)
+        let requested = image.pipeline.snapshot()
+        XCTAssertEqual(requested.viewport?.width, UInt32(size.width))
+        XCTAssertEqual(requested.viewport?.height, 240)
+        XCTAssertEqual(requested.viewport?.zoom, 3)
+        XCTAssertEqual(requested.viewport?.centerX, 0.4)
+        XCTAssertEqual(requested.viewport?.centerY, 0.6)
+        image.resize(size, scale: 1)
+        XCTAssertEqual(image.pipeline.snapshot().generation, requested.generation)
+        try await eventually {
+            image.state.submitted?.generation == image.state.generation && image.state.generation >= requested.generation
+        }
+        XCTAssertEqual(image.state.viewport?.zoom, 3)
+        XCTAssertEqual(image.state.viewport?.centerX, 0.4)
+        XCTAssertEqual(image.state.viewport?.centerY, 0.6)
         try await closeImage()
     }
 

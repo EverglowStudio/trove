@@ -37,21 +37,33 @@ final class ImagePresentation: ObservableObject {
         }
     }
 
+    // Gesture deltas and layout can arrive before the stream delivers the last intent.
+    fileprivate var currentViewport: ImageViewport? { pipeline.snapshot().viewport }
+
     func resize(_ size: CGSize, scale: CGFloat) {
         guard !retired, size.width > 0, size.height > 0 else { return }
-        let previous = state.viewport
+        let previous = currentViewport
         let width = UInt32(max(1, min(4096, (size.width * scale).rounded())))
         let height = UInt32(max(1, min(4096, (size.height * scale).rounded())))
         if previous?.width == width && previous?.height == height { return }
         setView(ImageViewport(width: width, height: height, zoom: previous?.zoom ?? 1,
             centerX: previous?.centerX ?? 0.5, centerY: previous?.centerY ?? 0.5))
     }
-    func setView(_ view: ImageViewport) {
+    private func setView(_ view: ImageViewport) {
         guard !retired else { return }
-        Task { do { try await pipeline.setView(view) } catch { reportOperation(error) } }
+        do {
+            _ = try pipeline.image.setView(view: view)
+        } catch {
+            reportOperation(error)
+            return
+        }
+        Task {
+            guard !retired else { return }
+            do { try await pipeline.renderCurrentView() } catch { reportOperation(error) }
+        }
     }
     func zoom(_ zoom: Double, centerX: Double? = nil, centerY: Double? = nil) {
-        guard let view = state.viewport else { return }
+        guard !retired, let view = currentViewport else { return }
         setView(ImageViewport(width: view.width, height: view.height, zoom: max(1, min(8, zoom)),
             centerX: max(0, min(1, centerX ?? view.centerX)), centerY: max(0, min(1, centerY ?? view.centerY))))
     }
@@ -122,15 +134,15 @@ final class ImageStageView: UIView, UIGestureRecognizerDelegate {
         presentation.resize(bounds.size, scale: window?.screen.scale ?? traitCollection.displayScale)
     }
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer is UIPanGestureRecognizer { return (presentation.state.viewport?.zoom ?? 1) > 1 }
+        if gestureRecognizer is UIPanGestureRecognizer { return (presentation.currentViewport?.zoom ?? 1) > 1 }
         return true
     }
     @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
-        presentation.zoom((presentation.state.viewport?.zoom ?? 1) * Double(gesture.scale))
+        presentation.zoom((presentation.currentViewport?.zoom ?? 1) * Double(gesture.scale))
         gesture.scale = 1
     }
     @objc private func pan(_ gesture: UIPanGestureRecognizer) {
-        guard let view = presentation.state.viewport, view.zoom > 1 else { return }
+        guard let view = presentation.currentViewport, view.zoom > 1 else { return }
         let delta = gesture.translation(in: self)
         presentation.zoom(view.zoom, centerX: view.centerX - Double(delta.x) / max(1, Double(bounds.width) * view.zoom),
             centerY: view.centerY - Double(delta.y) / max(1, Double(bounds.height) * view.zoom))
