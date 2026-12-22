@@ -24,7 +24,13 @@ async fn existing_tags_reject_hidden_parallel_edges_mixed_updates_and_work_title
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_link_only_tags_without_a_rename_stay_full() {
+    Box::pin(check_existing(Edit::NoTitle)).await;
+}
+
 enum Edit {
+    NoTitle,
     Updated,
     TwoLinks,
     OneLink,
@@ -52,6 +58,7 @@ async fn check_existing(edit: Edit) {
     .await;
     let tags = prepare_tags(&f, &work, &edit, &mut changes).await;
     match edit {
+        Edit::NoTitle => {}
         Edit::Updated | Edit::Mixed => {
             let count = if matches!(edit, Edit::Mixed) { 1 } else { 2 };
             changes.extend(
@@ -85,7 +92,7 @@ async fn check_existing(edit: Edit) {
     .await;
     if matches!(
         edit,
-        Edit::Hidden | Edit::FullPage | Edit::Mixed | Edit::WorkTitle
+        Edit::Hidden | Edit::FullPage | Edit::Mixed | Edit::WorkTitle | Edit::NoTitle
     ) {
         assert_full(&f, changes).await;
         f.close().await;
@@ -101,17 +108,23 @@ async fn check_existing(edit: Edit) {
     let updated = matches!(edit, Edit::Updated);
     assert_shape(&summary, &work, &artifact, &first.0, &tags, updated);
     if !updated {
-        let mut mismatch = *summary;
-        assert!(mismatch.title_types.remove(ARTIFACT_TYPE));
-        assert!(
-            f.namespace
-                .summary_requires_full_for_test(
-                    decode_plan(&previous.plan).unwrap(),
-                    snapshot.input.clone(),
-                    mismatch
-                )
-                .await
-        );
+        let mut missing_type = (*summary).clone();
+        assert!(missing_type.title_types.remove(ARTIFACT_TYPE));
+        let mut missing_id = (*summary).clone();
+        missing_id.title_item_ids.clear();
+        let mut untyped = *summary;
+        untyped.untyped_titles = true;
+        for mismatch in [missing_type, missing_id, untyped] {
+            assert!(
+                f.namespace
+                    .summary_requires_full_for_test(
+                        decode_plan(&previous.plan).unwrap(),
+                        snapshot.input.clone(),
+                        mismatch
+                    )
+                    .await
+            );
+        }
     }
     check_refresh(
         &f,
