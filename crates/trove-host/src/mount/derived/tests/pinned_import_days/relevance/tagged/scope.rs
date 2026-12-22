@@ -1,5 +1,7 @@
 use super::*;
 
+mod existing;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn link_only_resync_with_a_prior_visible_tag_assertion_stays_partial() {
     Box::pin(check_link_only(false)).await;
@@ -44,20 +46,7 @@ async fn check_link_only(same_batch: bool) {
         *temp_id = "parallel".into();
         changes.push(second);
     }
-    // Refresh provenance while preserving the two indexed import times.
-    let item = f.library.get(artifact.clone()).await.unwrap();
-    let mut dates = item.properties[DATE_FACTS].clone();
-    for field in ["first_import", "latest_import"] {
-        dates[field]["raw"] = serde_json::json!({
-            "kind": "epoch_nanoseconds", "value": JULY_02 * 1_000_000
-        });
-        dates[field]["source_record"]["field"] = "/publication/import_ns".into();
-        dates[field]["import_event_id"] = "refresh".into();
-    }
-    let ItemMutation::SetProperty { value, .. } = &mut changes[1] else {
-        unreachable!()
-    };
-    *value = Some(dates);
+    refresh_dates(&f, &artifact, &mut changes).await;
     let edit = f.library.apply(id(), None, changes).await.unwrap();
     assert_eq!(edit.created_edges.len(), 1 + usize::from(same_batch));
     let tags = f
@@ -82,21 +71,63 @@ async fn check_link_only(same_batch: bool) {
     assert_resync_summary(&f, &previous, &snapshot.input, &work, &artifact, &file).await;
     let summary = resync_summary(&f, &previous, &snapshot.input).await;
     assert_eq!(summary.property_paths.len(), 21);
-    let mut window = observation::ChangeWindow::new(&previous, &snapshot.input);
-    let (refresh, reason) = f.namespace.refresh_plan(&mut window, None).await.unwrap();
-    assert!(
-        matches!(refresh, DerivedRefresh::Partial { .. }),
-        "{reason}"
-    );
     let (days, other): (&[u8], &[u8]) = if same_batch {
         (&[2, 3], &[2, 3])
     } else {
         (&[2], &[])
     };
+    check_refresh(
+        &f,
+        &baseline,
+        &previous,
+        &snapshot,
+        &before,
+        floor,
+        (days, other),
+    )
+    .await;
+    drop(snapshot);
+    f.close().await;
+}
+
+async fn refresh_dates(f: &DateFixture, artifact: &str, changes: &mut [ItemMutation]) {
+    // Refresh provenance while preserving the two indexed import times.
+    let item = f.library.get(artifact.into()).await.unwrap();
+    let mut dates = item.properties[DATE_FACTS].clone();
+    for field in ["first_import", "latest_import"] {
+        dates[field]["raw"] = serde_json::json!({
+            "kind": "epoch_nanoseconds", "value": JULY_02 * 1_000_000
+        });
+        dates[field]["source_record"]["field"] = "/publication/import_ns".into();
+        dates[field]["import_event_id"] = "refresh".into();
+    }
+    let ItemMutation::SetProperty { value, .. } = &mut changes[1] else {
+        unreachable!()
+    };
+    *value = Some(dates);
+}
+
+async fn check_refresh(
+    f: &DateFixture,
+    baseline: &Entry,
+    previous: &DerivedBinding,
+    snapshot: &DerivedSnapshot<'_>,
+    before: &BTreeMap<String, ItemFile>,
+    floor: i64,
+    (days, other): (&[u8], &[u8]),
+) {
+    let catalog = &f.catalog;
+    let mount = &f.config.mount_id;
+    let mut window = observation::ChangeWindow::new(previous, &snapshot.input);
+    let (refresh, reason) = f.namespace.refresh_plan(&mut window, None).await.unwrap();
+    assert!(
+        matches!(refresh, DerivedRefresh::Partial { .. }),
+        "{reason}"
+    );
     assert_dirty_days(&refresh, days, other);
     let count = f.namespace.materialization_count();
-    let pinned = partial_plan(&snapshot, &previous, days, other, true).await;
-    let (_, result) = complete(catalog, mount, &f.request, &snapshot, &previous, &pinned).await;
+    let pinned = partial_plan(snapshot, previous, days, other, true).await;
+    let (_, result) = complete(catalog, mount, &f.request, snapshot, previous, &pinned).await;
     let partial =
         generation::install_generation(catalog, result.unwrap(), Some(baseline.stamp())).await;
     let reads = f.namespace.materialization_count() - count;
@@ -119,7 +150,7 @@ async fn check_link_only(same_batch: bool) {
         );
     }
     let count = f.namespace.materialization_count();
-    let (_, full) = complete_full(catalog, mount, &f.request, &snapshot).await;
+    let (_, full) = complete_full(catalog, mount, &f.request, snapshot).await;
     let rebuilt =
         generation::install_generation(catalog, full.unwrap(), Some(partial.stamp())).await;
     let full_reads = f.namespace.materialization_count() - count;
@@ -128,6 +159,4 @@ async fn check_link_only(same_batch: bool) {
         snapshot_tree(catalog, mount, rebuilt.occurrence_id, floor).await
     );
     assert!(reads < full_reads, "partial={reads}, full={full_reads}");
-    drop(snapshot);
-    f.close().await;
 }
