@@ -136,16 +136,21 @@ final class VideoPresentationContracts: XCTestCase {
 
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive })
-        let window = UIWindow(windowScene: scene)
-        let controller = UIViewController()
-        let surface = VideoSurface.SurfaceView()
-        controller.view = surface
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        defer {
-            window.isHidden = true
-            window.rootViewController = nil
+        // Wait for the launch controller to finish installing the actual Catalyst window.
+        // A second UIWindow can lose key status during asynchronous workspace bootstrap.
+        let delegate = try XCTUnwrap(scene.delegate as? TroveSceneDelegate)
+        let deadline = CACurrentMediaTime() + 15
+        while delegate.workspaceRootController?.viewIfLoaded?.window?.isKeyWindow != true {
+            guard CACurrentMediaTime() < deadline else { throw Failure.visibility }
+            try await Task.sleep(for: .milliseconds(10))
         }
+        let container = try XCTUnwrap(delegate.workspaceRootController?.viewIfLoaded)
+        let surface = VideoSurface.SurfaceView()
+        surface.frame = container.bounds
+        surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(surface)
+        container.layoutIfNeeded()
+        defer { surface.removeFromSuperview() }
         var samples: [Sample] = []
         do {
             for _ in 0..<count {
