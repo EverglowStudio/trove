@@ -457,29 +457,24 @@ impl PaneNode {
         }
     }
 
-    pub fn set_split_ratio(&mut self, split_id: &str, ratio: f64) -> bool {
-        if !ratio.is_finite() {
-            return false;
-        }
-        let clamped = ratio.clamp(0.1, 0.9);
+    fn split_ratio_mut(&mut self, split_id: &str) -> Option<&mut f64> {
         match self {
-            Self::Leaf(_) => false,
-            Self::Split {
-                id,
-                ratio: cur,
-                first,
-                second,
-                ..
-            } => {
-                if id == split_id {
-                    *cur = clamped;
-                    true
-                } else {
-                    first.set_split_ratio(split_id, clamped)
-                        || second.set_split_ratio(split_id, clamped)
-                }
-            }
+            Self::Leaf(_) => None,
+            Self::Split { id, ratio, .. } if id == split_id => Some(ratio),
+            Self::Split { first, second, .. } => first
+                .split_ratio_mut(split_id)
+                .or_else(|| second.split_ratio_mut(split_id)),
         }
+    }
+
+    pub fn set_split_ratio(&mut self, split_id: &str, ratio: f64) -> bool {
+        if ratio.is_finite()
+            && let Some(current) = self.split_ratio_mut(split_id)
+        {
+            *current = ratio.clamp(0.1, 0.9);
+            return true;
+        }
+        false
     }
 
     pub fn equalize(&mut self) {
@@ -1100,9 +1095,19 @@ pub struct WorkspaceTab {
     pub maximized_pane_id: Option<PaneId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stacked_selections: BTreeMap<SplitId, PaneId>,
+    #[serde(skip)]
+    committed_ratio: Option<(SplitId, f64)>,
 }
 
 impl WorkspaceTab {
+    fn discard_preview(&mut self) {
+        if let Some((split_id, ratio)) = self.committed_ratio.take()
+            && let Some(current) = self.root.split_ratio_mut(&split_id)
+        {
+            *current = ratio;
+        }
+    }
+
     pub fn is_split_tab(&self) -> bool {
         matches!(self.kind, TabKind::Split { .. }) || self.root.is_split()
     }
@@ -1122,11 +1127,27 @@ pub struct WorkspaceSnapshot {
     pub normal_tabs: Vec<TabId>,
     pub unpinned_tabs: Vec<TabId>,
     pub fixed_bottom: Vec<FixedBottomEntry>,
+    #[serde(serialize_with = "serialize_committed_tabs")]
     pub tabs: BTreeMap<TabId, WorkspaceTab>,
     /// Monotonic persisted sequence watermark preventing post-restart tab/pane/split ID collisions (B01/B05/B07).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_seq: Option<u64>,
     pub closed: bool,
+}
+
+// FFI reads the live view directly for layout, but also serializes it for persist_json.
+// Only the in-memory layout may see a drag preview.
+fn serialize_committed_tabs<S: serde::Serializer>(
+    tabs: &BTreeMap<TabId, WorkspaceTab>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(tabs.iter().map(|(id, tab)| {
+        let mut saved = std::borrow::Cow::Borrowed(tab);
+        if tab.committed_ratio.is_some() {
+            saved.to_mut().discard_preview();
+        }
+        (id, saved)
+    }))
 }
 
 fn parse_trailing_numeric_suffix(id: &str) -> u64 {
@@ -1155,6 +1176,7 @@ impl WorkspaceSnapshot {
         recovered.closed = false;
         recovered.active_audio_pane_id = None;
         for tab in recovered.tabs.values_mut() {
+            tab.discard_preview();
             tab.root.for_each_pane_mut(&mut |pane| {
                 if let Some(media) = pane.as_media_mut() {
                     media.is_playing = false;
@@ -1425,6 +1447,7 @@ pub struct WorkspaceSession {
     unpinned_tabs: Vec<TabId>,
     jobs_badge: JobsBadge,
     tabs: BTreeMap<TabId, WorkspaceTab>,
+    split_preview: Option<(TabId, SplitId, f64)>,
     /// Restored non-zero pause positions awaiting seek settle (`pane_id -> (file_id, position_ms)`),
     /// guarding against transient `0` writes during delayed/failed media open on restart (B05).
     restored_pending_positions: BTreeMap<PaneId, (String, u64)>,
@@ -1453,6 +1476,7 @@ impl WorkspaceSession {
             unpinned_tabs: Vec::new(),
             jobs_badge: JobsBadge::default(),
             tabs: BTreeMap::new(),
+            split_preview: None,
             restored_pending_positions: BTreeMap::new(),
             next_seq: 1,
             closed: false,
@@ -1529,6 +1553,7 @@ impl WorkspaceSession {
                 root: PaneNode::Leaf(pane),
                 maximized_pane_id: None,
                 stacked_selections: BTreeMap::new(),
+                committed_ratio: None,
             };
             if id == TAB_RECENT_IMPORTS {
                 session.focused_pane_id = Some(pane_id);
@@ -1576,6 +1601,7 @@ impl WorkspaceSession {
             unpinned_tabs: recovered.unpinned_tabs,
             jobs_badge,
             tabs: recovered.tabs,
+            split_preview: None,
             restored_pending_positions,
             next_seq,
             closed: false,
@@ -1610,7 +1636,10 @@ impl WorkspaceSession {
         bounds: Rect,
         chrome: LayoutChrome,
     ) -> Option<ComputedLayout> {
-        let tab = self.active_tab()?;
+        let mut tab = std::borrow::Cow::Borrowed(self.active_tab()?);
+        if self.split_preview.is_some() {
+            self.apply_split_preview(tab.to_mut());
+        }
         Some(compute_layout_with_stacks(
             &tab.root,
             bounds,
@@ -1690,6 +1719,7 @@ impl WorkspaceSession {
     }
 
     fn leave_tab(&mut self, leaving_tab_id: &str, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
+        self.split_preview = None;
         let mut to_pause = Vec::new();
         if let Some(tab) = self.tabs.get_mut(leaving_tab_id) {
             tab.root.for_each_pane_mut(&mut |pane| {
@@ -1789,9 +1819,18 @@ impl WorkspaceSession {
         });
     }
 
+    fn apply_split_preview(&self, tab: &mut WorkspaceTab) {
+        if let Some((tab_id, split_id, ratio)) = &self.split_preview
+            && tab_id == &tab.tab_id
+            && let Some(current) = tab.root.split_ratio_mut(split_id)
+        {
+            tab.committed_ratio = Some((split_id.clone(), std::mem::replace(current, *ratio)));
+        }
+    }
+
     fn persist_snapshot(&self, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
         cx.run(WorkspaceWork::PersistWorkspace {
-            snapshot: Box::new(self.view()),
+            snapshot: Box::new(self.committed_snapshot()),
         });
     }
 
@@ -1855,6 +1894,7 @@ impl WorkspaceSession {
             }),
             maximized_pane_id: None,
             stacked_selections: BTreeMap::new(),
+            committed_ratio: None,
         };
         self.insert_tab_record(tab, None);
         tab_id
@@ -1867,19 +1907,8 @@ impl WorkspaceSession {
             .or_else(|| self.unpinned_tabs.first())
             .cloned()
     }
-}
 
-impl Feature for WorkspaceSession {
-    const SCHEMA: &'static str = "trove.ui.workspace/v1";
-
-    type Intent = WorkspaceIntent;
-    type Reply = WorkspaceReply;
-    type Work = WorkspaceWork;
-    type Fact = WorkspaceFact;
-    type View = WorkspaceSnapshot;
-    type Metric = WorkspaceMetric;
-
-    fn view(&self) -> Self::View {
+    fn committed_snapshot(&self) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
             workspace_id: self.workspace_id.clone(),
             active_tab_id: self.active_tab_id.clone(),
@@ -1905,6 +1934,25 @@ impl Feature for WorkspaceSession {
             next_seq: Some(self.next_seq),
             closed: self.closed,
         }
+    }
+}
+
+impl Feature for WorkspaceSession {
+    const SCHEMA: &'static str = "trove.ui.workspace/v1";
+
+    type Intent = WorkspaceIntent;
+    type Reply = WorkspaceReply;
+    type Work = WorkspaceWork;
+    type Fact = WorkspaceFact;
+    type View = WorkspaceSnapshot;
+    type Metric = WorkspaceMetric;
+
+    fn view(&self) -> Self::View {
+        let mut view = self.committed_snapshot();
+        if let Some(tab) = view.tabs.get_mut(&self.active_tab_id) {
+            self.apply_split_preview(tab);
+        }
+        view
     }
 
     fn metrics(
@@ -2002,6 +2050,7 @@ impl Feature for WorkspaceSession {
                                 }),
                                 maximized_pane_id: None,
                                 stacked_selections: BTreeMap::new(),
+                                committed_ratio: None,
                             };
                             self.insert_tab_record(tab, None)
                         }
@@ -2032,6 +2081,7 @@ impl Feature for WorkspaceSession {
                             }),
                             maximized_pane_id: None,
                             stacked_selections: BTreeMap::new(),
+                            committed_ratio: None,
                         };
                         self.insert_tab_record(tab, None)
                     };
@@ -2245,6 +2295,7 @@ impl Feature for WorkspaceSession {
                         ),
                         maximized_pane_id: None,
                         stacked_selections: BTreeMap::new(),
+                        committed_ratio: None,
                     };
 
                     let leaving = self.active_tab_id.clone();
@@ -2703,15 +2754,29 @@ impl Feature for WorkspaceSession {
                     ratio,
                     commit,
                 } => {
-                    if let Some(tab) = self.tabs.get_mut(tab_id)
-                        && tab.root.set_split_ratio(split_id, *ratio)
-                        && *commit
-                    {
+                    let Some(tab) = self.tabs.get_mut(tab_id) else {
+                        return;
+                    };
+                    let Some(current) = tab.root.split_ratio_mut(split_id) else {
+                        return;
+                    };
+                    if !ratio.is_finite() {
+                        return;
+                    }
+                    let ratio = ratio.clamp(0.1, 0.9);
+                    if *commit {
+                        self.split_preview = None;
+                        *current = ratio;
                         self.persist_snapshot(cx);
+                    } else if self.active_tab_id == *tab_id {
+                        // Returning to the committed ratio cancels the drag without saving.
+                        self.split_preview =
+                            (ratio != *current).then(|| (tab_id.clone(), split_id.clone(), ratio));
                     }
                 }
                 WorkspaceIntent::EqualizeSplits { tab_id } => {
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        self.split_preview = None;
                         tab.root.equalize();
                         let mut preserved = Vec::new();
                         tab.root.collect_pane_ids(&mut preserved);
@@ -2821,6 +2886,7 @@ impl Feature for WorkspaceSession {
                     self.persist_snapshot(cx);
                 }
                 WorkspaceIntent::CloseWorkspace => {
+                    self.split_preview = None;
                     // Save workspace first (with players paused on restart recovery), then drain all child sessions!
                     self.persist_snapshot(cx);
                     let mut all_panes = Vec::new();

@@ -61,6 +61,7 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
         var revision: UInt64 = 1
         var snapshot: WorkspaceSnapshot
         var resizeCommits: [Bool] = []
+        var preview: (tabId: String, splitId: String, ratio: Double)?
     }
 
     private let box: LockedBox<State>
@@ -234,6 +235,8 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                    let tab = tabs[tabId]
                 {
                     s.resizeCommits.append(commit)
+                    s.preview = commit ? nil : (tabId, splitId, ratio)
+                    guard commit else { break }
                     let updatedRoot = Self.updatingSplitRatio(in: tab.root, splitId: splitId, ratio: ratio)
                     tabs[tabId] = WorkspaceTab(
                         tabId: tab.tabId, title: tab.title, pinState: tab.pinState, kind: tab.kind,
@@ -525,7 +528,7 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
         } else {
             chrome = .net
         }
-        let ws = box.withLock { $0.snapshot }
+        let (ws, preview) = box.withLock { ($0.snapshot, $0.preview) }
         guard let activeTab = ws.activeTab else {
             let empty = ComputedLayout(
                 contentBounds: LayoutRect(x: 0, y: 0, width: width, height: height),
@@ -541,8 +544,12 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
         var dividers: [ComputedDivider] = []
         var stacked: [StackedSubtree] = []
 
+        var root = activeTab.root
+        if let preview, preview.tabId == activeTab.tabId {
+            root = Self.updatingSplitRatio(in: root, splitId: preview.splitId, ratio: preview.ratio)
+        }
         Self.solve(
-            node: activeTab.root,
+            node: root,
             rect: bounds,
             chrome: chrome,
             stackedSelections: activeTab.stackedSelections,
@@ -4437,6 +4444,38 @@ final class WorkspaceUIKitContracts: XCTestCase {
         handle.updatePan(.ended, locationInCanvas: CGPoint(x: 340, y: 300))
         try await eventually { left.frame.width == 340 && right.frame.width == 371 }
         XCTAssertEqual(driver.resizeCommits, [true, true, false, true])
+    }
+
+    func testDividerCancellationRestoresCommittedRatioAcrossRelayout() async throws {
+        let driver = ContractWorkspaceDriver(initial: makeSplitWorkspace(ratio: 0.35))
+        let host = try UiHostController(appDriver: ContractAppDriver(workspace: driver))
+        self.host = host
+        let tree = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        let root = UIViewController()
+        _ = try mountInWindow(root, size: CGSize(width: 1000, height: 600))
+        root.addChild(tree)
+        tree.view.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        root.view.addSubview(tree.view)
+        tree.didMove(toParent: root)
+        tree.view.layoutIfNeeded()
+
+        let left = try XCTUnwrap(tree.paneController(for: "pane-view-1")?.viewIfLoaded?.superview)
+        let handle = try XCTUnwrap(tree.dividerHandleView(for: "split-root"))
+        XCTAssertEqual(left.frame.width, 300)
+        handle.updatePan(.changed, locationInCanvas: CGPoint(x: 400, y: 300))
+        try await eventually { left.frame.width == 400 }
+        handle.updatePan(.cancelled, locationInCanvas: CGPoint(x: 430, y: 300))
+        try await eventually { left.frame.width == 300 }
+        XCTAssertEqual(driver.resizeCommits, [false, false])
+
+        // The original 35% must survive cancellation, not the clamped 300/800.
+        tree.view.frame.size.width = 1000
+        tree.view.layoutIfNeeded()
+        XCTAssertEqual(left.frame.width, 350)
+        handle.updatePan(.changed, locationInCanvas: CGPoint(x: 420, y: 300))
+        handle.updatePan(.ended, locationInCanvas: CGPoint(x: 480, y: 300))
+        try await eventually { left.frame.width == 480 }
+        XCTAssertEqual(driver.resizeCommits, [false, false, false, true])
     }
 
     func testNestedSplitDividerRatioAndHandleRetention() async throws {

@@ -44,6 +44,7 @@ final class PaneTreeContainerViewController: UIViewController {
     private let canvasView = UIView()
 
     private var workspaceToken: UUID?
+    private var pendingResize: Task<Void, Never>?
 
     init(host: UiHostController, layoutChrome: LayoutChrome = .net) {
         self.host = host
@@ -523,8 +524,12 @@ final class PaneTreeContainerViewController: UIViewController {
                 }
                 created.onRatioChanged = { [weak self] splitId, activeTabId, ratio, commit in
                     guard let self else { return }
-                    Task { @MainActor in
-                        _ = await self.host.dispatchWorkspace(.resizeSplit(
+                    // A late preview must never overtake cancellation or release.
+                    self.pendingResize = Task { @MainActor [previous = self.pendingResize, host = self.host] in
+                        await previous?.value
+                        guard let ratio = ratio ?? host.workspaceSnapshot?.tabs[activeTabId]?.root.splitRatio(splitId)
+                        else { return }
+                        _ = await host.dispatchWorkspace(.resizeSplit(
                             tabId: activeTabId,
                             splitId: splitId,
                             ratio: ratio,
@@ -694,12 +699,19 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
 
 // MARK: - Interactive Split Divider Handle
 
+private extension PaneNode {
+    func splitRatio(_ splitId: String) -> Double? {
+        guard case let .split(id, _, ratio, first, second) = self else { return nil }
+        return id == splitId ? ratio : first.splitRatio(splitId) ?? second.splitRatio(splitId)
+    }
+}
+
 @MainActor
 final class SplitDividerHandleView: UIView {
     private(set) var divider: ComputedDivider
     private(set) var tabId: String
     fileprivate var ratioAtPoint: ((String, SplitAxis, CGPoint) -> Double?)?
-    fileprivate var onRatioChanged: ((String, String, Double, Bool) -> Void)?
+    fileprivate var onRatioChanged: ((String, String, Double?, Bool) -> Void)?
 
     private let line = UIView()
     private var lineConstraints: [NSLayoutConstraint] = []
@@ -778,13 +790,19 @@ final class SplitDividerHandleView: UIView {
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
-        guard let container = superview else { return }
-        updatePan(gesture.state, locationInCanvas: gesture.location(in: container))
+        updatePan(gesture.state, locationInCanvas: gesture.location(in: superview))
     }
 
     func updatePan(_ state: UIGestureRecognizer.State, locationInCanvas: CGPoint) {
-        guard state == .changed || state == .ended,
-              let ratio = ratioAtPoint?(divider.splitId, divider.axis, locationInCanvas) else { return }
-        onRatioChanged?(divider.splitId, tabId, ratio, state == .ended)
+        switch state {
+        case .changed, .ended:
+            guard let ratio = ratioAtPoint?(divider.splitId, divider.axis, locationInCanvas) else { return }
+            onRatioChanged?(divider.splitId, tabId, ratio, state == .ended)
+        case .cancelled:
+            // The workspace JSON still carries the committed ratio, even at a clamped width.
+            onRatioChanged?(divider.splitId, tabId, nil, false)
+        default:
+            break
+        }
     }
 }
