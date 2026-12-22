@@ -7,7 +7,7 @@ import XCTest
 /// E06 runs alone in a fresh, isolated Catalyst test host. Configure the xctestrun
 /// CommandLineArguments BEFORE launch (the app starts before XCTest):
 /// -trove-platform-sock <platform.sock> -trove-management-sock <management.sock>
-/// -trove-workspace <id> -trove-read-only -trove-management-token ""
+/// -trove-workspace <id> -trove-read-only -trove-management-token=
 /// -trove-store-dir <fresh dir> -trove-cache-root <fresh dir>
 /// The explicit empty management token avoids a saved keychain lookup.
 /// Set EnvironmentVariables TROVE_E06_PLATFORM_SOCK to that same socket and

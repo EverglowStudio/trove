@@ -83,7 +83,7 @@ final class DualPlaybackSoak: XCTestCase {
             workspaceId = "macgui22-p5"
             try require(socket.hasSuffix("/platform.sock") && socket.hasPrefix("/")
                 && argument("-trove-platform-sock") == socket && argument("-trove-management-sock") == management
-                && argument("-trove-workspace") == workspaceId && argument("-trove-management-token") == ""
+                && argument("-trove-workspace") == workspaceId && args.contains("-trove-management-token=")
                 && args.contains("-trove-read-only"), "Unexpected import service")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             library = try await TroveLibrary.connectDaemon(

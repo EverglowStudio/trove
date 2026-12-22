@@ -9,7 +9,7 @@ import XCTest
 /// TROVE_JOB_DISPLAY_ROOT (R) in a fresh Catalyst test profile. Before app launch set
 /// -trove-workspace job-display -trove-library-root R/client -trove-store-dir R/store
 /// -trove-cache-root R/cache -trove-management-sock R/management.sock
-/// -trove-management-token ""
+/// -trove-management-token=
 /// An explicit local root isolates the saved target. Never pass a platform socket.
 /// For the separate cancellation probe, pass --cancel-after-samples to Rust
 /// and TROVE_JOB_DISPLAY_EXPECT_CANCEL=1 to XCTest. Never count it as full ingestion.

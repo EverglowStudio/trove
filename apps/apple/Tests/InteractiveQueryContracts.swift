@@ -7,7 +7,7 @@ import XCTest
 /// Select this method alone in a fresh E06-style, read-only Catalyst host.
 /// Run workspace_fixture check first, then keep that daemon idle (no imports).
 /// Before launch set -trove-platform-sock ROOT/platform.sock -trove-management-sock ROOT/management.sock
-/// -trove-workspace macgui22-p5 -trove-read-only -trove-management-token ""
+/// -trove-workspace macgui22-p5 -trove-read-only -trove-management-token=
 /// -trove-store-dir FRESH_DIR -trove-cache-root FRESH_CACHE.
 /// Set TROVE_E03_PLATFORM_SOCK to the same absolute platform socket and pass
 /// TROVE_E03_EPOCH and TROVE_E03_LAKE_FILE from ROOT/macgui22-p5.json.
@@ -28,7 +28,7 @@ final class InteractiveQueryContracts: XCTestCase {
               let socket = env["TROVE_E03_PLATFORM_SOCK"], socket.hasPrefix("/"), socket.hasSuffix("/platform.sock"),
               argument("-trove-platform-sock") == socket,
               argument("-trove-management-sock") == String(socket.dropLast("platform.sock".count)) + "management.sock",
-              argument("-trove-management-token") == "", argument("-trove-workspace") == "macgui22-p5",
+              process.arguments.contains("-trove-management-token="), argument("-trove-workspace") == "macgui22-p5",
               argument("-trove-store-dir")?.hasPrefix("/") == true, argument("-trove-cache-root")?.hasPrefix("/") == true,
               process.arguments.contains("-trove-read-only")
         else { throw Failure("Invalid E03 fixture arguments") }
