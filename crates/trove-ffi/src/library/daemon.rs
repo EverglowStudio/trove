@@ -388,10 +388,11 @@ impl Daemon {
             record(&mut report, LibraryError::Worker);
         }
         let grant = self.grant.lock().expect("daemon grant").take();
-        if let Some(lease) = grant
-            && let Err(error) = lease.close().await
-        {
-            record(&mut report, error.into());
+        if let Some(lease) = grant {
+            // Await orderly release when possible. close consumes the local stream even
+            // on disconnect or timeout, so missing daemon acknowledgement is not a
+            // local drain failure. Preserve the independent client and media results.
+            let _ = lease.close().await;
         }
         // Never closes the external daemon (`host_closed` remains `None`).
         report

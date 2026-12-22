@@ -10349,6 +10349,60 @@ async fn daemon_session_grants_are_owned_by_one_library_and_drained_on_failure()
 }
 
 #[tokio::test]
+async fn daemon_session_grants_allow_close_and_reconnect_after_management_stream_loss() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let host = TroveHost::initialize(host_config(dir.path().join("daemon")))
+        .await
+        .unwrap();
+    let endpoints = host.listen().unwrap();
+    let local = Library::local(host.files().owner(), WS_P0);
+    local.catalog().initialize().await.unwrap();
+    local.view_store().initialize().await.unwrap();
+    drop(local);
+
+    let proxy = dir.path().join("lease.sock");
+    let (stop, task) = spawn_fault_injecting_uds_proxy(
+        proxy.clone(),
+        endpoints.management.clone(),
+        Arc::new(std::sync::atomic::AtomicU8::new(UDS_FAULT_PASS_THROUGH)),
+    )
+    .await;
+    let connect = |management: &Path| {
+        TroveLibrary::connect_daemon(
+            endpoints.platform.to_str().unwrap().into(),
+            Some(management.to_str().unwrap().into()),
+            WS_P0.into(),
+            None,
+            dir.path().join("cache").to_str().unwrap().into(),
+            LibraryLocation::Local,
+        )
+    };
+    let library = connect(&proxy).await.unwrap();
+    let (probe, _) = trove_host::LocalFileGrantLease::acquire(&proxy, WS_OTHER)
+        .await
+        .unwrap();
+
+    // Abort established management streams without a graceful daemon shutdown.
+    stop.cancel();
+    task.await.unwrap();
+    assert!(probe.close().await.is_err());
+    let report = tokio::time::timeout(DEADLINE, library.close())
+        .await
+        .expect("local close must finish after losing the lease stream");
+    assert!(report.media_drained && report.cache_closed && report.client_local_drained);
+    assert!(!report.client_cleanup_acknowledged);
+    assert_eq!(report.host_closed, None);
+    assert_eq!(report.first_error, None);
+    assert!(report.cleanup_errors.is_empty());
+    assert_eq!(library.close().await, report);
+
+    let fresh = connect(&endpoints.management).await.unwrap();
+    fresh.refresh().await.unwrap();
+    assert_eq!(fresh.close().await.first_error, None);
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn daemon_session_grants_reclaim_capacity_after_disconnect_and_restart() {
     use trove_host::LocalFileGrantLease;
     let dir = tempfile::tempdir_in("/tmp").unwrap();
