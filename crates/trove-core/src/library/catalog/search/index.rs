@@ -28,7 +28,9 @@ const BY_ITEM: [(&str, &str); 2] = [
     (POSTING, "trove_search_posting_item"),
     (DEPENDENCY, "trove_search_dependency_item"),
 ];
-const SQL_WRITE_BATCH: usize = 200;
+const SQL_DELETE_BATCH: usize = 200;
+// Keep multi-row inserts within SQLite's conservative bind parameter budget.
+const SQL_INSERT_PARAMS: usize = 999;
 const BUILD_PAGES_PER_TURN: usize = 8;
 const FINISHED_SCAN: &str = "-";
 
@@ -578,7 +580,7 @@ async fn insert_rows<const N: usize>(
     while rows.peek().is_some() {
         let mut stmt = Query::insert();
         stmt.into_table(table).columns(cols);
-        for row in rows.by_ref().take(SQL_WRITE_BATCH) {
+        for row in rows.by_ref().take(SQL_INSERT_PARAMS / N) {
             stmt.values(row.map(Expr::val))
                 .map_err(|_| schema_error())?;
         }
@@ -644,7 +646,7 @@ async fn write(
         // Only bootstrapping clears the entire index. A rebuild writes new
         // documents while its cursor marks that generation as unavailable.
         if let Some(ids) = removed {
-            for chunk in ids.chunks(SQL_WRITE_BATCH) {
+            for chunk in ids.chunks(SQL_DELETE_BATCH) {
                 remove(&tx, space, Some(chunk)).await?;
             }
         } else {
@@ -715,7 +717,7 @@ async fn continue_rebuild(
     mut current: State,
 ) -> Result<State, ConnectError> {
     let before = current.clone();
-    let mut documents = Vec::new();
+    let mut summaries = Vec::with_capacity(INPUT_BATCH * BUILD_PAGES_PER_TURN);
     for _ in 0..BUILD_PAGES_PER_TURN {
         let Some(after) = current
             .building_after
@@ -738,15 +740,7 @@ async fn continue_rebuild(
             )
             .await
             .map_err(item_error)?;
-        documents.extend(
-            projection::documents(
-                store,
-                space,
-                latest,
-                page.entries.into_iter().map(|row| row.item).collect(),
-            )
-            .await?,
-        );
+        summaries.extend(page.entries.into_iter().map(|row| row.item));
         current.building_after = Some(if page.has_more {
             page.through
         } else {
@@ -754,6 +748,8 @@ async fn continue_rebuild(
         });
     }
     if current != before {
+        // Share related records across pages of the same version and checkpoint.
+        let documents = projection::documents(store, space, latest, summaries).await?;
         write(store, space, Some(&before), &current, Some(&[]), documents).await?;
     }
     Ok(current)
@@ -2099,7 +2095,7 @@ mod tests {
         let mutations = (0..total_works)
             .map(|i| work(format!("w-{i}"), format!("Warmup Beacon {i:04}")))
             .collect();
-        library
+        let seeded = library
             .apply("seed-warmup-works".into(), None, mutations)
             .await
             .unwrap();
@@ -2149,6 +2145,32 @@ mod tests {
             .unwrap()
             .expect("non-blocking search serves immediately once warmed");
         assert_eq!(page.total, 1);
+
+        // Check every scan page, including the partial final turn, for omissions or duplicates.
+        let mut all = SearchRequest {
+            text: "Warmup Beacon".into(),
+            scope: ItemQueryScope::All,
+            predicate: Default::default(),
+            after: String::new(),
+            limit: MAX_ITEM_PAGE,
+        };
+        let mut expected = seeded.created_items.into_values().collect::<BTreeSet<_>>();
+        assert_eq!(expected.len(), total_works);
+        loop {
+            let page = library
+                .catalog()
+                .search_if_ready(all.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.total, total_works as u64);
+            for hit in page.hits {
+                assert!(expected.remove(&hit.item_id));
+            }
+            let Some(next) = page.next else { break };
+            all.after = next;
+        }
+        assert!(expected.is_empty());
 
         // Idempotent no-op warmup step when already caught up.
         let idle = library.catalog().step_search_warmup().await.unwrap();

@@ -619,7 +619,8 @@ impl Reader<'_> {
     ) -> Result<Relations, ConnectError> {
         let ids: Vec<_> = ids.iter().collect();
         let mut rows = Relations::new();
-        for batch in ids.chunks(INPUT_BATCH) {
+        // The selection budget allows 128 target IDs. Only the source predicate uses IDs.
+        for batch in ids.chunks(MAX_ITEM_PAGE as usize) {
             let mut request = ItemAssertionRequest {
                 selection: ItemAssertionSelection {
                     scope: ItemSelectionScope {

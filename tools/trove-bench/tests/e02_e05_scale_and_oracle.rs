@@ -5890,6 +5890,12 @@ async fn e05_scale_benchmark_1m_items_inner() {
     while warmup_start.elapsed() < warmup_safety_cap {
         let step = library.catalog().step_search_warmup().await.unwrap();
         warmup_steps += 1;
+        if warmup_steps.is_multiple_of(100) {
+            eprintln!(
+                "E05 search warmup steps={warmup_steps} elapsed_ms={:.1}",
+                elapsed_ms(warmup_start)
+            );
+        }
         last_step_ready = step.ready;
         if step.ready || !step.progressed {
             break;
