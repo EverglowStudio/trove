@@ -57,11 +57,29 @@ struct MacMountTarget: Decodable {
         return result
     }
 
+    private var hasMountCommand: Bool {
+        // All top-level daemon options take a value, which may itself be a command name.
+        var tokens = arguments.dropFirst().makeIterator()
+        var hasRoot = false
+        while let token = tokens.next() {
+            if token == "mount" || token == "mount-init" { return hasRoot }
+            switch token.prefix(while: { $0 != "=" }) {
+            case "--data-root": hasRoot = true
+            case "--cas-root", "--progress-file", "--staging-bytes", "--log-filter": break
+            default: return false
+            }
+            if !token.contains("=") {
+                guard let value = tokens.next(), !value.hasPrefix("-"), !value.isEmpty else { return false }
+            }
+        }
+        return false
+    }
+
     private func profile() throws -> TroveTargetProfile {
         guard let root = try Self.value("--data-root", in: arguments),
               let workspace = try Self.value("--workspace-id", in: arguments),
               label == Self.label, arguments.first?.hasSuffix("/trove-daemon") == true,
-              arguments.contains("mount"), root.hasPrefix("/"), root != "/",
+              hasMountCommand, root.hasPrefix("/"), root != "/",
               !root.contains("\0"),
               !workspace.contains("/"), !workspace.contains("\0"),
               workspace.trimmingCharacters(in: .whitespacesAndNewlines) == workspace

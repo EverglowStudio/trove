@@ -23,21 +23,29 @@ final class MacMountTargetContracts: XCTestCase {
         defer { try? FileManager.default.removeItem(at: agent) }
         XCTAssertNil(try MacMountTarget.launchProfile(arguments: [], saved: nil, agent: agent))
         let root = agent.path + " data"
-        try install(agent, root: root, workspace: "catalog-a")
-        let profile = try XCTUnwrap(MacMountTarget.launchProfile(arguments: ["Trove"], saved: nil, agent: agent))
-        let config = TroveLaunchConfiguration.fromProcessArguments(
-            [], savedProfile: profile, secretStore: InMemorySecretStore()
-        )
-        XCTAssertEqual(config.workspaceId, "catalog-a")
-        XCTAssertEqual(config.managementSock, root + "/management.sock")
-        XCTAssertEqual(UiHostController.resolveBootstrapMode(configuration: config),
-                       .connectDaemon(platformSock: root + "/platform.sock"))
-        XCTAssertNil(config.libraryRoot)
-        XCTAssertNil(config.fileGrantToken)
-        XCTAssertNil(config.pairingId)
-        XCTAssertFalse(config.autoCreateDefaultLocalLibrary)
-        XCTAssertEqual(config.localManagementAuthorized, false)
-        XCTAssertEqual(config.remoteManagementAuthorized, false)
+        for command in ["mount", "mount-init"] {
+            try install(agent, options: [
+                "--data-root", root, "--log-filter", "info", "--cas-root=/cas",
+                command, "--workspace-id", "catalog-a", "--keep-serving-after-detach",
+                "--root-item-id", "11111111-1111-4111-8111-111111111111",
+                "--mount-id", "22222222-2222-4222-8222-222222222222",
+                "--mount-path", "/private-unused-mount", "--volume-name", "Trove", "--uid", "501", "--gid", "20",
+            ])
+            let profile = try XCTUnwrap(MacMountTarget.launchProfile(arguments: ["Trove"], saved: nil, agent: agent))
+            let config = TroveLaunchConfiguration.fromProcessArguments(
+                [], savedProfile: profile, secretStore: InMemorySecretStore()
+            )
+            XCTAssertEqual(config.workspaceId, "catalog-a")
+            XCTAssertEqual(config.managementSock, root + "/management.sock")
+            XCTAssertEqual(UiHostController.resolveBootstrapMode(configuration: config),
+                           .connectDaemon(platformSock: root + "/platform.sock"))
+            XCTAssertNil(config.libraryRoot)
+            XCTAssertNil(config.fileGrantToken)
+            XCTAssertNil(config.pairingId)
+            XCTAssertFalse(config.autoCreateDefaultLocalLibrary)
+            XCTAssertEqual(config.localManagementAuthorized, false)
+            XCTAssertEqual(config.remoteManagementAuthorized, false)
+        }
     }
 
     func testMountAcceptsBothArgumentFormsAndRejectsAmbiguity() async throws {
@@ -55,6 +63,15 @@ final class MacMountTargetContracts: XCTestCase {
         for extra in [["--data-root=/a"], ["--workspace-id=other"], ["--workspace-id", "catalog"]] {
             try install(agent, options: ["--data-root", "/a", "mount", "--workspace-id=catalog"] + extra)
             XCTAssertThrowsError(try MacMountTarget.launchProfile(arguments: [], saved: nil, agent: agent))
+        }
+        for command in ["mount", "mount-init"] {
+            for options in [["--data-root=/a", "run", "--workspace-id", command],
+                            ["--data-root=/a", "--log-filter", command, "run", "--workspace-id=catalog"],
+                            ["--data-root=/a", "--workspace-id", command],
+                            [command, "--data-root=/a", "--workspace-id=catalog"]] {
+                try install(agent, options: options)
+                XCTAssertThrowsError(try MacMountTarget.launchProfile(arguments: [], saved: nil, agent: agent))
+            }
         }
         for options in [["--data-root=", "mount", "--workspace-id=catalog"],
                         ["--data-root=/a", "mount", "--workspace-id="],
