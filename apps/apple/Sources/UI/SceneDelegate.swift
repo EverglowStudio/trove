@@ -1,6 +1,21 @@
 import TroveFfiApple
 import UIKit
 
+extension TroveLaunchConfiguration {
+    func permitsReconnect(to candidate: TroveLaunchConfiguration) -> Bool {
+        platformSock == candidate.platformSock && managementSock == candidate.managementSock
+            && workspaceId == candidate.workspaceId && candidate.libraryRoot == nil
+            && candidate.pairingId == nil && candidate.fileGrantToken == nil
+            && managementPairingId == candidate.managementPairingId && managementNodeId == candidate.managementNodeId
+            && managementToken == candidate.managementToken
+            && remoteSyncNodeId == candidate.remoteSyncNodeId && remoteSyncPlatformSock == candidate.remoteSyncPlatformSock
+            && remoteSyncPairingId == candidate.remoteSyncPairingId
+            && (!readOnlyCeiling || candidate.readOnlyCeiling)
+            && (candidate.localManagementAuthorized != true || localManagementAuthorized == true)
+            && (candidate.remoteManagementAuthorized != true || remoteManagementAuthorized == true)
+    }
+}
+
 /// Pure UIKit Window Scene Delegate managing launch configuration, workspace mounting,
 /// background finite-task media pause/drain, foreground paused restore, and cooperative quit drain.
 @MainActor
@@ -15,7 +30,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     private var launchTask: Task<Void, Never>?
     private var closeAllTask: Task<UiCloseReport, Never>?
     private var isShuttingDown = false
-    private var lateLaunchCloseErrors: [String] = []
+    private var unmountedHost: UiHostController?
 
     /// Injectable factory for deterministic XCTest verification of default launch without process arguments.
     var hostFactory: (@MainActor (TroveLaunchConfiguration) async throws -> UiHostController)?
@@ -76,8 +91,10 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             onConfigureTargets: { [weak self] in self?.presentInitialTargetConfiguration(current: config) },
             onOpenStandalone: { [weak self] in self?.mountStandaloneMediaHost() }
         )
-        window?.rootViewController = loading
-        window?.makeKeyAndVisible()
+        if hostController == nil {
+            window?.rootViewController = loading
+            window?.makeKeyAndVisible()
+        }
 
         let factory = hostFactory
         launchTask = Task { @MainActor [weak self] in
@@ -85,19 +102,23 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             // before a replacement opens the same store or acquires a new grant.
             await pendingLaunch?.value
             guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
-            guard self.lateLaunchCloseErrors.isEmpty else {
-                loading.showError("Trove couldn’t finish closing the previous library. Quit Trove before reconnecting.")
-                return
-            }
-            if let previous = self.hostController {
+            if let previous = self.hostController ?? self.unmountedHost {
                 let report = await previous.closeAll()
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
                 guard report.clean else {
-                    loading.showError("The previous library session couldn’t close safely. Quit Trove before reconnecting.")
+                    let message = report.errors.joined(separator: "\n")
+                    if self.workspaceRootController != nil && !previous.isClosed {
+                        self.presentErrorAlert(title: "Unable to Reconnect", message: message)
+                    } else {
+                        self.window?.rootViewController = loading
+                        loading.showError("The previous library couldn’t close safely.\n\(message)")
+                    }
                     return
                 }
                 self.hostController = nil
+                self.unmountedHost = nil
                 self.workspaceRootController = nil
+                self.window?.rootViewController = loading
             }
             do {
                 let host: UiHostController
@@ -109,7 +130,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 guard !Task.isCancelled, !self.isShuttingDown else {
                     let report = await host.closeAll()
                     if !report.clean {
-                        self.lateLaunchCloseErrors.append(contentsOf: report.errors)
+                        self.unmountedHost = host
                     }
                     return
                 }
@@ -130,18 +151,17 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             self?.presentErrorAlert(title: "Trove Error", message: message)
         }
         if let config = host.launchConfiguration, config.platformSock != nil,
-           config.managementSock != nil, config.pairingId == nil, config.fileGrantToken == nil {
+           config.managementSock != nil, config.libraryRoot == nil, config.pairingId == nil, config.fileGrantToken == nil {
             host.onReconnectLocalService = { [weak self, weak host] in
                 guard let self, let host, self.hostController === host, !self.isShuttingDown else { return }
                 // Reopen only the same service. Preserve restrictions applied after launch.
-                guard let saved = TroveTargetProfile.load() else {
-                    self.startLaunch(configuration: config)
-                    return
-                }
-                let updated = TroveLaunchConfiguration.fromProcessArguments(savedProfile: saved)
-                if updated.platformSock == config.platformSock, updated.managementSock == config.managementSock,
-                   updated.workspaceId == config.workspaceId, updated.pairingId == nil,
-                   updated.fileGrantToken == nil, !config.readOnlyCeiling || updated.readOnlyCeiling {
+                let updated = TroveTargetProfile.load().map {
+                    TroveLaunchConfiguration.fromProcessArguments(savedProfile: $0)
+                } ?? config
+                if config.permitsReconnect(to: updated),
+                   host.targetStatus?.readOnlyCeiling != true || updated.readOnlyCeiling,
+                   updated.localManagementAuthorized != true || host.targetStatus?.localManagementAuthorized == true,
+                   updated.remoteManagementAuthorized != true || host.targetStatus?.remoteManagementAuthorized == true {
                     self.startLaunch(configuration: updated)
                 } else {
                     self.presentErrorAlert(title: "Library Settings Changed", message: "Reopen Trove to use the new connection settings.")
@@ -165,9 +185,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 self.startLaunch(configuration: updatedConfig)
             }
         )
-        let nav = UINavigationController(rootViewController: sheet)
-        nav.modalPresentationStyle = .formSheet
-        presenter.present(nav, animated: true)
+        presenter.present(sheet.configurationNavigationController(), animated: true)
     }
 
     /// Mounts standalone `MediaHostViewController` (pure UIKit local file & library inspector).
@@ -232,9 +250,8 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
             self.launchTask = nil
 
-            var errors = self.lateLaunchCloseErrors
-            self.lateLaunchCloseErrors.removeAll()
-            if let host = self.hostController {
+            var errors: [String] = []
+            if let host = self.hostController ?? self.unmountedHost {
                 let report = await host.closeAll()
                 if !report.clean {
                     errors.append(contentsOf: report.errors)
@@ -246,6 +263,8 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
             if errors.isEmpty {
                 self.hostController = nil
+                self.unmountedHost = nil
+                self.workspaceRootController = nil
             }
             return UiCloseReport(clean: errors.isEmpty, errors: errors)
         }
@@ -253,17 +272,25 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let report = await task.value
         if !report.clean {
             closeAllTask = nil
+            isShuttingDown = false
         }
         return report
     }
 
     func presentErrorAlert(title: String, message: String) {
-        guard let presenter = window?.rootViewController else { return }
+        guard var presenter = window?.rootViewController else { return }
+        while let next = presenter.presentedViewController {
+            presenter = next
+        }
+        if let current = presenter as? UIAlertController, current.preferredStyle == .alert {
+            if current.message?.contains(message) != true {
+                current.message = [current.message, message].compactMap { $0 }.joined(separator: "\n")
+            }
+            return
+        }
         let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default))
-        if presenter.presentedViewController == nil {
-            presenter.present(alert, animated: true)
-        }
+        presenter.present(alert, animated: true)
     }
 
     private func restorePaused() {
@@ -418,6 +445,10 @@ final class TargetConfigurationViewController: UIViewController {
     private var connectionToken: UUID?
     private var isApplyingChanges = false
     private var clearManagementTokenRequested = false
+    private var launchRequiresReadOnly: Bool {
+        initialConfiguration?.readOnlyCeiling == true &&
+            (initialConfiguration?.hasExplicitTarget == true || ProcessInfo.processInfo.arguments.contains("-trove-read-only"))
+    }
     private(set) var lastApplyErrorMessage: String?
 
     private struct CapturedTargetForm: Sendable {
@@ -480,6 +511,13 @@ final class TargetConfigurationViewController: UIViewController {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configurationNavigationController() -> UINavigationController {
+        let navigation = UINavigationController(rootViewController: self)
+        navigation.modalPresentationStyle = .pageSheet
+        navigation.preferredContentSize = CGSize(width: 680, height: 720)
+        return navigation
+    }
 
     deinit {
         let host = self.host
@@ -687,7 +725,7 @@ final class TargetConfigurationViewController: UIViewController {
             clearManagementToken: clearManagementTokenRequested,
             localManagementAuthorized: localManagementSwitch.isOn,
             remoteManagementAuthorized: remoteManagementSwitch.isOn,
-            readOnlyCeiling: readOnlyCeilingSwitch.isOn
+            readOnlyCeiling: launchRequiresReadOnly || readOnlyCeilingSwitch.isOn
         )
     }
 
@@ -764,7 +802,7 @@ final class TargetConfigurationViewController: UIViewController {
                 )
                 prompt.addAction(UIAlertAction(title: "Cancel", style: .cancel))
                 prompt.addAction(UIAlertAction(title: "Reconnect", style: .default) { [weak self] _ in
-                    self?.dismiss(animated: true, completion: reconnect)
+                    self?.navigationController?.presentingViewController?.dismiss(animated: true, completion: reconnect)
                 })
                 self.present(prompt, animated: true)
             })
@@ -824,6 +862,7 @@ final class TargetConfigurationViewController: UIViewController {
         localManagementSwitch.accessibilityIdentifier = "trove.target-config.local-mgmt-auth"
         remoteManagementSwitch.accessibilityIdentifier = "trove.target-config.remote-mgmt-auth"
         readOnlyCeilingSwitch.accessibilityIdentifier = "trove.target-config.read-only-ceiling"
+        readOnlyCeilingSwitch.isEnabled = !launchRequiresReadOnly
         contentStack.addArrangedSubview(makeToggleRow("Authorize Local Management", toggle: localManagementSwitch))
         contentStack.addArrangedSubview(makeToggleRow("Authorize Remote Management", toggle: remoteManagementSwitch))
         contentStack.addArrangedSubview(makeToggleRow("Read-Only Ceiling (Block Writes)", toggle: readOnlyCeilingSwitch))
@@ -881,7 +920,7 @@ final class TargetConfigurationViewController: UIViewController {
         if forceSwitches || !isApplyingChanges {
             localManagementSwitch.isOn = status.localManagementAuthorized
             remoteManagementSwitch.isOn = status.remoteManagementAuthorized
-            readOnlyCeilingSwitch.isOn = status.readOnlyCeiling
+            readOnlyCeilingSwitch.isOn = launchRequiresReadOnly || status.readOnlyCeiling
         }
         if let node = status.managementNodeId, !node.isEmpty, (managementNodeField.text ?? "").isEmpty {
             managementNodeField.text = node

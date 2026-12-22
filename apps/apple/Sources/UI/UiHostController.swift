@@ -685,6 +685,17 @@ final class UiHostController {
     private var auxiliaryManagementPairedCloser: (any CloseableLibraryHandle)?
     private(set) var consumedViewActionRequests: [ViewActionRequestedFact] = []
     private var closeTask: Task<UiCloseReport, Never>?
+    weak var presentedEditorDriver: (any UiViewEditorDriver)?
+    private var pendingEditorOperations = 0
+    private var editorDrain: CheckedContinuation<Void, Never>?
+
+    private func finishEditorOperation() {
+        pendingEditorOperations -= 1
+        if pendingEditorOperations == 0 {
+            editorDrain?.resume()
+            editorDrain = nil
+        }
+    }
 
     private enum AttachedManagementMode {
         case none
@@ -899,10 +910,9 @@ final class UiHostController {
         if let explicitLedgerPath = pendingSaveAsLedgerPath {
             self.pendingSaveAsLedgerPath = explicitLedgerPath
         } else if let cfg = launchConfiguration {
-            self.pendingSaveAsLedgerPath = Self.scopedPendingSaveAsLedgerPath(
+            self.pendingSaveAsLedgerPath = try Self.scopedPendingSaveAsLedgerPath(
                 storeDir: cfg.storeDir,
-                appDriver: appDriver,
-                fallbackWorkspaceId: cfg.workspaceId
+                appDriver: appDriver
             )
         } else {
             self.pendingSaveAsLedgerPath = nil
@@ -1279,21 +1289,13 @@ final class UiHostController {
     /// so switching libraries or workspaces NEVER collides with or overwrites another library's pending ledger (P1-2).
     static func scopedPendingSaveAsLedgerPath(
         storeDir: String,
-        appDriver: any UiAppDriver,
-        fallbackWorkspaceId: String
-    ) -> String {
-        var libraryIdentity = "unknown-library"
-        var workspaceId = fallbackWorkspaceId
-        if let exported = try? appDriver.exportPendingSaveAsLedgerJson(),
-           let data = exported.data(using: .utf8),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        {
-            if let lib = root["library_identity"] as? String, !lib.isEmpty {
-                libraryIdentity = lib
-            }
-            if let ws = root["workspace_id"] as? String, !ws.isEmpty {
-                workspaceId = ws
-            }
+        appDriver: any UiAppDriver
+    ) throws -> String {
+        let exported = try appDriver.exportPendingSaveAsLedgerJson()
+        guard let root = try JSONSerialization.jsonObject(with: Data(exported.utf8)) as? [String: Any],
+              let libraryIdentity = root["library_identity"] as? String, !libraryIdentity.isEmpty,
+              let workspaceId = root["workspace_id"] as? String, !workspaceId.isEmpty else {
+            throw UiError(code: .failedPrecondition, message: "Missing library or workspace identity for pending Save-As commands.")
         }
         let digest = SHA256.hash(data: Data("\(libraryIdentity)\0\(workspaceId)".utf8))
         let hexPrefix = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
@@ -1340,27 +1342,30 @@ final class UiHostController {
     /// Never overwrites a file whose restore failed (mismatch/corruption), and surfaces write errors explicitly!
     @discardableResult
     func persistPendingSaveAsLedger() -> Bool {
-        guard let path = pendingSaveAsLedgerPath else { return true }
-        if pendingSaveAsLedgerRestoreFailed {
-            recordError(UiError(
+        do {
+            try writePendingSaveAsLedger()
+            return true
+        } catch {
+            recordError(error)
+            return false
+        }
+    }
+
+    private func writePendingSaveAsLedger() throws {
+        guard let path = pendingSaveAsLedgerPath else { return }
+        guard !pendingSaveAsLedgerRestoreFailed else {
+            throw UiError(
                 code: .failedPrecondition,
                 message: "Refusing to overwrite pending Save-As ledger at \(path) after restore mismatch/corruption."
-            ))
-            return false
+            )
         }
         do {
             let json = try appDriver.exportPendingSaveAsLedgerJson()
             let fileURL = URL(fileURLWithPath: path, isDirectory: false)
-            let parentURL = fileURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(json.utf8).write(to: fileURL, options: .atomic)
-            return true
         } catch {
-            recordError(UiError(
-                code: .internal,
-                message: "Failed to persist pending Save-As ledger: \(error.localizedDescription)"
-            ))
-            return false
+            throw UiError(code: .internal, message: "Failed to persist pending Save-As ledger: \(error.localizedDescription)")
         }
     }
 
@@ -2258,6 +2263,17 @@ final class UiHostController {
             return
         }
         viewSnapshots[sessionId] = decoded
+        // A query can receive a typed library closure before the connection stream does.
+        // Relay it to Rust. Only the returned connection snapshot drives the badges.
+        if case let .error(error) = decoded.phase, error.code == .closed, onReconnectLocalService != nil {
+            Task { @MainActor [weak self] in
+                guard let self, self.closeTask == nil, !self.isAuthorizationRevoked,
+                      self.connectionSnapshot?.phase == .connected,
+                      self.connectionSnapshot?.closed == false,
+                      self.viewSnapshots[sessionId]?.phase == decoded.phase else { return }
+                _ = await self.dispatchConnection(.disconnect(reason: "Library session closed. Reconnect in Connection Settings."))
+            }
+        }
         for observer in viewObservers[sessionId, default: [:]].values {
             observer(decoded)
         }
@@ -2476,7 +2492,9 @@ final class UiHostController {
         preferredLayout: ViewLayout? = nil
     ) async -> ViewRecord? {
         let trimmedName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, !isClosed, !isAuthorizationRevoked else { return nil }
+        guard closeTask == nil, !trimmedName.isEmpty, !isClosed, !isAuthorizationRevoked else { return nil }
+        pendingEditorOperations += 1
+        defer { finishEditorOperation() }
         if isReadOnlyEnforced {
             recordError(UiError(code: .permissionDenied, message: "Cannot save a new view while read-only ceiling is active."))
             return nil
@@ -2506,7 +2524,9 @@ final class UiHostController {
         sourceViewId: String?,
         preferredLayout: ViewLayout? = nil
     ) async -> ViewRecord? {
-        guard !isClosed, !isAuthorizationRevoked else { return nil }
+        guard closeTask == nil, !isClosed, !isAuthorizationRevoked else { return nil }
+        pendingEditorOperations += 1
+        defer { finishEditorOperation() }
         // P0-1: Never replay any mutating Save-As reconciliation before permissions initialize or while read-only!
         guard permissionsInitialized, !isReadOnlyEnforced else { return nil }
         let openableSourceId = sourceViewId.map { Self.openableViewReference(fromLedgerSourceKey: $0) }
@@ -4124,7 +4144,9 @@ final class UiHostController {
 
     /// Opens a `UiViewEditorDriver` using the injectable factory (for tests) or `appDriver.openViewEditorDriver`.
     func openViewEditorDriver(existingViewId: String? = nil, canPublishMounts: Bool? = nil) async throws -> any UiViewEditorDriver {
-        guard !isClosed, !isAuthorizationRevoked else { throw UiHostError.viewEditorUnavailable }
+        guard closeTask == nil, !isClosed, !isAuthorizationRevoked else { throw UiHostError.viewEditorUnavailable }
+        pendingEditorOperations += 1
+        defer { finishEditorOperation() }
         let allowPublish = canPublishMounts ?? self.canPublishMounts
         if let factory = viewEditorDriverFactory {
             return try await factory(existingViewId, allowPublish)
@@ -4683,11 +4705,38 @@ final class UiHostController {
             await self.performCloseAll()
         }
         closeTask = task
-        return await task.value
+        let report = await task.value
+        if !isClosed { closeTask = nil }
+        return report
     }
 
     private func performCloseAll() async -> UiCloseReport {
         var errors: [String] = []
+
+        // Finish admitted saves and let Rust retain unresolved editor commands before export.
+        // A failed checkpoint must leave the app and its ledger available for another attempt.
+        if pendingEditorOperations > 0 {
+            await withCheckedContinuation { editorDrain = $0 }
+        }
+        let editor = presentedEditorDriver
+        for invalidate in Array(activeViewEditorInvalidators.values) {
+            await invalidate()
+        }
+        // Dismissal can already be closing the editor. Join Rust's shared close report.
+        if let editor {
+            do {
+                let report = try await editor.close()
+                if !report.clean { errors.append(contentsOf: report.errors) }
+            } catch {
+                errors.append("viewEditor: \(error.localizedDescription)")
+            }
+        }
+        do {
+            try writePendingSaveAsLedger()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return UiCloseReport(clean: false, errors: errors + [error.localizedDescription])
+        }
 
         // 0. Cancel active thumbnail decode tasks cleanly.
         activeThumbnailTasks.values.forEach { $0.cancel() }
@@ -4729,8 +4778,7 @@ final class UiHostController {
 
         // 3. Close workspace, view, inspector, thumbnail, action center, connection drivers.
         do {
-            let closeJson = try UiJson.encode(WorkspaceIntent.closeWorkspace)
-            _ = try? await workspaceDriver.dispatchJson(intentJson: closeJson)
+            // TroveUiWorkspace.close dispatches CloseWorkspace and joins persistence itself.
             let wsReport = try await workspaceDriver.close()
             if !wsReport.clean { errors.append(contentsOf: wsReport.errors) }
         } catch {
@@ -4800,9 +4848,6 @@ final class UiHostController {
 
         coreTasks.forEach { $0.cancel() }
         coreTasks.removeAll()
-
-        // Persist any unresolved Save-As ledger entries atomically before closing TroveUiApp (F03).
-        _ = persistPendingSaveAsLedger()
 
         // 4. Close TroveUiApp and all owned / auxiliary TroveLibrary handles (reporting ALL close errors, P1-10!).
         do {

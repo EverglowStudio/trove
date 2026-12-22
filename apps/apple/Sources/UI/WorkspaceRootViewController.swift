@@ -106,7 +106,7 @@ final class WorkspaceRootViewController: UIViewController {
 
         if host.onOpenTargetConfiguration == nil {
             host.onOpenTargetConfiguration = { [weak self] in
-                _ = self?.openTargetConfiguration()
+                self?.showConnectionSettings()
             }
         }
 
@@ -178,6 +178,11 @@ final class WorkspaceRootViewController: UIViewController {
         mountedManagementSection = section
     }
 
+    @objc private func showConnectionSettings() {
+        guard presentedViewController == nil, viewIfLoaded?.window != nil else { return }
+        openTargetConfiguration()
+    }
+
     /// Presents the pure-UIKit Targets & Execution Node configuration sheet (E01).
     @discardableResult
     func openTargetConfiguration(
@@ -190,10 +195,8 @@ final class WorkspaceRootViewController: UIViewController {
             secretStore: secretStore
         )
         activeTargetConfigController = sheet
-        let nav = UINavigationController(rootViewController: sheet)
-        nav.modalPresentationStyle = .formSheet
         if presentedViewController == nil && view.window != nil {
-            present(nav, animated: true)
+            present(sheet.configurationNavigationController(), animated: true)
         }
         return sheet
     }
@@ -215,9 +218,11 @@ final class WorkspaceRootViewController: UIViewController {
                 guard let self else { return }
                 if editor == nil || self.activeViewEditorController === editor {
                     self.activeViewEditorController = nil
+                    self.host.presentedEditorDriver = nil
                 }
             }
             activeViewEditorController = editor
+            host.presentedEditorDriver = driver
             let nav = UINavigationController(rootViewController: editor)
             nav.modalPresentationStyle = .pageSheet
             nav.preferredContentSize = CGSize(width: 980, height: 720)
@@ -419,6 +424,7 @@ final class WorkspaceRootViewController: UIViewController {
 
     override var keyCommands: [UIKeyCommand]? {
         var commands: [UIKeyCommand] = [
+            makeCommand(input: ",", modifiers: .command, action: #selector(showConnectionSettings), title: "Connection Settings…"),
             makeCommand(input: "f", modifiers: .command, action: #selector(handleKeySearch), title: "Find"),
             makeCommand(input: UIKeyCommand.inputEscape, modifiers: [], action: #selector(handleKeyEscape), title: "Cancel / Exit Search"),
             makeCommand(input: "w", modifiers: .command, action: #selector(handleKeyCloseTab), title: "Close Tab"),

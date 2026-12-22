@@ -3089,6 +3089,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let pairedLibraryAttachments = LockedBox<[(nodeId: String, token: String, workspaceId: String)]>([])
     let remoteSyncAttachments = LockedBox<[String]>([])
     let nextManagementAttachError = LockedBox<Error?>(nil)
+    let ledgerExportError = LockedBox<UiError?>(nil)
     let resolvedViewReferences = LockedBox<[String: ResolvedViewReference]>([:])
 
     init(
@@ -3192,7 +3193,8 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     }
 
     func exportPendingSaveAsLedgerJson() throws -> String {
-        try saveAsLedger.exportJson()
+        if let error = ledgerExportError.withLock({ $0 }) { throw error }
+        return try saveAsLedger.exportJson()
     }
 
     func restorePendingSaveAsLedgerJson(ledgerJson: String) throws {
@@ -5383,6 +5385,69 @@ final class WorkspaceUIKitContracts: XCTestCase {
         )
     }
 
+    func testClosedQueryOpensConnectionSettingsFromBothWorkspaceControls() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        tempURLs.append(directory)
+        let config = TroveLaunchConfiguration(
+            platformSock: "/test/platform.sock", managementSock: "/test/management.sock",
+            storeDir: directory.path, readOnlyCeiling: true, hasExplicitTarget: true
+        )
+        let failed = ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent",
+            phase: .error(UiError(code: .closed, message: "library session closed"))
+        )
+        let app = ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace(ratio: 0.65)),
+            views: ["sess-view-1": ContractViewDriver(initial: failed)]
+        )
+        let host = try UiHostController(appDriver: app, launchConfiguration: config)
+        self.host = host
+        let scene = TroveSceneDelegate()
+        scene.window = try mountInWindow(UIViewController(), size: CGSize(width: 1200, height: 800))
+        scene.attachHostController(host)
+        let root = try XCTUnwrap(scene.workspaceRootController)
+        root.view.layoutIfNeeded()
+        try await eventually {
+            host.connectionSnapshot?.phase == .offline
+                && root.sidebarController.targetStatusButton.accessibilityValue?.contains("Offline") == true
+        }
+        XCTAssertTrue(app.connection.receivedIntentKinds.contains("disconnect"))
+        XCTAssertTrue(root.keyCommands?.contains { $0.input == "," && $0.modifierFlags == .command } == true)
+        let pane = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-view-1"))
+        XCTAssertTrue(pane.connectionStatusBadgeLabel.accessibilityActivate())
+        try await eventually {
+            root.presentedViewController?.transitionCoordinator == nil && root.activeTargetConfigController?.viewIfLoaded?.window != nil
+        }
+        let first = try XCTUnwrap(root.activeTargetConfigController)
+        XCTAssertTrue(first.navigationController === root.presentedViewController)
+        root.dismiss(animated: false)
+        try await eventually { root.presentedViewController == nil }
+        root.sidebarController.targetStatusButton.sendActions(for: .touchUpInside)
+        try await eventually {
+            root.presentedViewController?.transitionCoordinator == nil && root.activeTargetConfigController?.viewIfLoaded?.window != nil
+        }
+        let second = try XCTUnwrap(root.activeTargetConfigController)
+        XCTAssertFalse(first === second)
+        XCTAssertTrue(second.navigationController === root.presentedViewController)
+        XCTAssertTrue(second.readOnlyCeilingSwitch.isOn)
+        XCTAssertFalse(second.readOnlyCeilingSwitch.isEnabled)
+        let reconnect = try XCTUnwrap(second.syncNowButton.superview?.subviews.first {
+            $0.accessibilityIdentifier == "trove.target-config.reconnect-local"
+        } as? UIButton)
+        reconnect.sendActions(for: .primaryActionTriggered)
+        try await eventually { second.presentedViewController is UIAlertController }
+        root.dismiss(animated: false)
+    }
+
+    func testReconnectRefusesPrivilegeAndTargetChanges() {
+        let original = TroveLaunchConfiguration(platformSock: "p", managementSock: "m", readOnlyCeiling: true)
+        XCTAssertTrue(original.permitsReconnect(to: original))
+        XCTAssertFalse(original.permitsReconnect(to: .init(platformSock: "p", managementSock: "m")))
+        XCTAssertFalse(original.permitsReconnect(to: .init(platformSock: "p", managementSock: "m", readOnlyCeiling: true, localManagementAuthorized: true)))
+        XCTAssertFalse(original.permitsReconnect(to: .init(platformSock: "p", managementSock: "m", libraryRoot: "/other", readOnlyCeiling: true)))
+        XCTAssertFalse(original.permitsReconnect(to: .init(platformSock: "p", managementSock: "m", pairingId: "other", readOnlyCeiling: true)))
+    }
+
     func testReplacementLaunchWaitsForCancelledLibraryToClose() async throws {
         let scene = TroveSceneDelegate()
         let (hold, release) = AsyncStream<Void>.makeStream()
@@ -5705,7 +5770,17 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let persistedWire = try UiJson.decode(ContractSaveAsLedgerStore.ExportedLedgerWire.self, from: persistedRaw)
         let originalCmdId = try XCTUnwrap(persistedWire.entries.first(where: { $0.key.source_item_id == "recent_imports" })?.command.commandId)
         XCTAssertFalse(originalCmdId.isEmpty)
-        _ = await host1.closeAll()
+        // A stale session must not replace the known-good file or discard the retryable host.
+        app1.ledgerExportError.withLock { $0 = UiError(code: .closed, message: "library session closed") }
+        let blocked = await host1.closeAll()
+        XCTAssertFalse(blocked.clean)
+        XCTAssertTrue(blocked.errors.contains { $0.contains("library session closed") })
+        XCTAssertFalse(host1.isClosed)
+        XCTAssertEqual(try String(contentsOfFile: ledgerPath, encoding: .utf8), persistedRaw)
+        app1.ledgerExportError.withLock { $0 = nil }
+        let retried = await host1.closeAll()
+        XCTAssertTrue(retried.clean)
+        XCTAssertTrue(host1.isClosed)
 
         // 2. Simulate full controller restart (brand-new `ContractSaveAsLedgerStore` + `UiHostController` loading the persisted ledger)!
         let ledger2 = ContractSaveAsLedgerStore()
@@ -5818,7 +5893,17 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertFalse(failWriteHost.persistPendingSaveAsLedger())
         XCTAssertTrue(failWriteHost.lastErrorMessage?.contains("Failed to persist pending Save-As ledger") == true,
                       "P1-2: Ledger persistence failure must surface an explicit error")
-        _ = await failWriteHost.closeAll()
+        let retryScene = TroveSceneDelegate()
+        retryScene.attachHostController(failWriteHost)
+        let blockedWrite = await retryScene.cooperativeCloseAll()
+        XCTAssertTrue(retryScene.hostController === failWriteHost)
+        XCTAssertFalse(blockedWrite.clean)
+        XCTAssertFalse(failWriteHost.isClosed)
+        try FileManager.default.removeItem(at: blockingFile)
+        let retriedWrite = await retryScene.cooperativeCloseAll()
+        XCTAssertTrue(retriedWrite.clean)
+        XCTAssertNil(retryScene.hostController)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unwritablePath))
 
         // 5. P1-4: Deterministic `SaveFailed` returns immediately with exact error (NO false timeout!), AND
         //    timeout-vs-late-commit race recognizes the committed view from catalog without creating a duplicate!
