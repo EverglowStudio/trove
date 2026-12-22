@@ -6312,13 +6312,22 @@ final class WorkspaceUIKitContracts: XCTestCase {
         _ = await host.dispatchView(sessionId: "sess-evict", .setLayout(layout: .gallery))
         try await eventually { vp.currentSnapshot?.layout == .gallery }
         vp.galleryGridCollectionView.layoutIfNeeded()
+        let reportsBeforeScroll = listDriver.reportedViewportAnchors.count
+        for y in stride(from: 20, through: 220, by: 20) {
+            vp.galleryGridCollectionView.setContentOffset(CGPoint(x: 0, y: CGFloat(y)), animated: false)
+            vp.galleryGridCollectionView.layoutIfNeeded()
+            vp.scrollViewDidScroll(vp.galleryGridCollectionView)
+        }
         let galleryTargetY: CGFloat = 240.0
         vp.galleryGridCollectionView.setContentOffset(CGPoint(x: 0, y: galleryTargetY), animated: false)
         vp.galleryGridCollectionView.layoutIfNeeded()
         vp.scrollViewDidScroll(vp.galleryGridCollectionView)
+        let finalAnchor = try XCTUnwrap(vp.lastKnownViewportAnchor)
         try await eventually {
-            listDriver.reportedViewportAnchors.contains(where: { $0.firstVisibleRowId != nil && $0.pixelOffset != nil })
+            let last = listDriver.reportedViewportAnchors.last
+            return last?.firstVisibleRowId == finalAnchor.firstVisibleRowId && last?.pixelOffset == finalAnchor.pixelOffset
         }
+        XCTAssertEqual(listDriver.reportedViewportAnchors.count, reportsBeforeScroll + 1)
         let galleryAnchor = try XCTUnwrap(host.viewViewportAnchor(sessionId: "sess-evict"))
         XCTAssertFalse(galleryAnchor.firstVisibleRowId.isEmpty, "A07: Gallery scroll must report firstVisibleRowId to Rust")
         XCTAssertTrue(galleryAnchor.pixelOffset.isFinite, "A07: Gallery scroll must report finite pixelOffset to Rust")

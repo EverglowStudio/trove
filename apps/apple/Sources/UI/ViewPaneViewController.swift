@@ -389,7 +389,16 @@ final class ViewPaneViewController: UIViewController {
     private var wasSearchActive = false
     private var lastSyncedWorkspaceContext: ViewPaneContext?
     private var isAdjustingScrollOffset = false
-    private var lastReportedViewportAnchorKey: String?
+    private struct ViewportReport: Equatable {
+        let generation: UInt64
+        let layout: ViewLayout
+        let first: String
+        let visible: [String]
+        let offset: Double
+    }
+    private var lastViewportReport: ViewportReport?
+    private var pendingViewportReport: ViewportReport?
+    private var viewportReportTask: Task<Void, Never>?
     private(set) var lastKnownViewportAnchor: ViewportAnchorState?
     private var preSearchViewportAnchor: ViewportAnchorState?
     private struct PendingColumnRestoreTarget {
@@ -466,6 +475,7 @@ final class ViewPaneViewController: UIViewController {
     }
 
     deinit {
+        viewportReportTask?.cancel()
         searchDebounceTask?.cancel()
         let host = self.host
         let sessionId = self.sessionId
@@ -1719,19 +1729,35 @@ final class ViewPaneViewController: UIViewController {
             firstVisibleRowId: captured.firstVisibleRowId,
             pixelOffset: captured.pixelOffset
         )
-        let roundedPx = Int(captured.pixelOffset.rounded())
-        let dedupKey = "\(captured.firstVisibleRowId)|\(roundedPx)|\(captured.visibleRowIds.count)"
-        guard dedupKey != lastReportedViewportAnchorKey else { return }
-        lastReportedViewportAnchorKey = dedupKey
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.sessionOpenTask?.value
-            _ = await self.host.setViewViewportAnchor(
-                sessionId: self.sessionId,
-                firstVisibleRowId: captured.firstVisibleRowId,
-                visibleRowIds: captured.visibleRowIds,
-                pixelOffset: captured.pixelOffset
-            )
+        guard let snapshot = currentSnapshot else { return }
+        let report = ViewportReport(
+            generation: snapshot.generation, layout: snapshot.layout,
+            first: captured.firstVisibleRowId, visible: captured.visibleRowIds, offset: captured.pixelOffset
+        )
+        // Keep pixel compensation synchronous. Rust receives the latest visible
+        // rows, including the trailing scroll position, with one request in flight.
+        pendingViewportReport = report
+        guard viewportReportTask == nil else { return }
+        viewportReportTask = Task { @MainActor [weak self] in
+            await self?.sessionOpenTask?.value
+            while !Task.isCancelled {
+                guard let self else { return }
+                guard let next = self.pendingViewportReport else {
+                    self.viewportReportTask = nil
+                    return
+                }
+                self.pendingViewportReport = nil
+                guard next != self.lastViewportReport,
+                      let snapshot = self.currentSnapshot,
+                      snapshot.generation == next.generation, snapshot.layout == next.layout,
+                      snapshot.rows.contains(where: { $0.rowId == next.first }) else { continue }
+                self.lastViewportReport = next
+                _ = await self.host.setViewViewportAnchor(
+                    sessionId: self.sessionId, firstVisibleRowId: next.first,
+                    visibleRowIds: next.visible, pixelOffset: next.offset
+                )
+                try? await Task.sleep(for: .milliseconds(150))
+            }
         }
     }
 
