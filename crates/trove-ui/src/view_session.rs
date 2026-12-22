@@ -3228,10 +3228,13 @@ impl ViewSession {
         self.cancel_column_tasks(cx);
         self.bump_generation();
         self.directory_retries = attempt;
-        if let Some(requested) = column_index {
-            let Some(nav) = &self.column_navigator else {
-                return false;
-            };
+        // A child refresh replaces the mount used by every ancestor, including
+        // page-zero checkpoints with no cursor to detect an obsolete generation.
+        if let Some(nav) = &self.column_navigator
+            && let Some(active) = nav.columns.last()
+            && (column_index.is_some() || active.column_index > 0)
+        {
+            let requested = column_index.unwrap_or(active.column_index);
             let columns = nav
                 .columns
                 .iter()
@@ -3352,7 +3355,16 @@ impl ViewSession {
             *target =
                 (end.saturating_sub(1) + count.max(1)).min(requested_end + MAX_RESIDENT_PAGES);
         }
-        if col.has_more && end < *target {
+        // A selected parent is also the route back into the child. A prepend
+        // can move it past the old window even when the leading row stayed put.
+        let seek_parent = index < recovery.requested
+            && end >= *target
+            && end < requested_end + MAX_RESIDENT_PAGES
+            && old.selection.as_ref().is_some_and(|selected| {
+                old.rows.iter().any(|row| &row.row_id == selected)
+                    && !col.rows.iter().any(|row| &row.row_id == selected)
+            });
+        if col.has_more && (end < *target || seek_parent) {
             self.run_column_recovery(recovery, cx);
             return;
         }
@@ -4606,7 +4618,8 @@ impl Feature for ViewSession {
                     if self.search.is_active {
                         return;
                     }
-                    if self.column_recovery.take().is_some() {
+                    let cancelled_recovery = self.column_recovery.take().is_some();
+                    if cancelled_recovery {
                         cx.cancel_slot(&mut self.primary_query_slot);
                         self.directory_retries = 0;
                         self.bump_generation();
@@ -4630,6 +4643,10 @@ impl Feature for ViewSession {
                         self.directory_checkpoint_base_index = active.checkpoint_base_index;
                         if !active.pages.is_empty() {
                             self.pages = active.pages.clone();
+                            self.total_rows = active.rows.len() as u64;
+                            if cancelled_recovery && self.phase == ViewPhase::Loading {
+                                self.phase = ViewPhase::Ready;
+                            }
                         }
                     }
                     self.revision = self.revision.saturating_add(1);
