@@ -10907,3 +10907,272 @@ fn view_session_directory_column_recovery_rejects_late_rows_and_purges_on_denial
     assert!(denied.view.column_navigator.unwrap().columns.is_empty());
     assert!(denied.step.effects.is_empty());
 }
+
+mod directory_reopen {
+    use super::*;
+    use trove_core::library::{
+        ItemSpaceKey,
+        views::{DirectoryKey, ViewGeneration, ViewRef},
+    };
+
+    fn key(node: &str) -> DirectoryKey {
+        DirectoryKey {
+            library: ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: "directory".into(),
+            },
+            view: "native".into(),
+            node: node.into(),
+            groups: vec![],
+        }
+    }
+
+    fn folder(id: &str) -> ViewRow {
+        let mut row = sample_row(id, None, None, true);
+        row.binding.as_mut().unwrap().directory_key = Some(key(id));
+        row
+    }
+
+    // Model a forward-only mount. Page zero has no cursor, even when reached via Prev.
+    fn read(work: &ViewWork, head: u64, parents: &[ViewRow]) -> ViewReply {
+        let (dir, cursor, limit, mount) = match work {
+            ViewWork::QueryPage {
+                directory_key,
+                cursor,
+                limit,
+                directory_mount,
+                ..
+            }
+            | ViewWork::LoadColumnPage {
+                directory_key,
+                cursor,
+                limit,
+                directory_mount,
+                ..
+            } => (directory_key, cursor, *limit as usize, directory_mount),
+            _ => panic!("expected a directory read"),
+        };
+        if !matches!(
+            work,
+            ViewWork::QueryPage {
+                direction: PageRequestDirection::Initial | PageRequestDirection::Relocate { .. },
+                ..
+            }
+        ) {
+            assert_eq!(mount.as_ref().unwrap().generation.change_head, head);
+        }
+        let child = [sample_row("child", None, None, false)];
+        let rows = if dir.as_ref().is_none_or(|k| k.node == "root") {
+            parents
+        } else {
+            &child
+        };
+        let start = cursor.as_ref().map_or(0, |c| {
+            c.strip_prefix(&format!("{head}/"))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        });
+        let end = (start + limit).min(rows.len());
+        let next = (end < rows.len()).then(|| format!("{head}/{end}"));
+        let page = sample_page(rows[start..end].to_vec(), next.as_deref(), None);
+        match work {
+            ViewWork::QueryPage {
+                generation,
+                direction,
+                ..
+            } => ViewReply::PageLoaded {
+                generation: *generation,
+                direction: direction.clone(),
+                read_version: read_ver(head),
+                page,
+                total_rows: rows.len() as u64,
+                anchor_row_id: None,
+                directory_mount: Some(Box::new(DirectoryMountContext {
+                    view_item_id: "mount".into(),
+                    effective_root: key("root"),
+                    view_ref: ViewRef {
+                        id: "native".into(),
+                        version: 1,
+                    },
+                    generation: ViewGeneration {
+                        epoch: read_ver(head).epoch,
+                        change_head: head,
+                        plan: "native".into(),
+                    },
+                })),
+            },
+            ViewWork::LoadColumnPage {
+                column_index,
+                column_generation,
+                direction,
+                ..
+            } => ViewReply::ColumnPageLoaded {
+                column_index: *column_index,
+                column_generation: *column_generation,
+                direction: Some(direction.clone()),
+                append: matches!(direction, PageRequestDirection::Next),
+                rows: page.rows,
+                next_cursor: next,
+                has_more: page.has_more,
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    enum Scenario {
+        Back,
+        ParentPrev,
+        ShiftedSelection,
+    }
+
+    fn exercise(scenario: Scenario) {
+        use Scenario::*;
+        let mut store = Store::new(ViewSession::new("reopen", "native", preset_spec("native")));
+        let _ = store.send(ViewIntent::SetLayout {
+            layout: ViewLayout::Column,
+        });
+        let count = if matches!(scenario, ParentPrev) {
+            200
+        } else {
+            63
+        };
+        let mut parents: Vec<_> = (1..=count).map(|i| folder(&format!("D{i:03}"))).collect();
+        let mut step = store.send(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        });
+        loop {
+            let [Effect::Run { id, work }] = step.step.effects.as_slice() else {
+                panic!()
+            };
+            step = store.receive(*id, read(work, 1, &parents));
+            if !step.view.has_next {
+                break;
+            }
+            step = store.send(ViewIntent::ColumnRequestPage { column_index: 0 });
+        }
+        let selected = format!("D{count:03}");
+        step = store.send(ViewIntent::ColumnSelectEntry {
+            column_index: 0,
+            row_id: selected.clone(),
+        });
+        let stale = UiError::version_changed("import");
+        if matches!(scenario, ShiftedSelection) {
+            let [
+                Effect::Run {
+                    id,
+                    work:
+                        ViewWork::LoadColumnPage {
+                            column_generation, ..
+                        },
+                },
+            ] = step.step.effects.as_slice()
+            else {
+                panic!()
+            };
+            parents.insert(0, folder("D000a"));
+            step = store.receive(
+                *id,
+                ViewReply::ColumnFailed {
+                    column_index: 1,
+                    column_generation: *column_generation,
+                    error: stale,
+                },
+            );
+        } else {
+            let [Effect::Run { id, work }] = step.step.effects.as_slice() else {
+                panic!()
+            };
+            let _ = store.receive(*id, read(work, 1, &parents));
+            step = store.send(ViewIntent::ApplyRefresh);
+            let [
+                Effect::Run {
+                    id,
+                    work:
+                        ViewWork::QueryPage {
+                            generation,
+                            direction,
+                            ..
+                        },
+                },
+            ] = step.step.effects.as_slice()
+            else {
+                panic!()
+            };
+            step = store.receive(
+                *id,
+                ViewReply::Failed {
+                    generation: *generation,
+                    direction: Some(direction.clone()),
+                    error: stale,
+                },
+            );
+        }
+        parents.insert(0, folder("D000"));
+        if matches!(scenario, Back) {
+            let [Effect::Run { id, work }] = step.step.effects.as_slice() else {
+                panic!()
+            };
+            let back = store.send(ViewIntent::ColumnBack);
+            assert!(back.step.effects.contains(&Effect::Cancel { id: *id }));
+            assert_eq!(back.view.phase, ViewPhase::Ready);
+            assert_eq!(back.view.rows.len(), 63);
+            assert_eq!(store.receive(*id, read(work, 2, &parents)).view, back.view);
+            return;
+        }
+        for _ in 0..6 {
+            let [Effect::Run { id, work }] = step.step.effects.as_slice() else {
+                panic!()
+            };
+            step = store.receive(*id, read(work, 2, &parents));
+            if step.step.effects.is_empty() {
+                break;
+            }
+            assert_eq!(step.view.read_version, Some(read_ver(1)));
+        }
+        assert_eq!(step.view.read_version, Some(read_ver(2)));
+        assert_eq!(step.view.rows[0].row_id, "child");
+        let back = store.send(ViewIntent::ColumnBack);
+        assert_eq!(back.view.selection.as_ref(), Some(&selected));
+        if matches!(scenario, ParentPrev) {
+            let prev = store.send(ViewIntent::ColumnRequestPrevPage { column_index: 0 });
+            let [Effect::Run { id, work }] = prev.step.effects.as_slice() else {
+                panic!()
+            };
+            let page = store.receive(*id, read(work, 2, &parents));
+            let ids = |rows: &[ViewRow]| rows.iter().map(|r| r.row_id.clone()).collect::<Vec<_>>();
+            assert_eq!(ids(&page.view.rows), ids(&parents[..192]));
+        } else {
+            assert_eq!(back.view.rows.last().unwrap().row_id, selected);
+            let reopen = store.send(ViewIntent::ColumnSelectEntry {
+                column_index: 0,
+                row_id: selected,
+            });
+            assert!(matches!(
+                reopen.step.effects.as_slice(),
+                [Effect::Run {
+                    work: ViewWork::LoadColumnPage {
+                        column_index: 1,
+                        ..
+                    },
+                    ..
+                }]
+            ));
+        }
+    }
+
+    #[test]
+    fn back_cancels_child_refresh_retry() {
+        exercise(Scenario::Back);
+    }
+
+    #[test]
+    fn parent_prev_after_child_refresh_uses_one_generation() {
+        exercise(Scenario::ParentPrev);
+    }
+
+    #[test]
+    fn parent_selection_shifted_past_first_page_remains_navigable() {
+        exercise(Scenario::ShiftedSelection);
+    }
+}
