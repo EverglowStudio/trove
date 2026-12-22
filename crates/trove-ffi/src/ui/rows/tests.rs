@@ -146,6 +146,10 @@ fn each_column_identity_component_and_generation_fences_patches() {
         .unwrap();
         let reset = next.read(SESSION, Some(1));
         assert_eq!(reset.base, None, "{path}");
+        assert!(!Arc::ptr_eq(
+            &original.indices[1].indexed,
+            &next.indices[1].indexed
+        ));
         assert_eq!(merge(&mut Value::Null, reset), after);
     }
     for (rev, generation) in [(2, 10), (4, 9)] {
@@ -157,6 +161,12 @@ fn each_column_identity_component_and_generation_fences_patches() {
         )
         .unwrap();
         assert_eq!(reset.read(SESSION, Some(1)).base, None);
+        if generation != original.full.generation {
+            assert!(!Arc::ptr_eq(
+                &original.indices[0].indexed,
+                &reset.indices[0].indexed
+            ));
+        }
     }
 }
 
@@ -440,6 +450,11 @@ fn borrowed_element_ranges_preserve_brackets_escapes_and_opaque_values() {
     let current = Frame::new(next, Layout::View, SESSION, Some(&prior)).unwrap();
     let patch = current.read(SESSION, Some(1));
     assert_eq!(patch.base, Some(1));
+    assert!(Arc::ptr_eq(
+        &prior.indices[0].indexed,
+        &current.indices[0].indexed
+    ));
+    assert_ne!(prior.indices[0].spans[2], current.indices[0].spans[2]);
     assert_eq!(patch.lists[0].runs.len(), 3);
     assert_eq!(patch.lists[0].runs[0].start, Some(0));
     assert_eq!(patch.lists[0].runs[1].start, None);
@@ -450,4 +465,78 @@ fn borrowed_element_ranges_preserve_brackets_escapes_and_opaque_values() {
     duplicate.json = duplicate.json.replace("item-1", r"item-\u0030");
     assert!(Frame::new(duplicate, Layout::View, SESSION, Some(&current)).is_err());
     assert_eq!(merge(&mut Value::Null, current.read(SESSION, None)), after);
+}
+
+#[test]
+fn matching_contents_do_not_hide_a_replaced_identity_or_a_duplicate_in_the_suffix() {
+    let mut before = view();
+    let initial = Frame::new(envelope(&before, 1, 9), Layout::View, SESSION, None).unwrap();
+    let mut after = before.clone();
+    after["rows"][0]["row_id"] = json!("item-1");
+    assert!(
+        Frame::new(
+            envelope(&after, 2, 9),
+            Layout::View,
+            SESSION,
+            Some(&initial)
+        )
+        .is_err()
+    );
+
+    after["rows"][0]["row_id"] = json!("new");
+    let next = Frame::new(
+        envelope(&after, 2, 9),
+        Layout::View,
+        SESSION,
+        Some(&initial),
+    )
+    .unwrap();
+    assert!(!Arc::ptr_eq(
+        &initial.indices[0].indexed,
+        &next.indices[0].indexed
+    ));
+    let patch = next.read(SESSION, Some(1));
+    assert_eq!(patch.lists[0].runs[1].start, Some(1));
+    assert_eq!(merge(&mut before, patch), after);
+}
+
+#[test]
+fn job_identity_retains_field_boundaries_and_decodes_json_escapes() {
+    // All four concatenations are identical, including a non-ASCII suffix.
+    let jobs = [
+        ["a", "b", "c", "🌱"], ["", "a", "b", "c🌱"],
+        ["a", "", "b", "c🌱"], ["a", "b", "", "c🌱"],
+    ].map(|[node, workspace, namespace, command]| json!({
+        "node_id": node, "workspace_id": workspace, "namespace": namespace, "run_command_id": command
+    }));
+    let mut before = json!({"node_id":"top", "workspace_id":"books", "jobs":jobs});
+    let initial = Frame::new(envelope(&before, 1, 1), Layout::Activity, SESSION, None).unwrap();
+    let mut after = before.clone();
+    after["jobs"].as_array_mut().unwrap().reverse();
+    let next = Frame::new(
+        envelope(&after, 2, 1),
+        Layout::Activity,
+        SESSION,
+        Some(&initial),
+    )
+    .unwrap();
+    let patch = next.read(SESSION, Some(1));
+    assert_eq!(
+        patch.lists[0]
+            .runs
+            .iter()
+            .map(|r| r.start)
+            .collect::<Vec<_>>(),
+        [Some(3), Some(2), Some(1), Some(0)]
+    );
+    assert_eq!(merge(&mut before, patch), after);
+
+    after["jobs"][1] = after["jobs"][0].clone();
+    let mut duplicate = envelope(&after, 3, 1);
+    let raw = duplicate
+        .json
+        .replacen(r#""node_id":"a""#, r#""node_id":"\u0061""#, 1);
+    assert_ne!(raw, duplicate.json);
+    duplicate.json = raw;
+    assert!(Frame::new(duplicate, Layout::Activity, SESSION, Some(&next)).is_err());
 }
