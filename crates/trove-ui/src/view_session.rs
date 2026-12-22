@@ -2451,6 +2451,13 @@ fn row_anchor(row: &ViewRow) -> ViewAnchor {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct PreviousPage {
+    cursor: Option<String>,
+    // Search and directory page zero have a valid checkpoint with no cursor.
+    checkpoint: Option<usize>,
+}
+
 /// Portable `rust-state` feature owning one independent view session instance.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewSession {
@@ -2508,7 +2515,7 @@ pub struct ViewSession {
     /// Independent forward page slot deduped by cursor (NEVER cancels `prev_page_slot`).
     next_page_slot: Option<(String, TaskId)>,
     /// Independent backward page slot deduped by cursor (NEVER cancels `next_page_slot`).
-    prev_page_slot: Option<(String, TaskId)>,
+    prev_page_slot: Option<(PreviousPage, TaskId)>,
     /// Replaceable prefetch slot.
     prefetch_slot: Option<TaskId>,
     /// Replaceable preview slot.
@@ -2533,16 +2540,15 @@ impl ViewSession {
             ViewSource::Directory { subroot, .. } => subroot.clone(),
             _ => Vec::new(),
         };
-        let column_navigator =
-            if spec.source.kind() == ViewSourceKind::Directory || layout == ViewLayout::Column {
-                Some(ColumnNavigator::new(
-                    spec.name.clone(),
-                    restored_path.clone(),
-                    None,
-                ))
-            } else {
-                None
-            };
+        let column_navigator = if spec.source.kind() == ViewSourceKind::Directory {
+            Some(ColumnNavigator::new(
+                spec.name.clone(),
+                restored_path.clone(),
+                None,
+            ))
+        } else {
+            None
+        };
         let list_column_prefs = ListColumnPreferences::for_spec(&spec);
         Self {
             session_id: session_id.into(),
@@ -2859,16 +2865,19 @@ impl ViewSession {
             && (self.primary_query_slot.is_some() || matches!(self.phase, ViewPhase::Stale))
     }
 
+    fn next_cursor(&self) -> Option<&str> {
+        self.pages
+            .back()
+            .filter(|p| p.has_more)?
+            .next_cursor
+            .as_deref()
+    }
+
     fn request_next_page(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
         if self.continuation_blocked() {
             return;
         }
-        let Some(cursor) = self
-            .pages
-            .back()
-            .filter(|p| p.has_more)
-            .and_then(|p| p.next_cursor.clone())
-        else {
+        let Some(cursor) = self.next_cursor().map(str::to_owned) else {
             return;
         };
         // Dedup identical `(Next, cursor)` and NEVER cancel `prev_page_slot`!
@@ -2910,98 +2919,65 @@ impl ViewSession {
         self.next_page_slot = Some((cursor, id));
     }
 
+    fn previous_page(&self) -> Option<PreviousPage> {
+        if self.search.is_active {
+            let index = self.search_window_start_index.checked_sub(1)?;
+            Some(PreviousPage {
+                cursor: self.search_checkpoint(index)?,
+                checkpoint: Some(index),
+            })
+        } else if matches!(self.spec.source, ViewSource::Directory { .. }) {
+            let index = self.directory_window_start_index.checked_sub(1)?;
+            Some(PreviousPage {
+                cursor: self.directory_checkpoint(index)?,
+                checkpoint: Some(index),
+            })
+        } else {
+            let first = self.pages.front().filter(|p| p.has_previous)?;
+            Some(PreviousPage {
+                cursor: Some(first.prev_cursor.clone()?),
+                checkpoint: None,
+            })
+        }
+    }
+
     fn request_prev_page(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
         if self.continuation_blocked() {
             return;
         }
-        if self.search.is_active {
-            if self.search_window_start_index <= self.search_checkpoint_base_index {
-                return;
-            }
-            let target_page_idx = self.search_window_start_index - 1;
-            let Some(checkpoint_cursor) = self.search_checkpoint(target_page_idx) else {
-                return;
-            };
-            let slot_key = format!("search-prev:{target_page_idx}");
-            if self
-                .prev_page_slot
-                .as_ref()
-                .is_some_and(|(existing, _)| *existing == slot_key)
-            {
-                return;
-            }
-            if let Some((_, old_prev)) = self.prev_page_slot.take() {
-                cx.cancel(old_prev);
-            }
-            let work = ViewWork::ExecuteSearch {
-                session_id: self.session_id.clone(),
-                generation: self.generation,
-                text: self.search.query_text.clone(),
-                scope: self.scope.clone(),
-                direction: PageRequestDirection::Prev,
-                cursor: checkpoint_cursor,
-                limit: VIEW_PAGE_SIZE,
-                reanchor_after_row_id: None,
-                reanchor_page_index: Some(target_page_idx),
-            };
-            let id = cx.run(work);
-            self.prev_page_slot = Some((slot_key, id));
-            return;
-        }
-        if matches!(self.spec.source, ViewSource::Directory { .. }) {
-            if self.directory_window_start_index <= self.directory_checkpoint_base_index {
-                return;
-            }
-            let target_page_idx = self.directory_window_start_index - 1;
-            let Some(checkpoint_cursor) = self.directory_checkpoint(target_page_idx) else {
-                return;
-            };
-            let slot_key = format!("dir-prev:{target_page_idx}");
-            if self
-                .prev_page_slot
-                .as_ref()
-                .is_some_and(|(existing, _)| *existing == slot_key)
-            {
-                return;
-            }
-            if let Some((_, old_prev)) = self.prev_page_slot.take() {
-                cx.cancel(old_prev);
-            }
-            let work = self.page_work(
-                PageRequestDirection::Prev,
-                checkpoint_cursor,
-                self.read_version.clone(),
-            );
-            let id = cx.run(work);
-            self.prev_page_slot = Some((slot_key, id));
-            return;
-        }
-        let Some(cursor) = self
-            .pages
-            .front()
-            .filter(|p| p.has_previous)
-            .and_then(|p| p.prev_cursor.clone())
-        else {
+        let Some(target) = self.previous_page() else {
             return;
         };
-        // Dedup identical `(Prev, cursor)` and NEVER cancel `next_page_slot`!
         if self
             .prev_page_slot
             .as_ref()
-            .is_some_and(|(existing, _)| *existing == cursor)
+            .is_some_and(|(pending, _)| *pending == target)
         {
             return;
         }
         if let Some((_, old_prev)) = self.prev_page_slot.take() {
             cx.cancel(old_prev);
         }
-        let work = self.page_work(
-            PageRequestDirection::Prev,
-            Some(cursor.clone()),
-            self.read_version.clone(),
-        );
-        let id = cx.run(work);
-        self.prev_page_slot = Some((cursor, id));
+        let work = if self.search.is_active {
+            ViewWork::ExecuteSearch {
+                session_id: self.session_id.clone(),
+                generation: self.generation,
+                text: self.search.query_text.clone(),
+                scope: self.scope.clone(),
+                direction: PageRequestDirection::Prev,
+                cursor: target.cursor.clone(),
+                limit: VIEW_PAGE_SIZE,
+                reanchor_after_row_id: None,
+                reanchor_page_index: target.checkpoint,
+            }
+        } else {
+            self.page_work(
+                PageRequestDirection::Prev,
+                target.cursor.clone(),
+                self.read_version.clone(),
+            )
+        };
+        self.prev_page_slot = Some((target, cx.run(work)));
     }
 
     fn handle_authorization_revoked(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
@@ -3178,12 +3154,19 @@ impl ViewSession {
     }
 
     fn take_page_slot(&mut self, id: TaskId, direction: &PageRequestDirection) -> bool {
-        let slot = match direction {
-            PageRequestDirection::Next => &mut self.next_page_slot,
-            PageRequestDirection::Prev => &mut self.prev_page_slot,
-            _ => return false,
-        };
-        slot.take_if(|(_, task)| *task == id).is_some()
+        // Always release the completed task, even across generations. The
+        // opposite direction may have evicted its boundary at the same version.
+        match direction {
+            PageRequestDirection::Next => self
+                .next_page_slot
+                .take_if(|(_, task)| *task == id)
+                .is_some_and(|(cursor, _)| self.next_cursor() == Some(cursor.as_str())),
+            PageRequestDirection::Prev => self
+                .prev_page_slot
+                .take_if(|(_, task)| *task == id)
+                .is_some_and(|(target, _)| self.previous_page() == Some(target)),
+            _ => false,
+        }
     }
 
     fn recover_page(
@@ -3587,7 +3570,13 @@ impl ViewSession {
         self.rerandomize_tasks.insert(command_id, (seq, task));
     }
 
-    fn projected_search_column_navigator(
+    // Flat sources share the session's resident window across layouts. Only
+    // directories have independent ancestor columns and mount checkpoints.
+    fn uses_projected_column(&self) -> bool {
+        self.search.is_active || matches!(self.spec.source, ViewSource::Works)
+    }
+
+    fn projected_column_navigator(
         &self,
         rows: &[ViewRow],
         has_previous: bool,
@@ -3595,11 +3584,15 @@ impl ViewSession {
     ) -> ColumnNavigatorSnapshot {
         let mut col = ColumnState::new_empty(
             0,
-            format!("Search: {}", self.search.query_text),
+            if self.search.is_active {
+                format!("Search: {}", self.search.query_text)
+            } else {
+                self.spec.name.clone()
+            },
             Vec::new(),
             None,
             self.generation,
-            matches!(self.phase, ViewPhase::Loading),
+            matches!(self.phase, ViewPhase::Loading) || self.recovery.is_some(),
         );
         col.rows = rows.to_vec();
         col.selection = self.selection.clone();
@@ -3608,7 +3601,9 @@ impl ViewSession {
         col.has_more = has_next;
         col.prev_cursor = self.pages.front().and_then(|p| p.prev_cursor.clone());
         col.cursor = self.pages.back().and_then(|p| p.next_cursor.clone());
-        col.window_start_index = self.search_window_start_index;
+        if self.search.is_active {
+            col.window_start_index = self.search_window_start_index;
+        }
         col.resident_page_count = self.pages.len();
         let inspector_file = self
             .selection
@@ -3706,10 +3701,10 @@ impl Feature for ViewSession {
             self.list_column_prefs
                 .layout_for_spec_and_width(&effective, self.available_width)
         };
-        let mut column_navigator = if self.search.is_active
+        let mut column_navigator = if self.uses_projected_column()
             && (self.layout == ViewLayout::Column || self.column_navigator.is_some())
         {
-            Some(self.projected_search_column_navigator(&rows, has_previous, has_next))
+            Some(self.projected_column_navigator(&rows, has_previous, has_next))
         } else {
             self.column_navigator
                 .as_ref()
@@ -3931,7 +3926,9 @@ impl Feature for ViewSession {
                     } else {
                         self.query_override = None;
                     }
-                    if self.layout == ViewLayout::Column || !path.is_empty() {
+                    if matches!(self.spec.source, ViewSource::Directory { .. })
+                        && (self.layout == ViewLayout::Column || !path.is_empty())
+                    {
                         let title = path
                             .last()
                             .cloned()
@@ -4077,7 +4074,7 @@ impl Feature for ViewSession {
                     }
                     let prev_layout = self.layout;
                     self.layout = *layout;
-                    if self.search.is_active {
+                    if self.uses_projected_column() {
                         self.revision = self.revision.saturating_add(1);
                         return;
                     }
@@ -4301,7 +4298,7 @@ impl Feature for ViewSession {
                     column_index,
                     row_id,
                 } => {
-                    if self.search.is_active {
+                    if self.uses_projected_column() {
                         if *column_index == 0
                             && let Some(row) = self.find_row(row_id).cloned()
                         {
@@ -4383,8 +4380,7 @@ impl Feature for ViewSession {
                     self.revision = self.revision.saturating_add(1);
                 }
                 ViewIntent::ColumnRequestPage { column_index } => {
-                    if self.search.is_active {
-                        // Paginate projected search results cleanly in Column mode (A04/A07)!
+                    if self.uses_projected_column() {
                         if *column_index == 0 {
                             self.request_next_page(cx);
                         }
@@ -4418,7 +4414,7 @@ impl Feature for ViewSession {
                     col.pending_next_expected = Some((task, expected_end, expected_cursor));
                 }
                 ViewIntent::ColumnRequestPrevPage { column_index } => {
-                    if self.search.is_active {
+                    if self.uses_projected_column() {
                         if *column_index == 0 {
                             self.request_prev_page(cx);
                         }
@@ -4958,6 +4954,7 @@ impl Feature for ViewSession {
                     anchor_row_id,
                     directory_mount,
                 } => {
+                    let continuation = self.take_page_slot(*id, direction);
                     if *generation != self.generation {
                         return;
                     }
@@ -4967,7 +4964,7 @@ impl Feature for ViewSession {
                             self.receive_recovery_page(recovery, reply, cx);
                             return;
                         }
-                    } else if !self.take_page_slot(*id, direction) {
+                    } else if !continuation {
                         return;
                     } else if self.uses_view_cursor()
                         && self.read_version.as_ref() != Some(read_version)
@@ -5123,20 +5120,8 @@ impl Feature for ViewSession {
                 } => {
                     if self.primary_query_slot == Some(*id) {
                         self.primary_query_slot = None;
-                    }
-                    if self
-                        .next_page_slot
-                        .as_ref()
-                        .is_some_and(|(_, tid)| tid == id)
-                    {
-                        self.next_page_slot = None;
-                    }
-                    if self
-                        .prev_page_slot
-                        .as_ref()
-                        .is_some_and(|(_, tid)| tid == id)
-                    {
-                        self.prev_page_slot = None;
+                    } else if !self.take_page_slot(*id, direction) {
+                        return;
                     }
                     // Strictly drop late replies from older search generations!
                     if *generation != self.generation || !self.search.is_active {
@@ -5312,13 +5297,13 @@ impl Feature for ViewSession {
                     direction,
                     error,
                 } => {
+                    let continuation = direction
+                        .as_ref()
+                        .is_some_and(|dir| self.take_page_slot(*id, dir));
                     if *generation != self.generation {
                         return;
                     }
                     let primary = self.primary_query_slot == Some(*id);
-                    let continuation = direction
-                        .as_ref()
-                        .is_some_and(|dir| self.take_page_slot(*id, dir));
                     let recovery = if primary {
                         self.primary_query_slot = None;
                         self.recovery.take()

@@ -7547,15 +7547,16 @@ async fn recent_imports_relocates_stale_list_cursor_before_gallery_continuation(
     let mut original = None;
     let mut snapshot = None;
     // Compare every published window, including the partial second page and fourth-page eviction.
-    use PageRequestDirection::{Initial, Next, Prev};
-    for (direction, start, end) in [
-        (Initial, 0, 64),
-        (Next, 0, 125),
-        (Next, 0, 189),
-        (Next, 61, 195),
-        (Prev, 0, 189),
+    use PageRequestDirection::{Initial, Next, Relocate};
+    use ViewIntent::{ColumnRequestPage, ColumnRequestPrevPage, RequestPage};
+    for (intent, start, end) in [
+        (RequestPage { direction: Initial }, 0, 64),
+        (RequestPage { direction: Next }, 0, 125),
+        (RequestPage { direction: Next }, 0, 189),
+        (ColumnRequestPage { column_index: 0 }, 61, 195),
+        (ColumnRequestPrevPage { column_index: 0 }, 0, 189),
     ] {
-        let mut step = store.send(ViewIntent::RequestPage { direction });
+        let mut step = store.send(intent);
         assert!(!step.step.effects.is_empty());
         while !step.step.effects.is_empty() {
             let [Effect::Run { id, work }] = step.step.effects.as_slice() else {
@@ -7564,6 +7565,20 @@ async fn recent_imports_relocates_stale_list_cursor_before_gallery_continuation(
                     step.step.effects
                 );
             };
+            if matches!(
+                work,
+                ViewWork::QueryPage {
+                    direction: Relocate { .. },
+                    ..
+                }
+            ) {
+                let switched = store.send(ViewIntent::SetLayout {
+                    layout: ViewLayout::Column,
+                });
+                assert_eq!(switched.view.rows.len(), 64);
+                assert_eq!(switched.view.read_version, original);
+                assert!(switched.view.column_navigator.unwrap().columns[0].loading);
+            }
             let reply = execute_view_work(&library, work.clone()).await;
             if let ViewReply::Failed { error, .. } = &reply {
                 assert_eq!(error.code, UiErrorCode::VersionChanged);
@@ -7578,6 +7593,16 @@ async fn recent_imports_relocates_stale_list_cursor_before_gallery_continuation(
             }
         }
         let view = &step.view;
+        if view.layout == ViewLayout::Column {
+            let column = &view.column_navigator.as_ref().unwrap().columns[0];
+            assert!(!column.loading);
+            assert_eq!(column.rows, view.rows);
+            assert_eq!(column.selection, view.selection);
+            assert_eq!(column.anchor, view.anchor);
+            assert_eq!(column.has_prev, view.has_previous);
+            assert_eq!(column.has_more, view.has_next);
+            assert_eq!(column.resident_page_count, view.resident_page_count);
+        }
         assert_eq!(
             view.rows
                 .iter()
@@ -7613,6 +7638,12 @@ async fn recent_imports_relocates_stale_list_cursor_before_gallery_continuation(
                 Some(RefreshNotice::NewItemsAvailable { .. })
             ));
             if end == 125 {
+                assert_eq!(view.layout, ViewLayout::Column);
+                let list = store.send(ViewIntent::SetLayout {
+                    layout: ViewLayout::List,
+                });
+                assert_eq!(list.view.rows, view.rows);
+                assert_eq!(list.view.read_version, view.read_version);
                 let gallery = store.send(ViewIntent::SetLayout {
                     layout: ViewLayout::Gallery,
                 });
@@ -7620,6 +7651,12 @@ async fn recent_imports_relocates_stale_list_cursor_before_gallery_continuation(
                 assert_eq!(gallery.view.layout, ViewLayout::Gallery);
                 assert_eq!(gallery.view.anchor.unwrap().row_id, view.rows[54].row_id);
                 assert_eq!(gallery.view.selection.as_ref(), Some(&view.rows[63].row_id));
+            } else if end == 189 && view.layout == ViewLayout::Gallery {
+                let column = store.send(ViewIntent::SetLayout {
+                    layout: ViewLayout::Column,
+                });
+                assert_eq!(column.view.layout, ViewLayout::Column);
+                assert_eq!(column.view.rows, view.rows);
             }
         }
     }

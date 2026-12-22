@@ -10295,6 +10295,204 @@ fn activity_preserves_readable_name_and_reapplies_filters_on_live_updates() {
 }
 
 #[test]
+fn view_session_directory_list_can_retry_after_column_selection_invalidates_next() {
+    use PageRequestDirection::{Initial, Next};
+    for failed in [false, true] {
+        let mut store = Store::new(ViewSession::new("switch", "native", preset_spec("native")));
+        let _ = store.send(ViewIntent::SetLayout {
+            layout: ViewLayout::List,
+        });
+        let init = store.send(ViewIntent::RequestPage { direction: Initial });
+        let Effect::Run { id, .. } = &init.step.effects[0] else {
+            panic!()
+        };
+        let generation = init.view.generation;
+        let loaded = |direction, name: &str, cursor: Option<&str>| ViewReply::PageLoaded {
+            generation,
+            direction,
+            read_version: read_ver(1),
+            page: sample_page(vec![sample_row(name, None, None, false)], cursor, None),
+            total_rows: 2,
+            anchor_row_id: None,
+            directory_mount: None,
+        };
+        let _ = store.receive(*id, loaded(Initial, "file", Some("more")));
+        let next = store.send(ViewIntent::RequestPage { direction: Next });
+        let Effect::Run { id, .. } = &next.step.effects[0] else {
+            panic!()
+        };
+        let _ = store.send(ViewIntent::SetLayout {
+            layout: ViewLayout::Column,
+        });
+        let selected = store.send(ViewIntent::ColumnSelectEntry {
+            column_index: 0,
+            row_id: "file".into(),
+        });
+        assert!(selected.view.generation > generation);
+        let reply = if failed {
+            ViewReply::Failed {
+                generation,
+                direction: Some(Next),
+                error: UiError::version_changed("old"),
+            }
+        } else {
+            loaded(Next, "late", None)
+        };
+        assert_eq!(store.receive(*id, reply).view, selected.view);
+        let _ = store.send(ViewIntent::SetLayout {
+            layout: ViewLayout::List,
+        });
+        let retry = store.send(ViewIntent::RequestPage { direction: Next });
+        assert!(matches!(retry.step.effects.as_slice(), [Effect::Run {
+            work: ViewWork::QueryPage { direction: Next, cursor: Some(cursor), generation, .. }, ..
+        }] if cursor == "more" && *generation == selected.view.generation));
+    }
+}
+
+#[test]
+fn view_session_works_column_continues_first_page_with_the_list_cursor() {
+    use PageRequestDirection::{Initial, Next};
+    let mut store = Store::new(ViewSession::new(
+        "works",
+        "recent_imports",
+        preset_spec("recent_imports"),
+    ));
+    let init = store.send(ViewIntent::RequestPage { direction: Initial });
+    let Effect::Run { id, .. } = &init.step.effects[0] else {
+        panic!()
+    };
+    let rows = (0..VIEW_PAGE_SIZE)
+        .map(|i| {
+            let name = format!("w{i}");
+            sample_row(&name, Some(&name), None, false)
+        })
+        .collect();
+    let _ = store.receive(
+        *id,
+        ViewReply::PageLoaded {
+            generation: init.view.generation,
+            direction: Initial,
+            read_version: read_ver(1),
+            page: sample_page(rows, Some("works-more"), None),
+            total_rows: u64::from(VIEW_PAGE_SIZE) + 1,
+            anchor_row_id: None,
+            directory_mount: None,
+        },
+    );
+    let _ = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::Column,
+    });
+    let next = store.send(ViewIntent::ColumnRequestPage { column_index: 0 });
+    assert!(matches!(next.step.effects.as_slice(), [Effect::Run {
+        work: ViewWork::QueryPage {
+            direction: Next, cursor: Some(c), expected_read_version: Some(v), ..
+        }, ..
+    }] if c == "works-more" && v == &read_ver(1)));
+    let selected = store.send(ViewIntent::ColumnSelectEntry {
+        column_index: 0,
+        row_id: "w0".into(),
+    });
+    assert_eq!(selected.view.generation, init.view.generation);
+    assert_eq!(
+        selected
+            .view
+            .column_navigator
+            .unwrap()
+            .inspector_file
+            .unwrap()
+            .row_id,
+        "w0"
+    );
+    let _ = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::List,
+    });
+    assert!(
+        store
+            .send(ViewIntent::RequestPage { direction: Next })
+            .step
+            .effects
+            .is_empty()
+    );
+}
+
+#[test]
+fn view_session_opposite_page_reply_cannot_cross_an_evicted_boundary() {
+    use PageRequestDirection::{Initial, Next, Prev};
+    for next_first in [true, false] {
+        let mut store = Store::new(ViewSession::new(
+            "race",
+            "recent_imports",
+            preset_spec("recent_imports"),
+        ));
+        let loaded = |direction, n: usize| {
+            let name = format!("p{n}");
+            ViewReply::PageLoaded {
+                generation: 2,
+                direction,
+                read_version: read_ver(1),
+                page: sample_page(
+                    vec![sample_row(&name, Some(&name), None, false)],
+                    Some(&format!("after-{n}")),
+                    Some(&format!("before-{n}")),
+                ),
+                total_rows: 6,
+                anchor_row_id: None,
+                directory_mount: None,
+            }
+        };
+        for (dir, n) in [(Initial, 2), (Next, 3), (Next, 4)] {
+            let req = store.send(ViewIntent::RequestPage {
+                direction: dir.clone(),
+            });
+            let Effect::Run { id, .. } = &req.step.effects[0] else {
+                panic!()
+            };
+            let _ = store.receive(*id, loaded(dir, n));
+        }
+        let prev = store.send(ViewIntent::RequestPage { direction: Prev });
+        let next = store.send(ViewIntent::RequestPage { direction: Next });
+        let [Effect::Run { id: p, .. }] = prev.step.effects.as_slice() else {
+            panic!()
+        };
+        let [Effect::Run { id: n, .. }] = next.step.effects.as_slice() else {
+            panic!()
+        };
+        let (first, late, expected, retry, cursor) = if next_first {
+            (
+                store.receive(*n, loaded(Next, 5)),
+                store.receive(*p, loaded(Prev, 1)),
+                ["p3", "p4", "p5"],
+                Prev,
+                "before-3",
+            )
+        } else {
+            (
+                store.receive(*p, loaded(Prev, 1)),
+                store.receive(*n, loaded(Next, 5)),
+                ["p1", "p2", "p3"],
+                Next,
+                "after-3",
+            )
+        };
+        assert_eq!(
+            first
+                .view
+                .rows
+                .iter()
+                .map(|r| r.row_id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(late.view, first.view);
+        assert!(late.step.facts.is_empty());
+        let req = store.send(ViewIntent::RequestPage { direction: retry });
+        assert!(matches!(req.step.effects.as_slice(), [Effect::Run {
+            work: ViewWork::QueryPage { cursor: Some(c), .. }, ..
+        }] if c == cursor));
+    }
+}
+
+#[test]
 fn view_session_prev_recovers_deleted_edge_and_bounds_repeated_version_changes() {
     use PageRequestDirection::{Initial, Next, Prev, Relocate};
     let mut store = Store::new(ViewSession::new(
