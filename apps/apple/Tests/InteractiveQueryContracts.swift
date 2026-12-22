@@ -277,11 +277,15 @@ private final class QueryClock: NSObject {
         next?.resume()
     }
 
+    private func scheduleTimeout(_ timeout: Double) {
+        let timer = Timer(timeInterval: timeout, target: self, selector: #selector(tick(_:)), userInfo: nil, repeats: false)
+        RunLoop.main.add(timer, forMode: .common)
+        watchdog = timer
+    }
+
     func until(_ label: String, timeout: Double = 10, _ ready: () -> Bool) async throws {
         let deadline = CACurrentMediaTime() + timeout
-        watchdog = Timer.scheduledTimer(
-            timeInterval: timeout, target: self, selector: #selector(tick(_:)), userInfo: nil, repeats: false
-        )
+        scheduleTimeout(timeout)
         defer { watchdog?.invalidate() }
         while CACurrentMediaTime() < deadline {
             try Task.checkCancellation()
