@@ -367,6 +367,7 @@ final class ViewPaneViewController: UIViewController {
     private var sessionOpenTask: Task<Void, Never>?
     private var lastReportedWidth: Double = 0
     private var searchDebounceTask: Task<Void, Never>?
+    private var resigningForSearchExit = false
     private var inspectorVisibilityOverride: Bool?
     private var lastPaginationGeneration: UInt64 = 0
     private var lastNextPageRequestKey: String?
@@ -722,7 +723,10 @@ final class ViewPaneViewController: UIViewController {
 
     func exitSearch() {
         searchDebounceTask?.cancel()
+        // ExitSearch already collapses the input. Avoid a second snapshot and reload on blur.
+        resigningForSearchExit = true
         toolbarView.searchField.resignFirstResponder()
+        resigningForSearchExit = false
         dispatchViewIntent(.exitSearch)
     }
 
@@ -2428,15 +2432,14 @@ extension ViewPaneViewController: UITextFieldDelegate {
         searchDebounceTask?.cancel()
         let text = textField.text ?? ""
         dispatchedSearchTexts.append(text)
-        Task { @MainActor in
-            _ = await host.dispatchView(sessionId: sessionId, .updateSearchText(text: text))
-            _ = await host.dispatchView(sessionId: sessionId, .submitSearch)
-        }
+        // Rust queries on every update (including an explicit retry) and clears on blank input.
+        dispatchViewIntent(.updateSearchText(text: text))
         return true
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
-        // 3A-P1-11: Blur ALWAYS collapses the search input WITHOUT clearing active query text!
+        // Ordinary blur preserves the query. An explicit exit owns its own collapse.
+        guard !resigningForSearchExit, currentSnapshot?.search.inputExpanded == true else { return }
         dispatchViewIntent(.collapseSearchInput)
     }
 }

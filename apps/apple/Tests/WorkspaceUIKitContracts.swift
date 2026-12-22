@@ -3670,6 +3670,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         vp.inlineSearchTextField.setMarkedText("nihon", selectedRange: NSRange(location: 5, length: 0))
         if vp.inlineSearchTextField.markedTextRange != nil {
             vp.handleSearchTextEdited(immediateDebounceForTesting: true)
+            XCTAssertFalse(vp.textFieldShouldReturn(vp.inlineSearchTextField))
             XCTAssertTrue(vp.dispatchedSearchTexts.isEmpty, "IME marked composition text must NEVER dispatch search")
         }
 
@@ -3679,6 +3680,34 @@ final class WorkspaceUIKitContracts: XCTestCase {
         vp.handleSearchTextEdited(immediateDebounceForTesting: true)
         try await eventually { vp.currentSnapshot?.search.queryText == "landscape" }
         XCTAssertEqual(vp.dispatchedSearchTexts, ["landscape"])
+
+        // Return replaces a pending edit, including for a retry and for blank input.
+        let field = vp.inlineSearchTextField
+        let initialCount = viewDriver.receivedIntents.count
+        for (index, text) in ["山湖", "山湖", "", "  ", "landscape"].enumerated() {
+            let revision = try XCTUnwrap(vp.currentSnapshot?.revision)
+            field.text = text
+            field.sendActions(for: .editingChanged)
+            XCTAssertTrue(vp.textFieldShouldReturn(field))
+            try await eventually {
+                guard let page = vp.currentSnapshot else { return false }
+                return page.revision > revision && page.search.queryText == text
+                    && viewDriver.receivedIntents.dropFirst(initialCount).filter { $0 == "update_search_text" }.count == index + 1
+            }
+        }
+        try await Task.sleep(nanoseconds: ViewPaneViewController.searchDebounceNanoseconds * 2)
+        let dispatched = viewDriver.receivedIntents.dropFirst(initialCount).filter {
+            $0 == "update_search_text" || $0 == "submit_search"
+        }
+        XCTAssertEqual(dispatched, Array(repeating: "update_search_text", count: 5))
+
+        // Ordinary blur collapses the input without clearing the query.
+        XCTAssertTrue(field.resignFirstResponder())
+        try await eventually { vp.currentSnapshot?.search.inputExpanded == false }
+        XCTAssertEqual(vp.currentSnapshot?.search.queryText, "landscape")
+        XCTAssertTrue(viewDriver.receivedIntents.dropFirst(initialCount).contains("collapse_search_input"))
+        vp.focusSearchBar()
+        try await eventually { vp.currentSnapshot?.search.inputExpanded == true && field.isFirstResponder }
 
         // Distinguish IndexPreparing banner vs genuine Empty zero hits!
         try viewDriver.pushCustomSnapshot { old in
@@ -3698,10 +3727,12 @@ final class WorkspaceUIKitContracts: XCTestCase {
         try await eventually { vp.visiblePhaseBannerText?.contains("No results") == true }
 
         // Esc exits search and restores exact pre-search selection & anchor!
+        let beforeExit = viewDriver.receivedIntents.count
         root.handleKeyEscape()
         try await eventually { vp.currentSnapshot?.search.isActive == false && vp.currentSnapshot?.selection == "r-2" }
         XCTAssertEqual(vp.currentSnapshot?.anchor?.rowId, "r-2")
         XCTAssertTrue(vp.inlineSearchTextField.isHidden)
+        XCTAssertFalse(viewDriver.receivedIntents.dropFirst(beforeExit).contains("collapse_search_input"))
     }
 
     // MARK: A06 + A07 + F02: Rating 1..5, Clear 0, Historical 0 vs Unrated, Lossless Undo, Multi-Work Disambiguation & Orphan Blocking

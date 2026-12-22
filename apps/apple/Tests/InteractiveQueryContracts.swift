@@ -94,7 +94,32 @@ final class InteractiveQueryContracts: XCTestCase {
                 return snapshot
             }
 
-            try await clock.until("\(tab) fixture page", timeout: 30) {
+            // No titles, IDs, query strings or raw errors in timeout reports.
+            func fixtureDiagnostic() -> String {
+                let latest = host.viewSnapshot(for: pane.sessionId)
+                let context = "active=\(host.workspaceSnapshot?.activeTabId == tab) "
+                    + "focused=\(host.workspaceSnapshot?.focusedPaneId == pane.paneId) "
+                    + "mounted=\(root.paneTreeController.viewPaneController(for: pane.paneId) === pane) "
+                    + "hostSnapshot=\(latest != nil)"
+                guard let page = pane.currentSnapshot else { return context + " snapshot=false" }
+                let phase: String
+                if case let .error(error) = page.phase { phase = error.code.rawValue }
+                else { phase = String(describing: page.phase) }
+                let matches = page.rows.filter { self.matchesFixture($0, page, file) }.count
+                let visible = page.layout == .column
+                    ? pane.columnTableView(at: 0)?.visibleCells.count ?? 0
+                    : pane.compactListCollectionView.visibleCells.count
+                return context + " session=\(page.sessionId == pane.sessionId) generation=\(page.generation) "
+                    + "latest=\(latest?.generation == page.generation && latest?.revision == page.revision) "
+                    + "phase=\(phase) refreshError=\(page.lastRefreshError != nil) previous=\(page.hasPrevious) "
+                    + "layout=\(page.layout.rawValue) source=\(page.sourceKind.rawValue) "
+                    + "search=\(page.search.isActive) emptyQuery=\(page.search.queryText.isEmpty) "
+                    + "readiness=\(page.search.readiness.rawValue) epochMatch=\(page.readVersion?.epoch == epoch) "
+                    + "pinnedMatch=\(pinned == nil || pinned == page.readVersion) rows=\(page.rows.count) "
+                    + "matchingRows=\(matches) visibleCells=\(visible) clickable=\(self.clickable(pane, page, file))"
+            }
+
+            try await clock.until("\(tab) fixture page", timeout: 30, diagnostic: fixtureDiagnostic()) {
                 guard let page = current(search: false), self.clickable(pane, page, file) else { return false }
                 if tab == "recent_imports" {
                     guard page.rows.contains(where: {
@@ -121,9 +146,9 @@ final class InteractiveQueryContracts: XCTestCase {
                 let start = CACurrentMediaTime()
                 guard field.delegate === pane, field.delegate?.textFieldShouldReturn?(field) == true
                 else { throw Failure("Search submission rejected") }
-                // Return dispatches UpdateSearchText AND SubmitSearch. The first reply can also be ready.
+                // A single committed update starts one Rust query, even for an explicit retry.
                 try await clock.until("\(tab) submitted search") {
-                    guard let page = current(search: true), page.generation == before.generation + 2,
+                    guard let page = current(search: true), page.generation == before.generation + 1,
                           page.revision > before.revision, page.viewId == baseline.viewId
                     else { return false }
                     return self.clickable(pane, page, file)
@@ -169,19 +194,19 @@ final class InteractiveQueryContracts: XCTestCase {
     }
 
     // Require a fixture row distinct from the opposite state, even if UIKit reused a cell.
-    private func clickable(_ pane: ViewPaneViewController, _ page: ViewSnapshot, _ file: String) -> Bool {
-        func matches(_ row: ViewRow) -> Bool {
-            if page.search.isActive {
-                return row.rowId.hasPrefix("search:Work:") && row.title == "Mountain Lake"
-                    && row.mediaRef?.fileId == file && row.currentRating100 == 32
-            }
-            guard row.title.contains("山湖 Lake "), let media = row.mediaRef, media.fileId != file else { return false }
-            if page.layout == .column {
-                return row.binding?.isDirectory == false && row.binding?.fileId == media.fileId
-            }
-            return row.workId != nil && row.currentRating100 != nil
+    private func matchesFixture(_ row: ViewRow, _ page: ViewSnapshot, _ file: String) -> Bool {
+        if page.search.isActive {
+            return row.rowId.hasPrefix("search:Work:") && row.title == "Mountain Lake"
+                && row.mediaRef?.fileId == file && row.currentRating100 == 32
         }
+        guard row.title.contains("山湖 Lake "), let media = row.mediaRef, media.fileId != file else { return false }
+        if page.layout == .column {
+            return row.binding?.isDirectory == false && row.binding?.fileId == media.fileId
+        }
+        return row.workId != nil && row.currentRating100 != nil
+    }
 
+    private func clickable(_ pane: ViewPaneViewController, _ page: ViewSnapshot, _ file: String) -> Bool {
         if page.layout == .column {
             guard pane.renderedColumnCount == 1, let column = page.columnNavigator?.columns.first,
                   column.columnIndex == 0, !column.loading, column.rows == page.rows,
@@ -190,7 +215,7 @@ final class InteractiveQueryContracts: XCTestCase {
             else { return false }
             for path in table.indexPathsForVisibleRows ?? [] where column.rows.indices.contains(path.row) {
                 let row = column.rows[path.row]
-                guard matches(row), let cell = table.cellForRow(at: path),
+                guard matchesFixture(row, page, file), let cell = table.cellForRow(at: path),
                       (cell.contentConfiguration as? UIListContentConfiguration)?.text == row.title,
                       hit(cell)
                 else { continue }
@@ -205,7 +230,7 @@ final class InteractiveQueryContracts: XCTestCase {
             let section = pane.renderedSections[path.section]
             guard section.rows.indices.contains(path.item) else { continue }
             let row = section.rows[path.item]
-            guard matches(row), page.rows.contains(row), let cell = list.cellForItem(at: path),
+            guard matchesFixture(row, page, file), page.rows.contains(row), let cell = list.cellForItem(at: path),
                   cell.accessibilityIdentifier == "trove.view.list.row.\(row.rowId)",
                   let label = descendant(cell.contentView, where: {
                       ($0 as? UILabel)?.text?.trimmingCharacters(in: .whitespaces) == row.title
@@ -283,7 +308,9 @@ private final class QueryClock: NSObject {
         watchdog = timer
     }
 
-    func until(_ label: String, timeout: Double = 10, _ ready: () -> Bool) async throws {
+    func until(
+        _ label: String, timeout: Double = 10, diagnostic: @autoclosure () -> String = "", _ ready: () -> Bool
+    ) async throws {
         let deadline = CACurrentMediaTime() + timeout
         scheduleTimeout(timeout)
         defer { watchdog?.invalidate() }
@@ -292,7 +319,7 @@ private final class QueryClock: NSObject {
             await withCheckedContinuation { pending = $0 }
             if CACurrentMediaTime() < deadline, ready() { return }
         }
-        throw Failure("E03 timed out waiting for \(label)")
+        throw Failure("E03 timed out waiting for \(label) \(diagnostic())")
     }
 }
 #endif
