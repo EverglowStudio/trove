@@ -3443,7 +3443,7 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                 };
                 return match library
                     .view_store()
-                    .page_mount(mount.view_item_id.clone(), req)
+                    .page_directory_for_display(mount.view_item_id.clone(), req)
                     .await
                 {
                     Ok(page) => {
@@ -3952,7 +3952,7 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
             };
             match library
                 .view_store()
-                .page_mount(mount.view_item_id, req)
+                .page_directory_for_display(mount.view_item_id, req)
                 .await
             {
                 Ok(page) => ViewReply::ColumnPageLoaded {

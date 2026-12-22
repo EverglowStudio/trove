@@ -3,8 +3,8 @@
 use super::{
     CREATED_VIEW, DirectoryKey, ProviderViewSpec, VIEW_DEFINITION_PROPERTY, VIEW_ENABLED_PROPERTY,
     VIEW_TYPE, ViewLookup, ViewLookupRequest, ViewMountSpec, ViewPage, ViewPageRequest, ViewPlan,
-    ViewRecord, ViewRecordList, ViewSource, ViewSpec, ViewTarget, Views, codec, plan,
-    read::ViewReadState, schema::view_schema,
+    ViewRecord, ViewRecordList, ViewSource, ViewSpec, ViewTarget, Views, codec,
+    executor::PageNames, plan, read::ViewReadState, schema::view_schema,
 };
 use crate::library::{
     Item, ItemContentKind, ItemFilter, ItemMutation, ItemMutationResult, ItemQuery, ItemQueryScope,
@@ -487,11 +487,32 @@ impl<'a> ViewStore<'a> {
         item_id: String,
         request: ViewPageRequest,
     ) -> Result<ViewPage, ConnectError> {
+        self.page_mount_inner(item_id, request, PageNames::Mount)
+            .await
+    }
+
+    /// Browse by entry identity and directory key. Display titles may repeat
+    /// and must never be used as lookup components.
+    pub async fn page_directory_for_display(
+        &self,
+        item_id: String,
+        request: ViewPageRequest,
+    ) -> Result<ViewPage, ConnectError> {
+        self.page_mount_inner(item_id, request, PageNames::Display)
+            .await
+    }
+
+    async fn page_mount_inner(
+        &self,
+        item_id: String,
+        request: ViewPageRequest,
+        names: PageNames,
+    ) -> Result<ViewPage, ConnectError> {
         plan::page_limit(&request.after, request.limit)?;
         let (plan, effective_root) = Box::pin(self.open_mount_inner(item_id, None)).await?;
         plan.validate_descendant(&effective_root, &request.directory)?;
         let views = Views::from_saved(self.library, plan)?;
-        Box::pin(views.page(request)).await
+        Box::pin(views.page_inner(request, names)).await
     }
 
     /// Page one directory inside a view's mount plan using runtime provider manifests,

@@ -14,6 +14,11 @@ pub use materialize::{
     MaterializeStats, MaterializedDirectory,
 };
 
+pub(super) enum PageNames {
+    Mount,
+    Display,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
@@ -667,10 +672,14 @@ impl<'a, R: ViewRead> Views<'a, R> {
     }
 
     pub async fn page(&self, request: ViewPageRequest) -> Result<ViewPage, ConnectError> {
-        Box::pin(self.page_inner(request)).await
+        Box::pin(self.page_inner(request, PageNames::Mount)).await
     }
 
-    async fn page_inner(&self, request: ViewPageRequest) -> Result<ViewPage, ConnectError> {
+    pub(super) async fn page_inner(
+        &self,
+        request: ViewPageRequest,
+        names: PageNames,
+    ) -> Result<ViewPage, ConnectError> {
         plan::page_limit(&request.after, request.limit)?;
         let plan = Box::pin(self.open(&request.view)).await?;
         if request
@@ -709,7 +718,17 @@ impl<'a, R: ViewRead> Views<'a, R> {
             } | Operation::ClusterBuckets { .. }
         );
         let entries = if date_names::clean_nfc_enabled(&plan) {
-            if !fixed_unique_names && !executed.is_empty() {
+            // Identity-based browsers can show duplicate titles. Only a pure member
+            // directory is guaranteed to have no files or mixed branch names.
+            if matches!(names, PageNames::Display)
+                && matches!(&node.operation, Operation::Members {
+                    name, open: MemberOpen::Directory { .. }
+                } if matches!(name.tokens.as_slice(), [names::NameToken::Title]))
+            {
+                for item in &mut executed {
+                    item.normalize_literal();
+                }
+            } else if !fixed_unique_names && !executed.is_empty() {
                 Box::pin(self.date_page_resolve(
                     DirectoryRead {
                         plan: &plan,

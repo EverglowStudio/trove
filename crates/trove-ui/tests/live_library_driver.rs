@@ -1401,7 +1401,7 @@ async fn live_directory_view_session_opens_non_v1_subroot_and_drills_columns() {
     .expect("start Directory LiveViewSession");
     let mut updates = session.updates();
 
-    // Initial QueryPage MUST execute via `ViewStore::page_mount` on the subroot (NOT AppViewEngine)!
+    // The first directory page must respect the effective mount subroot.
     session
         .dispatch(ViewIntent::RequestPage {
             direction: PageRequestDirection::Initial,
@@ -7891,4 +7891,145 @@ async fn live_directory_column_rebuilds_both_page_boundaries_after_import() {
             assert_eq!(nav.inspector_file.unwrap().row_id, expected[3]);
         }
     }
+}
+
+#[tokio::test]
+async fn live_column_duplicate_titles_keep_distinct_keys_and_numbered_mount_names() {
+    use trove_core::library::views::{
+        MemberOpen, Node, Operation, ViewLookupRequest, ViewPageRequest,
+        names::{NameTemplate, NameToken},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "column-titles").await;
+    for file in ["one.jpg", "two.jpg"] {
+        seed_located_work_file(
+            &library,
+            "Cafe\u{301}",
+            "local",
+            DAY_TODAY_MS,
+            None,
+            (file, "image/jpeg"),
+            None,
+        )
+        .await;
+    }
+    let mut definition = presets::native();
+    definition.identity.id = "trove:test:column_titles".into();
+    definition.tree = Node {
+        id: "test:works".into(),
+        operation: Operation::Members {
+            name: NameTemplate {
+                tokens: vec![NameToken::Title],
+                separator: " ".into(),
+            },
+            open: MemberOpen::Directory {
+                next: Box::new(Node {
+                    id: "test:files".into(),
+                    operation: Operation::ExpandWork {
+                        policy: presets::representations(),
+                        name: NameTemplate {
+                            tokens: vec![NameToken::WorkLeaf],
+                            separator: " ".into(),
+                        },
+                    },
+                }),
+            },
+        },
+    };
+    let matching = presets::registry()
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    let spec = ViewSpec::for_mount("Work titles", definition, matching, vec![], false);
+    let views = library.view_store();
+    let id = views
+        .create(new_id(), None, spec.clone(), true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let mut store = rust_state::Store::new(ViewSession::new("titles", id.clone(), spec));
+    let (plan, root) = views
+        .open_mount_effective_root(id.clone(), None)
+        .await
+        .unwrap();
+    let mut after = String::new();
+    let mut names = Vec::new();
+    for (index, intent) in [
+        ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        },
+        ViewIntent::ColumnRequestPage { column_index: 0 },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let step = store.send(intent);
+        let [Effect::Run { id: task, work }] = step.step.effects.as_slice() else {
+            panic!()
+        };
+        let mut work = work.clone();
+        match &mut work {
+            ViewWork::QueryPage { limit, .. } | ViewWork::LoadColumnPage { limit, .. } => {
+                *limit = 1
+            }
+            _ => panic!(),
+        }
+        let view = store
+            .receive(*task, execute_view_work(&library, work).await)
+            .view;
+        assert_eq!(view.rows.len(), index + 1);
+        let row = &view.rows[index];
+        assert_eq!(row.title, "Café");
+        let binding = row.binding.as_ref().unwrap();
+        if index == 1 {
+            assert_ne!(view.rows[0].row_id, row.row_id);
+            assert_ne!(
+                view.rows[0].binding.as_ref().unwrap().directory_key,
+                binding.directory_key
+            );
+            let selected = store.send(ViewIntent::ColumnSelectEntry {
+                column_index: 0,
+                row_id: row.row_id.clone(),
+            });
+            let columns = selected.view.column_navigator.unwrap().columns;
+            assert_eq!(columns[0].selection.as_ref(), Some(&row.row_id));
+            assert_eq!(columns[0].anchor.as_ref().unwrap().row_id, row.row_id);
+            assert_eq!(columns[1].directory_key, binding.directory_key);
+        }
+
+        let page = views
+            .page_mount(
+                id.clone(),
+                ViewPageRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: root.clone(),
+                    generation: Some(plan.generation.clone()),
+                    after,
+                    limit: 1,
+                },
+            )
+            .await
+            .unwrap();
+        after = page.through;
+        let entry = &page.entries[0];
+        assert_eq!(binding.entry_identity.as_ref(), Some(&entry.identity));
+        let cold = views
+            .lookup_mount(
+                id.clone(),
+                ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: root.clone(),
+                    generation: plan.generation.clone(),
+                    name: entry.name.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cold.entry.as_ref(), Some(entry));
+        names.push(entry.name.clone());
+    }
+    names.sort();
+    assert_eq!(names, ["Café", "Café (2)"]);
 }
