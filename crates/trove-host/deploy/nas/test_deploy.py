@@ -2256,6 +2256,113 @@ class RollingHostUpgrade(unittest.TestCase):
             self.assertFalse(self.book.exists())
         self.assertEqual(invoke("rolling-publisher", "--apply")["operation_state"], "registered")
 
+    def test_formal_receipt_registration_is_specific_to_the_applied_operation(self):
+        self._publisher()
+
+        def preview(key):
+            return self._target_main("rolling-publisher", "--operation-id", key, "--dry-run", request=self.request)
+
+        first = preview("lost")
+        self.assertEqual(first["operation_state"], "unregistered")
+        second = preview("bound")
+        self._target_main("rolling-publisher", "--operation-id", "bound", "--apply",
+                          request=dict(self.request, plan_sha256=second["plan_sha256"]))
+        marker = self.ns["marker"]
+        saved = marker.read_bytes(), self.book.read_bytes()
+        self.request["expires_at"] = "2030-01-01T00:20:00Z"
+        self.assertEqual(preview("lost"), dict(operation_id="lost", operation_state="publisher_bound", dry_run=True))
+        digest = second["plan_sha256"]
+        self.assertNotEqual(digest, first["plan_sha256"])
+        self.assertEqual(preview("bound"), dict(operation_id="bound", operation_state="registered",
+                                                dry_run=True, plan_sha256=digest))
+        self._advance(1300)
+        self.assertEqual(self._target_main("rolling-status", "--operation-id", "bound"),
+                         dict(operation_id="bound", operation_state="registered", plan_sha256=digest,
+                              consumed=True, reconciliation_required=False))
+        with self.assertRaisesRegex(self.refused, "unknown_operation"):
+            self._target_main("rolling-status", "--operation-id", "lost")
+        self.assertEqual((marker.read_bytes(), self.book.read_bytes()), saved)
+
+    def test_formal_receipt_unknown_before_registration(self):
+        self._publisher()
+        with self.assertRaisesRegex(self.refused, "unknown_operation"):
+            self._target_main("rolling-status", "--operation-id", "lost")
+        self.assertFalse(self.book.exists())
+
+    def test_formal_receipt_prune_preserves_staged_candidate_until_switch(self):
+        self.containers.pop("analyzer-1")
+        self.ns["session"]["imported_images"] = {}
+        self._formal()
+        self.write_release("expired", self.img_a)
+        candidate = self.root / "releases/r2"
+        env = candidate.with_suffix(".env")
+        before = candidate.stat().st_ino, env.read_bytes(), self.book.read_bytes()
+        result = self._target_main("prune", "--keep", "0", "--apply")
+        self.assertEqual(result["releases"], ["expired"])
+        self.assertEqual((candidate.stat().st_ino, env.read_bytes(), self.book.read_bytes()), before)
+        self.assertEqual(self._formal_call()["operation_state"], "verified")
+
+    def test_formal_receipt_prune_validates_image_only_intent_until_preview_expiry(self):
+        self.containers.pop("analyzer-1")
+        self.ns["session"]["imported_images"] = {self.img_b: dict(tags=[], digests=[])}
+        self._publisher()
+        self._register()
+        self._formal_prepare("one", "r2")
+        self.write_release("retired", self.img_b)
+        args = ("prune", "--keep", "0", "--dry-run")
+        self.assertEqual(self._target_main(*args)["images"], [])
+        self._advance(638)
+        self.assertEqual(self._target_main(*args)["images"], [self.img_b])
+        ledger = json.loads(self.book.read_bytes())
+        ledger["operations"]["one"]["plan"]["release"] = "changed"
+        self.book.write_text(json.dumps(ledger))
+        with self.assertRaisesRegex(self.refused, "invalid_handoff_history"):
+            self._target_main("prune", "--keep", "0", "--apply")
+        self.assertTrue((self.root / "releases/retired.env").exists())
+
+    def test_formal_receipt_prune_preserves_lost_stage(self):
+        self.containers.pop("analyzer-1")
+        self.ns["session"]["imported_images"] = {}
+        self._publisher()
+        self._register()
+        self._formal_prepare("one", "r2")
+        handoff = self.ns["HostHandoff"]
+        record = handoff.record
+
+        def interrupt(owner, state, **details):
+            if state == "staged":
+                raise SystemExit(90)
+            record(owner, state, **details)
+
+        with patch.object(handoff, "record", interrupt), self.assertRaises(SystemExit):
+            self._formal_call("rolling-prepare")
+        self._advance(638)
+        self.assertEqual(self._target_main("prune", "--keep", "0", "--apply")["releases"], [])
+        self.assertTrue((self.root / "releases/r2.env").exists())
+
+    def test_formal_receipt_prune_releases_proven_refusal(self):
+        self.containers.pop("analyzer-1")
+        self.ns["session"]["imported_images"] = {}
+        self._formal()
+        self.faults = {"warmup_exit": True}
+        with self.assertRaisesRegex(self.refused, "candidate_warmup_failed"):
+            self._formal_call()
+        self.assertEqual(self._formal_call("rolling-status")["operation_state"], "rejected")
+        self.assertEqual(self._target_main("prune", "--keep", "0", "--apply")["releases"], ["r2"])
+        self.assertFalse((self.root / "releases/r2.env").exists())
+
+    def test_formal_receipt_script_update_rejects_unknown_pending_marker(self):
+        self._publisher()
+        update = self._script_update()
+        marker = self.ns["marker"]
+        marker.write_text(json.dumps(dict(json.loads(marker.read_bytes()), pending_future={"inflight": True})))
+        before = marker.read_bytes()
+        for mode in ("--dry-run", "--apply"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(self.refused, "unknown_pending_operation"):
+                self._target_main(*update, mode)
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual(self.ns["sha256_file"](self.root / "deploy"), update[2])
+
     def test_formal_concurrent_plans_cannot_stage_over_another_writer_operation(self):
         self._publisher()
         self._register()

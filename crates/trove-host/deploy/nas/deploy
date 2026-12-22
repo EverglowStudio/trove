@@ -2390,6 +2390,13 @@ def prune(keep, apply):
         protected.add(cold["release"])
     for item in protected:
         read_env(env_path(item))
+    # Staging and switching are separate locked requests. A lost stage reply
+    # can leave a published release, or just its image, without an active slot.
+    pending_images = set()
+    if session and session.get("rolling") is True and session.get("ephemeral") is False:
+        for plan in PublisherRegistry().pending_plans():
+            protected.update((plan["current"], plan["release"]))
+            pending_images.add(plan["candidate"]["nas_image"])
     expired = [p for p in entries[keep:] if p.stem not in protected]
     containers, _ = resources()
     mounted = {Path(m["Source"]).resolve() for c in containers for m in c.get("Mounts", []) if m.get("Type") == "bind"}
@@ -2415,7 +2422,7 @@ def prune(keep, apply):
             directories.append(directory)
     if session:
         candidates &= {k for k, v in session["imported_images"].items() if not v.get("removed")}
-    images = removable(candidates, refs, managed=True)
+    images = removable(candidates, refs | pending_images, managed=True)
     if apply:
         # Keep an image candidate discoverable if a stopped container or another release still needs it.
         record["retired_images"] = sorted(candidates)
@@ -5986,16 +5993,26 @@ class PublisherRegistry:
               and isinstance(self.ledger["operations"], dict), "invalid_handoff_registry")
         self.operations = self.ledger["operations"]
 
-    def check_script_update(self):
+    def history(self):
+        for key, row in self.operations.items():
+            plan = row["plan"]
+            check(key == plan["operation_id"] and row["plan_sha256"] == operation_digest(plan)
+                  and plan["target"] == self.target and plan["writer_generation"] == self.policy["writer_generation"]
+                  and plan["writer_id"] == self.policy["writer_id"]
+                  and plan["authority_sha256"] == self.ledger["publisher_sha256"], "invalid_handoff_history")
+            yield key, row
+
+    def pending_plans(self):
         if self.policy is None:
             return
         now = datetime.datetime.now(datetime.timezone.utc)
-        for row in self.operations.values():
-            # An unused preview binds the installed script until it expires.
+        for _, row in self.history():
             # Once staging starts, expiry never resolves an ambiguous outcome.
-            check(row["state"] in ("verified", "rejected") or (
-                row["state"] == "prepared" and handoff_utc(row["plan"]["expires_at"]) <= now
-            ), "handoff_reconciliation_required")
+            if row["state"] in ("verified", "rejected"):
+                continue
+            if row["state"] == "prepared" and handoff_utc(row["plan"]["expires_at"]) <= now:
+                continue
+            yield row["plan"]
 
 
 class HostHandoff(PublisherRegistry):
@@ -6031,7 +6048,11 @@ class HostHandoff(PublisherRegistry):
         check_window(plan)
         if self.policy is not None:
             check(a.dry_run, "operation_already_exists")
-            facts.update(operation_id=a.operation_id, operation_state="registered", dry_run=True)
+            facts.update(operation_id=a.operation_id, dry_run=True)
+            if a.operation_id == self.policy["operation_id"]:
+                facts.update(operation_state="registered", plan_sha256=self.ledger["publisher_sha256"])
+            else:
+                facts.update(operation_state="publisher_bound")
             return
         digest = operation_digest(plan)
         if a.dry_run:
@@ -6151,7 +6172,11 @@ class HostHandoff(PublisherRegistry):
     def operate(self, action):
         a = self.args
         if action == "rolling-status":
-            check(self.policy, "publisher_not_registered")
+            check(self.policy, "unknown_operation")
+            if a.operation_id == self.policy["operation_id"]:
+                facts.update(operation_id=a.operation_id, operation_state="registered",
+                             plan_sha256=self.ledger["publisher_sha256"], consumed=True, reconciliation_required=False)
+                return
             return self.status()
         # Leave the subsequent Docker image on the inherited file description.
         raw = SOURCE.raw.readline(16385)
@@ -6166,12 +6191,7 @@ class HostHandoff(PublisherRegistry):
             return self.register(data, writer_id)
         check(self.policy, "publisher_not_registered")
         check(a.operation_id != self.policy["operation_id"], "operation_already_exists")
-        for key, row in self.operations.items():
-            old = row["plan"]
-            check(key == old["operation_id"] and row["plan_sha256"] == operation_digest(old)
-                  and old["target"] == self.target and old["writer_generation"] == self.policy["writer_generation"]
-                  and old["writer_id"] == writer_id
-                  and old["authority_sha256"] == operation_digest(self.policy), "invalid_handoff_history")
+        for key, row in self.history():
             if key != a.operation_id:
                 check(row["state"] in self.NONBLOCKING, "handoff_reconciliation_required")
         preparing = action == "rolling-prepare"
@@ -6370,8 +6390,11 @@ def locked(action, args):
             return
         if action in ("install-deploy", "upgrade-layout", "enable-rolling"):
             # Check before any script replacement or pending image recovery.
+            check(not any(value for key, value in reg.items() if key.startswith("pending_")
+                          and key not in ("pending_layout_upgrade", "pending_rolling_enable")),
+                  "unknown_pending_operation")
             if reg.get("rolling") is True and session.get("ephemeral") is False:
-                PublisherRegistry().check_script_update()
+                check(not any(PublisherRegistry().pending_plans()), "handoff_reconciliation_required")
             releases = rollout_releases()
         is_read_only = plugins_only or action in ("state", "upgrade-layout", "enable-rolling", "profile-material") or (
             action in ("prune", "install-deploy", "history-input") and not args.apply)
