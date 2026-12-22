@@ -129,6 +129,12 @@ final class PaneTreeContainerViewController: UIViewController {
         paneControllers[paneId] as? ViewPaneViewController
     }
 
+    func canReceiveKeyboardInput(_ paneId: String) -> Bool {
+        stackedControl.isEnabled && currentWorkspace?.activeFixedEntry == nil
+            && currentWorkspace?.activeTab?.root.findPane(paneId) != nil
+            && paneWrappers[paneId]?.isHidden == false
+    }
+
     func frameForPane(_ paneId: String) -> CGRect? {
         paneWrappers[paneId]?.frame
     }
@@ -337,6 +343,7 @@ final class PaneTreeContainerViewController: UIViewController {
             wrapper.onFocusRequested = { [weak self] tabId, paneId in
                 guard let self else { return }
                 Task { @MainActor in
+                    guard self.currentWorkspace?.activeTabId == tabId, self.canReceiveKeyboardInput(paneId) else { return }
                     _ = await self.host.dispatchWorkspace(.focusPane(tabId: tabId, paneId: paneId))
                 }
             }
@@ -543,12 +550,16 @@ final class PaneTreeContainerViewController: UIViewController {
     }
 
     @objc private func handleStackedSegmentChanged() {
-        guard let subtree = activeStackedSubtree,
+        guard stackedControl.isEnabled, let subtree = activeStackedSubtree,
               let tabId = currentWorkspace?.activeTabId,
               subtree.paneIds.indices.contains(stackedControl.selectedSegmentIndex)
         else { return }
         let selectedPaneId = subtree.paneIds[stackedControl.selectedSegmentIndex]
+        // Neither pane can accept shortcuts until Rust commits visibility and focus together.
+        stackedControl.isEnabled = false
         Task { @MainActor in
+            defer { stackedControl.isEnabled = true }
+            guard currentWorkspace?.activeTabId == tabId, activeStackedSubtree == subtree else { return }
             _ = await host.dispatchWorkspace(.selectStackedPane(
                 tabId: tabId,
                 splitId: subtree.splitId,

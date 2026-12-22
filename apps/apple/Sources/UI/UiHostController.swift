@@ -613,6 +613,24 @@ extension MediaStageDrainParticipant {
     }
 }
 
+private extension ViewSnapshot {
+    var selectedInspectorTarget: InspectorTarget? {
+        // ExitSearch restores the row ID before replacing the search result page.
+        guard phase == .ready, let selection else { return nil }
+        let leaf = layout == .column && !search.isActive ? columnNavigator?.inspectorFile : nil
+        guard let row = leaf?.rowId == selection ? leaf : rows.first(where: { $0.rowId == selection }) else {
+            return nil
+        }
+        return InspectorTarget(
+            rowId: row.rowId, itemId: row.itemId, workId: row.workId,
+            artifactId: row.binding?.artifactId, bindingId: row.binding?.bindingId,
+            fileId: row.binding?.fileId ?? row.mediaRef?.fileId,
+            expectedHash: row.binding?.expectedHash ?? row.mediaRef?.expectedHash,
+            expectedSize: row.binding?.expectedSize ?? row.mediaRef?.expectedSize
+        )
+    }
+}
+
 /// Monotonic `(generation, revision)` watermark rejecting out-of-order or stale snapshot envelopes.
 struct EnvelopeWatermark: Sendable, Equatable {
     private(set) var generation: UInt64 = 0
@@ -797,6 +815,7 @@ final class UiHostController {
     // Per-pane / per-session driver registries.
     private var viewDrivers: [String: any UiViewDriver] = [:]
     private var viewSnapshots: [String: ViewSnapshot] = [:]
+    private var pendingSearchExits: Set<String> = []
     private var viewWatermarks: [String: EnvelopeWatermark] = [:]
     private var viewTasks: [String: [Task<Void, Never>]] = [:]
     /// Coalesces concurrent `ensureViewSession(sessionId:)` calls so split-pane clone & ViewPane load share ONE open (P1-8).
@@ -2194,11 +2213,33 @@ final class UiHostController {
         return inspectorSnapshots[paneId]
     }
 
+    func beginSearchExit(sessionId: String) {
+        pendingSearchExits.insert(sessionId)
+    }
+
+    func keyboardRatingInspector(paneId: String) -> InspectorSnapshot? {
+        guard let workspace = workspaceSnapshot, workspace.activeFixedEntry == nil,
+              workspace.focusedPaneId == paneId,
+              let sessionId = workspace.activeTab?.root.findPane(paneId)?.viewState?.sessionId,
+              !pendingSearchExits.contains(sessionId),
+              let selected = viewSnapshots[sessionId]?.selectedInspectorTarget,
+              let inspector = inspectorSnapshots[paneId], inspector.canRate,
+              let target = inspector.target, let workId = inspector.resolvedWorkId,
+              target.rowId == selected.rowId, target.itemId == selected.itemId,
+              target.fileId == selected.fileId, target.expectedHash == selected.expectedHash,
+              target.expectedSize == selected.expectedSize,
+              selected.bindingId == nil || selected.bindingId == target.bindingId,
+              selected.workId == nil || selected.workId == workId,
+              target.workId == nil || target.workId == workId else { return nil }
+        return inspector
+    }
+
     /// Single Rust-owned rating write path for BOTH Inspector UI controls AND player-focused `1`-`5`/`0` keys (3A-P0-7 & 3A-P1-9).
     func requestInspectorRating(
         paneId: String,
         stars: UInt8?,
-        activeFilterMayExclude: Bool = false
+        activeFilterMayExclude: Bool = false,
+        keyboardTarget: InspectorSnapshot? = nil
     ) async {
         guard !isClosed, !isAuthorizationRevoked else { return }
         guard let snap = inspectorSnapshots[paneId], snap.canRate else { return }
@@ -2206,6 +2247,13 @@ final class UiHostController {
         var paramsObj: [String: JSONValue] = [
             "active_filter_may_exclude": .bool(activeFilterMayExclude),
         ]
+        if let keyboardTarget {
+            guard keyboardTarget == keyboardRatingInspector(paneId: paneId),
+                  let workId = keyboardTarget.resolvedWorkId, let rowId = keyboardTarget.target?.rowId else { return }
+            // Rust echoes params on the prepared fact, even if a different selection won the race.
+            paramsObj["keyboard_work_id"] = .string(workId)
+            paramsObj["keyboard_row_id"] = .string(rowId)
+        }
         if let stars {
             paramsObj["stars"] = .uint(UInt64(stars))
         }
@@ -2288,7 +2336,15 @@ final class UiHostController {
         guard let decoded = try? UiJson.decode(ViewSnapshot.self, from: envelope.json) else {
             return
         }
-        viewSnapshots[sessionId] = decoded
+        let previous = viewSnapshots.updateValue(decoded, forKey: sessionId)
+        if pendingSearchExits.contains(sessionId), !decoded.search.isActive, !decoded.search.inputExpanded {
+            if decoded.phase != .loading {
+                pendingSearchExits.remove(sessionId)
+                restoreInspectorSelection(from: decoded)
+            } else if previous?.search.isActive == true || previous?.search.inputExpanded == true {
+                restoreInspectorSelection(from: decoded)
+            }
+        }
         // A query can receive a typed library closure before the connection stream does.
         // Relay it to Rust. Only the returned connection snapshot drives the badges.
         if case let .error(error) = decoded.phase, error.code == .closed, onReconnectLocalService != nil {
@@ -2302,6 +2358,43 @@ final class UiHostController {
         }
         for observer in viewObservers[sessionId, default: [:]].values {
             observer(decoded)
+        }
+    }
+
+    private func restoreInspectorSelection(from snapshot: ViewSnapshot) {
+        guard let tabs = workspaceSnapshot?.tabs.values else { return }
+        let sessionId = snapshot.sessionId
+        let generation = snapshot.generation
+        let selection = snapshot.selection
+        let target = snapshot.selectedInspectorTarget
+        for tab in tabs {
+            guard let pane = tab.root.collectPanes().first(where: { $0.viewState?.sessionId == sessionId }) else { continue }
+            let paneId = pane.paneId
+            let tabId = tab.tabId
+            Task { @MainActor [weak self] in
+                guard let self, !self.isClosed, !self.isAuthorizationRevoked,
+                      self.workspaceSnapshot?.tabs[tabId]?.root.findPane(paneId)?.viewState?.sessionId == sessionId,
+                      let current = self.viewSnapshots[sessionId], current.generation == generation,
+                      !current.search.isActive, current.selection == selection,
+                      current.selectedInspectorTarget == target else { return }
+                guard let target else {
+                    await dispatchInspector(paneId: paneId, .clear)
+                    return
+                }
+                if inspectorSnapshots[paneId]?.target != target {
+                    await dispatchInspector(paneId: paneId, .select(target: target))
+                }
+                guard !isClosed, !isAuthorizationRevoked,
+                      let latest = viewSnapshots[sessionId], latest.generation == generation,
+                      !latest.search.isActive, latest.selectedInspectorTarget == target else { return }
+                await dispatchWorkspace(.singleClickRow(
+                    tabId: tabId, paneId: paneId,
+                    selection: PaneInspectorSelection(
+                        rowId: target.rowId, itemId: target.itemId, workId: target.workId, fileId: target.fileId
+                    )
+                ))
+            }
+            return
         }
     }
 
@@ -2340,6 +2433,15 @@ final class UiHostController {
     @discardableResult
     func dispatchWorkspace(_ intent: WorkspaceIntent) async -> WorkspaceSnapshot? {
         guard !isClosed else { return workspaceSnapshot }
+        switch intent {
+        case let .singleClickRow(tabId, paneId, selection):
+            guard let sessionId = workspaceSnapshot?.tabs[tabId]?.root.findPane(paneId)?.viewState?.sessionId,
+                  viewSnapshots[sessionId]?.selection == selection.rowId else { return workspaceSnapshot }
+        case let .updateViewContext(tabId, paneId, context):
+            guard let sessionId = workspaceSnapshot?.tabs[tabId]?.root.findPane(paneId)?.viewState?.sessionId,
+                  let view = viewSnapshots[sessionId], view.selection == context.selection else { return workspaceSnapshot }
+        default: break
+        }
         do {
             let json = try UiJson.encode(intent)
             let envelope = try await workspaceDriver.dispatchJson(intentJson: json)
@@ -2364,6 +2466,17 @@ final class UiHostController {
 
     @discardableResult
     func dispatchView(sessionId: String, _ intent: ViewIntent) async -> ViewSnapshot? {
+        switch intent {
+        case .exitSearch: beginSearchExit(sessionId: sessionId)
+        case .enterSearch, .updateSearchText, .close: pendingSearchExits.remove(sessionId)
+        default: break
+        }
+        defer {
+            if case .exitSearch = intent,
+               viewSnapshots[sessionId]?.phase != .loading || viewSnapshots[sessionId]?.search.isActive == true {
+                pendingSearchExits.remove(sessionId)
+            }
+        }
         if isClosed || isAuthorizationRevoked {
             if case .close = intent {} else { return viewSnapshots[sessionId] }
         }
@@ -2897,6 +3010,12 @@ final class UiHostController {
     func dispatchInspector(paneId: String, _ intent: InspectorIntent) async -> InspectorSnapshot? {
         if isClosed || isAuthorizationRevoked {
             if case .clear = intent {} else if case .close = intent {} else { return inspectorSnapshots[paneId] }
+        }
+        if case let .select(target) = intent {
+            guard let tabId = currentTabId(forPaneId: paneId),
+                  let pane = workspaceSnapshot?.tabs[tabId]?.root.findPane(paneId) else { return nil }
+            if let sessionId = pane.viewState?.sessionId,
+               viewSnapshots[sessionId]?.selection != target.rowId { return inspectorSnapshots[paneId] }
         }
         let driver: any UiInspectorDriver
         if let existing = inspectorDrivers[paneId] {
@@ -4401,6 +4520,13 @@ final class UiHostController {
         guard let event = try? UiJson.decode(InspectorFactEvent.self, from: fact.json) else { return }
         switch event {
         case let .writePrepared(frozen):
+            if case let .object(params) = frozen.params, let work = params["keyboard_work_id"] {
+                guard work == .string(frozen.targetId),
+                      let inspector = keyboardRatingInspector(paneId: paneId),
+                      inspector.resolvedWorkId == frozen.targetId,
+                      let rowId = inspector.target?.rowId,
+                      params["keyboard_row_id"] == .string(rowId) else { return }
+            }
             // 3A-P0-7 & 3A-P1-9: Execute ONLY the Rust-frozen target & expectedVersion!
             let ratingInput: WorkRatingInput?
             if frozen.actionKey == "work.clearRating" || frozen.actionKey == "work.clear_rating" {
@@ -4706,6 +4832,7 @@ final class UiHostController {
         }
 
         for sessionId in viewSessionIds {
+            pendingSearchExits.remove(sessionId)
             inFlightViewOpens.removeValue(forKey: sessionId)?.cancel()
             if let driver = viewDrivers.removeValue(forKey: sessionId) {
                 _ = try? await driver.close()

@@ -7116,3 +7116,120 @@ final class WorkspaceUIKitContracts: XCTestCase {
         }
     }
 }
+
+extension WorkspaceUIKitContracts {
+    private func keyboardInspector(_ number: Int, generation: UInt64) -> InspectorSnapshot {
+        let work = "work-\(number)"
+        return InspectorSnapshot(
+            generation: generation, phase: .ready,
+            target: InspectorTarget(
+                rowId: "row-hit-\(number)", itemId: nil, workId: work, artifactId: nil,
+                bindingId: nil, fileId: nil, expectedHash: nil, expectedSize: nil
+            ),
+            detail: InspectorDetail(
+                title: work, rating100: nil,
+                disambiguation: .singleWork(workId: work, workTitle: work, rating100: nil)
+            ),
+            canPreview: true, canRate: true, resolvedWorkId: work
+        )
+    }
+
+    func testEscapeBlocksSearchRatingUntilRestoredInspectorIsReady() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = "pane-view-1"
+        let session = "sess-view-1"
+        try host.ensureInspectorSession(paneId: pane)
+        let driver = try XCTUnwrap(app.inspectorDrivers.withLock { $0.first })
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 1200, height: 640))
+        try await eventually { host.viewSnapshot(for: session)?.phase == .ready }
+        await host.dispatchView(sessionId: session, .select(rowId: "row-hit-1"))
+        try driver.setSnapshot(keyboardInspector(1, generation: 1))
+        try await eventually { host.keyboardRatingInspector(paneId: pane)?.resolvedWorkId == "work-1" }
+        await host.dispatchView(sessionId: session, .enterSearch)
+        await host.dispatchView(sessionId: session, .updateSearchText(text: "Hit 2"))
+        await host.dispatchView(sessionId: session, .select(rowId: "row-hit-2"))
+        try driver.setSnapshot(keyboardInspector(2, generation: 2))
+        try await eventually { host.keyboardRatingInspector(paneId: pane)?.resolvedWorkId == "work-2" }
+
+        let before = try driver.snapshot().revision
+        root.handleKeyEscape()
+        root.handleKeyRate5()
+        try await eventually {
+            host.viewSnapshot(for: session)?.selection == "row-hit-1"
+                && ((try? driver.snapshot().revision) ?? 0) > before
+        }
+        // The contract inspector leaves the old detail in place until its stream delivers the new one.
+        XCTAssertNil(host.keyboardRatingInspector(paneId: pane))
+        let restoredRevision = try driver.snapshot().revision
+        let staleTarget = try XCTUnwrap(keyboardInspector(2, generation: 2).target)
+        await host.dispatchInspector(paneId: pane, .select(target: staleTarget))
+        XCTAssertEqual(try driver.snapshot().revision, restoredRevision)
+        root.handleKeyRate0()
+        try driver.setSnapshot(keyboardInspector(1, generation: 3))
+        try await eventually { host.keyboardRatingInspector(paneId: pane)?.resolvedWorkId == "work-1" }
+        try driver.setSnapshot(keyboardInspector(2, generation: 2))
+        root.handleKeyRate4()
+        try await eventually { app.actionCenter.currentRating(for: "work-1") == 80 }
+        XCTAssertEqual(app.actionCenter.committedReceipts.map(\.workId), ["work-1"])
+    }
+
+    func testStackedSwitcherRejectsHiddenFocusAndRoutesKeysToVisibleList() async throws {
+        func list(_ id: String, _ selection: String) -> PaneNode {
+            .leaf(Pane(paneId: id, kind: .view(ViewPaneState(
+                sessionId: "session-\(id)",
+                context: ViewPaneContext(viewId: "recent_imports", layout: .list, selection: selection)
+            ))))
+        }
+        let tab = WorkspaceTab(
+            tabId: "tab", title: "Lists", pinState: .normal, kind: .independent(viewId: "recent_imports"),
+            root: .split(id: "split", axis: .horizontal, ratio: 0.5,
+                         first: list("a", "row-hit-1"), second: list("b", "row-hit-2"))
+        )
+        let workspace = WorkspaceSnapshot(
+            workspaceId: "stack", activeTabId: "tab", activeFixedEntry: nil, focusedPaneId: "a",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab": tab], closed: false
+        )
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: workspace))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        for (index, id) in ["a", "b"].enumerated() {
+            try host.ensureInspectorSession(paneId: id)
+            let driver = try XCTUnwrap(app.inspectorDrivers.withLock { $0.last })
+            try driver.setSnapshot(keyboardInspector(index + 1, generation: 1))
+        }
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        let window = try mountInWindow(root, size: CGSize(width: 1200, height: 640))
+        let tree = root.paneTreeController
+        try await eventually {
+            host.keyboardRatingInspector(paneId: "a")?.resolvedWorkId == "work-1"
+                && host.viewSnapshot(for: "session-b")?.selection == "row-hit-2"
+        }
+        window.frame = CGRect(x: 0, y: 0, width: 510, height: 640)
+        root.view.frame = window.bounds
+        root.view.setNeedsLayout()
+        root.view.layoutIfNeeded()
+        let bar = try XCTUnwrap(findView(withAccessibilityId: "trove.pane-tree.stacked-bar", in: tree.view))
+        let control = try XCTUnwrap(bar.subviews.compactMap { $0 as? UISegmentedControl }.first)
+        XCTAssertTrue(tree.isStackedDegradationBarVisible)
+        control.selectedSegmentIndex = 1
+        control.sendActions(for: .valueChanged)
+        root.handleKeyDown()
+        root.handleKeyRate5()
+        try await eventually { tree.canReceiveKeyboardInput("b") }
+        XCTAssertFalse(tree.canReceiveKeyboardInput("a"))
+        // The contract driver emits visibility separately. Exercise the stale-focus interval explicitly.
+        root.handleKeyDown()
+        root.handleKeyRate0()
+        await host.dispatchWorkspace(.focusPane(tabId: "tab", paneId: "b"))
+        root.handleKeyRate3()
+        try await eventually { app.actionCenter.currentRating(for: "work-2") == 60 }
+        root.handleKeyUp()
+        try await eventually { host.viewSnapshot(for: "session-b")?.selection == "row-hit-1" }
+        XCTAssertEqual(host.viewSnapshot(for: "session-a")?.selection, "row-hit-1")
+        XCTAssertEqual(app.actionCenter.committedReceipts.map(\.workId), ["work-2"])
+    }
+}

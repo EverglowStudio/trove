@@ -563,7 +563,14 @@ final class WorkspaceRootViewController: UIViewController {
         guard !isTextInputFirstResponder() else { return }
         executedKeyActions.append("rate_\(stars)")
         if let viewPane = focusedViewPane() {
-            _ = viewPane.inspectorController.dispatchRating(stars: stars)
+            let paneId = viewPane.paneId
+            guard let inspector = host.keyboardRatingInspector(paneId: paneId) else { return }
+            Task { @MainActor in
+                guard focusedViewPane() === viewPane else { return }
+                await host.requestInspectorRating(
+                    paneId: paneId, stars: stars == 0 ? nil : stars, keyboardTarget: inspector
+                )
+            }
             return
         }
         // 3A-P0-7 & 3A-P1-9: Player-focused `1`-`5`/`0` keys MUST go through Rust `InspectorIntent.prepareWriteAction`
@@ -571,6 +578,7 @@ final class WorkspaceRootViewController: UIViewController {
         if let media = focusedMediaStage() {
             let targetStars: UInt8? = (stars == 0) ? nil : stars
             Task { @MainActor in
+                guard focusedMediaStage() === media else { return }
                 await host.requestInspectorRating(paneId: media.paneId, stars: targetStars)
             }
         }
@@ -592,6 +600,7 @@ final class WorkspaceRootViewController: UIViewController {
            let snap = viewPane.currentSnapshot,
            snap.search.isActive || snap.search.inputExpanded
         {
+            host.beginSearchExit(sessionId: viewPane.sessionId)
             viewPane.exitSearch()
             return
         }
@@ -635,21 +644,14 @@ final class WorkspaceRootViewController: UIViewController {
     // MARK: - Focused Pane Lookups
 
     private func focusedMediaStage() -> MediaStageViewController? {
-        if let focused = currentWorkspace?.focusedPaneId,
-           let media = paneTreeController.mediaStageController(for: focused)
-        {
-            return media
-        }
-        if let audioId = currentWorkspace?.activeAudioPaneId,
-           let media = paneTreeController.mediaStageController(for: audioId)
-        {
-            return media
-        }
-        return nil
+        guard let paneId = currentWorkspace?.focusedPaneId ?? currentWorkspace?.activeAudioPaneId,
+              paneTreeController.canReceiveKeyboardInput(paneId) else { return nil }
+        return paneTreeController.mediaStageController(for: paneId)
     }
 
     private func focusedViewPane() -> ViewPaneViewController? {
         if let focused = currentWorkspace?.focusedPaneId,
+           paneTreeController.canReceiveKeyboardInput(focused),
            let vp = paneTreeController.viewPaneController(for: focused)
         {
             return vp
@@ -660,7 +662,8 @@ final class WorkspaceRootViewController: UIViewController {
     private func firstActiveViewPane() -> ViewPaneViewController? {
         guard let activeTab = currentWorkspace?.activeTab else { return nil }
         for pane in activeTab.root.collectPanes() {
-            if let vp = paneTreeController.viewPaneController(for: pane.paneId) {
+            if paneTreeController.canReceiveKeyboardInput(pane.paneId),
+               let vp = paneTreeController.viewPaneController(for: pane.paneId) {
                 return vp
             }
         }

@@ -1588,6 +1588,97 @@ fn workspace_late_pane_focus_cannot_override_tab_selection() {
 }
 
 #[test]
+fn workspace_restoring_context_drops_the_search_result_inspector() {
+    let mut store = Store::new(WorkspaceSession::new("ws-search"));
+    let initial = store.state().view();
+    let pane_id = first_pane_id(&initial.tabs[TAB_RECENT_IMPORTS].root);
+    let selected = store.send(WorkspaceIntent::SingleClickRow {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: pane_id.clone(),
+        selection: PaneInspectorSelection {
+            row_id: "search-b".into(),
+            item_id: None,
+            work_id: Some("b".into()),
+            file_id: None,
+        },
+    });
+    let view = selected.view.tabs[TAB_RECENT_IMPORTS]
+        .root
+        .find_pane(&pane_id)
+        .unwrap()
+        .as_view()
+        .unwrap();
+    assert!(view.inspector.is_some());
+    let restored = store.send(WorkspaceIntent::UpdateViewContext {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: pane_id.clone(),
+        context: ViewPaneContext {
+            selection: Some("original-a".into()),
+            ..view.context.clone()
+        },
+    });
+    let view = restored.view.tabs[TAB_RECENT_IMPORTS]
+        .root
+        .find_pane(&pane_id)
+        .unwrap()
+        .as_view()
+        .unwrap();
+    assert_eq!(view.context.selection.as_deref(), Some("original-a"));
+    assert!(view.inspector.is_none());
+}
+
+#[test]
+fn workspace_stacked_switch_focuses_only_a_current_visible_choice() {
+    let mut store = Store::new(WorkspaceSession::new("ws-stacked"));
+    let initial = store.state().view();
+    let a = first_pane_id(&initial.tabs[TAB_RECENT_IMPORTS].root);
+    let b = first_pane_id(&initial.tabs[TAB_RATED].root);
+    let _ = store.send(WorkspaceIntent::SplitPaneAtEdge {
+        source_tab_id: TAB_RATED.into(),
+        source_pane_id: b.clone(),
+        target_tab_id: TAB_RECENT_IMPORTS.into(),
+        target_pane_id: a.clone(),
+        edge: DropEdge::Right,
+    });
+    let bounds = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 490.0,
+        height: 500.0,
+    };
+    let chrome = LayoutChrome::net();
+    let before = store.state().compute_active_layout(bounds, chrome).unwrap();
+    let stack = &before.degradation.stacked_subtrees[0];
+    assert_eq!(stack.active_pane_id, a);
+    let select = |split_id: &str, pane_id: &str| WorkspaceIntent::SelectStackedPane {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        split_id: split_id.into(),
+        pane_id: pane_id.into(),
+    };
+    let switched = store.send(select(&stack.split_id, &b));
+    assert_eq!(switched.view.focused_pane_id.as_ref(), Some(&b));
+    assert_eq!(
+        switched.view.active_audio_pane_id,
+        initial.active_audio_pane_id
+    );
+    let after = store.state().compute_active_layout(bounds, chrome).unwrap();
+    assert!(after.panes[&a].degradation.stacked_hidden);
+    assert!(!after.panes[&b].degradation.stacked_hidden);
+
+    let stale = store.send(select("removed-split", &a));
+    assert_eq!(stale.view.focused_pane_id.as_ref(), Some(&b));
+    let other = store.send(WorkspaceIntent::SelectTab {
+        tab_id: TAB_NATIVE.into(),
+    });
+    let late = store.send(select(&stack.split_id, &a));
+    assert_eq!(late.view.focused_pane_id, other.view.focused_pane_id);
+    assert_eq!(
+        late.view.tabs[TAB_RECENT_IMPORTS].stacked_selections[&stack.split_id],
+        b
+    );
+}
+
+#[test]
 fn workspace_dual_playback_audio_ownership_ordering() {
     let mut store = Store::new(WorkspaceSession::new("ws-audio"));
 

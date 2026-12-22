@@ -379,6 +379,20 @@ impl PaneNode {
         }
     }
 
+    fn split_contains_pane(&self, split_id: &str, pane_id: &str) -> bool {
+        let Self::Split {
+            id, first, second, ..
+        } = self
+        else {
+            return false;
+        };
+        if id == split_id {
+            return self.find_pane(pane_id).is_some();
+        }
+        first.split_contains_pane(split_id, pane_id)
+            || second.split_contains_pane(split_id, pane_id)
+    }
+
     pub fn find_pane_mut(&mut self, pane_id: &str) -> Option<&mut Pane> {
         match self {
             Self::Leaf(pane) => (pane.pane_id == pane_id).then_some(pane),
@@ -2077,6 +2091,10 @@ impl Feature for WorkspaceSession {
                         && let Some(view) =
                             tab.root.find_pane_mut(pane_id).and_then(Pane::as_view_mut)
                     {
+                        if view.inspector.as_ref().map(|s| &s.row_id) != context.selection.as_ref()
+                        {
+                            view.inspector = None;
+                        }
                         view.column_depth = context.column_path.len();
                         view.context = context.clone();
                     }
@@ -2715,11 +2733,15 @@ impl Feature for WorkspaceSession {
                     split_id,
                     pane_id,
                 } => {
-                    if let Some(tab) = self.tabs.get_mut(tab_id)
-                        && tab.root.find_pane(pane_id).is_some()
+                    if self.active_fixed_entry.is_none()
+                        && self.active_tab_id == *tab_id
+                        && let Some(tab) = self.tabs.get_mut(tab_id)
+                        && tab.maximized_pane_id.is_none()
+                        && tab.root.split_contains_pane(split_id, pane_id)
                     {
                         tab.stacked_selections
                             .insert(split_id.clone(), pane_id.clone());
+                        self.focused_pane_id = Some(pane_id.clone());
                     }
                 }
                 WorkspaceIntent::CloseTab { tab_id } => {
