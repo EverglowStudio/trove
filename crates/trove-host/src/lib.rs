@@ -38,10 +38,10 @@ use std::{
     },
 };
 pub use transport::{
-    Endpoints, FILE_GRANT_HEADER, ISSUE_FILE_GRANT_PATH, LOCAL_CONTROL_SERVICE, PairingRoute,
-    RESOLVE_PAIRED_ENDPOINT_PATH, ResolvedPairedEndpoint, WORKSPACE_HEADER,
-    analyzer_platform_router, file_grant_headers, issue_local_file_grant, platform_router,
-    platform_router_for_workspace, resolve_local_paired_endpoint,
+    Endpoints, FILE_GRANT_HEADER, ISSUE_FILE_GRANT_PATH, LOCAL_CONTROL_SERVICE,
+    LocalFileGrantLease, PairingRoute, RESOLVE_PAIRED_ENDPOINT_PATH, ResolvedPairedEndpoint,
+    WORKSPACE_HEADER, analyzer_platform_router, file_grant_headers, issue_local_file_grant,
+    platform_router, platform_router_for_workspace, resolve_local_paired_endpoint,
 };
 use trove_management::{Management, ManagementStore};
 use weft_file_host::FileHost;
@@ -372,26 +372,7 @@ impl TroveHost {
     /// Immediately revoke one previously issued UDS file workspace grant token and
     /// invalidate every `FileHttp` read ticket bound to that grant.
     pub fn revoke_file_grant(&self, token: &str) -> bool {
-        let Some(scopes) = self.file_grants.revoke_token(token) else {
-            return false;
-        };
-        if let Some(file_http) = self
-            .file_http
-            .lock()
-            .expect("Trove host file_http")
-            .as_ref()
-        {
-            for scope in &scopes {
-                if let Err(error) = file_http.revoke_scope(scope) {
-                    tracing::warn!(
-                        target: "trove_host",
-                        %error,
-                        "failed to revoke local FileHttp scope"
-                    );
-                }
-            }
-        }
-        true
+        self.file_grants.revoke(token, &self.file_http)
     }
 
     /// Immediately revoke all UDS file grants for `workspace_id` and invalidate

@@ -16,7 +16,7 @@ use super::{
 };
 use std::{
     path::{Component, Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 use weft_core::{
     client::Client,
@@ -34,6 +34,7 @@ pub(super) struct Daemon {
     pub platform_sock: PathBuf,
     pub management_sock: Option<String>,
     pairing_auth: Option<LivePairingAuth>,
+    grant: Mutex<Option<Box<trove_host::LocalFileGrantLease>>>,
 }
 
 impl Daemon {
@@ -74,6 +75,7 @@ pub async fn connect_daemon(
 
     // The owned opening task retains and cleans up a late client/cache if the FFI observer detaches.
     tokio::spawn(async move {
+        let mut grant = None;
         let (client, pairing_auth) = match &location {
             LibraryLocation::Local => {
                 let token = match file_grant_token {
@@ -82,9 +84,11 @@ pub async fn connect_daemon(
                         let mgmt = management_sock
                             .as_deref()
                             .ok_or(LibraryError::InvalidInput)?;
-                        trove_host::issue_local_file_grant(mgmt, &workspace)
-                            .await
-                            .map_err(LibraryError::from)?
+                        let (lease, token) =
+                            trove_host::LocalFileGrantLease::acquire(Path::new(mgmt), &workspace)
+                                .await?;
+                        grant = Some(Box::new(lease));
+                        token
                     }
                 };
                 let headers = trove_host::file_grant_headers(&workspace, &token)
@@ -130,6 +134,9 @@ pub async fn connect_daemon(
             Ok(cache) => Arc::new(cache),
             Err(error) => {
                 client.close().await;
+                if let Some(lease) = grant {
+                    let _ = lease.close().await;
+                }
                 return Err(error);
             }
         };
@@ -144,6 +151,7 @@ pub async fn connect_daemon(
                 platform_sock: canonical_platform_sock,
                 management_sock,
                 pairing_auth,
+                grant: Mutex::new(grant),
             }),
         );
         let mut refresh_err = None;
@@ -378,6 +386,12 @@ impl Daemon {
             && client.stats.closed.load(Ordering::Relaxed);
         if !report.client_local_drained {
             record(&mut report, LibraryError::Worker);
+        }
+        let grant = self.grant.lock().expect("daemon grant").take();
+        if let Some(lease) = grant
+            && let Err(error) = lease.close().await
+        {
+            record(&mut report, error.into());
         }
         // Never closes the external daemon (`host_closed` remains `None`).
         report

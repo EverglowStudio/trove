@@ -1,5 +1,6 @@
 use crate::{Error, Result, TroveHost};
-use connectrpc::{RequestContext, Response, ServiceResult};
+use connectrpc::{RequestContext, Response, ServiceResult, ServiceStream};
+use futures::StreamExt;
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,6 +37,8 @@ const LOCAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 pub const LOCAL_CONTROL_SERVICE: &str = "trove.host.v1.LocalDaemonControl";
 pub const ISSUE_FILE_GRANT_METHOD: &str = "IssueFileGrant";
 pub const ISSUE_FILE_GRANT_PATH: &str = "/trove.host.v1.LocalDaemonControl/IssueFileGrant";
+const LEASE_FILE_GRANT_METHOD: &str = "LeaseFileGrant";
+const LEASE_FILE_GRANT_PATH: &str = "/trove.host.v1.LocalDaemonControl/LeaseFileGrant";
 pub const RESOLVE_PAIRED_ENDPOINT_METHOD: &str = "ResolvePairedEndpoint";
 pub const RESOLVE_PAIRED_ENDPOINT_PATH: &str =
     "/trove.host.v1.LocalDaemonControl/ResolvePairedEndpoint";
@@ -149,9 +152,85 @@ fn require_direct_local_uds(
     Ok(())
 }
 
+fn issue_grant(
+    file_grants: &FileWorkspaceGrants,
+    req: PrivateAccountInput,
+) -> std::result::Result<String, ConnectError> {
+    let input: IssueFileGrantRequest = serde_json::from_slice(&req.private_json)
+        .map_err(|_| ConnectError::invalid_argument("invalid file grant request"))?;
+
+    file_grants
+        .issue(&input.workspace_id)
+        .map_err(|err| match err {
+            Error::Invalid("file workspace grant capacity reached") => {
+                ConnectError::resource_exhausted("file workspace grant capacity reached")
+            }
+            Error::Invalid(msg) => ConnectError::invalid_argument(msg),
+            _ => ConnectError::internal("failed to issue file workspace grant"),
+        })
+}
+
+// The response stream owns exactly one grant, including while its first
+// message is in flight. Losing the connection also releases the ticket scopes.
+struct SessionGrant {
+    digest: [u8; 32],
+    grants: Arc<FileWorkspaceGrants>,
+    file_http: Arc<Mutex<Option<FileHttp>>>,
+}
+
+impl Drop for SessionGrant {
+    fn drop(&mut self) {
+        self.grants.revoke_digest(&self.digest, &self.file_http);
+    }
+}
+
+async fn lease_grant(
+    context: RequestContext,
+    mut requests: ServiceStream<PrivateAccountInput>,
+    grants: Arc<FileWorkspaceGrants>,
+    file_http: Arc<Mutex<Option<FileHttp>>>,
+    closing: Arc<AtomicBool>,
+    stop: tokio_util::sync::CancellationToken,
+) -> ServiceResult<ServiceStream<PrivateAccountOutput>> {
+    require_direct_local_uds(&context, &closing, &stop)?;
+    let request = tokio::time::timeout(LOCAL_CONTROL_TIMEOUT, requests.next())
+        .await
+        .map_err(|_| ConnectError::deadline_exceeded("missing grant request"))?
+        .ok_or_else(|| ConnectError::invalid_argument("missing grant request"))??;
+    require_direct_local_uds(&context, &closing, &stop)?;
+    let grant_token = issue_grant(&grants, request)?;
+    let grant = SessionGrant {
+        digest: *blake3::hash(grant_token.as_bytes()).as_bytes(),
+        grants,
+        file_http,
+    };
+    let response = grant_response(grant_token)?;
+    Ok(Response::new(Box::pin(async_stream::try_stream! {
+        yield response;
+        let next = tokio::select! {
+            _ = stop.cancelled() => None,
+            next = requests.next() => next,
+        };
+        drop(grant);
+        if next.transpose()?.is_some() {
+            Err(ConnectError::invalid_argument("unexpected grant request"))?;
+        }
+    })))
+}
+
+fn grant_response(grant_token: String) -> std::result::Result<PrivateAccountOutput, ConnectError> {
+    let private_json = serde_json::to_vec(&IssueFileGrantResponse { grant_token })
+        .map_err(|_| ConnectError::internal("failed to encode file grant response"))?;
+    Ok(PrivateAccountOutput {
+        private_json,
+        ..Default::default()
+    })
+}
+
 fn local_daemon_control_router(
     owner: Arc<Owner>,
     file_grants: Arc<FileWorkspaceGrants>,
+    file_http: Arc<Mutex<Option<FileHttp>>>,
     closing: Arc<AtomicBool>,
     stop: tokio_util::sync::CancellationToken,
 ) -> connectrpc::Router {
@@ -164,7 +243,25 @@ fn local_daemon_control_router(
 
     let grant_closing = closing.clone();
     let grant_stop = stop.clone();
+    let lease_closing = closing.clone();
+    let lease_stop = stop.clone();
+    let leases = file_grants.clone();
     let router = connectrpc::Router::new()
+        .route_bidi_stream::<_, PrivateAccountInput, PrivateAccountOutput>(
+            LOCAL_CONTROL_SERVICE,
+            LEASE_FILE_GRANT_METHOD,
+            connectrpc::bidi_streaming_handler_fn(move |context, requests| {
+                lease_grant(
+                    context,
+                    requests,
+                    leases.clone(),
+                    file_http.clone(),
+                    lease_closing.clone(),
+                    lease_stop.clone(),
+                )
+            }),
+        )
+        .with_route_limits(LEASE_FILE_GRANT_PATH, route_limits())
         .route(
             LOCAL_CONTROL_SERVICE,
             ISSUE_FILE_GRANT_METHOD,
@@ -174,32 +271,8 @@ fn local_daemon_control_router(
                 let stop = grant_stop.clone();
                 async move {
                     require_direct_local_uds(&context, &closing, &stop)?;
-                    let input: IssueFileGrantRequest = serde_json::from_slice(&req.private_json)
-                        .map_err(|_| {
-                            ConnectError::invalid_argument("invalid file grant request")
-                        })?;
-                    let grant_token =
-                        file_grants
-                            .issue(&input.workspace_id)
-                            .map_err(|err| match err {
-                                Error::Invalid("file workspace grant capacity reached") => {
-                                    ConnectError::resource_exhausted(
-                                        "file workspace grant capacity reached",
-                                    )
-                                }
-                                Error::Invalid(msg) => ConnectError::invalid_argument(msg),
-                                _ => ConnectError::internal("failed to issue file workspace grant"),
-                            })?;
-                    let private_json = serde_json::to_vec(&IssueFileGrantResponse { grant_token })
-                        .map_err(|_| {
-                            ConnectError::internal("failed to encode file grant response")
-                        })?;
-                    let result: ServiceResult<PrivateAccountOutput> =
-                        Ok(Response::new(PrivateAccountOutput {
-                            private_json,
-                            ..Default::default()
-                        }));
-                    result
+                    let grant_token = issue_grant(&file_grants, req)?;
+                    Ok(Response::new(grant_response(grant_token)?))
                 }
             }),
         )
@@ -249,14 +322,16 @@ fn local_daemon_control_router(
         .with_route_limits(RESOLVE_PAIRED_ENDPOINT_PATH, route_limits())
 }
 
-async fn call_local_control<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+async fn local_control_connection(
     management_sock: &Path,
-    path: &'static str,
-    payload: &Req,
-) -> std::result::Result<Resp, ConnectError> {
-    use connectrpc::client::{CallOptions, ClientConfig, Http2Connection, call_unary};
-    let private_json = serde_json::to_vec(payload)
-        .map_err(|_| ConnectError::internal("failed to encode local control request"))?;
+) -> std::result::Result<
+    (
+        connectrpc::client::SharedHttp2Connection,
+        connectrpc::client::ClientConfig,
+    ),
+    ConnectError,
+> {
+    use connectrpc::client::{ClientConfig, Http2Connection};
     let uri = "http://trove.management"
         .parse()
         .expect("constant authority");
@@ -270,6 +345,90 @@ async fn call_local_control<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     )
     .with_default_max_message_size(MAX_LOCAL_CONTROL_BYTES)
     .with_default_element_memory_limit(MAX_LOCAL_CONTROL_BYTES);
+    Ok((connection, config))
+}
+
+/// A local grant held by a single Connect stream. Closing the request half
+/// releases the grant. Clean response EOF acknowledges server-side cleanup.
+pub struct LocalFileGrantLease {
+    stream: connectrpc::BidiStream<
+        hyper::body::Incoming,
+        PrivateAccountInput,
+        PrivateAccountOutputView<'static>,
+    >,
+}
+
+impl LocalFileGrantLease {
+    pub async fn acquire(
+        management_sock: &Path,
+        workspace_id: &str,
+    ) -> std::result::Result<(Self, String), ConnectError> {
+        use connectrpc::client::{CallOptions, call_bidi_stream};
+        validate_workspace_id(workspace_id)
+            .map_err(|_| ConnectError::invalid_argument("invalid workspace identifier"))?;
+        tokio::time::timeout(LOCAL_CONTROL_TIMEOUT, async {
+            let (connection, config) = local_control_connection(management_sock).await?;
+            let mut stream = call_bidi_stream::<
+                _,
+                PrivateAccountInput,
+                PrivateAccountOutputView<'static>,
+            >(
+                &connection,
+                &config,
+                connectrpc::Spec::client(LEASE_FILE_GRANT_PATH, connectrpc::StreamType::BidiStream),
+                CallOptions::default(),
+            )
+            .await?;
+            let private_json = serde_json::to_vec(&IssueFileGrantRequest {
+                workspace_id: workspace_id.to_owned(),
+            })
+            .map_err(|_| ConnectError::internal("failed to encode file grant request"))?;
+            stream
+                .send(PrivateAccountInput {
+                    private_json,
+                    ..Default::default()
+                })
+                .await?;
+            let message = stream
+                .message()
+                .await?
+                .ok_or_else(|| ConnectError::unavailable("missing file grant"))?;
+            let response: IssueFileGrantResponse =
+                serde_json::from_slice(&message.to_owned_message().private_json)
+                    .map_err(|_| ConnectError::internal("invalid file grant response"))?;
+            if !is_hex_64(&response.grant_token) {
+                return Err(ConnectError::internal(
+                    "daemon returned malformed file workspace grant token",
+                ));
+            }
+            Ok((Self { stream }, response.grant_token))
+        })
+        .await
+        .map_err(|_| ConnectError::deadline_exceeded("local grant acquisition timed out"))?
+    }
+
+    pub async fn close(mut self) -> std::result::Result<(), ConnectError> {
+        self.stream.close_send();
+        if tokio::time::timeout(LOCAL_CONTROL_TIMEOUT, self.stream.message())
+            .await
+            .map_err(|_| ConnectError::deadline_exceeded("local grant release timed out"))??
+            .is_some()
+        {
+            return Err(ConnectError::internal("unexpected grant response"));
+        }
+        Ok(())
+    }
+}
+
+async fn call_local_control<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+    management_sock: &Path,
+    path: &'static str,
+    payload: &Req,
+) -> std::result::Result<Resp, ConnectError> {
+    use connectrpc::client::{CallOptions, call_unary};
+    let private_json = serde_json::to_vec(payload)
+        .map_err(|_| ConnectError::internal("failed to encode local control request"))?;
+    let (connection, config) = local_control_connection(management_sock).await?;
     let response = call_unary::<_, _, PrivateAccountOutputView<'static>>(
         &connection,
         &config,
@@ -393,6 +552,28 @@ pub(crate) struct FileWorkspaceGrants {
 }
 
 impl FileWorkspaceGrants {
+    pub(crate) fn revoke(&self, token: &str, file_http: &Mutex<Option<FileHttp>>) -> bool {
+        is_hex_64(token) && self.revoke_digest(blake3::hash(token.as_bytes()).as_bytes(), file_http)
+    }
+
+    fn revoke_digest(&self, digest: &[u8; 32], file_http: &Mutex<Option<FileHttp>>) -> bool {
+        let Some(scopes) = self.remove_grant(digest) else {
+            return false;
+        };
+        if let Some(file_http) = file_http.lock().expect("Trove host file_http").as_ref() {
+            for scope in &scopes {
+                if let Err(error) = file_http.revoke_scope(scope) {
+                    tracing::warn!(
+                        target: "trove_host",
+                        %error,
+                        "failed to revoke local FileHttp scope"
+                    );
+                }
+            }
+        }
+        true
+    }
+
     pub(crate) fn issue(&self, workspace_id: &str) -> Result<String> {
         validate_workspace_id(workspace_id)?;
         let mut state = self.state.lock().expect("Trove host file grants");
@@ -479,13 +660,9 @@ impl FileWorkspaceGrants {
         Some(entry.workspace_id.clone())
     }
 
-    pub(crate) fn revoke_token(&self, token: &str) -> Option<Vec<String>> {
-        if !is_hex_64(token) {
-            return None;
-        }
-        let digest = *blake3::hash(token.as_bytes()).as_bytes();
+    fn remove_grant(&self, digest: &[u8; 32]) -> Option<Vec<String>> {
         let mut state = self.state.lock().expect("Trove host file grants");
-        let entry = state.by_token_digest.remove(&digest)?;
+        let entry = state.by_token_digest.remove(digest)?;
         state.by_scope.remove(&entry.scope);
         let mut scopes = Vec::with_capacity(1 + entry.bound_ticket_scopes.len());
         scopes.push(entry.scope);
@@ -584,6 +761,7 @@ impl TroveHost {
         let local_control = local_daemon_control_router(
             self.files.owner(),
             self.file_grants.clone(),
+            self.file_http.clone(),
             self.closing.clone(),
             local_stop.clone(),
         );
@@ -1457,7 +1635,7 @@ mod tests {
         assert!(ticket_auth(&prev_manifest.hash, Some(&fresh_prev_scope)).await);
 
         // Revoking grant_a immediately fails closed on the freshly authorized ticket scope.
-        assert!(grants.revoke_token(&grant_a).is_some());
+        assert!(grants.revoke(&grant_a, &Mutex::new(None)));
         assert!(!ticket_auth(&prev_manifest.hash, Some(&fresh_prev_scope)).await);
         assert_eq!(
             file_auth(&ctx_a, &prev_manifest.hash)

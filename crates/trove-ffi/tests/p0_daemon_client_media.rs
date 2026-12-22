@@ -10202,3 +10202,147 @@ async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
     drop(owner_a);
     remote_a.close().await.expect("close remote A");
 }
+
+#[tokio::test]
+async fn daemon_session_grants_are_owned_by_one_library_and_drained_on_failure() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let host = TroveHost::initialize(host_config(dir.path().join("daemon")))
+        .await
+        .unwrap();
+    let endpoints = host.listen().unwrap();
+    let local = Library::local(host.files().owner(), WS_P0);
+    local.catalog().initialize().await.unwrap();
+    local.view_store().initialize().await.unwrap();
+    drop(local);
+    let connect = |platform: &Path, cache: &str, grant| {
+        TroveLibrary::connect_daemon(
+            platform.to_str().unwrap().into(),
+            Some(endpoints.management.to_str().unwrap().into()),
+            WS_P0.into(),
+            grant,
+            dir.path().join(cache).to_str().unwrap().into(),
+            LibraryLocation::Local,
+        )
+    };
+    let external = host.grant_file_workspace(WS_P0).unwrap();
+    let borrowed = connect(&endpoints.platform, "borrowed", Some(external.clone()))
+        .await
+        .unwrap();
+    let first = connect(&endpoints.platform, "first", None).await.unwrap();
+    let other = connect(&endpoints.platform, "other", None).await.unwrap();
+    let (a, b) = tokio::join!(first.close(), first.close());
+    assert_eq!(a.first_error, None);
+    assert_eq!(b.first_error, None);
+    assert!(a.cache_closed && a.client_local_drained && a.host_closed.is_none());
+    borrowed.refresh().await.unwrap();
+    other.refresh().await.unwrap();
+    assert_eq!(borrowed.close().await.first_error, None);
+    assert!(host.revoke_file_grant(&external));
+    assert_eq!(other.close().await.first_error, None);
+    assert_eq!(host.revoke_file_workspace(WS_P0), 0);
+
+    std::fs::write(dir.path().join("bad-cache"), b"not a directory").unwrap();
+    assert!(
+        connect(&endpoints.platform, "bad-cache", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(host.revoke_file_workspace(WS_P0), 0);
+    assert!(
+        connect(&dir.path().join("missing.sock"), "first", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(host.revoke_file_workspace(WS_P0), 0);
+
+    let reopened = connect(&endpoints.platform, "first", None).await.unwrap();
+    assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+    assert_eq!(
+        reopened.refresh().await,
+        Err(LibraryError::PermissionDenied)
+    );
+    assert_eq!(reopened.close().await.first_error, None);
+
+    // A dropped FFI handle must also release the last available slot.
+    for _ in 0..1023 {
+        host.grant_file_workspace(WS_OTHER).unwrap();
+    }
+    let abandoned = connect(&endpoints.platform, "first", None).await.unwrap();
+    assert!(host.grant_file_workspace(WS_P0).is_err());
+    drop(abandoned);
+    let stale = tokio::time::timeout(DEADLINE, async {
+        loop {
+            match connect(&endpoints.platform, "stale", None).await {
+                Err(LibraryError::Busy) => tokio::time::sleep(Duration::from_millis(10)).await,
+                other => break other.unwrap(),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    host.close().await.unwrap();
+    drop(host);
+
+    let restarted = TroveHost::open(host_config(dir.path().join("daemon")))
+        .await
+        .unwrap();
+    let fresh_endpoints = restarted.listen().unwrap();
+    assert_eq!(endpoints.management, fresh_endpoints.management);
+    let fresh = connect(&fresh_endpoints.platform, "fresh", None)
+        .await
+        .unwrap();
+    let report = stale.close().await;
+    assert!(report.cache_closed && report.client_local_drained);
+    fresh.refresh().await.unwrap();
+    assert_eq!(fresh.close().await.first_error, None);
+    assert_eq!(restarted.revoke_file_workspace(WS_P0), 0);
+    restarted.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn daemon_session_grants_reclaim_capacity_after_disconnect_and_restart() {
+    use trove_host::LocalFileGrantLease;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().join("daemon");
+    let host = TroveHost::initialize(host_config(root.clone()))
+        .await
+        .unwrap();
+    let endpoints = host.listen().unwrap();
+    for _ in 0..1023 {
+        host.grant_file_workspace(WS_OTHER).unwrap();
+    }
+    let (lease, old) = LocalFileGrantLease::acquire(&endpoints.management, WS_P0)
+        .await
+        .unwrap();
+    assert!(host.grant_file_workspace(WS_P0).is_err());
+    drop(lease);
+    tokio::time::timeout(DEADLINE, async {
+        while host.grant_file_workspace(WS_P0).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!host.revoke_file_grant(&old));
+    assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+    let (live, current) = LocalFileGrantLease::acquire(&endpoints.management, WS_P0)
+        .await
+        .unwrap();
+    assert!(old != current);
+    tokio::time::timeout(DEADLINE, host.close())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(host);
+    let restarted = TroveHost::open(host_config(root)).await.unwrap();
+    let endpoints = restarted.listen().unwrap();
+    let (new, fresh) = LocalFileGrantLease::acquire(&endpoints.management, WS_P0)
+        .await
+        .unwrap();
+    assert!(current != fresh);
+    let _ = live.close().await;
+    assert!(!restarted.revoke_file_grant(&current));
+    assert!(restarted.revoke_file_grant(&fresh));
+    new.close().await.unwrap();
+    restarted.close().await.unwrap();
+}
