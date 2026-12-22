@@ -1120,8 +1120,15 @@ fn authorize_workspace_grant(
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PeerTicket {
+    size: u64,
+    epoch: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BoundLocalTicketScope {
-    peer_size: Option<u64>,
+    peer: Option<PeerTicket>,
     grant_scope: String,
     workspace_id: String,
     space_epoch: String,
@@ -1155,7 +1162,7 @@ fn local_file_access(
             Box::pin(async move {
                 let bound =
                     bound.map_err(|_| ConnectError::permission_denied("invalid file scope"))?;
-                let Some(size) = bound.peer_size else {
+                let Some(ticket) = bound.peer else {
                     return Ok(None);
                 };
                 let source = source
@@ -1169,12 +1176,19 @@ fn local_file_access(
                     app_id: "trove".into(),
                     workspace_id: bound.workspace_id,
                 };
-                let manifest = weft_core::files::Manifest { hash, size };
-                source
+                let manifest = weft_core::files::Manifest {
+                    hash: hash.clone(),
+                    size: ticket.size,
+                };
+                let file = source
                     .peer
-                    .scoped_file(&scope, manifest, source.cache.clone())
-                    .await
-                    .map(Some)
+                    .scoped_file(&scope, manifest, source.cache)
+                    .await?;
+                // The scoped reader pins its epoch before this check and rejects later changes.
+                if source.peer.file_epoch(&hash) != ticket.epoch {
+                    return Err(ConnectError::permission_denied("revoked peer file ticket").into());
+                }
+                Ok(Some(file))
             })
         }),
     );
@@ -1215,26 +1229,29 @@ fn local_file_authorizer(
                 .await?
             {
                 Some(auth) => Some((None, auth)),
-                None if source
-                    .lock()
-                    .expect("host file source")
-                    .as_ref()
-                    .is_some_and(|peer| peer.workspace == trusted_workspace) =>
-                {
-                    owner
-                        .missing_file_binding(space, hash)
-                        .await?
-                        .map(|(size, auth)| (Some(size), auth))
+                None => {
+                    let epoch = source
+                        .lock()
+                        .expect("host file source")
+                        .as_ref()
+                        .filter(|peer| peer.workspace == trusted_workspace)
+                        .map(|peer| peer.peer.file_epoch(&hash));
+                    match epoch {
+                        Some(epoch) => owner
+                            .missing_file_binding(space, hash)
+                            .await?
+                            .map(|(size, auth)| (Some(PeerTicket { size, epoch }), auth)),
+                        None => None,
+                    }
                 }
-                None => None,
             };
-            let Some((peer_size, auth)) = binding else {
+            let Some((peer, auth)) = binding else {
                 return Err(ConnectError::permission_denied(
                     "blob is not bound to an authorized file item",
                 ));
             };
             let encoded = serde_json::to_string(&BoundLocalTicketScope {
-                peer_size,
+                peer,
                 grant_scope: grant_scope.clone(),
                 workspace_id: trusted_workspace,
                 space_epoch: auth.space_epoch,
@@ -1282,8 +1299,8 @@ fn local_ticket_authorizer(
                 space_epoch: bound.space_epoch,
                 lineage: bound.lineage,
             };
-            let valid = match bound.peer_size {
-                Some(size) => owner
+            let valid = match bound.peer {
+                Some(PeerTicket { size, .. }) => owner
                     .missing_file_binding(space, hash)
                     .await
                     .map(|binding| binding == Some((size, expected))),

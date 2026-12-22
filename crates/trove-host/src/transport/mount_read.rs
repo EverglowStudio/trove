@@ -261,7 +261,14 @@ async fn daemon_reads_missing_version_through_scoped_mount_cache_and_revalidates
     );
     delete(&mac, ready).await;
     assert_eq!(fresh_files.manifest(hash).await.unwrap(), version);
+    let opened = fresh_files.open_read(hash, 60).await.unwrap();
+    let unused = fresh_files.open_read(hash, 60).await.unwrap();
+    let request = |path: &str| http::Request::get(path).body(()).unwrap();
     delete(&nas, nas_id).await;
+    assert_eq!(
+        http.handle(request(&opened.path)).await.status(),
+        http::StatusCode::FORBIDDEN
+    );
     denied(fresh_files.manifest(hash).await.unwrap_err());
     denied(fresh_files.chunk(hash, 0).await.unwrap_err());
     assert_eq!(
@@ -273,6 +280,17 @@ async fn daemon_reads_missing_version_through_scoped_mount_cache_and_revalidates
         .await
         .unwrap();
     assert_eq!(fresh_files.manifest(hash).await.unwrap(), version);
+    for old in [opened, unused] {
+        assert_eq!(
+            http.handle(request(&old.path)).await.status(),
+            http::StatusCode::FORBIDDEN
+        );
+    }
+    let new = fresh_files.open_read(hash, 60).await.unwrap();
+    assert_eq!(
+        http.handle(request(&new.path)).await.status(),
+        http::StatusCode::OK
+    );
     source.lock().unwrap().take();
     denied(fresh_files.manifest(hash).await.unwrap_err());
     assert_eq!(
