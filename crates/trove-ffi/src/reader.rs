@@ -52,9 +52,7 @@ pub fn media_selection_hint(hint: MediaFileHint) -> MediaSelectionKind {
         "rar" | "cbr" => Comic { format: Rar },
         "7z" | "cb7" => Comic { format: SevenZip },
         "png" | "jpg" | "jpeg" | "gif" | "tif" | "tiff" => Image,
-        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "mpeg" | "mpg" | "ts" | "m2ts" | "ogv" => {
-            Video
-        }
+        ext if trove_ui::MediaItemKind::is_video_extension(ext) => Video,
         _ => match hint.platform_kind {
             Some(MediaKind::Image) => Image,
             Some(MediaKind::Video) => Video,

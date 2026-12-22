@@ -34,6 +34,27 @@ impl MediaItemKind {
         matches!(self, Self::Video | Self::Audio)
     }
 
+    /// Video suffixes shared by directory projection and native reader selection.
+    pub fn is_video_extension(extension: &str) -> bool {
+        [
+            "mp4", "m4v", "mov", "webm", "mkv", "avi", "mpeg", "mpg", "ts", "m2ts", "ogv",
+        ]
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+    }
+
+    pub(crate) fn from_directory_file(name: &str, mime: &str) -> Self {
+        let mime = mime.split(';').next().unwrap_or_default().trim();
+        if (mime.is_empty() || mime.eq_ignore_ascii_case("application/octet-stream"))
+            && name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| Self::is_video_extension(ext))
+        {
+            return Self::Video;
+        }
+        Self::from_hint(None, Some(&mime.to_ascii_lowercase()))
+    }
+
     /// Infer media kind from a catalog `media_kind` string or MIME type.
     pub fn from_hint(media_kind: Option<&str>, mime: Option<&str>) -> Self {
         if let Some(kind) = media_kind {

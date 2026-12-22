@@ -2248,7 +2248,7 @@ async fn seed_located_work_file(
     provider: &str,
     import_ms: i64,
     rating100: Option<i64>,
-    file_name: &str,
+    (file_name, mime): (&str, &str),
     source_rel_path: Option<(&str, &str)>,
 ) -> (String, String, String) {
     let hash = blake3::hash(format!("loc:{provider}:{title}:{file_name}").as_bytes())
@@ -2302,7 +2302,7 @@ async fn seed_located_work_file(
             file: Some(ItemFile {
                 hash,
                 size: 4096,
-                media_type: "image/jpeg".into(),
+                media_type: mime.into(),
             }),
         },
         ItemMutation::Link {
@@ -2400,7 +2400,7 @@ async fn live_builtin_alias_resolution_native_imported_file_stash_and_similar() 
         "local",
         DAY_TODAY_MS,
         Some(80),
-        "clip.jpg",
+        ("clip.jpg", "image/jpeg"),
         Some(("imported-files/2025", "imported-files/2025/clip.jpg")),
     )
     .await;
@@ -2410,7 +2410,7 @@ async fn live_builtin_alias_resolution_native_imported_file_stash_and_similar() 
         "stash",
         DAY_TODAY_MS + 1_000,
         None,
-        "archive.jpg",
+        ("archive.jpg", "image/jpeg"),
         Some(("data", "data/archive.jpg")),
     )
     .await;
@@ -4405,15 +4405,7 @@ async fn live_builtin_similar_identity_stable_seed_mount_strip_and_readonly_reje
     sess.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn live_media_sequence_resolves_page_9_anchor_and_rejects_missing_deleted_anchor() {
-    let dir = tempfile::tempdir().unwrap();
-    let (owner, library) = open_local_library(&dir, "live-seq-page9").await;
-
-    // Seed 10 Works + 10 Files in a directory mount so with `page_limit = 1`, item #9 sits on
-    // PAGE 9 (strictly beyond the old 8-page cap)!
-    let mut work_ids = Vec::new();
-    let mut file_ids = Vec::new();
+async fn create_stash_mount(library: &Library) {
     let providers = vec![ProviderViewSpec {
         id: "stash".into(),
         label: "Stash %2F".into(),
@@ -4425,24 +4417,6 @@ async fn live_media_sequence_resolves_page_9_anchor_and_rejects_missing_deleted_
         date_source_label: None,
         date_creator_split_at: None,
     }];
-    for i in 1..=10u32 {
-        let title = format!("PageNine Item {i:02}");
-        let fname = format!("p9-{i:02}.jpg");
-        let rel_path = format!("data/{fname}");
-        let (wid, _, fid) = seed_located_work_file(
-            &library,
-            &title,
-            "stash",
-            DAY_TODAY_MS + i64::from(i) * 1_000,
-            Some(100 - i64::from(i) * 5),
-            &fname,
-            Some(("data", &rel_path)),
-        )
-        .await;
-        work_ids.push(wid);
-        file_ids.push(fid);
-    }
-
     let native_def = presets::native_with_providers(&providers);
     let native_query = presets::registry()
         .unwrap()
@@ -4454,7 +4428,103 @@ async fn live_media_sequence_resolves_page_9_anchor_and_rejects_missing_deleted_
         .create(new_id(), None, native_spec, true)
         .await
         .unwrap();
+}
 
+#[tokio::test]
+async fn live_directory_media_sequence_uses_video_suffix_only_for_generic_mime() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-dir-video").await;
+    let mut expected = Vec::new();
+    for (name, mime, kind) in [
+        ("clip.mp4", "application/octet-stream", MediaItemKind::Video),
+        (
+            "movie.MKV",
+            "application/octet-stream",
+            MediaItemKind::Video,
+        ),
+        (
+            "unknown.mp4.bin",
+            "application/octet-stream",
+            MediaItemKind::Other,
+        ),
+        ("photo.mp4", "image/jpeg", MediaItemKind::Image),
+        ("sound.mkv", "audio/mp4", MediaItemKind::Audio),
+        ("document.mp4", "text/plain", MediaItemKind::Other),
+    ] {
+        let (_, _, id) = seed_located_work_file(
+            &library,
+            name,
+            "stash",
+            DAY_TODAY_MS,
+            None,
+            (name, mime),
+            Some(("data", &format!("data/{name}"))),
+        )
+        .await;
+        expected.push((id, name, kind));
+    }
+    create_stash_mount(&library).await;
+    let stash = resolve_view_reference(&library, "stash").await.unwrap();
+    let result = resolve_media_sequence_for_source(
+        &library,
+        "dir-video",
+        1,
+        MediaSequenceSource::View {
+            view_id: stash.view_id,
+            spec: Box::new(stash.spec),
+            scope: ItemQueryScope::All,
+            read_version: None,
+            batch_member_ids: Vec::new(),
+        },
+        None,
+        None,
+        Some(&expected[0].0),
+        16,
+    )
+    .await
+    .unwrap();
+    let MediaSequence::Flat { items } = result.window.sequence else {
+        panic!("expected a flat directory sequence");
+    };
+    assert_eq!(items.len(), expected.len());
+    for (id, name, kind) in expected {
+        let target = items.iter().find(|item| item.file_id == id).unwrap();
+        assert_eq!(target.title, name);
+        assert_eq!(target.media_kind, kind, "{name}");
+        if kind == MediaItemKind::Video {
+            assert!(target.media_kind.supports_audio());
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_media_sequence_resolves_page_9_anchor_and_rejects_missing_deleted_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-seq-page9").await;
+
+    // Seed 10 Works + 10 Files in a directory mount so with `page_limit = 1`, item #9 sits on
+    // PAGE 9 (strictly beyond the old 8-page cap)!
+    let mut work_ids = Vec::new();
+    let mut file_ids = Vec::new();
+    for i in 1..=10u32 {
+        let title = format!("PageNine Item {i:02}");
+        let fname = format!("p9-{i:02}.jpg");
+        let rel_path = format!("data/{fname}");
+        let (wid, _, fid) = seed_located_work_file(
+            &library,
+            &title,
+            "stash",
+            DAY_TODAY_MS + i64::from(i) * 1_000,
+            Some(100 - i64::from(i) * 5),
+            (&fname, "image/jpeg"),
+            Some(("data", &rel_path)),
+        )
+        .await;
+        work_ids.push(wid);
+        file_ids.push(fid);
+    }
+
+    create_stash_mount(&library).await;
     warm_search_until_ready(&owner, library.space(), None)
         .await
         .unwrap();

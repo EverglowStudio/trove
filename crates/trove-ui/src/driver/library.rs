@@ -2721,7 +2721,7 @@ fn project_directory_entry(entry: &ViewEntry) -> ViewRow {
                 expected_hash: f.hash.clone(),
                 expected_size: f.size,
                 media_type: f.media_type.clone(),
-                media_kind: MediaItemKind::from_hint(None, Some(f.media_type.as_str())),
+                media_kind: MediaItemKind::from_directory_file(&entry.name, &f.media_type),
                 width: None,
                 height: None,
                 duration_ms: None,
