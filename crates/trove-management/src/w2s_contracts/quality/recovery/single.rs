@@ -400,3 +400,61 @@ async fn revoke() {
         host.close().await;
     }
 }
+
+async fn selected_id(host: &TestHost, member: &str) -> String {
+    let page = scan(
+        &Library::local(host.owner.clone(), SPACE),
+        &host.management.store,
+        PROVIDER,
+        "",
+        128,
+        &Evidence::default(),
+    )
+    .await
+    .unwrap();
+    let c = page
+        .candidates
+        .iter()
+        .find(|c| c.member_key == member)
+        .unwrap();
+    let key =
+        serde_json::to_vec(&("source", &c.work_key, member, &c.revision, &c.file.hash)).unwrap();
+    crate::store::records::row_id(
+        "quality-task",
+        SPACE,
+        PROVIDER,
+        &blake3::hash(&key).to_hex(),
+    )
+}
+
+fn select_page(host: &TestHost, task: &str) {
+    let path = host._root.path().join("quality-backfill.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["single_task_id"] = json!(task);
+    config["single_request"]["request_id"] = json!(id());
+    std::fs::write(path, config.to_string()).unwrap();
+}
+
+#[test]
+fn single_target_only_dispatches_the_selected_page_across_restart() {
+    run_import_contract(selected_page);
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn selected_page() {
+    let (plugin, mut calls) = pages(Reply::Source);
+    let (host, _) = prepare(&plugin, NOW + 600_000).await;
+    select_page(&host, &selected_id(&host, MEMBERS[1]).await);
+    let report = status(&host).await;
+    assert_eq!(report["single_consumed"], true, "{report}");
+    assert_eq!(report["queue"]["ready"], 1);
+    assert_eq!(report["queue"]["succeeded"], 1);
+    assert_eq!(calls.try_recv().unwrap(), MEMBERS[1]);
+    let host = restart(host, &plugin, NOW + 300_001).await;
+    let report = status(&host).await;
+    assert_eq!(report["single_consumed"], true);
+    assert_eq!(report["queue"]["ready"], 1);
+    assert_eq!(report["queue"]["succeeded"], 1);
+    host.close().await;
+    assert!(calls.try_recv().is_err());
+}
