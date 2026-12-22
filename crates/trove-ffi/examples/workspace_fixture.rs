@@ -245,13 +245,13 @@ mod native {
         library.view_store().initialize().await?;
         let now = millis()?;
         let mut hashes = HashSet::new();
-        for i in 0..=100usize {
+        for i in 0..=300usize {
             // Original dimensions identify the ordinal even when the fit pass downsamples.
             let width = 1024 + i;
             let color = [
-                i as u8 * 2,
-                240 - i as u8 * 2,
-                if i % 2 == 0 { 32 } else { 224 },
+                (i % 10) as u8 * 24,
+                (i / 10 % 10) as u8 * 24,
+                (i / 100) as u8 * 64 + 32,
             ];
             let file = tempfile::Builder::new().suffix(".png").tempfile()?;
             let mut encoder = png::Encoder::new(file.as_file(), width as u32, 768);
@@ -306,7 +306,7 @@ mod native {
         let epoch = populate_images(&host).await;
         host.close().await?;
         println!(
-            "closed workspace={WORKSPACE} originals=101 epoch={}",
+            "closed workspace={WORKSPACE} originals=301 epoch={}",
             epoch?
         );
         Ok(())
