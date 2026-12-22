@@ -1550,6 +1550,14 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
         stateChannel.yield(env)
     }
 
+    /// Replay a delayed stream update without rolling back the authoritative writer.
+    func replay(_ snapshot: InspectorSnapshot) throws {
+        let revision = box.withLock { $0.0 }
+        stateChannel.yield(UiSnapshotEnvelope(
+            revision: revision + 1, generation: snapshot.generation, json: try UiJson.encode(snapshot)
+        ))
+    }
+
     func snapshot() throws -> UiSnapshotEnvelope {
         try box.withLock { pair in
             UiSnapshotEnvelope(revision: pair.0, generation: pair.1.generation, json: try UiJson.encode(pair.1))
@@ -7170,7 +7178,15 @@ extension WorkspaceUIKitContracts {
         root.handleKeyRate0()
         try driver.setSnapshot(keyboardInspector(1, generation: 3))
         try await eventually { host.keyboardRatingInspector(paneId: pane)?.resolvedWorkId == "work-1" }
+        // A stale writer must reject a key even when the visible inspector still points at A.
         try driver.setSnapshot(keyboardInspector(2, generation: 2))
+        await host.requestInspectorRating(
+            paneId: pane, stars: 5, keyboardTarget: try XCTUnwrap(host.keyboardRatingInspector(paneId: pane))
+        )
+        try driver.setSnapshot(keyboardInspector(1, generation: 4))
+        try await eventually { host.keyboardRatingInspector(paneId: pane)?.generation == 4 }
+        // A delayed stream event must not interfere with a valid write after recovery.
+        try driver.replay(keyboardInspector(2, generation: 2))
         root.handleKeyRate4()
         try await eventually { app.actionCenter.currentRating(for: "work-1") == 80 }
         XCTAssertEqual(app.actionCenter.committedReceipts.map(\.workId), ["work-1"])
