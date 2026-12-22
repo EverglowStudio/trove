@@ -6816,6 +6816,56 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     // MARK: Wave S4A-5 (A05): Custom View `presentation.columns` (Wide & Compact) & Row `availableActions` Execution
 
+    func testS4AA05ReusedRatingButtonKeepsPresentedMenuBoundToOriginalRow() async throws {
+        let cell = CompactListRowCell(frame: CGRect(x: 0, y: 0, width: 300, height: 40))
+        var rows: [String] = []
+        var payloads: [String?] = []
+        func bind(_ id: String, input: String = "stars", readOnly: Bool = false) throws -> UIButton {
+            let action = AvailableAction(key: "work.rate", scope: .row, enabled: true, disabledReason: nil, input: input)
+            cell.configure(
+                row: ViewRow(rowId: id, title: id, availableActions: [action]),
+                sourceKind: .works, columnsLayout: ListColumnsLayoutSnapshot(isCompact: true),
+                widths: [220], selected: false, isReadOnlyCeiling: readOnly
+            ) { row, _, payload in
+                rows.append(row.rowId)
+                payloads.append(payload)
+            }
+            return try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.\(id).work.rate", in: cell) as? UIButton)
+        }
+
+        let button = try bind("first")
+        let oldChoice = try XCTUnwrap(button.menu?.children.first as? UIAction)
+        cell.prepareForReuse()
+        XCTAssertTrue(try bind("second") === button)
+        XCTAssertTrue(button.showsMenuAsPrimaryAction)
+        button.sendAction(oldChoice)
+        button.sendAction(try XCTUnwrap(button.menu?.children.first as? UIAction))
+        XCTAssertEqual(rows, ["first", "second"])
+        XCTAssertEqual(payloads, [#"{"stars":5}"#, #"{"stars":5}"#])
+
+        cell.prepareForReuse()
+        XCTAssertTrue(try bind("direct", input: "4") === button)
+        XCTAssertNil(button.menu)
+        XCTAssertFalse(button.showsMenuAsPrimaryAction)
+        cell.prepareForReuse()
+        XCTAssertTrue(try bind("preset", input: "3") === button)
+        XCTAssertEqual(button.configuration?.title, "★3")
+        button.sendActions(for: .touchUpInside)
+        XCTAssertEqual(rows, ["first", "second", "preset"])
+        XCTAssertEqual(payloads, [#"{"stars":5}"#, #"{"stars":5}"#, nil])
+
+        cell.prepareForReuse()
+        XCTAssertTrue(try bind("locked", readOnly: true) === button)
+        XCTAssertFalse(button.isEnabled)
+        button.sendAction(try XCTUnwrap(button.menu?.children.first as? UIAction))
+        cell.prepareForReuse()
+        XCTAssertTrue(try bind("last") === button)
+        XCTAssertTrue(button.isEnabled)
+        XCTAssertTrue(button.showsMenuAsPrimaryAction)
+        button.sendActions(for: .touchUpInside)
+        XCTAssertEqual(rows, ["first", "second", "preset"])
+    }
+
     func testS4AA05RowRatingButtonRequiresExplicitMenuSelection() async throws {
         let initial = ViewSnapshot(sessionId: "sess-view-1", viewId: "recent_imports", title: "Works")
         let driver = ContractViewDriver(initial: initial)

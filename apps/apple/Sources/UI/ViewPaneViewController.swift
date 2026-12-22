@@ -3390,7 +3390,7 @@ final class ViewSectionHeaderView: UICollectionReusableView {
 
 // MARK: - Compact List Row Cell (<= 34pt Height, Wide Columns vs Narrow Single-Row Auto-Collapse)
 
-private final class CompactListRowCell: UICollectionViewCell {
+final class CompactListRowCell: UICollectionViewCell {
     static let reuseId = "CompactListRowCell"
 
     private let stackView = UIStackView()
@@ -3647,10 +3647,14 @@ private final class CompactListRowCell: UICollectionViewCell {
             if btn.configuration?.title != title { btn.configuration?.title = title }
             // Reuse the control, but keep each menu bound to its original row even if
             // a presented menu outlives that row's cell.
-            btn.removeAction(identifiedBy: Self.rowActionID, for: .touchUpInside)
+            if btn.allControlEvents.contains(.touchUpInside) {
+                btn.removeAction(identifiedBy: Self.rowActionID, for: .touchUpInside)
+            }
             let isEnabled = action.enabled && !isReadOnlyCeiling
-            btn.isEnabled = isEnabled
-            btn.alpha = isEnabled ? 1.0 : 0.45
+            if btn.isEnabled != isEnabled {
+                btn.isEnabled = isEnabled
+                btn.alpha = isEnabled ? 1.0 : 0.45
+            }
             btn.accessibilityIdentifier = "trove.row.action.\(row.rowId).\(action.key)"
 
             if let menu = Self.ratingMenu(for: action.key, input: input, send: { payload in
@@ -3658,10 +3662,10 @@ private final class CompactListRowCell: UICollectionViewCell {
                 onTriggerRowAction?(row, action, payload)
             }) {
                 btn.menu = menu
-                btn.showsMenuAsPrimaryAction = true
+                if !btn.showsMenuAsPrimaryAction { btn.showsMenuAsPrimaryAction = true }
             } else {
-                btn.showsMenuAsPrimaryAction = false
-                btn.menu = nil
+                if btn.showsMenuAsPrimaryAction { btn.showsMenuAsPrimaryAction = false }
+                if btn.menu != nil { btn.menu = nil }
                 // Leave explicit action.input values for Rust to parse.
                 let isClear = action.key == "work.clearRating" || action.key == "work.clear_rating"
                 let payload = isClear && input.isEmpty ? #"{"clear":true}"# : nil
