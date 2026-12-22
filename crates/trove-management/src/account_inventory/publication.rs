@@ -740,7 +740,7 @@ pub(super) async fn prepare_publication<'a>(
                 &entry.target_key,
                 &effective_rule.subscription,
             )
-                .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
+            .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
         } else if effective_rule.subscription.initial_window.is_some()
             || effective_rule.subscription.filters.video_quality.is_some()
         {

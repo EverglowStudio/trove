@@ -431,7 +431,7 @@ async fn manual_only_subscription_skips_periodic_polling_and_supports_run_now_an
                 .runtime
                 .next_check_at_ms
                 .is_none())
-            .then_some(())
+        .then_some(())
     })
     .await;
 

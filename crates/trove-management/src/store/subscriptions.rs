@@ -13,9 +13,9 @@ use sea_orm::{ActiveModelTrait, IntoActiveModel};
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     catalog::{
-        ResolvedInitialWindow, SUBSCRIPTION_RUN_CONTEXT_KEY, SubscriptionConfig, SubscriptionFilters,
-        SubscriptionInitialWindow, SubscriptionItem, SubscriptionRoute, SubscriptionRunContext,
-        canonical_rfc3339_utc, subscription_revision_counter,
+        ResolvedInitialWindow, SUBSCRIPTION_RUN_CONTEXT_KEY, SubscriptionConfig,
+        SubscriptionFilters, SubscriptionInitialWindow, SubscriptionItem, SubscriptionRoute,
+        SubscriptionRunContext, canonical_rfc3339_utc, subscription_revision_counter,
     },
     views::SubscriptionTargetCapabilities,
 };
@@ -467,8 +467,7 @@ impl ManagementStore {
             {
                 return Err(Error::Conflict);
             }
-            if scheduled(&row, &item.subscription.config)? == row.next_check_at_ms.is_some()
-            {
+            if scheduled(&row, &item.subscription.config)? == row.next_check_at_ms.is_some() {
                 return Ok(row);
             }
         }
@@ -505,7 +504,9 @@ impl ManagementStore {
                 retry_keys: Set(b"[]".to_vec()),
                 skip_keys: Set(b"[]".to_vec()),
                 seeded: Set(false),
-                next_check_at_ms: Set((draft.config.enabled && !draft.config.manual_only).then_some(now)),
+                next_check_at_ms: Set(
+                    (draft.config.enabled && !draft.config.manual_only).then_some(now)
+                ),
                 active_command_id: Set(None),
                 paused_reason: Set(None),
                 paused_credential_revision: Set(None),
@@ -2100,8 +2101,7 @@ impl ManagementStore {
             if !config.enabled || state.paused_reason.is_some() {
                 return Ok(None);
             }
-        } else if !scheduled(&state, config)?
-            || state.next_check_at_ms.is_none_or(|due| due > now)
+        } else if !scheduled(&state, config)? || state.next_check_at_ms.is_none_or(|due| due > now)
         {
             return Ok(None);
         }
@@ -3240,8 +3240,9 @@ impl ManagementStore {
                 let config = &item.subscription.config;
                 let pending_window = next_window(&queue, config.enabled);
                 let pending = pending_window.is_some();
-                let independent_pending_window = pending_window
-                    .is_some_and(|window| current.window_id.as_deref() != Some(window.window_id.as_str()));
+                let independent_pending_window = pending_window.is_some_and(|window| {
+                    current.window_id.as_deref() != Some(window.window_id.as_str())
+                });
                 if pause || (!config.enabled && !pending) {
                     None
                 } else if automatic {
