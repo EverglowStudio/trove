@@ -1390,6 +1390,47 @@ final class ViewPaneViewController: UIViewController {
 
     // MARK: - Snapshot Rendering
 
+    // A list page entering or leaving a single group keeps its overlapping cells.
+    // Only use positional edits when every retained row still has identical content.
+    private func applyListPage(_ next: ViewSnapshot, sections: [RenderedViewSection]) -> Bool {
+        guard let prior = currentSnapshot, prior.layout == .list, next.layout == .list,
+              prior.generation == next.generation, prior.search == next.search,
+              renderedSections.count == 1, sections.count == 1,
+              renderedSections[0].id == sections[0].id,
+              renderedSections[0].hasVisibleHeader == sections[0].hasVisibleHeader,
+              renderedSections[0].ancestorHeaders == sections[0].ancestorHeaders,
+              let list = listCollectionView, list.window != nil, !list.hasUncommittedUpdates,
+              list.numberOfSections == 1, list.numberOfItems(inSection: 0) == prior.rows.count,
+              let first = prior.rows.first, let incoming = next.rows.first
+        else { return false }
+        let removed = prior.rows.firstIndex { $0.rowId == incoming.rowId } ?? 0
+        let inserted = next.rows.firstIndex { $0.rowId == first.rowId } ?? 0
+        let kept = min(prior.rows.count - removed, next.rows.count - inserted)
+        guard kept > 0, removed == 0 || inserted == 0,
+              prior.rows[removed..<(removed + kept)] == next.rows[inserted..<(inserted + kept)],
+              list.indexPathsForVisibleItems.contains(where: { (removed..<(removed + kept)).contains($0.item) })
+        else { return false }
+        func paths(_ start: Int, _ count: Int) -> [IndexPath] {
+            (0..<count).compactMap { (start..<(start + kept)).contains($0) ? nil : IndexPath(item: $0, section: 0) }
+        }
+        let deletes = paths(removed, prior.rows.count)
+        let additions = paths(inserted, next.rows.count)
+        UIView.performWithoutAnimation {
+            list.performBatchUpdates {
+                currentSnapshot = next
+                renderedSections = sections
+                list.deleteItems(at: deletes)
+                list.insertItems(at: additions)
+            }
+            if let header = list.supplementaryView(
+                forElementKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: 0)
+            ) as? ViewSectionHeaderView {
+                header.configure(section: sections[0])
+            }
+        }
+        return true
+    }
+
     private func applyViewSnapshot(_ snapshot: ViewSnapshot) {
         isApplyingSnapshot = true
         defer { isApplyingSnapshot = false }
@@ -1486,13 +1527,17 @@ final class ViewPaneViewController: UIViewController {
         let rowsChanged = previousLayout != snapshot.layout
             || windowChanged || previousSnapshot?.rows != snapshot.rows
             || previousSnapshot?.sections != snapshot.sections
-        let needsReload = rowsChanged
-            || previousSnapshot?.listColumns != snapshot.listColumns
+        let presentationChanged = previousSnapshot?.listColumns != snapshot.listColumns
             || previousSnapshot?.sourceKind != snapshot.sourceKind
             || previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling
-        currentSnapshot = snapshot
-        if rowsChanged { renderedSections = Self.buildRenderedSections(from: snapshot) }
-        if needsReload {
+        let sections = rowsChanged ? Self.buildRenderedSections(from: snapshot) : renderedSections
+        let pagedList = windowChanged && !presentationChanged
+            && applyListPage(snapshot, sections: sections)
+        if !pagedList {
+            currentSnapshot = snapshot
+            renderedSections = sections
+        }
+        if !pagedList && (rowsChanged || presentationChanged) {
             activeCollection?.reloadData()
         } else if previousSnapshot?.selection != snapshot.selection, let collection = activeCollection {
             // Updating a selection does not invalidate column geometry, buttons or thumbnails.
@@ -1571,7 +1616,7 @@ final class ViewPaneViewController: UIViewController {
 
         // A03/A07: Restore visual scroll anchor + pixel offset after exiting search, switching layouts,
         // or relocating a page — NEVER stomping an exact sliding-window eviction compensation!
-        if !didCompensateSlidingWindow,
+        if !didCompensateSlidingWindow, !pagedList,
            rowsChanged || exitingSearch || previousSnapshot?.generation != snapshot.generation,
            snapshot.layout == .list || snapshot.layout == .gallery,
            !snapshot.rows.isEmpty

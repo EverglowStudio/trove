@@ -6295,6 +6295,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         vp.compactListCollectionView.setContentOffset(CGPoint(x: 0, y: desiredOffsetY), animated: false)
         vp.compactListCollectionView.layoutIfNeeded()
         let savedVisualDelta = cellTopBefore - vp.compactListCollectionView.contentOffset.y
+        let anchorCell = try XCTUnwrap(vp.compactListCollectionView.cellForItem(at: anchorIndexBefore))
 
         // Trigger Page 4 load -> Page 1 (`row-001..row-064`) evicts, window shifts to `row-065..row-256`!
         _ = await host.dispatchView(sessionId: "sess-evict", .requestPage(direction: .next))
@@ -6305,6 +6306,10 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let newIdx = try XCTUnwrap(vp.currentSnapshot?.rows.firstIndex(where: { $0.rowId == "row-170" }))
         let cellTopAfter = try XCTUnwrap(vp.compactListCollectionView.layoutAttributesForItem(at: IndexPath(item: newIdx, section: 0))?.frame.minY)
         let visualDeltaAfter = cellTopAfter - vp.compactListCollectionView.contentOffset.y
+        let visibleAnchor = try XCTUnwrap(vp.compactListCollectionView.cellForItem(at: IndexPath(item: newIdx, section: 0)))
+        XCTAssertEqual(visibleAnchor.accessibilityIdentifier, "trove.view.list.row.row-170")
+        XCTAssertEqual(visibleAnchor.accessibilityIdentifier, anchorCell.accessibilityIdentifier)
+        XCTAssertEqual(vp.staleCollectionRequestCount, 0)
         XCTAssertEqual(visualDeltaAfter, savedVisualDelta, accuracy: 1.0,
                        "A03/E02: Page-4 eviction MUST compensate contentOffset so visible row-170 stays at the exact same screen Y (zero jump)")
 
