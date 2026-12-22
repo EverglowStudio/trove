@@ -9260,8 +9260,12 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     )
     .await
     .expect("dispatch ReRandomizeRule layer 0 on sibling v2");
-    let _ = wait_envelope(&mut v2_states, |s: &ViewSnapshot| {
+    let (_, v2_after_r2) = wait_envelope(&mut v2_states, |s: &ViewSnapshot| {
         s.phase == ViewPhase::Ready && s.definition_version.as_ref() != Some(&ver_after_r1)
+    })
+    .await;
+    let (_, v1_after_r2) = wait_envelope(&mut v1_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready && s.definition_version == v2_after_r2.definition_version
     })
     .await;
 
@@ -9294,7 +9298,19 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     })
     .await;
 
-    let target_row = v1_after_r1
+    fn presented(row: &trove_ui::ViewRow) -> UiRowActionTarget {
+        UiRowActionTarget {
+            row_id: row.row_id.clone(),
+            item_id: row.item_id.clone(),
+            work_id: row.work_id.clone(),
+            binding_json: row
+                .binding
+                .as_ref()
+                .map(|binding| serde_json::to_string(binding).unwrap()),
+        }
+    }
+
+    let target_row = v1_after_r2
         .rows
         .iter()
         .find(|r| {
@@ -9317,9 +9333,55 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
 
     let ac = app.open_action_center().expect("open ActionCenter");
     let mut ac_states = ac.states();
+    // The host can still have the old menu while the live view already owns this row ID.
+    let target = presented(target_row);
+    let other_work = work_ids.iter().find(|id| *id != &target_work_id).unwrap();
+    let stale_targets = [
+        UiRowActionTarget {
+            work_id: Some(other_work.clone()),
+            ..target.clone()
+        },
+        UiRowActionTarget {
+            work_id: None,
+            ..target.clone()
+        },
+        UiRowActionTarget {
+            item_id: target.item_id.is_none().then(|| "stale-item".into()),
+            ..target.clone()
+        },
+        UiRowActionTarget {
+            binding_json: target.binding_json.is_none().then(|| "{}".into()),
+            ..target.clone()
+        },
+        UiRowActionTarget {
+            binding_json: Some(r#"{"binding_id":"old-binding"}"#.into()),
+            ..target.clone()
+        },
+    ];
+    for (index, stale) in stale_targets.into_iter().enumerate() {
+        let command_id = format!("cmd-stale-row-{index}");
+        let rejected = app
+            .dispatch_view_row_action(
+                v1.clone(),
+                stale,
+                "work.rate".into(),
+                command_id.clone(),
+                Some(r#"{"stars":1}"#.into()),
+            )
+            .await;
+        assert!(matches!(rejected, Err(UiFfiError::VersionChanged { .. })));
+        let state: ActionCenterSnapshot =
+            serde_json::from_str(&ac.snapshot().unwrap().json).unwrap();
+        assert!(!state.commands.contains_key(&command_id));
+    }
+    for work in [&target_work_id, other_work] {
+        let item = lib_direct.get(work.clone()).await.unwrap();
+        assert!(!item.properties.contains_key(RATING100));
+    }
+
     app.dispatch_view_row_action(
         v1.clone(),
-        target_row.row_id.clone(),
+        target.clone(),
         "work.rate".into(),
         "cmd-row-rate-5".into(),
         Some(r#"{"stars":5}"#.into()),
@@ -9358,6 +9420,45 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     .await;
     assert_ne!(initial_search_row_ver.as_ref(), Some(&committed_ver));
     assert!(search_updated.search.is_active);
+
+    // Reuse the original menu after a real commit. Rust must use the new OCC version
+    // and the new previous rating for undo, even before Swift receives the update.
+    wait_envelope(&mut v1_states, |s: &ViewSnapshot| {
+        s.rows.iter().any(|r| {
+            r.row_id == target.row_id
+                && r.work_version.as_ref() == Some(&committed_ver)
+                && r.current_rating100 == Some(100)
+        })
+    })
+    .await;
+    ac.dispatch_view_row_action(
+        v1.clone(),
+        target,
+        "work.rate".into(),
+        "cmd-row-rate-4".into(),
+        Some(r#"{"stars":4}"#.into()),
+    )
+    .await
+    .expect("retained menu with fresh OCC");
+    let (_, second) = wait_envelope(&mut ac_states, |s: &ActionCenterSnapshot| {
+        s.commands
+            .get("cmd-row-rate-4")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let record = &second.commands["cmd-row-rate-4"];
+    assert_eq!(
+        record.frozen.expected_version.as_ref(),
+        Some(&committed_ver)
+    );
+    let CommandStatus::Succeeded { receipt } = &record.status else {
+        unreachable!()
+    };
+    assert_eq!(receipt.new_rating100, Some(80));
+    assert_eq!(
+        receipt.undo_token.as_ref().unwrap().restore_rating100,
+        Some(100)
+    );
 
     // 4. Column pagination while `search.is_active` (`ColumnRequestPage` & `ColumnRequestPrevPage`)
     //    AND viewport anchor (`set_viewport_anchor`, JSON `set_viewport_anchor`, `set_visible` +
@@ -9482,7 +9583,7 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     let ro_view_err = app
         .dispatch_view_row_action(
             v1.clone(),
-            target_work_id.clone(),
+            presented(&v1_cur_snap.rows[0]),
             "work.rate".into(),
             "cmd-ro-view-blocked".into(),
             Some("{\"stars\":1}".into()),
@@ -9515,7 +9616,7 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     let ro_app_err = app
         .dispatch_view_row_action(
             v1.clone(),
-            target_work_id.clone(),
+            presented(&v1_cur_snap.rows[0]),
             "work.rate".into(),
             "cmd-ro-app-blocked".into(),
             Some("{\"stars\":1}".into()),
@@ -9556,7 +9657,7 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     app_no_ac
         .dispatch_view_row_action(
             standalone_view.clone(),
-            standalone_row_id.clone(),
+            presented(&standalone_ready.rows[0]),
             "work.rate".into(),
             "cmd-retained-ac-write".into(),
             Some("{\"stars\":3}".into()),

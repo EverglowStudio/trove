@@ -1947,19 +1947,9 @@ impl ViewSnapshot {
         Ok(())
     }
 
-    /// Build a typed `ActionCenter` `ActionIntent` for a row's enabled `available_actions` entry (A05).
-    pub fn build_row_action_intent(
-        &self,
-        row_id: &str,
-        action_key: &str,
-        command_id: String,
-        payload: Option<serde_json::Value>,
-        expected_version: Option<ItemVersion>,
-        active_filter_may_exclude: bool,
-    ) -> Result<crate::action_center::ActionIntent, UiError> {
-        self.check_row_action_allowed(action_key)?;
-        let row = self
-            .rows
+    /// Resolve the action target in presentation order: main rows, inspector file, then columns.
+    pub fn row_for_action(&self, row_id: &str) -> Result<&ViewRow, UiError> {
+        self.rows
             .iter()
             .find(|r| r.row_id == row_id)
             .or_else(|| {
@@ -1979,7 +1969,21 @@ impl ViewSnapshot {
                     "row `{row_id}` is not present in view snapshot `{}`",
                     self.view_id
                 ))
-            })?;
+            })
+    }
+
+    /// Build a typed `ActionCenter` `ActionIntent` for a row's enabled `available_actions` entry (A05).
+    pub fn build_row_action_intent(
+        &self,
+        row_id: &str,
+        action_key: &str,
+        command_id: String,
+        payload: Option<serde_json::Value>,
+        expected_version: Option<ItemVersion>,
+        active_filter_may_exclude: bool,
+    ) -> Result<crate::action_center::ActionIntent, UiError> {
+        self.check_row_action_allowed(action_key)?;
+        let row = self.row_for_action(row_id)?;
         row.build_action_intent(
             action_key,
             command_id,

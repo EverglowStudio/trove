@@ -135,7 +135,7 @@ protocol UiActionCenterDriver: AnyObject, Sendable {
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
     func dispatchViewRowActionDriver(
         view: any UiViewDriver,
-        rowId: String,
+        target: UiRowActionTarget,
         actionKey: String,
         commandId: String,
         payloadJson: String?
@@ -146,7 +146,7 @@ protocol UiActionCenterDriver: AnyObject, Sendable {
 extension UiActionCenterDriver {
     func dispatchViewRowActionDriver(
         view: any UiViewDriver,
-        rowId: String,
+        target: UiRowActionTarget,
         actionKey: String,
         commandId: String,
         payloadJson: String?
@@ -497,7 +497,7 @@ protocol UiAppDriver: AnyObject, Sendable {
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver
     func dispatchViewRowActionDriver(
         view: any UiViewDriver,
-        rowId: String,
+        target: UiRowActionTarget,
         actionKey: String,
         commandId: String,
         payloadJson: String?
@@ -711,7 +711,7 @@ extension UiAppDriver {
 
     func dispatchViewRowActionDriver(
         view: any UiViewDriver,
-        rowId: String,
+        target: UiRowActionTarget,
         actionKey: String,
         commandId: String,
         payloadJson: String?
@@ -719,7 +719,7 @@ extension UiAppDriver {
         let ac = try openActionCenterDriver()
         return try await ac.dispatchViewRowActionDriver(
             view: view,
-            rowId: rowId,
+            target: target,
             actionKey: actionKey,
             commandId: commandId,
             payloadJson: payloadJson
@@ -777,7 +777,7 @@ extension TroveUiInspector: UiInspectorDriver {}
 extension TroveUiActionCenter: UiActionCenterDriver {
     func dispatchViewRowActionDriver(
         view: any UiViewDriver,
-        rowId: String,
+        target: UiRowActionTarget,
         actionKey: String,
         commandId: String,
         payloadJson: String?
@@ -787,7 +787,7 @@ extension TroveUiActionCenter: UiActionCenterDriver {
         }
         return try await dispatchViewRowAction(
             view: rustView,
-            rowId: rowId,
+            target: target,
             actionKey: actionKey,
             commandId: commandId,
             payloadJson: payloadJson
@@ -979,7 +979,7 @@ extension TroveUiApp: UiAppDriver {
 
     func dispatchViewRowActionDriver(
         view: any UiViewDriver,
-        rowId: String,
+        target: UiRowActionTarget,
         actionKey: String,
         commandId: String,
         payloadJson: String?
@@ -987,7 +987,7 @@ extension TroveUiApp: UiAppDriver {
         guard let rustView = view as? TroveUiView else {
             return try await openActionCenterDriver().dispatchViewRowActionDriver(
                 view: view,
-                rowId: rowId,
+                target: target,
                 actionKey: actionKey,
                 commandId: commandId,
                 payloadJson: payloadJson
@@ -995,7 +995,7 @@ extension TroveUiApp: UiAppDriver {
         }
         return try await dispatchViewRowAction(
             view: rustView,
-            rowId: rowId,
+            target: target,
             actionKey: actionKey,
             commandId: commandId,
             payloadJson: payloadJson

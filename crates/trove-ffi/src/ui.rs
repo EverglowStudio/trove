@@ -226,6 +226,34 @@ pub struct UiSnapshotEnvelope {
     pub json: String,
 }
 
+/// Identity captured when the action was presented. Missing IDs and bindings
+/// must match exactly. Versions and rating history belong to the live snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct UiRowActionTarget {
+    pub row_id: String,
+    pub item_id: Option<String>,
+    pub work_id: Option<String>,
+    pub binding_json: Option<String>,
+}
+
+impl UiRowActionTarget {
+    fn check(&self, snapshot: &ViewSnapshot) -> Result<(), UiFfiError> {
+        let row = snapshot.row_for_action(&self.row_id)?;
+        let binding = self
+            .binding_json
+            .as_deref()
+            .map(serde_json::from_str::<trove_ui::RowBinding>)
+            .transpose()
+            .map_err(UiFfiError::invalid_json)?;
+        if self.item_id != row.item_id || self.work_id != row.work_id || binding != row.binding {
+            return Err(UiFfiError::VersionChanged {
+                message: "The row target changed. Choose the action again.".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Typed business fact (or ordered host work directive) delivered via `facts()`.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct UiFactEvent {
@@ -3284,14 +3312,14 @@ impl TroveUiApp {
     pub async fn dispatch_view_row_action(
         &self,
         view: Arc<TroveUiView>,
-        row_id: String,
+        target: UiRowActionTarget,
         action_key: String,
         command_id: String,
         payload_json: Option<String>,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
         let ac = self.open_action_center()?;
-        ac.dispatch_view_row_action(view, row_id, action_key, command_id, payload_json)
+        ac.dispatch_view_row_action(view, target, action_key, command_id, payload_json)
             .await
     }
 
@@ -4776,7 +4804,7 @@ impl TroveUiActionCenter {
     pub async fn dispatch_view_row_action(
         &self,
         view: Arc<TroveUiView>,
-        row_id: String,
+        target: UiRowActionTarget,
         action_key: String,
         command_id: String,
         payload_json: Option<String>,
@@ -4786,7 +4814,9 @@ impl TroveUiActionCenter {
                 "view does not belong to this TroveUiApp instance",
             ));
         }
-        if row_id.trim().is_empty() || action_key.trim().is_empty() || command_id.trim().is_empty()
+        if target.row_id.trim().is_empty()
+            || action_key.trim().is_empty()
+            || command_id.trim().is_empty()
         {
             return Err(UiFfiError::invalid_input(
                 "row_id, action_key, and command_id must be non-empty",
@@ -4829,6 +4859,7 @@ impl TroveUiActionCenter {
         snapshot
             .check_row_action_allowed(&action_key)
             .map_err(UiFfiError::from)?;
+        target.check(&snapshot)?;
         let payload = match payload_json {
             Some(json) if !json.trim().is_empty() => {
                 serde_json::from_str::<serde_json::Value>(&json)
@@ -4839,7 +4870,7 @@ impl TroveUiActionCenter {
         let mut intent = prepare_view_row_action_intent(
             &self.core_library,
             &snapshot,
-            &row_id,
+            &target.row_id,
             &action_key,
             command_id,
             payload,

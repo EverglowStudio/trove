@@ -618,6 +618,20 @@ extension PendingMediaStageWork {
     }
 }
 
+struct RowActionTarget: Equatable, Sendable {
+    let rowId: String
+    let itemId: String?
+    let workId: String?
+    let binding: RowBinding?
+
+    init(_ row: ViewRow) {
+        rowId = row.rowId
+        itemId = row.itemId
+        workId = row.workId
+        binding = row.binding
+    }
+}
+
 private extension ViewSnapshot {
     var selectedInspectorTarget: InspectorTarget? {
         // ExitSearch restores the row ID before replacing the search result page.
@@ -774,8 +788,8 @@ final class UiHostController {
     /// Gate ensuring launch read-only / management permissions are enforced on Rust BEFORE any stream/reconcile write runs (P0-1).
     private(set) var permissionsInitialized: Bool = false
     private var coreStreamsStarted: Bool = false
-    /// Payloads recorded for in-flight `runViewAction` row actions until `action_requested` executes them (A05).
-    private var pendingRowActionPayloads: [String: String] = [:]
+    /// Retain the presented identity across the asynchronous action_requested fact.
+    private var pendingRowActions: [String: (sessionId: String, target: RowActionTarget, payload: String?)] = [:]
     private var isReconcilingPendingSaveAs = false
 
     /// Identifies an attached auxiliary daemon endpoint so repeated Apply reuses unchanged live connections
@@ -2285,6 +2299,8 @@ final class UiHostController {
             // Rust echoes params on the prepared fact, even if a different selection won the race.
             paramsObj["keyboard_work_id"] = .string(workId)
             paramsObj["keyboard_row_id"] = .string(rowId)
+            let binding = keyboardTarget.resolvedBindingId ?? keyboardTarget.target?.bindingId
+            paramsObj["keyboard_binding_id"] = binding.map(JSONValue.string) ?? .null
         }
         if let stars {
             paramsObj["stars"] = .uint(UInt64(stars))
@@ -2622,7 +2638,7 @@ final class UiHostController {
     @discardableResult
     func dispatchViewRowAction(
         sessionId: String,
-        rowId: String,
+        target: RowActionTarget,
         actionKey: String,
         commandId: String = UUIDv7.generate(),
         payloadJson: String? = nil
@@ -2635,7 +2651,10 @@ final class UiHostController {
         do {
             let envelope = try await appDriver.dispatchViewRowActionDriver(
                 view: driver,
-                rowId: rowId,
+                target: UiRowActionTarget(
+                    rowId: target.rowId, itemId: target.itemId, workId: target.workId,
+                    bindingJson: try target.binding.map { try UiJson.encode($0) }
+                ),
                 actionKey: actionKey,
                 commandId: commandId,
                 payloadJson: payloadJson
@@ -2654,26 +2673,26 @@ final class UiHostController {
     func runViewAction(
         sessionId: String,
         actionKey: String,
-        rowId: String? = nil,
+        target: RowActionTarget? = nil,
         commandId: String = UUIDv7.generate(),
         payloadJson: String? = nil
     ) async -> ViewSnapshot? {
         guard !isClosed, !isAuthorizationRevoked else { return viewSnapshots[sessionId] }
         guard let driver = viewDrivers[sessionId] else { return viewSnapshots[sessionId] }
-        if let rowId, !rowId.isEmpty, let payloadJson {
-            pendingRowActionPayloads[commandId] = payloadJson
-        }
         do {
+            if let target {
+                pendingRowActions[commandId] = (sessionId, target, payloadJson)
+            }
             let envelope = try await driver.runActionJson(
                 actionKey: actionKey,
-                rowId: rowId,
+                rowId: target?.rowId,
                 commandId: commandId,
                 payloadJson: payloadJson
             )
             applyViewEnvelope(sessionId: sessionId, envelope: envelope)
             return viewSnapshots[sessionId]
         } catch {
-            pendingRowActionPayloads.removeValue(forKey: commandId)
+            pendingRowActions.removeValue(forKey: commandId)
             recordError(error)
             return viewSnapshots[sessionId]
         }
@@ -4557,16 +4576,16 @@ final class UiHostController {
                    requested.actionKey != "view.rerandomize",
                    requested.actionKey != "rerandomize"
                 {
-                    let payloadJson = pendingRowActionPayloads.removeValue(forKey: requested.commandId)
+                    let pending = pendingRowActions.removeValue(forKey: requested.commandId)
                     if requested.actionKey == "item.open" || requested.actionKey == "item.preview" {
                         _ = await dispatchView(sessionId: sessionId, .openMedia(rowId: rowId, memberIndex: nil))
-                    } else {
+                    } else if let pending, pending.sessionId == sessionId, pending.target.rowId == rowId {
                         _ = await dispatchViewRowAction(
                             sessionId: sessionId,
-                            rowId: rowId,
+                            target: pending.target,
                             actionKey: requested.actionKey,
                             commandId: requested.commandId,
-                            payloadJson: payloadJson
+                            payloadJson: pending.payload
                         )
                     }
                     _ = await dispatchView(sessionId: sessionId, .actionSettled(commandId: requested.commandId))
@@ -4583,6 +4602,7 @@ final class UiHostController {
 
         case "action_failed":
             if let failed = try? UiJson.decode(ViewActionFailedFact.self, from: fact.json) {
+                pendingRowActions.removeValue(forKey: failed.commandId)
                 recordError(failed.error)
                 for observer in viewActionFailedObservers[sessionId, default: [:]].values {
                     observer(failed)
@@ -4613,8 +4633,10 @@ final class UiHostController {
         case let .writePrepared(frozen):
             if case let .object(params) = frozen.params, let work = params["keyboard_work_id"] {
                 guard work == .string(frozen.targetId),
+                      params["keyboard_binding_id"] == (frozen.bindingId.map(JSONValue.string) ?? .null),
                       let inspector = keyboardRatingInspector(paneId: paneId),
                       inspector.resolvedWorkId == frozen.targetId,
+                      (inspector.resolvedBindingId ?? inspector.target?.bindingId) == frozen.bindingId,
                       let rowId = inspector.target?.rowId,
                       params["keyboard_row_id"] == .string(rowId) else { return }
             }

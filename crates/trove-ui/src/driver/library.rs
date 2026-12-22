@@ -5037,28 +5037,7 @@ pub async fn prepare_view_row_action_intent(
     command_id: impl Into<String>,
     params: Value,
 ) -> Result<ActionIntent, UiError> {
-    let row = snapshot
-        .rows
-        .iter()
-        .find(|r| r.row_id == row_id)
-        .or_else(|| {
-            snapshot.column_navigator.as_ref().and_then(|nav| {
-                nav.inspector_file
-                    .as_deref()
-                    .filter(|r| r.row_id == row_id)
-                    .or_else(|| {
-                        nav.columns
-                            .iter()
-                            .find_map(|c| c.rows.iter().find(|r| r.row_id == row_id))
-                    })
-            })
-        })
-        .ok_or_else(|| {
-            UiError::not_found(format!(
-                "row `{row_id}` is not present in view snapshot `{}`",
-                snapshot.view_id
-            ))
-        })?;
+    let row = snapshot.row_for_action(row_id)?;
     if matches!(
         action_key,
         "work.rate" | "work.clearRating" | "work.clear_rating"

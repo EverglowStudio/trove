@@ -863,10 +863,10 @@ final class ViewPaneViewController: UIViewController {
 
     /// Executes a row-level `availableActions` command via Rust `ActionCenter` (A05).
     @discardableResult
-    func triggerRowAction(rowId: String, actionKey: String, payloadJson: String? = nil) async -> ActionCenterSnapshot? {
+    func triggerRowAction(target: RowActionTarget, actionKey: String, payloadJson: String? = nil) async -> ActionCenterSnapshot? {
         await host.dispatchViewRowAction(
             sessionId: sessionId,
-            rowId: rowId,
+            target: target,
             actionKey: actionKey,
             payloadJson: payloadJson
         )
@@ -961,7 +961,6 @@ final class ViewPaneViewController: UIViewController {
         return await host.runViewAction(
             sessionId: sessionId,
             actionKey: "view.rerandomize",
-            rowId: nil,
             commandId: UUIDv7.generate(),
             payloadJson: payloadJson
         )
@@ -1646,12 +1645,14 @@ final class ViewPaneViewController: UIViewController {
         }
         // A visible-window acknowledgement updates the scroll anchor, not the cells.
         // Keep the existing collection and its presentation layer alive while scrolling.
-        let rowsChanged = previousLayout != snapshot.layout
-            || windowChanged || previousSnapshot?.rows != snapshot.rows
+        let structureChanged = previousLayout != snapshot.layout || windowChanged
             || previousSnapshot?.sections != snapshot.sections
+        let rowsChanged = structureChanged || previousSnapshot?.rows != snapshot.rows
         // A menu can outlive a page or even a round trip back to the same row.
-        // Viewport acknowledgements alone must leave the menu usable.
-        if rowsChanged || previousSnapshot?.generation != snapshot.generation
+        // A version-only refresh leaves the visible action and its target intact.
+        let menuRowsChanged = structureChanged || (rowsChanged
+            && previousSnapshot?.rows.elementsEqual(snapshot.rows, by: Self.canRetainListRow) != true)
+        if menuRowsChanged || previousSnapshot?.generation != snapshot.generation
             || previousSnapshot?.search != snapshot.search || previousSnapshot?.selection != snapshot.selection
             || previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling
             || previousSnapshot?.capabilities != snapshot.capabilities || previousSnapshot?.phase != snapshot.phase
@@ -2795,16 +2796,15 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                 widths: listColumnWidths,
                 selected: isSelected,
                 isReadOnlyCeiling: isReadOnly,
-                onTriggerRowAction: { [weak self, itemId = row.itemId, workId = row.workId, binding = row.binding]
-                    rowId, action, payloadJson in
+                onTriggerRowAction: { [weak self, presented = RowActionTarget(row)] rowId, action, payloadJson in
                     Task { @MainActor in
                         // A retained button owns an identity, never a stale page version or index path.
                         guard let self, let current = self.currentSnapshot,
                               !current.readOnlyCeiling, self.currentTargetStatus?.readOnlyCeiling != true,
                               let target = current.rows.first(where: { $0.rowId == rowId }),
-                              target.itemId == itemId, target.workId == workId, target.binding == binding,
+                              RowActionTarget(target) == presented,
                               target.availableActions.contains(action), action.enabled else { return }
-                        _ = await self.triggerRowAction(rowId: rowId, actionKey: action.key, payloadJson: payloadJson)
+                        _ = await self.triggerRowAction(target: presented, actionKey: action.key, payloadJson: payloadJson)
                     }
                 }
             )
@@ -2883,7 +2883,8 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
         let currentPane: @MainActor () -> ViewPaneViewController? = { [weak self, weak collectionView] in
             guard let self, let collectionView, self.rowMenuGeneration == generation,
                   !self.host.isClosed, !self.host.isAuthorizationRevoked,
-                  self.activeCollection === collectionView, self.row(at: path) == target else { return nil }
+                  self.activeCollection === collectionView, let current = self.row(at: path),
+                  Self.canRetainListRow(current, target) else { return nil }
             return self
         }
 
@@ -2919,7 +2920,7 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                               pane.currentSnapshot?.readOnlyCeiling == false,
                               pane.currentTargetStatus?.readOnlyCeiling != true else { return }
                         _ = await pane.triggerRowAction(
-                            rowId: target.rowId, actionKey: action.key, payloadJson: payload
+                            target: RowActionTarget(target), actionKey: action.key, payloadJson: payload
                         )
                     }
                 }

@@ -747,6 +747,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
     struct State {
         var revision: UInt64 = 1
         var snapshot: ViewSnapshot
+        var unpublishedSnapshot: ViewSnapshot?
         var persistedWideColumns: [ListColumnSpec]
         var preSearchSelection: String?
         var preSearchAnchor: ViewAnchor?
@@ -881,9 +882,15 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         box.withLock { $0.onRerandomized = handler }
     }
 
+    // Keep viewport replies on the delivered page while synchronous reads see the writer's new page.
+    func stageSnapshot(_ next: ViewSnapshot) {
+        box.withLock { $0.unpublishedSnapshot = next }
+    }
+
     func pushCustomSnapshot(_ transform: (ViewSnapshot) -> ViewSnapshot) throws {
         let env: UiSnapshotEnvelope = try box.withLock { s in
             s.revision += 1
+            s.unpublishedSnapshot = nil
             s.snapshot = transform(s.snapshot)
             return UiSnapshotEnvelope(revision: s.revision, generation: s.snapshot.generation, json: try UiJson.encode(s.snapshot))
         }
@@ -892,7 +899,8 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
 
     func snapshot() throws -> UiSnapshotEnvelope {
         try box.withLock { s in
-            UiSnapshotEnvelope(revision: s.revision, generation: s.snapshot.generation, json: try UiJson.encode(s.snapshot))
+            let current = s.unpublishedSnapshot ?? s.snapshot
+            return UiSnapshotEnvelope(revision: s.revision, generation: current.generation, json: try UiJson.encode(current))
         }
     }
 
@@ -1629,7 +1637,7 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
                 if cur.canRate, let workId = cur.resolvedWorkId ?? cur.detail?.disambiguation.resolvedWorkId ?? cur.target?.workId {
                     let frozen = FrozenWriteTarget(
                         targetId: workId,
-                        bindingId: cur.resolvedBindingId ?? cur.detail?.disambiguation.resolvedBindingId,
+                        bindingId: cur.resolvedBindingId ?? cur.detail?.disambiguation.resolvedBindingId ?? cur.target?.bindingId,
                         expectedVersion: cur.detail?.expectedVersion,
                         actionKey: actionKey,
                         params: paramsVal
@@ -1825,17 +1833,22 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
 
     func dispatchViewRowActionDriver(
         view: any UiViewDriver,
-        rowId: String,
+        target: UiRowActionTarget,
         actionKey: String,
         commandId: String,
         payloadJson: String?
     ) async throws -> UiSnapshotEnvelope {
+        let rowId = target.rowId
         let viewSnap = try UiJson.decode(ViewSnapshot.self, from: try view.snapshot().json)
         if viewSnap.readOnlyCeiling {
             throw UiError(code: .permissionDenied, message: "Cannot execute row action \(actionKey) while read-only")
         }
         guard let row = viewSnap.rows.first(where: { $0.rowId == rowId }) else {
             throw UiError(code: .notFound, message: "Row \(rowId) not found")
+        }
+        let binding = try target.bindingJson.map { try UiJson.decode(RowBinding.self, from: $0) }
+        guard row.itemId == target.itemId, row.workId == target.workId, row.binding == binding else {
+            throw UiError(code: .versionChanged, message: "Row target changed")
         }
         guard let action = row.availableActions.first(where: { $0.key == actionKey && $0.enabled }) else {
             throw UiError(code: .permissionDenied, message: "Action \(actionKey) is not enabled on row \(rowId)")
@@ -6511,6 +6524,61 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(app.actionCenter.rowActionDispatches.map { $0.rowId }, ["r32"])
     }
 
+    func testRetainedRatingMenusCheckLiveTargetBeforeSwiftConsumesReplacement() async throws {
+        let rate = AvailableAction(key: "work.rate", scope: .row, enabled: true, disabledReason: nil, input: "stars")
+        func row(work: String?, binding: String = "binding-a", version: UInt32 = 1) -> ViewRow {
+            ViewRow(rowId: "group/file", itemId: "file", workId: work,
+                    binding: RowBinding(bindingId: binding, fileId: "file"), title: "File",
+                    availableActions: [rate], workVersion: [ItemPeerVersion(peerId: "1", counter: version)])
+        }
+        let original = row(work: "a")
+        func page(_ row: ViewRow) -> ViewSnapshot {
+            ViewSnapshot(sessionId: "sess-view-1", viewId: "recent_imports", title: "Similar",
+                         sourceKind: .similar, rows: [row])
+        }
+        let driver = ContractViewDriver(initial: page(original))
+        let pane = try await mountPagedList(driver)
+        let app = try XCTUnwrap(pane.host.appDriver as? ContractAppDriver)
+        let list = pane.compactListCollectionView
+        list.layoutIfNeeded()
+        let button = try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.group/file.work.rate", in: list) as? UIButton)
+        let choice = try XCTUnwrap(button.menu?.children.first as? UIAction)
+        let menu = try XCTUnwrap(pane.rowContextMenu(in: list, at: IndexPath(item: 0, section: 0)))
+        let rating = try XCTUnwrap(menu.children.compactMap { $0 as? UIMenu }.first)
+        let contextChoice = try XCTUnwrap(rating.children[1] as? UIAction)
+        var errors: [String] = []
+        pane.host.onErrorPresented = { errors.append($0) }
+
+        // Advance the writer without publishing the state stream. The retained menu and
+        // Swift's own identity guard still see A throughout these dispatches.
+        driver.stageSnapshot(page(row(work: "b")))
+        button.sendAction(choice)
+        try await eventually { errors.count == 1 }
+        driver.stageSnapshot(page(row(work: "a", binding: "binding-b")))
+        button.sendAction(contextChoice)
+        try await eventually { errors.count == 2 }
+        driver.stageSnapshot(page(row(work: nil)))
+        button.sendAction(choice)
+        try await eventually { errors.count == 3 }
+        XCTAssertEqual(errors, Array(repeating: "Row target changed", count: 3))
+        XCTAssertEqual(pane.currentSnapshot?.rows.first, original)
+        XCTAssertTrue(app.actionCenter.rowActionDispatches.isEmpty)
+        XCTAssertTrue(app.actionCenter.committedReceipts.isEmpty)
+        XCTAssertNil(app.actionCenter.currentRating(for: "a"))
+        XCTAssertNil(app.actionCenter.currentRating(for: "b"))
+
+        let updated = row(work: "a", version: 2)
+        try driver.pushCustomSnapshot { _ in page(updated) }
+        try await eventually { pane.currentSnapshot?.rows.first == updated }
+        // The menu was created at v1, Swift sees v2 and the writer is already at v3.
+        driver.stageSnapshot(page(row(work: "a", version: 3)))
+        app.actionCenter.setWorkState(workId: "a", rating100: nil, versionCounter: 3)
+        button.sendAction(contextChoice)
+        try await eventually { app.actionCenter.currentRating(for: "a") == 80 }
+        XCTAssertEqual(app.actionCenter.committedReceipts.map(\.workId), ["a"])
+        XCTAssertEqual(app.actionCenter.committedReceipts.first?.confirmedVersion.first?.counter, 4)
+    }
+
     func testListRebindsChangedContentAndPermissionsEvenWithSameRowID() async throws {
         let column = ListColumnSpec(fieldKey: "work.title", label: "Title", width: 240, minWidth: 140,
                                     sortable: true, compactPriority: 0)
@@ -7446,7 +7514,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
 }
 
 extension WorkspaceUIKitContracts {
-    private func keyboardInspector(_ number: Int, generation: UInt64) -> InspectorSnapshot {
+    private func keyboardInspector(_ number: Int, generation: UInt64, binding: String? = nil) -> InspectorSnapshot {
         let work = "work-\(number)"
         return InspectorSnapshot(
             generation: generation, phase: .ready,
@@ -7456,7 +7524,7 @@ extension WorkspaceUIKitContracts {
             ),
             detail: InspectorDetail(
                 title: work, rating100: nil,
-                disambiguation: .singleWork(workId: work, workTitle: work, rating100: nil)
+                disambiguation: .singleWork(workId: work, workTitle: work, bindingId: binding, rating100: nil)
             ),
             canPreview: true, canRate: true, resolvedWorkId: work
         )
@@ -7843,6 +7911,11 @@ extension WorkspaceUIKitContracts {
         )
         try driver.setSnapshot(keyboardInspector(1, generation: 4))
         try await eventually { host.keyboardRatingInspector(paneId: pane)?.generation == 4 }
+        // A frozen write for a new binding of the same work must not consume the old key.
+        let presented = try XCTUnwrap(host.keyboardRatingInspector(paneId: pane))
+        try driver.setSnapshot(keyboardInspector(1, generation: 5, binding: "replacement"))
+        await host.requestInspectorRating(paneId: pane, stars: 5, keyboardTarget: presented)
+        try await eventually { host.keyboardRatingInspector(paneId: pane)?.generation == 5 }
         // A delayed stream event must not interfere with a valid write after recovery.
         try driver.replay(keyboardInspector(2, generation: 2))
         root.handleKeyRate4()
