@@ -3,6 +3,43 @@ import TroveFfiApple
 import UIKit
 import WeftMediaApple
 
+/// Commit at the end of the drag. Playback reports must not move the thumb under the pointer.
+@MainActor
+final class MediaSeekSlider: UISlider {
+    var onCommit: ((UInt64) -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        accessibilityIdentifier = "trove.video-seek"
+        accessibilityLabel = "Playback position"
+        isContinuous = false
+        isEnabled = false
+        addTarget(self, action: #selector(commit), for: .valueChanged)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func resetTarget() {
+        cancelTracking(with: nil)
+        isEnabled = false
+        value = 0
+    }
+
+    func display(positionMs: UInt64, durationMs: UInt64) {
+        guard !isTracking, durationMs > 0 else { return }
+        maximumValue = Float(durationMs)
+        value = Float(min(positionMs, durationMs))
+        isEnabled = true
+    }
+
+    @objc private func commit() {
+        guard isEnabled, value.isFinite, value >= 0, value < Float(UInt64.max) else { return }
+        onCommit?(UInt64(value))
+    }
+}
+
+
 /// Pure UIKit Media Stage hosting native `VideoSurface.SurfaceView` (`CAMetalLayer` + `MPVVideoBackend`),
 /// `ImageStageView` (`ImagePresentation`), and `ComicStageView` (`ComicPresentation`).
 /// Supports independent dual simultaneous libmpv playback coordinated by Rust `TroveUiWorkspace`
@@ -95,13 +132,15 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private let maximizeButton = UIButton(type: .system)
 
     private let bottomOverlayBar = UIView()
+    private let leadingTransportSpace = UIView()
+    private let trailingTransportSpace = UIView()
     private let prevWorkButton = UIButton(type: .system)
     private let prevItemButton = UIButton(type: .system)
     private let playPauseButton = UIButton(type: .system)
     private let nextItemButton = UIButton(type: .system)
     private let nextWorkButton = UIButton(type: .system)
     private let positionLabel = UILabel()
-    private let seekSlider = UISlider()
+    private let seekSlider = MediaSeekSlider()
     private let muteButton = UIButton(type: .system)
     private let volumeSlider = UISlider()
 
@@ -605,11 +644,16 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         positionLabel.text = "0:00"
         positionLabel.accessibilityIdentifier = "trove.video-position"
 
-        seekSlider.minimumValue = 0
-        seekSlider.maximumValue = 1
-        seekSlider.value = 0
-        seekSlider.accessibilityIdentifier = "trove.video-seek"
-        seekSlider.addTarget(self, action: #selector(handleSeekCommitted), for: [.touchUpInside, .touchUpOutside])
+        seekSlider.onCommit = { [weak self] targetMs in
+            guard let snapshot = self?.currentSnapshot,
+                  snapshot.currentTarget?.mediaKind.supportsAudio == true else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.currentSnapshot?.mediaGeneration == snapshot.mediaGeneration,
+                      self.currentSnapshot?.currentTarget == snapshot.currentTarget,
+                      !self.host.isClosed, !self.host.isAuthorizationRevoked else { return }
+                _ = await self.performExplicitUserSeek(targetMs: targetMs)
+            }
+        }
 
         muteButton.setImage(UIImage(systemName: "speaker.slash.fill"), for: .normal)
         muteButton.tintColor = .white
@@ -620,7 +664,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         volumeSlider.maximumValue = 1
         volumeSlider.value = 1
         volumeSlider.accessibilityIdentifier = "trove.media.volume"
-        volumeSlider.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        let volumeWidth = volumeSlider.widthAnchor.constraint(equalToConstant: 72)
+        volumeWidth.priority = .defaultHigh
+        volumeWidth.isActive = true
         volumeSlider.addTarget(self, action: #selector(handleVolumeChanged), for: .valueChanged)
 
         let transportStack = UIStackView(arrangedSubviews: [
@@ -634,6 +680,11 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             muteButton,
             volumeSlider,
         ])
+        // Center the remaining navigation controls when a still image has no timeline.
+        transportStack.insertArrangedSubview(leadingTransportSpace, at: 0)
+        transportStack.addArrangedSubview(trailingTransportSpace)
+        leadingTransportSpace.widthAnchor.constraint(equalTo: trailingTransportSpace.widthAnchor).isActive = true
+        seekSlider.setContentHuggingPriority(.defaultLow, for: .horizontal)
         transportStack.axis = .horizontal
         transportStack.alignment = .center
         transportStack.spacing = 6
@@ -740,14 +791,28 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         button.tintColor = .white
         button.accessibilityIdentifier = id
         button.addTarget(self, action: action, for: .touchUpInside)
-        button.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        let width = button.widthAnchor.constraint(equalToConstant: 26)
+        width.priority = .defaultHigh
+        width.isActive = true
         button.heightAnchor.constraint(equalToConstant: 26).isActive = true
     }
 
     // MARK: - Snapshot & Work Execution
 
     private func applyStageSnapshot(_ snapshot: MediaStageSnapshot) {
+        if snapshot.mediaGeneration != currentSnapshot?.mediaGeneration ||
+            snapshot.currentTarget?.fileId != currentSnapshot?.currentTarget?.fileId {
+            seekSlider.resetTarget()
+        }
         currentSnapshot = snapshot
+        let timed = snapshot.currentTarget?.mediaKind.supportsAudio == true
+        for control in [playPauseButton, positionLabel, seekSlider, muteButton, volumeSlider] as [UIView] {
+            if control.isHidden == timed { control.isHidden = !timed }
+        }
+        if leadingTransportSpace.isHidden != timed {
+            leadingTransportSpace.isHidden = timed
+            trailingTransportSpace.isHidden = timed
+        }
 
         titleLabel.text = snapshot.currentTarget?.title ?? "Media Stage"
 
@@ -780,9 +845,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         let effectivePosMs = snapshot.restorePendingPositionMs ?? snapshot.positionMs
         let posSec = Double(effectivePosMs) / 1000.0
         positionLabel.text = Self.formatTime(seconds: posSec)
-        if let dur = snapshot.durationMs, dur > 0 {
-            seekSlider.maximumValue = Float(dur)
-            seekSlider.value = Float(min(effectivePosMs, dur))
+        if timed, let dur = snapshot.durationMs {
+            seekSlider.display(positionMs: effectivePosMs, durationMs: dur)
         }
 
         if snapshot.userMuted {
@@ -1168,9 +1232,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
         let durMs = state.capabilities?.durationUs.map { $0 / 1_000 }
         positionLabel.text = Self.formatTime(seconds: Double(posMs) / 1000.0)
-        if let durMs, durMs > 0 {
-            seekSlider.maximumValue = Float(durMs)
-            seekSlider.value = Float(min(posMs, durMs))
+        if let durMs {
+            seekSlider.display(positionMs: posMs, durationMs: durMs)
         }
         let observedFileId = currentSnapshot?.currentTarget?.fileId
         let isPlaying = (state.phase == .playing)
@@ -1510,15 +1573,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     @objc private func handleNextWork() { performNavigateNextWork() }
     @objc private func handlePrevItem() { performNavigatePrevItem() }
     @objc private func handleNextItem() { performNavigateNextItem() }
-
-    @objc private func handleSeekCommitted() {
-        // 3A-P1-4 & B05: Dispatch ONE explicit Rust MediaStageIntent.seek (including seek to 0)
-        // and clear restore protection cleanly!
-        let targetMs = UInt64(max(0, seekSlider.value))
-        Task { @MainActor [weak self] in
-            _ = await self?.performExplicitUserSeek(targetMs: targetMs)
-        }
-    }
 
     @objc private func handleMuteTapped() {
         let nextMuted = !(currentSnapshot?.userMuted ?? effectiveMuted)

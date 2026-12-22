@@ -263,6 +263,7 @@ final class VideoPresentationContracts: XCTestCase {
             "source": source.group, "group": source.group, "seekUs": input.seekUs, "lanVerified": false,
             "firstRGB": input.firstRGB, "seekRGB": input.seekRGB,
             "requested": count, "completed": samples.count, "timingResult": "incomplete",
+            "seekOrigin": "mediaSliderCommit",
             "samples": try JSONSerialization.jsonObject(with: JSONEncoder().encode(samples)),
             "openMs": samples.map(\.openMs), "seekMs": samples.map(\.seekMs)
         ]
@@ -402,10 +403,29 @@ final class VideoPresentationContracts: XCTestCase {
         do {
             let initial = session.snapshot().generation
             let first = try await awaitFrame(initial, openStart, 0, input.firstRGB)
+            // Time the same non-continuous slider commit used by the media pane.
+            // The probe owns the Rust session directly and does not synthesize a pointer.
+            let slider = MediaSeekSlider()
+            slider.frame = CGRect(x: 12, y: surface.bounds.maxY - 40, width: surface.bounds.width - 24, height: 32)
+            surface.addSubview(slider)
+            defer { slider.removeFromSuperview() }
+            let duration = try XCTUnwrap(session.snapshot().capabilities?.durationUs)
+            slider.display(positionMs: 0, durationMs: duration / 1_000)
+            slider.value = Float(input.seekUs / 1_000)
+            var generation: UInt64?
+            slider.onCommit = { positionMs in
+                guard generation == nil, positionMs * 1_000 == input.seekUs,
+                      let request = try? session.command(command: .seek(positionUs: positionMs * 1_000)),
+                      request.source == source, request.generation > initial else {
+                    XCTFail("Expected one seek on the original media session")
+                    return
+                }
+                generation = request.generation
+            }
             let seekStart = CACurrentMediaTime()
-            let request = try session.command(command: .seek(positionUs: input.seekUs))
-            guard request.source == source, request.generation > initial else { throw Failure.playback }
-            let seek = try await awaitFrame(request.generation, seekStart, input.seekUs, input.seekRGB)
+            slider.sendActions(for: .valueChanged)
+            guard let generation else { throw Failure.playback }
+            let seek = try await awaitFrame(generation, seekStart, input.seekUs, input.seekRGB)
             if let concurrentRead {
                 // Exercise a real playing interval outside both timed samples.
                 try await verifyMountReadDuringPlayback(session, trigger: concurrentRead, from: input.seekUs)

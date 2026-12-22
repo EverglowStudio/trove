@@ -5399,9 +5399,19 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let splitMediaPane = try XCTUnwrap(host.workspaceSnapshot?.activeTab?.root.collectPanes().first(where: { $0.mediaState != nil }))
         let mediaVC = try XCTUnwrap(root.paneTreeController.mediaStageController(for: splitMediaPane.paneId))
         try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "f-vid-3" }
+        let timeline = try XCTUnwrap(findView(withAccessibilityId: "trove.video-seek", in: mediaVC.view) as? MediaSeekSlider)
+        let volume = try XCTUnwrap(findView(withAccessibilityId: "trove.media.volume", in: mediaVC.view))
+        XCTAssertFalse(timeline.isHidden)
+        XCTAssertFalse(volume.isHidden)
+        XCTAssertFalse(timeline.isContinuous)
         // ← steps backward to member #1 (`f-img-2`), proving full multi-member sequence is active!
         mediaVC.performNavigatePrevItem()
         try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "f-img-2" }
+
+        XCTAssertTrue(timeline.isHidden)
+        XCTAssertFalse(timeline.isEnabled)
+        XCTAssertTrue(volume.isHidden)
+        XCTAssertFalse(try XCTUnwrap(findView(withAccessibilityId: "trove.media.prev-item", in: mediaVC.view)).isHidden)
 
         // 2. P1-8: Concurrent `ensureViewSession` calls for the same sessionId MUST coalesce to ONE open!
         appDriver.openViewDelayMs.withLock { $0 = 40 }
