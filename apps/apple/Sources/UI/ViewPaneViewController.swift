@@ -443,6 +443,11 @@ final class ViewPaneViewController: UIViewController {
     // 1) Compact List Mode
     private let listContainer = UIView()
     private let stickyHeaderView = StickyListHeaderView()
+    private var listActionWidth: Double = 0
+    private var fittedListWidth: Double = 0
+    private var listColumnWidths: [Double] = []
+    private var listTapStart: (rowId: String, count: Int)?
+    private var lastListClickRowId: String?
     private var stickyHeaderHeightConstraint: NSLayoutConstraint!
     private var listCollectionView: UICollectionView!
 
@@ -650,7 +655,14 @@ final class ViewPaneViewController: UIViewController {
         updateInspectorVisibility()
 
         let contentWidth = Double(contentArea.bounds.width)
-        if contentWidth > 20, abs(contentWidth - lastReportedWidth) > 2.0 {
+        if !isApplyingSnapshot, let snapshot = currentSnapshot, snapshot.layout == .list,
+           contentWidth > 1, contentWidth != fittedListWidth {
+            updateListWidths(snapshot, resizeVisibleCells: true)
+        }
+        let crossedCompactThreshold = currentSnapshot.map {
+            $0.layout == .list && (contentWidth < $0.listColumns.minWideWidth) != (lastReportedWidth < $0.listColumns.minWideWidth)
+        } ?? false
+        if contentWidth > 20, abs(contentWidth - lastReportedWidth) > 2.0 || crossedCompactThreshold {
             lastReportedWidth = contentWidth
             dispatchViewIntent(.setAvailableWidth(width: contentWidth))
         }
@@ -1208,10 +1220,15 @@ final class ViewPaneViewController: UIViewController {
         listCollectionView.accessibilityIdentifier = "trove.view.compact-list"
         listContainer.addSubview(listCollectionView)
 
-        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleListDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        doubleTap.delaysTouchesBegan = false
-        listCollectionView.addGestureRecognizer(doubleTap)
+        // Use one immediate click path. A separate double-tap recognizer can delay or
+        // cancel the collection's selection while waiting for the second click.
+        listCollectionView.allowsSelection = false
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleListTap(_:)))
+        tap.delegate = self
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        tap.cancelsTouchesInView = false
+        listCollectionView.addGestureRecognizer(tap)
 
         stickyHeaderHeightConstraint = stickyHeaderView.heightAnchor.constraint(equalToConstant: Self.stickyHeaderHeight)
         NSLayoutConstraint.activate([
@@ -1409,6 +1426,31 @@ final class ViewPaneViewController: UIViewController {
 
     // MARK: - Snapshot Rendering
 
+    // Fit once for the entire resident window, including rows outside the viewport.
+    // A divider drag can resize the pane before Rust returns the next column snapshot.
+    private func updateListWidths(_ snapshot: ViewSnapshot, resizeVisibleCells: Bool) {
+        let layout = snapshot.listColumns
+        fittedListWidth = contentArea.bounds.width > 1 ? Double(contentArea.bounds.width) : layout.availableWidth
+        let budget = max(1, fittedListWidth - listActionWidth)
+        let compact = layout.isCompact || layout.visibleColumns.isEmpty
+        let widths = compact ? [budget] : ListColumnWidthFitter.fittedWidths(
+            for: layout.visibleColumns, availableWidth: budget
+        )
+        stickyHeaderView.configure(
+            columns: compact ? [] : layout.visibleColumns,
+            widths: compact ? [] : widths,
+            activeSortField: snapshot.activeSortField,
+            activeSortDirection: snapshot.activeSortDirection
+        )
+        guard listColumnWidths != widths else { return }
+        listColumnWidths = widths
+        if resizeVisibleCells {
+            for case let cell as CompactListRowCell in listCollectionView.visibleCells {
+                cell.updateWidths(widths)
+            }
+        }
+    }
+
     // A list page entering or leaving a single group keeps its overlapping cells.
     // Only use positional edits when every retained row still has identical content.
     private func applyListPage(_ next: ViewSnapshot, sections: [RenderedViewSection]) -> Bool {
@@ -1555,10 +1597,27 @@ final class ViewPaneViewController: UIViewController {
         let rowsChanged = previousLayout != snapshot.layout
             || windowChanged || previousSnapshot?.rows != snapshot.rows
             || previousSnapshot?.sections != snapshot.sections
-        let presentationChanged = previousSnapshot?.listColumns != snapshot.listColumns
-            || previousSnapshot?.sourceKind != snapshot.sourceKind
+        let columnsChanged = previousSnapshot?.listColumns != snapshot.listColumns
+        let rebuildColumns = columnsChanged && (snapshot.layout != .list
+            || previousSnapshot?.listColumns.visibleColumns != snapshot.listColumns.visibleColumns
+            || previousSnapshot?.listColumns.isCompact != snapshot.listColumns.isCompact)
+        let presentationChanged = rebuildColumns || previousSnapshot?.sourceKind != snapshot.sourceKind
             || previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling
         let sections = rowsChanged ? Self.buildRenderedSections(from: snapshot) : renderedSections
+        if previousLayout != snapshot.layout || previousSnapshot?.generation != snapshot.generation {
+            listTapStart = nil
+            lastListClickRowId = nil
+        }
+        if snapshot.layout == .list {
+            if rowsChanged {
+                listActionWidth = CompactListRowCell.actionWidth(for: snapshot.rows)
+            }
+            if rowsChanged || columnsChanged
+                || previousSnapshot?.activeSortField != snapshot.activeSortField
+                || previousSnapshot?.activeSortDirection != snapshot.activeSortDirection {
+                updateListWidths(snapshot, resizeVisibleCells: !presentationChanged && previousLayout == .list)
+            }
+        }
         let pagedList = windowChanged && !exitingSearch && !presentationChanged
             && applyListPage(snapshot, sections: sections)
         if !pagedList {
@@ -1612,15 +1671,6 @@ final class ViewPaneViewController: UIViewController {
             let showHeader = !snapshot.listColumns.isCompact && snapshot.listColumns.showStickyHeader
             stickyHeaderView.isHidden = !showHeader
             stickyHeaderHeightConstraint.constant = showHeader ? Self.stickyHeaderHeight : 0
-            let fittedAvailableWidth = contentArea.bounds.width > 1
-                ? Double(contentArea.bounds.width)
-                : snapshot.listColumns.availableWidth
-            stickyHeaderView.configure(
-                columns: snapshot.listColumns.visibleColumns,
-                availableWidth: fittedAvailableWidth,
-                activeSortField: snapshot.activeSortField,
-                activeSortDirection: snapshot.activeSortDirection
-            )
             if preserveViewport && (!pagedList || oldFirstRowId != newFirstRowId) {
                 didCompensateSlidingWindow = compensateSlidingWindowOffset(
                     in: listCollectionView,
@@ -2562,13 +2612,42 @@ final class ViewPaneViewController: UIViewController {
         }
     }
 
-    @objc private func handleListDoubleTap(_ gesture: UITapGestureRecognizer) {
-        let pt = gesture.location(in: listCollectionView)
-        guard let indexPath = listCollectionView.indexPathForItem(at: pt),
-              let row = row(at: indexPath)
-        else { return }
-        Task { @MainActor in
-            _ = await host.dispatchView(sessionId: sessionId, .openMedia(rowId: row.rowId, memberIndex: nil))
+    func beginListTap(on hit: UIView?, count: Int) -> Bool {
+        listTapStart = nil
+        defer { if listTapStart == nil { lastListClickRowId = nil } }
+        guard activeCollection === listCollectionView else { return false }
+        var current = hit
+        while let view = current {
+            if view is UIControl { return false }
+            if let cell = view as? CompactListRowCell,
+               let path = listCollectionView.indexPath(for: cell),
+               let row = row(at: path) {
+                listTapStart = (row.rowId, count)
+                return true
+            }
+            current = view.superview
+        }
+        return false
+    }
+
+    @objc private func handleListTap(_ gesture: UITapGestureRecognizer) {
+        finishListTap(at: gesture.location(in: listCollectionView))
+    }
+
+    func finishListTap(at point: CGPoint) {
+        defer { listTapStart = nil }
+        guard let start = listTapStart, activeCollection === listCollectionView,
+              let path = listCollectionView.indexPathForItem(at: point),
+              let row = row(at: path), row.rowId == start.rowId else { return }
+        if start.count == 2, lastListClickRowId == row.rowId {
+            lastListClickRowId = nil
+            dispatchViewIntent(.openMedia(rowId: row.rowId, memberIndex: nil))
+        } else {
+            lastListClickRowId = row.rowId
+            selectRowForInspector(row)
+            if toolbarView.searchField.isFirstResponder {
+                toolbarView.searchField.resignFirstResponder()
+            }
         }
     }
 
@@ -2580,6 +2659,12 @@ final class ViewPaneViewController: UIViewController {
         Task { @MainActor in
             _ = await host.dispatchView(sessionId: sessionId, .openMedia(rowId: row.rowId, memberIndex: nil))
         }
+    }
+}
+
+extension ViewPaneViewController: UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        beginListTap(on: touch.view, count: touch.tapCount)
     }
 }
 
@@ -2633,15 +2718,12 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                 withReuseIdentifier: CompactListRowCell.reuseId,
                 for: indexPath
             ) as! CompactListRowCell
-            let fittedAvailableWidth = contentArea.bounds.width > 1
-                ? Double(contentArea.bounds.width)
-                : snapshot.listColumns.availableWidth
             let isReadOnly = snapshot.readOnlyCeiling || (currentTargetStatus?.readOnlyCeiling ?? false)
             cell.configure(
                 row: row,
                 sourceKind: snapshot.sourceKind,
                 columnsLayout: snapshot.listColumns,
-                availableWidth: fittedAvailableWidth,
+                widths: listColumnWidths,
                 selected: isSelected,
                 isReadOnlyCeiling: isReadOnly,
                 onTriggerRowAction: { [weak self] targetRow, action, payloadJson in
@@ -2708,8 +2790,16 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
         return CGSize(width: max(1, collectionView.bounds.width), height: height)
     }
 
+    func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+        // Prefetched cells can miss a divider drag or a page changing the action budget.
+        if collectionView === listCollectionView {
+            (cell as? CompactListRowCell)?.updateWidths(listColumnWidths)
+        }
+    }
+
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
-        guard collectionView === activeCollection, let row = row(at: indexPath) else { return }
+        guard collectionView === galleryCollectionView, collectionView === activeCollection,
+              let row = row(at: indexPath) else { return }
         selectRowForInspector(row)
     }
 
@@ -2777,12 +2867,13 @@ enum ListColumnWidthFitter {
     static func fittedWidths(for columns: [ListColumnSpec], availableWidth: Double) -> [Double] {
         guard !columns.isEmpty else { return [] }
         let preferred = columns.map { max($0.minWidth, $0.width) }
-        guard availableWidth > 1 else { return preferred }
+        guard availableWidth > 0 else { return preferred }
         let totalPreferred = preferred.reduce(0, +)
         guard totalPreferred > availableWidth else { return preferred }
         let totalMin = columns.map(\.minWidth).reduce(0, +)
         if availableWidth <= totalMin {
-            return columns.map(\.minWidth)
+            // Rust's minimums apply to the full pane, before the action strip.
+            return columns.map { $0.minWidth * availableWidth / totalMin }
         }
         let excessAvailable = availableWidth - totalMin
         let totalShrinkable = max(1e-6, totalPreferred - totalMin)
@@ -2856,14 +2947,19 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
 
     func configure(
         columns: [ListColumnSpec],
-        availableWidth: Double = 0,
+        widths: [Double],
         activeSortField: String? = nil,
         activeSortDirection: OrderDirection? = nil
     ) {
-        let widths = ListColumnWidthFitter.fittedWidths(for: columns, availableWidth: availableWidth)
-        guard self.columns != columns || renderedColumnWidths != widths
-            || self.activeSortField != activeSortField || self.activeSortDirection != activeSortDirection
-        else { return }
+        if self.columns == columns, self.activeSortField == activeSortField,
+           self.activeSortDirection == activeSortDirection {
+            guard renderedColumnWidths != widths else { return }
+            renderedColumnWidths = widths
+            for (item, width) in zip(columnViews, widths) {
+                item.widthConstraint.constant = width
+            }
+            return
+        }
         self.columns = columns
         self.activeSortField = activeSortField
         self.activeSortDirection = activeSortDirection
@@ -2941,6 +3037,7 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
 
         private let titleLabel = UILabel()
         private let resizeHandle = UIView()
+        lazy var widthConstraint = widthAnchor.constraint(equalToConstant: 0)
         private var suppressNextTap = false
         private var initialWidth: Double = 0
 
@@ -2969,8 +3066,9 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
             resizeHandle.isUserInteractionEnabled = true
             addSubview(resizeHandle)
 
+            widthConstraint.constant = fittedWidth
             NSLayoutConstraint.activate([
-                widthAnchor.constraint(equalToConstant: CGFloat(fittedWidth)),
+                widthConstraint,
                 titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
                 titleLabel.trailingAnchor.constraint(equalTo: resizeHandle.leadingAnchor, constant: -4),
                 titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -3163,27 +3261,43 @@ private final class CompactListRowCell: UICollectionViewCell {
     }
     private var geometry: Geometry?
     private var labels: [UILabel] = []
+    private var widthConstraints: [NSLayoutConstraint] = []
+
+    func updateWidths(_ widths: [Double]) {
+        guard let geometry, widthConstraints.count == widths.count, geometry.widths != widths else { return }
+        self.geometry = Geometry(compact: geometry.compact, widths: widths, actions: geometry.actions)
+        for (constraint, width) in zip(widthConstraints, widths) {
+            constraint.constant = width
+        }
+    }
 
     private func prepareLabels(_ next: Geometry) {
         guard geometry != next else { return }
+        if geometry?.compact == next.compact, geometry?.actions == next.actions,
+           widthConstraints.count == next.widths.count {
+            updateWidths(next.widths)
+            return
+        }
         geometry = next
+        widthConstraints.removeAll()
         stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
         labels = (0..<(next.compact ? 2 : next.widths.count)).map { _ in UILabel() }
         if next.compact {
-            let inner = UIStackView(arrangedSubviews: (labels as [UIView]) + reusableButtons)
+            let inner = UIStackView(arrangedSubviews: labels)
             inner.axis = .horizontal
             inner.alignment = .center
             inner.spacing = 6
             inner.layoutMargins = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
             inner.isLayoutMarginsRelativeArrangement = true
-            inner.widthAnchor.constraint(equalToConstant: next.widths[0]).isActive = true
+            widthConstraints = [inner.widthAnchor.constraint(equalToConstant: next.widths[0])]
             stackView.addArrangedSubview(inner)
-            return
+        } else {
+            for (label, width) in zip(labels, next.widths) {
+                widthConstraints.append(label.widthAnchor.constraint(equalToConstant: width))
+                stackView.addArrangedSubview(label)
+            }
         }
-        for (label, width) in zip(labels, next.widths) {
-            label.widthAnchor.constraint(equalToConstant: width).isActive = true
-            stackView.addArrangedSubview(label)
-        }
+        NSLayoutConstraint.activate(widthConstraints)
         if !reusableButtons.isEmpty {
             let strip = UIStackView(arrangedSubviews: reusableButtons)
             strip.axis = .horizontal
@@ -3233,7 +3347,7 @@ private final class CompactListRowCell: UICollectionViewCell {
         row: ViewRow,
         sourceKind: ViewSourceKind,
         columnsLayout: ListColumnsLayoutSnapshot,
-        availableWidth: Double,
+        widths: [Double],
         selected: Bool,
         isReadOnlyCeiling: Bool = false,
         onTriggerRowAction: ((ViewRow, AvailableAction, String?) -> Void)? = nil
@@ -3241,7 +3355,7 @@ private final class CompactListRowCell: UICollectionViewCell {
         applySelection(selected)
         accessibilityIdentifier = "trove.view.list.row.\(row.rowId)"
 
-        let rowActions = Self.interactiveRowActions(for: row)
+        let rowActions = row.availableActions.filter { Self.isRowAction($0) }
         let actionButtons = bindRowActionButtons(
             row: row,
             actions: rowActions,
@@ -3252,8 +3366,7 @@ private final class CompactListRowCell: UICollectionViewCell {
         if columnsLayout.isCompact || columnsLayout.visibleColumns.isEmpty {
             // Narrow single-row compact auto-collapse: strictly honor `columnsLayout.visibleColumns` so
             // custom views that hide `work.source` NEVER leak `row.subtitle` / source text (A05)!
-            let width = max(200, availableWidth > 1 ? availableWidth : Double(bounds.width))
-            prepareLabels(Geometry(compact: true, widths: [width], actions: actionButtons.count))
+            prepareLabels(Geometry(compact: true, widths: widths, actions: actionButtons.count))
             let title = labels[0]
             title.text = row.title
             title.font = .systemFont(ofSize: 13, weight: .medium)
@@ -3304,7 +3417,7 @@ private final class CompactListRowCell: UICollectionViewCell {
             summary.font = .systemFont(ofSize: 11, weight: row.highlightedMemberIds.isEmpty ? .regular : .semibold)
             summary.textColor = row.highlightedMemberIds.isEmpty ? .secondaryLabel : .systemGreen
             summary.textAlignment = .right
-            summary.setContentCompressionResistancePriority(.required, for: .horizontal)
+            summary.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
             if !row.highlightedMemberIds.isEmpty {
                 summary.accessibilityIdentifier = "trove.view.batch-highlight.\(row.rowId)"
             } else {
@@ -3315,12 +3428,6 @@ private final class CompactListRowCell: UICollectionViewCell {
         }
 
         // Wide mode: align each cell strictly with fitted sticky column widths (3A-P1-13 & A05).
-        let actionsReservedWidth: Double = actionButtons.isEmpty ? 0 : Double(actionButtons.count) * 62.0 + 12.0
-        let columnBudget = max(120.0, availableWidth - actionsReservedWidth)
-        let widths = ListColumnWidthFitter.fittedWidths(
-            for: columnsLayout.visibleColumns,
-            availableWidth: columnBudget
-        )
         prepareLabels(Geometry(compact: false, widths: widths, actions: actionButtons.count))
         for (col, label) in zip(columnsLayout.visibleColumns, labels) {
             let isTitle = ListColumnWidthFitter.isTitleFieldKey(col.fieldKey)
@@ -3350,10 +3457,18 @@ private final class CompactListRowCell: UICollectionViewCell {
         }
     }
 
-    private static func interactiveRowActions(for row: ViewRow) -> [AvailableAction] {
-        row.availableActions.filter { action in
-            action.scope == .row && action.key != "item.open" && action.key != "item.preview"
+    private static func isRowAction(_ action: AvailableAction) -> Bool {
+        action.scope == .row && action.key != "item.open" && action.key != "item.preview"
+    }
+
+    static func actionWidth(for rows: [ViewRow]) -> Double {
+        var count = 0
+        for row in rows {
+            var actions = 0
+            for action in row.availableActions where isRowAction(action) { actions += 1 }
+            count = max(count, actions)
         }
+        return count == 0 ? 0 : Double(count) * 62 + 12
     }
 
     private var reusableButtons: [UIButton] = []
@@ -3382,7 +3497,7 @@ private final class CompactListRowCell: UICollectionViewCell {
                     return attrs
                 }
                 let button = UIButton(configuration: config)
-                button.setContentCompressionResistancePriority(.required, for: .horizontal)
+                button.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
                 button.setContentHuggingPriority(.required, for: .horizontal)
                 button.heightAnchor.constraint(lessThanOrEqualToConstant: 24).isActive = true
                 reusableButtons.append(button)

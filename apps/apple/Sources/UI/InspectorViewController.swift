@@ -672,7 +672,7 @@ final class InspectorViewController: UIViewController {
 
     private func renderFields(_ fields: [RowFieldValue]) {
         fieldsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for field in fields {
+        for field in fields where field.key != "work.rating100" {
             let keyLabel = UILabel()
             keyLabel.text = field.key
             keyLabel.font = .systemFont(ofSize: 11, weight: .semibold)

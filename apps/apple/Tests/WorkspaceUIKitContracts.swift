@@ -754,6 +754,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         var preSearchColumnNavigator: ColumnNavigatorSnapshot?
         var preSearchRows: [ViewRow] = []
         var receivedIntents: [String] = []
+        var openedRowIds: [String] = []
         var receivedRemovedFromFilterPatches: [Bool] = []
         var rerandomizeCount: Int = 0
         var pagedDataset: [ViewRow] = []
@@ -861,6 +862,8 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
     var persistedWideColumns: [ListColumnSpec] {
         box.withLock { $0.persistedWideColumns }
     }
+
+    var openedRowIds: [String] { box.withLock { $0.openedRowIds } }
 
     var receivedIntents: [String] {
         box.withLock { $0.receivedIntents }
@@ -1012,6 +1015,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                 if let rowId = obj["row_id"] as? String,
                    let row = rows.first(where: { $0.rowId == rowId })
                 {
+                    s.openedRowIds.append(rowId)
                     let target = MediaOpenTarget(
                         sessionId: snap.sessionId,
                         queryGeneration: snap.generation,
@@ -1534,6 +1538,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
 
 private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Sendable {
     private let box: LockedBox<(UInt64, InspectorSnapshot)>
+    let selectedTargets = LockedBox<[InspectorTarget]>([])
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
     private let factChannel = StreamChannel<UiFactEvent>()
 
@@ -1575,6 +1580,13 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
         let env: UiSnapshotEnvelope = try box.withLock { pair in
             var cur = pair.1
             switch kind {
+            case "select":
+                if let target = obj["target"] {
+                    let data = try JSONSerialization.data(withJSONObject: target)
+                    let decoded = try UiJson.decode(InspectorTarget.self, from: String(decoding: data, as: UTF8.self))
+                    selectedTargets.withLock { $0.append(decoded) }
+                }
+
             case "select_disambiguated_work":
                 if let workId = obj["work_id"] as? String,
                    let detail = cur.detail,
@@ -7140,6 +7152,198 @@ extension WorkspaceUIKitContracts {
             ),
             canPreview: true, canRate: true, resolvedWorkId: work
         )
+    }
+
+    private func listClickFixture() -> ViewSnapshot {
+        let columns = [
+            ListColumnSpec(fieldKey: "work.title", label: "Title", width: 240, minWidth: 160, sortable: true, compactPriority: 0),
+            ListColumnSpec(fieldKey: "work.rating100", label: "Rating", width: 110, minWidth: 88, sortable: true, compactPriority: 1),
+            ListColumnSpec(fieldKey: "work.mediaCount", label: "Files", width: 90, minWidth: 72, sortable: true, compactPriority: 2),
+            ListColumnSpec(fieldKey: "work.latestImport", label: "Imported", width: 140, minWidth: 100, sortable: true, compactPriority: 3),
+        ]
+        let rate = AvailableAction(key: "work.rate", scope: .row, enabled: true, disabledReason: nil, input: "stars")
+        let clear = AvailableAction(key: "work.clearRating", scope: .row, enabled: true, disabledReason: nil, input: nil)
+        let open = AvailableAction(key: "item.open", scope: .row, enabled: true, disabledReason: nil, input: nil)
+        let actions = [[open], [rate], [clear], [open, rate, clear]]
+        let rows = actions.enumerated().map { index, actions in
+            ViewRow(rowId: "row-hit-\(index + 1)", workId: "work-\(index + 1)",
+                    title: index == 3 ? "Mountain Lake" : "Work \(index + 1)", availableActions: actions)
+        }
+        return ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Works",
+            rows: rows, selection: rows[0].rowId,
+            listColumns: ListColumnsLayoutSnapshot(availableWidth: 480, minWideWidth: 420, visibleColumns: columns)
+        )
+    }
+
+    func testListHeaderAndMixedActionRowsStayAlignedAcrossResizeAndSearch() async throws {
+        let initial = listClickFixture()
+        let driver = ContractViewDriver(initial: initial)
+        let app = ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()), views: [initial.sessionId: driver]
+        )
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: initial.sessionId, viewId: initial.viewId
+        )
+        let container = UIViewController()
+        _ = try mountInWindow(container, size: CGSize(width: 912, height: 684))
+        container.addChild(pane)
+        pane.view.frame = CGRect(x: 0, y: 0, width: 740, height: 684)
+        container.view.addSubview(pane.view)
+        pane.didMove(toParent: container)
+        let list = pane.compactListCollectionView
+        func resize(_ width: CGFloat) {
+            pane.view.frame.size.width = width
+            pane.view.setNeedsLayout()
+            pane.view.layoutIfNeeded()
+            list.layoutIfNeeded()
+        }
+        func checkAlignment(rows: [ViewRow], reserved: CGFloat) throws {
+            pane.view.layoutIfNeeded()
+            list.layoutIfNeeded()
+            XCTAssertFalse(pane.stickyListHeader.isHidden)
+            var edge: CGFloat = 0
+            for col in initial.listColumns.visibleColumns {
+                let header = try XCTUnwrap(findView(withAccessibilityId: "trove.view.list.header.\(col.fieldKey)", in: pane.stickyListHeader))
+                let frame = header.convert(header.bounds, to: pane.view)
+                XCTAssertEqual(frame.minX, edge, accuracy: 1)
+                edge = frame.maxX
+                for row in rows {
+                    let label = try XCTUnwrap(findView(withAccessibilityId: "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)", in: list))
+                    let rect = label.convert(label.bounds, to: pane.view)
+                    XCTAssertEqual(rect.minX, frame.minX, accuracy: 1)
+                    XCTAssertEqual(rect.maxX, frame.maxX, accuracy: 1)
+                }
+            }
+            XCTAssertEqual(edge, list.bounds.width - reserved, accuracy: 1)
+            for row in rows {
+                for action in row.availableActions where action.key != "item.open" {
+                    let id = "trove.row.action.\(row.rowId).\(action.key)"
+                    let button = try XCTUnwrap(findView(withAccessibilityId: id, in: list))
+                    let rect = button.convert(button.bounds, to: pane.view)
+                    XCTAssertGreaterThan(rect.width, 0)
+                    XCTAssertGreaterThanOrEqual(rect.minX, edge)
+                    XCTAssertLessThanOrEqual(rect.maxX, list.bounds.width)
+                }
+            }
+        }
+
+        resize(740)
+        try await eventually { pane.currentSnapshot?.listColumns.availableWidth == 480 && list.bounds.width == 480 }
+        try checkAlignment(rows: initial.rows, reserved: 136)
+        let first = try XCTUnwrap(list.cellForItem(at: IndexPath(item: 0, section: 0)))
+        resize(739) // A one-point divider movement is below the Rust width report threshold.
+        try checkAlignment(rows: initial.rows, reserved: 136)
+        resize(680)
+        try await eventually { pane.currentSnapshot?.listColumns.availableWidth == 420 }
+        try checkAlignment(rows: initial.rows, reserved: 136)
+        XCTAssertTrue(first === list.cellForItem(at: IndexPath(item: 0, section: 0)))
+        resize(679) // A one-point movement across the compact breakpoint must reach Rust.
+        try await eventually { pane.currentSnapshot?.listColumns.isCompact == true }
+        resize(360)
+        try await eventually { pane.currentSnapshot?.listColumns.availableWidth == 360 }
+        resize(360)
+        XCTAssertTrue(pane.stickyListHeader.isHidden)
+        XCTAssertNotNil(findView(withAccessibilityId: "trove.row.action.row-hit-4.work.rate", in: list))
+        resize(740)
+        try await eventually { pane.currentSnapshot?.listColumns.availableWidth == 480 && list.bounds.width == 480 }
+        try checkAlignment(rows: initial.rows, reserved: 136)
+
+        let hits = Array(initial.rows.prefix(2))
+        try driver.pushCustomSnapshot { old in
+            ViewSnapshot(sessionId: old.sessionId, viewId: old.viewId, title: "Search", sourceKind: .search,
+                         generation: old.generation + 1, rows: hits,
+                         search: SearchUiState(isActive: true, queryText: "Work"), listColumns: old.listColumns)
+        }
+        try await eventually { pane.currentSnapshot?.search.isActive == true }
+        try checkAlignment(rows: hits, reserved: 74)
+    }
+
+    func testInspectorShowsOneRatingCardAndRetainsOtherFields() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let inspector = InspectorViewController(host: host, paneId: "pane-view-1")
+        _ = try mountInWindow(inspector, size: CGSize(width: 320, height: 600))
+        let driver = try XCTUnwrap(app.inspectorDrivers.withLock { $0.first })
+        try driver.setSnapshot(InspectorSnapshot(
+            generation: 1, phase: .ready, target: keyboardInspector(4, generation: 1).target,
+            detail: InspectorDetail(title: "Mountain Lake", rating100: 80, fields: [
+                RowFieldValue(key: "work.source", format: .text, value: .text("Studio")),
+                RowFieldValue(key: "work.rating100", format: .rating, value: .rating100(80)),
+                RowFieldValue(key: "review.rating100", format: .rating, value: .rating100(60)),
+            ]), canPreview: true, canRate: true, resolvedWorkId: "work-4"
+        ))
+        try await eventually { inspector.displayedRatingStatusText == "4 ★ (80/100)" }
+        func texts(_ view: UIView) -> [String] {
+            if let label = view as? UILabel, let text = label.text { return [text] }
+            return view.subviews.flatMap { texts($0) }
+        }
+        let labels = texts(inspector.view)
+        XCTAssertFalse(labels.contains("work.rating100"))
+        XCTAssertTrue(labels.contains("work.source"))
+        XCTAssertTrue(labels.contains("Studio"))
+        XCTAssertTrue(labels.contains("review.rating100"))
+        XCTAssertEqual(labels.filter { $0 == "4 ★ (80/100)" }.count, 1)
+    }
+
+    func testListTextClickTargetsInspectorAndKeyboardRatingOnceAndDoubleClickOpens() async throws {
+        let initial = listClickFixture()
+        let driver = ContractViewDriver(initial: initial)
+        let app = ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace(ratio: 0.65)), views: [initial.sessionId: driver]
+        )
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let id = "pane-view-1"
+        try host.ensureInspectorSession(paneId: id)
+        let inspector = try XCTUnwrap(app.inspectorDrivers.withLock { $0.first })
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        let window = try mountInWindow(root, size: CGSize(width: 1400, height: 684))
+        try inspector.setSnapshot(keyboardInspector(1, generation: 1))
+        try await eventually { host.keyboardRatingInspector(paneId: id)?.resolvedWorkId == "work-1" }
+        let pane = try XCTUnwrap(root.paneTreeController.viewPaneController(for: id))
+        let list = pane.compactListCollectionView
+        XCTAssertFalse(list.allowsSelection)
+        let tap = try XCTUnwrap(list.gestureRecognizers?.compactMap { $0 as? UITapGestureRecognizer }.first { $0.delegate === pane })
+        XCTAssertEqual(tap.numberOfTapsRequired, 1)
+        XCTAssertFalse(tap.delaysTouchesEnded)
+        XCTAssertFalse(tap.cancelsTouchesInView)
+
+        // UIKit unit tests cannot synthesize UITouch. Use the window's actual hit view
+        // and drive the same start/end routing as the recognizer.
+        func click(_ identifier: String, count: Int, accepted: Bool = true) throws {
+            root.view.layoutIfNeeded()
+            list.layoutIfNeeded()
+            let view = try XCTUnwrap(findView(withAccessibilityId: identifier, in: list))
+            let point = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: window)
+            let hit = try XCTUnwrap(window.hitTest(point, with: nil))
+            XCTAssertTrue(hit.isDescendant(of: list))
+            XCTAssertEqual(pane.beginListTap(on: hit, count: count), accepted)
+            pane.finishListTap(at: window.convert(point, to: list))
+        }
+        let before = driver.receivedIntents.count
+        try click("trove.row.action.row-hit-4.work.rate", count: 1, accepted: false)
+        try click("trove.row.action.row-hit-4.work.clearRating", count: 2, accepted: false)
+        try click("trove.view.list.row.row-hit-4.col.work.title", count: 1)
+        try await eventually { inspector.selectedTargets.withLock { $0.last?.rowId == "row-hit-4" } }
+        XCTAssertEqual(pane.currentSnapshot?.selection, "row-hit-4")
+        XCTAssertNil(host.keyboardRatingInspector(paneId: id))
+        root.handleKeyRate4()
+        try inspector.setSnapshot(keyboardInspector(4, generation: 2))
+        try await eventually { host.keyboardRatingInspector(paneId: id)?.resolvedWorkId == "work-4" }
+        root.handleKeyRate4()
+        try await eventually { app.actionCenter.currentRating(for: "work-4") == 80 }
+        XCTAssertEqual(app.actionCenter.committedReceipts.map(\.workId), ["work-4"])
+        XCTAssertTrue(app.actionCenter.rowActionDispatches.isEmpty)
+        XCTAssertTrue(driver.openedRowIds.isEmpty)
+        let title = "trove.view.list.row.row-hit-2.col.work.title"
+        try click(title, count: 1)
+        try click(title, count: 2)
+        try await eventually { driver.openedRowIds == ["row-hit-2"] && pane.currentSnapshot?.selection == "row-hit-2" }
+        XCTAssertEqual(driver.receivedIntents.dropFirst(before).filter { $0 == "select" }.count, 2)
     }
 
     func testEscapeBlocksSearchRatingUntilRestoredInspectorIsReady() async throws {
