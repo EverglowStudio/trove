@@ -1349,6 +1349,35 @@ impl ColumnState {
         self.loading = false;
     }
 
+    // Late successes and failures must agree on which boundary is still current.
+    fn take_page_task(&mut self, id: TaskId, generation: u64) -> Option<PageRequestDirection> {
+        if self.generation != generation {
+            return None;
+        }
+        if self.pending_prev_task == Some(id) {
+            self.pending_prev_task = None;
+            self.loading = self.pending_task.is_some();
+            let (task, target, cursor) = self.pending_prev_expected.take()?;
+            return (task == id
+                && self.window_start_index > self.checkpoint_base_index
+                && self.window_start_index - 1 == target
+                && self.checkpoint(target) == Some(cursor))
+            .then_some(PageRequestDirection::Prev);
+        }
+        if self.pending_task != Some(id) {
+            return None;
+        }
+        self.pending_task = None;
+        self.loading = self.pending_prev_task.is_some();
+        match self.pending_next_expected.take() {
+            None => Some(PageRequestDirection::Initial),
+            Some((task, end, cursor)) => (task == id
+                && self.window_start_index.saturating_add(self.pages.len()) == end
+                && self.cursor == cursor)
+                .then_some(PageRequestDirection::Next),
+        }
+    }
+
     fn record_checkpoint(&mut self, page_index: usize, start_cursor: Option<String>) {
         if page_index < self.checkpoint_base_index {
             return;
@@ -2444,6 +2473,18 @@ struct PageRecovery {
     neighbor: Option<String>,
 }
 
+// A mount cursor belongs to one generation. Stage all visible directories together
+// so a parent can never resume with a cursor from the previous mount.
+#[derive(Clone, Debug, PartialEq)]
+struct ColumnRecovery {
+    requested: usize,
+    direction: PageRequestDirection,
+    mount: Option<DirectoryMountContext>,
+    columns: Vec<ColumnState>,
+    index: usize,
+    target_end: Option<usize>,
+}
+
 fn row_anchor(row: &ViewRow) -> ViewAnchor {
     ViewAnchor {
         row_id: row.row_id.clone(),
@@ -2510,6 +2551,8 @@ pub struct ViewSession {
     /// Replaceable slot for query change, search, initial load, refresh, and relocate.
     primary_query_slot: Option<TaskId>,
     recovery: Option<PageRecovery>,
+    directory_retries: u8,
+    column_recovery: Option<ColumnRecovery>,
     // Keep newly prepended rows behind the refresh notice, even after eviction and Prev.
     browsing_start: Option<ViewAnchor>,
     /// Independent forward page slot deduped by cursor (NEVER cancels `prev_page_slot`).
@@ -2591,6 +2634,8 @@ impl ViewSession {
             available_width: 1000.0,
             primary_query_slot: None,
             recovery: None,
+            directory_retries: 0,
+            column_recovery: None,
             browsing_start: None,
             next_page_slot: None,
             prev_page_slot: None,
@@ -2701,6 +2746,8 @@ impl ViewSession {
 
     fn cancel_page_slots(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
         self.recovery = None;
+        self.directory_retries = 0;
+        self.column_recovery = None;
         self.browsing_start = None;
         if let Some((_, id)) = self.next_page_slot.take() {
             cx.cancel(id);
@@ -2832,11 +2879,10 @@ impl ViewSession {
             .cloned()
     }
 
-    fn snapshot_and_cancel_column_tasks_for_search(
-        &mut self,
-        cx: &mut Context<ViewWork, ViewFact>,
-    ) -> Option<ColumnNavigator> {
-        let nav = self.column_navigator.as_mut()?;
+    fn cancel_column_tasks(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
+        let Some(nav) = &mut self.column_navigator else {
+            return;
+        };
         for col in &mut nav.columns {
             let had_in_flight = col.pending_task.is_some() || col.pending_prev_task.is_some();
             if let Some(task) = col.pending_task.take() {
@@ -2845,14 +2891,11 @@ impl ViewSession {
             if let Some(task) = col.pending_prev_task.take() {
                 cx.cancel(task);
             }
-            col.pending_next_expected = None;
-            col.pending_prev_expected = None;
-            col.loading = false;
+            col.clear_pending_tasks();
             if had_in_flight {
                 col.generation = col.generation.saturating_add(1);
             }
         }
-        Some(nav.clone())
     }
 
     fn uses_view_cursor(&self) -> bool {
@@ -2861,8 +2904,9 @@ impl ViewSession {
     }
 
     fn continuation_blocked(&self) -> bool {
-        self.uses_view_cursor()
-            && (self.primary_query_slot.is_some() || matches!(self.phase, ViewPhase::Stale))
+        self.column_recovery.is_some()
+            || self.uses_view_cursor()
+                && (self.primary_query_slot.is_some() || matches!(self.phase, ViewPhase::Stale))
     }
 
     fn next_cursor(&self) -> Option<&str> {
@@ -3110,6 +3154,7 @@ impl ViewSession {
         cx: &mut Context<ViewWork, ViewFact>,
     ) {
         self.cancel_page_slots(cx);
+        self.cancel_column_tasks(cx);
         self.reset_search_checkpoints();
         self.bump_generation();
         self.phase = ViewPhase::Loading;
@@ -3166,6 +3211,204 @@ impl ViewSession {
                 .take_if(|(_, task)| *task == id)
                 .is_some_and(|(target, _)| self.previous_page() == Some(target)),
             _ => false,
+        }
+    }
+
+    fn reopen_directory(
+        &mut self,
+        column_index: Option<usize>,
+        direction: PageRequestDirection,
+        cx: &mut Context<ViewWork, ViewFact>,
+    ) -> bool {
+        if self.directory_retries >= 3 {
+            return false;
+        }
+        let attempt = self.directory_retries + 1;
+        self.cancel_page_slots(cx);
+        self.cancel_column_tasks(cx);
+        self.bump_generation();
+        self.directory_retries = attempt;
+        if let Some(requested) = column_index {
+            let Some(nav) = &self.column_navigator else {
+                return false;
+            };
+            let columns = nav
+                .columns
+                .iter()
+                .map(|old| {
+                    ColumnState::new_empty(
+                        old.column_index,
+                        old.title.clone(),
+                        old.path.clone(),
+                        old.directory_key.clone(),
+                        self.generation,
+                        false,
+                    )
+                })
+                .collect();
+            self.run_column_recovery(
+                ColumnRecovery {
+                    requested,
+                    direction,
+                    mount: None,
+                    columns,
+                    index: 0,
+                    target_end: None,
+                },
+                cx,
+            );
+        } else {
+            self.run_primary_page(direction, None, None, cx);
+        }
+        true
+    }
+
+    fn run_column_recovery(
+        &mut self,
+        recovery: ColumnRecovery,
+        cx: &mut Context<ViewWork, ViewFact>,
+    ) {
+        let col = &recovery.columns[recovery.index];
+        // Only the first read opens the mount. Even the first page of each subsequent
+        // directory must use that exact generation, with an empty start cursor.
+        let direction = if recovery.mount.is_none() {
+            PageRequestDirection::Initial
+        } else {
+            PageRequestDirection::Next
+        };
+        let version = recovery.mount.as_ref().map(|mount| ItemReadVersion {
+            epoch: mount.generation.epoch.clone(),
+            change_head: mount.generation.change_head,
+        });
+        let mut work = self.page_work(direction, col.cursor.clone(), version);
+        if let ViewWork::QueryPage {
+            directory_mount,
+            directory_key,
+            ..
+        } = &mut work
+        {
+            *directory_mount = recovery.mount.clone().map(Box::new);
+            *directory_key = col.directory_key.clone();
+        }
+        self.column_recovery = Some(recovery);
+        cx.run_latest(&mut self.primary_query_slot, work);
+    }
+
+    fn receive_column_recovery(
+        &mut self,
+        mut recovery: ColumnRecovery,
+        page: &ResidentPage,
+        version: &ItemReadVersion,
+        mount: Option<&DirectoryMountContext>,
+        cx: &mut Context<ViewWork, ViewFact>,
+    ) {
+        let Some(mount) = mount.filter(|m| {
+            m.generation.change_head == version.change_head
+                && m.generation.epoch == version.epoch
+                && recovery
+                    .mount
+                    .as_ref()
+                    .is_none_or(|expected| expected == *m)
+        }) else {
+            self.directory_retries = 0;
+            self.phase = ViewPhase::Stale;
+            self.last_refresh_error =
+                Some(UiError::version_changed("inconsistent directory mount"));
+            self.refresh_notice = Some(RefreshNotice::CursorInvalidated);
+            self.revision = self.revision.saturating_add(1);
+            return;
+        };
+        recovery.mount.get_or_insert_with(|| mount.clone());
+        let Some(nav) = &mut self.column_navigator else {
+            return;
+        };
+        let index = recovery.index;
+        let col = &mut recovery.columns[index];
+        let old = &nav.columns[index];
+        let direction = if col.pages.is_empty() {
+            PageRequestDirection::Initial
+        } else {
+            PageRequestDirection::Next
+        };
+        col.apply_loaded_page(direction, page.clone());
+
+        // Directory pages are forward-only. Rebuild checkpoints from the start and
+        // follow the old window's leading row if inserts have shifted its page.
+        let end = col.window_start_index + col.pages.len();
+        let mut count = old.pages.len();
+        if index == recovery.requested {
+            match recovery.direction {
+                PageRequestDirection::Next => count += 1,
+                PageRequestDirection::Prev => count = count.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let requested_end = old.window_start_index + count.max(1);
+        let target = recovery.target_end.get_or_insert(requested_end);
+        if let Some(first) = old.rows.first()
+            && page.rows.iter().any(|row| row.row_id == first.row_id)
+        {
+            // Never chase a moving boundary beyond one additional resident window.
+            *target =
+                (end.saturating_sub(1) + count.max(1)).min(requested_end + MAX_RESIDENT_PAGES);
+        }
+        if col.has_more && end < *target {
+            self.run_column_recovery(recovery, cx);
+            return;
+        }
+        col.selection = old.selection.clone();
+        col.anchor = old.anchor.clone();
+        if index + 1 < recovery.columns.len() {
+            recovery.index += 1;
+            recovery.target_end = None;
+            self.run_column_recovery(recovery, cx);
+            return;
+        }
+        let retained: BTreeSet<_> = recovery
+            .columns
+            .iter()
+            .flat_map(|col| col.rows.iter().map(|r| &r.row_id))
+            .collect();
+        let evicted_row_ids: Vec<_> = nav
+            .columns
+            .iter()
+            .flat_map(|col| &col.rows)
+            .filter(|row| !retained.contains(&row.row_id))
+            .map(|row| row.row_id.clone())
+            .collect();
+        nav.columns = recovery.columns;
+        let active = &nav.columns[index];
+        if let Some(file) = &nav.inspector_file {
+            nav.inspector_file = active
+                .rows
+                .iter()
+                .find(|r| r.row_id == file.row_id)
+                .cloned()
+                .map(Box::new);
+        }
+        self.pages = active.pages.clone();
+        self.directory_window_start_index = active.window_start_index;
+        self.directory_checkpoints = active.page_checkpoints.clone();
+        self.directory_checkpoint_base_index = active.checkpoint_base_index;
+        self.total_rows = active.rows.len() as u64;
+        self.directory_mount = recovery.mount;
+        self.read_version = Some(version.clone());
+        self.directory_retries = 0;
+        self.last_refresh_error = None;
+        if matches!(self.refresh_notice, Some(RefreshNotice::CursorInvalidated)) {
+            self.refresh_notice = None;
+        }
+        self.phase = if self.pages.is_empty() {
+            ViewPhase::Empty
+        } else {
+            ViewPhase::Ready
+        };
+        self.revision = self.revision.saturating_add(1);
+        if !evicted_row_ids.is_empty() {
+            cx.fact(ViewFact::PagesEvicted {
+                session_id: self.session_id.clone(),
+                evicted_row_ids,
+            });
         }
     }
 
@@ -3712,6 +3955,9 @@ impl Feature for ViewSession {
         };
         if let Some(nav) = &mut column_navigator {
             for col in &mut nav.columns {
+                if self.column_recovery.is_some() {
+                    col.loading = true;
+                }
                 for row in &mut col.rows {
                     apply_action_caps(row);
                 }
@@ -4201,8 +4447,8 @@ impl Feature for ViewSession {
                         });
                         // Cancel & clear any in-flight column page tasks BEFORE saving so exiting
                         // search NEVER resurrects stale `pending_task`/`pending_prev_task` handles!
-                        self.search_saved_column_navigator =
-                            self.snapshot_and_cancel_column_tasks_for_search(cx);
+                        self.cancel_column_tasks(cx);
+                        self.search_saved_column_navigator = self.column_navigator.clone();
                         self.search_saved_directory_key = self.active_directory_key.clone();
                     }
                     self.search.input_expanded = true;
@@ -4218,8 +4464,8 @@ impl Feature for ViewSession {
                             anchor: self.anchor.clone(),
                             layout: self.layout,
                         });
-                        self.search_saved_column_navigator =
-                            self.snapshot_and_cancel_column_tasks_for_search(cx);
+                        self.cancel_column_tasks(cx);
+                        self.search_saved_column_navigator = self.column_navigator.clone();
                         self.search_saved_directory_key = self.active_directory_key.clone();
                     }
                     self.search.is_active = true;
@@ -4312,6 +4558,10 @@ impl Feature for ViewSession {
                         }
                         return;
                     }
+                    if self.column_recovery.take().is_some() {
+                        cx.cancel_slot(&mut self.primary_query_slot);
+                        self.directory_retries = 0;
+                    }
                     let next_gen = self.bump_generation();
                     let directory_mount = self.directory_mount.clone().map(Box::new);
                     let Some(nav) = &mut self.column_navigator else {
@@ -4356,6 +4606,11 @@ impl Feature for ViewSession {
                     if self.search.is_active {
                         return;
                     }
+                    if self.column_recovery.take().is_some() {
+                        cx.cancel_slot(&mut self.primary_query_slot);
+                        self.directory_retries = 0;
+                        self.bump_generation();
+                    }
                     let Some(nav) = &mut self.column_navigator else {
                         return;
                     };
@@ -4380,6 +4635,9 @@ impl Feature for ViewSession {
                     self.revision = self.revision.saturating_add(1);
                 }
                 ViewIntent::ColumnRequestPage { column_index } => {
+                    if self.column_recovery.is_some() {
+                        return;
+                    }
                     if self.uses_projected_column() {
                         if *column_index == 0 {
                             self.request_next_page(cx);
@@ -4414,6 +4672,9 @@ impl Feature for ViewSession {
                     col.pending_next_expected = Some((task, expected_end, expected_cursor));
                 }
                 ViewIntent::ColumnRequestPrevPage { column_index } => {
+                    if self.column_recovery.is_some() {
+                        return;
+                    }
                     if self.uses_projected_column() {
                         if *column_index == 0 {
                             self.request_prev_page(cx);
@@ -4960,6 +5221,17 @@ impl Feature for ViewSession {
                     }
                     if self.primary_query_slot == Some(*id) {
                         self.primary_query_slot = None;
+                        if let Some(recovery) = self.column_recovery.take() {
+                            self.receive_column_recovery(
+                                recovery,
+                                page,
+                                read_version,
+                                directory_mount.as_deref(),
+                                cx,
+                            );
+                            return;
+                        }
+                        self.directory_retries = 0;
                         if let Some(recovery) = self.recovery.take() {
                             self.receive_recovery_page(recovery, reply, cx);
                             return;
@@ -5189,7 +5461,7 @@ impl Feature for ViewSession {
                     rows,
                     next_cursor,
                     has_more,
-                    append,
+                    ..
                 } => {
                     if self.search.is_active {
                         return;
@@ -5199,67 +5471,12 @@ impl Feature for ViewSession {
                         let Some(col) = nav.columns.get_mut(*column_index) else {
                             return;
                         };
-                        let was_prev_task = col.pending_prev_task == Some(*id);
-                        let expected_next = if col
-                            .pending_next_expected
-                            .as_ref()
-                            .is_some_and(|(tid, _, _)| tid == id)
-                        {
-                            col.pending_next_expected.take()
-                        } else {
-                            None
-                        };
-                        let expected_prev = if col
-                            .pending_prev_expected
-                            .as_ref()
-                            .is_some_and(|(tid, _, _)| tid == id)
-                        {
-                            col.pending_prev_expected.take()
-                        } else {
-                            None
-                        };
-                        if col.pending_task == Some(*id) {
-                            col.pending_task = None;
-                        }
-                        if was_prev_task {
-                            col.pending_prev_task = None;
-                        }
-                        if col.generation != *column_generation {
+                        let Some(effective_dir) = col.take_page_task(*id, *column_generation)
+                        else {
                             return;
-                        }
-                        col.loading = col.pending_task.is_some() || col.pending_prev_task.is_some();
-                        let effective_dir = direction.clone().unwrap_or(if was_prev_task {
-                            PageRequestDirection::Prev
-                        } else if *append {
-                            PageRequestDirection::Next
-                        } else {
-                            PageRequestDirection::Initial
-                        });
-                        // Guard against concurrent Next+Prev boundary drift: NEVER splice a reply
-                        // whose expected window boundary shifted while in flight (prevents gaps)!
-                        match effective_dir {
-                            PageRequestDirection::Next => {
-                                if let Some((_, exp_end, exp_cursor)) = expected_next {
-                                    let cur_end =
-                                        col.window_start_index.saturating_add(col.pages.len());
-                                    if cur_end != exp_end || col.cursor != exp_cursor {
-                                        return;
-                                    }
-                                }
-                            }
-                            PageRequestDirection::Prev => {
-                                if let Some((_, exp_target, exp_cursor)) = expected_prev {
-                                    let valid_prev = col.window_start_index
-                                        > col.checkpoint_base_index
-                                        && col.window_start_index - 1 == exp_target
-                                        && col.checkpoint(exp_target) == Some(exp_cursor);
-                                    if !valid_prev {
-                                        return;
-                                    }
-                                }
-                            }
-                            PageRequestDirection::Initial
-                            | PageRequestDirection::Relocate { .. } => {}
+                        };
+                        if direction.as_ref().is_some_and(|dir| *dir != effective_dir) {
+                            return;
                         }
                         let loaded_page = ResidentPage {
                             sections: Vec::new(),
@@ -5317,14 +5534,27 @@ impl Feature for ViewSession {
                         self.handle_authorization_revoked(cx);
                         return;
                     }
-                    if !primary
-                        && !continuation
-                        && matches!(
-                            direction,
-                            Some(PageRequestDirection::Next | PageRequestDirection::Prev)
-                        )
-                    {
+                    if !primary && !continuation && direction.is_some() {
                         return;
+                    }
+                    if primary
+                        && !self.search.is_active
+                        && matches!(self.spec.source, ViewSource::Directory { .. })
+                    {
+                        let recovery = self.column_recovery.take();
+                        if error.code == UiErrorCode::VersionChanged
+                            && let Some(direction) = direction
+                        {
+                            let (index, original) = match recovery {
+                                Some(r) => (Some(r.requested), r.direction),
+                                None => (None, direction.clone()),
+                            };
+                            if self.reopen_directory(index, original, cx) {
+                                return;
+                            }
+                        }
+                        self.directory_retries = 0;
+                        self.last_refresh_error = Some(error.clone());
                     }
                     if error.code == UiErrorCode::VersionChanged && self.uses_view_cursor() {
                         let retry = recovery.map(|r| (r.forward, r.attempts + 1)).or_else(|| {
@@ -5360,47 +5590,31 @@ impl Feature for ViewSession {
                     if self.search.is_active {
                         return;
                     }
-                    let matched = self
+                    let Some(col) = self
                         .column_navigator
                         .as_mut()
                         .and_then(|nav| nav.columns.get_mut(*column_index))
-                        .is_some_and(|col| {
-                            if col.pending_task == Some(*id) {
-                                col.pending_task = None;
-                            }
-                            if col.pending_prev_task == Some(*id) {
-                                col.pending_prev_task = None;
-                            }
-                            if col
-                                .pending_next_expected
-                                .as_ref()
-                                .is_some_and(|(tid, _, _)| tid == id)
-                            {
-                                col.pending_next_expected = None;
-                            }
-                            if col
-                                .pending_prev_expected
-                                .as_ref()
-                                .is_some_and(|(tid, _, _)| tid == id)
-                            {
-                                col.pending_prev_expected = None;
-                            }
-                            if col.generation == *column_generation {
-                                col.loading =
-                                    col.pending_task.is_some() || col.pending_prev_task.is_some();
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    if !matched {
+                    else {
+                        return;
+                    };
+                    // A live denial still revokes access even if the opposite page moved the boundary.
+                    if col.generation == *column_generation
+                        && (col.pending_task == Some(*id) || col.pending_prev_task == Some(*id))
+                        && matches!(
+                            error.code,
+                            UiErrorCode::PermissionDenied | UiErrorCode::Unauthenticated
+                        )
+                    {
+                        self.handle_authorization_revoked(cx);
                         return;
                     }
-                    if matches!(
-                        error.code,
-                        UiErrorCode::PermissionDenied | UiErrorCode::Unauthenticated
-                    ) {
-                        self.handle_authorization_revoked(cx);
+                    let Some(direction) = col.take_page_task(*id, *column_generation) else {
+                        return;
+                    };
+                    if error.code == UiErrorCode::VersionChanged
+                        && matches!(self.spec.source, ViewSource::Directory { .. })
+                        && self.reopen_directory(Some(*column_index), direction, cx)
+                    {
                         return;
                     }
                     self.phase = ViewPhase::Error {
