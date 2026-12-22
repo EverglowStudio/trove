@@ -1,4 +1,5 @@
 """Exercise release staging and ownership transitions on temporary files."""
+import fcntl
 import hashlib
 import io
 import json
@@ -2027,7 +2028,7 @@ class RollingHostUpgrade(unittest.TestCase):
                 return json.dumps({"socket": self.active_sup_socket, "switched": True}).encode()
         raise AssertionError(f"unexpected docker call: {args}")
 
-    def _formal(self, drain_timeout=30):
+    def _publisher(self):
         import datetime as dt
 
         class Clock(dt.datetime):
@@ -2041,25 +2042,36 @@ class RollingHostUpgrade(unittest.TestCase):
         self.images[self.pg_img] = dict(Id=self.pg_img, Architecture="amd64", Os="linux")
         self.ns.update(SCRIPT=deploy, image_ids=lambda: set(self.images),
                        datetime=SimpleNamespace(datetime=Clock, timezone=dt.timezone, timedelta=dt.timedelta))
-        reg = self.ns["marker"]
-        reg.write_text(json.dumps(dict(json.loads(reg.read_text()), deploy_sha256=self.ns["sha256_file"](deploy))))
+        ids = {name: self.ns["bind_path"](name).stat().st_ino
+               for name in (".", *self.ns["BINDS"], *self.ns["ROLLING_BINDS"])}
+        self.ns["session"]["created_dirs"] = ids
+        self.ns["save_session"]()
+        reg = dict(root=str(self.root), volume_root=str(self.volume), scratch_root=str(self.scratch),
+                   rolling=True, deploy_sha256=self.ns["sha256_file"](deploy), root_identity=ids["."],
+                   volume_identity=ids["volume"], scratch_identity=ids["scratch"])
+        self.ns["marker"].write_text(json.dumps(reg))
         self.ns["write_committed_slot"](self.ns["build_committed_slot"](self.ns["read_env"](self.root / "releases/r1.env")))
         (self.root / "releases/r2.env").unlink()
 
-        def public(key):
-            subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.base / key],
-                           timeout=5, check=True, env={})
-            return " ".join((self.base / (key + ".pub")).read_text().split()[:2])
+        self.book = self.registry / "trove-nas-operations.test.json"
+        self.token = os.urandom(32).hex()
+        self.grant = SimpleNamespace(operation_id="register", project="test", session="sess-roll",
+                                     dry_run=True, apply=False)
+        self.request = dict(publisher_token=self.token, expires_at="2030-01-01T00:10:00Z")
 
-        self.policy = dict(writer_id="b" * 64, writer_generation=3, public_key=public("operator"),
-                           writer_public_key=public("writer"))
-        self.policy_file = self.registry / "trove-nas-authority.json"
-        self.book = self.registry / "trove-nas-operations.json"
-        self.ns["write"](self.policy_file, json.dumps(self.policy))
-        self.ns["write"](self.book, json.dumps({"format": 1, "operations": {}}))
+    def _register(self):
+        report = self._formal_call("rolling-publisher")
+        self.assertEqual(report["operation_state"], "unregistered")
+        self.grant.dry_run, self.grant.apply = False, True
+        self.request["plan_sha256"] = report["plan_sha256"]
+        return self._formal_call("rolling-publisher")
+
+    def _formal(self, drain_timeout=30):
+        self._publisher()
+        self.assertEqual(self._register()["operation_state"], "registered")
         self._formal_stage("one", "r2", drain_timeout)
 
-    def _formal_stage(self, operation, release, drain_timeout=1, evidence=None):
+    def _formal_prepare(self, operation, release, drain_timeout=1):
         self.grant = SimpleNamespace(operation_id=operation, project="test", session="sess-roll", release=release,
                                      dry_run=True, apply=False, rollback_target=release is None,
                                      drain_timeout=drain_timeout, analyzer_image=None)
@@ -2067,22 +2079,17 @@ class RollingHostUpgrade(unittest.TestCase):
         if release:
             image, revision = (self.img_b, self.rev_b) if release == "r2" else (self.img_a, self.rev_a)
             candidate = dict(nas_image=image, revision=revision, manifest_sha256="3" * 64)
-        self.request = dict(writer_id=self.policy["writer_id"], candidate=candidate, expires_at="2030-01-01T00:10:00Z")
+        self.request = dict(publisher_token=self.token, candidate=candidate, expires_at="2030-01-01T00:10:00Z")
         plan = self._formal_call("rolling-prepare")
         self.assertEqual(plan["operation_state"], "prepared")
+        self.assertNotIn("namespace", plan)
         self.grant.dry_run, self.grant.apply = False, True
         del self.request["expires_at"]
-        self.request["approval"] = dict(plan_sha256=plan["plan_sha256"], writer_generation=3,
-                                        evidence_sha256=evidence or self.ns["operation_digest"](operation))
-        self.request["signature"] = self._sign("operator", "")
-        self.request["writer_signature"] = self._sign("writer", "-stage")
-        self.assertEqual(self._formal_call("rolling-prepare")["operation_state"], "staged")
-        self.request["writer_signature"] = self._sign("writer", "-switch")
+        self.request["plan_sha256"] = plan["plan_sha256"]
 
-    def _sign(self, name, suffix):
-        return subprocess.run(["/usr/bin/ssh-keygen", "-q", "-Y", "sign", "-n", self.ns["HANDOFF_NAMESPACE"] + suffix,
-                               "-f", self.base / name], check=True, env={}, timeout=5, stdout=subprocess.PIPE,
-                              input=(json.dumps(self.request["approval"], sort_keys=True) + "\n").encode()).stdout.decode()
+    def _formal_stage(self, operation, release, drain_timeout=1):
+        self._formal_prepare(operation, release, drain_timeout)
+        self.assertEqual(self._formal_call("rolling-prepare")["operation_state"], "staged")
 
     def _formal_call(self, action="rolling-deploy"):
         self.ns["facts"] = {}
@@ -2090,6 +2097,189 @@ class RollingHostUpgrade(unittest.TestCase):
                 patch.dict(self.ns, SOURCE=stream), self.ns["managed_analyzer_policy"](True):
             self.ns["HostHandoff"](self.grant).operate(action)
             return self.ns["facts"].copy()
+
+    def test_formal_publisher_read_only_preview_stable_binding_and_single_enrollment(self):
+        self._publisher()
+        marker = self.ns["marker"]
+        original = marker.read_bytes()
+        first = self._formal_call("rolling-publisher")
+        self._advance(5)
+        self.assertEqual(first, self._formal_call("rolling-publisher"))
+        self.assertEqual(first["plan"]["writer_id"], hashlib.sha256(bytes.fromhex(self.token)).hexdigest())
+        self.assertEqual(first["plan"]["writer_generation"], 1)
+        self.assertEqual(first["plan"]["scope"], "rolling-publisher")
+        self.assertEqual(first["plan_sha256"], self.ns["operation_digest"](first["plan"]))
+        self.assertEqual(marker.read_bytes(), original)
+        self.assertFalse(self.book.exists())
+        receipt = self._register()
+        self.assertEqual(receipt["plan_sha256"], first["plan_sha256"])
+        with self.assertRaisesRegex(self.refused, "operation_already_exists"):
+            self._formal_call("rolling-publisher")
+        saved = marker.read_bytes(), self.book.read_bytes()
+        self.grant.dry_run, self.grant.apply = True, False
+        del self.request["plan_sha256"]
+        self.assertEqual(self._formal_call("rolling-publisher")["operation_state"], "registered")
+        self.request["publisher_token"] = os.urandom(32).hex()
+        with self.assertRaisesRegex(self.refused, "writer_not_designated"):
+            self._formal_call("rolling-publisher")
+        self.assertEqual((marker.read_bytes(), self.book.read_bytes()), saved)
+        self.assertNotIn(self.token, json.dumps([first, receipt]))
+        with self.assertRaisesRegex(self.refused, "operation_already_exists"):
+            self._formal_prepare("register", "r2")
+        self._formal_stage("release", "r2")
+        for path in self.registry.iterdir():
+            self.assertNotIn(self.token.encode(), path.read_bytes())
+
+    def test_formal_publisher_rejects_wrong_scope_expiry_or_proof_without_writes(self):
+        self._publisher()
+        marker = self.ns["marker"]
+        original = marker.read_bytes()
+        with patch.dict(self.ns["session"], ephemeral=True), self.assertRaisesRegex(
+                self.refused, "formal_rolling_session_required"):
+            self._formal_call("rolling-publisher")
+        for bad in ("", "A" * 64, "f" * 63, "g" * 64, None):
+            with patch.dict(self.request, publisher_token=bad), self.assertRaisesRegex(
+                    self.refused, "invalid_handoff_request"):
+                self._formal_call("rolling-publisher")
+        preview = self._formal_call("rolling-publisher")
+        self.grant.dry_run, self.grant.apply = False, True
+        self.request["plan_sha256"] = preview["plan_sha256"]
+        for change in (dict(publisher_token=os.urandom(32).hex()), dict(expires_at="2030-01-01T00:20:00Z"),
+                       dict(plan_sha256="f" * 64)):
+            with patch.dict(self.request, change), self.assertRaisesRegex(self.refused, "approval_mismatch"):
+                self._formal_call("rolling-publisher")
+        with patch.object(self.grant, "operation_id", "other"), self.assertRaisesRegex(
+                self.refused, "approval_mismatch"):
+            self._formal_call("rolling-publisher")
+        self._advance(600)
+        with self.assertRaisesRegex(self.refused, "approval_expired"):
+            self._formal_call("rolling-publisher")
+        self.assertEqual(marker.read_bytes(), original)
+        self.assertFalse(self.book.exists())
+
+    def test_formal_legacy_or_orphaned_registry_is_never_replaced(self):
+        self._publisher()
+        with self.assertRaisesRegex(self.refused, "publisher_not_registered"):
+            self._formal_call("rolling-prepare")
+        marker = self.ns["marker"]
+        original = marker.read_bytes()
+        for name in ("trove-nas-authority.json", "trove-nas-operations.json", self.book.name):
+            path = self.registry / name
+            self.ns["write"](path, '{"format":1,"operations":{}}')
+            before = path.read_bytes()
+            with self.assertRaises(self.refused):
+                self._formal_call("rolling-publisher")
+            self.assertEqual(path.read_bytes(), before)
+            path.unlink()
+        write = self.ns["write"]
+
+        def interrupted(path, data, **kwargs):
+            if path == marker:
+                raise OSError("interrupted")
+            write(path, data, **kwargs)
+
+        with patch.dict(self.ns, write=interrupted), self.assertRaises(OSError):
+            self._register()
+        self.assertEqual(marker.read_bytes(), original)
+        before = self.book.read_bytes()
+        with self.assertRaisesRegex(self.refused, "unbound_handoff_registry"):
+            self._formal_call("rolling-publisher")
+        self.assertEqual(self.book.read_bytes(), before)
+
+    def test_formal_registered_publisher_cannot_recreate_missing_or_invalid_book(self):
+        self._publisher()
+        self._register()
+        original = self.ns["marker"].read_bytes()
+        self.book.unlink()
+        with self.assertRaisesRegex(self.refused, "handoff_registry_unavailable"):
+            self._formal_call("rolling-publisher")
+        self.assertFalse(self.book.exists())
+        self.ns["write"](self.book, '{"format":1,"operations":{}}')
+        with self.assertRaisesRegex(self.refused, "invalid_handoff_registry"):
+            self._formal_call("rolling-publisher")
+        self.assertEqual(self.ns["marker"].read_bytes(), original)
+
+    def test_formal_stage_and_switch_each_require_current_publisher_and_plan(self):
+        self._publisher()
+        self._register()
+        self._formal_prepare("one", "r2")
+        with self.assertRaisesRegex(self.refused, "operation_unavailable"):
+            self._formal_call()
+        for action in ("rolling-prepare", "rolling-deploy"):
+            before = self.book.read_bytes()
+            with patch.dict(self.request, publisher_token=os.urandom(32).hex()), self.assertRaisesRegex(
+                    self.refused, "writer_not_designated"):
+                self._formal_call(action)
+            with patch.dict(self.request, plan_sha256="0" * 64), self.assertRaisesRegex(
+                    self.refused, "approval_mismatch"):
+                self._formal_call(action)
+            with patch.dict(self.request, signature="old"), self.assertRaisesRegex(
+                    self.refused, "invalid_handoff_request"):
+                self._formal_call(action)
+            self.assertEqual(self.book.read_bytes(), before)
+            self.assertEqual(self.epoch, 10)
+            self._formal_call(action)
+            with self.assertRaisesRegex(self.refused, "operation_unavailable"):
+                self._formal_call(action)
+        self.assertEqual(self.epoch, 11)
+
+    def test_formal_publisher_main_requires_both_locks_and_refuses_aliases(self):
+        self._publisher()
+        # Exercise the target parser and lock descriptors on systems without flock(1).
+        def flock(command, **kwargs):
+            self.assertEqual(command[:2], ["flock", "-n"])
+            fcntl.flock(int(command[2]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def invoke(action, mode):
+            argv = ["-", str(self.root / "deploy"), action, "--operation-id", "register", mode,
+                    "--project", "test", "--session", "sess-roll"]
+            with patch.object(sys, "argv", argv), patch.object(Path, "cwd", return_value=self.root), \
+                    patch.dict(os.environ, TROVE_DEPLOY_REGISTRY=str(self.registry)), \
+                    patch.object(subprocess, "run", flock), \
+                    io.BufferedReader(io.BytesIO(json.dumps(self.request).encode() + b"\n")) as stream, \
+                    patch.dict(self.ns, SOURCE=stream):
+                self.ns["main"]()
+                return self.ns["facts"].copy()
+
+        for alias in ("deploy", "rollback", "host-rollout"):
+            with self.assertRaisesRegex(self.refused, "invalid_handoff_request"):
+                invoke(alias, "--apply")
+        preview = invoke("rolling-publisher", "--dry-run")
+        self.request["plan_sha256"] = preview["plan_sha256"]
+        for lock in (self.registry / "trove-nas-deploy.lock", self.root / ".deploy.lock"):
+            with lock.open("rb") as held, self.assertRaises(BlockingIOError):
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                invoke("rolling-publisher", "--apply")
+            self.assertFalse(self.book.exists())
+        self.assertEqual(invoke("rolling-publisher", "--apply")["operation_state"], "registered")
+
+    def test_formal_concurrent_plans_cannot_stage_over_another_writer_operation(self):
+        self._publisher()
+        self._register()
+        self._formal_prepare("first", "r2")
+        first = self.grant, self.request
+        self._formal_stage("second", "r2")
+        self.grant, self.request = first
+        with self.assertRaisesRegex(self.refused, "handoff_reconciliation_required"):
+            self._formal_call("rolling-prepare")
+        self.assertEqual(self._formal_call("rolling-status")["operation_state"], "prepared")
+        self.assertEqual(self.epoch, 10)
+
+    def test_formal_missing_ledger_during_warmup_prevents_promotion_and_recreation(self):
+        self._formal()
+        real = self.ns["compose_rolling"]
+
+        def interrupted(*args, **kwargs):
+            real(*args, **kwargs)
+            self.book.unlink()
+
+        with patch.dict(self.ns, compose_rolling=interrupted), self.assertRaisesRegex(
+                self.refused, "handoff_registry_unavailable"):
+            self._formal_call()
+        self.assertFalse(self.book.exists())
+        self.assertEqual(self.epoch, 10)
+        self.assertEqual(self.lock_holder, "inst-a-1")
+        self.assertFalse(any(ev[0] in ("host-handoff-prepare", "host-promote") for ev in self.events))
 
     def test_formal_stale_writer_and_stale_epoch_during_warmup(self):
         self._formal()
@@ -2100,13 +2290,18 @@ class RollingHostUpgrade(unittest.TestCase):
         real = self.ns["compose_rolling"]
         def rotate(*a, **kw):
             real(*a, **kw)
-            self.ns["write"](self.policy_file, json.dumps(dict(self.policy, writer_generation=4)), replace=True)
+            marker = self.ns["marker"]
+            reg = json.loads(marker.read_text())
+            reg["rolling_publisher"]["writer_generation"] += 1
+            self.ns["write"](marker, json.dumps(reg), replace=True)
         with patch.dict(self.ns, compose_rolling=rotate), self.assertRaisesRegex(self.refused, "writer_not_designated"):
             self._formal_call()
         self.assertEqual(self.epoch, 10)
         self.assertEqual(self.lock_holder, "inst-a-1")
         self.assertFalse(any(ev[0] in ("host-handoff-prepare", "host-promote") for ev in self.events))
-        self.assertTrue(self._formal_call("rolling-status")["reconciliation_required"])
+        with self.assertRaisesRegex(self.refused, "writer_not_designated"):
+            self._formal_call("rolling-status")
+        self.assertEqual(json.loads(self.book.read_text())["operations"]["one"]["state"], "switching")
 
     def test_formal_stale_stage_and_expiry_638_seconds(self):
         self._formal()
@@ -2245,7 +2440,7 @@ class RollingHostUpgrade(unittest.TestCase):
         self._formal_stage("recovered", "r2")
         self.assertEqual(self._formal_call()["operation_state"], "verified")
 
-    def test_formal_signed_timeout_bounds_prepare_and_preserves_long_connections(self):
+    def test_formal_approved_timeout_bounds_prepare_and_preserves_long_connections(self):
         self._formal(drain_timeout=1)
         old = "test-nas-blue-1"
         self.slot_meta[old].update(inflight_requests=2, active_connections=1)
@@ -2278,8 +2473,8 @@ class RollingHostUpgrade(unittest.TestCase):
         self.slot_meta["test-nas-blue-1"]["active_connections"] = 0
         with self.assertRaisesRegex(self.refused, "operation_unavailable"):
             self._formal_call()
-        with self.assertRaisesRegex(self.refused, "authorization_used"):
-            self._formal_stage("reuse", "r3", evidence=self.request["approval"]["evidence_sha256"])
+        with self.assertRaisesRegex(self.refused, "operation_already_exists"):
+            self._formal_stage("busy", "r3")
         self._formal_stage("recovered", "r3")
         self.assertEqual(self._formal_call()["release"], "r3")
         self.assertEqual(self.epoch, 12)
@@ -2349,7 +2544,7 @@ class RollingHostUpgrade(unittest.TestCase):
     def test_formal_corrupt_grant_or_slot_evidence_blocks_before_mutation(self):
         self._formal()
         original = self.book.read_bytes()
-        for field in ("stage_signature", "signature", "plan_sha256"):
+        for field in ("staged_sha256", "plan_sha256"):
             with self.subTest(field=field):
                 ledger = json.loads(original)
                 ledger["operations"]["one"][field] = "invalid"

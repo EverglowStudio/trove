@@ -1,6 +1,6 @@
 #!/bin/sh
 # trove-nas-deploy-protocol: 1
-# trove-nas-handoff: 2
+# trove-nas-handoff: 3
 # Protocol 1 requires plugin rollout, host drain and checked script replacement.
 # Run in the deployment directory. FD 3 carries streamed images or release assets.
 set -eu
@@ -5885,12 +5885,6 @@ def read_owned_file(dir_fd, name, expected_dev=None, expected_uid=None):
         return data.decode()
 
 
-# Provision both files out of band (owner only). Rotate the writer under the
-# same registry/trove-nas-deploy.lock used by main, incrementing the generation.
-# Neither a deployment bundle nor a client request can initialize this ledger.
-HANDOFF_NAMESPACE = "trove-nas-handoff-v1"
-
-
 def operation_digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
 
@@ -5910,30 +5904,14 @@ def private_record(name):
         raise Refused("handoff_registry_unavailable") from None
 
 
-def authority():
-    policy = private_record("trove-nas-authority.json")
-    check(set(policy) == {"writer_id", "writer_generation", "public_key", "writer_public_key"}
-          and type(policy["writer_generation"]) is int and policy["writer_generation"] > 0
-          and re.fullmatch("[a-f0-9]{64}", policy["writer_id"])
-          and policy["public_key"] != policy["writer_public_key"]
-          and all(re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+", policy[key])
-                  for key in ("public_key", "writer_public_key")), "invalid_handoff_authority")
-    return policy
-
-
-def verify_signature(public_key, namespace, message, signature):
-    check(isinstance(signature, str) and len(signature) < 4096 and re.fullmatch(
-        r"-----BEGIN SSH SIGNATURE-----\n(?:[A-Za-z0-9+/=]+\n)+-----END SSH SIGNATURE-----\n?", signature),
-        "invalid_handoff_signature")
-    with tempfile.TemporaryDirectory(dir=registry) as tmp:
-        allowed, sig = Path(tmp) / "allowed", Path(tmp) / "signature"
-        allowed.write_text("operator " + public_key + "\n")
-        sig.write_text(signature)
-        result = subprocess.run(["/usr/bin/ssh-keygen", "-Y", "verify", "-I", "operator", "-n", namespace,
-                                 "-f", str(allowed), "-s", str(sig)],
-                                input=(json.dumps(message, sort_keys=True) + "\n").encode(), timeout=5,
-                                env={}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    check(result.returncode == 0, "invalid_handoff_signature")
+def check_handoff_registry():
+    # Never initialize a new publisher over an older installation's grants.
+    for name in ("trove-nas-authority.json", "trove-nas-operations.json"):
+        try:
+            (registry / name).lstat()
+        except FileNotFoundError:
+            continue
+        raise Refused("legacy_handoff_registry")
 
 
 def writer_snapshot(host, slot, status=None):
@@ -5951,12 +5929,21 @@ def writer_snapshot(host, slot, status=None):
 
 def check_window(plan):
     now = datetime.datetime.now(datetime.timezone.utc)
-    start, end = (datetime.datetime.fromisoformat(plan[k].replace("Z", "+00:00")) for k in ("created_at", "expires_at"))
-    check(start.utcoffset() == end.utcoffset() == datetime.timedelta(0) and start <= now < end, "approval_expired")
+
+    def utc(value):
+        check(isinstance(value, str) and re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)", value), "approval_expired")
+        try:
+            return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            raise Refused("approval_expired") from None
+
+    start = utc(plan["created_at"]) if "created_at" in plan else now
+    check(start <= now < utc(plan["expires_at"]), "approval_expired")
 
 
 class HostHandoff:
-    """One signed transition between active slots, under both deployment locks."""
+    """One publisher-authorized transition between active slots, under both deployment locks."""
 
     NONBLOCKING = ("prepared", "rejected", "verified")
 
@@ -5964,16 +5951,32 @@ class HostHandoff:
         query = getattr(args, "action", None) == "rolling-status" and args.session is None
         check(session and session.get("ephemeral") is False and (query or args.session == session["session"])
               and args.project == project and is_rolling_stack(), "formal_rolling_session_required")
-        check(SCRIPT == root / "deploy" and sha256_file(SCRIPT) == private_record(marker.name)["deploy_sha256"],
+        check_handoff_registry()
+        self.registration = private_record(marker.name)
+        check(SCRIPT == root / "deploy" and sha256_file(SCRIPT) == self.registration["deploy_sha256"],
               "wrong_installed_deploy")
         check(args.operation_id and re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", args.operation_id),
               "invalid_operation_id")
         self.args = args
         self.target = operation_digest([project, str(root), session["session"], session["created_dirs"]])
-        self.ledger = private_record("trove-nas-operations.json")
-        check(type(self.ledger.get("format")) is int and self.ledger["format"] == 1
-              and isinstance(self.ledger.get("operations"), dict),
-              "invalid_handoff_registry")
+        self.book = registry / ("trove-nas-operations." + project + ".json")
+        self.policy = self.registration.get("rolling_publisher")
+        if "rolling_publisher" not in self.registration:
+            try:
+                self.book.lstat()
+            except FileNotFoundError:
+                return
+            raise Refused("unbound_handoff_registry")
+        check(isinstance(self.policy, dict) and set(self.policy) == {
+            "scope", "operation_id", "target", "deploy_sha256", "writer_id", "writer_generation", "expires_at"
+        } and self.policy["scope"] == "rolling-publisher" and self.policy["target"] == self.target
+              and type(self.policy["writer_generation"]) is int and self.policy["writer_generation"] == 1,
+              "writer_not_designated")
+        self.ledger = private_record(self.book.name)
+        check(set(self.ledger) == {"format", "publisher_sha256", "operations"}
+              and type(self.ledger["format"]) is int and self.ledger["format"] == 3
+              and self.ledger["publisher_sha256"] == operation_digest(self.policy)
+              and isinstance(self.ledger["operations"], dict), "invalid_handoff_registry")
         self.operations = self.ledger["operations"]
         self.row = self.operations.get(args.operation_id)
         if self.row is not None:
@@ -5981,17 +5984,51 @@ class HostHandoff:
             check(self.plan["operation_id"] == args.operation_id and self.plan["target"] == self.target
                   and operation_digest(self.plan) == self.row["plan_sha256"], "handoff_plan_mismatch")
 
+    def register(self, data, writer_id):
+        a = self.args
+        fields = {"expires_at"} if a.dry_run else {"expires_at", "plan_sha256"}
+        check((a.dry_run or a.apply) and set(data) == fields, "invalid_handoff_request")
+        plan = dict(scope="rolling-publisher", operation_id=a.operation_id, target=self.target,
+                    deploy_sha256=self.registration["deploy_sha256"], writer_id=writer_id,
+                    writer_generation=1, expires_at=data["expires_at"])
+        check_window(plan)
+        if self.policy is not None:
+            check(a.dry_run, "operation_already_exists")
+            facts.update(operation_id=a.operation_id, operation_state="registered", dry_run=True)
+            return
+        digest = operation_digest(plan)
+        if a.dry_run:
+            facts.update(operation_id=a.operation_id, operation_state="unregistered", dry_run=True,
+                         plan=plan, plan_sha256=digest)
+            return
+        check(data["plan_sha256"] == digest, "approval_mismatch")
+        # Publish the marker last. An orphan book or a missing pinned book
+        # requires reconciliation, never a second registration.
+        with history_dir(registry) as fd:
+            write(self.book, json.dumps(dict(format=3, publisher_sha256=digest, operations={})))
+            os.fsync(fd)
+            write(marker, json.dumps(dict(self.registration, rolling_publisher=plan)), replace=True)
+            os.fsync(fd)
+        facts.update(operation_id=a.operation_id, operation_state="registered", plan_sha256=digest)
+
+    def check_authority(self):
+        check_handoff_registry()
+        check(private_record(marker.name) == self.registration
+              and operation_digest(self.policy) == self.plan["authority_sha256"], "writer_not_designated")
+        check(private_record(self.book.name) == self.ledger, "invalid_handoff_registry")
+
     def record(self, state, **details):
+        self.check_authority()
         self.row.update(state=state, **details)
         self.row.setdefault("at", {})[state] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.operations[self.args.operation_id] = self.row
-        write(registry / "trove-nas-operations.json", json.dumps(self.ledger, sort_keys=True), replace=True)
+        write(self.book, json.dumps(self.ledger, sort_keys=True), replace=True)
         with history_dir(registry) as fd:
             os.fsync(fd)
         facts.update(operation_id=self.args.operation_id, operation_state=state, plan_sha256=self.row["plan_sha256"])
 
     def check_writer(self):
-        check(operation_digest(authority()) == self.plan["authority_sha256"], "writer_not_designated")
+        self.check_authority()
         check_window(self.plan)
 
     def reject_before_switch(self, reason, old_status, candidate):
@@ -6010,7 +6047,6 @@ class HostHandoff:
         # The window may have closed while waiting for a connection. Recording
         # a proven refusal does not grant another action under that window.
         self.verify_before(host, old_status, analyzers)
-        check(authority() == self.policy, "writer_not_designated")
         self.record("rejected", reason=reason)
         facts.update(reason=reason, reconciliation_required=False)
 
@@ -6078,60 +6114,54 @@ class HostHandoff:
     def operate(self, action):
         a = self.args
         if action == "rolling-status":
+            check(self.policy, "publisher_not_registered")
             return self.status()
-        self.policy = authority()
-        check(os.access("/usr/bin/ssh-keygen", os.X_OK), "handoff_verifier_unavailable")
-        # Read the framing line without buffering any of the Docker image which
-        # follows it. docker image load inherits the same open file description.
+        # Leave the subsequent Docker image on the inherited file description.
         raw = SOURCE.raw.readline(16385)
         check(len(raw) <= 16384 and raw.endswith(b"\n"), "invalid_handoff_request")
         data = json.loads(raw)
-        check(data["writer_id"] == self.policy["writer_id"], "writer_not_designated")
+        token = data.pop("publisher_token", None) if isinstance(data, dict) else None
+        check(isinstance(token, str) and re.fullmatch("[a-f0-9]{64}", token), "invalid_handoff_request")
+        writer_id = hashlib.sha256(bytes.fromhex(token)).hexdigest()
+        if self.policy is not None:
+            check(self.policy["writer_id"] == writer_id, "writer_not_designated")
+        if action == "rolling-publisher":
+            return self.register(data, writer_id)
+        check(self.policy, "publisher_not_registered")
+        check(a.operation_id != self.policy["operation_id"], "operation_already_exists")
         for key, row in self.operations.items():
             old = row["plan"]
             check(key == old["operation_id"] and row["plan_sha256"] == operation_digest(old)
-                  and old["writer_generation"] <= self.policy["writer_generation"]
-                  and (old["writer_generation"] != self.policy["writer_generation"]
-                       or old["authority_sha256"] == operation_digest(self.policy)), "invalid_handoff_history")
-            if old["target"] == self.target and key != a.operation_id:
+                  and old["target"] == self.target and old["writer_generation"] == self.policy["writer_generation"]
+                  and old["writer_id"] == writer_id
+                  and old["authority_sha256"] == operation_digest(self.policy), "invalid_handoff_history")
+            if key != a.operation_id:
                 check(row["state"] in self.NONBLOCKING, "handoff_reconciliation_required")
         preparing = action == "rolling-prepare"
-        rollback = a.rollback_target if preparing else action in ("rollback", "rolling-rollback")
+        check(preparing or action in ("rolling-deploy", "rolling-rollback"), "invalid_handoff_request")
+        rollback = a.rollback_target if preparing else action == "rolling-rollback"
         if a.dry_run:
-            check(preparing and self.row is None and set(data) == {"writer_id", "candidate", "expires_at"},
+            check(preparing and self.row is None and set(data) == {"candidate", "expires_at"},
                   "operation_already_exists")
             self.plan = dict(self.snapshot(data["candidate"], rollback), expires_at=data["expires_at"],
                              created_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
             check_window(self.plan)
             self.row = dict(plan=self.plan, plan_sha256=operation_digest(self.plan))
             self.record("prepared")
-            facts.update(plan=self.plan, namespace=HANDOFF_NAMESPACE, dry_run=True)
+            facts.update(plan=self.plan, dry_run=True)
             return
         check(a.apply and self.row and self.row["state"] == ("prepared" if preparing else "staged"),
               "operation_unavailable")
-        check(set(data) == {"writer_id", "candidate", "approval", "signature", "writer_signature"},
-              "invalid_handoff_request")
+        check(set(data) == {"candidate", "plan_sha256"}, "invalid_handoff_request")
+        check(data["plan_sha256"] == self.row["plan_sha256"], "approval_mismatch")
         self.check_writer()
-        message = data["approval"]
-        check(set(message) == {"plan_sha256", "evidence_sha256", "writer_generation"}
-              and type(message["writer_generation"]) is int
-              and message["writer_generation"] == self.policy["writer_generation"]
-              and message["plan_sha256"] == self.row["plan_sha256"]
-              and re.fullmatch("[a-f0-9]{64}", message["evidence_sha256"]), "approval_mismatch")
-        verify_signature(self.policy["public_key"], HANDOFF_NAMESPACE, message, data["signature"])
-        phase = "stage" if preparing else "switch"
-        verify_signature(self.policy["writer_public_key"], HANDOFF_NAMESPACE + "-" + phase,
-                         message, data["writer_signature"])
         actual = self.snapshot(data["candidate"], rollback)
         check(operation_digest(dict(actual, created_at=self.plan["created_at"], expires_at=self.plan["expires_at"]))
               == self.row["plan_sha256"], "handoff_target_changed")
         self.check_writer()
         release = self.plan["release"]
         if preparing:
-            check(all(row.get("approval", {}).get("evidence_sha256") != message["evidence_sha256"]
-                      for row in self.operations.values()), "authorization_used")
-            self.record("preparing", approval=message, signature=data["signature"],
-                        stage_signature=data["writer_signature"])
+            self.record("preparing")
             if not rollback:
                 candidate = self.plan["candidate"]
                 if candidate["nas_image"] not in image_ids():
@@ -6142,12 +6172,9 @@ class HostHandoff:
                       pg_image=read_env(env_path(self.plan["current"]))["PG_IMAGE"]))
             self.record("staged", staged_sha256=sha256_file(env_path(release)))
             return
-        check(message == self.row["approval"] and data["signature"] == self.row["signature"]
-              and self.row["staged_sha256"] == sha256_file(env_path(release)), "handoff_stage_changed")
-        verify_signature(self.policy["writer_public_key"], HANDOFF_NAMESPACE + "-stage",
-                         message, self.row["stage_signature"])
+        check(self.row["staged_sha256"] == sha256_file(env_path(release)), "handoff_stage_changed")
         self.check_writer()
-        self.record("switching", switch_signature=data["writer_signature"])
+        self.record("switching")
         rolling_deploy(release, rollback=rollback, drain_timeout=a.drain_timeout, handoff=self)
         self.record("verified", old_slot_stopped=facts["old_slot_stopped"])
 
@@ -6250,7 +6277,7 @@ def locked(action, args):
     reg = json.loads(marker.read_text())
     check(safe_root(reg["root"]) == root
           and safe_root(reg.get("volume_root", str(root / "volume"))) == volume_root, "wrong_project_root")
-    handoff_action = action in ("rolling-prepare", "rolling-status") or getattr(args, "operation_id", None)
+    handoff_action = action in ("rolling-publisher", "rolling-prepare", "rolling-status") or getattr(args, "operation_id", None)
     host_action = action in ("rolling-deploy", "host-rollout", "rolling-rollback", "deploy", "rollback")
     if handoff_action:
         check(session and (not host_action or is_rolling_stack()), "formal_rolling_session_required")
@@ -6260,7 +6287,7 @@ def locked(action, args):
         if action in ("rollback", "rolling-rollback") and not pending_rollback():
             check(release, "missing_previous_release")
             check(is_rolling_release_env(read_env(env_path(release))), "legacy_release_rollback_refused")
-        # Signed preparation calls import_image and stage inside the lock.
+        # Authorized preparation calls import_image and stage inside the lock.
         # Block legacy uploads before they can claim an image or release name.
         # Only the registered session can attest isolation or a cold start.
         check(session and (session.get("ephemeral") is True or (
@@ -6298,7 +6325,7 @@ def locked(action, args):
         allow_analyzer = (non_destructive_host and not plugins_only) or (
             action == "enable-rolling" and session.get("rolling") is True and reg.get("rolling") is True)
         verified_analyzers = assert_ownership(*resources(), plugins_only=plugins_only, allow_analyzer=allow_analyzer) or []
-        if allow_analyzer and action != "rolling-prepare":
+        if allow_analyzer and action not in ("rolling-prepare", "rolling-publisher"):
             record_analyzer_facts(verified_analyzers)
         if handoff_action:
             with managed_analyzer_policy(True):
@@ -6392,7 +6419,7 @@ def locked(action, args):
                          db_volume_shared_path=values.get("TROVE_NAS_DB_VOLUME_SHARED_PATH") or None,
                          images=sorted(image_ids()))
             if is_rolling_stack():
-                facts.update(rolling=True, active_slot=active_slot_pointer(), handoff_protocol=2)
+                facts.update(rolling=True, active_slot=active_slot_pointer(), handoff_protocol=3)
                 if committed := read_committed_slot():
                     facts["committed_slot"] = committed
             if current:
@@ -6462,7 +6489,8 @@ def main():
                                            "plugin-stage", "plugin-activate", "plugin-status", "plugin-select", "plugin-retire",
                                            "executor-update", "executor-status", "executor-select", "executor-retire",
                                            "history-input", "install-deploy", "upgrade-layout", "enable-rolling",
-                                           "rolling-deploy", "rolling-rollback", "host-rollout", "rolling-prepare", "rolling-status",
+                                           "rolling-deploy", "rolling-rollback", "host-rollout",
+                                           "rolling-prepare", "rolling-publisher", "rolling-status",
                                            "ingress-upgrade", "worker-supervisor-upgrade"])
     parser.add_argument("release", nargs="?")
     parser.add_argument("--host-release")
@@ -6499,11 +6527,14 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
     args = parser.parse_args(sys.argv[2:])
-    if args.action in ("rolling-prepare", "rolling-status") or args.operation_id is not None or args.rollback_target:
+    if (args.action in ("rolling-publisher", "rolling-prepare", "rolling-status")
+            or args.operation_id is not None or args.rollback_target):
         check(args.operation_id and not args.ephemeral and (
+              (args.action == "rolling-publisher" and not args.rollback_target and args.release is None
+               and (args.apply or args.dry_run)) or
               (args.action == "rolling-prepare" and (args.apply or args.dry_run)) or
               (args.action == "rolling-status" and not (args.rollback_target or args.apply or args.dry_run)) or
-              (args.action in ("rolling-deploy", "host-rollout", "rolling-rollback", "deploy", "rollback")
+              (args.action in ("rolling-deploy", "rolling-rollback")
                and args.apply and not args.rollback_target)), "invalid_handoff_request")
     elif args.action in ("rolling-deploy", "host-rollout", "rolling-rollback", "deploy", "rollback"):
         check(not args.dry_run and not args.apply, "handoff_approval_required")
