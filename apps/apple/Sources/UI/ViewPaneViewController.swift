@@ -14,24 +14,10 @@ struct RenderedViewSection: Equatable, Sendable {
     }
 }
 
-final class ConnectionLabel: UILabel {
-    var onOpen: (() -> Void)?
-
-    override func accessibilityActivate() -> Bool {
-        guard let onOpen else { return false }
-        onOpen()
-        return true
-    }
-
-    @objc func openSettings() {
-        onOpen?()
-    }
-}
-
 final class ViewPaneToolbar: UIView {
     var onSwitchLayout: ((ViewLayout) -> Void)?
     var collapsed = false {
-        didSet { if collapsed != oldValue { setNeedsLayout() } }
+        didSet { if collapsed != oldValue { invalidateRows() } }
     }
 
     let titleLabel = UILabel()
@@ -45,11 +31,10 @@ final class ViewPaneToolbar: UIView {
     let editViewButton = UIButton(type: .system)
     let saveAsButton = UIButton(type: .system)
     let refreshPillButton = UIButton(type: .system)
-    let connectionBadgeLabel = ConnectionLabel()
+    let connectionBadgeButton = LibraryConnectionButton(frame: .zero)
     let inspectorToggleButton = UIButton(type: .system)
 
     private var lastSubmittedSearchFromSnapshot = ""
-    private let statusTip = UIToolTipInteraction()
     private let titleTip = UIToolTipInteraction()
     private var rowCount = 1
     private static let rowHeight: CGFloat = 36
@@ -130,35 +115,30 @@ final class ViewPaneToolbar: UIView {
         refreshPillButton.isHidden = true
         refreshPillButton.accessibilityIdentifier = "trove.view.refresh-pill"
 
-        connectionBadgeLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        connectionBadgeLabel.textColor = .secondaryLabel
-        connectionBadgeLabel.textAlignment = .center
-        connectionBadgeLabel.numberOfLines = 2
-        connectionBadgeLabel.lineBreakMode = .byTruncatingTail
-        connectionBadgeLabel.clipsToBounds = true
-        connectionBadgeLabel.text = "Local"
-        connectionBadgeLabel.isAccessibilityElement = true
-        connectionBadgeLabel.accessibilityLabel = "Library Connection"
-        connectionBadgeLabel.accessibilityTraits = .button
-        connectionBadgeLabel.accessibilityHint = "Opens connection settings"
-        connectionBadgeLabel.isUserInteractionEnabled = true
-        connectionBadgeLabel.accessibilityIdentifier = "trove.view.connection-badge"
+        connectionBadgeButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+        connectionBadgeButton.setTitleColor(.secondaryLabel, for: .normal)
+        connectionBadgeButton.titleLabel?.textAlignment = .center
+        connectionBadgeButton.titleLabel?.numberOfLines = 2
+        connectionBadgeButton.titleLabel?.lineBreakMode = .byTruncatingTail
+        connectionBadgeButton.clipsToBounds = true
+        connectionBadgeButton.text = "Local"
+        connectionBadgeButton.isAccessibilityElement = true
+        connectionBadgeButton.accessibilityLabel = "Library Connection"
+        connectionBadgeButton.accessibilityTraits = .button
+        connectionBadgeButton.accessibilityHint = "Opens connection settings"
+        connectionBadgeButton.accessibilityIdentifier = "trove.view.connection-badge"
 
         inspectorToggleButton.setImage(UIImage(systemName: "sidebar.right"), for: .normal)
         inspectorToggleButton.accessibilityLabel = "Toggle Inspector"
         inspectorToggleButton.accessibilityIdentifier = "trove.view.inspector-toggle"
 
-        connectionBadgeLabel.addInteraction(statusTip)
-        connectionBadgeLabel.addGestureRecognizer(UITapGestureRecognizer(
-            target: connectionBadgeLabel, action: #selector(ConnectionLabel.openSettings)
-        ))
         for button in [layoutCompactButton, searchToggleButton, searchExitButton, rerandomizeButton,
                        editViewButton, saveAsButton, inspectorToggleButton] {
             button.toolTip = button.accessibilityLabel
         }
         for control in [titleLabel, layoutSegmented, layoutCompactButton, searchToggleButton,
                         searchActivePillButton, searchField, searchExitButton, rerandomizeButton,
-                        refreshPillButton, editViewButton, saveAsButton, connectionBadgeLabel, inspectorToggleButton] {
+                        refreshPillButton, editViewButton, saveAsButton, connectionBadgeButton, inspectorToggleButton] {
             addSubview(control)
         }
     }
@@ -176,11 +156,11 @@ final class ViewPaneToolbar: UIView {
     }
 
     func apply(_ status: LibraryConnectionStatus) {
-        connectionBadgeLabel.text = status.badge
-        connectionBadgeLabel.accessibilityValue = status.details
-        connectionBadgeLabel.textColor = status.tint
-        statusTip.defaultToolTip = status.details
-        setNeedsLayout()
+        connectionBadgeButton.text = status.badge
+        connectionBadgeButton.accessibilityValue = status.details
+        connectionBadgeButton.setTitleColor(status.tint, for: .normal)
+        connectionBadgeButton.toolTip = status.details
+        invalidateRows()
     }
 
     func apply(_ snapshot: ViewSnapshot) {
@@ -231,7 +211,7 @@ final class ViewPaneToolbar: UIView {
         } else {
             refreshPillButton.isHidden = true
         }
-        setNeedsLayout()
+        invalidateRows()
     }
 
     func setReadOnly(_ readOnly: Bool) {
@@ -246,25 +226,44 @@ final class ViewPaneToolbar: UIView {
         searchActivePillButton.isHidden = true
         searchField.isHidden = false
         searchExitButton.isHidden = false
+        invalidateRows()
+    }
+
+    // A content change can wrap controls without changing the toolbar's width.
+    // Update the height before the parent solves constraints for that same pass.
+    private func invalidateRows() {
+        updateRowCount(arrangeControls(applyFrames: false))
         setNeedsLayout()
+    }
+
+    private func updateRowCount(_ count: Int) {
+        guard rowCount != count else { return }
+        rowCount = count
+        invalidateIntrinsicContentSize()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        updateRowCount(arrangeControls(applyFrames: true))
+    }
+
+    private func arrangeControls(applyFrames: Bool) -> Int {
         let available = bounds.width - 16
-        guard available > 0 else { return }
+        guard available > 0 else { return 1 }
         let gap: CGFloat = 4
         let button: CGFloat = 32
         let titleMinimum = min(max(120, ceil(titleLabel.intrinsicContentSize.width)), available * 0.4)
-        let badgeWidth = min(available, max(44, ceil(connectionBadgeLabel.intrinsicContentSize.width) + 8))
+        let badgeWidth = min(available, max(44, ceil(connectionBadgeButton.intrinsicContentSize.width) + 8))
         let actions = [rerandomizeButton, refreshPillButton, editViewButton, saveAsButton, inspectorToggleButton]
             .filter { !$0.isHidden }
         let actionWidths = actions.map { $0 === refreshPillButton ? max(button, ceil($0.intrinsicContentSize.width)) : button }
         let actionsWidth = actionWidths.reduce(0, +) + CGFloat(actions.count) * gap
         let segmentWidth = max(156, ceil(layoutSegmented.intrinsicContentSize.width))
         let compact = collapsed || segmentWidth + actionsWidth + gap + button > available
-        layoutSegmented.isHidden = compact
-        layoutCompactButton.isHidden = !compact
+        if applyFrames {
+            layoutSegmented.isHidden = compact
+            layoutCompactButton.isHidden = !compact
+        }
         let layoutWidth = compact ? button : segmentWidth
         let toolsWidth = layoutWidth + actionsWidth
         let searching = !searchExitButton.isHidden
@@ -280,8 +279,10 @@ final class ViewPaneToolbar: UIView {
         var row = 0
         var x: CGFloat = 0
         func place(_ control: UIView, _ width: CGFloat) {
-            let leading = effectiveUserInterfaceLayoutDirection == .rightToLeft ? available - x - width : x
-            control.frame = CGRect(x: 8 + leading, y: CGFloat(row) * Self.rowHeight + 2, width: width, height: 32)
+            if applyFrames {
+                let leading = effectiveUserInterfaceLayoutDirection == .rightToLeft ? available - x - width : x
+                control.frame = CGRect(x: 8 + leading, y: CGFloat(row) * Self.rowHeight + 2, width: width, height: 32)
+            }
             x += width + gap
         }
         func nextRow() {
@@ -302,7 +303,7 @@ final class ViewPaneToolbar: UIView {
         } else {
             place(titleLabel, separateBadge ? available : available - badgeWidth - gap)
             if separateBadge { nextRow() }
-            place(connectionBadgeLabel, separateBadge ? available : badgeWidth)
+            place(connectionBadgeButton, separateBadge ? available : badgeWidth)
             nextRow()
         }
         place(compact ? layoutCompactButton : layoutSegmented, layoutWidth)
@@ -312,15 +313,12 @@ final class ViewPaneToolbar: UIView {
             if x + width > available { nextRow() }
             place(action, width)
         }
-        if singleRow { place(connectionBadgeLabel, badgeWidth) }
+        if singleRow { place(connectionBadgeButton, badgeWidth) }
         if separateSearch {
             nextRow()
             placeSearch()
         }
-        if rowCount != row + 1 {
-            rowCount = row + 1
-            invalidateIntrinsicContentSize()
-        }
+        return row + 1
     }
 }
 
@@ -736,7 +734,7 @@ final class ViewPaneViewController: UIViewController {
     var activeSearchPillButton: UIButton { toolbarView.searchActivePillButton }
     var toolbarRerandomizeButton: UIButton { toolbarView.rerandomizeButton }
     var toolbarSaveAsButton: UIButton { toolbarView.saveAsButton }
-    var connectionStatusBadgeLabel: UILabel { toolbarView.connectionBadgeLabel }
+    var connectionStatusBadgeLabel: LibraryConnectionButton { toolbarView.connectionBadgeButton }
     var stickyListHeader: StickyListHeaderView { stickyHeaderView }
     var visiblePhaseBannerText: String? { phaseBannerView.isHidden ? nil : phaseBannerLabel.text }
     var isViewConflictBannerVisible: Bool { !conflictBannerView.isHidden }
@@ -932,7 +930,7 @@ final class ViewPaneViewController: UIViewController {
         view.addSubview(toolbarView)
 
         toolbarView.onSwitchLayout = { [weak self] layout in self?.switchLayout(layout) }
-        toolbarView.connectionBadgeLabel.onOpen = { [weak self] in self?.host.onOpenTargetConfiguration?() }
+        toolbarView.connectionBadgeButton.onOpen = { [weak self] in self?.host.onOpenTargetConfiguration?() }
         toolbarView.searchToggleButton.addTarget(self, action: #selector(handleSearchToggleTapped), for: .touchUpInside)
         toolbarView.searchActivePillButton.addTarget(self, action: #selector(handleSearchToggleTapped), for: .touchUpInside)
         toolbarView.searchField.delegate = self

@@ -116,6 +116,33 @@ struct LibraryConnectionStatus {
     }
 }
 
+final class LibraryConnectionButton: UIButton {
+    var onOpen: (() -> Void)?
+
+    var text: String? {
+        get { title(for: .normal) }
+        set { setTitle(newValue, for: .normal) }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addTarget(self, action: #selector(openSettings), for: .primaryActionTriggered)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func openSettings() {
+        onOpen?()
+    }
+
+    override func accessibilityActivate() -> Bool {
+        guard isEnabled, onOpen != nil else { return false }
+        sendActions(for: .primaryActionTriggered)
+        return true
+    }
+}
+
 /// Pure UIKit 3-state Sidebar driven exclusively by Rust `WorkspaceSnapshot.sidebar` and `viewsCatalog`.
 /// - Top: Icon-Only compact strip (`SidebarPinState.iconOnly`, hover/focus close on split tabs)
 /// - Middle: Normal pinned views (`SidebarPinState.normal`)
@@ -172,7 +199,7 @@ final class SidebarViewController: UIViewController {
 
     private let footerDivider = UIView()
     private let fixedFooterStack = UIStackView()
-    let targetStatusButton = UIButton(type: .system)
+    let targetStatusButton = LibraryConnectionButton(frame: .zero)
     private let routesButton = UIButton(type: .system)
     private let jobsButton = UIButton(type: .system)
     private let jobsBadgeLabel = UILabel()
@@ -441,25 +468,25 @@ final class SidebarViewController: UIViewController {
             targetStatusButton,
             title: "Local Library",
             symbol: "externaldrive.connected.to.line.below",
-            id: "trove.sidebar.fixed.target-status",
-            action: #selector(handleTargetStatusTapped)
+            id: "trove.sidebar.fixed.target-status"
         )
+        targetStatusButton.onOpen = { [weak self] in self?.host.onOpenTargetConfiguration?() }
         targetStatusButton.titleLabel?.lineBreakMode = .byTruncatingTail
 
         configureFooterButton(
             routesButton,
             title: "Routes",
             symbol: "point.3.connected.trianglepath.dotted",
-            id: "trove.sidebar.fixed.routes",
-            action: #selector(handleRoutesTapped)
+            id: "trove.sidebar.fixed.routes"
         )
+        routesButton.addTarget(self, action: #selector(handleRoutesTapped), for: .touchUpInside)
         configureFooterButton(
             jobsButton,
             title: "Jobs",
             symbol: "tray.full",
-            id: "trove.sidebar.fixed.jobs",
-            action: #selector(handleJobsTapped)
+            id: "trove.sidebar.fixed.jobs"
         )
+        jobsButton.addTarget(self, action: #selector(handleJobsTapped), for: .touchUpInside)
 
         jobsBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         jobsBadgeLabel.textAlignment = .center
@@ -486,8 +513,7 @@ final class SidebarViewController: UIViewController {
         _ button: UIButton,
         title: String,
         symbol: String,
-        id: String,
-        action: Selector
+        id: String
     ) {
         var config = UIButton.Configuration.plain()
         config.title = title
@@ -499,7 +525,6 @@ final class SidebarViewController: UIViewController {
         button.contentHorizontalAlignment = .leading
         button.layer.cornerRadius = 6
         button.accessibilityIdentifier = id
-        button.addTarget(self, action: action, for: .touchUpInside)
         button.heightAnchor.constraint(equalToConstant: 32).isActive = true
     }
 
@@ -637,10 +662,6 @@ final class SidebarViewController: UIViewController {
 
     @objc private func handleNewView() {
         host.onOpenViewEditor?(nil)
-    }
-
-    @objc private func handleTargetStatusTapped() {
-        host.onOpenTargetConfiguration?()
     }
 
     @objc private func handleRoutesTapped() {

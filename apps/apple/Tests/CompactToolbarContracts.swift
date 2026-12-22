@@ -22,17 +22,22 @@ final class CompactToolbarContracts: XCTestCase {
         let status = LibraryConnectionStatus(target: target, connection: saved)
         let bar = ViewPaneToolbar()
         bar.apply(status)
-        let badge = bar.connectionBadgeLabel
+        let badge = bar.connectionBadgeButton
         XCTAssertEqual(badge.text, "Local Saved")
         XCTAssertTrue(badge.accessibilityTraits.contains(.button))
         XCTAssertTrue(try XCTUnwrap(badge.accessibilityValue).contains(target.targetSummaryText))
         XCTAssertTrue(try XCTUnwrap(badge.accessibilityValue).contains("Local Saved"))
-        var opened = false
-        badge.onOpen = { opened = true }
+        var opens = 0
+        badge.onOpen = { opens += 1 }
+        badge.sendActions(for: .primaryActionTriggered)
+        XCTAssertEqual(opens, 1)
         XCTAssertTrue(badge.accessibilityActivate())
-        XCTAssertTrue(opened)
+        XCTAssertEqual(opens, 2)
 
-        let footer = UIButton(type: .system)
+        let footer = LibraryConnectionButton(frame: CGRect(x: 6, y: 6, width: 212, height: 32))
+        let sidebar = UIView(frame: CGRect(x: 0, y: 0, width: 224, height: 48))
+        sidebar.addSubview(footer)
+        footer.onOpen = { opens += 1 }
         status.apply(to: footer, compact: false)
         XCTAssertEqual(footer.configuration?.title, "Local Library")
         XCTAssertEqual(footer.accessibilityValue, badge.accessibilityValue)
@@ -40,6 +45,13 @@ final class CompactToolbarContracts: XCTestCase {
         XCTAssertNil(footer.configuration?.title)
         XCTAssertEqual(footer.accessibilityValue, badge.accessibilityValue)
         XCTAssertNotNil(footer.configuration?.image)
+        footer.frame.size.width = SidebarDisplayWidthMode.compactIcons.preferredWidth - 12
+        let center = CGPoint(x: footer.frame.midX, y: footer.frame.midY)
+        XCTAssertTrue(sidebar.hitTest(center, with: nil)?.isDescendant(of: footer) == true)
+        footer.sendActions(for: .primaryActionTriggered)
+        XCTAssertEqual(opens, 3)
+        XCTAssertTrue(footer.accessibilityActivate())
+        XCTAssertEqual(opens, 4)
 
         let split = TargetStatusSnapshot(libraryNodeId: node, remoteSyncConfigured: true,
                                          remoteSyncNodeId: "nas-main", managementNodeId: "exec-nas")
@@ -109,7 +121,7 @@ final class CompactToolbarContracts: XCTestCase {
         for width: CGFloat in [912 - SidebarDisplayWidthMode.expanded.preferredWidth, 300, 460, 1024] {
             host.frame.size.width = width
             bar.collapsed = width < 460
-            for mode in ["idle", "editing", "query"] {
+            for mode in ["idle", "editing", "query", "idle"] {
                 let query = mode == "idle" ? "" : String(repeating: "中文查询", count: 20)
                 bar.apply(ViewSnapshot(
                     sessionId: "toolbar", viewId: "test", title: "日用中文视图",
@@ -121,6 +133,7 @@ final class CompactToolbarContracts: XCTestCase {
                 host.layoutIfNeeded() // Apply any intrinsic height change from wrapping.
 
                 let key = "\(Int(width)) \(mode)"
+                XCTAssertEqual(bar.bounds.height, bar.intrinsicContentSize.height, key)
                 XCTAssertGreaterThanOrEqual(bar.titleLabel.bounds.width, bar.titleLabel.intrinsicContentSize.width, key)
                 XCTAssertFalse(bar.titleLabel.isHidden, key)
                 XCTAssertEqual(bar.titleLabel.text, "日用中文视图", key)
@@ -128,14 +141,14 @@ final class CompactToolbarContracts: XCTestCase {
                 XCTAssertEqual(bar.searchToggleButton.isHidden, mode != "idle", key)
                 XCTAssertEqual(bar.searchField.isHidden, mode != "editing", key)
                 XCTAssertEqual(bar.searchActivePillButton.isHidden, mode != "query", key)
-                XCTAssertFalse(bar.connectionBadgeLabel.isHidden, key)
+                XCTAssertFalse(bar.connectionBadgeButton.isHidden, key)
                 XCTAssertNotEqual(bar.layoutSegmented.isHidden, bar.layoutCompactButton.isHidden, key)
                 if width >= 688 && mode == "idle" {
                     XCTAssertEqual(bar.bounds.height, 36, key)
                     XCTAssertFalse(bar.layoutSegmented.isHidden, key)
                 }
                 var controls: [UIView] = [bar.editViewButton, bar.saveAsButton, bar.inspectorToggleButton,
-                                          bar.connectionBadgeLabel]
+                                          bar.connectionBadgeButton]
                 if bar.layoutSegmented.isHidden {
                     let menu = try XCTUnwrap(bar.layoutCompactButton.menu)
                     XCTAssertEqual(menu.children.map(\.title), ["List", "Gallery", "Column"])
