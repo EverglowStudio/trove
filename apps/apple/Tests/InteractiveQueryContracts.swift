@@ -1,10 +1,11 @@
 #if targetEnvironment(macCatalyst)
+import Darwin
 import TroveFfiApple
 import UIKit
 import XCTest
 @testable import Trove
 
-/// Select this method alone in a fresh E06-style, read-only Catalyst host.
+/// Select one method alone in a fresh E06-style, read-only Catalyst host.
 /// Run workspace_fixture check first, then keep that daemon idle (no imports).
 /// Before launch set -trove-platform-sock ROOT/platform.sock -trove-management-sock ROOT/management.sock
 /// -trove-workspace macgui22-p5 -trove-read-only -trove-management-token=
@@ -12,17 +13,143 @@ import XCTest
 /// Set TROVE_E03_PLATFORM_SOCK to the same absolute platform socket and pass
 /// TROVE_E03_EPOCH and TROVE_E03_LAKE_FILE from ROOT/macgui22-p5.json.
 /// TROVE_E03_SAMPLES=3 diagnoses the path. Use >=100 for the P95 gate.
+/// For cold launch set TROVE_E03_COLD=1 instead and collect ten distinct host PIDs.
 @MainActor
 final class InteractiveQueryContracts: XCTestCase {
     func testE03InteractiveQueries() async throws {
-        let process = ProcessInfo.processInfo
-        let env = process.environment
-        guard let raw = env["TROVE_E03_SAMPLES"] else { throw XCTSkip("Requires an isolated E03 host") }
-        guard let count = Int(raw), count == 3 || count >= 100,
-              let file = env["TROVE_E03_LAKE_FILE"], !file.isEmpty
-        else { throw Failure("Invalid E03 query arguments") }
-        try await Self.withIsolatedHost { host, root, clock, epoch in
+        guard let raw = ProcessInfo.processInfo.environment["TROVE_E03_SAMPLES"] else {
+            throw XCTSkip("Requires an isolated E03 host")
+        }
+        guard let count = Int(raw), count == 3 || count >= 100 else { throw Failure("Invalid E03 sample count") }
+        try await withFixture { host, root, clock, epoch, file in
             try await self.measureQueries(host, root, clock, epoch, file, count)
+        }
+    }
+
+    func testE03ColdLaunch() async throws {
+        let entry = Date().timeIntervalSince1970
+        let tick = CACurrentMediaTime()
+        guard let enabled = ProcessInfo.processInfo.environment["TROVE_E03_COLD"] else {
+            throw XCTSkip("Requires a fresh isolated E03 host")
+        }
+        let pid = getpid()
+        var evidence = "E03 cold pid=\(pid) entryUnix=\(entry)"
+        do {
+            guard enabled == "1" else { throw Failure("Invalid E03 cold launch flag") }
+            var info = kinfo_proc()
+            var size = MemoryLayout<kinfo_proc>.size
+            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+            guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else {
+                throw Failure("KERN_PROC_PID failed errno=\(errno)")
+            }
+            let stamp = info.kp_proc.p_un.__p_starttime
+            let start = Double(stamp.tv_sec) + Double(stamp.tv_usec) / 1_000_000
+            evidence += " startUnix=\(start) toEntryMs=\((entry - start) * 1000)"
+            guard size == MemoryLayout<kinfo_proc>.size, info.kp_proc.p_pid == pid,
+                  stamp.tv_sec > 0, stamp.tv_usec >= 0, stamp.tv_usec < 1_000_000, start <= entry
+            else { throw Failure("Invalid process start record") }
+
+            try await withFixture { host, root, clock, epoch, file in
+                let workspace = CACurrentMediaTime()
+                evidence += " entryToWorkspaceMs=\((workspace - tick) * 1000)"
+                let tab = "recent_imports"
+                var initial: (ViewPaneViewController, ViewSnapshot)?
+                try await clock.until("cold default page") {
+                    guard case let .leaf(leaf)? = host.workspaceSnapshot?.tabs[tab]?.root,
+                          let pane = root.paneTreeController.viewPaneController(for: leaf.paneId),
+                          pane.tabId == tab, pane.viewId == tab,
+                          let page = self.coldPage(host, root, pane, epoch, file, search: false)
+                    else { return false }
+                    initial = (pane, page)
+                    return true
+                }
+                let visible = CACurrentMediaTime()
+                evidence += " workspaceToPageMs=\((visible - workspace) * 1000)"
+                let (pane, initialPage) = try XCTUnwrap(initial)
+                pane.focusSearchBar()
+                let field = pane.inlineSearchTextField
+                var before: ViewSnapshot?
+                try await clock.until("cold editable search field") {
+                    guard let page = self.coldPage(host, root, pane, epoch, file, search: false),
+                          page.readVersion == initialPage.readVersion, page.search.inputExpanded,
+                          field.isFirstResponder, field.isEnabled, field.delegate === pane, self.hit(field)
+                    else { return false }
+                    before = page
+                    return true
+                }
+                let ready = CACurrentMediaTime()
+                let end = Date().timeIntervalSince1970
+                let elapsed = end - start
+                evidence += " pageToInputMs=\((ready - visible) * 1000) endUnix=\(end) totalMs=\(elapsed * 1000)"
+                guard end >= entry, abs((end - entry) - (ready - tick)) < 0.005 else {
+                    throw Failure("Inconsistent launch clocks")
+                }
+                evidence += " withinBudget=\(elapsed <= 2)"
+                if elapsed > 2 { XCTFail("E03 cold launch exceeded 2s: \(evidence)") }
+
+                // Prove the input reaches Rust and produces a different, actionable page.
+                let baseline = try XCTUnwrap(before)
+                let submitted = CACurrentMediaTime()
+                field.insertText("Mountain")
+                guard field.text == "Mountain", field.delegate?.textFieldShouldReturn?(field) == true
+                else { throw Failure("Cold search input rejected") }
+                try await clock.until("cold search response") {
+                    guard let result = self.coldPage(host, root, pane, epoch, file, search: true) else { return false }
+                    return result.readVersion == baseline.readVersion && result.viewId == baseline.viewId
+                        && result.generation == baseline.generation + 1 && result.revision > baseline.revision
+                }
+                evidence += " responseMs=\((CACurrentMediaTime() - submitted) * 1000)"
+            }
+            print(evidence)
+        } catch {
+            print("\(evidence) failureUnix=\(Date().timeIntervalSince1970) reason=\(error)")
+            throw error
+        }
+    }
+
+    private func coldPage(
+        _ host: UiHostController, _ root: WorkspaceRootViewController, _ pane: ViewPaneViewController,
+        _ epoch: String, _ file: String, search: Bool
+    ) -> ViewSnapshot? {
+        guard let page = currentPage(host, root, pane, "recent_imports", epoch, search: search),
+              hasLake(page, file), clickable(pane, page, file)
+        else { return nil }
+        return page
+    }
+
+    private func hasLake(_ page: ViewSnapshot, _ file: String) -> Bool {
+        page.rows.contains {
+            $0.mediaRef?.fileId == file && $0.title == "Mountain Lake" && $0.currentRating100 == 32
+        }
+    }
+
+    private func currentPage(
+        _ host: UiHostController, _ root: WorkspaceRootViewController, _ pane: ViewPaneViewController,
+        _ tab: String, _ epoch: String, search: Bool
+    ) -> ViewSnapshot? {
+        guard host.workspaceSnapshot?.activeTabId == tab,
+              host.workspaceSnapshot?.focusedPaneId == pane.paneId,
+              root.paneTreeController.viewPaneController(for: pane.paneId) === pane,
+              let page = pane.currentSnapshot, page.sessionId == pane.sessionId,
+              let latest = host.viewSnapshot(for: pane.sessionId),
+              latest.generation == page.generation, latest.revision == page.revision,
+              page.phase == .ready, page.lastRefreshError == nil, !page.hasPrevious,
+              page.search.isActive == search, page.search.readiness == .ready,
+              page.search.queryText == (search ? "Mountain" : ""),
+              page.layout == (tab == "imported-file" ? .column : .list),
+              page.sourceKind == (search ? .search : (tab == "imported-file" ? .directory : .works)),
+              page.readVersion?.epoch == epoch, !page.rows.isEmpty
+        else { return nil }
+        return page
+    }
+
+    private func withFixture(
+        _ measure: (UiHostController, WorkspaceRootViewController, QueryClock, String, String) async throws -> Void
+    ) async throws {
+        guard let file = ProcessInfo.processInfo.environment["TROVE_E03_LAKE_FILE"], !file.isEmpty
+        else { throw Failure("Missing E03 reference file") }
+        try await Self.withIsolatedHost { host, root, clock, epoch in
+            try await measure(host, root, clock, epoch, file)
         }
     }
 
@@ -88,19 +215,8 @@ final class InteractiveQueryContracts: XCTestCase {
             else { throw Failure("Expected default \(tab) pane") }
 
             func current(search: Bool) -> ViewSnapshot? {
-                guard host.workspaceSnapshot?.activeTabId == tab,
-                      host.workspaceSnapshot?.focusedPaneId == pane.paneId,
-                      root.paneTreeController.viewPaneController(for: pane.paneId) === pane,
-                      let snapshot = pane.currentSnapshot, snapshot.sessionId == pane.sessionId,
-                      let latest = host.viewSnapshot(for: pane.sessionId),
-                      latest.generation == snapshot.generation, latest.revision == snapshot.revision,
-                      snapshot.phase == .ready, snapshot.lastRefreshError == nil, !snapshot.hasPrevious,
-                      snapshot.search.isActive == search, snapshot.search.readiness == .ready,
-                      snapshot.search.queryText == (search ? "Mountain" : ""),
-                      snapshot.layout == (tab == "imported-file" ? .column : .list),
-                      snapshot.sourceKind == (search ? .search : (tab == "imported-file" ? .directory : .works)),
-                      let version = snapshot.readVersion, version.epoch == epoch,
-                      pinned == nil || pinned == version, !snapshot.rows.isEmpty
+                guard let snapshot = currentPage(host, root, pane, tab, epoch, search: search),
+                      pinned == nil || pinned == snapshot.readVersion
                 else { return nil }
                 return snapshot
             }
@@ -132,12 +248,7 @@ final class InteractiveQueryContracts: XCTestCase {
 
             try await clock.until("\(tab) fixture page", timeout: 30, diagnostic: fixtureDiagnostic()) {
                 guard let page = current(search: false), self.clickable(pane, page, file) else { return false }
-                if tab == "recent_imports" {
-                    guard page.rows.contains(where: {
-                        $0.mediaRef?.fileId == file && $0.title == "Mountain Lake" && $0.currentRating100 == 32
-                    }) else { return false }
-                }
-                return true
+                return tab != "recent_imports" || self.hasLake(page, file)
             }
             let baseline = try XCTUnwrap(current(search: false))
             let version = try XCTUnwrap(baseline.readVersion)
