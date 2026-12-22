@@ -194,7 +194,7 @@ final class VideoPresentationContracts: XCTestCase {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("paired.json")),
               let pair = try? JSONDecoder().decode(Pair.self, from: data),
               let input = try? Input(data: data), !pair.itemId.isEmpty, pair.size > 0,
-              pair.hash.count == 64, pair.mediaType.hasPrefix("video/")
+              pair.hash.count == 64, pair.mediaType == "application/octet-stream"
         else { throw Failure.invalidInput }
         let socket = environment["TROVE_E03_SHARED_SOCK"]
         guard shared == (socket != nil) else { throw Failure.invalidInput }

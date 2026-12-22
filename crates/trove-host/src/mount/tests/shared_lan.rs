@@ -61,7 +61,8 @@ fn input() -> (PathBuf, Pair) {
     let pair: Pair =
         serde_json::from_slice(&fs::read(path).unwrap()).expect("E03 fixture metadata");
     assert!(pair.workspace_id.starts_with("synthetic-mg22e03"));
-    assert!(pair.size > 0 && pair.media_type.starts_with("video/"));
+    // Local ingest publishes the original bytes with a generic content type.
+    assert!(pair.size > 0 && pair.media_type == "application/octet-stream");
     Manifest {
         hash: pair.hash.clone(),
         size: pair.size,
