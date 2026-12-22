@@ -100,12 +100,12 @@ final class VideoPresentationContracts: XCTestCase {
 
     private enum Source {
         case file(LocalFile)
-        case pair(TroveLibrary, Pair)
+        case library(TroveLibrary, Pair, shared: Bool)
 
         var group: String {
             switch self {
             case .file: return "file"
-            case .pair: return "pair"
+            case let .library(_, _, shared): return shared ? "shared" : "pair"
             }
         }
     }
@@ -178,6 +178,14 @@ final class VideoPresentationContracts: XCTestCase {
     }
 
     func testE03PairedMetalPresentation() async throws {
+        try await measureLibrary(shared: false)
+    }
+
+    func testE03SharedMetalPresentation() async throws {
+        try await measureLibrary(shared: true)
+    }
+
+    private func measureLibrary(shared: Bool) async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let root = environment["TROVE_E03_PAIR_ROOT"] else { throw XCTSkip("Opt-in E03 pair") }
         guard root.hasPrefix("/"), environment["TROVE_E03_VIDEO_RUNS"] == "100",
@@ -188,19 +196,32 @@ final class VideoPresentationContracts: XCTestCase {
               let input = try? Input(data: data), !pair.itemId.isEmpty, pair.size > 0,
               pair.hash.count == 64, pair.mediaType.hasPrefix("video/")
         else { throw Failure.invalidInput }
+        let socket = environment["TROVE_E03_SHARED_SOCK"]
+        guard shared == (socket != nil) else { throw Failure.invalidInput }
         let library: TroveLibrary
         do {
-            library = try await TroveLibrary.openExisting(
-                root: directory.appendingPathComponent("client").path,
-                workspaceId: pair.workspaceId, location: .pair(pairingId: pair.pairingId)
-            )
-        } catch let error as LibraryError { throw Failure.pairOpen(error) }
+            let client = directory.appendingPathComponent("client", isDirectory: true)
+            if let socket {
+                guard socket == client.appendingPathComponent("platform.sock").path,
+                      pair.workspaceId.hasPrefix("synthetic-mg22e03")
+                else { throw Failure.invalidInput }
+                let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                library = try await TroveLibrary.connectDaemon(
+                    platformSock: socket, managementSock: client.appendingPathComponent("management.sock").path,
+                    workspaceId: pair.workspaceId, fileGrantToken: nil, mediaCacheRoot: cache.path, location: .local)
+            } else {
+                library = try await TroveLibrary.openExisting(
+                    root: client.path, workspaceId: pair.workspaceId, location: .pair(pairingId: pair.pairingId)
+                )
+            }
+        } catch let error as Failure { throw error }
+        catch let error as LibraryError { throw Failure.pairOpen(error) }
         catch { throw Failure.playback }
         var failure: Failure?
-        do { try await collect(input, .pair(library, pair), 100) }
+        do { try await collect(input, .library(library, pair, shared: shared), 100) }
         catch { failure = error as? Failure ?? .playback }
         guard let report = try? await library.close(), report.firstError == nil, report.cleanupErrors.isEmpty,
-              report.mediaDrained, report.cacheClosed, report.clientLocalDrained, report.hostClosed == true
+              report.mediaDrained, report.cacheClosed, report.clientLocalDrained, report.hostClosed == (shared ? nil : true)
         else { throw Failure.incompleteClose }
         if let failure { throw failure }
     }
@@ -269,7 +290,7 @@ final class VideoPresentationContracts: XCTestCase {
             let start = CACurrentMediaTime()
             let session = try await TroveMediaSession.openFile(path: local.path)
             return try await present(input, surface, session, start)
-        case let .pair(library, pair):
+        case let .library(library, pair, _):
             let target = LibraryMediaOpenTarget(
                 itemId: pair.itemId, entryId: pair.itemId, displayName: "E03.mp4",
                 expectedHash: pair.hash, expectedSize: pair.size, mediaType: pair.mediaType)
