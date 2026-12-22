@@ -7739,3 +7739,156 @@ async fn recent_imports_relocates_stale_list_cursor_before_gallery_continuation(
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn live_directory_column_rebuilds_both_page_boundaries_after_import() {
+    use PageRequestDirection::Initial;
+    use ViewIntent::{ColumnRequestPage, ColumnRequestPrevPage, ColumnSelectEntry, RequestPage};
+
+    async fn insert(library: &Library, year: &str, i: usize) {
+        let name = format!("{year}-{i}.jpg");
+        let parent = format!("imported-files/{year}");
+        seed_located_work_file(
+            library,
+            &name,
+            "local",
+            DAY_TODAY_MS,
+            None,
+            (&name, "image/jpeg"),
+            Some((&parent, &format!("{parent}/{name}"))),
+        )
+        .await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "column-import").await;
+    for i in 0..10 {
+        insert(&library, "2025", i).await;
+    }
+    create_stash_mount(&library).await;
+    let mut store = rust_state::Store::new(ViewSession::new(
+        "column-import",
+        "imported-file",
+        preset_spec("imported_file"),
+    ));
+    let _ = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::Column,
+    });
+    let root = store.send(RequestPage { direction: Initial });
+    let [Effect::Run { id, work }] = root.step.effects.as_slice() else {
+        panic!()
+    };
+    let root = store.receive(*id, execute_view_work(&library, work.clone()).await);
+    let parent = root
+        .view
+        .rows
+        .iter()
+        .find(|r| r.title == "2025")
+        .unwrap()
+        .row_id
+        .clone();
+    let open = store.send(ColumnSelectEntry {
+        column_index: 0,
+        row_id: parent.clone(),
+    });
+    let [Effect::Run { id, work }] = open.step.effects.as_slice() else {
+        panic!()
+    };
+    let ViewReply::ColumnPageLoaded { rows, .. } = execute_view_work(&library, work.clone()).await
+    else {
+        panic!()
+    };
+    let expected: Vec<_> = rows.into_iter().map(|r| r.row_id).collect();
+    assert_eq!(expected.len(), 10);
+    // Exercise the actual mount cursor with small pages and a deterministic mutation
+    // between dispatch and execution, without polling a background import.
+    let mut first = work.clone();
+    let ViewWork::LoadColumnPage { limit, .. } = &mut first else {
+        panic!()
+    };
+    *limit = 2;
+    let loaded = store.receive(*id, execute_view_work(&library, first).await);
+    assert_eq!(loaded.view.rows.len(), 2);
+    let path = loaded.view.path;
+    let next = || ColumnRequestPage { column_index: 1 };
+    for (n, intent, start, end) in [
+        (0, next(), 0, 4),
+        (1, next(), 0, 6),
+        (2, next(), 2, 8),
+        (3, ColumnRequestPrevPage { column_index: 1 }, 0, 6),
+        (4, next(), 2, 8),
+    ] {
+        if n == 1 {
+            let _ = store.send(ColumnSelectEntry {
+                column_index: 1,
+                row_id: expected[3].clone(),
+            });
+        }
+        let mut step = store.send(intent);
+        let before = step.view.clone();
+        let import = n == 2 || n == 3;
+        if import {
+            insert(&library, "2026", n).await;
+        }
+        let mut reads = 0;
+        let mut invalidations = 0;
+        while !step.step.effects.is_empty() {
+            reads += 1;
+            assert!(reads <= 12);
+            let [Effect::Run { id, work }] = step.step.effects.as_slice() else {
+                panic!()
+            };
+            let mut work = work.clone();
+            match &mut work {
+                ViewWork::QueryPage { limit, .. } | ViewWork::LoadColumnPage { limit, .. } => {
+                    *limit = 2
+                }
+                _ => panic!(),
+            }
+            if n == 2 && reads == 3 {
+                // Invalidate the replacement after its root was read.
+                insert(&library, "2026", 10).await;
+            }
+            let reply = execute_view_work(&library, work).await;
+            if let ViewReply::ColumnFailed { error, .. } | ViewReply::Failed { error, .. } = &reply
+            {
+                assert_eq!(error.code, UiErrorCode::VersionChanged);
+                invalidations += 1;
+            }
+            step = store.receive(*id, reply);
+            assert_eq!(step.view.phase, ViewPhase::Ready);
+            if !step.step.effects.is_empty() {
+                assert_eq!(step.view.rows, before.rows);
+                assert_eq!(step.view.read_version, before.read_version);
+                assert!(store.send(next()).step.effects.is_empty());
+            }
+        }
+        assert_eq!(
+            invalidations,
+            match n {
+                2 => 2,
+                3 => 1,
+                _ => 0,
+            }
+        );
+        let view = step.view;
+        assert_eq!(view.path, path);
+        assert_eq!(
+            view.read_version.unwrap().change_head,
+            library.state().await.unwrap().change_head
+        );
+        let nav = view.column_navigator.unwrap();
+        assert_eq!(nav.columns[0].selection.as_ref(), Some(&parent));
+        assert_eq!(nav.columns[1].rows, view.rows);
+        assert_eq!(nav.columns[1].has_prev, start > 0);
+        assert_eq!(nav.columns[1].has_more, end < expected.len());
+        assert_eq!(
+            view.rows.into_iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            expected[start..end]
+        );
+        if n >= 1 {
+            assert_eq!(nav.columns[1].selection.as_ref(), Some(&expected[3]));
+            assert_eq!(nav.inspector_file.unwrap().row_id, expected[3]);
+        }
+    }
+}

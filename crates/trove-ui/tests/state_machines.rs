@@ -10738,3 +10738,172 @@ fn view_session_prev_recovers_deleted_edge_and_bounds_repeated_version_changes()
             .is_empty()
     );
 }
+
+#[test]
+fn view_session_directory_initial_reopens_after_import_and_bounds_retries() {
+    use PageRequestDirection::Initial;
+    let mut store = Store::new(ViewSession::new(
+        "open",
+        "imported-file",
+        preset_spec("imported_file"),
+    ));
+    let failed = |generation, error| ViewReply::Failed {
+        generation,
+        direction: Some(Initial),
+        error,
+    };
+    let mut step = store.send(ViewIntent::RequestPage { direction: Initial });
+    for attempt in 0..=3 {
+        let [
+            Effect::Run {
+                id,
+                work:
+                    ViewWork::QueryPage {
+                        generation,
+                        direction: Initial,
+                        cursor: None,
+                        ..
+                    },
+            },
+        ] = step.step.effects.as_slice()
+        else {
+            panic!("expected fresh directory open {attempt}");
+        };
+        assert_eq!(step.view.phase, ViewPhase::Loading);
+        step = store.receive(*id, failed(*generation, UiError::version_changed("import")));
+    }
+    assert!(step.step.effects.is_empty());
+    assert_eq!(step.view.phase, ViewPhase::Stale);
+    assert_eq!(
+        step.view.refresh_notice,
+        Some(RefreshNotice::CursorInvalidated)
+    );
+
+    for error in [
+        None,
+        Some(UiError::not_found("gone")),
+        Some(UiError::permission_denied("revoked")),
+    ] {
+        let open = store.send(ViewIntent::ApplyRefresh);
+        let [Effect::Run { id, .. }] = open.step.effects.as_slice() else {
+            panic!()
+        };
+        let retry = store.receive(
+            *id,
+            failed(open.view.generation, UiError::version_changed("import")),
+        );
+        let [Effect::Run { id: fresh, .. }] = retry.step.effects.as_slice() else {
+            panic!()
+        };
+        assert!(retry.view.generation > open.view.generation);
+        assert_eq!(
+            store
+                .receive(
+                    *id,
+                    failed(open.view.generation, UiError::not_found("late"))
+                )
+                .view,
+            retry.view
+        );
+        let generation = retry.view.generation;
+        let (reply, expected) = match error {
+            None => (
+                ViewReply::PageLoaded {
+                    generation,
+                    direction: Initial,
+                    read_version: read_ver(7),
+                    page: sample_page(vec![sample_row("local", None, None, true)], None, None),
+                    total_rows: 1,
+                    anchor_row_id: None,
+                    directory_mount: None,
+                },
+                ViewPhase::Ready,
+            ),
+            Some(error) => {
+                let phase = if error.code == UiErrorCode::PermissionDenied {
+                    ViewPhase::PermissionDenied
+                } else {
+                    ViewPhase::Error {
+                        error: error.clone(),
+                    }
+                };
+                (failed(generation, error), phase)
+            }
+        };
+        let done = store.receive(*fresh, reply);
+        assert_eq!(done.view.phase, expected);
+        assert!(done.step.effects.is_empty());
+        if expected == ViewPhase::PermissionDenied {
+            assert!(done.view.rows.is_empty());
+            assert!(done.view.read_version.is_none());
+        }
+    }
+}
+
+#[test]
+fn view_session_directory_column_recovery_rejects_late_rows_and_purges_on_denial() {
+    use PageRequestDirection::{Initial, Next};
+    let mut store = Store::new(ViewSession::new("column", "native", preset_spec("native")));
+    let open = store.send(ViewIntent::RequestPage { direction: Initial });
+    let [Effect::Run { id, .. }] = open.step.effects.as_slice() else {
+        panic!()
+    };
+    let _ = store.receive(
+        *id,
+        ViewReply::PageLoaded {
+            generation: open.view.generation,
+            direction: Initial,
+            read_version: read_ver(1),
+            page: sample_page(
+                vec![sample_row("visible", None, None, false)],
+                Some("old"),
+                None,
+            ),
+            total_rows: 2,
+            anchor_row_id: None,
+            directory_mount: None,
+        },
+    );
+    let next = store.send(ViewIntent::ColumnRequestPage { column_index: 0 });
+    let [Effect::Run { id, .. }] = next.step.effects.as_slice() else {
+        panic!()
+    };
+    let column_generation = next.view.column_navigator.unwrap().columns[0].generation;
+    let retry = store.receive(
+        *id,
+        ViewReply::ColumnFailed {
+            column_index: 0,
+            column_generation,
+            error: UiError::version_changed("import"),
+        },
+    );
+    let [Effect::Run { id: fresh, .. }] = retry.step.effects.as_slice() else {
+        panic!()
+    };
+    let late = store.receive(
+        *id,
+        ViewReply::ColumnPageLoaded {
+            column_index: 0,
+            column_generation,
+            direction: Some(Next),
+            append: true,
+            rows: vec![sample_row("late", None, None, false)],
+            next_cursor: None,
+            has_more: false,
+        },
+    );
+    assert_eq!(late.view, retry.view);
+    assert_eq!(late.view.rows.len(), 1);
+    let denied = store.receive(
+        *fresh,
+        ViewReply::Failed {
+            generation: retry.view.generation,
+            direction: Some(Initial),
+            error: UiError::permission_denied("revoked"),
+        },
+    );
+    assert_eq!(denied.view.phase, ViewPhase::PermissionDenied);
+    assert!(denied.view.rows.is_empty());
+    assert!(denied.view.column_navigator.unwrap().columns.is_empty());
+    assert!(denied.step.effects.is_empty());
+}
