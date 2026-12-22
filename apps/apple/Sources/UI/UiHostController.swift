@@ -918,30 +918,6 @@ final class UiHostController {
             self.pendingSaveAsLedgerPath = nil
         }
 
-        var initialLedgerRestoreError: UiError?
-        if let ledgerPath = self.pendingSaveAsLedgerPath,
-           FileManager.default.fileExists(atPath: ledgerPath)
-        {
-            do {
-                let savedLedgerJson = try String(contentsOfFile: ledgerPath, encoding: .utf8)
-                try appDriver.restorePendingSaveAsLedgerJson(ledgerJson: savedLedgerJson)
-                let extracted = Self.extractPendingSaveAsSources(fromLedgerJson: savedLedgerJson)
-                for openableId in extracted.viewIds {
-                    pendingToolbarSaveAsSourceViewIds.insert(openableId)
-                }
-                if extracted.hasNewViewEntry {
-                    hasPendingNewViewSaveAs = true
-                }
-            } catch {
-                // P1-2: Never silently swallow restore mismatch/corruption or overwrite the foreign/corrupted file!
-                pendingSaveAsLedgerRestoreFailed = true
-                initialLedgerRestoreError = UiError(
-                    code: .failedPrecondition,
-                    message: "Failed to restore pending Save-As ledger at \(ledgerPath): \(error.localizedDescription)"
-                )
-            }
-        }
-
         let storePath = workspaceStorePath ?? launchConfiguration?.workspaceStorePath
         let persisted = persistedWorkspaceJson ?? Self.loadPersistedWorkspace(at: storePath)
 
@@ -951,8 +927,11 @@ final class UiHostController {
         self.thumbnailsDriver = try appDriver.openThumbnailsDriver()
 
         bootstrapInitialSnapshots()
-        if let initialLedgerRestoreError {
-            recordError(initialLedgerRestoreError)
+        do {
+            try restorePendingSaveAsLedger()
+        } catch {
+            pendingSaveAsLedgerRestoreFailed = true
+            recordError(error)
         }
 
         if deferConnectionBootstrap {
@@ -1017,7 +996,16 @@ final class UiHostController {
         guard !isClosed, !isAuthorizationRevoked else { return }
         if connectionSnapshot?.phase == .connecting {
             _ = await dispatchConnection(.connect)
+        } else if connectionSnapshot?.phase == .connected {
+            // The initial snapshot arrived before permissions and stream observation.
+            await reconcileConnectedActions()
         }
+    }
+
+    private func reconcileConnectedActions() async {
+        guard permissionsInitialized, connectionSnapshot?.phase == .connected,
+              let snapshot = actionCenterSnapshot, snapshot.unresolvedCount > 0 else { return }
+        _ = await dispatchAction(.reconcilePending)
     }
 
     /// Resolves whether startup connects to a live daemon, opens an existing `library.sqlite`,
@@ -1338,6 +1326,30 @@ final class UiHostController {
         return (ids, hasNew)
     }
 
+    private func restorePendingSaveAsLedger() throws {
+        guard let path = pendingSaveAsLedgerPath else { return }
+        do {
+            let json: String
+            do {
+                json = try String(contentsOfFile: path, encoding: .utf8)
+            } catch CocoaError.fileReadNoSuchFile {
+                // A missing checkpoint needs no recovery. Never treat an unreadable file as absent.
+                pendingSaveAsLedgerRestoreFailed = false
+                return
+            }
+            try appDriver.restorePendingSaveAsLedgerJson(ledgerJson: json)
+            let sources = Self.extractPendingSaveAsSources(fromLedgerJson: json)
+            pendingToolbarSaveAsSourceViewIds.formUnion(sources.viewIds)
+            hasPendingNewViewSaveAs = hasPendingNewViewSaveAs || sources.hasNewViewEntry
+            pendingSaveAsLedgerRestoreFailed = false
+        } catch {
+            throw UiError(
+                code: .failedPrecondition,
+                message: "Failed to restore pending Save-As ledger at \(path): \(error.localizedDescription)"
+            )
+        }
+    }
+
     /// Exports unresolved Save-As command entries from Rust's shared ledger and persists them atomically (F03 / P1-2).
     /// Never overwrites a file whose restore failed (mismatch/corruption), and surfaces write errors explicitly!
     @discardableResult
@@ -1353,13 +1365,10 @@ final class UiHostController {
 
     private func writePendingSaveAsLedger() throws {
         guard let path = pendingSaveAsLedgerPath else { return }
-        guard !pendingSaveAsLedgerRestoreFailed else {
-            throw UiError(
-                code: .failedPrecondition,
-                message: "Refusing to overwrite pending Save-As ledger at \(path) after restore mismatch/corruption."
-            )
-        }
         do {
+            if pendingSaveAsLedgerRestoreFailed {
+                try restorePendingSaveAsLedger()
+            }
             let json = try appDriver.exportPendingSaveAsLedgerJson()
             let fileURL = URL(fileURLWithPath: path, isDirectory: false)
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1512,14 +1521,13 @@ final class UiHostController {
         for observer in connectionObservers.values {
             observer(decoded)
         }
-        if permissionsInitialized
-            && !isReadOnlyEnforced
-            && decoded.phase == .connected
-            && previousPhase != .connected
-            && hasAnyPendingSaveAsSources
-        {
+        if permissionsInitialized && decoded.phase == .connected && previousPhase != .connected {
             Task { @MainActor [weak self] in
-                await self?.reconcileAllPendingSaveAs()
+                guard let self, self.connectionSnapshot?.phase == .connected else { return }
+                await self.reconcileConnectedActions()
+                if self.connectionSnapshot?.phase == .connected && self.hasAnyPendingSaveAsSources {
+                    await self.reconcileAllPendingSaveAs()
+                }
             }
         }
         if decoded.phase == .unauthorized && !isAuthorizationRevoked {
@@ -4147,6 +4155,10 @@ final class UiHostController {
         guard closeTask == nil, !isClosed, !isAuthorizationRevoked else { throw UiHostError.viewEditorUnavailable }
         pendingEditorOperations += 1
         defer { finishEditorOperation() }
+        // Never mint a replacement command while its previous ID may still be on disk.
+        if pendingSaveAsLedgerRestoreFailed {
+            try restorePendingSaveAsLedger()
+        }
         let allowPublish = canPublishMounts ?? self.canPublishMounts
         if let factory = viewEditorDriverFactory {
             return try await factory(existingViewId, allowPublish)

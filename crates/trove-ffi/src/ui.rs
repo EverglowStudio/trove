@@ -999,6 +999,24 @@ impl SaveAsLedgerStore {
         }
     }
 
+    fn save_as_failed(&self, command_id: &str, mut error: UiError) -> UiError {
+        // A dead watch says nothing about a previous attempt. Keep the editor's
+        // pending command in sync with the shared ledger across retry and close.
+        if matches!(
+            error.code,
+            UiErrorCode::Closed | UiErrorCode::ResourceExhausted
+        ) {
+            error.code = UiErrorCode::Unavailable;
+            error.retryable = true;
+        }
+        if is_uncertain_save_as_error(&error) {
+            self.mark_uncertain(command_id, error.message.clone());
+        } else {
+            self.settle_command_id(command_id);
+        }
+        error
+    }
+
     fn settle_command_id(&self, command_id: &str) {
         let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         state.entries.remove(command_id);
@@ -2174,16 +2192,9 @@ impl TroveUiApp {
                 async move {
                     if let Err(error) = coord.verify_library_pairing_ui().await {
                         if let Some(ref cmd_id) = save_as_cmd_id {
-                            if is_transient_reconcile_error(&error) {
-                                let normalized = if error.code == UiErrorCode::ResourceExhausted {
-                                    UiError::new(UiErrorCode::Unavailable, error.message.clone())
-                                } else {
-                                    error
-                                };
-                                ledger.mark_uncertain(cmd_id, normalized.message.clone());
-                                return Some(ViewEditorReply::SaveFailed { error: normalized });
-                            }
-                            ledger.settle_command_id(cmd_id);
+                            return Some(ViewEditorReply::SaveFailed {
+                                error: ledger.save_as_failed(cmd_id, error),
+                            });
                         }
                         return Some(match work {
                             ViewEditorWork::RunIsolatedPreview { .. } => {
@@ -2214,30 +2225,14 @@ impl TroveUiApp {
                         }
                         ViewEditorWork::RunIsolatedPreview { .. } => {}
                     }
-                    let reply = match execute_view_editor_work(&lib, work).await {
-                        ViewEditorReply::SaveFailed { error }
-                            if save_as_cmd_id.is_some()
-                                && error.code == UiErrorCode::ResourceExhausted =>
-                        {
-                            ViewEditorReply::SaveFailed {
-                                error: UiError::new(UiErrorCode::Unavailable, error.message),
-                            }
-                        }
-                        other => other,
-                    };
+                    let reply = execute_view_editor_work(&lib, work).await;
                     if let Some(ref cmd_id) = save_as_cmd_id {
-                        match &reply {
-                            ViewEditorReply::SavedAs { .. } => {
-                                ledger.settle_command_id(cmd_id);
-                            }
+                        match reply {
+                            ViewEditorReply::SavedAs { .. } => ledger.settle_command_id(cmd_id),
                             ViewEditorReply::SaveFailed { error } => {
-                                if is_uncertain_save_as_error(error)
-                                    || is_transient_reconcile_error(error)
-                                {
-                                    ledger.mark_uncertain(cmd_id, error.message.clone());
-                                } else {
-                                    ledger.settle_command_id(cmd_id);
-                                }
+                                return Some(ViewEditorReply::SaveFailed {
+                                    error: ledger.save_as_failed(cmd_id, error),
+                                });
                             }
                             _ => {}
                         }
@@ -4055,7 +4050,8 @@ fn default_mime_for_kind(kind: MediaItemKind) -> &'static str {
 fn is_transient_reconcile_error(error: &UiError) -> bool {
     matches!(
         error.code,
-        UiErrorCode::Unavailable
+        UiErrorCode::Closed
+            | UiErrorCode::Unavailable
             | UiErrorCode::DeadlineExceeded
             | UiErrorCode::ResourceExhausted
             | UiErrorCode::Cancelled
@@ -6638,6 +6634,79 @@ mod unit_tests {
             classify_reconcile_precheck_error(revoked_err),
             ReconcileOutcome::ConfirmedFailed { .. }
         ));
+    }
+
+    #[test]
+    fn closed_reconcile_preserves_rating_id_until_a_live_receipt_check() {
+        let mut center = Store::new(ActionCenter::new());
+        let rate = |id: &str| ActionIntent::RateWork {
+            command_id: id.into(),
+            work_id: "work".into(),
+            binding_id: None,
+            expected_version: None,
+            previous_rating100: None,
+            input: trove_ui::WorkRatingInput::Stars { stars: 4 },
+            active_filter_may_exclude: false,
+        };
+        let _ = center.send(rate("original"));
+        let _ = center.send(ActionIntent::ConnectionInterrupted {
+            reason: "offline".into(),
+        });
+        for outcome in [
+            classify_reconcile_precheck_error(UiError::new(UiErrorCode::Closed, "watch ended")),
+            ReconcileOutcome::ConfirmedNotApplied,
+        ] {
+            center = Store::new(ActionCenter::from_persisted(
+                center.state().unresolved_commands(),
+            ));
+            let check = center.send(ActionIntent::ReconcilePending);
+            let [
+                rust_state::Effect::Run {
+                    id,
+                    work: ActionWork::ReconcileCommand { command_id, .. },
+                    ..
+                },
+            ] = check.step.effects.as_slice()
+            else {
+                panic!("expected one original receipt lookup");
+            };
+            assert_eq!(command_id, "original");
+            let _ = center.receive(
+                *id,
+                ActionReply::Reconciled {
+                    command_id: command_id.clone(),
+                    outcome,
+                },
+            );
+        }
+        assert!(center.state().unresolved_commands().is_empty());
+        assert!(matches!(
+            center.send(rate("next")).step.effects.as_slice(),
+            [rust_state::Effect::Run { work: ActionWork::ExecuteWorkRating { command_id, .. }, .. }] if command_id == "next"
+        ));
+    }
+
+    #[test]
+    fn closed_save_as_recheck_retains_original_command_in_checkpoint() {
+        let ledger = SaveAsLedgerStore::new();
+        let key = PendingSaveAsKey::new("default", Some("source".into()));
+        ledger.record_in_flight(
+            key.clone(),
+            sample_save_as_cmd("original", Some("source"), "Copy"),
+        );
+        let error =
+            ledger.save_as_failed("original", UiError::new(UiErrorCode::Closed, "watch ended"));
+        assert!(is_uncertain_save_as_error(&error));
+        let checkpoint = ledger.export_json("library", "default").unwrap();
+        let restored = SaveAsLedgerStore::new();
+        restored
+            .restore_json("library", "default", &checkpoint)
+            .unwrap();
+        let pending = restored.get_for_key(&key).unwrap();
+        assert_eq!(pending.command_id, "original");
+        assert!(pending.awaiting_reconcile);
+        let _ = restored.save_as_failed("original", UiError::permission_denied("revoked"));
+        assert!(restored.get_for_key(&key).is_none());
     }
 
     #[test]

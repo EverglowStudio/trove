@@ -1696,6 +1696,20 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
         box.withLock { $0.rowActionDispatches }
     }
 
+    func restorePendingRating() {
+        let record = ActionRecord(
+            commandId: "original", category: .workWrite, actionKey: "work.rate", targetEntityId: "work",
+            idempotentReconcilable: true, status: .unknownAwaitingReconcile(reason: "restored_after_restart"),
+            createdAtMs: 1, updatedAtMs: 1
+        )
+        box.withLock {
+            $0.snapshot = ActionCenterSnapshot(
+                commands: [record.commandId: record], activeByEntity: [record.targetEntityId: record.commandId],
+                unresolvedCount: 1
+            )
+        }
+    }
+
     func setWorkState(workId: String, rating100: Int64?, versionCounter: UInt32, enforceOcc: Bool = true) {
         box.withLock { s in
             s.workRatings[workId] = rating100
@@ -1843,6 +1857,10 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
         let env: UiSnapshotEnvelope = try box.withLock { s in
             ratingCallback = s.onRatingCommitted
             switch kind {
+            case "reconcile_pending":
+                if s.snapshot.unresolvedCount > 0 {
+                    s.snapshot = ActionCenterSnapshot()
+                }
             case "rate_work":
                 let cmdId = obj["command_id"] as? String ?? "cmd"
                 let workId = obj["work_id"] as? String ?? ""
@@ -5783,6 +5801,62 @@ final class WorkspaceUIKitContracts: XCTestCase {
                 } == true
         }
         _ = await offlineHost.closeAll()
+    }
+
+    func testForegroundConnectionReconcilesRestoredRatingWithoutSceneActivation() async throws {
+        for phase in [ConnectionPhase.connected, .connecting, .offline] {
+            let connection = ContractConnectionDriver(initial: ConnectionSnapshot(phase: phase))
+            let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()), connection: connection)
+            app.actionCenter.restorePendingRating()
+            let controller = try UiHostController(appDriver: app, deferConnectionBootstrap: true)
+            XCTAssertEqual(controller.actionCenterSnapshot?.activeByEntity["work"], "original")
+            await controller.completeInitialBootstrap(reloadCatalog: false)
+            if phase == .offline {
+                XCTAssertEqual(controller.actionCenterSnapshot?.unresolvedCount, 1)
+                connection.push(ConnectionSnapshot(phase: .connected))
+            }
+            try await eventually { controller.actionCenterSnapshot?.unresolvedCount == 0 }
+            XCTAssertNil(controller.actionCenterSnapshot?.activeByEntity["work"])
+            XCTAssertEqual(app.actionCenter.dispatchedRateCount, 0)
+            let report = await controller.closeAll()
+            XCTAssertTrue(report.clean)
+        }
+    }
+
+    func testCloseRetriesUnreadableLedgerAndPreservesOriginalCommand() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        tempURLs.append(url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let controller = try UiHostController(appDriver: app, pendingSaveAsLedgerPath: url.path)
+        XCTAssertTrue(controller.pendingSaveAsLedgerRestoreFailed)
+        try FileManager.default.removeItem(at: url)
+        let foreign = Data(try ContractSaveAsLedgerStore(libraryIdentity: "foreign").exportJson().utf8)
+        try foreign.write(to: url)
+        let blocked = await controller.saveViewAsNew(sourceViewId: "source", newName: "Copy")
+        XCTAssertNil(blocked)
+        XCTAssertEqual(app.saveAsLedger.box.withLock { $0.saveAsCallCount }, 0)
+        let rejected = await controller.closeAll()
+        XCTAssertFalse(rejected.clean)
+        XCTAssertFalse(controller.isClosed)
+        XCTAssertEqual(try Data(contentsOf: url), foreign)
+
+        let seed = ContractSaveAsLedgerStore()
+        seed.box.withLock {
+            $0.entriesBySource["source"] = PendingSaveAsCommand(
+                commandId: "original", sourceItemId: "source", newName: "Copy",
+                spec: ViewSpec(name: "Copy", source: .works, presentation: ViewPresentation(layout: .list)),
+                awaitingReconcile: true, reason: "timeout"
+            )
+        }
+        try Data(try seed.exportJson().utf8).write(to: url, options: .atomic)
+        let recovered = await controller.closeAll()
+        XCTAssertTrue(recovered.clean)
+        XCTAssertFalse(controller.pendingSaveAsLedgerRestoreFailed)
+        let wire = try UiJson.decode(
+            ContractSaveAsLedgerStore.ExportedLedgerWire.self, from: String(contentsOf: url, encoding: .utf8)
+        )
+        XCTAssertEqual(wire.entries.map(\.command.commandId), ["original"])
     }
 
     // MARK: Wave S4A-2 (F03): Toolbar Save-As Timeout Preserves `command_id` via `PendingSaveAsLedger`
