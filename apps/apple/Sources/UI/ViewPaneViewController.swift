@@ -471,6 +471,7 @@ final class ViewPaneViewController: UIViewController {
     private var listColumnWidths: [Double] = []
     private var listTapStart: (rowId: String, count: Int)?
     private var lastListClickRowId: String?
+    private var rowMenuGeneration: UInt64 = 0
     private var pendingRowSelections = 0
     var isSelectingRow: Bool { pendingRowSelections > 0 }
     private var stickyHeaderHeightConstraint: NSLayoutConstraint!
@@ -560,6 +561,7 @@ final class ViewPaneViewController: UIViewController {
             self?.applyConnectionSnapshot(conn)
         }
         targetStatusToken = host.observeTargetStatus { [weak self] status in
+            if self?.currentTargetStatus != status { self?.rowMenuGeneration &+= 1 }
             self?.currentTargetStatus = status
             self?.refreshConnectionAndTargetBadge()
             self?.updateWriteCeilingButtons()
@@ -703,6 +705,7 @@ final class ViewPaneViewController: UIViewController {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        rowMenuGeneration &+= 1
         withdrawThumbnailViewport()
     }
 
@@ -791,6 +794,7 @@ final class ViewPaneViewController: UIViewController {
     func focusSearchBar() {
         guard !focusingSearch else { return }
         focusingSearch = true
+        rowMenuGeneration &+= 1
         // EnterSearch saves Rust's current anchor. Interrupt only the throttle,
         // then drain both the in-flight report and the latest coalesced scroll.
         viewportReportDelay?.cancel()
@@ -806,6 +810,7 @@ final class ViewPaneViewController: UIViewController {
     }
 
     func exitSearch() {
+        rowMenuGeneration &+= 1
         searchDebounceTask?.cancel()
         // ExitSearch already collapses the input. Avoid a second snapshot and reload on blur.
         resigningForSearchExit = true
@@ -964,6 +969,7 @@ final class ViewPaneViewController: UIViewController {
 
     /// Direct IME-aware search change entry point (called by UITextField editingChanged & testable directly).
     func handleSearchTextEdited(immediateDebounceForTesting: Bool = false) {
+        rowMenuGeneration &+= 1
         // IME guard: NEVER dispatch intermediate marked composition text.
         if toolbarView.searchField.markedTextRange != nil {
             return
@@ -1627,6 +1633,15 @@ final class ViewPaneViewController: UIViewController {
         let rowsChanged = previousLayout != snapshot.layout
             || windowChanged || previousSnapshot?.rows != snapshot.rows
             || previousSnapshot?.sections != snapshot.sections
+        // A menu can outlive a page or even a round trip back to the same row.
+        // Viewport acknowledgements alone must leave the menu usable.
+        if rowsChanged || previousSnapshot?.generation != snapshot.generation
+            || previousSnapshot?.search != snapshot.search || previousSnapshot?.selection != snapshot.selection
+            || previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling
+            || previousSnapshot?.capabilities != snapshot.capabilities || previousSnapshot?.phase != snapshot.phase
+            || previousSnapshot?.readVersion != snapshot.readVersion {
+            rowMenuGeneration &+= 1
+        }
         let columnsChanged = previousSnapshot?.listColumns != snapshot.listColumns
         let rebuildColumns = columnsChanged && (snapshot.layout != .list
             || previousSnapshot?.listColumns.visibleColumns != snapshot.listColumns.visibleColumns
@@ -2431,6 +2446,9 @@ final class ViewPaneViewController: UIViewController {
     }
 
     private func applyConnectionSnapshot(_ snapshot: ConnectionSnapshot) {
+        if currentConnection?.phase != snapshot.phase || currentConnection?.routeGeneration != snapshot.routeGeneration {
+            rowMenuGeneration &+= 1
+        }
         currentConnection = snapshot
         refreshConnectionAndTargetBadge()
     }
@@ -2549,6 +2567,7 @@ final class ViewPaneViewController: UIViewController {
     // MARK: - Selection & Search Helpers
 
     private func selectRowForInspector(_ row: ViewRow) {
+        rowMenuGeneration &+= 1
         let selection = PaneInspectorSelection(
             rowId: row.rowId,
             itemId: row.itemId,
@@ -2577,6 +2596,7 @@ final class ViewPaneViewController: UIViewController {
     }
 
     private func switchLayout(_ layout: ViewLayout) {
+        rowMenuGeneration &+= 1
         Task { @MainActor in
             _ = await host.dispatchView(sessionId: sessionId, .setLayout(layout: layout))
         }
@@ -2705,6 +2725,7 @@ extension ViewPaneViewController: UIGestureRecognizerDelegate {
 extension ViewPaneViewController: UITextFieldDelegate {
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
         guard textField.markedTextRange == nil else { return false }
+        rowMenuGeneration &+= 1
         searchDebounceTask?.cancel()
         let text = textField.text ?? ""
         dispatchedSearchTexts.append(text)
@@ -2827,6 +2848,87 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
         if collectionView === listCollectionView {
             (cell as? CompactListRowCell)?.updateWidths(listColumnWidths)
         }
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        contextMenuConfigurationForItemsAt indexPaths: [IndexPath],
+        point: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard indexPaths.count == 1, let path = indexPaths.first,
+              let menu = rowContextMenu(in: collectionView, at: path) else { return nil }
+        let generation = rowMenuGeneration
+        return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
+            self?.rowMenuGeneration == generation ? menu : nil
+        })
+    }
+
+    func rowContextMenu(in collectionView: UICollectionView, at path: IndexPath) -> UIMenu? {
+        guard collectionView === activeCollection, !isApplyingSnapshot,
+              !host.isClosed, !host.isAuthorizationRevoked,
+              let snapshot = currentSnapshot, snapshot.phase == .ready,
+              let target = row(at: path) else { return nil }
+        rowMenuGeneration &+= 1
+        let generation = rowMenuGeneration
+        let currentPane: @MainActor () -> ViewPaneViewController? = { [weak self, weak collectionView] in
+            guard let self, let collectionView, self.rowMenuGeneration == generation,
+                  !self.host.isClosed, !self.host.isAuthorizationRevoked,
+                  self.activeCollection === collectionView, self.row(at: path) == target else { return nil }
+            return self
+        }
+
+        let actions = target.availableActions.filter { $0.scope == .row && $0.enabled }
+        var items: [UIMenuElement] = []
+        let canOpen = actions.contains { $0.key == "item.open" }
+        if canOpen || actions.contains(where: { $0.key == "item.preview" }) {
+            items.append(UIAction(title: canOpen ? "Open" : "Preview") { _ in
+                Task { @MainActor in
+                    guard let pane = currentPane() else { return }
+                    _ = await pane.host.dispatchView(
+                        sessionId: pane.sessionId, .openMedia(rowId: target.rowId, memberIndex: nil)
+                    )
+                }
+            })
+        }
+        items.append(UIAction(title: "Show in Inspector") { _ in
+            guard let pane = currentPane() else { return }
+            pane.inspectorVisibilityOverride = true
+            pane.updateInspectorVisibility()
+            pane.selectRowForInspector(target)
+        })
+
+        if snapshot.capabilities.canRate, !snapshot.readOnlyCeiling,
+           currentTargetStatus?.readOnlyCeiling != true, target.workId != nil {
+            let hasClearAction = target.availableActions.contains {
+                $0.scope == .row && ($0.key == "work.clearRating" || $0.key == "work.clear_rating")
+            }
+            for action in actions {
+                let send: (String?) -> Void = { payload in
+                    Task { @MainActor in
+                        guard let pane = currentPane(), pane.currentSnapshot?.capabilities.canRate == true,
+                              pane.currentSnapshot?.readOnlyCeiling == false,
+                              pane.currentTargetStatus?.readOnlyCeiling != true else { return }
+                        _ = await pane.triggerRowAction(
+                            rowId: target.rowId, actionKey: action.key, payloadJson: payload
+                        )
+                    }
+                }
+                let input = action.input?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if let menu = CompactListRowCell.ratingMenu(
+                    for: action.key, input: input, includeClear: !hasClearAction, send: send
+                ) {
+                    items.append(menu)
+                } else if action.key == "work.clearRating" || action.key == "work.clear_rating" {
+                    items.append(UIAction(title: "Clear Rating", attributes: .destructive) { _ in
+                        send(input.isEmpty ? #"{"clear":true}"# : nil)
+                    })
+                } else if (action.key == "work.rate" || action.key == "rate_work"),
+                          let stars = Int(input), (1...5).contains(stars) {
+                    items.append(UIAction(title: "Rate \(stars) ★") { _ in send(nil) })
+                }
+            }
+        }
+        return UIMenu(children: items)
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
@@ -3551,20 +3653,11 @@ private final class CompactListRowCell: UICollectionViewCell {
             btn.alpha = isEnabled ? 1.0 : 0.45
             btn.accessibilityIdentifier = "trove.row.action.\(row.rowId).\(action.key)"
 
-            // The Rust registry's bare input descriptors carry no rating value.
-            let isRating = action.key == "work.rate" || action.key == "rate_work"
-            if isRating && (input.isEmpty || input == "stars" || input == "preset") {
-                var menuItems: [UIAction] = (1...5).reversed().map { stars in
-                    UIAction(title: "\(stars) ★") { _ in
-                        guard isEnabled else { return }
-                        onTriggerRowAction?(row, action, #"{"stars":\#(stars)}"#)
-                    }
-                }
-                menuItems.append(UIAction(title: "Clear Rating", attributes: .destructive) { _ in
-                    guard isEnabled else { return }
-                    onTriggerRowAction?(row, action, #"{"clear":true}"#)
-                })
-                btn.menu = UIMenu(title: "Rate Work", children: menuItems)
+            if let menu = Self.ratingMenu(for: action.key, input: input, send: { payload in
+                guard isEnabled else { return }
+                onTriggerRowAction?(row, action, payload)
+            }) {
+                btn.menu = menu
                 btn.showsMenuAsPrimaryAction = true
             } else {
                 btn.showsMenuAsPrimaryAction = false
@@ -3579,6 +3672,21 @@ private final class CompactListRowCell: UICollectionViewCell {
             }
         }
         return reusableButtons
+    }
+
+    static func ratingMenu(
+        for key: String, input: String, includeClear: Bool = true, send: @escaping (String?) -> Void
+    ) -> UIMenu? {
+        // The Rust registry's bare input descriptors carry no rating value.
+        guard key == "work.rate" || key == "rate_work",
+              input.isEmpty || input == "stars" || input == "preset" else { return nil }
+        var choices = (1...5).reversed().map { stars in
+            UIAction(title: "\(stars) ★") { _ in send(#"{"stars":\#(stars)}"#) }
+        }
+        if includeClear {
+            choices.append(UIAction(title: "Clear Rating", attributes: .destructive) { _ in send(#"{"clear":true}"#) })
+        }
+        return UIMenu(title: "Rate Work", children: choices)
     }
 
     private static func labelForRowAction(_ key: String, input: String) -> String {

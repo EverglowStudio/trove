@@ -7208,6 +7208,134 @@ extension WorkspaceUIKitContracts {
         )
     }
 
+    private func mountRowMenuPane() async throws -> (ViewPaneViewController, ContractViewDriver, ContractAppDriver) {
+        let initial = listClickFixture()
+        let driver = ContractViewDriver(initial: initial)
+        let app = ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()), views: [initial.sessionId: driver]
+        )
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        try host.ensureInspectorSession(paneId: "pane-view-1")
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: initial.sessionId, viewId: initial.viewId
+        )
+        _ = try mountInWindow(pane, size: CGSize(width: 600, height: 600))
+        try await eventually { pane.currentSnapshot?.rows.count == 4 }
+        return (pane, driver, app)
+    }
+
+    func testListAndGalleryContextMenusActOnlyOnClickedRow() async throws {
+        let (pane, driver, app) = try await mountRowMenuPane()
+        let inspector = try XCTUnwrap(app.inspectorDrivers.withLock { $0.first })
+        let sender = UIButton()
+        let path = IndexPath(item: 3, section: 0)
+        let list = pane.compactListCollectionView
+        let gallery = pane.galleryGridCollectionView
+        XCTAssertNil(pane.collectionView(gallery, contextMenuConfigurationForItemsAt: [path], point: .zero))
+        XCTAssertNil(pane.collectionView(list, contextMenuConfigurationForItemsAt: [path, IndexPath(item: 0, section: 0)], point: .zero))
+        XCTAssertNotNil(pane.collectionView(list, contextMenuConfigurationForItemsAt: [path], point: .zero))
+        let menu = try XCTUnwrap(pane.rowContextMenu(in: list, at: path))
+        let rating = try XCTUnwrap(menu.children.compactMap { $0 as? UIMenu }.first)
+        XCTAssertEqual(rating.children.map(\.title), ["5 ★", "4 ★", "3 ★", "2 ★", "1 ★"])
+        XCTAssertEqual(menu.children.filter { $0.title == "Clear Rating" }.count, 1)
+        XCTAssertEqual(pane.currentSnapshot?.selection, "row-hit-1")
+        XCTAssertTrue(app.actionCenter.rowActionDispatches.isEmpty)
+        sender.sendAction(try XCTUnwrap(rating.children[1] as? UIAction))
+        try await eventually { app.actionCenter.currentRating(for: "work-4") == 80 }
+        XCTAssertEqual(app.actionCenter.rowActionDispatches.map { $0.rowId }, ["row-hit-4"])
+        XCTAssertTrue(driver.openedRowIds.isEmpty)
+
+        _ = await pane.host.dispatchView(sessionId: pane.sessionId, .setLayout(layout: .gallery))
+        try await eventually { pane.currentSnapshot?.layout == .gallery }
+        XCTAssertNotNil(pane.collectionView(gallery, contextMenuConfigurationForItemsAt: [path], point: .zero))
+        func galleryAction(_ title: String) throws -> UIAction {
+            let menu = try XCTUnwrap(pane.rowContextMenu(in: gallery, at: path))
+            return try XCTUnwrap(menu.children.first { $0.title == title } as? UIAction)
+        }
+        sender.sendAction(try galleryAction("Open"))
+        try await eventually { driver.openedRowIds == ["row-hit-4"] }
+        sender.sendAction(try galleryAction("Show in Inspector"))
+        try await eventually { inspector.selectedTargets.withLock { $0.last?.rowId == "row-hit-4" } }
+        XCTAssertEqual(pane.currentSnapshot?.selection, "row-hit-4")
+        XCTAssertEqual(pane.inspectorController.view.superview?.isHidden, false)
+        sender.sendAction(try galleryAction("Clear Rating"))
+        try await eventually { app.actionCenter.committedReceipts.count == 2 }
+        XCTAssertEqual(app.actionCenter.rowActionDispatches.map { $0.actionKey }, ["work.rate", "work.clearRating"])
+        XCTAssertNil(app.actionCenter.currentRating(for: "work-4"))
+    }
+
+    func testRowContextMenuRejectsStalePageSearchSelectionAndPermissions() async throws {
+        let (pane, driver, app) = try await mountRowMenuPane()
+        let list = pane.compactListCollectionView
+        let sender = UIButton()
+        let path = IndexPath(item: 3, section: 0)
+        func stars() throws -> UIAction {
+            let menu = try XCTUnwrap(pane.rowContextMenu(in: list, at: path))
+            let rating = try XCTUnwrap(menu.children.compactMap { $0 as? UIMenu }.first)
+            return try XCTUnwrap(rating.children.first as? UIAction)
+        }
+
+        let beforeSelection = try stars()
+        _ = await pane.host.dispatchView(sessionId: pane.sessionId, .select(rowId: "row-hit-2"))
+        try await eventually { pane.currentSnapshot?.selection == "row-hit-2" }
+        sender.sendAction(beforeSelection)
+        await Task.yield()
+
+        let beforePage = try stars()
+        let rows = try XCTUnwrap(pane.currentSnapshot?.rows)
+        let replacement = ViewRow(rowId: rows[3].rowId, workId: "replacement", title: "Replacement",
+                                  availableActions: rows[3].availableActions)
+        try driver.pushCustomSnapshot { old in
+            ViewSnapshot(sessionId: old.sessionId, viewId: old.viewId, title: old.title, generation: old.generation,
+                         rows: Array(rows.prefix(3)) + [replacement], selection: old.selection)
+        }
+        try await eventually { pane.currentSnapshot?.rows.last?.workId == "replacement" }
+        sender.sendAction(beforePage)
+        await Task.yield()
+
+        let beforeSearch = try stars()
+        try driver.pushCustomSnapshot { old in
+            ViewSnapshot(sessionId: old.sessionId, viewId: old.viewId, title: old.title, generation: old.generation + 1,
+                         rows: old.rows, selection: old.selection, search: SearchUiState(isActive: true, queryText: "Replacement"))
+        }
+        try await eventually { pane.currentSnapshot?.search.isActive == true }
+        sender.sendAction(beforeSearch)
+        await Task.yield()
+
+        let beforeReadOnly = try stars()
+        _ = await pane.host.setReadOnlyCeiling(true)
+        try await eventually { pane.currentSnapshot?.readOnlyCeiling == true }
+        _ = await pane.host.setReadOnlyCeiling(false)
+        try await eventually { pane.currentSnapshot?.readOnlyCeiling == false }
+        sender.sendAction(beforeReadOnly)
+        await Task.yield()
+        XCTAssertTrue(app.actionCenter.rowActionDispatches.isEmpty)
+
+        _ = await pane.host.setReadOnlyCeiling(true)
+        try await eventually { pane.currentSnapshot?.readOnlyCeiling == true }
+        let readOnly = try XCTUnwrap(pane.rowContextMenu(in: list, at: path))
+        XCTAssertEqual(readOnly.children.map(\.title), ["Open", "Show in Inspector"])
+        _ = await pane.host.setReadOnlyCeiling(false)
+        try await eventually { pane.currentSnapshot?.readOnlyCeiling == false }
+
+        let blocked = ViewRow(rowId: "blocked", workId: "blocked", title: "Blocked", availableActions: [
+            AvailableAction(key: "work.rate", scope: .row, enabled: false, disabledReason: "blocked", input: "stars"),
+            AvailableAction(key: "work.clearRating", scope: .group, enabled: true, disabledReason: nil, input: nil),
+            AvailableAction(key: "item.preview", scope: .row, enabled: true, disabledReason: nil, input: nil),
+        ])
+        try driver.pushCustomSnapshot { old in
+            ViewSnapshot(sessionId: old.sessionId, viewId: old.viewId, title: old.title, generation: old.generation + 1, rows: [blocked])
+        }
+        try await eventually { pane.currentSnapshot?.rows.first?.rowId == "blocked" }
+        XCTAssertNil(pane.rowContextMenu(in: list, at: path))
+        let menu = try XCTUnwrap(pane.rowContextMenu(in: list, at: IndexPath(item: 0, section: 0)))
+        XCTAssertEqual(menu.children.map(\.title), ["Preview", "Show in Inspector"])
+        sender.sendAction(try XCTUnwrap(menu.children.first as? UIAction))
+        try await eventually { driver.openedRowIds == ["blocked"] }
+        XCTAssertTrue(app.actionCenter.rowActionDispatches.isEmpty)
+    }
+
     func testListHeaderAndMixedActionRowsStayAlignedAcrossResizeAndSearch() async throws {
         let initial = listClickFixture()
         let driver = ContractViewDriver(initial: initial)
