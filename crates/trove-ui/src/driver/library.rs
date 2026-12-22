@@ -62,9 +62,10 @@ use trove_core::library::{
         ActionScope, AggregatedWork, AggregatedWorkMember, FieldFormat, FieldRegistry,
         MountDiffPreview, MountPresetKind, OrderKind, ResolvedSimilarClusterMembers,
         ResolvedWorkMembers, SimilarMemberRow, VIEW_TYPE, ViewAnchor, ViewEntry, ViewLookupRequest,
-        ViewPage, ViewPageRequest, ViewQueryPage, ViewQueryRequest, ViewRecord, ViewRowPayload,
-        ViewSectionHeader, ViewSource, ViewSpec, ViewTarget, order_work_artifacts,
+        ViewPage, ViewPageRequest, ViewQueryPage, ViewQueryRequest, ViewRecord, ViewRecordList,
+        ViewRowPayload, ViewSectionHeader, ViewSource, ViewSpec, ViewTarget, order_work_artifacts,
         presets::{AppBuiltinMountRefs, app_builtin_views_with_refs},
+        read::{ViewRead, ViewReadState},
         select_primary_work_member,
     },
 };
@@ -159,17 +160,56 @@ pub async fn resolve_similar_cluster_members_prefer_store(
 
 /// List all persisted `trove:view` records in `library` across pages.
 pub async fn list_persisted_views(library: &Library) -> Result<Vec<ViewRecord>, ConnectError> {
-    let mut records = Vec::new();
-    let mut after = String::new();
-    for _ in 0..64 {
-        let page = library.view_store().list(after, 128).await?;
-        records.extend(page.entries);
-        if !page.has_more || page.through.is_empty() {
-            break;
+    let store = library.view_store();
+    collect_persisted_views(|| ViewRead::state(library), |after| store.list(after, 128)).await
+}
+
+async fn collect_persisted_views<S, P>(
+    mut state: impl FnMut() -> S,
+    mut list: impl FnMut(String) -> P,
+) -> Result<Vec<ViewRecord>, ConnectError>
+where
+    S: Future<Output = Result<ViewReadState, ConnectError>>,
+    P: Future<Output = Result<ViewRecordList, ConnectError>>,
+{
+    let mut multiple_pages = false;
+    let mut attempts_left = 3;
+    loop {
+        attempts_left -= 1;
+        let result = async {
+            // The store validates a single page. Its cursor does not pin a generation,
+            // so discard a partial first page and bracket the entire scan instead.
+            if !multiple_pages {
+                let first = list(String::new()).await?;
+                if !first.has_more || first.through.is_empty() {
+                    return Ok(first.entries);
+                }
+                multiple_pages = true;
+            }
+            let before = state().await?;
+            let mut records = Vec::new();
+            let mut after = String::new();
+            for _ in 0..64 {
+                let page = list(after).await?;
+                records.extend(page.entries);
+                if !page.has_more || page.through.is_empty() {
+                    break;
+                }
+                after = page.through;
+            }
+            if before != state().await? {
+                return Err(ConnectError::aborted(
+                    "stale view generation; restart directory",
+                ));
+            }
+            Ok(records)
         }
-        after = page.through;
+        .await;
+        match result {
+            Err(err) if err.code == ErrorCode::Aborted && attempts_left > 0 => continue,
+            other => return other,
+        }
     }
-    Ok(records)
 }
 
 /// Fixed canonical initial random seed for the built-in `similar` view prior to any explicit
@@ -6034,3 +6074,6 @@ impl LiveConnectionSession {
         self.engine.shutdown().await
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod persisted_views_tests;
