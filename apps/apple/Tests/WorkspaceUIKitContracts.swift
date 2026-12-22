@@ -4081,6 +4081,14 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertTrue(native2AfterReclaim.muted, "Old audio owner pane-media-2 must be muted in libmpv")
         XCTAssertTrue(native1AfterReclaim.muted, "Manual user_muted pane-media-1 must remain muted in libmpv")
 
+        let unmute = try XCTUnwrap(findView(withAccessibilityId: "trove.media.mute", in: stage1.view) as? UIButton)
+        unmute.sendActions(for: .touchUpInside)
+        try await eventually { stage1.currentSnapshot?.userMuted == false && !stage1.effectiveMuted }
+        let unmuted = await backend1.nativeAudioState()
+        let other = await backend2.nativeAudioState()
+        XCTAssertFalse(unmuted.muted)
+        XCTAssertTrue(other.muted)
+
         // Closing TWO simultaneous MPVVideoBackend instances MUST succeed cleanly with ZERO EGL errors!
         let closeReport = await host.closeAll()
         self.host = nil

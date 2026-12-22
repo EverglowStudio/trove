@@ -1580,11 +1580,14 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     @objc private func handleNextItem() { performNavigateNextItem() }
 
     @objc private func handleMuteTapped() {
-        let nextMuted = !(currentSnapshot?.userMuted ?? effectiveMuted)
+        let nextMuted = !effectiveMuted
         let currentTab = resolvedTabId
         Task { @MainActor in
+            // Workspace unmute transfers audio ownership. Its callback must see the new manual setting.
+            guard let stage = await host.dispatchMediaStage(paneId: paneId, .setUserMuted(muted: nextMuted)),
+                  stage.userMuted == nextMuted, !host.isClosed, !host.isAuthorizationRevoked,
+                  currentTab == resolvedTabId else { return }
             _ = await host.dispatchWorkspace(.setMediaUserMuted(tabId: currentTab, paneId: paneId, muted: nextMuted))
-            _ = await host.dispatchMediaStage(paneId: paneId, .setUserMuted(muted: nextMuted))
         }
     }
 
