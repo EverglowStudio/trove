@@ -5085,17 +5085,19 @@ final class WorkspaceUIKitContracts: XCTestCase {
         _ = try mountInWindow(root, size: CGSize(width: 1100, height: 640))
 
         // A tab can change selection without any diffable item identity changing.
-        let sidebar = root.sidebarController.view!
-        let first = try XCTUnwrap(findView(withAccessibilityId: "trove.sidebar.tab.tab-a", in: sidebar) as? UICollectionViewCell)
-        let second = try XCTUnwrap(findView(withAccessibilityId: "trove.sidebar.tab.tab-b", in: sidebar) as? UICollectionViewCell)
+        let sidebar = try XCTUnwrap(root.sidebarController.view)
+        func showsSelection(_ selected: String, over other: String) -> Bool {
+            sidebar.layoutIfNeeded()
+            guard let first = findView(withAccessibilityId: "trove.sidebar.tab." + selected, in: sidebar) as? UICollectionViewCell,
+                  let second = findView(withAccessibilityId: "trove.sidebar.tab." + other, in: sidebar) as? UICollectionViewCell
+            else { return false }
+            return first.contentView.backgroundColor != .clear && second.contentView.backgroundColor == .clear
+        }
+        try await eventually { showsSelection("tab-a", over: "tab-b") }
         _ = await host.dispatchWorkspace(.selectTab(tabId: "tab-b"))
-        try await eventually {
-            first.contentView.backgroundColor == .clear && second.contentView.backgroundColor != .clear
-        }
+        try await eventually { showsSelection("tab-b", over: "tab-a") }
         _ = await host.dispatchWorkspace(.selectTab(tabId: "tab-a"))
-        try await eventually {
-            first.contentView.backgroundColor != .clear && second.contentView.backgroundColor == .clear
-        }
+        try await eventually { showsSelection("tab-a", over: "tab-b") }
 
         // 1. Drag open sidebar tab (`tab-b`) directly onto `pane-a`'s right drop edge!
         let tabDragItem = try XCTUnwrap(root.sidebarController.dragItem(for: .tab(tabId: "tab-b", pinState: .normal)))
