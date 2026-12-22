@@ -6774,6 +6774,8 @@ final class WorkspaceUIKitContracts: XCTestCase {
         vp.compactListCollectionView.layoutIfNeeded()
         let savedVisualDelta = cellTopBefore - vp.compactListCollectionView.contentOffset.y
 
+        XCTAssertEqual(savedVisualDelta, -14, accuracy: 1, "The fixture must start inside the row")
+
         // Trigger Page 4 load -> Page 1 (`row-001..row-064`) evicts, window shifts to `row-065..row-256`!
         _ = await host.dispatchView(sessionId: "sess-evict", .requestPage(direction: .next))
         try await eventually { vp.currentSnapshot?.rows.first?.rowId == "row-065" && vp.currentSnapshot?.rows.last?.rowId == "row-256" }
@@ -6785,6 +6787,28 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let visualDeltaAfter = cellTopAfter - vp.compactListCollectionView.contentOffset.y
         XCTAssertEqual(visualDeltaAfter, savedVisualDelta, accuracy: 1.0,
                        "A03/E02: Page-4 eviction MUST compensate contentOffset so visible row-170 stays at the exact same screen Y (zero jump)")
+
+        // A pending safe-area update may arrive immediately after a window
+        // shift. It may resize the pane but must not scroll its content again.
+        let originalInsets = vp.additionalSafeAreaInsets
+        let list = vp.compactListCollectionView
+        let originalTop = list.convert(list.bounds, to: vp.view).minY
+        var changedInsets = originalInsets
+        changedInsets.top += max(0, originalTop - vp.view.safeAreaInsets.top) + 14
+        vp.additionalSafeAreaInsets = changedInsets
+        vp.view.layoutIfNeeded()
+        list.layoutIfNeeded()
+        XCTAssertGreaterThanOrEqual(list.convert(list.bounds, to: vp.view).minY,
+                                    vp.view.safeAreaLayoutGuide.layoutFrame.minY,
+                                    "The pane must still keep the row clear of the safe area")
+        let topWithInsets = try XCTUnwrap(list.layoutAttributesForItem(at: IndexPath(item: newIdx, section: 0))?.frame.minY)
+        XCTAssertEqual(topWithInsets - list.contentOffset.y, savedVisualDelta, accuracy: 1,
+                       "A safe-area change must preserve the compensated row offset")
+        vp.additionalSafeAreaInsets = originalInsets
+        vp.view.layoutIfNeeded()
+        list.layoutIfNeeded()
+        XCTAssertEqual(try XCTUnwrap(list.layoutAttributesForItem(at: IndexPath(item: newIdx, section: 0))).frame.minY
+                       - list.contentOffset.y, savedVisualDelta, accuracy: 1)
 
         // Switch to Gallery mode -> scroll -> verify Gallery reports BOTH `firstVisibleRowId` AND finite `pixelOffset` to Rust!
         _ = await host.dispatchView(sessionId: "sess-evict", .setLayout(layout: .gallery))

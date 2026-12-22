@@ -940,6 +940,9 @@ final class ViewPaneViewController: UIViewController {
 
         listCollectionView = UICollectionView(frame: .zero, collectionViewLayout: flow)
         listCollectionView.translatesAutoresizingMaskIntoConstraints = false
+        // Pane constraints own the safe area. UIKit must not adjust a row
+        // offset again after the sliding window has compensated for eviction.
+        listCollectionView.contentInsetAdjustmentBehavior = .never
         listCollectionView.backgroundColor = .systemBackground
         listCollectionView.dataSource = self
         listCollectionView.delegate = self
@@ -959,10 +962,10 @@ final class ViewPaneViewController: UIViewController {
 
         stickyHeaderHeightConstraint = stickyHeaderView.heightAnchor.constraint(equalToConstant: Self.stickyHeaderHeight)
         NSLayoutConstraint.activate([
-            listContainer.topAnchor.constraint(equalTo: contentArea.topAnchor),
-            listContainer.leadingAnchor.constraint(equalTo: contentArea.leadingAnchor),
-            listContainer.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor),
-            listContainer.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor),
+            listContainer.topAnchor.constraint(equalTo: contentArea.safeAreaLayoutGuide.topAnchor),
+            listContainer.leadingAnchor.constraint(equalTo: contentArea.safeAreaLayoutGuide.leadingAnchor),
+            listContainer.trailingAnchor.constraint(equalTo: contentArea.safeAreaLayoutGuide.trailingAnchor),
+            listContainer.bottomAnchor.constraint(equalTo: contentArea.safeAreaLayoutGuide.bottomAnchor),
 
             stickyHeaderView.topAnchor.constraint(equalTo: listContainer.topAnchor),
             stickyHeaderView.leadingAnchor.constraint(equalTo: listContainer.leadingAnchor),
@@ -1009,6 +1012,7 @@ final class ViewPaneViewController: UIViewController {
 
         galleryCollectionView = UICollectionView(frame: .zero, collectionViewLayout: flow)
         galleryCollectionView.translatesAutoresizingMaskIntoConstraints = false
+        galleryCollectionView.contentInsetAdjustmentBehavior = .never
         galleryCollectionView.backgroundColor = .systemBackground
         galleryCollectionView.dataSource = self
         galleryCollectionView.delegate = self
@@ -1027,10 +1031,10 @@ final class ViewPaneViewController: UIViewController {
         galleryCollectionView.addGestureRecognizer(doubleTap)
 
         NSLayoutConstraint.activate([
-            galleryContainer.topAnchor.constraint(equalTo: contentArea.topAnchor),
-            galleryContainer.leadingAnchor.constraint(equalTo: contentArea.leadingAnchor),
-            galleryContainer.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor),
-            galleryContainer.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor),
+            galleryContainer.topAnchor.constraint(equalTo: contentArea.safeAreaLayoutGuide.topAnchor),
+            galleryContainer.leadingAnchor.constraint(equalTo: contentArea.safeAreaLayoutGuide.leadingAnchor),
+            galleryContainer.trailingAnchor.constraint(equalTo: contentArea.safeAreaLayoutGuide.trailingAnchor),
+            galleryContainer.bottomAnchor.constraint(equalTo: contentArea.safeAreaLayoutGuide.bottomAnchor),
 
             galleryZoomBar.topAnchor.constraint(equalTo: galleryContainer.topAnchor),
             galleryZoomBar.leadingAnchor.constraint(equalTo: galleryContainer.leadingAnchor),
