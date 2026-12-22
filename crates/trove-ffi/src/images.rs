@@ -5,13 +5,25 @@ pub use types::*;
 use crate::{MediaError, MediaReadCancellation, TroveMediaLease, TroveMediaSession};
 use futures::StreamExt;
 use rust_runtime::BoxStream;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use weft_media::images as image;
 
 #[derive(uniffi::Object)]
 pub struct TroveImageSession {
     pub(crate) media: Arc<TroveMediaSession>,
     inner: Arc<image::ImageSession>,
+    // Only the host owns the reservation after input assembly.
+    adjacent_input: Mutex<Weak<TroveMediaLease>>,
+}
+
+impl TroveImageSession {
+    /// Never admit concurrent copies against one decoder's input budget.
+    pub(crate) fn claim_adjacent_input(&self) -> Result<Arc<TroveMediaLease>, MediaError> {
+        let mut slot = self.adjacent_input.lock().map_err(|_| MediaError::Worker)?;
+        std::mem::take(&mut *slot)
+            .upgrade()
+            .ok_or(MediaError::InvalidInput)
+    }
 }
 
 #[uniffi::export]
@@ -20,6 +32,7 @@ impl TroveImageSession {
     pub fn open(media: Arc<TroveMediaSession>) -> Result<Arc<Self>, MediaError> {
         Ok(Arc::new(Self {
             inner: image::ImageSession::open(media.inner.clone())?,
+            adjacent_input: Mutex::new(Weak::new()),
             media,
         }))
     }
@@ -37,9 +50,11 @@ impl TroveImageSession {
         if self.inner.snapshot().phase == image::ImagePhase::DerivativeRequired {
             return Ok(None);
         }
-        Ok(Some(Arc::new(TroveMediaLease {
+        let lease = Arc::new(TroveMediaLease {
             inner: Mutex::new(self.inner.reserve_input()?),
-        })))
+        });
+        *self.adjacent_input.lock().map_err(|_| MediaError::Worker)? = Arc::downgrade(&lease);
+        Ok(Some(lease))
     }
     pub fn reserve_probe_surface(&self) -> Result<Arc<TroveMediaLease>, MediaError> {
         Ok(Arc::new(TroveMediaLease {

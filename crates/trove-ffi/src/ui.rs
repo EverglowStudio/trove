@@ -8,7 +8,7 @@ mod adjacent;
 #[cfg(unix)]
 mod management;
 mod session;
-pub use adjacent::ImageInputReceipt;
+pub use adjacent::{AdjacentImageInput, ImageInputReceipt};
 
 use futures::{StreamExt, future::join_all};
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken, TaskHandle};

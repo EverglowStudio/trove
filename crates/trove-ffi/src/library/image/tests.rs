@@ -776,3 +776,126 @@ async fn selection_prune_consumes_the_original_report_once_and_parent_slot_skips
         Some(closed)
     );
 }
+
+#[tokio::test]
+async fn abandoned_adjacent_authorization_releases_foreground_and_failed_fill_drains_cleanly() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use weft_core::{CancellationToken, ConnectError, file_http::FileHttp, rpc, server};
+
+    let fixture = Fixture::open(None).await;
+    let owner = fixture.host.files().owner().clone();
+    let sock = fixture._temporary.path().join("adj.sock");
+    let cache = fixture._temporary.path().join("adj-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let stop = CancellationToken::new();
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    let fail_read = Arc::new(AtomicBool::new(false));
+    let access = server::UnixFileAccess::scoped(
+        FileHttp::new(owner.files().unwrap().store()),
+        Arc::new({
+            let entered = entered.clone();
+            let release = release.clone();
+            let fail_read = fail_read.clone();
+            let first = AtomicBool::new(true);
+            move |_, _| {
+                let hold = first.swap(false, Ordering::SeqCst);
+                let entered = entered.clone();
+                let release = release.clone();
+                let fail_read = fail_read.clone();
+                Box::pin(async move {
+                    if hold {
+                        entered.cancel();
+                        release.cancelled().await;
+                    }
+                    if fail_read.load(Ordering::SeqCst) {
+                        return Err(ConnectError::unavailable("test source offline"));
+                    }
+                    Ok(None)
+                })
+            }
+        }),
+    );
+    let service = rpc::configured_service(rpc::router(rpc::Handler::local_owner(owner)));
+    let server = tokio::spawn(server::serve_unix_service_with_files(
+        listener,
+        service,
+        Some(access),
+        stop.clone(),
+    ));
+    let library = TroveLibrary::connect_daemon(
+        sock.to_str().unwrap().into(),
+        None,
+        fixture.library.space().workspace_id,
+        Some("d".repeat(64)),
+        cache.to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .unwrap();
+    let target = crate::LibraryMediaOpenTarget {
+        item_id: fixture.item.clone(),
+        entry_id: String::new(),
+        display_name: "test".into(),
+        expected_hash: fixture.file.hash.clone(),
+        expected_size: fixture.file.size,
+        media_type: fixture.file.media_type.clone(),
+    };
+
+    // Hold the first live manifest check until after another open succeeds.
+    let mut abandoned = Box::pin(library.open_adjacent(target.clone()));
+    tokio::select! {
+        _ = &mut abandoned => panic!("speculative open settled before the gate"),
+        _ = tokio::time::timeout(WAIT, entered.cancelled()) => assert!(entered.is_cancelled()),
+    }
+    drop(abandoned);
+    let visible = tokio::time::timeout(
+        Duration::from_secs(5),
+        library.open_media_target(target.clone()),
+    )
+    .await
+    .expect("foreground blocked on abandoned authorization")
+    .unwrap();
+    release.cancel();
+
+    let adjacent = library.open_adjacent(target).await.unwrap();
+    fail_read.store(true, Ordering::SeqCst);
+    let media = adjacent.media();
+    let read = media
+        .read_at(
+            media.snapshot().generation,
+            0,
+            1,
+            crate::WorkPriority::AdjacentPrefetch,
+        )
+        .unwrap();
+    assert!(matches!(
+        read.wait().await,
+        Err(crate::MediaError::Cancelled)
+    ));
+    adjacent.close().await.unwrap();
+    fail_read.store(false, Ordering::SeqCst);
+    let media = visible.media();
+    let data = media
+        .read_at(
+            media.snapshot().generation,
+            0,
+            1,
+            crate::WorkPriority::Visible,
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(data.length(), 1);
+    drop(data);
+    visible.close().await.unwrap();
+    let report = tokio::time::timeout(WAIT, library.close()).await.unwrap();
+    assert!(report.media_drained && report.cache_closed && report.client_local_drained);
+    assert_eq!(report.first_error, None);
+    assert!(report.cleanup_errors.is_empty());
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    fixture.close().await;
+}

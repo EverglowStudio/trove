@@ -9,12 +9,8 @@ use super::{
 };
 use rust_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
 use std::sync::{Arc, Mutex, Weak, atomic::Ordering};
-use weft_core::{
-    client::Client,
-    items::{GetItem, ItemFile, ItemSpaceKey},
-    transport::Transport,
-};
-use weft_media::{MediaSession, MediaSource, Representation};
+use weft_core::{client::Client, items::ItemFile, transport::Transport};
+use weft_media::{MediaSource, Representation};
 
 /// Contains a private capability URL; do not log or persist this request.
 #[derive(Clone, uniffi::Record)]
@@ -211,34 +207,24 @@ fn origin(client: &Client) -> Result<String, LibraryError> {
 }
 
 impl Web {
-    pub(super) async fn open_item(
-        &self,
-        client: &Client,
-        space: ItemSpaceKey,
-        entry: LibraryEntry,
-    ) -> Result<Media, LibraryError> {
-        let expected = entry.file.as_ref().ok_or(LibraryError::InvalidInput)?;
-        // Await the actual Client future. Closing the Library does not drop an
-        // accepted control operation or close its Client while it is outstanding.
-        let file = client
-            .item_get_file_meta(GetItem {
-                space,
-                item_id: entry.item_id.clone(),
-            })
-            .await?;
-        if file.hash != expected.hash || file.size != expected.size {
-            return Err(LibraryError::VersionChanged);
-        }
-        self.open_fixed(client, file, entry, Representation::Original)
-            .await
-    }
-
     pub(super) async fn open_fixed(
         &self,
         client: &Client,
         file: ItemFile,
         entry: LibraryEntry,
         representation: Representation,
+    ) -> Result<Media, LibraryError> {
+        self.open_source(client, file, entry, representation, false)
+            .await
+    }
+
+    pub(super) async fn open_source(
+        &self,
+        client: &Client,
+        file: ItemFile,
+        entry: LibraryEntry,
+        representation: Representation,
+        adjacent: bool,
     ) -> Result<Media, LibraryError> {
         let source: Arc<dyn MediaSource> = match self {
             Self::Peer {
@@ -273,7 +259,7 @@ impl Web {
                 return Err(LibraryError::Unsupported);
             }
         };
-        let inner = match MediaSession::open(source.clone()) {
+        let inner = match super::runtime::open_session(source.clone(), adjacent) {
             Ok(session) => session,
             Err(error) => {
                 let _ = source.close().await;
@@ -293,6 +279,7 @@ impl Web {
                 },
                 representation: representation.into(),
             },
+            image_access: super::runtime::ImageAccess::Web,
             owner: Weak::new(),
             revision: 0,
             target_validated: false,

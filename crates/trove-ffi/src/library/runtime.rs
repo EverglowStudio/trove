@@ -24,15 +24,64 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use trove_core::library::Library;
 use weft_core::{
     CancellationToken,
-    items::{ItemContentKind, ItemEntry, ItemFile, ItemSpaceKey},
+    items::{GetItem, ItemContentKind, ItemEntry, ItemFile, ItemSpaceKey},
 };
 use weft_core::{client::Client, task::Owned};
 
 type Result<T> = std::result::Result<T, LibraryError>;
 
+/// A speculative source has a single reader. A failed fill cancels that
+/// candidate before MediaSession records a terminal operation failure.
+/// Source close (including any retained storage error) is always forwarded.
+struct AdjacentSource(Arc<dyn weft_media::MediaSource>);
+
+impl weft_media::MediaSource for AdjacentSource {
+    fn descriptor(&self) -> weft_media::SourceDescriptor {
+        self.0.descriptor()
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, weft_media::MediaResult<weft_media::SourceRead>> {
+        Box::pin(async move {
+            self.0
+                .read_at(offset, length, cancel)
+                .await
+                .map_err(|_| weft_media::MediaError::Cancelled)
+        })
+    }
+
+    fn close(&self) -> BoxFuture<'_, weft_media::MediaResult<()>> {
+        self.0.close()
+    }
+}
+
+pub(super) fn open_session(
+    source: Arc<dyn weft_media::MediaSource>,
+    adjacent: bool,
+) -> weft_media::MediaResult<Arc<weft_media::MediaSession>> {
+    weft_media::MediaSession::open(if adjacent {
+        Arc::new(AdjacentSource(source))
+    } else {
+        source
+    })
+}
+
+pub(super) enum ImageAccess {
+    #[cfg(unix)]
+    Local,
+    #[cfg(unix)]
+    Remote(Weak<super::authorized::AuthorizedCacheSource>),
+    Web,
+}
+
 pub(super) struct Media {
     pub session: Arc<crate::TroveMediaSession>,
     pub info: LibraryMediaInfo,
+    pub image_access: ImageAccess,
     pub owner: Weak<Shared>,
     pub revision: u64,
     pub target_validated: bool,
@@ -178,15 +227,62 @@ impl Backing {
     async fn open_item(
         &self,
         client: &Client,
-        space: weft_core::items::ItemSpaceKey,
+        space: ItemSpaceKey,
         entry: LibraryEntry,
+        adjacent: Option<&CancellationToken>,
     ) -> Result<Media> {
+        let expected = entry.file.as_ref().ok_or(LibraryError::InvalidInput)?;
+        let get = GetItem {
+            space,
+            item_id: entry.item_id.clone(),
+        };
+        let resolve = async {
+            self.verify_pairing_live(&get.space).await?;
+            client
+                .item_get_file_meta(get.clone())
+                .await
+                .map_err(LibraryError::from)
+        };
+        let actual = match adjacent {
+            // Web control calls must drain. Native speculative lookups hold
+            // no reader yet and may stop as soon as their waiter leaves.
+            Some(cancel) if !matches!(self, Self::Web(_)) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LibraryError::Cancelled),
+                result = resolve => result?,
+            },
+            _ => resolve.await?,
+        };
+        if actual.hash != expected.hash || actual.size != expected.size {
+            return Err(LibraryError::VersionChanged);
+        }
+        let representation = weft_media::Representation::Original;
+        #[cfg(unix)]
+        let bindings = super::authorized::AuthorizedFileBindings {
+            source: super::authorized::BoundItemFile {
+                item: get,
+                expected_hash: actual.hash.clone(),
+                expected_size: actual.size,
+            },
+            derived_output: None,
+        };
         match self {
             #[cfg(unix)]
-            Self::Native(native) => native.open_item(client, space, entry).await,
+            Self::Native(native) => {
+                native
+                    .open_source(client, actual, entry, representation, bindings, adjacent)
+                    .await
+            }
             #[cfg(unix)]
-            Self::Daemon(daemon) => daemon.open_item(client, space, entry).await,
-            Self::Web(web) => web.open_item(client, space, entry).await,
+            Self::Daemon(daemon) => {
+                daemon
+                    .open_source(client, actual, entry, representation, bindings, adjacent)
+                    .await
+            }
+            Self::Web(web) => {
+                web.open_source(client, actual, entry, representation, adjacent.is_some())
+                    .await
+            }
         }
     }
 
@@ -309,7 +405,7 @@ enum Command {
         reply: oneshot::Sender<Result<Arc<TroveLibraryMedia>>>,
     },
     OpenTarget {
-        adjacent: bool,
+        adjacent: Option<CancellationToken>,
         entry: LibraryEntry,
         reply: oneshot::Sender<Result<Arc<TroveLibraryMedia>>>,
     },
@@ -701,10 +797,13 @@ impl Runtime {
                 media_type: target.media_type,
             }),
         };
+        // Dropping the waiter interrupts only pre-resource checks. The worker
+        // still owns any cache open, registration and late delivery cleanup.
+        let guard = adjacent.then(|| CancellationToken::new().drop_guard());
         self.submit(|_, reply| {
             Ok(Command::OpenTarget {
                 entry,
-                adjacent,
+                adjacent: guard.as_ref().map(|guard| guard.token().clone()),
                 reply,
             })
         })

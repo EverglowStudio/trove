@@ -35,6 +35,7 @@ impl Fixture {
                     },
                     representation: crate::Representation::Original,
                 },
+                image_access: ImageAccess::Local,
                 owner: Weak::new(),
                 revision: 0,
                 target_validated: false,

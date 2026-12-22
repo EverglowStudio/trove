@@ -3,7 +3,13 @@
 use super::*;
 use crate::{Representation, SourceIdentity, TroveImageSession, TroveMediaBuffer, WorkPriority};
 
-const CHUNK: u64 = 1024 * 1024;
+const CHUNK: u64 = weft_media::READ_BLOCK_BYTES as u64;
+
+#[derive(uniffi::Record, Debug)]
+pub struct AdjacentImageInput {
+    pub receipt: ImageInputReceipt,
+    pub bytes: Vec<u8>,
+}
 
 #[derive(uniffi::Record, Debug)]
 pub struct ImageInputReceipt {
@@ -118,35 +124,33 @@ impl Slot {
         self.clear();
     }
 
-    fn consume(
-        &mut self,
-        view: &MediaStageSnapshot,
-        destination: &mut [u8],
-    ) -> Result<ImageInputReceipt, MediaError> {
+    fn has_candidate(&self, view: &MediaStageSnapshot) -> Result<bool, MediaError> {
         if self.closed || self.generation != view.media_generation {
             return Err(MediaError::Stale);
         }
+        let hit = self.ready.is_some()
+            && self
+                .plan
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.matches(self.generation, view.current_target.as_ref()));
+        Ok(hit)
+    }
+
+    fn consume(
+        &mut self,
+        view: &MediaStageSnapshot,
+        bytes: Vec<u8>,
+    ) -> Result<AdjacentImageInput, MediaError> {
         let current = view.current_target.as_ref().ok_or(MediaError::Stale)?;
-        if current.expected_size != destination.len() as u64 {
-            return Err(MediaError::InvalidInput);
+        let hit = !bytes.is_empty();
+        if self.has_candidate(view)? != hit {
+            return Err(MediaError::Stale);
         }
-        let buffers = self.ready.take();
-        let hit = self
-            .plan
-            .borrow()
-            .as_ref()
-            .is_some_and(|p| p.matches(self.generation, Some(current)));
+        if hit && bytes.len() as u64 != current.expected_size {
+            return Err(MediaError::Integrity);
+        }
         self.clear();
-        let mut prefetched_bytes = 0;
-        if let Some(buffers) = buffers.filter(|_| hit) {
-            for (chunk, buffer) in destination.chunks_mut(CHUNK as usize).zip(buffers) {
-                buffer.copy_into(chunk)?;
-                prefetched_bytes += chunk.len() as u64;
-            }
-            if prefetched_bytes != current.expected_size {
-                return Err(MediaError::Integrity);
-            }
-        }
         if let Some(target) = &view.next_image
             && !self.suppressed
             && target.expected_size > 0
@@ -157,11 +161,14 @@ impl Slot {
                 target: target.clone(),
             }));
         }
-        Ok(ImageInputReceipt {
-            media_generation: self.generation,
-            item_id: current.file_id.clone(),
-            hash: current.expected_hash.clone(),
-            prefetched_bytes,
+        Ok(AdjacentImageInput {
+            receipt: ImageInputReceipt {
+                media_generation: self.generation,
+                item_id: current.file_id.clone(),
+                hash: current.expected_hash.clone(),
+                prefetched_bytes: bytes.len() as u64,
+            },
+            bytes,
         })
     }
 }
@@ -194,7 +201,7 @@ pub(super) fn start(
                 }
                 continue;
             };
-            // Leave abandoned opens to the Library's owned command drain.
+            // Dropping the waiter cancels preflight. Library owns late resources.
             let media = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
@@ -246,14 +253,11 @@ impl TroveUiMediaStage {
     }
 }
 
-#[cfg_attr(not(feature = "owned-byte-bindings"), uniffi::export)]
 impl TroveUiMediaStage {
-    /// Called only after the new visible source has passed probe and input admission.
-    pub fn copy_adjacent_image(
+    fn image_input_target(
         &self,
-        image: Arc<TroveImageSession>,
-        destination: &mut [u8],
-    ) -> Result<ImageInputReceipt, MediaError> {
+        image: &TroveImageSession,
+    ) -> Result<(MediaStageSnapshot, Arc<TroveLibraryMedia>), MediaError> {
         let view = self
             .session
             .current_view()
@@ -282,10 +286,71 @@ impl TroveUiMediaStage {
         {
             return Err(MediaError::Stale);
         }
-        self.adjacent
-            .lock()
-            .map_err(|_| MediaError::Worker)?
-            .consume(&view, destination)
+        Ok((view, media))
+    }
+}
+
+#[cfg_attr(not(feature = "owned-byte-bindings"), uniffi::export)]
+impl TroveUiMediaStage {
+    /// Only return a complete authorized input. The caller retains the input
+    /// lease through decoding, including the transient FFI copy.
+    pub async fn take_adjacent_image(
+        &self,
+        image: Arc<TroveImageSession>,
+    ) -> Result<AdjacentImageInput, MediaError> {
+        let (view, media) = self.image_input_target(&image)?;
+        let lease = image.claim_adjacent_input()?;
+        lease.ensure_current()?;
+        let admission = {
+            let mut slot = self.adjacent.lock().map_err(|_| MediaError::Worker)?;
+            if !slot.has_candidate(&view)? {
+                return slot.consume(&view, Vec::new());
+            }
+            slot.plan.subscribe()
+        };
+        let target = view.current_target.as_ref().ok_or(MediaError::Stale)?;
+        let cancel = lease.cancellation()?;
+        let generation = lease.generation()?;
+        let mut changed = admission.clone();
+        let size = usize::try_from(target.expected_size).map_err(|_| MediaError::InvalidInput)?;
+        let mut bytes = Vec::with_capacity(size);
+        for offset in (0..size).step_by(CHUNK as usize) {
+            let outcome = tokio::select! {
+                biased;
+                _ = changed.changed() => break,
+                result = media.authorize_image_block(generation, offset as u64, &cancel.inner) => result,
+            };
+            let mut slot = self.adjacent.lock().map_err(|_| MediaError::Worker)?;
+            if let Err(error) = outcome {
+                if matches!(admission.has_changed(), Ok(false)) {
+                    slot.clear();
+                }
+                return Err(error);
+            }
+            if !matches!(admission.has_changed(), Ok(false)) {
+                break;
+            }
+            let buffer = slot
+                .ready
+                .as_ref()
+                .and_then(|buffers| buffers.get(offset / CHUNK as usize))
+                .ok_or(MediaError::Stale)?;
+            bytes.resize(size.min(offset + CHUNK as usize), 0);
+            buffer.copy_into(&mut bytes[offset..])?;
+        }
+        let (current, active) = self.image_input_target(&image)?;
+        let mut slot = self.adjacent.lock().map_err(|_| MediaError::Worker)?;
+        if !Arc::ptr_eq(&media, &active) {
+            return Err(MediaError::Stale);
+        }
+        lease.ensure_current()?;
+        if !matches!(admission.has_changed(), Ok(false)) {
+            if slot.suppressed {
+                return slot.consume(&current, Vec::new());
+            }
+            return Err(MediaError::Stale);
+        }
+        slot.consume(&current, bytes)
     }
 }
 

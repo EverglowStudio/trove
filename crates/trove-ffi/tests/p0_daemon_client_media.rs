@@ -10454,6 +10454,47 @@ async fn daemon_session_grants_reclaim_capacity_after_disconnect_and_restart() {
 
 #[tokio::test]
 async fn adjacent_image_consumes_real_original_once_and_discards_on_pressure() {
+    adjacent_image_sequence(AdjacentCase::Local).await;
+}
+
+#[tokio::test]
+async fn adjacent_daemon_hit_preserves_the_complete_original() {
+    adjacent_image_sequence(AdjacentCase::Daemon).await;
+}
+
+#[tokio::test]
+async fn adjacent_daemon_revocation_after_probe_denies_the_complete_original() {
+    adjacent_image_sequence(AdjacentCase::RevokeAfterProbe).await;
+}
+
+enum AdjacentCase {
+    Local,
+    Daemon,
+    RevokeAfterProbe,
+}
+
+fn multi_block_png() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 320, 320);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        let mut pixels = vec![0; 320 * 320 * 4];
+        let mut seed = 12345u32;
+        for byte in &mut pixels {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        writer.write_image_data(&pixels).unwrap();
+    }
+    assert!(bytes.len() > weft_media::READ_BLOCK_BYTES);
+    bytes
+}
+
+async fn adjacent_image_sequence(case: AdjacentCase) {
     let tmp = tempfile::tempdir().unwrap();
     let host = TroveHost::initialize(host_config(tmp.path().join("adjacent")))
         .await
@@ -10462,7 +10503,7 @@ async fn adjacent_image_consumes_real_original_once_and_discards_on_pressure() {
     let mut targets = Vec::new();
     let originals = [
         generate_real_png(24, 24),
-        generate_real_png(32, 32),
+        multi_block_png(),
         generate_real_png(40, 40),
         generate_real_png(48, 48),
     ];
@@ -10493,9 +10534,31 @@ async fn adjacent_image_consumes_real_original_once_and_discards_on_pressure() {
             media_kind: MediaItemKind::Image,
         });
     }
-    let library = TroveLibrary::from_host(host.clone(), WS_P0.into(), LibraryLocation::Local)
-        .await
-        .unwrap();
+    let (library, grant) = match case {
+        AdjacentCase::Local => (
+            TroveLibrary::from_host(host.clone(), WS_P0.into(), LibraryLocation::Local)
+                .await
+                .unwrap(),
+            None,
+        ),
+        AdjacentCase::Daemon | AdjacentCase::RevokeAfterProbe => {
+            let endpoints = host.listen().unwrap();
+            let grant = host.grant_file_workspace(WS_P0).unwrap();
+            let cache = tmp.path().join("adjacent-cache");
+            std::fs::create_dir_all(&cache).unwrap();
+            let library = TroveLibrary::connect_daemon(
+                endpoints.platform.to_str().unwrap().into(),
+                Some(endpoints.management.to_str().unwrap().into()),
+                WS_P0.into(),
+                Some(grant.clone()),
+                cache.to_str().unwrap().into(),
+                LibraryLocation::Local,
+            )
+            .await
+            .unwrap();
+            (library, Some(grant))
+        }
+    };
     let app = TroveUiApp::from_library(library.clone(), "adjacent".into(), None).unwrap();
     let stage = app.open_media_stage("image".into()).unwrap();
     let mut states = stage.states();
@@ -10518,16 +10581,38 @@ async fn adjacent_image_consumes_real_original_once_and_discards_on_pressure() {
         .await;
         let image = TroveImageSession::open(stage.active_media().unwrap().media()).unwrap();
         image.probe().await.unwrap();
+        assert!(matches!(
+            stage.take_adjacent_image(image.clone()).await,
+            Err(MediaError::InvalidInput)
+        ));
         let lease = image.reserve_input().unwrap().unwrap();
-        let mut data = vec![0; bytes.len()];
-        let receipt = stage.copy_adjacent_image(image.clone(), &mut data).unwrap();
+        if index == 1 && matches!(case, AdjacentCase::RevokeAfterProbe) {
+            assert!(stage.adjacent_image_ready());
+            assert!(host.revoke_file_grant(grant.as_ref().unwrap()));
+            assert_eq!(
+                stage.take_adjacent_image(image.clone()).await.unwrap_err(),
+                MediaError::Io,
+            );
+            assert!(!stage.adjacent_image_ready());
+            drop(lease);
+            image.close().await.unwrap();
+            break;
+        }
+        let AdjacentImageInput {
+            receipt,
+            bytes: data,
+        } = stage.take_adjacent_image(image.clone()).await.unwrap();
         assert_eq!(receipt.media_generation, generation);
         if index == 1 {
             assert_eq!(receipt.prefetched_bytes, bytes.len() as u64);
             assert_eq!(&data, bytes);
+            assert!(matches!(
+                stage.take_adjacent_image(image.clone()).await,
+                Err(MediaError::InvalidInput)
+            ));
         } else {
             assert_eq!(receipt.prefetched_bytes, 0);
-            assert!(data.iter().all(|b| *b == 0));
+            assert!(data.is_empty());
         }
         lease.finish().unwrap();
         drop(data);
@@ -10553,7 +10638,7 @@ async fn adjacent_image_consumes_real_original_once_and_discards_on_pressure() {
             .await
             .unwrap();
         assert!(matches!(
-            stage.copy_adjacent_image(image.clone(), &mut vec![0; bytes.len()]),
+            stage.take_adjacent_image(image.clone()).await,
             Err(MediaError::Stale)
         ));
         image.close().await.unwrap();

@@ -253,7 +253,9 @@ async fn dispatch(
                 shared.current(revision)?;
                 let _foreground = shared.foreground(&shared.stop).await?;
                 let reservation = shared.reserve_foreground().await?;
-                let media = backing.open_item(&client, library.space(), entry).await?;
+                let media = backing
+                    .open_item(&client, library.space(), entry, None)
+                    .await?;
                 Ok(reservation.register(media, revision, None))
             }
             .await;
@@ -274,13 +276,15 @@ async fn dispatch(
                 }
                 // Speculation cannot evict thumbnails or take the last foreground slot.
                 let _foreground;
-                let reservation = if adjacent {
+                let reservation = if adjacent.is_some() {
                     shared.reserve_with_headroom(1)?
                 } else {
                     _foreground = shared.foreground(&shared.stop).await?;
                     shared.reserve_foreground().await?
                 };
-                let mut media = backing.open_item(&client, library.space(), entry).await?;
+                let mut media = backing
+                    .open_item(&client, library.space(), entry, adjacent.as_ref())
+                    .await?;
                 media.target_validated = true;
                 let revision = shared.lock().directory().page.revision;
                 Ok(reservation.register(media, revision, None))

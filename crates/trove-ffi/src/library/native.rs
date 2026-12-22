@@ -2,7 +2,7 @@ use super::{
     LibraryCloseReport, LibraryEntry, LibraryError, LibraryFile, LibraryLocation, LibraryMediaInfo,
     TroveLibrary,
     authorized::{
-        AuthorizedFileBindings, BoundItemFile, LivePairingAuth, cache_error, map_pairing_error,
+        AuthorizedFileBindings, LivePairingAuth, cache_error, map_pairing_error,
         open_authorized_remote_media,
     },
     runtime::{Backing, Media, Runtime, record},
@@ -15,11 +15,11 @@ use std::{
 use trove_host::TroveHost;
 use weft_core::{
     client::Client,
-    items::{GetItem, ItemFile, ItemSpaceKey, LocalFileStatus},
+    items::{ItemFile, ItemSpaceKey, LocalFileStatus},
     transport::Transport,
 };
 use weft_file_cache::{CacheLimits, FileCache};
-use weft_media::{CacheSource, MediaSession, MediaSource, Representation};
+use weft_media::{CacheSource, MediaSource, Representation};
 
 type Result<T> = std::result::Result<T, LibraryError>;
 pub(super) enum Host {
@@ -354,34 +354,6 @@ impl Native {
         Ok(super::TroveCaptureSession::new(capture))
     }
 
-    pub async fn open_item(
-        &self,
-        client: &Client,
-        space: ItemSpaceKey,
-        entry: LibraryEntry,
-    ) -> Result<Media> {
-        self.verify_pairing_active(&space).await?;
-        let expected = entry.file.as_ref().ok_or(LibraryError::InvalidInput)?;
-        let get = GetItem {
-            space,
-            item_id: entry.item_id.clone(),
-        };
-        let actual = client.item_get_file_meta(get.clone()).await?;
-        if actual.hash != expected.hash || actual.size != expected.size {
-            return Err(LibraryError::VersionChanged);
-        }
-        let bindings = AuthorizedFileBindings {
-            source: BoundItemFile {
-                item: get,
-                expected_hash: actual.hash.clone(),
-                expected_size: actual.size,
-            },
-            derived_output: None,
-        };
-        self.open_fixed(client, actual, entry, Representation::Original, bindings)
-            .await
-    }
-
     pub async fn open_fixed(
         &self,
         client: &Client,
@@ -389,6 +361,19 @@ impl Native {
         entry: LibraryEntry,
         representation: Representation,
         bindings: AuthorizedFileBindings,
+    ) -> Result<Media> {
+        self.open_source(client, file, entry, representation, bindings, None)
+            .await
+    }
+
+    pub(super) async fn open_source(
+        &self,
+        client: &Client,
+        file: ItemFile,
+        entry: LibraryEntry,
+        representation: Representation,
+        bindings: AuthorizedFileBindings,
+        adjacent: Option<&weft_core::CancellationToken>,
     ) -> Result<Media> {
         match &self.location {
             LibraryLocation::Local => {
@@ -417,7 +402,7 @@ impl Native {
                     .map_err(|_| LibraryError::Worker)?
                     .map_err(cache_error)?;
                 let source = Arc::new(CacheSource::new(reader, representation.clone())?);
-                let inner = match MediaSession::open(source.clone()) {
+                let inner = match super::runtime::open_session(source.clone(), adjacent.is_some()) {
                     Ok(session) => session,
                     Err(error) => {
                         let _ = source.close().await;
@@ -437,6 +422,7 @@ impl Native {
                         },
                         representation: representation.into(),
                     },
+                    image_access: super::runtime::ImageAccess::Local,
                     owner: Weak::new(),
                     revision: 0,
                     target_validated: false,
@@ -446,13 +432,13 @@ impl Native {
             LibraryLocation::Pair { .. } => {
                 let pairing_auth = self.live_pairing_auth(&bindings.source.item.space);
                 open_authorized_remote_media(
-                    &self.cache,
+                    (&self.cache, pairing_auth),
                     client,
                     file,
                     entry,
                     representation,
-                    pairing_auth,
                     bindings,
+                    adjacent,
                 )
                 .await
             }

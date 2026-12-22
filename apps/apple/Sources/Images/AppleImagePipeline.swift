@@ -51,13 +51,14 @@ final class AppleImagePipeline {
             guard let lease = try image.reserveInput() else { return }
             inputLease = lease
             guard let header = state.header else { throw MediaError.Integrity }
-            var data = Data(capacity: Int(state.source.size))
+            var data = Data()
             if let stage {
-                data.count = Int(state.source.size)
-                inputReceipt = try stage.copyAdjacentImage(image: image, destination: &data)
+                let adjacent = try await stage.takeAdjacentImage(image: image)
+                inputReceipt = adjacent.receipt
+                data = adjacent.bytes
             }
             if (inputReceipt?.prefetchedBytes ?? 0) == 0 {
-                data.count = 0
+                data.reserveCapacity(Int(state.source.size))
                 var chunk = Data(capacity: Int(min(1024 * 1024, state.source.size)))
                 var offset: UInt64 = 0
                 while offset < state.source.size {

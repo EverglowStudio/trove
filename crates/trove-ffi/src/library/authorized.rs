@@ -9,7 +9,10 @@
 //! 3. live original source File Item binding (`hash`, `size`), and
 //! 4. live derived output File Item binding (for `Preview`, `Remux`, `Proxy`).
 
-use super::{LibraryEntry, LibraryError, LibraryFile, LibraryMediaInfo, runtime::Media};
+use super::{
+    LibraryEntry, LibraryError, LibraryFile, LibraryMediaInfo,
+    runtime::{Media, open_session},
+};
 use futures::future::BoxFuture;
 use std::{
     sync::{
@@ -300,7 +303,7 @@ pub(super) async fn verify_file_authorized(
 /// and any derived output Item binding. On revocation or binding mutation, it marks itself
 /// revoked, closes and recycles the underlying `CacheSource` immediately before returning,
 /// initiates `MediaSession` close, and fails closed.
-struct AuthorizedCacheSource {
+pub(super) struct AuthorizedCacheSource {
     inner: Arc<CacheSource>,
     client: Client,
     manifest: Manifest,
@@ -372,6 +375,48 @@ impl AuthorizedCacheSource {
             }
         }
     }
+
+    pub(super) async fn authorize(&self, cancel: &CancellationToken) -> MediaResult<()> {
+        if self.revoked.load(Ordering::Acquire) {
+            self.revoke_and_close().await;
+            return Err(MediaError::Io);
+        }
+        if let Err(error) = verify_file_authorized(
+            &self.client,
+            &self.manifest,
+            self.pairing_auth.as_ref(),
+            &self.bindings,
+            Some(cancel),
+        )
+        .await
+        {
+            return match error {
+                LibraryError::Cancelled => Err(MediaError::Cancelled),
+                LibraryError::Closed => {
+                    self.revoke_and_close().await;
+                    Err(MediaError::Closed)
+                }
+                LibraryError::Integrity => {
+                    self.revoke_and_close().await;
+                    Err(MediaError::Integrity)
+                }
+                LibraryError::VersionChanged => {
+                    self.revoke_and_close().await;
+                    Err(MediaError::SourceChanged)
+                }
+                LibraryError::PermissionDenied | LibraryError::NotFound => {
+                    self.revoke_and_close().await;
+                    Err(MediaError::Io)
+                }
+                _ => Err(MediaError::Io),
+            };
+        }
+        if self.revoked.load(Ordering::Acquire) {
+            self.revoke_and_close().await;
+            return Err(MediaError::Io);
+        }
+        Ok(())
+    }
 }
 
 impl MediaSource for AuthorizedCacheSource {
@@ -386,44 +431,7 @@ impl MediaSource for AuthorizedCacheSource {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, MediaResult<SourceRead>> {
         Box::pin(async move {
-            if self.revoked.load(Ordering::Acquire) {
-                self.revoke_and_close().await;
-                return Err(MediaError::Io);
-            }
-            if let Err(error) = verify_file_authorized(
-                &self.client,
-                &self.manifest,
-                self.pairing_auth.as_ref(),
-                &self.bindings,
-                Some(&cancel),
-            )
-            .await
-            {
-                return match error {
-                    LibraryError::Cancelled => Err(MediaError::Cancelled),
-                    LibraryError::Closed => {
-                        self.revoke_and_close().await;
-                        Err(MediaError::Closed)
-                    }
-                    LibraryError::Integrity => {
-                        self.revoke_and_close().await;
-                        Err(MediaError::Integrity)
-                    }
-                    LibraryError::VersionChanged => {
-                        self.revoke_and_close().await;
-                        Err(MediaError::SourceChanged)
-                    }
-                    LibraryError::PermissionDenied | LibraryError::NotFound => {
-                        self.revoke_and_close().await;
-                        Err(MediaError::Io)
-                    }
-                    _ => Err(MediaError::Io),
-                };
-            }
-            if self.revoked.load(Ordering::Acquire) {
-                self.revoke_and_close().await;
-                return Err(MediaError::Io);
-            }
+            self.authorize(&cancel).await?;
             let read = match self.inner.read_at(offset, length, cancel).await {
                 Ok(read) => read,
                 Err(err) => {
@@ -469,13 +477,13 @@ impl MediaSource for AuthorizedCacheSource {
 }
 
 pub(super) async fn open_authorized_remote_media(
-    cache: &Arc<FileCache>,
+    (cache, pairing_auth): (&Arc<FileCache>, Option<LivePairingAuth>),
     client: &Client,
     file: ItemFile,
     entry: LibraryEntry,
     representation: Representation,
-    pairing_auth: Option<LivePairingAuth>,
     bindings: AuthorizedFileBindings,
+    adjacent: Option<&CancellationToken>,
 ) -> Result<Media> {
     let manifest = Manifest {
         hash: file.hash.clone(),
@@ -483,7 +491,14 @@ pub(super) async fn open_authorized_remote_media(
     };
     // Enforce live pairing, grant/token, source Item, and derived output Item
     // authorization BEFORE opening any warm-cached `FileCache::open_remote` reader.
-    verify_file_authorized(client, &manifest, pairing_auth.as_ref(), &bindings, None).await?;
+    verify_file_authorized(
+        client,
+        &manifest,
+        pairing_auth.as_ref(),
+        &bindings,
+        adjacent,
+    )
+    .await?;
 
     let cache = cache.clone();
     let cache_client = client.clone();
@@ -503,7 +518,7 @@ pub(super) async fn open_authorized_remote_media(
         bindings,
     ));
     let source: Arc<dyn MediaSource> = auth_source.clone();
-    let inner = match MediaSession::open(source.clone()) {
+    let inner = match open_session(source.clone(), adjacent.is_some()) {
         Ok(session) => {
             auth_source.attach_session(&session);
             session
@@ -526,6 +541,7 @@ pub(super) async fn open_authorized_remote_media(
             },
             representation: representation.into(),
         },
+        image_access: super::runtime::ImageAccess::Remote(Arc::downgrade(&auth_source)),
         owner: Weak::new(),
         revision: 0,
         target_validated: false,

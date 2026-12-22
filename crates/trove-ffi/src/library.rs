@@ -405,6 +405,41 @@ impl TroveLibraryMedia {
     }
 }
 
+impl TroveLibraryMedia {
+    /// Use the foreground source's exact live checks for each resident block.
+    /// The local CAS reader has no remote grant.
+    pub(crate) async fn authorize_image_block(
+        &self,
+        generation: u64,
+        offset: u64,
+        cancel: &weft_core::CancellationToken,
+    ) -> Result<(), crate::MediaError> {
+        match &self.inner.image_access {
+            #[cfg(unix)]
+            runtime::ImageAccess::Local => {}
+            #[cfg(unix)]
+            runtime::ImageAccess::Remote(remote) => {
+                remote
+                    .upgrade()
+                    .ok_or(crate::MediaError::Closed)?
+                    .authorize(cancel)
+                    .await?;
+            }
+            runtime::ImageAccess::Web => {
+                // The ticket is checked by the range endpoint itself.
+                self.media()
+                    .read_at(generation, offset, 1, crate::WorkPriority::Visible)?
+                    .wait()
+                    .await?;
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(crate::MediaError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
 impl Drop for TroveLibraryMedia {
     fn drop(&mut self) {
         self.inner.begin_close();

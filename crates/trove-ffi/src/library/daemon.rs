@@ -9,7 +9,7 @@
 use super::{
     LibraryCloseReport, LibraryEntry, LibraryError, LibraryLocation, TroveLibrary,
     authorized::{
-        AuthorizedFileBindings, BoundItemFile, LivePairingAuth, cache_error, map_pairing_error,
+        AuthorizedFileBindings, LivePairingAuth, cache_error, map_pairing_error,
         open_authorized_remote_media,
     },
     runtime::{Backing, Media, Runtime, record},
@@ -18,11 +18,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
 };
-use weft_core::{
-    client::Client,
-    items::{GetItem, ItemFile, ItemSpaceKey},
-    transport::Transport,
-};
+use weft_core::{client::Client, items::ItemFile, transport::Transport};
 use weft_file_cache::{CacheLimits, FileCache};
 use weft_media::Representation;
 
@@ -322,34 +318,6 @@ impl Daemon {
         Ok(())
     }
 
-    pub async fn open_item(
-        &self,
-        client: &Client,
-        space: ItemSpaceKey,
-        entry: LibraryEntry,
-    ) -> Result<Media> {
-        self.verify_pairing_active().await?;
-        let expected = entry.file.as_ref().ok_or(LibraryError::InvalidInput)?;
-        let get = GetItem {
-            space,
-            item_id: entry.item_id.clone(),
-        };
-        let actual = client.item_get_file_meta(get.clone()).await?;
-        if actual.hash != expected.hash || actual.size != expected.size {
-            return Err(LibraryError::VersionChanged);
-        }
-        let bindings = AuthorizedFileBindings {
-            source: BoundItemFile {
-                item: get,
-                expected_hash: actual.hash.clone(),
-                expected_size: actual.size,
-            },
-            derived_output: None,
-        };
-        self.open_fixed(client, actual, entry, Representation::Original, bindings)
-            .await
-    }
-
     pub async fn open_fixed(
         &self,
         client: &Client,
@@ -358,14 +326,27 @@ impl Daemon {
         representation: Representation,
         bindings: AuthorizedFileBindings,
     ) -> Result<Media> {
+        self.open_source(client, file, entry, representation, bindings, None)
+            .await
+    }
+
+    pub(super) async fn open_source(
+        &self,
+        client: &Client,
+        file: ItemFile,
+        entry: LibraryEntry,
+        representation: Representation,
+        bindings: AuthorizedFileBindings,
+        adjacent: Option<&weft_core::CancellationToken>,
+    ) -> Result<Media> {
         open_authorized_remote_media(
-            &self.cache,
+            (&self.cache, self.pairing_auth.clone()),
             client,
             file,
             entry,
             representation,
-            self.pairing_auth.clone(),
             bindings,
+            adjacent,
         )
         .await
     }
