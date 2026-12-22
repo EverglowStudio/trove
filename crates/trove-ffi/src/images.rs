@@ -10,6 +10,7 @@ use weft_media::images as image;
 
 #[derive(uniffi::Object)]
 pub struct TroveImageSession {
+    pub(crate) media: Arc<TroveMediaSession>,
     inner: Arc<image::ImageSession>,
 }
 
@@ -19,6 +20,7 @@ impl TroveImageSession {
     pub fn open(media: Arc<TroveMediaSession>) -> Result<Arc<Self>, MediaError> {
         Ok(Arc::new(Self {
             inner: image::ImageSession::open(media.inner.clone())?,
+            media,
         }))
     }
     pub fn snapshot(&self) -> ImageState {

@@ -9,6 +9,8 @@ import UIKit
 final class AppleImagePipeline {
     let image: TroveImageSession
     let imageView = UIImageView()
+    private let stage: TroveUiMediaStage?
+    private(set) var inputReceipt: ImageInputReceipt?
     private let media: TroveMediaSession
     private let decoder = ImageIODecoder()
     private var input: Data?
@@ -26,7 +28,8 @@ final class AppleImagePipeline {
     private(set) var staleDrops = 0
     private(set) var maximumRead = 0
 
-    init(media: TroveMediaSession) throws {
+    init(media: TroveMediaSession, stage: TroveUiMediaStage? = nil) throws {
+        self.stage = stage
         self.media = media
         self.image = try TroveImageSession.open(media: media)
         imageView.contentMode = .scaleAspectFit
@@ -49,20 +52,27 @@ final class AppleImagePipeline {
             inputLease = lease
             guard let header = state.header else { throw MediaError.Integrity }
             var data = Data(capacity: Int(state.source.size))
-            var chunk = Data(capacity: Int(min(1024 * 1024, state.source.size)))
-            var offset: UInt64 = 0
-            while offset < state.source.size {
-                if isClosed { throw MediaError.Cancelled }
-                let length = UInt32(min(1024 * 1024, state.source.size - offset))
-                let task = try media.readAt(generation: state.sourceGeneration, offset: offset,
-                    length: length, priority: .visible)
-                let buffer = try await task.wait()
-                // Reuse the charged scratch allocation, shortening only the final read.
-                chunk.count = Int(length)
-                try buffer.copyInto(destination: &chunk)
-                data.append(chunk)
-                maximumRead = max(maximumRead, Int(length))
-                offset += UInt64(length)
+            if let stage {
+                data.count = Int(state.source.size)
+                inputReceipt = try stage.copyAdjacentImage(image: image, destination: &data)
+            }
+            if (inputReceipt?.prefetchedBytes ?? 0) == 0 {
+                data.count = 0
+                var chunk = Data(capacity: Int(min(1024 * 1024, state.source.size)))
+                var offset: UInt64 = 0
+                while offset < state.source.size {
+                    if isClosed { throw MediaError.Cancelled }
+                    let length = UInt32(min(1024 * 1024, state.source.size - offset))
+                    let task = try media.readAt(generation: state.sourceGeneration, offset: offset,
+                        length: length, priority: .visible)
+                    let buffer = try await task.wait()
+                    // Reuse the charged scratch allocation, shortening only the final read.
+                    chunk.count = Int(length)
+                    try buffer.copyInto(destination: &chunk)
+                    data.append(chunk)
+                    maximumRead = max(maximumRead, Int(length))
+                    offset += UInt64(length)
+                }
             }
             input = data
             try lease.finish()

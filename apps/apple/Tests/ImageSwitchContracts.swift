@@ -7,23 +7,29 @@ import XCTest
 /// Run alone after workspace_fixture seed-images NEW_ROOT, using the isolated
 /// InteractiveQueryContracts launch arguments, TROVE_E03_PLATFORM_SOCK and the
 /// printed TROVE_E03_EPOCH. TROVE_E03_IMAGES=diagnostic measures demand opens.
-/// No E03 hit verdict is possible until the original-image path reports consumption.
+/// TROVE_E03_IMAGES=prefetch uses the production single-neighbor handoff.
 @MainActor
 final class ImageSwitchContracts: XCTestCase {
     func testE03ImageSwitchDemandBaseline() async throws {
-        guard let mode = ProcessInfo.processInfo.environment["TROVE_E03_IMAGES"] else {
+        try await runSwitches(prefetch: false)
+    }
+
+    func testE03ImageSwitchPrefetch() async throws {
+        try await runSwitches(prefetch: true)
+    }
+
+    private func runSwitches(prefetch: Bool) async throws {
+        guard ProcessInfo.processInfo.environment["TROVE_E03_IMAGES"] == (prefetch ? "prefetch" : "diagnostic") else {
             throw XCTSkip("Requires the isolated E03 image fixture")
         }
-        guard mode == "diagnostic" else {
-            throw Failure("Only TROVE_E03_IMAGES=diagnostic is supported without prefetch receipts")
-        }
         try await InteractiveQueryContracts.withIsolatedHost { host, root, clock, epoch in
-            try await self.measure(host, root, clock, epoch)
+            host.disableImagePrefetchForTesting = !prefetch
+            try await self.measure(host, root, clock, epoch, prefetch: prefetch)
         }
     }
 
     private func measure(
-        _ host: UiHostController, _ root: WorkspaceRootViewController, _ clock: QueryClock, _ epoch: String
+        _ host: UiHostController, _ root: WorkspaceRootViewController, _ clock: QueryClock, _ epoch: String, prefetch: Bool
     ) async throws {
         let tab = "recent_imports"
         _ = await host.dispatchWorkspace(.selectTab(tabId: tab))
@@ -53,14 +59,21 @@ final class ImageSwitchContracts: XCTestCase {
         var originals = Set<String>()
         var switches = [Double]()
         var stage: MediaStageViewController?
-        // ImageReceipt covers a submitted frame. BudgetUsage.prefetchInFlight is
-        // neither target-specific nor a receipt that a prefetched original was used.
+        var hits = [Double]()
+        var misses = [Double]()
+        func p95(_ samples: [Double]) -> Double? {
+            samples.isEmpty ? nil : samples.sorted()[(95 * samples.count + 99) / 100 - 1]
+        }
+        func metric(_ samples: [Double]) -> String {
+            p95(samples).map { String($0) } ?? "unavailable"
+        }
         defer {
-            let sorted = switches.sorted()
-            let p95 = sorted.isEmpty ? "unavailable" : String(sorted[(95 * sorted.count + 99) / 100 - 1])
-            print("E03 images switches=\(sorted.count) missing=\(100 - sorted.count) demandP95Ms=\(p95) "
-                + "prefetchHits=unavailable prefetchMisses=unavailable unclassified=\(sorted.count) "
-                + "hitP95Ms=unavailable thresholdMs=150 accepted=false")
+            let unknown = switches.count - hits.count - misses.count
+            let accepted = prefetch && switches.count == 100 && unknown == 0 && (p95(hits) ?? .infinity) <= 150
+            print("E03 images switches=\(switches.count) missing=\(100 - switches.count) "
+                + "demandP95Ms=\(metric(prefetch ? [] : switches)) prefetchHits=\(hits.count) "
+                + "prefetchMisses=\(misses.count) unclassified=\(unknown) missP95Ms=\(metric(misses)) "
+                + "hitP95Ms=\(metric(hits)) thresholdMs=150 accepted=\(accepted)")
         }
         for ordinal in 0...100 {
             let start = CACurrentMediaTime()
@@ -89,11 +102,30 @@ final class ImageSwitchContracts: XCTestCase {
                 print("E03 images firstPresentationMs=\(elapsed)")
             } else {
                 switches.append(elapsed)
-                print("E03 images switch=\(ordinal) demandMs=\(elapsed) prefetch=unclassified")
+                if prefetch {
+                    guard let pipeline = stage?.imagePresentation?.pipeline,
+                          let receipt = pipeline.inputReceipt,
+                          let snapshot = stage?.currentSnapshot, receipt.mediaGeneration == snapshot.mediaGeneration,
+                          let target = snapshot.currentTarget, receipt.itemId == target.fileId,
+                          receipt.hash == target.expectedHash,
+                          (receipt.prefetchedBytes > 0) == (pipeline.maximumRead == 0),
+                          receipt.prefetchedBytes == 0 || receipt.prefetchedBytes == target.expectedSize
+                    else { throw Failure("Missing or mismatched Rust input receipt at switch \(ordinal)") }
+                    let hit = receipt.prefetchedBytes > 0
+                    if hit { hits.append(elapsed) } else { misses.append(elapsed) }
+                    print("E03 images switch=\(ordinal) elapsedMs=\(elapsed) hit=\(hit) prefetchedBytes=\(receipt.prefetchedBytes)")
+                } else {
+                    XCTAssertNil(stage?.imagePresentation?.pipeline.inputReceipt)
+                    print("E03 images switch=\(ordinal) demandMs=\(elapsed) prefetch=disabled")
+                }
             }
         }
         XCTAssertEqual(switches.count, 100)
         XCTAssertEqual(originals.count, 101)
+        if prefetch {
+            XCTAssertEqual(hits.count + misses.count, 100)
+            XCTAssertLessThanOrEqual(try XCTUnwrap(p95(hits)), 150)
+        }
     }
 
     // Sample the foreground presentation layer on a display callback. This
@@ -105,7 +137,8 @@ final class ImageSwitchContracts: XCTestCase {
               state.source.representation == .original, state.metadata?.width == UInt32(1024 + ordinal),
               state.metadata?.height == 768, state.phase == .submitted,
               let receipt = state.submitted, receipt.generation == state.generation,
-              pipeline.maximumRead > 0, pipeline.realDecodes > 0,
+              pipeline.realDecodes > 0,
+              pipeline.maximumRead > 0 || pipeline.inputReceipt?.prefetchedBytes == target.expectedSize,
               let window = view.window, window.isKeyWindow, window.windowScene?.activationState == .foregroundActive,
               window.rootViewController?.presentedViewController == nil,
               let screen = window.layer.presentation(), let layer = view.layer.presentation(),

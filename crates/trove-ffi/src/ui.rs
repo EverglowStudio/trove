@@ -4,9 +4,11 @@
 //! `trove_management` drivers across Swift (Mac Catalyst / iOS) and WASM hosts while keeping
 //! business state, optimistic concurrency, cancellation, persistence, and close drains in Rust.
 
+mod adjacent;
 #[cfg(unix)]
 mod management;
 mod session;
+pub use adjacent::ImageInputReceipt;
 
 use futures::{StreamExt, future::join_all};
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken, TaskHandle};
@@ -2292,6 +2294,8 @@ impl TroveUiApp {
         let active_media: ActiveStageMedia = Arc::new(Mutex::new(None));
         let drv_media = active_media.clone();
         let ser_media = active_media.clone();
+        let (adjacent, adjacent_task) = adjacent::start(library.clone());
+        let observed = adjacent.clone();
 
         let session = Arc::new(FactSession::start_with_pending_work(
             MediaStageSession::new(pane_id.clone()),
@@ -2302,6 +2306,7 @@ impl TroveUiApp {
                     .unwrap_or_else(|err| err.into_inner())
                     .as_ref()
                     .map(|(held_gen, _)| *held_gen);
+                observed.lock().unwrap().observe(view);
                 serialize_media_stage_snapshot(view, pending_work, active_gen)
             },
             is_media_stage_host_work,
@@ -2333,17 +2338,7 @@ impl TroveUiApp {
                             if cancel.is_cancelled() {
                                 return None;
                             }
-                            let open_target = LibraryMediaOpenTarget {
-                                item_id: target.file_id.clone(),
-                                entry_id: target
-                                    .binding_id
-                                    .clone()
-                                    .unwrap_or_else(|| target.row_id.clone()),
-                                display_name: target.title.clone(),
-                                expected_hash: target.expected_hash.clone(),
-                                expected_size: target.expected_size,
-                                media_type: default_mime_for_kind(target.media_kind).into(),
-                            };
+                            let open_target = adjacent::open_target(&target);
                             match library.open_media_target(open_target).await {
                                 Ok(media) => {
                                     if cancel.is_cancelled() {
@@ -2612,6 +2607,8 @@ impl TroveUiApp {
         });
 
         let handle = Arc::new(TroveUiMediaStage {
+            adjacent,
+            adjacent_task: Mutex::new(Some(adjacent_task)),
             session,
             active_media,
             core_library: self.core_library.clone(),
@@ -5106,6 +5103,8 @@ async fn sync_media_stage_binding(
 
 #[derive(uniffi::Object)]
 pub struct TroveUiMediaStage {
+    adjacent: Arc<Mutex<adjacent::Slot>>,
+    adjacent_task: Mutex<Option<TaskHandle<Result<(), LibraryError>>>>,
     session: Arc<FactSession<MediaStageSession>>,
     active_media: ActiveStageMedia,
     core_library: Arc<Library>,
@@ -5312,6 +5311,8 @@ impl TroveUiMediaStage {
     pub async fn close(&self) -> UiCloseReport {
         self.session
             .close_once(async {
+                self.adjacent.lock().unwrap().seal();
+                let adjacent_task = self.adjacent_task.lock().unwrap().take();
                 self.bridge_cancel.cancel();
                 let bridge = self
                     .bridge_task
@@ -5384,6 +5385,13 @@ impl TroveUiMediaStage {
                         errors.push(err.to_string());
                     }
                 }
+                if let Some(task) = adjacent_task {
+                    match task.wait().await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => errors.push(error.to_string()),
+                        Err(_) => errors.push("adjacent image worker failed".into()),
+                    }
+                }
                 let shutdown = self.session.shutdown().await;
                 errors.extend(shutdown.errors);
                 UiCloseReport {
@@ -5403,6 +5411,7 @@ impl ClosableSession for TroveUiMediaStage {
 
 impl Drop for TroveUiMediaStage {
     fn drop(&mut self) {
+        self.adjacent.lock().unwrap().seal();
         self.bridge_cancel.cancel();
         if let Some(handle) = self
             .bridge_task

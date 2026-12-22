@@ -309,6 +309,7 @@ enum Command {
         reply: oneshot::Sender<Result<Arc<TroveLibraryMedia>>>,
     },
     OpenTarget {
+        adjacent: bool,
         entry: LibraryEntry,
         reply: oneshot::Sender<Result<Arc<TroveLibraryMedia>>>,
     },
@@ -684,6 +685,7 @@ impl Runtime {
     pub async fn open_media_target(
         &self,
         target: super::LibraryMediaOpenTarget,
+        adjacent: bool,
     ) -> Result<Arc<TroveLibraryMedia>> {
         if target.item_id.is_empty() || target.expected_hash.is_empty() {
             return Err(LibraryError::InvalidInput);
@@ -699,8 +701,14 @@ impl Runtime {
                 media_type: target.media_type,
             }),
         };
-        self.submit(|_, reply| Ok(Command::OpenTarget { entry, reply }))
-            .await
+        self.submit(|_, reply| {
+            Ok(Command::OpenTarget {
+                entry,
+                adjacent,
+                reply,
+            })
+        })
+        .await
     }
 
     async fn submit<T>(
@@ -1108,10 +1116,14 @@ impl Shared {
         }
     }
     pub(super) fn reserve(self: &Arc<Self>) -> Result<Reservation> {
+        self.reserve_with_headroom(0)
+    }
+
+    fn reserve_with_headroom(self: &Arc<Self>, spare: usize) -> Result<Reservation> {
         let mut state = self.lock();
         state.ensure_open()?;
         state.prune();
-        if state.media.len() + state.reserved >= LIBRARY_MAX_MEDIA {
+        if state.media.len() + state.reserved + spare >= LIBRARY_MAX_MEDIA {
             return Err(LibraryError::Busy);
         }
         state.reserved += 1;

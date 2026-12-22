@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import CryptoKit
 import Foundation
@@ -806,6 +807,8 @@ final class UiHostController {
     private var inspectorWatermarks: [String: EnvelopeWatermark] = [:]
     private var inspectorTasks: [String: [Task<Void, Never>]] = [:]
 
+    private var memoryWarning: AnyCancellable?
+    var disableImagePrefetchForTesting = false
     private var mediaStageDrivers: [String: any UiMediaStageDriver] = [:]
     private var mediaStageSnapshots: [String: MediaStageSnapshot] = [:]
     private var mediaStageWatermarks: [String: EnvelopeWatermark] = [:]
@@ -926,6 +929,10 @@ final class UiHostController {
         self.connectionDriver = try appDriver.openConnectionDriver()
         self.thumbnailsDriver = try appDriver.openThumbnailsDriver()
 
+        memoryWarning = NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.discardAdjacentImages() }
+            }
         bootstrapInitialSnapshots()
         do {
             try restorePendingSaveAsLedger()
@@ -2243,6 +2250,17 @@ final class UiHostController {
             mediaStageTasks[paneId] = [stateTask, factTask]
         }
         return mediaStageSnapshots[paneId]
+    }
+
+    func imageStage(for paneId: String) -> TroveUiMediaStage? {
+        guard !disableImagePrefetchForTesting, !isAuthorizationRevoked else { return nil }
+        return mediaStageDrivers[paneId] as? TroveUiMediaStage
+    }
+
+    private func discardAdjacentImages() {
+        for case let stage as TroveUiMediaStage in mediaStageDrivers.values {
+            stage.discardAdjacentImage()
+        }
     }
 
     func activeMediaHandle(for paneId: String) -> TroveLibraryMedia? {
@@ -4488,6 +4506,7 @@ final class UiHostController {
     /// thumbnails, and detaches/drains all protected media surfaces on authorization revocation.
     func handleAuthorizationRevoked(reason: String) async {
         isAuthorizationRevoked = true
+        discardAdjacentImages()
         pendingMediaOpenSourcesByKey.removeAll()
         sequenceOpenedPaneIds.removeAll()
         for (_, task) in inFlightViewOpens {

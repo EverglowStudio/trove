@@ -10451,3 +10451,136 @@ async fn daemon_session_grants_reclaim_capacity_after_disconnect_and_restart() {
     new.close().await.unwrap();
     restarted.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn adjacent_image_consumes_real_original_once_and_discards_on_pressure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = TroveHost::initialize(host_config(tmp.path().join("adjacent")))
+        .await
+        .unwrap();
+    let direct = Library::local(host.files().owner().clone(), WS_P0);
+    let mut targets = Vec::new();
+    let originals = [
+        generate_real_png(24, 24),
+        generate_real_png(32, 32),
+        generate_real_png(40, 40),
+        generate_real_png(48, 48),
+    ];
+    for (i, bytes) in originals.iter().enumerate() {
+        let name = format!("adjacent-{i}.png");
+        let (id, file) = seed_file_item(
+            &host,
+            &direct,
+            tmp.path(),
+            &format!("adjacent:{i}"),
+            &name,
+            bytes,
+            "image/png",
+        )
+        .await;
+        targets.push(MediaOpenTarget {
+            session_id: "images".into(),
+            query_generation: 1,
+            row_id: id.clone(),
+            title: name,
+            work_id: None,
+            artifact_id: None,
+            binding_id: None,
+            file_id: id,
+            expected_hash: file.hash,
+            expected_size: file.size,
+            alias_occurrence: None,
+            media_kind: MediaItemKind::Image,
+        });
+    }
+    let library = TroveLibrary::from_host(host.clone(), WS_P0.into(), LibraryLocation::Local)
+        .await
+        .unwrap();
+    let app = TroveUiApp::from_library(library.clone(), "adjacent".into(), None).unwrap();
+    let stage = app.open_media_stage("image".into()).unwrap();
+    let mut states = stage.states();
+    stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::OpenSequence {
+                sequence: MediaSequence::Flat { items: targets },
+                group_index: 0,
+                member_index: 0,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    for (index, bytes) in originals.iter().enumerate() {
+        let generation = index as u64 + 1;
+        wait_envelope(&mut states, |v: &serde_json::Value| {
+            v["active_media_generation"].as_u64() == Some(generation)
+        })
+        .await;
+        let image = TroveImageSession::open(stage.active_media().unwrap().media()).unwrap();
+        image.probe().await.unwrap();
+        let lease = image.reserve_input().unwrap().unwrap();
+        let mut data = vec![0; bytes.len()];
+        let receipt = stage.copy_adjacent_image(image.clone(), &mut data).unwrap();
+        assert_eq!(receipt.media_generation, generation);
+        if index == 1 {
+            assert_eq!(receipt.prefetched_bytes, bytes.len() as u64);
+            assert_eq!(&data, bytes);
+        } else {
+            assert_eq!(receipt.prefetched_bytes, 0);
+            assert!(data.iter().all(|b| *b == 0));
+        }
+        lease.finish().unwrap();
+        drop(data);
+        drop(lease);
+        tokio::time::timeout(DEADLINE, async {
+            while !stage.adjacent_image_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if index == 2 {
+            // Close with the fourth original fully charged and still unconsumed.
+            image.close().await.unwrap();
+            break;
+        }
+        if index == 1 {
+            stage.discard_adjacent_image();
+            assert!(!stage.adjacent_image_ready());
+        }
+        stage
+            .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            stage.copy_adjacent_image(image.clone(), &mut vec![0; bytes.len()]),
+            Err(MediaError::Stale)
+        ));
+        image.close().await.unwrap();
+        let pending: serde_json::Value =
+            serde_json::from_str(&stage.pending_work_json().unwrap()).unwrap();
+        let task = pending
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["work"]["kind"] == "retire_native_media")
+            .unwrap();
+        stage
+            .complete_work_json(
+                task["task_id"].as_u64().unwrap(),
+                serde_json::to_string(&MediaStageReply::NativeMediaRetired {
+                    generation,
+                    error: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    drop(states);
+    assert!(drive_media_stage_close_with_host_acks(&stage).await.clean);
+    assert!(!stage.adjacent_image_ready());
+    assert!(app.close().await.clean);
+    assert!(library.close().await.media_drained);
+    host.close().await.unwrap();
+}

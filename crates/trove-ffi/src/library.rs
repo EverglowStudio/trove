@@ -134,7 +134,7 @@ impl TroveLibrary {
         &self,
         target: LibraryMediaOpenTarget,
     ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
-        self.inner.open_media_target(target).await
+        self.inner.open_media_target(target, false).await
     }
 
     /// Request a fixed whole-image preview from this Original's authenticated source host.
@@ -220,6 +220,17 @@ impl TroveLibrary {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn client(&self) -> &weft_core::client::Client {
         self.inner.client()
+    }
+
+    pub(crate) async fn open_adjacent(
+        &self,
+        target: LibraryMediaOpenTarget,
+    ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
+        self.inner.open_media_target(target, true).await
+    }
+
+    pub(crate) fn media_stop(&self) -> weft_core::CancellationToken {
+        self.inner.shared.stop.clone()
     }
 
     pub(crate) fn workspace_id(&self) -> &str {

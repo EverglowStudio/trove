@@ -262,11 +262,24 @@ async fn dispatch(
             }
             deliver(&shared, revision, result, reply).await;
         }
-        Command::OpenTarget { entry, reply } => {
+        Command::OpenTarget {
+            entry,
+            adjacent,
+            reply,
+        } => {
             let result = async {
                 shared.lock().ensure_open()?;
-                let _foreground = shared.foreground(&shared.stop).await?;
-                let reservation = shared.reserve_foreground().await?;
+                if reply.is_closed() {
+                    return Err(LibraryError::Cancelled);
+                }
+                // Speculation cannot evict thumbnails or take the last foreground slot.
+                let _foreground;
+                let reservation = if adjacent {
+                    shared.reserve_with_headroom(1)?
+                } else {
+                    _foreground = shared.foreground(&shared.stop).await?;
+                    shared.reserve_foreground().await?
+                };
                 let mut media = backing.open_item(&client, library.space(), entry).await?;
                 media.target_validated = true;
                 let revision = shared.lock().directory().page.revision;

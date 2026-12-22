@@ -283,7 +283,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
         case .image:
             videoSurfaceView.isHidden = true
-            let presentation = try ImagePresentation(media: opened) { [weak self] error in
+            let driver = libraryMedia == nil ? nil : host.imageStage(for: paneId)
+            let presentation = try ImagePresentation(media: opened, stage: driver) { [weak self] error in
                 self?.reportRuntimeError(error)
             }
             guard expectedAttachGeneration == gen, !Task.isCancelled else {

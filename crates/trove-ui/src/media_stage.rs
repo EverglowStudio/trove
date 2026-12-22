@@ -187,6 +187,15 @@ impl MediaSequence {
         }
     }
 
+    fn next_item(&self, group: usize, member: usize) -> Option<(usize, usize)> {
+        if member + 1 < self.member_count(group) {
+            return Some((group, member + 1));
+        }
+        ((group + 1)..self.group_count())
+            .find(|&g| self.member_count(g) > 0)
+            .map(|g| (g, 0))
+    }
+
     /// Locate a target by exact identity first, falling back to `(work_id, file_id)` or `file_id`.
     pub fn locate(&self, target: &MediaOpenTarget) -> Option<(usize, usize)> {
         let g_count = self.group_count();
@@ -710,6 +719,9 @@ pub struct MediaStageSnapshot {
     pub media_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_target: Option<MediaOpenTarget>,
+    /// Internal read plan only. Never expose an unopened target to the host.
+    #[serde(skip)]
+    pub next_image: Option<MediaOpenTarget>,
     pub group_index: Option<usize>,
     pub member_index: Option<usize>,
     pub playback_state: PlaybackState,
@@ -1424,19 +1436,11 @@ impl MediaStageSession {
         };
 
         if forward {
-            let cur_len = self.sequence.member_count(cur_g);
-            if cur_m + 1 < cur_len
-                && let Some(target) = self.sequence.get(cur_g, cur_m + 1).cloned()
+            if let Some((g, m)) = self.sequence.next_item(cur_g, cur_m)
+                && let Some(target) = self.sequence.get(g, m).cloned()
             {
-                self.switch_to_target(target, Some(cur_g), Some(cur_m + 1), false, cx);
+                self.switch_to_target(target, Some(g), Some(m), false, cx);
                 return;
-            }
-            // Wrap to next group's FIRST member!
-            for next_g in (cur_g + 1)..g_count {
-                if let Some(target) = self.sequence.get(next_g, 0).cloned() {
-                    self.switch_to_target(target, Some(next_g), Some(0), false, cx);
-                    return;
-                }
             }
             self.request_boundary_or_hit(
                 SequenceContinuationDirection::Next,
@@ -1484,6 +1488,15 @@ impl Feature for MediaStageSession {
             pane_id: self.pane_id.clone(),
             media_generation: self.media_generation,
             current_target: self.current_target.clone(),
+            next_image: self
+                .current_target
+                .as_ref()
+                .filter(|current| current.media_kind == MediaItemKind::Image)
+                .and_then(|_| self.effective_cursor())
+                .and_then(|(g, m)| self.sequence.next_item(g, m))
+                .and_then(|(g, m)| self.sequence.get(g, m))
+                .filter(|target| target.media_kind == MediaItemKind::Image)
+                .cloned(),
             group_index: self.group_index,
             member_index: self.member_index,
             playback_state: self.playback_state.clone(),
