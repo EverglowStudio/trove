@@ -8,10 +8,11 @@ pub mod diagnostics;
 #[cfg(unix)]
 mod management;
 pub use diagnostics::{UiDiagnostics, UiMetric};
-mod receipts;
-mod rows;
+// Generated Wasm hosts refer to the defining modules of exported records.
+pub mod receipts;
+pub mod rows;
 pub use rows::{UiRowBatch, UiRowFrame, UiRowRun};
-mod save_as;
+pub mod save_as;
 pub use save_as::UiSaveAsCheckpoint;
 mod session;
 mod workspace_store;
