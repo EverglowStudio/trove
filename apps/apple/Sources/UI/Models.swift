@@ -4333,6 +4333,7 @@ enum PlaybackIntent: String, Sendable, Codable, Equatable, Hashable {
 enum PlaybackState: Sendable, Codable, Equatable, Hashable {
     case paused
     case playing
+    case ended
     case seeking(targetMs: UInt64)
     case error(MediaStageError)
 
@@ -4347,6 +4348,7 @@ enum PlaybackState: Sendable, Codable, Equatable, Hashable {
         switch state {
         case "paused": self = .paused
         case "playing": self = .playing
+        case "ended": self = .ended
         case "seeking": self = .seeking(targetMs: try c.decode(UInt64.self, forKey: .targetMs))
         case "error": self = .error(try c.decode(MediaStageError.self, forKey: .error))
         default: throw DecodingError.dataCorruptedError(forKey: .state, in: c, debugDescription: "Unknown PlaybackState \(state)")
@@ -4358,6 +4360,7 @@ enum PlaybackState: Sendable, Codable, Equatable, Hashable {
         switch self {
         case .paused: try c.encode("paused", forKey: .state)
         case .playing: try c.encode("playing", forKey: .state)
+        case .ended: try c.encode("ended", forKey: .state)
         case let .seeking(ms): try c.encode("seeking", forKey: .state); try c.encode(ms, forKey: .targetMs)
         case let .error(err): try c.encode("error", forKey: .state); try c.encode(err, forKey: .error)
         }
@@ -4745,6 +4748,8 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
     case setUserMuted(muted: Bool)
     case retryCurrent
     case observeFrame(mediaGeneration: UInt64, positionMs: UInt64)
+    case observeBackendReady(mediaGeneration: UInt64, durationMs: UInt64?)
+    case observeEnded(mediaGeneration: UInt64, backendGeneration: UInt64, positionMs: UInt64, durationMs: UInt64?)
     case observePosition(mediaGeneration: UInt64, positionMs: UInt64, durationMs: UInt64?)
     case observeError(mediaGeneration: UInt64, error: MediaStageError)
     case close
@@ -4754,6 +4759,7 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
         case groupIndex = "group_index"
         case memberIndex = "member_index"
         case targetMs = "target_ms"
+        case backendGeneration = "backend_generation"
         case mediaGeneration = "media_generation"
         case positionMs = "position_ms"
         case durationMs = "duration_ms"
@@ -4811,6 +4817,16 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
             try c.encode("observe_frame", forKey: .kind)
             try c.encode(gen, forKey: .mediaGeneration)
             try c.encode(pos, forKey: .positionMs)
+        case let .observeBackendReady(gen, dur):
+            try c.encode("observe_backend_ready", forKey: .kind)
+            try c.encode(gen, forKey: .mediaGeneration)
+            try c.encode(dur, forKey: .durationMs)
+        case let .observeEnded(gen, backendGen, pos, dur):
+            try c.encode("observe_ended", forKey: .kind)
+            try c.encode(gen, forKey: .mediaGeneration)
+            try c.encode(backendGen, forKey: .backendGeneration)
+            try c.encode(pos, forKey: .positionMs)
+            try c.encode(dur, forKey: .durationMs)
         case let .observePosition(gen, pos, dur):
             try c.encode("observe_position", forKey: .kind)
             try c.encode(gen, forKey: .mediaGeneration)

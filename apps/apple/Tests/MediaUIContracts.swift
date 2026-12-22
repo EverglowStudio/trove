@@ -25,6 +25,22 @@ final class MediaUIContracts: XCTestCase {
         if let failure { throw failure }
     }
 
+    func testMediaStageBackendEventsPreserveBothGenerations() async throws {
+        let ready = MediaStageIntent.observeBackendReady(mediaGeneration: 7, durationMs: 10_000)
+        let end = MediaStageIntent.observeEnded(
+            mediaGeneration: 7, backendGeneration: 3, positionMs: 9_994, durationMs: 10_000
+        )
+        let readyJSON = try JSONSerialization.jsonObject(with: Data(UiJson.encode(ready).utf8)) as? [String: Any]
+        XCTAssertEqual(readyJSON?["kind"] as? String, "observe_backend_ready")
+        XCTAssertEqual(readyJSON?["duration_ms"] as? Int, 10_000)
+        let endJSON = try JSONSerialization.jsonObject(with: Data(UiJson.encode(end).utf8)) as? [String: Any]
+        XCTAssertEqual(endJSON?["kind"] as? String, "observe_ended")
+        XCTAssertEqual(endJSON?["media_generation"] as? Int, 7)
+        XCTAssertEqual(endJSON?["backend_generation"] as? Int, 3)
+        XCTAssertEqual(endJSON?["position_ms"] as? Int, 9_994)
+        XCTAssertEqual(try UiJson.decode(PlaybackState.self, from: #"{"state":"ended"}"#), .ended)
+    }
+
     private func corpus() -> URL {
         if let path = ProcessInfo.processInfo.environment["TROVE_M11_CORPUS"] { return URL(fileURLWithPath: path) }
         return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("M11")

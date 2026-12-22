@@ -9062,6 +9062,161 @@ fn media_stage_cross_page_work_merge_preserves_straddling_member_65() {
 }
 
 #[test]
+fn media_stage_eof_pauses_once_and_replays_only_after_rewind() {
+    let mut stage = Store::new(MediaStageSession::new("video"));
+    let open = stage.send(MediaStageIntent::OpenTarget {
+        target: sample_media_target("a", None, MediaItemKind::Video),
+    });
+    let media_generation = open.view.media_generation;
+    let _ = stage.send(MediaStageIntent::Play);
+    let tick = stage.send(MediaStageIntent::ObservePosition {
+        media_generation,
+        position_ms: 10_000,
+        duration_ms: Some(10_000),
+    });
+    assert_eq!(tick.view.playback_state, PlaybackState::Playing);
+    let eof = |backend_generation| MediaStageIntent::ObserveEnded {
+        media_generation,
+        backend_generation,
+        position_ms: 9_994,
+        duration_ms: Some(10_000),
+    };
+    let end = stage.send(eof(1));
+    assert_eq!(end.view.playback_state, PlaybackState::Ended);
+    assert_eq!(end.view.playback_intent, PlaybackIntent::Paused);
+    assert_eq!(end.view.position_ms, 9_994);
+    assert!(matches!(
+        end.step.effects.as_slice(),
+        [Effect::Run {
+            work: MediaStageWork::SetPlayback { playing: false, .. },
+            ..
+        }]
+    ));
+    assert!(matches!(
+        end.view.to_workspace_stage_update("tab", false),
+        Some(WorkspaceIntent::UpdateMediaStageState {
+            position_ms: 0,
+            position_is_explicit: true,
+            is_playing: false,
+            ..
+        })
+    ));
+    assert!(stage.send(eof(1)).step.effects.is_empty());
+    assert!(stage.send(MediaStageIntent::Pause).step.effects.is_empty());
+
+    let replay = stage.send(MediaStageIntent::TogglePlayPause);
+    let [
+        Effect::Run {
+            id,
+            work: MediaStageWork::SeekMedia { target_ms: 0, .. },
+        },
+    ] = replay.step.effects.as_slice()
+    else {
+        panic!("replay must seek before play")
+    };
+    assert_eq!(replay.view.position_ms, 0);
+    assert!(stage.send(eof(1)).step.effects.is_empty());
+    let started = stage.receive(
+        *id,
+        MediaStageReply::SeekCompleted {
+            media_generation,
+            position_ms: 0,
+        },
+    );
+    assert_eq!(started.view.playback_state, PlaybackState::Playing);
+    assert!(matches!(
+        started.step.effects.as_slice(),
+        [Effect::Run {
+            work: MediaStageWork::SetPlayback { playing: true, .. },
+            ..
+        }]
+    ));
+    assert_eq!(
+        stage.send(eof(1)).view.playback_state,
+        PlaybackState::Playing
+    );
+
+    let _ = stage.send(MediaStageIntent::Pause);
+    let resume = stage.send(MediaStageIntent::Play);
+    assert!(matches!(
+        resume.step.effects.as_slice(),
+        [Effect::Run {
+            work: MediaStageWork::SetPlayback { playing: true, .. },
+            ..
+        }]
+    ));
+    let _ = stage.send(eof(2));
+    let scrub = stage.send(MediaStageIntent::Seek { target_ms: 4_000 });
+    let [
+        Effect::Run {
+            id,
+            work: MediaStageWork::SeekMedia {
+                target_ms: 4_000, ..
+            },
+        },
+    ] = scrub.step.effects.as_slice()
+    else {
+        panic!("explicit seek must replace EOF")
+    };
+    let paused = stage.receive(
+        *id,
+        MediaStageReply::SeekCompleted {
+            media_generation,
+            position_ms: 4_000,
+        },
+    );
+    assert!(paused.step.effects.is_empty());
+    assert_eq!(paused.view.playback_state, PlaybackState::Paused);
+    assert_eq!(stage.send(eof(2)).view.position_ms, 4_000);
+    let _ = stage.send(MediaStageIntent::OpenTarget {
+        target: sample_media_target("b", None, MediaItemKind::Video),
+    });
+    let _ = stage.send(MediaStageIntent::Play);
+    assert_eq!(
+        stage.send(eof(3)).view.playback_state,
+        PlaybackState::Playing
+    );
+}
+
+#[test]
+fn media_stage_restores_saved_endpoint_at_start_after_backend_open() {
+    let mut stage = Store::new(MediaStageSession::new("video"));
+    let restore = stage.send(MediaStageIntent::RestoreTarget {
+        target: sample_media_target("a", None, MediaItemKind::Video),
+        position_ms: 10_000,
+    });
+    let media_generation = restore.view.media_generation;
+    let [
+        Effect::Run {
+            id,
+            work: MediaStageWork::OpenMedia { .. },
+        },
+    ] = restore.step.effects.as_slice()
+    else {
+        panic!("expected open")
+    };
+    let opened = stage.receive(
+        *id,
+        MediaStageReply::MediaOpened {
+            media_generation,
+            duration_ms: None,
+        },
+    );
+    assert!(opened.step.effects.is_empty());
+    assert_eq!(opened.view.restore_pending_position_ms, Some(10_000));
+    let ready = stage.send(MediaStageIntent::ObserveBackendReady {
+        media_generation,
+        duration_ms: Some(10_000),
+    });
+    assert!(ready.step.effects.is_empty());
+    assert_eq!(ready.view.playback_state, PlaybackState::Paused);
+    assert_eq!(ready.view.duration_ms, Some(10_000));
+    assert_eq!(ready.view.position_ms, 0);
+    assert!(ready.view.position_is_explicit);
+    assert_eq!(ready.view.restore_pending_position_ms, None);
+}
+
+#[test]
 fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_until_explicit_seek()
 {
     let video_target = MediaOpenTarget {
@@ -9127,7 +9282,7 @@ fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_u
     assert_eq!(failed.view.position_ms, 83_000);
     assert_eq!(failed.view.restore_pending_position_ms, Some(83_000));
 
-    // Retry & open succeeds -> auto-dispatches SeekMedia(83_000)!
+    // Retry opens the library handle. Native reader selection still requires Opening.
     let retry = stage.send(MediaStageIntent::RetryCurrent);
     let gen_2 = retry.view.media_generation;
     let retry_tid = retry
@@ -9151,7 +9306,12 @@ fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_u
     );
     assert_eq!(opened.view.position_ms, 83_000);
     assert_eq!(opened.view.restore_pending_position_ms, Some(83_000));
-    let seek_tid = opened
+    assert!(opened.step.effects.is_empty());
+    let ready = stage.send(MediaStageIntent::ObserveBackendReady {
+        media_generation: gen_2,
+        duration_ms: Some(300_000),
+    });
+    let seek_tid = ready
         .step
         .effects
         .iter()
@@ -9162,7 +9322,7 @@ fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_u
             } if *target_ms == 83_000 => Some(*id),
             _ => None,
         })
-        .expect("MediaOpened with pending restore MUST dispatch SeekMedia(83_000)");
+        .expect("Native backend readiness must dispatch SeekMedia(83_000)");
 
     // Transient 0 reported while SeekMedia is still in flight MUST NOT overwrite 83_000 ms!
     let in_flight_zero = stage.send(MediaStageIntent::ObservePosition {

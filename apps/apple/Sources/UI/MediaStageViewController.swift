@@ -118,6 +118,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private(set) var explicitSeekEpoch: UInt64 = 0
     private var pendingExplicitSeekTargetMs: UInt64?
     private var pendingExplicitSeekGeneration: UInt64?
+    private var preSeekBackendGeneration: UInt64?
     private var lastSyncedInspectorTargetKey: String?
     private var previousMediaKind: MediaItemKind?
     private var lastWorkspaceStageSyncKey: String?
@@ -260,7 +261,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         switch route {
         case .video:
             let bridge = TroveVideoBridge(session: opened) { [weak self] error in
-                self?.reportRuntimeError(error)
+                self?.reportRuntimeError(error, mediaGeneration: gen)
             }
             let backend = MPVVideoBackend(bridge: bridge)
             let requests = try opened.attachBackend()
@@ -289,7 +290,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                     }
                 } catch {
                     if let self, !Task.isCancelled, self.expectedAttachGeneration == gen {
-                        self.reportRuntimeError(error)
+                        self.reportRuntimeError(error, mediaGeneration: gen)
                         if let closeReq = try? opened.command(command: .close),
                            let mapped = try? bridge.request(closeReq)
                         {
@@ -303,20 +304,31 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             mediaStateStream = stateUpdates
             mediaStateTask = Task { @MainActor [weak self] in
                 do {
+                    var reportedCapabilities = false
                     for try await state in stateUpdates {
                         guard let self, !Task.isCancelled, self.expectedAttachGeneration == gen else { break }
-                        self.handleMediaSessionState(state, mediaGeneration: gen)
+                        if !reportedCapabilities, let capabilities = state.capabilities {
+                            reportedCapabilities = true
+                            _ = await self.host.dispatchMediaStage(
+                                paneId: self.paneId,
+                                .observeBackendReady(
+                                    mediaGeneration: gen,
+                                    durationMs: capabilities.durationUs.map { $0 / 1_000 }
+                                )
+                            )
+                            guard !Task.isCancelled, self.expectedAttachGeneration == gen,
+                                  opened.snapshot().generation == state.generation else { continue }
+                        }
+                        await self.handleMediaSessionState(state, mediaGeneration: gen)
                     }
                 } catch {
                     if let self, !Task.isCancelled, self.expectedAttachGeneration == gen {
-                        self.reportRuntimeError(error)
+                        self.reportRuntimeError(error, mediaGeneration: gen)
                     }
                 }
             }
 
-            // P1-5: Rust `MediaOpened` is the single restore-seek owner (`SeekMedia`); do NOT dispatch a
-            // duplicate direct `opened.command(.seek)` from Swift during attach! Only keep playback paused
-            // while a restore target is pending or when autoPlay is disabled.
+            // Rust issues the restore seek once native capabilities arrive. Keep the initial load paused.
             let effectiveRestoreSeekMs = pendingInitialSeekMs ?? currentSnapshot?.restorePendingPositionMs
             if autoPlay, effectiveRestoreSeekMs == nil, !Task.isCancelled, !host.isAuthorizationRevoked {
                 _ = try? opened.command(command: .play)
@@ -825,7 +837,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             playPauseButton.setImage(UIImage(systemName: "pause.fill"), for: .normal)
             playPauseButton.accessibilityIdentifier = "trove.video-pause"
             errorOverlay.isHidden = true
-        case .paused, .seeking:
+        case .paused, .ended, .seeking:
             playPauseButton.setImage(UIImage(systemName: "play.fill"), for: .normal)
             playPauseButton.accessibilityIdentifier = "trove.video-play"
             errorOverlay.isHidden = true
@@ -921,10 +933,11 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         if let explicitGen = pendingExplicitSeekGeneration, explicitGen != snapshot.mediaGeneration {
             pendingExplicitSeekTargetMs = nil
             pendingExplicitSeekGeneration = nil
+            preSeekBackendGeneration = nil
         }
 
-        if snapshot.positionIsExplicit {
-            // Explicit user scrubber seek (including to `0`) cleanly disarms restore protection.
+        if snapshot.positionIsExplicit || snapshot.playbackState == .ended {
+            // A seek, a validated reset or EOF disarms restore protection.
             clearPendingInitialSeek()
             return
         }
@@ -985,7 +998,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
         let currentTab = resolvedTabId
         let isPlaying = (snapshot.playbackState == .playing)
-        let syncKey = "\(currentTab)|\(target.fileId)|\(target.rowId)|\(currentKind.rawValue)|\(snapshot.positionMs)|\(isPlaying)|\(snapshot.positionIsExplicit)"
+        let ended = snapshot.playbackState == .ended
+        let syncKey = "\(currentTab)|\(target.fileId)|\(target.rowId)|\(currentKind.rawValue)|\(snapshot.positionMs)|\(isPlaying)|\(ended)|\(snapshot.positionIsExplicit)"
         guard syncKey != lastWorkspaceStageSyncKey || transitionedToAudio else { return }
         lastWorkspaceStageSyncKey = syncKey
 
@@ -1207,22 +1221,25 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
     }
 
-    private func handleMediaSessionState(_ state: MediaState, mediaGeneration: UInt64) {
-        guard mediaGeneration == expectedAttachGeneration else { return }
-        let posMs = (state.observedPositionUs ?? 0) / 1_000
-        if isRestoringPersistedBinding {
-            return
-        }
-        let gen = currentSnapshot?.mediaGeneration ?? mediaGeneration
+    private func handleMediaSessionState(_ state: MediaState, mediaGeneration gen: UInt64) async {
+        guard gen == expectedAttachGeneration,
+              currentSnapshot?.mediaGeneration == gen,
+              !isRestoringPersistedBinding,
+              let observedUs = state.observedPositionUs
+        else { return }
+        let posMs = observedUs / 1_000
         if let explicitTarget = pendingExplicitSeekTargetMs,
            pendingExplicitSeekGeneration == nil || pendingExplicitSeekGeneration == gen
         {
+            // A position near the requested time can still belong to the previous seek.
+            if let previous = preSeekBackendGeneration, state.generation <= previous { return }
             guard Self.reachedExplicitSeekTarget(observedMs: posMs, targetMs: explicitTarget) else {
                 // P1-5: Discard stale pre-seek playback observation (e.g. 83_000 ms after explicit Seek(0))!
                 return
             }
             pendingExplicitSeekTargetMs = nil
             pendingExplicitSeekGeneration = nil
+            preSeekBackendGeneration = nil
         }
         let activeRestoreTargetMs = pendingInitialSeekMs ?? currentSnapshot?.restorePendingPositionMs
         if let seekMs = activeRestoreTargetMs, seekMs > 0, currentSnapshot?.positionIsExplicit != true {
@@ -1232,23 +1249,33 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             }
         }
         let durMs = state.capabilities?.durationUs.map { $0 / 1_000 }
+        if state.phase == .ended {
+            guard mediaSession?.snapshot().generation == state.generation,
+                  currentSnapshot?.playbackState != .ended
+            else { return }
+            _ = await host.dispatchMediaStage(
+                paneId: paneId,
+                .observeEnded(
+                    mediaGeneration: gen, backendGeneration: state.generation,
+                    positionMs: posMs, durationMs: durMs
+                )
+            )
+            return
+        }
+        guard currentSnapshot?.playbackState != .ended else { return }
         positionLabel.text = Self.formatTime(seconds: Double(posMs) / 1000.0)
         if let durMs {
             seekSlider.display(positionMs: posMs, durationMs: durMs)
         }
-        let observedFileId = currentSnapshot?.currentTarget?.fileId
-        let isPlaying = (state.phase == .playing)
-        let capturedSeekEpoch = explicitSeekEpoch
-        Task { @MainActor [weak self] in
-            await self?.processPlaybackObservation(
-                mediaGeneration: gen,
-                expectedFileId: observedFileId,
-                positionMs: posMs,
-                durationMs: durMs,
-                isPlaying: isPlaying,
-                capturedExplicitSeekEpoch: capturedSeekEpoch
-            )
-        }
+        // Consume the stream in order so an earlier tick cannot overtake EOF.
+        await processPlaybackObservation(
+            mediaGeneration: gen,
+            expectedFileId: currentSnapshot?.currentTarget?.fileId,
+            positionMs: posMs,
+            durationMs: durMs,
+            isPlaying: state.phase == .playing,
+            capturedExplicitSeekEpoch: explicitSeekEpoch
+        )
     }
 
     /// Re-verifies `mediaGeneration`, `currentTarget`, and `explicitSeekEpoch` both BEFORE and AFTER
@@ -1285,6 +1312,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             }
             pendingExplicitSeekTargetMs = nil
             pendingExplicitSeekGeneration = nil
+            preSeekBackendGeneration = nil
         }
 
         // B05 + S3A P1-5: While restore protection is armed, ignore transient 0 / pre-seek observations.
@@ -1384,6 +1412,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         explicitSeekEpoch &+= 1
         let myEpoch = explicitSeekEpoch
         let targetGen = currentSnapshot?.mediaGeneration
+        preSeekBackendGeneration = mediaSession?.snapshot().generation
         pendingExplicitSeekTargetMs = targetMs
         pendingExplicitSeekGeneration = targetGen
         clearPendingInitialSeek()
@@ -1414,9 +1443,21 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     private func reportRuntimeError(_ error: Error, mediaGeneration: UInt64? = nil) {
         let gen = mediaGeneration ?? currentSnapshot?.mediaGeneration ?? 1
+        let message: String
+        if let failure = error as? MediaError {
+            switch failure {
+            case .Stale, .Closed, .Cancelled: return
+            case .SourceChanged: message = "This file has changed. Open it again to load the current version."
+            case .InvalidInput: message = "The player couldn’t load this media position. Try opening the file again."
+            case .Unsupported: message = "This media format isn’t supported."
+            default: message = "The player couldn’t read this file. Try again."
+            }
+        } else {
+            message = error.localizedDescription
+        }
         let stageErr = MediaStageError(
             kind: .unavailable,
-            message: error.localizedDescription,
+            message: message,
             errorId: nil,
             canRetryInPlace: true
         )

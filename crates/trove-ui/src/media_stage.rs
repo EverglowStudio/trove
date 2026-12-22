@@ -656,6 +656,7 @@ pub enum PlaybackState {
     #[default]
     Paused,
     Playing,
+    Ended,
     Seeking {
         target_ms: u64,
     },
@@ -731,8 +732,7 @@ pub struct MediaStageSnapshot {
     /// Protects saved pause positions from being overwritten by transient `0` observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_pending_position_ms: Option<u64>,
-    /// True once the user has explicitly issued `MediaStageIntent::Seek` on the current target
-    /// (including an explicit user seek to `0`), allowing workspace persistence to honor `0`.
+    /// An explicit seek or validated reset makes zero authoritative for persistence.
     #[serde(default, skip_serializing_if = "is_false")]
     pub position_is_explicit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -857,6 +857,19 @@ pub enum MediaStageIntent {
     /// Playback position tick; strictly rejected if `media_generation != current`!
     ObservePosition {
         media_generation: u64,
+        position_ms: u64,
+        duration_ms: Option<u64>,
+    },
+    /// Native reader selection and backend open have completed.
+    ObserveBackendReady {
+        media_generation: u64,
+        duration_ms: Option<u64>,
+    },
+    /// A backend EOF, not a position tick. Seeking advances the backend generation
+    /// without replacing the stage's media generation.
+    ObserveEnded {
+        media_generation: u64,
+        backend_generation: u64,
         position_ms: u64,
         duration_ms: Option<u64>,
     },
@@ -1070,6 +1083,8 @@ pub struct MediaStageSession {
     active_native_audio: bool,
     pending_open: Option<PendingMediaOpen>,
     seek_slot: Option<TaskId>,
+    play_after_seek: bool,
+    last_ended_generation: Option<u64>,
     close_slot: Option<TaskId>,
     close_phase: MediaStageClosePhase,
     pending_close_report: MediaStageCloseReport,
@@ -1113,6 +1128,8 @@ impl MediaStageSession {
             active_native_audio: false,
             pending_open: None,
             seek_slot: None,
+            play_after_seek: false,
+            last_ended_generation: None,
             close_slot: None,
             close_phase: MediaStageClosePhase::Idle,
             pending_close_report: MediaStageCloseReport {
@@ -1227,6 +1244,67 @@ impl MediaStageSession {
         }
     }
 
+    fn reset_transport(&mut self, cx: &mut Context<MediaStageWork, MediaStageFact>) {
+        cx.cancel_slot(&mut self.seek_slot);
+        self.play_after_seek = false;
+        self.last_ended_generation = None;
+    }
+
+    fn set_playback(&self, playing: bool, cx: &mut Context<MediaStageWork, MediaStageFact>) {
+        cx.run(MediaStageWork::SetPlayback {
+            pane_id: self.pane_id.clone(),
+            media_generation: self.media_generation,
+            playing,
+        });
+    }
+
+    fn play(&mut self, cx: &mut Context<MediaStageWork, MediaStageFact>) {
+        self.playback_intent = PlaybackIntent::Playing;
+        if !self
+            .current_target
+            .as_ref()
+            .is_some_and(|t| t.media_kind.supports_audio())
+        {
+            return;
+        }
+        // Play alone leaves mpv at EOF. Wait for the seek command to advance
+        // the backend generation before unpausing it.
+        if self.playback_state == PlaybackState::Ended {
+            self.seek(0, cx);
+        }
+        if self.seek_slot.is_some() {
+            self.play_after_seek = true;
+        } else {
+            self.playback_state = PlaybackState::Playing;
+            self.set_playback(true, cx);
+        }
+    }
+
+    fn pause(&mut self, cx: &mut Context<MediaStageWork, MediaStageFact>) {
+        if self.playback_state != PlaybackState::Ended {
+            self.play_after_seek = false;
+            self.playback_intent = PlaybackIntent::Paused;
+            self.playback_state = PlaybackState::Paused;
+            self.set_playback(false, cx);
+        }
+    }
+
+    fn seek(&mut self, target_ms: u64, cx: &mut Context<MediaStageWork, MediaStageFact>) {
+        self.restore_pending_position_ms = None;
+        self.restore_seek_dispatched_generation = None;
+        self.position_is_explicit = true;
+        self.position_ms = target_ms;
+        self.playback_state = PlaybackState::Seeking { target_ms };
+        cx.run_latest(
+            &mut self.seek_slot,
+            MediaStageWork::SeekMedia {
+                pane_id: self.pane_id.clone(),
+                media_generation: self.media_generation,
+                target_ms,
+            },
+        );
+    }
+
     fn switch_to_target(
         &mut self,
         target: MediaOpenTarget,
@@ -1259,7 +1337,7 @@ impl MediaStageSession {
         restore_position_ms: Option<u64>,
         cx: &mut Context<MediaStageWork, MediaStageFact>,
     ) {
-        cx.cancel_slot(&mut self.seek_slot);
+        self.reset_transport(cx);
         self.invalidate_pending_boundary();
         self.media_generation = self.media_generation.saturating_add(1);
         self.boundary_notice = None;
@@ -2018,71 +2096,16 @@ impl Feature for MediaStageSession {
                 MediaStageIntent::NavigateNextWork => self.navigate_work(true, cx),
                 MediaStageIntent::NavigatePrevItem => self.navigate_item(false, cx),
                 MediaStageIntent::NavigateNextItem => self.navigate_item(true, cx),
-                MediaStageIntent::Play => {
-                    self.playback_intent = PlaybackIntent::Playing;
-                    if let Some(cur) = &self.current_target
-                        && cur.media_kind.supports_audio()
-                    {
-                        self.playback_state = PlaybackState::Playing;
-                        cx.run(MediaStageWork::SetPlayback {
-                            pane_id: self.pane_id.clone(),
-                            media_generation: self.media_generation,
-                            playing: true,
-                        });
-                    }
-                }
-                MediaStageIntent::Pause => {
-                    self.playback_intent = PlaybackIntent::Paused;
-                    self.playback_state = PlaybackState::Paused;
-                    cx.run(MediaStageWork::SetPlayback {
-                        pane_id: self.pane_id.clone(),
-                        media_generation: self.media_generation,
-                        playing: false,
-                    });
-                }
-                MediaStageIntent::TogglePlayPause => {
-                    if self.playback_intent == PlaybackIntent::Playing {
-                        self.playback_intent = PlaybackIntent::Paused;
-                        self.playback_state = PlaybackState::Paused;
-                        cx.run(MediaStageWork::SetPlayback {
-                            pane_id: self.pane_id.clone(),
-                            media_generation: self.media_generation,
-                            playing: false,
-                        });
-                    } else {
-                        self.playback_intent = PlaybackIntent::Playing;
-                        if let Some(cur) = &self.current_target
-                            && cur.media_kind.supports_audio()
-                        {
-                            self.playback_state = PlaybackState::Playing;
-                            cx.run(MediaStageWork::SetPlayback {
-                                pane_id: self.pane_id.clone(),
-                                media_generation: self.media_generation,
-                                playing: true,
-                            });
-                        }
-                    }
-                }
+                MediaStageIntent::Play => self.play(cx),
+                MediaStageIntent::Pause => self.pause(cx),
+                MediaStageIntent::TogglePlayPause => match self.playback_intent {
+                    PlaybackIntent::Playing => self.pause(cx),
+                    PlaybackIntent::Paused => self.play(cx),
+                },
                 MediaStageIntent::Seek { target_ms } => {
-                    if self.current_target.is_none() {
-                        return;
+                    if self.current_target.is_some() {
+                        self.seek(*target_ms, cx);
                     }
-                    // Explicit user seek (including to `0`) settles any pending restore guard!
-                    self.restore_pending_position_ms = None;
-                    self.restore_seek_dispatched_generation = None;
-                    self.position_is_explicit = true;
-                    self.position_ms = *target_ms;
-                    self.playback_state = PlaybackState::Seeking {
-                        target_ms: *target_ms,
-                    };
-                    cx.run_latest(
-                        &mut self.seek_slot,
-                        MediaStageWork::SeekMedia {
-                            pane_id: self.pane_id.clone(),
-                            media_generation: self.media_generation,
-                            target_ms: *target_ms,
-                        },
-                    );
                 }
                 MediaStageIntent::SetVolume { volume } => {
                     if volume.is_finite() {
@@ -2106,6 +2129,8 @@ impl Feature for MediaStageSession {
                     let Some(target) = self.current_target.clone() else {
                         return;
                     };
+                    self.reset_transport(cx);
+                    self.duration_ms = None;
                     self.media_generation = self.media_generation.saturating_add(1);
                     self.restore_seek_dispatched_generation = None;
                     let auto_play = self.playback_intent == PlaybackIntent::Playing
@@ -2116,6 +2141,78 @@ impl Feature for MediaStageSession {
                         PlaybackState::Paused
                     };
                     self.schedule_open_with_native_retirement(target, auto_play, cx);
+                }
+                MediaStageIntent::ObserveBackendReady {
+                    media_generation,
+                    duration_ms,
+                } => {
+                    if *media_generation != self.media_generation
+                        || matches!(self.playback_state, PlaybackState::Error { .. })
+                    {
+                        return;
+                    }
+                    self.duration_ms = duration_ms.or(self.duration_ms);
+                    if let Some(restore_ms) = self.restore_pending_position_ms
+                        && self.restore_seek_dispatched_generation != Some(*media_generation)
+                    {
+                        // A saved endpoint has no remaining timeline to resume.
+                        // Keep the freshly opened first frame without seeking to EOF.
+                        if self
+                            .duration_ms
+                            .is_some_and(|duration| restore_ms >= duration)
+                        {
+                            self.restore_pending_position_ms = None;
+                            self.position_ms = 0;
+                            self.position_is_explicit = true;
+                            return;
+                        }
+                        self.restore_seek_dispatched_generation = Some(*media_generation);
+                        cx.run_latest(
+                            &mut self.seek_slot,
+                            MediaStageWork::SeekMedia {
+                                pane_id: self.pane_id.clone(),
+                                media_generation: *media_generation,
+                                target_ms: restore_ms,
+                            },
+                        );
+                    }
+                }
+                MediaStageIntent::ObserveEnded {
+                    media_generation,
+                    backend_generation,
+                    position_ms,
+                    duration_ms,
+                } => {
+                    if *media_generation != self.media_generation {
+                        cx.fact(MediaStageFact::StaleObservationRejected {
+                            pane_id: self.pane_id.clone(),
+                            observed_generation: *media_generation,
+                            current_generation: self.media_generation,
+                        });
+                        return;
+                    }
+                    if !self
+                        .current_target
+                        .as_ref()
+                        .is_some_and(|t| t.media_kind.supports_audio())
+                        || matches!(self.playback_state, PlaybackState::Error { .. })
+                        || self
+                            .last_ended_generation
+                            .is_some_and(|last| *backend_generation <= last)
+                    {
+                        return;
+                    }
+                    self.last_ended_generation = Some(*backend_generation);
+                    self.position_ms = *position_ms;
+                    self.duration_ms = duration_ms.or(self.duration_ms);
+                    self.restore_pending_position_ms = None;
+                    self.restore_seek_dispatched_generation = None;
+                    self.play_after_seek = false;
+                    self.playback_state = PlaybackState::Ended;
+                    if self.playback_intent == PlaybackIntent::Playing {
+                        self.playback_intent = PlaybackIntent::Paused;
+                        self.set_playback(false, cx);
+                    }
                 }
                 MediaStageIntent::ObserveFrame {
                     media_generation,
@@ -2130,6 +2227,9 @@ impl Feature for MediaStageSession {
                         return;
                     }
                     self.last_rendered_frame_generation = Some(*media_generation);
+                    if self.playback_state == PlaybackState::Ended {
+                        return;
+                    }
                     if let Some(restore_ms) = self.restore_pending_position_ms
                         && restore_ms > 0
                     {
@@ -2157,6 +2257,9 @@ impl Feature for MediaStageSession {
                             observed_generation: *media_generation,
                             current_generation: self.media_generation,
                         });
+                        return;
+                    }
+                    if self.playback_state == PlaybackState::Ended {
                         return;
                     }
                     if let Some(restore_ms) = self.restore_pending_position_ms
@@ -2219,8 +2322,21 @@ impl Feature for MediaStageSession {
                 if self.open_slot == Some(*id) {
                     self.open_slot = None;
                 }
-                if self.seek_slot == Some(*id) {
+                if matches!(
+                    reply,
+                    MediaStageReply::SeekCompleted { .. } | MediaStageReply::SeekFailed { .. }
+                ) {
+                    if self.seek_slot != Some(*id) {
+                        return;
+                    }
                     self.seek_slot = None;
+                    if matches!(
+                        self.playback_state,
+                        PlaybackState::Ended | PlaybackState::Error { .. }
+                    ) {
+                        self.play_after_seek = false;
+                        return;
+                    }
                 }
                 match reply {
                     MediaStageReply::MediaOpened {
@@ -2235,22 +2351,9 @@ impl Feature for MediaStageSession {
                             });
                             return;
                         }
-                        self.duration_ms = *duration_ms;
-                        if let Some(restore_ms) = self.restore_pending_position_ms
-                            && restore_ms > 0
-                            && self.restore_seek_dispatched_generation != Some(*media_generation)
-                        {
-                            self.restore_seek_dispatched_generation = Some(*media_generation);
-                            self.position_ms = restore_ms;
-                            cx.run_latest(
-                                &mut self.seek_slot,
-                                MediaStageWork::SeekMedia {
-                                    pane_id: self.pane_id.clone(),
-                                    media_generation: *media_generation,
-                                    target_ms: restore_ms,
-                                },
-                            );
-                        }
+                        // Opening the library handle precedes native reader selection.
+                        // A seek here would leave Opening before select_reader can run.
+                        self.duration_ms = self.duration_ms.or(*duration_ms);
                     }
                     MediaStageReply::MediaOpenFailed {
                         media_generation,
@@ -2298,6 +2401,9 @@ impl Feature for MediaStageSession {
                             self.position_ms = *position_ms;
                             self.restore_seek_dispatched_generation = None;
                         }
+                        if std::mem::take(&mut self.play_after_seek) {
+                            self.set_playback(true, cx);
+                        }
                         self.playback_state = match self.playback_intent {
                             PlaybackIntent::Playing => PlaybackState::Playing,
                             PlaybackIntent::Paused => PlaybackState::Paused,
@@ -2307,6 +2413,7 @@ impl Feature for MediaStageSession {
                         media_generation,
                         error,
                     } => {
+                        self.play_after_seek = false;
                         if *media_generation != self.media_generation {
                             cx.fact(MediaStageFact::StaleObservationRejected {
                                 pane_id: self.pane_id.clone(),

@@ -181,15 +181,21 @@ impl MediaStageSnapshot {
         activate_audio: bool,
     ) -> Option<WorkspaceIntent> {
         let target = self.current_target.as_ref()?;
+        // Hold the final frame in the live stage, but reopen completed media at the start.
+        let ended = self.playback_state == PlaybackState::Ended;
         Some(WorkspaceIntent::UpdateMediaStageState {
             tab_id: tab_id.into(),
             pane_id: self.pane_id.clone(),
             binding: Some(MediaPaneBinding::from(target)),
             media_kind: target.media_kind,
-            position_ms: self.restore_pending_position_ms.unwrap_or(self.position_ms),
+            position_ms: if ended {
+                0
+            } else {
+                self.restore_pending_position_ms.unwrap_or(self.position_ms)
+            },
             is_playing: matches!(self.playback_state, PlaybackState::Playing),
             activate_audio,
-            position_is_explicit: self.position_is_explicit,
+            position_is_explicit: ended || self.position_is_explicit,
             restore_pending: self.restore_pending_position_ms.is_some(),
         })
     }
