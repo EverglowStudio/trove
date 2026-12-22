@@ -2780,10 +2780,13 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
         activeSortField: String? = nil,
         activeSortDirection: OrderDirection? = nil
     ) {
+        let widths = ListColumnWidthFitter.fittedWidths(for: columns, availableWidth: availableWidth)
+        guard self.columns != columns || renderedColumnWidths != widths
+            || self.activeSortField != activeSortField || self.activeSortDirection != activeSortDirection
+        else { return }
         self.columns = columns
         self.activeSortField = activeSortField
         self.activeSortDirection = activeSortDirection
-        let widths = ListColumnWidthFitter.fittedWidths(for: columns, availableWidth: availableWidth)
         self.renderedColumnWidths = widths
 
         stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -3073,6 +3076,45 @@ private final class CompactListRowCell: UICollectionViewCell {
     static let reuseId = "CompactListRowCell"
 
     private let stackView = UIStackView()
+    private struct Geometry: Equatable {
+        let compact: Bool
+        let widths: [Double]
+        let actions: Int
+    }
+    private var geometry: Geometry?
+    private var labels: [UILabel] = []
+
+    private func prepareLabels(_ next: Geometry) {
+        guard geometry != next else { return }
+        geometry = next
+        stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        labels = (0..<(next.compact ? 2 : next.widths.count)).map { _ in UILabel() }
+        if next.compact {
+            let inner = UIStackView(arrangedSubviews: (labels as [UIView]) + reusableButtons)
+            inner.axis = .horizontal
+            inner.alignment = .center
+            inner.spacing = 6
+            inner.layoutMargins = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+            inner.isLayoutMarginsRelativeArrangement = true
+            inner.widthAnchor.constraint(equalToConstant: next.widths[0]).isActive = true
+            stackView.addArrangedSubview(inner)
+            return
+        }
+        for (label, width) in zip(labels, next.widths) {
+            label.widthAnchor.constraint(equalToConstant: width).isActive = true
+            stackView.addArrangedSubview(label)
+        }
+        if !reusableButtons.isEmpty {
+            let strip = UIStackView(arrangedSubviews: reusableButtons)
+            strip.axis = .horizontal
+            strip.alignment = .center
+            strip.spacing = 4
+            strip.layoutMargins = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 8)
+            strip.isLayoutMarginsRelativeArrangement = true
+            stackView.addArrangedSubview(strip)
+        }
+    }
+
     private let separator = UIView()
 
     override init(frame: CGRect) {
@@ -3117,7 +3159,6 @@ private final class CompactListRowCell: UICollectionViewCell {
         onTriggerRowAction: ((ViewRow, AvailableAction, String?) -> Void)? = nil
     ) {
         applySelection(selected)
-        stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
         accessibilityIdentifier = "trove.view.list.row.\(row.rowId)"
 
         let rowActions = Self.interactiveRowActions(for: row)
@@ -3131,7 +3172,9 @@ private final class CompactListRowCell: UICollectionViewCell {
         if columnsLayout.isCompact || columnsLayout.visibleColumns.isEmpty {
             // Narrow single-row compact auto-collapse: strictly honor `columnsLayout.visibleColumns` so
             // custom views that hide `work.source` NEVER leak `row.subtitle` / source text (A05)!
-            let title = UILabel()
+            let width = max(200, availableWidth > 1 ? availableWidth : Double(bounds.width))
+            prepareLabels(Geometry(compact: true, widths: [width], actions: actionButtons.count))
+            let title = labels[0]
             title.text = row.title
             title.font = .systemFont(ofSize: 13, weight: .medium)
             title.textColor = .label
@@ -3139,7 +3182,7 @@ private final class CompactListRowCell: UICollectionViewCell {
             title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             title.translatesAutoresizingMaskIntoConstraints = false
 
-            let summary = UILabel()
+            let summary = labels[1]
             let batchBadgeText = row.highlightedMemberIds.isEmpty ? nil : "+\(row.highlightedMemberIds.count) new"
             let visibleFieldKeys = Set(columnsLayout.visibleColumns.map(\.fieldKey))
             let allowsSource = visibleFieldKeys.contains("work.source") || visibleFieldKeys.contains("work.sourceProvider")
@@ -3188,17 +3231,6 @@ private final class CompactListRowCell: UICollectionViewCell {
                 summary.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).summary"
             }
 
-            var arranged: [UIView] = [title, summary]
-            arranged.append(contentsOf: actionButtons)
-            let inner = UIStackView(arrangedSubviews: arranged)
-            inner.axis = .horizontal
-            inner.alignment = .center
-            inner.spacing = 6
-            inner.layoutMargins = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
-            inner.isLayoutMarginsRelativeArrangement = true
-            let rowWidth = max(200, availableWidth > 1 ? CGFloat(availableWidth) : bounds.width)
-            inner.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
-            stackView.addArrangedSubview(inner)
             return
         }
 
@@ -3209,9 +3241,9 @@ private final class CompactListRowCell: UICollectionViewCell {
             for: columnsLayout.visibleColumns,
             availableWidth: columnBudget
         )
-        for (col, colWidth) in zip(columnsLayout.visibleColumns, widths) {
+        prepareLabels(Geometry(compact: false, widths: widths, actions: actionButtons.count))
+        for (col, label) in zip(columnsLayout.visibleColumns, labels) {
             let isTitle = ListColumnWidthFitter.isTitleFieldKey(col.fieldKey)
-            let label = UILabel()
             label.font = isTitle ? .systemFont(ofSize: 13, weight: .medium) : .systemFont(ofSize: 12)
             label.textColor = isTitle ? .label : .secondaryLabel
             label.lineBreakMode = .byTruncatingTail
@@ -3235,18 +3267,6 @@ private final class CompactListRowCell: UICollectionViewCell {
                 label.text = "  —"
                 label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
             }
-            label.widthAnchor.constraint(equalToConstant: CGFloat(colWidth)).isActive = true
-            stackView.addArrangedSubview(label)
-        }
-
-        if !actionButtons.isEmpty {
-            let actionStrip = UIStackView(arrangedSubviews: actionButtons)
-            actionStrip.axis = .horizontal
-            actionStrip.alignment = .center
-            actionStrip.spacing = 4
-            actionStrip.layoutMargins = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 8)
-            actionStrip.isLayoutMarginsRelativeArrangement = true
-            stackView.addArrangedSubview(actionStrip)
         }
     }
 
