@@ -19,6 +19,8 @@
 //!
 //! All databases, sockets, and TLS keys live strictly inside `tempfile::TempDir`.
 #![cfg(unix)]
+// The generated management router exceeds rustc's default query depth in release builds.
+#![recursion_limit = "256"]
 
 use futures::StreamExt;
 use serde_json::{Value, json};
