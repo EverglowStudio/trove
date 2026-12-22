@@ -355,17 +355,31 @@ final class LibraryImageContracts: XCTestCase {
         image.requestDetail()
         try await eventually(.detailVisible) { image.detail?.prepared == true && image.detail?.image.pipeline.imageView.isHidden == false }
         let old = try XCTUnwrap(image.detail)
+        let reader = try XCTUnwrap(window?.rootViewController?.view.subviews
+            .compactMap { $0 as? LibraryImageReaderView }.first)
+        func flushReadout(file: StaticString = #filePath, line: UInt = #line) {
+            let before = image.selection.snapshot()
+            reader.refresh()
+            reader.layoutIfNeeded()
+            reader.stageView.layoutIfNeeded()
+            let after = image.selection.snapshot()
+            XCTAssertTrue(after.viewEpoch == before.viewEpoch, "Output labels changed the input epoch", file: file, line: line)
+            XCTAssertEqual(after.viewport, before.viewport, "Output labels resized the stage", file: file, line: line)
+        }
+        flushReadout()
         let before = image.selection.snapshot()
         image.zoom(2)
         let zoomed = image.selection.snapshot()
         XCTAssertGreaterThan(zoomed.viewEpoch, before.viewEpoch)
         XCTAssertTrue(old.image.pipeline.imageView.isHidden)
+        flushReadout()
         image.requestDetail()
         try await eventually(.currentDetailVisible) {
             image.detail?.info.detailEpoch == zoomed.viewEpoch
                 && image.detail?.prepared == true && image.detail?.image.pipeline.imageView.isHidden == false
                 && !image.selection.snapshot().sourceValidationPending
         }
+        flushReadout()
         do {
             _ = try old.output.ensureCurrent(viewEpoch: zoomed.viewEpoch)
             XCTFail("The old Detail must not become current after decode")

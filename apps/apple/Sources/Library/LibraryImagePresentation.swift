@@ -547,9 +547,24 @@ final class LibraryImageReaderView: UIView {
         errorLabel.textColor = .systemRed
         errorLabel.numberOfLines = 0
 
-        for view in [phaseLabel, dimensionsLabel, zoomSlider, buttons, previewSizeLabel, detailSizeLabel, limitedLabel, errorLabel] {
+        for view in [phaseLabel, dimensionsLabel, zoomSlider, buttons, previewSizeLabel] {
             stack.addArrangedSubview(view)
         }
+        // A tile changes these readouts. Collapsing their stack rows would
+        // resize the stage and invalidate the very tile that just arrived.
+        for label in [detailSizeLabel, limitedLabel] {
+            let row = UIView()
+            stack.addArrangedSubview(row)
+            row.addSubview(label)
+            label.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                row.heightAnchor.constraint(equalTo: phaseLabel.heightAnchor),
+                label.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+                label.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            ])
+        }
+        stack.addArrangedSubview(errorLabel)
     }
 
     func refresh() {
