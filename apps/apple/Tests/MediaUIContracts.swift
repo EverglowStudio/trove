@@ -81,12 +81,22 @@ final class MediaUIContracts: XCTestCase {
         for (index, pixel) in actual.enumerated() {
             for (channel, value) in pixel.enumerated() { XCTAssertLessThanOrEqual(abs(value - expected[index][channel]), 18) }
         }
+        // Exercise consecutive viewport changes while the previous renderer is retiring.
+        for _ in 0..<8 {
+            let generation = image.state.generation
+            image.zoom(2)
+            try await eventually { image.state.submitted?.generation == image.state.generation && image.state.generation > generation }
+            XCTAssertEqual(image.state.viewport?.zoom, 2)
+            image.zoom(1, centerX: 0.5, centerY: 0.5)
+            try await eventually { image.state.viewport?.zoom == 1 && image.state.phase == .submitted }
+        }
+        // Layout can change in the same UI turn as a gesture, before observation catches up.
+        let frame = try XCTUnwrap(image.state.viewport)
         let generation = image.state.generation
         image.zoom(2)
-        try await eventually { image.state.submitted?.generation == image.state.generation && image.state.generation > generation }
+        image.resize(CGSize(width: CGFloat(frame.width) / 2, height: CGFloat(frame.height)), scale: 1)
+        try await eventually { image.state.generation > generation && image.state.phase == .submitted }
         XCTAssertEqual(image.state.viewport?.zoom, 2)
-        image.zoom(1, centerX: 0.5, centerY: 0.5)
-        try await eventually { image.state.viewport?.zoom == 1 && image.state.phase == .submitted }
         try await closeImage()
     }
 
@@ -272,11 +282,11 @@ final class MediaUIContracts: XCTestCase {
         }
     }
 
-    private func eventually(_ predicate: @MainActor () -> Bool) async throws {
+    private func eventually(file: StaticString = #filePath, line: UInt = #line, _ predicate: @MainActor () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(15)
         while !predicate() {
             guard ContinuousClock.now < deadline else {
-                XCTFail("Timed out waiting for real media source, decoder or drain")
+                XCTFail("Timed out waiting for real media source, decoder or drain", file: file, line: line)
                 throw NSError(domain: "MediaUIContracts", code: 1)
             }
             try await Task.sleep(for: .milliseconds(10))

@@ -78,10 +78,13 @@ final class AppleImagePipeline {
     }
 
     func setView(_ view: ImageViewport) async throws {
-        // Invalidates before waiting for any previous ImageIO operation to finish.
+        try await requestView(view).value
+    }
+
+    /// Commit on the UI turn so a following gesture or layout uses the new viewport.
+    func requestView(_ view: ImageViewport) throws -> Task<Void, Error> {
         _ = try image.setView(view: view)
-        try await load()
-        try await render()
+        return render()
     }
 
     func setAnimating(_ animating: Bool) throws { try image.setAnimating(animating: animating) }
@@ -89,18 +92,22 @@ final class AppleImagePipeline {
     /// Feed the existing host CADisplayLink. A tick is not evidence of painting.
     func tick(timestamp: CFTimeInterval) async throws {
         if isClosed || rendering != nil { return }
-        if try image.advance(nowUs: UInt64(max(0, timestamp) * 1_000_000)) { try await render() }
+        if try image.advance(nowUs: UInt64(max(0, timestamp) * 1_000_000)) { try await render().value }
     }
 
-    private func render() async throws {
-        if let rendering { return try await rendering.value }
+    private func render() -> Task<Void, Error> {
+        if let rendering { return rendering }
         let task = Task { try await self.renderLatest() }
         rendering = task
-        defer { rendering = nil }
-        try await task.value
+        return task
     }
 
     private func renderLatest() async throws {
+        // Clear the slot in the same MainActor turn as the final nextFrame check.
+        // A waiter may resume after a new viewport has already requested a frame.
+        defer { rendering = nil }
+        guard !isClosed else { return }
+        try await load()
         while !isClosed {
             var work = try image.nextFrame()
             guard let request = try work?.request() else { return }
