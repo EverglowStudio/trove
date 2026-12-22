@@ -564,9 +564,9 @@ final class WorkspaceRootViewController: UIViewController {
         executedKeyActions.append("rate_\(stars)")
         if let viewPane = focusedViewPane() {
             let paneId = viewPane.paneId
-            guard let inspector = host.keyboardRatingInspector(paneId: paneId) else { return }
+            guard !viewPane.isSelectingRow, let inspector = host.keyboardRatingInspector(paneId: paneId) else { return }
             Task { @MainActor in
-                guard focusedViewPane() === viewPane else { return }
+                guard focusedViewPane() === viewPane, !viewPane.isSelectingRow else { return }
                 await host.requestInspectorRating(
                     paneId: paneId, stars: stars == 0 ? nil : stars, keyboardTarget: inspector
                 )

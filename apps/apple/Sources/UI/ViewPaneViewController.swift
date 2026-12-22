@@ -448,6 +448,8 @@ final class ViewPaneViewController: UIViewController {
     private var listColumnWidths: [Double] = []
     private var listTapStart: (rowId: String, count: Int)?
     private var lastListClickRowId: String?
+    private var pendingRowSelections = 0
+    var isSelectingRow: Bool { pendingRowSelections > 0 }
     private var stickyHeaderHeightConstraint: NSLayoutConstraint!
     private var listCollectionView: UICollectionView!
 
@@ -608,6 +610,8 @@ final class ViewPaneViewController: UIViewController {
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.sessionOpenTask?.value
+            // Initial layout reports queued during opening must not overwrite a later resize.
+            if case let .setAvailableWidth(width) = intent, width != self.lastReportedWidth { return }
             _ = await self.host.dispatchView(sessionId: self.sessionId, intent)
         }
     }
@@ -2537,7 +2541,9 @@ final class ViewPaneViewController: UIViewController {
         )
         inspectorController.highlightedMemberIds = Set(row.highlightedMemberIds)
         let currentTab = resolvedTabId
+        pendingRowSelections += 1
         Task { @MainActor in
+            defer { pendingRowSelections -= 1 }
             _ = await host.dispatchView(sessionId: sessionId, .select(rowId: row.rowId))
             _ = await host.dispatchWorkspace(.singleClickRow(tabId: currentTab, paneId: paneId, selection: selection))
             _ = await host.dispatchInspector(paneId: paneId, .select(target: target))
@@ -3303,7 +3309,7 @@ private final class CompactListRowCell: UICollectionViewCell {
             strip.axis = .horizontal
             strip.alignment = .center
             strip.spacing = 4
-            strip.layoutMargins = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 8)
+            strip.layoutMargins = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
             strip.isLayoutMarginsRelativeArrangement = true
             stackView.addArrangedSubview(strip)
         }

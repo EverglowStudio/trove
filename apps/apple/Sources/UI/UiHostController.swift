@@ -1565,6 +1565,8 @@ final class UiHostController {
     }
 
     private func applyThumbnailEnvelope(_ envelope: UiSnapshotEnvelope) {
+        // In-flight dispatch replies can outlive their cancelled stream and its watermark.
+        guard !isAuthorizationRevoked else { return }
         guard thumbnailWatermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
             return
         }
@@ -2328,6 +2330,8 @@ final class UiHostController {
     }
 
     private func applyViewEnvelope(sessionId: String, envelope: UiSnapshotEnvelope) {
+        // In-flight dispatch replies can outlive their cancelled stream and its watermark.
+        guard !isAuthorizationRevoked else { return }
         var watermark = viewWatermarks[sessionId] ?? EnvelopeWatermark()
         guard watermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
             return
@@ -2399,6 +2403,8 @@ final class UiHostController {
     }
 
     private func applyInspectorEnvelope(paneId: String, envelope: UiSnapshotEnvelope) {
+        // In-flight dispatch replies can outlive their cancelled stream and its watermark.
+        guard !isAuthorizationRevoked else { return }
         var watermark = inspectorWatermarks[paneId] ?? EnvelopeWatermark()
         guard watermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
             return
@@ -2414,6 +2420,8 @@ final class UiHostController {
     }
 
     private func applyMediaStageEnvelope(paneId: String, envelope: UiSnapshotEnvelope) {
+        // In-flight dispatch replies can outlive their cancelled stream and its watermark.
+        guard !isAuthorizationRevoked else { return }
         var watermark = mediaStageWatermarks[paneId] ?? EnvelopeWatermark()
         guard watermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
             return

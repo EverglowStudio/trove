@@ -7237,7 +7237,15 @@ extension WorkspaceUIKitContracts {
         resize(739) // A one-point divider movement is below the Rust width report threshold.
         try checkAlignment(rows: initial.rows, reserved: 136)
         resize(680)
-        try await eventually { pane.currentSnapshot?.listColumns.availableWidth == 420 }
+        XCTAssertEqual(list.bounds.width, 420)
+        do {
+            try await eventually { pane.currentSnapshot?.listColumns.availableWidth == 420 }
+        } catch {
+            print("List resize pane=\(pane.view.bounds.width) list=\(list.bounds.width) "
+                + "reported=\(pane.currentSnapshot?.listColumns.availableWidth ?? -1) "
+                + "intents=\(driver.receivedIntents.suffix(8))")
+            throw error
+        }
         try checkAlignment(rows: initial.rows, reserved: 136)
         XCTAssertTrue(first === list.cellForItem(at: IndexPath(item: 0, section: 0)))
         resize(679) // A one-point movement across the compact breakpoint must reach Rust.
@@ -7328,6 +7336,8 @@ extension WorkspaceUIKitContracts {
         try click("trove.row.action.row-hit-4.work.rate", count: 1, accepted: false)
         try click("trove.row.action.row-hit-4.work.clearRating", count: 2, accepted: false)
         try click("trove.view.list.row.row-hit-4.col.work.title", count: 1)
+        XCTAssertTrue(pane.isSelectingRow)
+        root.handleKeyRate5() // Before the selection has even reached the driver.
         try await eventually { inspector.selectedTargets.withLock { $0.last?.rowId == "row-hit-4" } }
         XCTAssertEqual(pane.currentSnapshot?.selection, "row-hit-4")
         XCTAssertNil(host.keyboardRatingInspector(paneId: id))
