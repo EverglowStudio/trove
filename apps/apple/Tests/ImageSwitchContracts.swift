@@ -67,6 +67,8 @@ final class ImageSwitchContracts: XCTestCase {
             return tree.mediaStageController(for: media.paneId)
         }
 
+        // Use a fixed sequence, including every miss. Do not wait for prefetch readiness.
+        let switchCount = 300
         var generations = Set<UInt64>()
         var originals = Set<String>()
         var switches = [Double]()
@@ -81,14 +83,14 @@ final class ImageSwitchContracts: XCTestCase {
         }
         defer {
             let unknown = switches.count - hits.count - misses.count
-            let accepted = prefetch && switches.count == 100 && unknown == 0
+            let accepted = prefetch && switches.count == switchCount && unknown == 0
                 && Self.acceptsHitSample(count: hits.count, p95: p95(hits))
-            print("E03 images switches=\(switches.count) missing=\(100 - switches.count) "
+            print("E03 images switches=\(switches.count) missing=\(switchCount - switches.count) "
                 + "demandP95Ms=\(metric(prefetch ? [] : switches)) prefetchHits=\(hits.count) "
                 + "prefetchMisses=\(misses.count) unclassified=\(unknown) missP95Ms=\(metric(misses)) "
                 + "hitP95Ms=\(metric(hits)) thresholdMs=150 accepted=\(accepted)")
         }
-        for ordinal in 0...100 {
+        for ordinal in 0...switchCount {
             let start = CACurrentMediaTime()
             if let stage {
                 stage.performNavigateNextItem()
@@ -133,12 +135,12 @@ final class ImageSwitchContracts: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(switches.count, 100)
-        XCTAssertEqual(originals.count, 101)
+        XCTAssertEqual(switches.count, switchCount)
+        XCTAssertEqual(originals.count, switchCount + 1)
         if prefetch {
-            XCTAssertEqual(hits.count + misses.count, 100)
+            XCTAssertEqual(hits.count + misses.count, switchCount)
             XCTAssertTrue(Self.acceptsHitSample(count: hits.count, p95: p95(hits)),
-                          "Need at least 100 verified hits within the P95 limit, got (hits.count) hits")
+                          "Need at least 100 verified hits within the P95 limit, got \(hits.count) hits")
         }
     }
 
@@ -182,7 +184,7 @@ final class ImageSwitchContracts: XCTestCase {
         context.interpolationQuality = .none
         context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         guard let pixel = context.data?.assumingMemoryBound(to: UInt8.self) else { return false }
-        let expected = [ordinal * 2, 240 - ordinal * 2, ordinal.isMultiple(of: 2) ? 32 : 224]
+        let expected = [ordinal % 10 * 24, ordinal / 10 % 10 * 24, ordinal / 100 * 64 + 32]
         return expected.indices.allSatisfy { abs(Int(pixel[$0]) - expected[$0]) <= 3 }
     }
 
