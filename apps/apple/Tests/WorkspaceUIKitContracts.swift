@@ -6460,6 +6460,103 @@ final class WorkspaceUIKitContracts: XCTestCase {
         pane.scrollViewDidScroll(list)
     }
 
+    func testListRetainsVisibleMenuAndOffsetAcrossVersionAndWindowChanges() async throws {
+        let day = "2026-12-18"
+        let section = SectionSnapshot(sectionId: day, level: 0, label: day, path: [day],
+                                      continuedFromPrevious: false, totalItems: 96)
+        let rate = AvailableAction(key: "work.rate", scope: .row, enabled: true, disabledReason: nil, input: "stars")
+        func rows(start: Int, version: UInt32) -> [ViewRow] {
+            let stamp = [ItemPeerVersion(peerId: "18446744073709551615", counter: version)]
+            return (start..<(start + 64)).map { index in
+                ViewRow(rowId: "r\(index)", workId: "w\(index)", groupPath: [day], title: "Row \(index)",
+                        availableActions: [rate], workVersion: stamp)
+            }
+        }
+        let initial = ViewSnapshot(sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent",
+                                   sections: [section], rows: rows(start: 0, version: 1), totalRows: 96)
+        let driver = ContractViewDriver(initial: initial)
+        let pane = try await mountPagedList(driver)
+        let app = try XCTUnwrap(pane.host.appDriver as? ContractAppDriver)
+        let list = pane.compactListCollectionView
+        let path = IndexPath(item: 32, section: 0)
+        try scrollList(pane, to: path, offset: 11)
+        let cell = try XCTUnwrap(list.cellForItem(at: path))
+        let button = try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.r32.work.rate", in: cell) as? UIButton)
+        let menu = try XCTUnwrap(button.menu)
+        let choice = try XCTUnwrap(menu.children.first as? UIAction)
+
+        // Refresh the same window, evict an uneven prefix, then prepend it again.
+        let windows: [(Int, UInt32)] = [(0, 2), (17, 3), (0, 4)]
+        for (start, version) in windows {
+            let next = rows(start: start, version: version)
+            try driver.pushCustomSnapshot { old in
+                ViewSnapshot(sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                             generation: old.generation, sections: old.sections, rows: next,
+                             selection: "r32", totalRows: 96, listColumns: old.listColumns)
+            }
+            try await eventually { pane.currentSnapshot?.rows.first?.workVersion?.first?.counter == version }
+            list.layoutIfNeeded()
+            let position = IndexPath(item: 32 - start, section: 0)
+            XCTAssertEqual(pane.renderedSections.first?.rows, next)
+            XCTAssertTrue(list.cellForItem(at: position) === cell)
+            XCTAssertTrue(findView(withAccessibilityId: "trove.row.action.r32.work.rate", in: cell) === button)
+            XCTAssertTrue(button.menu === menu)
+            XCTAssertEqual(cell.accessibilityIdentifier, "trove.view.list.row.r32")
+            XCTAssertEqual(list.contentOffset.y - cell.frame.minY, 11, accuracy: 0.5)
+        }
+        XCTAssertEqual(pane.staleCollectionRequestCount, 0)
+        app.actionCenter.setWorkState(workId: "w32", rating100: nil, versionCounter: 4)
+        button.sendAction(choice)
+        try await eventually { app.actionCenter.currentRating(for: "w32") == 100 }
+        XCTAssertEqual(app.actionCenter.rowActionDispatches.map { $0.rowId }, ["r32"])
+    }
+
+    func testListRebindsChangedContentAndPermissionsEvenWithSameRowID() async throws {
+        let column = ListColumnSpec(fieldKey: "work.title", label: "Title", width: 240, minWidth: 140,
+                                    sortable: true, compactPriority: 0)
+        func row(_ title: String, enabled: Bool = true, work: String = "original") -> ViewRow {
+            let rate = AvailableAction(key: "work.rate", scope: .row, enabled: enabled, disabledReason: nil, input: "stars")
+            return ViewRow(rowId: "same", workId: work, title: title, availableActions: [rate],
+                           workVersion: [ItemPeerVersion(peerId: "1", counter: 1)])
+        }
+        let initial = ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent", rows: [row("Before")],
+            listColumns: ListColumnsLayoutSnapshot(minWideWidth: 200, visibleColumns: [column])
+        )
+        let driver = ContractViewDriver(initial: initial)
+        let pane = try await mountPagedList(driver)
+        let app = try XCTUnwrap(pane.host.appDriver as? ContractAppDriver)
+        let list = pane.compactListCollectionView
+        func button() throws -> UIButton {
+            list.layoutIfNeeded()
+            return try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.same.work.rate", in: list) as? UIButton)
+        }
+        func update(_ replacement: ViewRow) async throws {
+            try driver.pushCustomSnapshot { old in
+                ViewSnapshot(sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                             generation: old.generation, rows: [replacement], listColumns: old.listColumns)
+            }
+            try await eventually { pane.currentSnapshot?.rows.first == replacement }
+            list.layoutIfNeeded()
+        }
+        let original = try button()
+        let oldChoice = try XCTUnwrap(original.menu?.children.first as? UIAction)
+        try await update(row("After"))
+        let label = try XCTUnwrap(findView(withAccessibilityId: "trove.view.list.row.same.col.work.title", in: list) as? UILabel)
+        XCTAssertEqual(label.text?.trimmingCharacters(in: .whitespaces), "After")
+        try await update(row("After", enabled: false))
+        XCTAssertFalse(try button().isEnabled)
+        try await update(row("After"))
+        XCTAssertTrue(try button().isEnabled)
+        try await update(row("After", work: "replacement"))
+        let rebound = try button()
+        XCTAssertTrue(rebound.isEnabled)
+        original.sendAction(oldChoice)
+        rebound.sendAction(try XCTUnwrap(rebound.menu?.children.first as? UIAction))
+        try await eventually { app.actionCenter.currentRating(for: "replacement") == 100 }
+        XCTAssertEqual(app.actionCenter.rowActionDispatches.count, 1)
+    }
+
     func testGroupedPageAppendPreservesLiveFirstRowBeforeTrailingViewportReport() async throws {
         let dates = ["2026-12-18", "2026-12-17"]
         let sections = dates.map {
@@ -6826,8 +6923,8 @@ final class WorkspaceUIKitContracts: XCTestCase {
                 row: ViewRow(rowId: id, title: id, availableActions: [action]),
                 sourceKind: .works, columnsLayout: ListColumnsLayoutSnapshot(isCompact: true),
                 widths: [220], selected: false, isReadOnlyCeiling: readOnly
-            ) { row, _, payload in
-                rows.append(row.rowId)
+            ) { rowId, _, payload in
+                rows.append(rowId)
                 payloads.append(payload)
             }
             return try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.\(id).work.rate", in: cell) as? UIButton)

@@ -1487,8 +1487,17 @@ final class ViewPaneViewController: UIViewController {
         }
     }
 
-    // A list page entering or leaving a single group keeps its overlapping cells.
-    // Only use positional edits when every retained row still has identical content.
+    // Rust stamps every work in a recovered page with the new snapshot version.
+    // Keep version availability, identity, presentation and action changes significant.
+    private nonisolated static func canRetainListRow(_ old: ViewRow, _ new: ViewRow) -> Bool {
+        old.rowId == new.rowId && old.itemId == new.itemId && old.workId == new.workId
+            && old.binding == new.binding && old.groupPath == new.groupPath && old.sortKeys == new.sortKeys
+            && old.title == new.title && old.subtitle == new.subtitle && old.fields == new.fields
+            && old.badges == new.badges && old.mediaRef == new.mediaRef
+            && old.availableActions == new.availableActions && old.highlightedMemberIds == new.highlightedMemberIds
+            && old.currentRating100 == new.currentRating100 && (old.workVersion == nil) == (new.workVersion == nil)
+    }
+
     private func applyListPage(_ next: ViewSnapshot, sections: [RenderedViewSection]) -> Bool {
         guard let prior = currentSnapshot, prior.layout == .list, next.layout == .list,
               prior.generation == next.generation, prior.search == next.search,
@@ -1505,7 +1514,9 @@ final class ViewPaneViewController: UIViewController {
         let inserted = next.rows.firstIndex { $0.rowId == first.rowId } ?? 0
         let kept = min(prior.rows.count - removed, next.rows.count - inserted)
         guard kept > 0, removed == 0 || inserted == 0,
-              prior.rows[removed..<(removed + kept)] == next.rows[inserted..<(inserted + kept)],
+              prior.rows[removed..<(removed + kept)].elementsEqual(
+                  next.rows[inserted..<(inserted + kept)], by: Self.canRetainListRow
+              ),
               list.indexPathsForVisibleItems.contains(where: { (removed..<(removed + kept)).contains($0.item) })
         else { return false }
         func paths(_ start: Int, _ count: Int) -> [IndexPath] {
@@ -1520,11 +1531,16 @@ final class ViewPaneViewController: UIViewController {
         }
         defer { flow.pageOffset = nil }
         UIView.performWithoutAnimation {
-            list.performBatchUpdates {
+            if deletes.isEmpty && additions.isEmpty {
                 currentSnapshot = next
                 renderedSections = sections
-                list.deleteItems(at: deletes)
-                list.insertItems(at: additions)
+            } else {
+                list.performBatchUpdates {
+                    currentSnapshot = next
+                    renderedSections = sections
+                    list.deleteItems(at: deletes)
+                    list.insertItems(at: additions)
+                }
             }
             if let header = list.supplementaryView(
                 forElementKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: 0)
@@ -1663,7 +1679,7 @@ final class ViewPaneViewController: UIViewController {
                 updateListWidths(snapshot, resizeVisibleCells: !presentationChanged && previousLayout == .list)
             }
         }
-        let pagedList = windowChanged && !exitingSearch && !presentationChanged
+        let pagedList = rowsChanged && !exitingSearch && !presentationChanged
             && applyListPage(snapshot, sections: sections)
         if !pagedList {
             currentSnapshot = snapshot
@@ -2779,22 +2795,16 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                 widths: listColumnWidths,
                 selected: isSelected,
                 isReadOnlyCeiling: isReadOnly,
-                onTriggerRowAction: { [weak self] targetRow, action, payloadJson in
-                    guard let self else { return }
+                onTriggerRowAction: { [weak self, itemId = row.itemId, workId = row.workId, binding = row.binding]
+                    rowId, action, payloadJson in
                     Task { @MainActor in
-                        if action.key == "item.open" || action.key == "item.preview" {
-                            _ = await self.host.dispatchView(
-                                sessionId: self.sessionId,
-                                .openMedia(rowId: targetRow.rowId, memberIndex: nil)
-                            )
-                        } else {
-                            _ = await self.host.dispatchViewRowAction(
-                                sessionId: self.sessionId,
-                                rowId: targetRow.rowId,
-                                actionKey: action.key,
-                                payloadJson: payloadJson
-                            )
-                        }
+                        // A retained button owns an identity, never a stale page version or index path.
+                        guard let self, let current = self.currentSnapshot,
+                              !current.readOnlyCeiling, self.currentTargetStatus?.readOnlyCeiling != true,
+                              let target = current.rows.first(where: { $0.rowId == rowId }),
+                              target.itemId == itemId, target.workId == workId, target.binding == binding,
+                              target.availableActions.contains(action), action.enabled else { return }
+                        _ = await self.triggerRowAction(rowId: rowId, actionKey: action.key, payloadJson: payloadJson)
                     }
                 }
             )
@@ -3491,14 +3501,14 @@ final class CompactListRowCell: UICollectionViewCell {
         widths: [Double],
         selected: Bool,
         isReadOnlyCeiling: Bool = false,
-        onTriggerRowAction: ((ViewRow, AvailableAction, String?) -> Void)? = nil
+        onTriggerRowAction: ((String, AvailableAction, String?) -> Void)? = nil
     ) {
         applySelection(selected)
         accessibilityIdentifier = "trove.view.list.row.\(row.rowId)"
 
         let rowActions = row.availableActions.filter { Self.isRowAction($0) }
         let actionButtons = bindRowActionButtons(
-            row: row,
+            rowId: row.rowId,
             actions: rowActions,
             isReadOnlyCeiling: isReadOnlyCeiling,
             onTriggerRowAction: onTriggerRowAction
@@ -3616,10 +3626,10 @@ final class CompactListRowCell: UICollectionViewCell {
     private static let rowActionID = UIAction.Identifier("trove.row.action")
 
     private func bindRowActionButtons(
-        row: ViewRow,
+        rowId: String,
         actions: [AvailableAction],
         isReadOnlyCeiling: Bool,
-        onTriggerRowAction: ((ViewRow, AvailableAction, String?) -> Void)?
+        onTriggerRowAction: ((String, AvailableAction, String?) -> Void)?
     ) -> [UIButton] {
         if reusableButtons.count > actions.count {
             reusableButtons.removeLast(reusableButtons.count - actions.count)
@@ -3655,11 +3665,11 @@ final class CompactListRowCell: UICollectionViewCell {
                 btn.isEnabled = isEnabled
                 btn.alpha = isEnabled ? 1.0 : 0.45
             }
-            btn.accessibilityIdentifier = "trove.row.action.\(row.rowId).\(action.key)"
+            btn.accessibilityIdentifier = "trove.row.action.\(rowId).\(action.key)"
 
             if let menu = Self.ratingMenu(for: action.key, input: input, send: { payload in
                 guard isEnabled else { return }
-                onTriggerRowAction?(row, action, payload)
+                onTriggerRowAction?(rowId, action, payload)
             }) {
                 btn.menu = menu
                 if !btn.showsMenuAsPrimaryAction { btn.showsMenuAsPrimaryAction = true }
@@ -3671,7 +3681,7 @@ final class CompactListRowCell: UICollectionViewCell {
                 let payload = isClear && input.isEmpty ? #"{"clear":true}"# : nil
                 btn.addAction(UIAction(identifier: Self.rowActionID) { _ in
                     guard isEnabled else { return }
-                    onTriggerRowAction?(row, action, payload)
+                    onTriggerRowAction?(rowId, action, payload)
                 }, for: .touchUpInside)
             }
         }
