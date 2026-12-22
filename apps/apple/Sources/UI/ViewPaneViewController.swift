@@ -435,7 +435,18 @@ final class ViewPaneViewController: UIViewController {
 
     // Main content split: left content area + right local inspector
     private let bodyContainer = UIView()
-    private let contentArea = UIView()
+    // The pane can finish its own layout before the inspector constraint has
+    // resized its nested content. Report the width where the list is laid out.
+    private final class ContentArea: UIView {
+        var onLayout: (() -> Void)?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            onLayout?()
+        }
+    }
+
+    private let contentArea = ContentArea()
     private let inspectorContainer = UIView()
     private static let inspectorWidth: CGFloat = 260
     private var inspectorSpace: NSLayoutConstraint!
@@ -658,6 +669,12 @@ final class ViewPaneViewController: UIViewController {
         checkLaunchViewport()
         updateInspectorVisibility()
 
+        if !isApplyingSnapshot, currentSnapshot?.layout == .gallery {
+            syncGalleryThumbnailViewport()
+        }
+    }
+
+    private func updateContentWidth() {
         let contentWidth = Double(contentArea.bounds.width)
         if !isApplyingSnapshot, let snapshot = currentSnapshot, snapshot.layout == .list,
            contentWidth > 1, contentWidth != fittedListWidth {
@@ -669,10 +686,6 @@ final class ViewPaneViewController: UIViewController {
         if contentWidth > 20, abs(contentWidth - lastReportedWidth) > 2.0 || crossedCompactThreshold {
             lastReportedWidth = contentWidth
             dispatchViewIntent(.setAvailableWidth(width: contentWidth))
-        }
-
-        if !isApplyingSnapshot, currentSnapshot?.layout == .gallery {
-            syncGalleryThumbnailViewport()
         }
     }
 
@@ -1067,6 +1080,7 @@ final class ViewPaneViewController: UIViewController {
         bodyContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bodyContainer)
 
+        contentArea.onLayout = { [weak self] in self?.updateContentWidth() }
         contentArea.translatesAutoresizingMaskIntoConstraints = false
         bodyContainer.addSubview(contentArea)
 
