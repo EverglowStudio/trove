@@ -68,6 +68,9 @@ use weft_core::{
 };
 use weft_storage::Store;
 
+#[path = "e02_e05_scale_and_oracle/concurrent_pages.rs"]
+mod concurrent_pages;
+
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 const SHANGHAI_OFFSET_MS: i64 = 8 * 3600 * 1000;
@@ -6045,6 +6048,15 @@ async fn e05_scale_benchmark_1m_items_inner() {
             "post-restart deep anchor window mismatch at offset {i}"
         );
     }
+    // Keep E02 writes outside every E05 latency sample, including fresh-owner reload.
+    Box::pin(concurrent_pages::verify(
+        reopened_owner.clone(),
+        WORKSPACE,
+        scale_works,
+        &rated_spec,
+        NUM_BULK_ARTIFACTS,
+    ))
+    .await;
     drop(reopened_lib);
     reopened_owner.close().await.unwrap();
 
