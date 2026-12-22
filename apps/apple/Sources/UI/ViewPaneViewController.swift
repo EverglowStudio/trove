@@ -1486,18 +1486,30 @@ final class ViewPaneViewController: UIViewController {
         let rowsChanged = previousLayout != snapshot.layout
             || windowChanged || previousSnapshot?.rows != snapshot.rows
             || previousSnapshot?.sections != snapshot.sections
-        let needsReload = rowsChanged || previousSnapshot?.selection != snapshot.selection
+        let needsReload = rowsChanged
             || previousSnapshot?.listColumns != snapshot.listColumns
             || previousSnapshot?.sourceKind != snapshot.sourceKind
             || previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling
         currentSnapshot = snapshot
         if rowsChanged { renderedSections = Self.buildRenderedSections(from: snapshot) }
-        if needsReload { activeCollection?.reloadData() }
+        if needsReload {
+            activeCollection?.reloadData()
+        } else if previousSnapshot?.selection != snapshot.selection, let collection = activeCollection {
+            // Updating a selection does not invalidate column geometry, buttons or thumbnails.
+            for cell in collection.visibleCells {
+                guard let index = collection.indexPath(for: cell), let row = row(at: index) else { continue }
+                let selected = snapshot.selection == row.rowId
+                (cell as? CompactListRowCell)?.applySelection(selected)
+                (cell as? GalleryTileCell)?.applySelection(selected)
+            }
+        }
 
         if previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling {
             refreshConnectionAndTargetBadge()
         }
-        configureRerandomizeControl(for: snapshot)
+        if previousSnapshot?.randomOrderRules != snapshot.randomOrderRules {
+            configureRerandomizeControl(for: snapshot)
+        }
         updateWriteCeilingButtons()
         wasSearchActive = snapshot.search.isActive
         toolbarView.apply(snapshot)
@@ -3091,6 +3103,10 @@ private final class CompactListRowCell: UICollectionViewCell {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func applySelection(_ selected: Bool) {
+        contentView.backgroundColor = selected ? UIColor.tintColor.withAlphaComponent(0.14) : .clear
+    }
+
     func configure(
         row: ViewRow,
         sourceKind: ViewSourceKind,
@@ -3100,7 +3116,7 @@ private final class CompactListRowCell: UICollectionViewCell {
         isReadOnlyCeiling: Bool = false,
         onTriggerRowAction: ((ViewRow, AvailableAction, String?) -> Void)? = nil
     ) {
-        contentView.backgroundColor = selected ? UIColor.tintColor.withAlphaComponent(0.14) : .clear
+        applySelection(selected)
         stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
         accessibilityIdentifier = "trove.view.list.row.\(row.rowId)"
 
@@ -3423,14 +3439,17 @@ final class GalleryTileCell: UICollectionViewCell {
             batchHighlightLabel.isHidden = false
             batchHighlightLabel.text = " +\(row.highlightedMemberIds.count) new "
             batchHighlightLabel.accessibilityIdentifier = "trove.view.batch-highlight.\(row.rowId)"
-            contentView.layer.borderWidth = 2
-            contentView.layer.borderColor = (selected ? UIColor.tintColor : UIColor.systemGreen).cgColor
         } else {
             batchHighlightLabel.isHidden = true
-            contentView.layer.borderWidth = selected ? 2 : 0
-            contentView.layer.borderColor = selected ? UIColor.tintColor.cgColor : nil
         }
+        applySelection(selected)
         accessibilityIdentifier = "trove.view.gallery.tile.\(row.rowId)"
+    }
+
+    func applySelection(_ selected: Bool) {
+        let color: UIColor? = selected ? .tintColor : (batchHighlightLabel.isHidden ? nil : .systemGreen)
+        contentView.layer.borderWidth = color == nil ? 0 : 2
+        contentView.layer.borderColor = color?.cgColor
     }
 
     func applyThumbnailImage(_ image: UIImage?) {
