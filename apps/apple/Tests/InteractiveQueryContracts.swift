@@ -18,13 +18,24 @@ final class InteractiveQueryContracts: XCTestCase {
         let process = ProcessInfo.processInfo
         let env = process.environment
         guard let raw = env["TROVE_E03_SAMPLES"] else { throw XCTSkip("Requires an isolated E03 host") }
+        guard let count = Int(raw), count == 3 || count >= 100,
+              let file = env["TROVE_E03_LAKE_FILE"], !file.isEmpty
+        else { throw Failure("Invalid E03 query arguments") }
+        try await Self.withIsolatedHost { host, root, clock, epoch in
+            try await self.measureQueries(host, root, clock, epoch, file, count)
+        }
+    }
+
+    static func withIsolatedHost(
+        _ body: @MainActor (UiHostController, WorkspaceRootViewController, QueryClock, String) async throws -> Void
+    ) async throws {
+        let process = ProcessInfo.processInfo
+        let env = process.environment
         func argument(_ flag: String) -> String? {
             guard let i = process.arguments.firstIndex(of: flag), i + 1 < process.arguments.count else { return nil }
             return process.arguments[i + 1]
         }
-        guard let count = Int(raw), count == 3 || count >= 100,
-              let epoch = env["TROVE_E03_EPOCH"], !epoch.isEmpty,
-              let file = env["TROVE_E03_LAKE_FILE"], !file.isEmpty,
+        guard let epoch = env["TROVE_E03_EPOCH"], !epoch.isEmpty,
               let socket = env["TROVE_E03_PLATFORM_SOCK"], socket.hasPrefix("/"), socket.hasSuffix("/platform.sock"),
               argument("-trove-platform-sock") == socket,
               argument("-trove-management-sock") == String(socket.dropLast("platform.sock".count)) + "management.sock",
@@ -54,7 +65,7 @@ final class InteractiveQueryContracts: XCTestCase {
         else { throw Failure("Unexpected E03 target") }
 
         do {
-            try await measureQueries(host, root, clock, epoch, file, count)
+            try await body(host, root, clock, epoch)
         } catch {
             let report = await delegate.cooperativeCloseAll()
             XCTAssertTrue(report.clean, "E03 host drain failed")
@@ -280,7 +291,7 @@ private struct Failure: Error, CustomStringConvertible {
 }
 
 @MainActor
-private final class QueryClock: NSObject {
+final class QueryClock: NSObject {
     private var link: CADisplayLink?
     private var pending: CheckedContinuation<Void, Never>?
     private var watchdog: Timer?

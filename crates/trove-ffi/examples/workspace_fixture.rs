@@ -1,5 +1,6 @@
 //! Isolated Mac display workload. Seed before starting trove-daemon --data-root ROOT run.
 //! Use the default imported-file tab with an empty column path and workspace macgui22-p5.
+//! seed-images creates a separate E03-only root with distinct originals and prints its epoch.
 //! Online imports commit catalog entries for the already imported PNG, not ingest jobs.
 #[cfg(unix)]
 mod native {
@@ -36,7 +37,7 @@ mod native {
     const WORKSPACE: &str = "macgui22-p5";
     const MARKER: &str = "macgui22-p5.json";
     const COUNT: usize = 400;
-    const HELP: &str = "workspace_fixture seed NEW_ROOT RGB_PNG | check ROOT | import ROOT BATCHES INTERVAL_MS (two works per batch)";
+    const HELP: &str = "workspace_fixture seed NEW_ROOT RGB_PNG | seed-images NEW_ROOT | check ROOT | import ROOT BATCHES INTERVAL_MS (two works per batch)";
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -219,19 +220,9 @@ mod native {
         })
     }
 
-    async fn seed(root: &Path, image: &Path) -> Result<()> {
-        if root.try_exists()? {
-            return Err("new root required".into());
-        }
-        let mut reader =
-            png::Decoder::new(std::io::BufReader::new(fs::File::open(image)?)).read_info()?;
-        let size = reader
-            .output_buffer_size()
-            .filter(|n| *n <= 16 * 1024 * 1024)
-            .ok_or("oversize PNG")?;
-        reader.next_frame(&mut vec![0; size])?;
+    async fn new_host(root: &Path) -> Result<Arc<TroveHost>> {
         // RootLease uses exclusive directory creation even if a concurrent seed races us.
-        let host = TroveHost::initialize(Config {
+        Ok(TroveHost::initialize(Config {
             files: weft_file_host::Config {
                 data_root: root.into(),
                 log_filter: "off".into(),
@@ -244,7 +235,95 @@ mod native {
             },
             routes: None,
         })
-        .await?;
+        .await?)
+    }
+
+    async fn populate_images(host: &TroveHost) -> Result<String> {
+        let owner = host.files().owner();
+        let library = Library::local(owner.clone(), WORKSPACE);
+        library.catalog().initialize().await?;
+        library.view_store().initialize().await?;
+        let now = millis()?;
+        let mut hashes = HashSet::new();
+        for i in 0..=100usize {
+            // Original dimensions identify the ordinal even when the fit pass downsamples.
+            let width = 1024 + i;
+            let color = [
+                i as u8 * 2,
+                240 - i as u8 * 2,
+                if i % 2 == 0 { 32 } else { 224 },
+            ];
+            let file = tempfile::Builder::new().suffix(".png").tempfile()?;
+            let mut encoder = png::Encoder::new(file.as_file(), width as u32, 768);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&color.repeat(width * 768))?;
+            writer.finish()?;
+            let manifest = host
+                .files()
+                .files()
+                .import_file(file.path().to_owned())
+                .await?;
+            let png = ItemFile {
+                hash: manifest.hash,
+                size: manifest.size,
+                media_type: "image/png".into(),
+            };
+            let mut batch = Vec::new();
+            append_work(
+                &mut batch,
+                i,
+                format!("E03 Image {i:03}"),
+                50,
+                now - i as i64,
+                &png,
+            );
+            let added = library.apply(format!("p5-image-{i}"), None, batch).await?;
+            let ready = owner
+                .item_mark_local_ready(
+                    library.space(),
+                    added.created_items[&format!("f{i}")].clone(),
+                )
+                .await?;
+            if ready.status != LocalFileStatus::Ready
+                || ready.hash != png.hash
+                || ready.verified_bytes != png.size
+                || !hashes.insert(png.hash)
+            {
+                return Err("missing or repeated E03 original".into());
+            }
+        }
+        library.catalog().rebuild_search().await?;
+        Ok(library.state().await?.epoch)
+    }
+
+    async fn seed_images(root: &Path) -> Result<()> {
+        if root.try_exists()? {
+            return Err("new root required".into());
+        }
+        let host = new_host(root).await?;
+        let epoch = populate_images(&host).await;
+        host.close().await?;
+        println!(
+            "closed workspace={WORKSPACE} originals=101 epoch={}",
+            epoch?
+        );
+        Ok(())
+    }
+
+    async fn seed(root: &Path, image: &Path) -> Result<()> {
+        if root.try_exists()? {
+            return Err("new root required".into());
+        }
+        let mut reader =
+            png::Decoder::new(std::io::BufReader::new(fs::File::open(image)?)).read_info()?;
+        let size = reader
+            .output_buffer_size()
+            .filter(|n| *n <= 16 * 1024 * 1024)
+            .ok_or("oversize PNG")?;
+        reader.next_frame(&mut vec![0; size])?;
+        let host = new_host(root).await?;
         let marker = populate(&host, image).await;
         host.close().await?;
         let marker = marker?;
@@ -463,6 +542,7 @@ mod native {
         let args: Vec<_> = env::args().skip(1).collect();
         match args.as_slice() {
             [cmd, root, png] if cmd == "seed" => seed(Path::new(root), Path::new(png)).await,
+            [cmd, root] if cmd == "seed-images" => seed_images(Path::new(root)).await,
             [cmd, root] if cmd == "check" => connect(Path::new(root), None).await,
             [cmd, root, count, interval] if cmd == "import" => {
                 let count = count.parse()?;
