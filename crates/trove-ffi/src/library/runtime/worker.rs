@@ -55,8 +55,8 @@ pub(super) async fn run(
                             let _ = shared.dispatch(&mut shared.lock(), Input::Send(Intent::Changed(value)));
                         }
                     }
-                    Some(Err(error)) => { shared.fail(error.into()); },
-                    None => { shared.fail(LibraryError::Unavailable); },
+                    Some(Err(error)) => { shared.fail_watch(&backing, error.into()); },
+                    None => { shared.fail_watch(&backing, LibraryError::Unavailable); },
                 }
             },
             _ = poll(&mut command), if command.is_some() => { command = None; },

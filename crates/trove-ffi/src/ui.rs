@@ -412,8 +412,16 @@ impl ChildRegistry {
     }
 
     fn enter_factory(self: &Arc<Self>, library: &TroveLibrary) -> Result<FactoryGuard, UiFfiError> {
+        let guard = self.enter_app_operation()?;
+        if library.is_closed() {
+            return Err(UiFfiError::Closed);
+        }
+        Ok(guard)
+    }
+
+    fn enter_app_operation(self: &Arc<Self>) -> Result<FactoryGuard, UiFfiError> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.closing || library.is_closed() {
+        if state.closing {
             return Err(UiFfiError::Closed);
         }
         state.pending_factories = state.pending_factories.saturating_add(1);
@@ -3298,7 +3306,9 @@ impl TroveUiApp {
     /// Export all unresolved Save-As command entries retained in this app's shared ledger as JSON
     /// scoped to this library's stable identity for safe persistence across process restarts.
     pub fn export_pending_save_as_ledger_json(&self) -> Result<String, UiFfiError> {
-        let _guard = self.registry.enter_factory(&self.library)?;
+        // A disconnected library cannot admit work. Its app can still checkpoint its own
+        // in-memory ledger until app close seals admission and waits for this guard.
+        let _guard = self.registry.enter_app_operation()?;
         self.coordinator.save_as_ledger.export_json(
             &self.coordinator.library_identity,
             &self.coordinator.workspace_id,

@@ -1729,9 +1729,13 @@ pub async fn serve_local_with_router(
         rt::{TokioExecutor, TokioIo},
         service::TowerToHyperService,
     };
+    let admission_stop = stop.clone();
     let rpc = Rpc::local_admin(
         management,
-        Arc::new(|context| {
+        Arc::new(move |context| {
+            if admission_stop.is_cancelled() {
+                return Err(ConnectError::unavailable("local management is stopping"));
+            }
             if context.header("x-weft-remote").is_some() || context.header("x-weft-pair").is_some()
             {
                 Err(ConnectError::permission_denied("local management endpoint"))
@@ -1761,12 +1765,23 @@ pub async fn serve_local_with_router(
                     builder.max_concurrent_streams(16);
                     let connection = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
                     tokio::pin!(connection);
-                    tokio::select! { _ = &mut connection => {}, _ = stop.cancelled() => {} }
+                    tokio::select! {
+                        _ = &mut connection => {},
+                        _ = stop.cancelled() => {
+                            // Let stop-aware streams flush their final response (including
+                            // grant release acknowledgements) without waiting on idle peers.
+                            connection.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), connection).await;
+                        }
+                    }
                 });
             }
         }
     };
-    connections.abort_all();
+    drop(listener);
+    if result.is_err() {
+        connections.abort_all();
+    }
     while connections.join_next().await.is_some() {}
     result
 }

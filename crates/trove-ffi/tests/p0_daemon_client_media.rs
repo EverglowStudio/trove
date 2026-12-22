@@ -10280,6 +10280,24 @@ async fn daemon_session_grants_are_owned_by_one_library_and_drained_on_failure()
     })
     .await
     .unwrap();
+    let app = TroveUiApp::from_library(stale.clone(), "mac".into(), None).unwrap();
+    let mut ledger: serde_json::Value =
+        serde_json::from_str(&app.export_pending_save_as_ledger_json().unwrap()).unwrap();
+    let spec = trove_core::library::views::presets::app_builtin_views_with_refs(
+        &trove_core::library::views::presets::AppBuiltinMountRefs::default(),
+        trove_ui::driver::CANONICAL_BUILTIN_SIMILAR_SEED.to_owned(),
+    )
+    .into_iter()
+    .next()
+    .unwrap()
+    .spec;
+    ledger["entries"] = serde_json::json!([{
+        "key": { "workspace_id": WS_P0 },
+        "command": { "command_id": "pending-restart", "new_name": "Copy", "spec": spec }
+    }]);
+    app.restore_pending_save_as_ledger_json(ledger.to_string())
+        .unwrap();
+    let checkpoint = app.export_pending_save_as_ledger_json().unwrap();
     host.close().await.unwrap();
     drop(host);
 
@@ -10291,8 +10309,39 @@ async fn daemon_session_grants_are_owned_by_one_library_and_drained_on_failure()
     let fresh = connect(&fresh_endpoints.platform, "fresh", None)
         .await
         .unwrap();
+    tokio::time::timeout(DEADLINE, async {
+        let mut states = stale.states();
+        while !states.next().await.unwrap().unwrap().closed {}
+    })
+    .await
+    .expect("old daemon watch must terminate");
+    assert!(stale.snapshot().error.is_some());
+    assert_eq!(
+        app.export_pending_save_as_ledger_json().unwrap(),
+        checkpoint
+    );
+    assert!(matches!(
+        app.restore_pending_save_as_ledger_json(checkpoint.clone()),
+        Err(UiFfiError::Closed)
+    ));
+    assert!(app.close().await.clean);
+    assert!(matches!(
+        app.export_pending_save_as_ledger_json(),
+        Err(UiFfiError::Closed)
+    ));
     let report = stale.close().await;
     assert!(report.cache_closed && report.client_local_drained);
+    assert_eq!(report.first_error, None);
+    assert!(report.cleanup_errors.is_empty());
+    let reconnected = TroveUiApp::from_library(fresh.clone(), "mac".into(), None).unwrap();
+    reconnected
+        .restore_pending_save_as_ledger_json(checkpoint.clone())
+        .unwrap();
+    assert_eq!(
+        reconnected.export_pending_save_as_ledger_json().unwrap(),
+        checkpoint
+    );
+    assert!(reconnected.close().await.clean);
     fresh.refresh().await.unwrap();
     assert_eq!(fresh.close().await.first_error, None);
     assert_eq!(restarted.revoke_file_workspace(WS_P0), 0);
@@ -10340,7 +10389,9 @@ async fn daemon_session_grants_reclaim_capacity_after_disconnect_and_restart() {
         .await
         .unwrap();
     assert!(current != fresh);
-    let _ = live.close().await;
+    live.close()
+        .await
+        .expect("previous daemon acknowledged release");
     assert!(!restarted.revoke_file_grant(&current));
     assert!(restarted.revoke_file_grant(&fresh));
     new.close().await.unwrap();

@@ -233,6 +233,7 @@ pub(super) struct State {
     pub(super) media: Vec<MediaSlot>,
     pub(super) reserved: usize,
     selection: Option<Arc<Selection>>,
+    disconnect: Option<LibraryError>,
     failure: Option<LibraryError>,
     cleanup_failures: Vec<LibraryError>,
     media_close_failed: bool,
@@ -543,8 +544,8 @@ impl Runtime {
                 state.thumbnails.report.media_drained = false;
                 state.thumbnails.publish_close();
             }
-            let _ =
-                final_state.dispatch(&mut state, Input::Send(Intent::Closed(report.first_error)));
+            let terminal_error = state.disconnect.or(report.first_error);
+            let _ = final_state.dispatch(&mut state, Input::Send(Intent::Closed(terminal_error)));
             complete.finish(report);
         }));
         runtime
@@ -901,6 +902,7 @@ impl Shared {
             media: Vec::new(),
             reserved: 0,
             selection: None,
+            disconnect: None,
             failure: None,
             cleanup_failures: Vec::new(),
             media_close_failed: false,
@@ -1071,10 +1073,35 @@ impl Shared {
             }
         }
     }
+    fn fail_watch(&self, _backing: &Backing, error: LibraryError) {
+        // A local daemon restart ends the old watch. Publish the session error, but
+        // keep the close report available for failures of the actual resource drain.
+        #[cfg(unix)]
+        if let Backing::Daemon(daemon) = _backing
+            && matches!(daemon.location, super::LibraryLocation::Local)
+            && matches!(
+                error,
+                LibraryError::PermissionDenied
+                    | LibraryError::Unavailable
+                    | LibraryError::Cancelled
+            )
+        {
+            let mut state = self.lock();
+            state.disconnect = Some(error);
+            self.stop_with_error(&mut state, error);
+            return;
+        }
+        self.fail(error);
+    }
+
     fn fail(&self, error: LibraryError) {
         let mut state = self.lock();
         state.failure.get_or_insert(error);
-        let _ = self.dispatch(&mut state, Input::Send(Intent::Close(Some(error))));
+        self.stop_with_error(&mut state, error);
+    }
+
+    fn stop_with_error(&self, state: &mut State, error: LibraryError) {
+        let _ = self.dispatch(state, Input::Send(Intent::Close(Some(error))));
         self.stop.cancel();
         for media in &state.media {
             media.media.begin_close();
