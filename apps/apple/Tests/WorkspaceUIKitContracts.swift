@@ -7204,24 +7204,32 @@ extension WorkspaceUIKitContracts {
             pane.view.layoutIfNeeded()
             list.layoutIfNeeded()
             XCTAssertFalse(pane.stickyListHeader.isHidden)
+            XCTAssertEqual(list.numberOfItems(inSection: 0), rows.count)
+            let cells = try rows.enumerated().map { index, row in
+                let cell = try XCTUnwrap(list.cellForItem(at: IndexPath(item: index, section: 0)))
+                XCTAssertEqual(cell.accessibilityIdentifier, "trove.view.list.row.\(row.rowId)")
+                cell.layoutIfNeeded()
+                XCTAssertEqual(cell.frame.width, list.bounds.width, accuracy: 0.5)
+                return cell
+            }
             var edge: CGFloat = 0
             for col in initial.listColumns.visibleColumns {
                 let header = try XCTUnwrap(findView(withAccessibilityId: "trove.view.list.header.\(col.fieldKey)", in: pane.stickyListHeader))
                 let frame = header.convert(header.bounds, to: pane.view)
                 XCTAssertEqual(frame.minX, edge, accuracy: 1)
                 edge = frame.maxX
-                for row in rows {
-                    let label = try XCTUnwrap(findView(withAccessibilityId: "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)", in: list))
+                for (row, cell) in zip(rows, cells) {
+                    let label = try XCTUnwrap(findView(withAccessibilityId: "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)", in: cell))
                     let rect = label.convert(label.bounds, to: pane.view)
                     XCTAssertEqual(rect.minX, frame.minX, accuracy: 1)
                     XCTAssertEqual(rect.maxX, frame.maxX, accuracy: 1)
                 }
             }
             XCTAssertEqual(edge, list.bounds.width - reserved, accuracy: 1)
-            for row in rows {
+            for (row, cell) in zip(rows, cells) {
                 for action in row.availableActions where action.key != "item.open" {
                     let id = "trove.row.action.\(row.rowId).\(action.key)"
-                    let button = try XCTUnwrap(findView(withAccessibilityId: id, in: list))
+                    let button = try XCTUnwrap(findView(withAccessibilityId: id, in: cell))
                     let rect = button.convert(button.bounds, to: pane.view)
                     XCTAssertGreaterThan(rect.width, 0)
                     XCTAssertGreaterThanOrEqual(rect.minX, edge)

@@ -6,6 +6,18 @@ import UIKit
 private final class PagedListFlowLayout: UICollectionViewFlowLayout {
     var pageOffset: CGPoint?
 
+    override func shouldInvalidateLayout(forBoundsChange newBounds: CGRect) -> Bool {
+        newBounds.width != collectionView?.bounds.width || super.shouldInvalidateLayout(forBoundsChange: newBounds)
+    }
+
+    override func invalidationContext(forBoundsChange newBounds: CGRect) -> UICollectionViewLayoutInvalidationContext {
+        let context = super.invalidationContext(forBoundsChange: newBounds)
+        if newBounds.width != collectionView?.bounds.width {
+            (context as? UICollectionViewFlowLayoutInvalidationContext)?.invalidateFlowLayoutDelegateMetrics = true
+        }
+        return context
+    }
+
     override func targetContentOffset(forProposedContentOffset proposedContentOffset: CGPoint) -> CGPoint {
         pageOffset ?? super.targetContentOffset(forProposedContentOffset: proposedContentOffset)
     }
@@ -3289,6 +3301,7 @@ private final class CompactListRowCell: UICollectionViewCell {
         for (constraint, width) in zip(widthConstraints, widths) {
             constraint.constant = width
         }
+        contentView.setNeedsLayout()
     }
 
     private func prepareLabels(_ next: Geometry) {
