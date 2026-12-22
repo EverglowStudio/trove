@@ -395,6 +395,7 @@ async fn standalone_route_exit_cancels_unmounts_and_drains_the_mount() {
             management,
             Arc::new(crate::search_warmup::DerivedActivity::default()),
             Arc::new(std::sync::Mutex::new(None)),
+            Default::default(),
             tokio::sync::watch::channel(false).1,
             config,
             true,
@@ -571,6 +572,7 @@ async fn busy_shutdown_unmount_retries_concurrently_during_close_drain_and_prese
                 management,
                 Arc::new(crate::search_warmup::DerivedActivity::default()),
                 Arc::new(std::sync::Mutex::new(None)),
+                Default::default(),
                 tokio::sync::watch::channel(false).1,
                 config,
                 true,
@@ -992,4 +994,149 @@ async fn actual_failed_mount_metadata_still_allows_exact_owned_unmount() {
             .filesystem_type_name(),
         "weftfs"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_mount_reads_peer_body_across_detach_reopen_and_drains_on_close() {
+    use crate::transport::mount_read::{bind, denied, serve_peer};
+    use weft_core::{
+        client::Client,
+        files::{FileClient, FileRemote, FileStore},
+        items::ItemSpaceKey,
+        peer::PeerScope,
+        service::Owner,
+    };
+    use weft_file_cache::ReadPeer;
+    use weft_mount_bridge::MountService;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let host = TroveHost::initialize(library(&temp.path().join("library")))
+        .await
+        .unwrap();
+    let mut config = config(&host, temp.path().join("unused")).await;
+    let workspace = config.workspace_id.clone();
+    let nas = Owner::open("sqlite::memory:").await.unwrap();
+    let remote = FileStore::open(temp.path().join("nas")).unwrap();
+    nas.attach_files(remote.clone()).unwrap();
+    let path = temp.path().join("sample");
+    let bytes = b"only on the paired peer";
+    std::fs::write(&path, bytes).unwrap();
+    let version = remote.import_file(path).unwrap();
+    let hash = &version.hash;
+    let item = bind(&nas, &workspace, &version).await;
+    nas.item_mark_local_ready(
+        ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: workspace.clone(),
+        },
+        item,
+    )
+    .await
+    .unwrap();
+    bind(&host.files().owner(), &workspace, &version).await;
+    let scope = PeerScope {
+        app_id: "trove".into(),
+        workspace_id: workspace.clone(),
+    };
+    let stop = weft_core::CancellationToken::new();
+    let (connect, server) = serve_peer(nas.clone(), remote, scope.clone(), stop.clone()).await;
+    let peer = || ReadPeer::scoped(connect(), scope.clone(), nas.identity().into()).unwrap();
+
+    // Real Bootstrap/Detach on the file host, without any OS volume or syscall.
+    let bootstrap = async |mount: Arc<MountHost>, config: &Config| {
+        let info = mount
+            .bootstrap(weft_mount_bridge::BootstrapRequest {
+                mount_id: config.mount_id.clone(),
+                process: weft_file_host::mount::extension_process_identity(
+                    std::process::id(),
+                    uuid::Uuid::now_v7().to_string(),
+                )
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        config.publish_file_source(&host.file_source, &mount);
+        let mut lifetime = Lifetime::spawn(move |signals| async move {
+            let exit = native_detach(&mount, &signals.stop).await;
+            mount.close().await?;
+            Ok(exit)
+        });
+        lifetime.mount_id = Some(config.mount_id.clone());
+        if let Some(previous) = host.admission.lock().unwrap().mount.replace(lifetime) {
+            previous.replaced.cancel();
+        }
+        info.session
+    };
+    let first = peer();
+    config.remote = Some(RemoteVolume::read_only(first.clone()));
+    let mount = host
+        .files()
+        .initialize_mount(config.options())
+        .await
+        .unwrap();
+    let session = bootstrap(mount.clone(), &config).await;
+    let cache = mount.read_cache();
+    let endpoints = host.listen().unwrap();
+    let (lease, grant) = crate::LocalFileGrantLease::acquire(&endpoints.management, &workspace)
+        .await
+        .unwrap();
+    let gui = Client::unix_with_headers(
+        endpoints.platform.to_str().unwrap(),
+        crate::file_grant_headers(&workspace, &grant).unwrap(),
+    )
+    .unwrap();
+    let (transport, settings) = gui.connection().unwrap();
+    let files = FileClient::new(transport, settings);
+    assert_eq!(files.chunk(hash, 0).await.unwrap(), bytes);
+    let pin = cache.pin(&version).unwrap();
+    mount.detach(session).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), host.wait_mount_stopped())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(files.chunk(hash, 0).await.unwrap(), bytes);
+
+    let second = peer();
+    config.remote = Some(RemoteVolume::read_only(second.clone()));
+    let reopened = host.files().open_mount(config.options()).await.unwrap();
+    let session = bootstrap(reopened.clone(), &config).await;
+    first.close().await;
+    assert!(Arc::ptr_eq(&cache, &reopened.read_cache()));
+    assert_eq!(files.chunk(hash, 0).await.unwrap(), bytes);
+    assert!(host.files().files().store().open_reader(hash).is_err());
+    lease.close().await.unwrap();
+    denied(files.chunk(hash, 0).await.unwrap_err());
+    gui.close().await;
+    reopened.detach(session).await.unwrap();
+    host.wait_mount_stopped().await.unwrap();
+
+    let done = host.start_close();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !cache.snapshot().closing {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(done.completed().is_none());
+    drop(pin);
+    tokio::time::timeout(Duration::from_secs(30), done)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(host.file_source.lock().unwrap().is_none());
+    let snapshot = cache.snapshot();
+    assert_eq!(
+        (
+            snapshot.pins,
+            snapshot.requests,
+            snapshot.in_flight,
+            snapshot.resident_bytes
+        ),
+        (0, 0, 0, 0)
+    );
+    second.close().await;
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    nas.close().await.unwrap();
 }

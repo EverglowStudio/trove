@@ -147,6 +147,19 @@ impl Config {
         Ok(())
     }
 
+    // A normal native Detach leaves the daemon's last successful read route
+    // intact. A successful reopen replaces it, including a local-only route.
+    fn publish_file_source(&self, source: &crate::transport::HostFileSource, mounted: &MountHost) {
+        *source.lock().expect("host file source") =
+            self.remote
+                .as_ref()
+                .map(|volume| crate::transport::PeerFileSource {
+                    workspace: self.workspace_id.clone(),
+                    peer: volume.read_peer().clone(),
+                    cache: mounted.read_cache(),
+                });
+    }
+
     fn options(&self) -> weft_file_host::mount::MountOptions {
         weft_file_host::mount::MountOptions {
             filesystem_type: weft_mount_bridge::FileSystemType::parse("weftfs".into())
@@ -198,7 +211,6 @@ async fn native_detach(mounted: &MountHost, stop: &CancellationToken) -> Exit {
 /// The admission slot owns the completion, not an individual API observer.
 #[derive(Clone)]
 pub(crate) struct Lifetime {
-    read_peer: Option<(String, weft_file_cache::ReadPeer)>,
     opening: Opening,
     done: weft_core::task::Owned<Result<Exit>>,
     replaced: CancellationToken,
@@ -224,26 +236,21 @@ struct Signals {
 }
 
 impl Lifetime {
-    fn start(
-        files: Arc<FileHost>,
-        management: Arc<trove_management::Management>,
-        derived_activity: Arc<crate::search_warmup::DerivedActivity>,
-        file_http: Arc<std::sync::Mutex<Option<weft_core::file_http::FileHttp>>>,
-        startup_views: watch::Receiver<bool>,
-        config: Config,
-        initialize: bool,
-    ) -> Self {
+    fn start(host: &TroveHost, config: Config, initialize: bool) -> Self {
         let mount_id = config.mount_id.clone();
-        let read_peer = config
-            .remote
-            .as_ref()
-            .map(|volume| (config.workspace_id.clone(), volume.read_peer().clone()));
+        let files = host.files();
+        let management = host.management();
+        let derived_activity = host.derived_activity.clone();
+        let file_http = host.file_http.clone();
+        let file_source = host.file_source.clone();
+        let startup_views = host.startup_views.subscribe();
         let mut lifetime = Self::spawn(move |signals| async move {
             run(
                 &files,
                 management,
                 derived_activity,
                 file_http,
+                file_source,
                 startup_views,
                 config,
                 initialize,
@@ -258,7 +265,6 @@ impl Lifetime {
             .await
         });
         lifetime.mount_id = Some(mount_id);
-        lifetime.read_peer = read_peer;
         lifetime
     }
 
@@ -278,7 +284,6 @@ impl Lifetime {
             namespace: namespace_tx,
         }));
         Self {
-            read_peer: None,
             opening: weft_core::task::Owned::observe(
                 async move {
                     opening
@@ -295,17 +300,6 @@ impl Lifetime {
             namespace: namespace_rx,
             mount_id: None,
         }
-    }
-
-    pub(crate) fn file_source(&self) -> Option<crate::transport::MountFileSource> {
-        let (workspace, peer) = self.read_peer.as_ref()?;
-        let cache = self.mounted.borrow().as_ref()?.read_cache();
-        Some(crate::transport::MountFileSource {
-            workspace: workspace.clone(),
-            peer: peer.clone(),
-            cache,
-            stop: self.stop.clone(),
-        })
     }
 
     pub(crate) fn request_close(&self) {
@@ -532,15 +526,7 @@ impl TroveHost {
             {
                 return Err(Error::Invalid("mount already started or host closing"));
             }
-            let mount = Lifetime::start(
-                self.files.clone(),
-                self.management(),
-                self.derived_activity.clone(),
-                self.file_http.clone(),
-                self.startup_views.subscribe(),
-                config,
-                initialize,
-            );
+            let mount = Lifetime::start(self, config, initialize);
             let opening = mount.opening.clone();
             if let Some(previous) = admission.mount.replace(mount) {
                 previous.replaced.cancel();
@@ -599,6 +585,7 @@ async fn run<M, U, R>(
     management: Arc<trove_management::Management>,
     derived_activity: Arc<crate::search_warmup::DerivedActivity>,
     file_http: Arc<std::sync::Mutex<Option<weft_core::file_http::FileHttp>>>,
+    file_source: crate::transport::HostFileSource,
     startup_views: watch::Receiver<bool>,
     config: Config,
     initialize: bool,
@@ -693,6 +680,7 @@ where
         Ok(Mounted { path: config.path.clone(), info })
     }.await;
     if result.is_ok() {
+        config.publish_file_source(&file_source, host.as_ref().expect("attached host"));
         attached.send_replace(host.clone());
         attached_namespace.send_replace(Some(namespace.clone()));
     }

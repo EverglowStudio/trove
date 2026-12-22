@@ -74,6 +74,7 @@ pub struct TroveHost {
     derived_activity: Arc<search_warmup::DerivedActivity>,
     file_http: Arc<Mutex<Option<weft_core::file_http::FileHttp>>>,
     file_grants: Arc<transport::FileWorkspaceGrants>,
+    file_source: transport::HostFileSource,
     closing: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
     startup_views: tokio::sync::watch::Sender<bool>,
@@ -333,6 +334,7 @@ impl TroveHost {
                         cas_origin,
                         derived_activity,
                         file_http: Arc::new(Mutex::new(None)),
+                        file_source: Default::default(),
                         file_grants: Arc::new(transport::FileWorkspaceGrants::default()),
                         closing: Arc::new(AtomicBool::new(false)),
                         #[cfg(target_os = "macos")]
@@ -719,6 +721,7 @@ impl TroveHost {
         let platform_stop = self.platform_stop.clone();
         let file_http = self.file_http.clone();
         let file_grants = self.file_grants.clone();
+        let file_source = self.file_source.clone();
         let transport = admission.transport.clone();
         let management = self.management.clone();
         let files = self.files.clone();
@@ -809,6 +812,7 @@ impl TroveHost {
             );
             #[cfg(target_os = "macos")]
             let result = Error::combine(mounted, result);
+            file_source.lock().expect("host file source").take();
             // The transport's diagnostic timer has joined. Export once more
             // through this host's dispatch before FileHost drains logging.
             management.log_status();

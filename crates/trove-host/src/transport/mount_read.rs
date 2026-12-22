@@ -19,7 +19,7 @@ fn space(workspace: &str) -> ItemSpaceKey {
     }
 }
 
-async fn bind(owner: &Owner, workspace: &str, manifest: &Manifest) -> String {
+pub(crate) async fn bind(owner: &Owner, workspace: &str, manifest: &Manifest) -> String {
     owner
         .item_apply(ApplyItems {
             space: space(workspace),
@@ -58,11 +58,51 @@ async fn delete(owner: &Owner, id: String) {
         .unwrap();
 }
 
-fn denied(error: FileError) {
+pub(crate) fn denied(error: FileError) {
     assert!(
         matches!(error, FileError::Remote(ref error) if error.code == ErrorCode::PermissionDenied),
         "{error}"
     );
+}
+
+pub(crate) async fn serve_peer(
+    nas: Arc<Owner>,
+    remote: FileStore,
+    scope: PeerScope,
+    stop: CancellationToken,
+) -> (
+    impl Fn() -> Client,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let router = PeerService::new(nas.clone(), scope.clone())
+        .unwrap()
+        .register(platform_router_for_workspace(
+            nas.clone(),
+            &scope.workspace_id,
+            Arc::new(|_| Ok(())),
+        ));
+    let token = "test-read-peer-0123456789abcdef-0123456789abcdef";
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let config = LanConfig::from_pem(
+        cert.pem().as_bytes(),
+        signing_key.serialize_pem().as_bytes(),
+        token,
+    )
+    .unwrap()
+    .with_workspace_files(remote, nas.clone(), "trove", &scope.workspace_id);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("https://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_lan_service(
+        listener,
+        configured_service(router),
+        stop,
+        config,
+    ));
+    (
+        move || Client::peer(&origin, &cert.pem(), token).unwrap(),
+        server,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -92,33 +132,9 @@ async fn daemon_reads_missing_version_through_scoped_mount_cache_and_revalidates
         app_id: "trove".into(),
         workspace_id: "library".into(),
     };
-    let router = PeerService::new(nas.clone(), scope.clone())
-        .unwrap()
-        .register(platform_router_for_workspace(
-            nas.clone(),
-            "library",
-            Arc::new(|_| Ok(())),
-        ));
-    let token = "test-read-peer-0123456789abcdef-0123456789abcdef";
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    let config = LanConfig::from_pem(
-        cert.pem().as_bytes(),
-        signing_key.serialize_pem().as_bytes(),
-        token,
-    )
-    .unwrap()
-    .with_workspace_files(remote, nas.clone(), "trove", "library");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("https://{}", listener.local_addr().unwrap());
     let stop = CancellationToken::new();
-    let server = tokio::spawn(serve_lan_service(
-        listener,
-        configured_service(router),
-        stop.clone(),
-        config,
-    ));
-    let client = Client::peer(&origin, &cert.pem(), token).unwrap();
+    let (connect_peer, server) = serve_peer(nas.clone(), remote, scope.clone(), stop.clone()).await;
+    let client = connect_peer();
     let peer = ReadPeer::scoped(client.clone(), scope.clone(), nas.identity().into()).unwrap();
     let cache =
         Arc::new(FileCache::open(root.path().join("mount-cache"), Default::default()).unwrap());
@@ -131,18 +147,12 @@ async fn daemon_reads_missing_version_through_scoped_mount_cache_and_revalidates
     );
 
     let grants = Arc::new(FileWorkspaceGrants::default());
-    let mount_stop = tokio_util::sync::CancellationToken::new();
-    let access = local_file_access(
-        mac.clone(),
-        local.clone(),
-        grants.clone(),
-        Some(MountFileSource {
-            workspace: "library".into(),
-            peer: peer.clone(),
-            cache: cache.clone(),
-            stop: mount_stop.clone(),
-        }),
-    );
+    let source = Arc::new(Mutex::new(Some(PeerFileSource {
+        workspace: "library".into(),
+        peer: peer.clone(),
+        cache: cache.clone(),
+    })));
+    let access = local_file_access(mac.clone(), local.clone(), grants.clone(), source.clone());
     let http = access.http.clone();
     let socket = root.path().join("platform.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -217,7 +227,7 @@ async fn daemon_reads_missing_version_through_scoped_mount_cache_and_revalidates
         http::StatusCode::FORBIDDEN
     );
     let ticket = files.open_read(hash, 60).await.unwrap();
-    grants.revoke_token(&grant).unwrap();
+    assert!(grants.revoke(&grant, &Mutex::new(Some(http.clone()))));
     denied(files.manifest(hash).await.unwrap_err());
     assert_eq!(
         http.handle(http::Request::get(ticket.path).body(()).unwrap())
@@ -263,7 +273,7 @@ async fn daemon_reads_missing_version_through_scoped_mount_cache_and_revalidates
         .await
         .unwrap();
     assert_eq!(fresh_files.manifest(hash).await.unwrap(), version);
-    mount_stop.cancel();
+    source.lock().unwrap().take();
     denied(fresh_files.manifest(hash).await.unwrap_err());
     assert_eq!(
         fresh_files.chunk(&local_version.hash, 0).await.unwrap(),
