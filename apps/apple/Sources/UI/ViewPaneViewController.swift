@@ -1,6 +1,16 @@
 import OSLog
 import UIKit
 
+/// Keep the same visible cells throughout a fixed-height page insertion or eviction.
+/// Applying this only after the batch would first materialize an unrelated page.
+private final class PagedListFlowLayout: UICollectionViewFlowLayout {
+    var pageOffset: CGPoint?
+
+    override func targetContentOffset(forProposedContentOffset proposedContentOffset: CGPoint) -> CGPoint {
+        pageOffset ?? super.targetContentOffset(forProposedContentOffset: proposedContentOffset)
+    }
+}
+
 /// Contiguous visual section grouping `ViewRow`s under their Rust `SectionSnapshot` headers
 /// (supporting both single-level daily date headers and multi-level similarity band + cluster headers).
 struct RenderedViewSection: Equatable, Sendable {
@@ -1169,7 +1179,7 @@ final class ViewPaneViewController: UIViewController {
         }
         listContainer.addSubview(stickyHeaderView)
 
-        let flow = UICollectionViewFlowLayout()
+        let flow = PagedListFlowLayout()
         flow.scrollDirection = .vertical
         flow.minimumLineSpacing = 0
         flow.minimumInteritemSpacing = 0
@@ -1400,6 +1410,7 @@ final class ViewPaneViewController: UIViewController {
               renderedSections[0].hasVisibleHeader == sections[0].hasVisibleHeader,
               renderedSections[0].ancestorHeaders == sections[0].ancestorHeaders,
               let list = listCollectionView, list.window != nil, !list.hasUncommittedUpdates,
+              let flow = list.collectionViewLayout as? PagedListFlowLayout,
               list.numberOfSections == 1, list.numberOfItems(inSection: 0) == prior.rows.count,
               let first = prior.rows.first, let incoming = next.rows.first
         else { return false }
@@ -1415,6 +1426,12 @@ final class ViewPaneViewController: UIViewController {
         }
         let deletes = paths(removed, prior.rows.count)
         let additions = paths(inserted, next.rows.count)
+        if removed != inserted {
+            var offset = list.contentOffset
+            offset.y += CGFloat(inserted - removed) * Self.compactListRowHeight
+            flow.pageOffset = offset
+        }
+        defer { flow.pageOffset = nil }
         UIView.performWithoutAnimation {
             list.performBatchUpdates {
                 currentSnapshot = next
