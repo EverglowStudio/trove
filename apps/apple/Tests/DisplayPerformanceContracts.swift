@@ -279,9 +279,17 @@ final class DisplayPerformanceContracts: XCTestCase {
                 collection.cellForItem(at: $0)?.accessibilityIdentifier != prior
             }
             let index = try XCTUnwrap(candidates.first)
-            let identifier = try XCTUnwrap(collection.cellForItem(at: index)?.accessibilityIdentifier)
+            guard list.renderedSections.indices.contains(index.section),
+                  list.renderedSections[index.section].rows.indices.contains(index.item)
+            else { throw ProbeError("Visible list item has no rendered row") }
+            let target = list.renderedSections[index.section].rows[index.item]
+            let identifier = "trove.view.list.row." + target.rowId
+            guard identifier != prior else { throw ProbeError("Expected a different list row") }
             let start = CACurrentMediaTime()
-            list.collectionView(collection, didSelectItemAt: index)
+            guard let hit = listTitleHit(list, at: index, row: target),
+                  list.beginListTap(on: hit.target, count: 1)
+            else { throw ProbeError("Visible list title did not accept a single tap") }
+            list.finishListTap(at: hit.point)
             try await clock.until("Rust selection and visible list highlight") {
                 guard let row = list.currentSnapshot?.selection, "trove.view.list.row." + row == identifier,
                       let cell = collection.visibleCells.first(where: { $0.accessibilityIdentifier == identifier }),

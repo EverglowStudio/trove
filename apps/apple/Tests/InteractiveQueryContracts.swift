@@ -347,53 +347,81 @@ final class InteractiveQueryContracts: XCTestCase {
         }
 
         let list = pane.compactListCollectionView
-        guard list.allowsSelection, list.delegate === pane else { return false }
         for path in list.indexPathsForVisibleItems where pane.renderedSections.indices.contains(path.section) {
             let section = pane.renderedSections[path.section]
             guard section.rows.indices.contains(path.item) else { continue }
             let row = section.rows[path.item]
-            guard matchesFixture(row, page, file), page.rows.contains(row), let cell = list.cellForItem(at: path),
-                  cell.accessibilityIdentifier == "trove.view.list.row.\(row.rowId)",
-                  let label = descendant(cell.contentView, where: {
-                      ($0 as? UILabel)?.text?.trimmingCharacters(in: .whitespaces) == row.title
-                  }), hit(label, in: cell)
+            guard matchesFixture(row, page, file), page.rows.contains(row),
+                  listTitleHit(pane, at: path, row: row) != nil
             else { continue }
             return true
         }
         return false
     }
 
-    private func descendant(_ parent: UIView, where matches: (UIView) -> Bool) -> UIView? {
-        for child in parent.subviews {
-            if matches(child) { return child }
-            if let nested = descendant(child, where: matches) { return nested }
-        }
-        return nil
+    private func hit(_ view: UIView) -> Bool {
+        presentedHit(view)?.target.isDescendant(of: view) == true
     }
+}
 
-    // Inspect presentation layers at a display callback, then route the same point
-    // through the foreground window. This does not measure physical scanout or HID.
-    private func hit(_ view: UIView, in cell: UICollectionViewCell? = nil) -> Bool {
-        guard let window = view.window, window.isKeyWindow, window.windowScene?.activationState == .foregroundActive,
-              window.rootViewController?.presentedViewController == nil,
-              let screen = window.layer.presentation(), let layer = view.layer.presentation()
-        else { return false }
-        let point = layer.convert(CGPoint(x: layer.bounds.midX, y: layer.bounds.midY), to: screen)
-        var node: UIView? = view
-        while let current = node {
-            guard !current.isHidden, current.alpha > 0.01, let rendered = current.layer.presentation(),
-                  !rendered.isHidden, rendered.opacity > 0.01, !rendered.bounds.isEmpty,
-                  !current.clipsToBounds || rendered.bounds.contains(rendered.convert(point, from: screen))
-            else { return false }
-            node = current.superview
-        }
-        guard let target = window.hitTest(point, with: nil) else { return false }
-        // UILabel itself ignores input. Its enclosing cell must receive the click.
-        if let cell {
-            return !(target is UIControl) && target.isDescendant(of: cell)
-        }
-        return target.isDescendant(of: view)
+// E03 probes readiness without mutating the pane's tap state. E06 drives the same hit.
+@MainActor
+func listTitleHit(
+    _ pane: ViewPaneViewController, at path: IndexPath, row: ViewRow
+) -> (target: UIView, point: CGPoint)? {
+    let list = pane.compactListCollectionView
+    guard pane.currentSnapshot?.layout == .list, !list.allowsSelection, list.delegate === pane,
+          list.gestureRecognizers?.contains(where: { recognizer in
+              guard let tap = recognizer as? UITapGestureRecognizer else { return false }
+              return tap.delegate === pane && tap.isEnabled && tap.numberOfTapsRequired == 1
+                  && tap.numberOfTouchesRequired == 1 && !tap.delaysTouchesBegan
+                  && !tap.delaysTouchesEnded && !tap.cancelsTouchesInView
+          }) == true,
+          let cell = list.cellForItem(at: path), list.indexPath(for: cell) == path,
+          cell.accessibilityIdentifier == "trove.view.list.row.\(row.rowId)",
+          let label = descendant(cell.contentView, where: {
+              ($0 as? UILabel)?.text?.trimmingCharacters(in: .whitespaces) == row.title
+          }), let hit = presentedHit(label)
+    else { return nil }
+    let point = hit.window.convert(hit.point, to: list)
+    guard list.indexPathForItem(at: point) == path else { return nil }
+    var node: UIView? = hit.target
+    while let view = node {
+        if view is UIControl { return nil }
+        if view === cell { return (hit.target, point) }
+        node = view.superview
     }
+    return nil
+}
+
+@MainActor
+private func descendant(_ parent: UIView, where matches: (UIView) -> Bool) -> UIView? {
+    for child in parent.subviews {
+        if matches(child) { return child }
+        if let nested = descendant(child, where: matches) { return nested }
+    }
+    return nil
+}
+
+// Inspect presentation layers at a display callback, then route the same point
+// through the foreground window. This does not measure physical scanout or HID.
+@MainActor
+private func presentedHit(_ view: UIView) -> (target: UIView, window: UIWindow, point: CGPoint)? {
+    guard let window = view.window, window.isKeyWindow, window.windowScene?.activationState == .foregroundActive,
+          window.rootViewController?.presentedViewController == nil,
+          let screen = window.layer.presentation(), let layer = view.layer.presentation()
+    else { return nil }
+    let point = layer.convert(CGPoint(x: layer.bounds.midX, y: layer.bounds.midY), to: screen)
+    var node: UIView? = view
+    while let current = node {
+        guard !current.isHidden, current.alpha > 0.01, let rendered = current.layer.presentation(),
+              !rendered.isHidden, rendered.opacity > 0.01, !rendered.bounds.isEmpty,
+              !current.clipsToBounds || rendered.bounds.contains(rendered.convert(point, from: screen))
+        else { return nil }
+        node = current.superview
+    }
+    guard let target = window.hitTest(point, with: nil) else { return nil }
+    return (target, window, point)
 }
 
 private struct Failure: Error, CustomStringConvertible {
