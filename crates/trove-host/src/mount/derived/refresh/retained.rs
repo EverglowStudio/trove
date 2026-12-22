@@ -164,13 +164,17 @@ impl TaggedBinding {
         } else {
             // A title edit is covered only on the retained Artifact. The
             // caller excludes title filters and revisits all Work siblings.
-            (summary.title_item_ids.is_empty()
-                || (!summary.untyped_titles
-                    && summary.title_item_ids.len() == 1
+            let titles_match = if summary.title_item_ids.is_empty() {
+                tag_count == 1 && summary.title_types.is_empty()
+            } else {
+                summary.title_item_ids.len() == 1
                     && summary.title_item_ids.contains(&binding.artifact)
                     && summary.title_types.len() == 2
                     && summary.title_types.contains(CATALOG_TYPE)
-                    && summary.title_types.contains(ARTIFACT_TYPE)))
+                    && summary.title_types.contains(ARTIFACT_TYPE)
+            };
+            !summary.untyped_titles
+                && titles_match
                 && summary.properties.iter().all(|key| {
                     matches!(
                         key.as_str(),
