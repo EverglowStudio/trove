@@ -5,7 +5,50 @@ import TroveFfiApple
 /// Production code always passes real `TroveUiApp` / `TroveUi*` handles; tests may also
 /// inject deterministic in-memory Rust-contract drivers when no provisioned DB is present.
 
-protocol UiWorkspaceDriver: AnyObject, Sendable {
+extension HostTask {
+    var native: UiTaskRef {
+        UiTaskRef(sessionId: sessionId, generation: generation, taskId: taskId)
+    }
+}
+
+protocol UiWorkDriver: AnyObject, Sendable {
+    func pendingWorkJson() throws -> String
+    func completeWorkJson(task: UiTaskRef, replyJson: String) async throws -> UiWorkResult
+    func workDisposition(task: UiTaskRef) throws -> UiWorkDisposition
+    func reconcileWork() async throws -> UiWorkState
+    func acknowledgeWork(task: UiTaskRef) throws -> Bool
+}
+
+extension UiWorkDriver {
+    /// Retry only a lost delivery of this exact result. Never repeat the native operation.
+    func submit(_ identity: HostTask, json: String) async throws -> UiWorkResult {
+        let result: UiWorkResult
+        do {
+            result = try await completeWorkJson(task: identity.native, replyJson: json)
+        } catch {
+            switch try workDisposition(task: identity.native) {
+            case .accepted:
+                result = UiWorkResult(disposition: .accepted, state: try await reconcileWork())
+            case .retired:
+                result = UiWorkResult(disposition: .retired, state: try await reconcileWork())
+            case .outstanding:
+                result = try await completeWorkJson(task: identity.native, replyJson: json)
+            default:
+                throw error
+            }
+        }
+        switch result.disposition {
+        case .accepted, .duplicate, .retired:
+            return result
+        case .busy:
+            throw UiError(code: .resourceExhausted, message: "Too many unacknowledged work receipts")
+        default:
+            throw UiError(code: .failedPrecondition, message: "Host result did not match its active request")
+        }
+    }
+}
+
+protocol UiWorkspaceDriver: UiWorkDriver {
     func snapshot() throws -> UiSnapshotEnvelope
     func states() -> UniFfiStream<UiSnapshotEnvelope>
     func facts() -> UniFfiStream<UiFactEvent>
@@ -36,7 +79,7 @@ extension UiWorkspaceDriver {
 
 protocol UiViewDriver: AnyObject, Sendable {
     func snapshot() throws -> UiSnapshotEnvelope
-    func states() -> UniFfiStream<UiSnapshotEnvelope>
+    func rowUpdates() -> UniFfiStream<UiRowFrame>
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
     func setViewportAnchor(
@@ -155,7 +198,7 @@ extension UiActionCenterDriver {
     }
 }
 
-protocol UiMediaStageDriver: AnyObject, Sendable {
+protocol UiMediaStageDriver: UiWorkDriver {
     func snapshot() throws -> UiSnapshotEnvelope
     func states() -> UniFfiStream<UiSnapshotEnvelope>
     func facts() -> UniFfiStream<UiFactEvent>
@@ -184,8 +227,6 @@ protocol UiMediaStageDriver: AnyObject, Sendable {
         activateAudio: Bool
     ) async throws -> UiSnapshotEnvelope?
     func activeMedia() -> TroveLibraryMedia?
-    func pendingWorkJson() throws -> String
-    func completeWorkJson(taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope
     func close() async throws -> UiCloseReport
 }
 
@@ -251,13 +292,11 @@ extension UiMediaStageDriver {
     }
 }
 
-protocol UiThumbnailsDriver: AnyObject, Sendable {
+protocol UiThumbnailsDriver: UiWorkDriver {
     func snapshot() throws -> UiSnapshotEnvelope
     func states() -> UniFfiStream<UiSnapshotEnvelope>
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
-    func pendingWorkJson() throws -> String
-    func completeWorkJson(taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope
     func close() async throws -> UiCloseReport
 }
 
@@ -322,6 +361,8 @@ protocol UiViewEditorDriver: AnyObject, Sendable {
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
     func reconcilePendingSaveAs() async throws -> UiSnapshotEnvelope
     func pendingSaveAsJson() throws -> String?
+    func saveAsCheckpoint() throws -> UiSaveAsCheckpoint?
+    func confirmSaveAsCheckpoint(token: String, committedLedgerJson: String?) throws -> Bool
     func close() async throws -> UiCloseReport
 }
 
@@ -340,10 +381,11 @@ extension UiViewEditorDriver {
 
 protocol UiManagementDriver: AnyObject, Sendable {
     func snapshot() throws -> UiSnapshotEnvelope
-    func states() -> UniFfiStream<UiSnapshotEnvelope>
+    func rowUpdates() -> UniFfiStream<UiRowFrame>
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
     func dispatchSubscriptionJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func refreshSubscriptionClock() async throws -> UiSnapshotEnvelope
     func dispatchRouteJson(intentJson: String) async throws -> UiSnapshotEnvelope
     func dispatchActivityJson(intentJson: String) async throws -> UiSnapshotEnvelope
     func pauseJob(runCommandId: String) async throws -> UiSnapshotEnvelope
@@ -1022,5 +1064,97 @@ extension TroveUiApp: UiAppDriver {
             managementToken: managementToken,
             workspaceId: workspaceId
         )
+    }
+}
+
+// A cursor belongs to one stream reader. Commands may publish a newer full
+// snapshot independently but never advance this stream's patch baseline.
+struct UiRowCursor<Model: UiRowModel> {
+    typealias Delivery = (envelope: UiSnapshotEnvelope, model: Model)
+    private var session: String?
+    private var generation: UInt64 = 0
+    private var revision: UInt64 = 0
+    private var baseline: Model?
+    private var retired = Set<String>()
+
+    private enum Invalid: Error { case frame }
+
+    mutating func receive(_ frame: UiRowFrame, reload: () throws -> UiSnapshotEnvelope) throws -> Delivery? {
+        let envelope = frame.snapshot
+        guard UUID(uuidString: frame.sessionId) != nil, !retired.contains(frame.sessionId) else { return nil }
+        let same = session == frame.sessionId
+        if same && outdated(envelope) { return nil }
+        do {
+            var model = try UiJson.decode(Model.self, from: envelope.json)
+            if let base = frame.base {
+                guard same, generation == envelope.generation, revision == base,
+                      base < UInt64.max, envelope.revision == base + 1, let baseline,
+                      model.canApplyRows(from: baseline) else { throw Invalid.frame }
+                let lists = try Self.merge(frame.lists, header: model, previous: baseline)
+                model.installRowLists(lists)
+            } else if !frame.lists.isEmpty {
+                throw Invalid.frame
+            }
+            return commit(envelope, model, frame.sessionId)
+        } catch {
+            // A new authoritative snapshot can already be ahead of the bad
+            // frame. Never apply the discarded batch on top of that snapshot.
+            let current = try reload()
+            if session != nil && outdated(current) { return nil }
+            let model = try UiJson.decode(Model.self, from: current.json)
+            return commit(current, model, session ?? frame.sessionId)
+        }
+    }
+
+    private func outdated(_ next: UiSnapshotEnvelope) -> Bool {
+        next.generation < generation || (next.generation == generation && next.revision <= revision)
+    }
+
+    private mutating func commit(_ envelope: UiSnapshotEnvelope, _ model: Model, _ id: String) -> Delivery {
+        if let session, session != id { retired.insert(session) }
+        session = id
+        generation = envelope.generation
+        revision = envelope.revision
+        baseline = model
+        return (envelope, model)
+    }
+
+    private static func merge(_ batches: [UiRowBatch], header: Model, previous: Model) throws -> [[Model.Row]] {
+        let old = previous.rowLists
+        var lists = header.rowLists
+        guard old.count == lists.count, batches.count == lists.count,
+              lists.allSatisfy({ $0.isEmpty }) else { throw Invalid.frame }
+        var seen = Set<Int>()
+        for batch in batches {
+            let index = batch.column.map { Int($0) + 1 } ?? 0
+            guard lists.indices.contains(index), seen.insert(index).inserted else { throw Invalid.frame }
+            let source = old[index]
+            guard source.count == Int(batch.beforeCount) else { throw Invalid.frame }
+            let size = Int(batch.afterCount)
+            var rows: [Model.Row] = []
+            for run in batch.runs {
+                let count = Int(run.count)
+                guard count > 0, count <= size - rows.count else { throw Invalid.frame }
+                switch (run.start, run.json) {
+                case let (.some(offset), nil):
+                    let start = Int(offset)
+                    guard start <= source.count, count <= source.count - start else { throw Invalid.frame }
+                    if start == 0 && count == source.count && count == size {
+                        rows = source
+                    } else {
+                        rows.append(contentsOf: source[start..<(start + count)])
+                    }
+                case let (nil, .some(json)):
+                    let inserted = try UiJson.decode([Model.Row].self, from: json)
+                    guard inserted.count == count else { throw Invalid.frame }
+                    rows.append(contentsOf: inserted)
+                default:
+                    throw Invalid.frame
+                }
+            }
+            guard rows.count == size else { throw Invalid.frame }
+            lists[index] = rows
+        }
+        return lists
     }
 }

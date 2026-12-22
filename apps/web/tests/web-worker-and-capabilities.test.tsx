@@ -1,3 +1,6 @@
+import { emptyLedger, idleEditor } from "./save-as-fixture.ts";
+import type { RowSessionHandle } from "../src/worker/row-frames.ts";
+import { resetStream, seededActivity } from "./row-fixtures.ts";
 import { afterEach, describe, expect, it } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -48,9 +51,7 @@ import type {
   WorkerOutboundMessage,
 } from "../src/worker/protocol.ts";
 import type {
-  WorkerActivityBridge,
   WorkerAsyncStream,
-  WorkerSessionHandle,
   WorkerSnapshotEnvelope,
   WorkerWasmBackend,
 } from "../src/worker/runtime.ts";
@@ -143,10 +144,11 @@ function createFakeSession<TSnap, TIntent>(
   reduce: (current: TSnap, intent: TIntent) => TSnap,
   onClose?: () => void,
 ): {
-  readonly handle: WorkerSessionHandle;
+  readonly handle: RowSessionHandle;
   readonly pushSnapshot: (next: TSnap, revisionOverride?: number, generationOverride?: number) => void;
   readonly receivedIntents: TIntent[];
 } {
+  const rowId = crypto.randomUUID();
   let state = initial;
   let revision = 1;
   let generation = 1;
@@ -159,7 +161,8 @@ function createFakeSession<TSnap, TIntent>(
     json: JSON.stringify(snap),
   });
 
-  const handle: WorkerSessionHandle = {
+  const handle: RowSessionHandle = {
+    rowUpdates: () => resetStream(rowId, handle.states(), handle.snapshot()),
     snapshot: () => toEnvelope(state),
     states: () => {
       const stream = new FakePushStream<WorkerSnapshotEnvelope>();
@@ -466,7 +469,7 @@ function createFakeWorkerBackend(options: {
         () => closedSessions.push("action_center"),
       );
 
-      let activityState: ActivitySnapshot = {
+      const initialActivity: ActivitySnapshot = {
         node_id: config.nodeId ?? "web-worker",
         workspace_id: config.workspaceId,
         jobs: [
@@ -553,9 +556,9 @@ function createFakeWorkerBackend(options: {
         closed: false,
       };
 
-      const activityBridge: WorkerActivityBridge = {
-        snapshot: () => activityState,
-        dispatch: async (intent: ActivityIntent) => {
+      const activity = seededActivity(createFakeSession<ActivitySnapshot, ActivityIntent>(
+        initialActivity,
+        (activityState, intent) => {
           dispatchedActivityIntents.push(intent);
           if (intent.kind === "set_job_expanded") {
             activityState = {
@@ -583,12 +586,12 @@ function createFakeWorkerBackend(options: {
           }
           return activityState;
         },
-        close: async () => {
-          closedSessions.push("activity");
-        },
-      };
+        () => closedSessions.push("activity"),
+      ).handle);
 
       const app = {
+        openActivity: activity.openActivity,
+        ...emptyLedger(config.workspaceId),
         openConnection: () => connSession.handle,
         openInspector: () => inspectorSession.handle,
         openActionCenter: () => actionSession.handle,
@@ -716,7 +719,7 @@ function createFakeWorkerBackend(options: {
             },
             () => closedSessions.push("view_editor"),
           );
-          return editorSession.handle;
+          return idleEditor(editorSession.handle);
         },
         listViewsJson: async () =>
           JSON.stringify({
@@ -748,7 +751,11 @@ function createFakeWorkerBackend(options: {
         },
       };
 
-      return { library, app, activity: activityBridge, opfsSupported: true };
+      return {
+        library, app, opfsSupported: true,
+        activityExecutor: config.mode === "https_remote" && config.managementAuthorized
+          ? activity.activityExecutor : null,
+      };
     },
     releaseReference: (handle) => {
       releasedHandles.push(handle);
@@ -1189,7 +1196,7 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
     const render = mountReact(
       <WebWorkspaceView
         client={client}
-        onOpenMediaRow={(row) => openedMediaRows.push(row)}
+        onOpenMediaRow={(row) => { openedMediaRows.push(row); }}
       />,
     );
 
@@ -1277,15 +1284,10 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
       );
       expect(editorMountToggle?.disabled).toBe(true);
 
-      // Verify JobsActivityPanel renders two-level ProgressRow with expandable target and disabled controls in OPFS mode
-      expect(render.container.querySelector('[data-testid="jobs-activity-panel"]')).not.toBeNull();
-      const expandJobBtn = render.container.querySelector('[data-testid="progress-expand-toggle"]');
-      expect(expandJobBtn).not.toBeNull();
-      await act(async () => {
-        fireEvent(expandJobBtn!, "click");
-        await flushMicrotasks();
-      });
-      expect(render.container.textContent).toContain("clip-a.mp4");
+      // OPFS cannot authorize management or expose job data.
+      expect(render.container.querySelector('[data-testid="jobs-activity-unavailable"]')).not.toBeNull();
+      expect(render.container.querySelector('[data-testid="activity-refresh-button"]')?.disabled).toBe(true);
+      expect(client.activityStore.getSnapshot().jobs).toHaveLength(0);
 
       // Open media via Play Selected button -> forwards row to media stage
       const playSelectedBtn = render.container.querySelector('[data-testid="web-cap-playback"]');
@@ -1296,6 +1298,22 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
       });
       expect(openedMediaRows).toHaveLength(1);
       expect(openedMediaRows[0]?.work_id).toBe("work-1");
+
+      // The same panel exposes expandable targets after management authorization.
+      await act(async () => {
+        await client.connectHttpsRemote({
+          workspaceId: "ws-jobs", url: "https://nas.example.test", token: "jobs-token",
+          writable: true, managementAuthorized: true,
+        });
+      });
+      expect(render.container.querySelector('[data-testid="jobs-activity-panel"]')).not.toBeNull();
+      const expandJobBtn = render.container.querySelector('[data-testid="progress-expand-toggle"]');
+      expect(expandJobBtn).not.toBeNull();
+      await act(async () => {
+        fireEvent(expandJobBtn!, "click");
+        await flushMicrotasks();
+      });
+      expect(render.container.textContent).toContain("clip-a.mp4");
 
       // Switch to read-only HTTPS remote -> rating controls become disabled with exact reason
       await act(async () => {
@@ -1341,7 +1359,7 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       readonly managementNodeId: string | null;
     }> = [];
     let currentJobState = "running";
-    let watchController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const watch: { controller: ReadableStreamDefaultController<Uint8Array> | null } = { controller: null };
 
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -1383,7 +1401,7 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       if (rpcMethod === "WatchJobProgress") {
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
-            watchController = controller;
+            watch.controller = controller;
             if (currentJobState !== "running") return;
             controller.enqueue(
               encodeConnectJsonFrame({
@@ -1443,7 +1461,7 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
             );
           },
           cancel() {
-            watchController = null;
+            watch.controller = null;
           },
         });
         return new Response(stream, {
@@ -1657,7 +1675,7 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       expect(render.container.querySelector('[data-testid="activity-refresh-button"]')?.disabled).toBe(true);
     } finally {
       try {
-        watchController?.close();
+        watch.controller?.close();
       } catch {
         // Ignore already-closed test stream
       }

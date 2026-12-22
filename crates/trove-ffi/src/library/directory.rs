@@ -50,7 +50,7 @@ pub(super) struct Directory {
     pub pending: bool,
     stamp: Option<ItemSpaceState>,
     observed: Option<ItemSpaceState>,
-    read: Option<(TaskId, Kind)>,
+    read: Option<TaskId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +109,65 @@ pub(super) enum Query {
         parent: Option<String>,
         anchor: Option<LibraryEntry>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Cursor {
+    First {
+        parent: Option<String>,
+    },
+    Next {
+        parent: Option<String>,
+        after: String,
+    },
+    Window {
+        parent: Option<String>,
+        anchor: Option<(String, Option<String>)>,
+    },
+}
+
+impl Cursor {
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Window { .. } => Kind::Proof,
+            Self::First { .. } => Kind::First,
+            Self::Next { .. } => Kind::Next,
+        }
+    }
+}
+
+impl Query {
+    pub fn cursor(&self) -> Cursor {
+        match self {
+            Self::Children {
+                parent,
+                expected: None,
+                ..
+            } => Cursor::First {
+                parent: parent.clone(),
+            },
+            Self::Children {
+                parent,
+                after,
+                expected: Some(_),
+            } => Cursor::Next {
+                parent: parent.clone(),
+                after: after.clone(),
+            },
+            Self::Window { parent, anchor } => Cursor::Window {
+                parent: parent.clone(),
+                anchor: anchor
+                    .as_ref()
+                    .map(|row| (row.item_id.clone(), row.entry_id.clone())),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Read {
+    pub cursor: Cursor,
+    pub result: Result<Loaded>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,9 +288,7 @@ impl Directory {
     }
 
     fn cancel(&mut self, cx: &mut Decisions<'_>) {
-        if let Some((id, _)) = self.read.take() {
-            cx.cancel(id);
-        }
+        cx.cancel_slot(&mut self.read);
     }
 
     pub fn admit(&self, navigation: &Navigation) -> Result<()> {
@@ -281,12 +338,14 @@ impl Directory {
         self.page.loading = true;
         self.pending = true;
         self.validate = false;
-        let id = cx.run(Query::Children {
-            parent: self.page.parent_item_id.clone(),
-            after: self.page.through.clone(),
-            expected: if next { self.stamp.clone() } else { None },
-        });
-        self.read = Some((id, if next { Kind::Next } else { Kind::First }));
+        cx.run_latest(
+            &mut self.read,
+            Query::Children {
+                parent: self.page.parent_item_id.clone(),
+                after: self.page.through.clone(),
+                expected: if next { self.stamp.clone() } else { None },
+            },
+        );
         Ok(())
     }
 
@@ -301,9 +360,10 @@ impl Directory {
         self.page.error = None;
     }
 
-    fn loaded(&mut self, result: &Result<Loaded>, cx: &mut Decisions<'_>) -> Result<()> {
-        let (_, kind) = self.read.take().ok_or(LibraryError::Worker)?;
-        let page = result.as_ref().map_err(|e| *e).and_then(|page| {
+    fn loaded(&mut self, reply: &Read, cx: &mut Decisions<'_>) -> Result<()> {
+        self.read = None;
+        let kind = reply.cursor.kind();
+        let page = reply.result.as_ref().map_err(|e| *e).and_then(|page| {
             if page.entries.len() > LIBRARY_PAGE_SIZE as usize {
                 Err(LibraryError::Integrity)
             } else if kind != Kind::First && self.page.revision == u64::MAX {
@@ -352,12 +412,28 @@ impl Directory {
 
 impl Feature for Directory {
     type Intent = Intent;
-    type Reply = Result<Loaded>;
+    type Reply = Read;
+    type ExpectedReply = Cursor;
+
+    fn expected(work: &Query) -> Cursor {
+        work.cursor()
+    }
+
+    fn accepts(&self, id: TaskId, expected: &Cursor, reply: &Read) -> bool {
+        self.read == Some(id)
+            && expected == &reply.cursor
+            && (expected.kind() != Kind::Next
+                || reply.result.as_ref().ok().is_none_or(|loaded| {
+                    self.stamp
+                        .as_ref()
+                        .is_some_and(|stamp| same_stamp(stamp, &loaded.stamp))
+                }))
+    }
     type Work = Query;
     type Fact = Fact;
     type View = Page;
     type Metric = LibraryMetric;
-    const SCHEMA: &'static str = "trove.library.directory.v1";
+    const SCHEMA: &'static str = "trove.library.directory.v2";
 
     fn view(&self) -> Page {
         self.page.clone()
@@ -411,11 +487,13 @@ impl Feature for Directory {
             Send(Intent::Validate) => {
                 if !self.page.closing && self.validate {
                     self.validate = false;
-                    let id = cx.run(Query::Window {
-                        parent: self.page.parent_item_id.clone(),
-                        anchor: self.page.entries.first().cloned(),
-                    });
-                    self.read = Some((id, Kind::Proof));
+                    cx.run_latest(
+                        &mut self.read,
+                        Query::Window {
+                            parent: self.page.parent_item_id.clone(),
+                            anchor: self.page.entries.first().cloned(),
+                        },
+                    );
                 }
                 Ok(())
             }

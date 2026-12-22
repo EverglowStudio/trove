@@ -37,6 +37,9 @@
  *     counts, terminal preservation, and durable `u64::MAX` rating journal replay.
  */
 
+import { emptyLedger } from "./save-as-fixture.ts";
+import type { RowSessionHandle } from "../src/worker/row-frames.ts";
+import { resetStream } from "./row-fixtures.ts";
 import { describe, expect, it } from "bun:test";
 import { useState } from "react";
 import {
@@ -73,7 +76,6 @@ import {
 import type {
   WorkerAsyncStream,
   WorkerLibraryHandle,
-  WorkerSessionHandle,
   WorkerSnapshotEnvelope,
   WorkerUiAppHandle,
 } from "../src/worker/runtime.ts";
@@ -142,9 +144,10 @@ function createFakeSession<TSnap, TIntent>(
   initial: TSnap,
   reduce: (current: TSnap, intent: TIntent) => TSnap,
 ): {
-  readonly handle: WorkerSessionHandle;
+  readonly handle: RowSessionHandle;
   readonly receivedIntents: TIntent[];
 } {
+  const rowId = crypto.randomUUID();
   let state = initial;
   let revision = 1;
   const streams = new Set<FakePushStream<WorkerSnapshotEnvelope>>();
@@ -156,31 +159,30 @@ function createFakeSession<TSnap, TIntent>(
     json: JSON.stringify(state),
   });
 
-  return {
-    receivedIntents,
-    handle: {
-      snapshot: () => envOf(),
-      states: () => {
-        const s = new FakePushStream<WorkerSnapshotEnvelope>();
-        streams.add(s);
-        return s;
-      },
-      dispatchJson: async (intentJson: string) => {
-        const intent = JSON.parse(intentJson) as TIntent;
-        receivedIntents.push(intent);
-        state = reduce(state, intent);
-        revision += 1;
-        const env = envOf();
-        for (const s of streams) s.push(env);
-        return env;
-      },
-      close: async () => {
-        for (const s of streams) s.cancel();
-        streams.clear();
-        return { clean: true, errors: [] };
-      },
+  const handle: RowSessionHandle = {
+    snapshot: () => envOf(),
+    rowUpdates: () => resetStream(rowId, handle.states(), handle.snapshot()),
+    states: () => {
+      const s = new FakePushStream<WorkerSnapshotEnvelope>();
+      streams.add(s);
+      return s;
+    },
+    dispatchJson: async (intentJson: string) => {
+      const intent = JSON.parse(intentJson) as TIntent;
+      receivedIntents.push(intent);
+      state = reduce(state, intent);
+      revision += 1;
+      const env = envOf();
+      for (const s of streams) s.push(env);
+      return env;
+    },
+    close: async () => {
+      for (const s of streams) s.cancel();
+      streams.clear();
+      return { clean: true, errors: [] };
     },
   };
+  return { receivedIntents, handle };
 }
 
 interface MockWasmBindingsHarness {
@@ -354,6 +356,7 @@ function createMockWasmBindings(options: {
     );
 
     return {
+      ...emptyLedger(workspaceId),
       openConnection: () => connCtrl.handle,
       openInspector: () => inspectorSession.handle,
       openActionCenter: () => actionSession.handle,
@@ -569,7 +572,7 @@ function decodeConnectRequestJson(body: BodyInit | null | undefined): Record<str
 
 describe("Web activity worker contract (a): D01/D03 3-target streaming job through Rust TroveUiActivity", () => {
   it("drives ActivityIntent -> pending_work -> ConnectRPC executor -> complete_work -> JobsActivityPanel with real management.proto fields", async () => {
-    let watchHandle: WatchStreamHandle | null = null;
+    const watch: { handle: WatchStreamHandle | null } = { handle: null };
     const rpcLog: string[] = [];
 
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -608,7 +611,7 @@ describe("Web activity worker contract (a): D01/D03 3-target streaming job throu
           String(body.commandId ?? ""),
           init?.signal ?? undefined,
         );
-        watchHandle = created.handle;
+        watch.handle = created.handle;
         return created.response;
       }
 
@@ -691,11 +694,11 @@ describe("Web activity worker contract (a): D01/D03 3-target streaming job throu
       });
 
       expect(mockBindings.openedActivities).toHaveLength(1);
-      expect(watchHandle).not.toBeNull();
+      expect(watch.handle).not.toBeNull();
 
       // Push D01/D03 ConnectRPC frame split across two chunks!
       await act(async () => {
-        watchHandle!.pushFrame(
+        watch.handle!.pushFrame(
           {
             observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
             state: "TASK_STATE_RUNNING",
@@ -848,7 +851,7 @@ describe("Web activity worker contract (a): D01/D03 3-target streaming job throu
       expect(render.container.textContent).toContain("video-c.mp4");
       expect(render.container.querySelectorAll('[data-testid="target-stage-meter"]')).toHaveLength(2);
     } finally {
-      watchHandle?.closeClean();
+      watch.handle?.closeClean();
       render.cleanup();
       await client.close();
     }
@@ -862,7 +865,7 @@ describe("Web activity worker contract (a): D01/D03 3-target streaming job throu
 describe("Web activity worker contract (b): D02 target departure, guards, durable transitions, D04 stall vs disconnect", () => {
   it("reconciles departed targets honestly across pages, rejects retired observation_id, accepts post-gen durable Pause, and separates live 0 B/s stall from >1s disconnect", async () => {
     let clockMs = 1_000;
-    let watchHandle: WatchStreamHandle | null = null;
+    const watch: { handle: WatchStreamHandle | null } = { handle: null };
     let releaseDurablePage1: (() => void) | null = null;
     let listTargetCalls = 0;
 
@@ -899,7 +902,7 @@ describe("Web activity worker contract (b): D02 target departure, guards, durabl
           String(bodyJson.commandId ?? ""),
           init?.signal ?? undefined,
         );
-        watchHandle = created.handle;
+        watch.handle = created.handle;
         return created.response;
       }
 
@@ -1007,7 +1010,7 @@ describe("Web activity worker contract (b): D02 target departure, guards, durabl
       });
 
       await act(async () => {
-        watchHandle!.pushFrame({
+        watch.handle!.pushFrame({
           observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
           state: "TASK_STATE_RUNNING",
           phase: "TASK_PHASE_SOURCE_DOWNLOAD",
@@ -1061,7 +1064,7 @@ describe("Web activity worker contract (b): D02 target departure, guards, durabl
       // Frame 2 (gen 2, obs-b): Target A departs while B continues!
       clockMs = 1_500;
       await act(async () => {
-        watchHandle!.pushFrame({
+        watch.handle!.pushFrame({
           observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
           state: "TASK_STATE_RUNNING",
           phase: "TASK_PHASE_SOURCE_DOWNLOAD",
@@ -1124,7 +1127,7 @@ describe("Web activity worker contract (b): D02 target departure, guards, durabl
       // Retired observation_id (`obs-a`) MUST be rejected by Rust ObservationGuard!
       clockMs = 1_800;
       await act(async () => {
-        watchHandle!.pushFrame({
+        watch.handle!.pushFrame({
           observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
           state: "TASK_STATE_RUNNING",
           phase: "TASK_PHASE_SOURCE_DOWNLOAD",
@@ -1154,7 +1157,7 @@ describe("Web activity worker contract (b): D02 target departure, guards, durabl
       ] as const) {
         clockMs = stepClock;
         await act(async () => {
-          watchHandle!.pushFrame({
+          watch.handle!.pushFrame({
             observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
             state: "TASK_STATE_RUNNING",
             phase: "TASK_PHASE_SOURCE_DOWNLOAD",
@@ -1227,9 +1230,9 @@ describe("Web activity worker contract (b): D02 target departure, guards, durabl
       expect(pausedJob.progress.waiting_reason).toBe("paused");
       expect(pausedJob.supports_pause).toBe(false);
       expect(pausedJob.supports_resume).toBe(true);
-      expect(watchHandle!.isAborted()).toBe(true);
+      expect(watch.handle!.isAborted()).toBe(true);
     } finally {
-      watchHandle?.closeClean();
+      watch.handle?.closeClean();
       render.cleanup();
       await client.close();
     }
@@ -2313,7 +2316,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
 
   it("keeps MediaStage video mounted across switches, preserves terminal state & units across restart, folds D06 counts, and replays u64::MAX ratings", async () => {
     const sharedJournalStorage = createMemoryCommandJournalStorage();
-    let watchHandle: WatchStreamHandle | null = null;
+    const watch: { handle: WatchStreamHandle | null } = { handle: null };
     let durableState = "running";
 
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -2346,7 +2349,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
           String(body.commandId ?? ""),
           init?.signal ?? undefined,
         );
-        watchHandle = created.handle;
+        watch.handle = created.handle;
         return created.response;
       }
 
@@ -2424,7 +2427,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
       );
 
       await act(async () => {
-        watchHandle!.pushFrame({
+        watch.handle!.pushFrame({
           observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
           state: "TASK_STATE_RUNNING",
           phase: "TASK_PHASE_TRANSCODE",
@@ -2446,7 +2449,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
           ],
         });
         durableState = "completed";
-        watchHandle!.pushFrame({
+        watch.handle!.pushFrame({
           observationStatus: "PROGRESS_OBSERVATION_STATUS_COMPLETED",
           state: "TASK_STATE_SUCCEEDED",
           phase: "TASK_PHASE_DONE",
@@ -2466,7 +2469,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
           ],
         });
         // Delayed non-terminal frame MUST NEVER regress terminal succeeded job!
-        watchHandle!.pushFrame({
+        watch.handle!.pushFrame({
           observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
           state: "TASK_STATE_RUNNING",
           phase: "TASK_PHASE_TRANSCODE",
@@ -2526,7 +2529,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
         await client1.close();
       });
     } finally {
-      watchHandle?.closeClean();
+      watch.handle?.closeClean();
       render.cleanup();
     }
 
@@ -2979,7 +2982,7 @@ describe("Web activity authoritative can_pause / can_resume: UUID one-shot captu
 describe("Web activity D02 first-expand contract (durable_targets_loaded)", () => {
   it("loads durable page 1 containing queued C when active samples A & B arrive before first expand, merges live speeds & real names, and loses zero items across collapse & re-expand", async () => {
     const MiB = 1024 * 1024;
-    let watchHandle: WatchStreamHandle | null = null;
+    const watch: { handle: WatchStreamHandle | null } = { handle: null };
     const listTargetCursors: string[] = [];
 
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -3018,7 +3021,7 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
           String(body.commandId ?? ""),
           init?.signal ?? undefined,
         );
-        watchHandle = created.handle;
+        watch.handle = created.handle;
         return created.response;
       }
 
@@ -3121,9 +3124,9 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
       });
 
       // Step 1: Active samples for A and B arrive BEFORE first expand (with NO target departures!).
-      expect(watchHandle).not.toBeNull();
+      expect(watch.handle).not.toBeNull();
       await act(async () => {
-        watchHandle!.pushFrame({
+        watch.handle!.pushFrame({
           observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
           state: "TASK_STATE_RUNNING",
           phase: "TASK_PHASE_TRANSFER",
@@ -3265,7 +3268,7 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
       expect(renderedTargets[2]?.textContent).toContain("File C.png");
       expect(renderedTargets[3]?.textContent).toContain("File D.jpg");
     } finally {
-      watchHandle?.closeClean();
+      watch.handle?.closeClean();
       render.cleanup();
       await client.close();
     }
@@ -3273,7 +3276,7 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
 
   it("refetches on collapse and re-expand when the initial durable target page was empty (matching Rust ActivitySession)", async () => {
     let listTargetCalls = 0;
-    let watchHandle: WatchStreamHandle | null = null;
+    const watch: { handle: WatchStreamHandle | null } = { handle: null };
 
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -3304,7 +3307,7 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
 
       if (method === "WatchJobProgress") {
         const created = createControllableConnectStream(String(body.commandId ?? ""), init?.signal ?? undefined);
-        watchHandle = created.handle;
+        watch.handle = created.handle;
         return created.response;
       }
 
@@ -3403,7 +3406,7 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
       await flushMicrotasks(20);
       expect(listTargetCalls).toBe(2);
     } finally {
-      watchHandle?.closeClean();
+      watch.handle?.closeClean();
       await client.close();
     }
   });

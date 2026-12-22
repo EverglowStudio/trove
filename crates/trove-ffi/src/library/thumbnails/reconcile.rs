@@ -5,11 +5,11 @@ use super::{
 };
 use crate::library::{
     LIBRARY_PAGE_SIZE, LibraryEntry, LibraryError,
-    directory::{Intent, Loaded, Query, same_stamp},
+    directory::{Intent, Loaded, Query, Read, same_stamp},
     runtime::{Backing, Shared, entry},
 };
 use rust_runtime::BoxFuture;
-use rust_state::{Input, TaskId};
+use rust_state::Input;
 use std::sync::Arc;
 use trove_core::library::{ItemChildrenAnchor, Library};
 use weft_core::{
@@ -23,26 +23,22 @@ struct RowProof {
     source: LibraryEntry,
     output: Option<(String, ItemFile)>,
 }
-pub(in crate::library) struct Validated {
-    id: TaskId,
-    result: Result<Loaded>,
-}
-
 pub(in crate::library) fn start(
     shared: &Arc<Shared>,
     library: &Arc<Library>,
     client: &Client,
     backing: &Arc<Backing>,
-) -> Option<BoxFuture<'static, Validated>> {
-    let (id, parent, anchor, rows) = {
+) -> Option<BoxFuture<'static, ()>> {
+    let (id, cursor, parent, anchor, rows) = {
         let mut state = shared.lock();
         if !state.directory().validate {
             return None;
         }
-        let (id, Query::Window { parent, anchor }) = shared
+        let (id, query) = shared
             .dispatch(&mut state, Input::Send(Intent::Validate))
-            .ok()??
-        else {
+            .ok()??;
+        let cursor = query.cursor();
+        let Query::Window { parent, anchor } = query else {
             return None;
         };
         let rows = state
@@ -61,14 +57,19 @@ pub(in crate::library) fn start(
                 }),
             })
             .collect();
-        (id, parent, anchor, rows)
+        (id, cursor, parent, anchor, rows)
     };
     let (library, client, backing) = (library.clone(), client.clone(), backing.clone());
+    let shared = shared.clone();
     Some(Box::pin(async move {
-        Validated {
-            id,
-            result: read(&library, &client, &backing, parent, anchor, rows).await,
-        }
+        let result = read(&library, &client, &backing, parent, anchor, rows).await;
+        let _ = shared.dispatch(
+            &mut shared.lock(),
+            Input::Receive {
+                id,
+                reply: Read { cursor, result },
+            },
+        );
     }))
 }
 
@@ -170,14 +171,4 @@ async fn query(
                 error.into()
             }
         })
-}
-
-pub(in crate::library) fn commit(shared: &Shared, proof: Validated) {
-    let _ = shared.dispatch(
-        &mut shared.lock(),
-        Input::Receive {
-            id: proof.id,
-            reply: proof.result,
-        },
-    );
 }

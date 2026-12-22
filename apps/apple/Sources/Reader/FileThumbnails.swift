@@ -61,12 +61,13 @@ final class FileThumbnails: ObservableObject {
                     let retired = entries
                     entries = []
                     for entry in retired { await release(entry) }
+                    next = owner.finishDrain(id: task.id)
                 case .open(let slot):
                     if owner.isCurrent(id: task.id) {
                         await attach(files[Int(slot)], owner: owner, id: task.id)
                     }
+                    next = owner.finishOpen(id: task.id, slot: slot)
                 }
-                next = owner.finish(id: task.id)
             }
             worker = nil
         }

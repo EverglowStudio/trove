@@ -4,7 +4,7 @@ use super::{
     BridgeErrorCode as Code, BridgeJobState, BridgeResult, CaptureAdmission as Admission,
     CaptureCancellation as Cancellation, CaptureCommand, validate_id, wire,
 };
-use rust_state::{Context, Feature, Input, Metrics, Step, Store};
+use rust_state::{Context, Feature, Hub, Input, Metrics, Step, TaskId};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use trove_browser_contract::MAX_MEDIA;
@@ -352,10 +352,41 @@ impl Batch {
         let mut ids = HashSet::new();
         let mut ordinals = HashSet::new();
         v7(&self.id)
+            && ids.insert(&self.id)
+            && [
+                self.clicked_at_ms,
+                self.selection_ms,
+                self.prepare_ms,
+                self.encode_ms,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|n| n <= wire::JS_MAX)
             && validate_id(&self.target_node_id).is_ok()
             && (1..=2).contains(&self.entries.len())
             && self.entries.iter().all(|e| {
                 v7(&e.request_id)
+                    && [
+                        e.captured_at_ms,
+                        e.expires_at_ms,
+                        e.dispatched_at_ms,
+                        e.response_at_ms,
+                        e.worker_ms,
+                        e.roundtrip_ms,
+                        e.received_at_ms,
+                        e.plan_ms,
+                        e.elapsed_ms,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .all(|n| n <= wire::JS_MAX)
+                    && (!e.acknowledged || e.checked)
+                    && (e.dispatched_at_ms.is_some()
+                        || (e.response_at_ms.is_none()
+                            && !e.checked
+                            && e.commands
+                                .iter()
+                                .all(|c| c.report.admission == Admission::Unsent && !c.reconciled)))
                     && ids.insert(&e.request_id)
                     && digest(&e.capture_key)
                     && e.artifact_digest.as_deref().is_none_or(digest)
@@ -363,6 +394,15 @@ impl Batch {
                     && e.commands.iter().map(|c| c.ordinals.len()).sum::<usize>() <= MAX_MEDIA
                     && e.commands.iter().all(|c| {
                         v7(&c.report.command_id)
+                            && [
+                                c.report.start_ms,
+                                c.report.submit_ms,
+                                c.report.source_ms,
+                                c.report.cancel_ms,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .all(|n| n <= wire::JS_MAX)
                             && ids.insert(&c.report.command_id)
                             && c.report.error_id.as_deref().is_none_or(v7)
                             && (1..=MAX_MEDIA).contains(&c.ordinals.len())
@@ -475,28 +515,44 @@ impl Batch {
     }
 }
 
+/// Capture delivery happens in the browser. Restoring a checkpoint can
+/// never restore a native operation or manufacture a completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum NoEffect {}
+
 impl Feature for Batch {
-    const SCHEMA: &'static str = "trove/browser-capture/v1";
+    const SCHEMA: &'static str = "trove/browser-capture/v2";
     type Intent = Event;
-    type Reply = ();
-    type Work = ();
+    type Reply = NoEffect;
+    type Work = NoEffect;
+    type ExpectedReply = NoEffect;
     type Fact = Fact;
     type Metric = Metric;
     type View = Option<Pending>;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        match *work {}
+    }
+
+    fn accepts(&self, _: TaskId, _: &Self::ExpectedReply, reply: &Self::Reply) -> bool {
+        match *reply {}
+    }
 
     fn view(&self) -> Self::View {
         self.pending()
     }
 
-    fn reduce(&mut self, input: &Input<Event, ()>, cx: &mut Context<(), Fact>) {
-        if let Input::Send(event) = input
-            && let Some(fact) = self.apply(event, cx.now_ms())
-        {
+    fn reduce(&mut self, input: &Input<Event, NoEffect>, cx: &mut Context<NoEffect, Fact>) {
+        let event = match input {
+            Input::Send(event) => event,
+            Input::Receive { reply, .. } => match *reply {},
+        };
+        if let Some(fact) = self.apply(event, cx.now_ms()) {
             cx.fact(fact);
         }
     }
 
-    fn metrics(&self, _: &Input<Event, ()>, step: &Step<(), Fact>) -> Vec<Metric> {
+    fn metrics(&self, _: &Input<Event, NoEffect>, step: &Step<NoEffect, Fact>) -> Vec<Metric> {
         match step.facts.as_slice() {
             [Fact::Prepared(_)] => vec![Metric::Prepared],
             [Fact::Reported(i)] => vec![match self.entries[*i].outcome() {
@@ -530,13 +586,14 @@ pub(crate) fn advance(
             _ => return Err(Code::Conflict),
         },
     };
-    if !batch.valid() {
+    if now > wire::JS_MAX || !batch.valid() {
         return Err(Code::InvalidRequest);
     }
-    let mut store = Store::new(batch);
-    let transition = store.dispatch_at(now, Input::Send(update.event));
+    let mut hub = Hub::new(batch);
+    hub.enable_metrics(metrics.enabled());
+    let transition = hub.apply(Input::Send(update.event), now);
     metrics.extend(transition.metrics);
-    let batch = store.state();
+    let batch = hub.state();
     let (index, outcome) = match transition.step.facts.as_slice() {
         [Fact::Prepared(i)] => (*i, Outcome::Dispatch),
         [Fact::Blocked(i) | Fact::Reported(i) | Fact::Checked(i) | Fact::Acknowledged(i)] => {

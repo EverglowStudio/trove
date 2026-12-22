@@ -42,7 +42,7 @@ fn switching_folders_retires_old_reads_before_next_and_replays_without_a_client(
     let tape = TestStore::record(
         Directory::default(),
         Page::default(),
-        NonZeroUsize::new(12).unwrap(),
+        NonZeroUsize::new(16).unwrap(),
         |s| {
             let show = |s: &mut TestStore<Directory>, parent: &str, previous: Option<TaskId>| {
                 let parent = Some(parent.to_owned());
@@ -58,7 +58,7 @@ fn switching_folders_retires_old_reads_before_next_and_replays_without_a_client(
                     e.state.navigation_epoch += 1;
                     e.state.generation += 1;
                     e.state.pending = true;
-                    e.state.read = Some((id, Kind::First));
+                    e.state.read = Some(id);
                     e.view.parent_item_id = parent;
                     e.view.loading = true;
                     e.view.revision += 1;
@@ -69,12 +69,26 @@ fn switching_folders_retires_old_reads_before_next_and_replays_without_a_client(
             };
             let a = show(s, "a", None);
             let b = show(s, "b", Some(a));
-            s.late(a, Ok(page("stale")));
+            let reply = |parent: &str, after: &str, result| Read {
+                cursor: if after.is_empty() {
+                    Cursor::First {
+                        parent: Some(parent.into()),
+                    }
+                } else {
+                    Cursor::Next {
+                        parent: Some(parent.into()),
+                        after: after.into(),
+                    }
+                },
+                result,
+            };
+            s.late(a, reply("a", "", Ok(page("stale"))));
+            s.invalid_reply(b, reply("a", "", Err(LibraryError::Storage)));
             s.send(Intent::Navigate(Navigation::Next), |e| {
                 e.fact(Fact::Rejected(LibraryError::NotReady))
             });
             let loaded = page("current");
-            s.receive(b, Ok(loaded.clone()), |e| {
+            s.receive(b, reply("b", "", Ok(loaded.clone())), |e| {
                 e.state.read = None;
                 e.state.pending = false;
                 e.state.stamp = Some(loaded.stamp.clone());
@@ -93,11 +107,15 @@ fn switching_folders_retires_old_reads_before_next_and_replays_without_a_client(
                     expected: Some(loaded.stamp.clone()),
                 });
                 e.state.pending = true;
-                e.state.read = Some((id, Kind::Next));
+                e.state.read = Some(id);
                 e.state.page.loading = true;
                 e.view.loading = true;
                 id
             });
+            let mut obsolete = page("obsolete");
+            obsolete.stamp.change_head += 1;
+            s.invalid_reply(next, reply("b", "cursor", Ok(obsolete)));
+            s.invalid_reply(next, reply("b", "", Err(LibraryError::Storage)));
             s.send(Intent::Close(None), |e| {
                 e.cancel(next);
                 e.state.read = None;
@@ -107,7 +125,7 @@ fn switching_folders_retires_old_reads_before_next_and_replays_without_a_client(
                 e.state.page = e.view.clone();
                 e.fact(Fact::Invalidate(None));
             });
-            s.late(next, Err(LibraryError::Storage));
+            s.late(next, reply("b", "cursor", Err(LibraryError::Storage)));
             s.send(Intent::Navigate(Navigation::Refresh), |e| {
                 e.fact(Fact::Rejected(LibraryError::Closed))
             });
@@ -123,7 +141,7 @@ fn switching_folders_retires_old_reads_before_next_and_replays_without_a_client(
     assert!(replayed.page.closed);
     assert_eq!(
         tape.metrics().collect::<Vec<_>>(),
-        [(5, &LibraryMetric::PageLoaded)]
+        [(6, &LibraryMetric::PageLoaded)]
     );
     assert!(!format!("{:?}", tape.trace().collect::<Vec<_>>()).contains("synthetic"));
 }
@@ -223,12 +241,12 @@ fn replaying_an_interrupted_window_proof_never_fabricates_a_reply() {
 
     let tape = recording.finish();
     assert_eq!(tape.verify().unwrap_err().mismatch, Mismatch::Unfinished(4));
-    let state = tape.replay_prefix().unwrap();
+    let state = tape.replay_prefix(&[2], &[]).unwrap();
     assert_eq!(state.page.entries, initial.entries);
     assert_eq!(state.generation, 2);
     assert!(state.page.loading && state.pending && !state.page.has_more);
     assert!(state.page.through.is_empty());
-    assert_eq!(state.read, Some((2, Kind::Proof)));
+    assert_eq!(state.read, Some(2));
     assert_eq!(tape.metrics().count(), 0);
 }
 

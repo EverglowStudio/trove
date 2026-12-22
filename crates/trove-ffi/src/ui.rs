@@ -4,13 +4,21 @@
 //! `trove_management` drivers across Swift (Mac Catalyst / iOS) and WASM hosts while keeping
 //! business state, optimistic concurrency, cancellation, persistence, and close drains in Rust.
 
+pub mod diagnostics;
 #[cfg(unix)]
 mod management;
+pub use diagnostics::{UiDiagnostics, UiMetric};
+mod receipts;
+mod rows;
+pub use rows::{UiRowBatch, UiRowFrame, UiRowRun};
+mod save_as;
+pub use save_as::UiSaveAsCheckpoint;
 mod session;
+mod workspace_store;
 
 use futures::{StreamExt, future::join_all};
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken, TaskHandle};
-use rust_state::{Input, Store, TaskId};
+use rust_state::{EventLog, Input, Store};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::sync::atomic::AtomicU64;
@@ -22,7 +30,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, watch};
 use trove_core::library::{
     ItemQueryScope, ItemReadVersion, ItemVersion, Library,
     catalog::search::{ResolvedSearchHit, SearchField, SearchHit, SearchKind, SearchMatch},
@@ -68,7 +76,9 @@ use crate::{
     MediaCommand, MediaError,
     library::{LibraryError, LibraryMediaOpenTarget, TroveLibrary, TroveLibraryMedia},
 };
-use session::{ClosableSession, FactSession, PendingWorkDirective, WorkFactMode};
+use receipts::{Directives, PendingWorkDirective};
+pub use receipts::{UiTaskRef, UiWorkDisposition, UiWorkResult, UiWorkState};
+use session::{ClosableSession, Delivery, UiSession};
 
 type ActiveStageMedia = Arc<Mutex<Option<(u64, Arc<TroveLibraryMedia>)>>>;
 
@@ -219,14 +229,55 @@ impl From<LibraryError> for UiFfiError {
 /// and asynchronously via `states()`.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct UiSnapshotEnvelope {
+    /// Only attached to this caller's response. Streams never replay a past decision.
+    pub decision_json: Option<String>,
+    pub sequence: u64,
+    pub view_revision: u64,
+    pub pending_revision: u64,
+    pub event_cursor: u64,
     pub revision: u64,
     pub generation: u64,
     pub json: String,
 }
 
+impl UiSnapshotEnvelope {
+    fn respond<F: Serialize>(
+        &mut self,
+        decision: &rust_state::Decision<F>,
+    ) -> Result<(), UiFfiError> {
+        #[derive(Serialize)]
+        struct Ack<'a, F> {
+            admission: &'static str,
+            facts: &'a [F],
+            view_revision: u64,
+            pending_revision: u64,
+        }
+        use rust_state::Admission;
+        self.sequence = decision.sequence;
+        self.decision_json = Some(
+            serde_json::to_string(&Ack {
+                admission: match decision.admission {
+                    Admission::Applied => "applied",
+                    Admission::Stale => "stale",
+                    Admission::UnknownTask => "unknown_task",
+                    Admission::InvalidReply => "invalid_reply",
+                    Admission::TimeWentBack => "time_went_back",
+                    Admission::Busy => "busy",
+                },
+                facts: &decision.facts,
+                view_revision: decision.revision,
+                pending_revision: decision.pending_revision,
+            })
+            .map_err(UiFfiError::serialization)?,
+        );
+        Ok(())
+    }
+}
+
 /// Typed business fact (or ordered host work directive) delivered via `facts()`.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct UiFactEvent {
+    pub cursor: u64,
     pub kind: String,
     pub json: String,
 }
@@ -922,7 +973,8 @@ struct ExportedSaveAsLedgerWire {
 #[derive(Default)]
 struct SaveAsLedgerState {
     entries: BTreeMap<String, SaveAsLedgerRecord>,
-    settled_command_ids: BTreeSet<String>,
+    in_flight: BTreeSet<String>,
+    started: bool,
     next_seq: u64,
 }
 
@@ -942,11 +994,7 @@ impl SaveAsLedgerStore {
     }
 
     fn is_settled(&self, command_id: &str) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .settled_command_ids
-            .contains(command_id)
+        !self.inner.lock().unwrap().entries.contains_key(command_id)
     }
 
     fn get_for_key(&self, key: &PendingSaveAsKey) -> Option<PendingSaveAsCommand> {
@@ -959,16 +1007,39 @@ impl SaveAsLedgerStore {
             .map(|rec| rec.command.clone())
     }
 
-    fn record_in_flight(&self, key: PendingSaveAsKey, command: PendingSaveAsCommand) {
+    fn record_in_flight(
+        &self,
+        key: PendingSaveAsKey,
+        command: PendingSaveAsCommand,
+    ) -> Result<(), UiError> {
         if command.command_id.trim().is_empty() {
-            return;
+            return Err(UiError::new(
+                UiErrorCode::InvalidArgument,
+                "empty command id",
+            ));
         }
-        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        if state.settled_command_ids.contains(&command.command_id) {
-            return;
+        let mut state = self.inner.lock().unwrap();
+        state.started = true;
+        if state.in_flight.contains(&command.command_id) {
+            return Err(UiError::new(
+                UiErrorCode::Unavailable,
+                "command already in flight",
+            ));
         }
+        if let Some(existing) = state.entries.get(&command.command_id) {
+            if existing.key != key
+                || existing.command.source_item_id != command.source_item_id
+                || existing.command.new_name != command.new_name
+                || existing.command.spec != command.spec
+            {
+                return Err(UiError::new(
+                    UiErrorCode::Conflict,
+                    "command id already refers to a different view",
+                ));
+            }
+        }
+        state.in_flight.insert(command.command_id.clone());
         if let Some(existing) = state.entries.get_mut(&command.command_id) {
-            existing.key = key;
             existing.command = command;
         } else {
             state.next_seq = state.next_seq.saturating_add(1);
@@ -978,13 +1049,15 @@ impl SaveAsLedgerStore {
                 SaveAsLedgerRecord { key, command, seq },
             );
         }
+        Ok(())
+    }
+
+    fn release(&self, command_id: &str) {
+        self.inner.lock().unwrap().in_flight.remove(command_id);
     }
 
     fn mark_uncertain(&self, command_id: &str, reason: String) {
         let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        if state.settled_command_ids.contains(command_id) {
-            return;
-        }
         if let Some(existing) = state.entries.get_mut(command_id) {
             existing.command.awaiting_reconcile = true;
             existing.command.reason = Some(reason);
@@ -994,30 +1067,20 @@ impl SaveAsLedgerStore {
     fn settle_command_id(&self, command_id: &str) {
         let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         state.entries.remove(command_id);
-        state.settled_command_ids.insert(command_id.to_owned());
     }
 
-    fn retain_on_close(&self, key: PendingSaveAsKey, mut command: PendingSaveAsCommand) {
-        if command.command_id.trim().is_empty() {
-            return;
-        }
-        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        if state.settled_command_ids.contains(&command.command_id) {
-            return;
-        }
-        command.awaiting_reconcile = true;
-        if let Some(existing) = state.entries.get_mut(&command.command_id) {
+    // A detached editor may only update an entry that is still owned by
+    // this ledger. No tombstone or late recreation of a settled record.
+    fn retain_on_close(&self, key: PendingSaveAsKey, command: PendingSaveAsCommand) {
+        let mut state = self.inner.lock().unwrap();
+        if let Some(existing) = state.entries.get_mut(&command.command_id)
+            && existing.key == key
+            && existing.command.spec == command.spec
+        {
             existing.command.awaiting_reconcile = true;
             if existing.command.reason.is_none() {
                 existing.command.reason = command.reason;
             }
-        } else {
-            state.next_seq = state.next_seq.saturating_add(1);
-            let seq = state.next_seq;
-            state.entries.insert(
-                command.command_id.clone(),
-                SaveAsLedgerRecord { key, command, seq },
-            );
         }
     }
 
@@ -1062,7 +1125,11 @@ impl SaveAsLedgerStore {
                     .into(),
             });
         }
+        let mut seen = BTreeSet::new();
         for entry in &wire.entries {
+            if !seen.insert(&entry.command.command_id) {
+                return Err(UiFfiError::invalid_input("duplicate save-as command"));
+            }
             if entry.key.workspace_id != expected_workspace_id {
                 return Err(UiFfiError::PermissionDenied {
                     message: "pending save-as ledger entry workspace mismatch".into(),
@@ -1086,26 +1153,19 @@ impl SaveAsLedgerStore {
             }
         }
         let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if state.started {
+            return Err(UiFfiError::invalid_input(
+                "restore the ledger once before issuing commands",
+            ));
+        }
+        state.started = true;
         for mut entry in wire.entries {
-            if state
-                .settled_command_ids
-                .contains(&entry.command.command_id)
-            {
-                continue;
-            }
-            if let Some(existing) = state.entries.get_mut(&entry.command.command_id) {
-                existing.command.awaiting_reconcile =
-                    existing.command.awaiting_reconcile || entry.command.awaiting_reconcile;
-                if existing.command.reason.is_none() {
-                    existing.command.reason = entry.command.reason;
-                }
-            } else {
-                state.next_seq = state.next_seq.saturating_add(1);
-                entry.seq = state.next_seq;
-                state
-                    .entries
-                    .insert(entry.command.command_id.clone(), entry);
-            }
+            state.next_seq = state.next_seq.saturating_add(1);
+            entry.seq = state.next_seq;
+            entry.command.awaiting_reconcile = true;
+            state
+                .entries
+                .insert(entry.command.command_id.clone(), entry);
         }
         Ok(())
     }
@@ -1434,6 +1494,7 @@ pub struct TroveUiApp {
     ui_client: Arc<tokio::sync::Mutex<Option<Client>>>,
     node_id: String,
     command_store: Arc<dyn CommandPersistenceStore>,
+    workspace_files: workspace_store::WorkspaceFiles,
     closed: AtomicBool,
     registry: Arc<ChildRegistry>,
     coordinator: Arc<AppCoordinator>,
@@ -1520,6 +1581,7 @@ impl TroveUiApp {
             ui_client: Arc::new(tokio::sync::Mutex::new(independent_client)),
             node_id: normalized_node,
             command_store,
+            workspace_files: workspace_store::WorkspaceFiles::default(),
             closed: AtomicBool::new(false),
             registry,
             coordinator,
@@ -1567,25 +1629,45 @@ impl TroveUiApp {
         };
 
         let registry = self.registry.clone();
-        let last_persist_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let workspace_store = self.workspace_files.open(store_path.as_deref());
         let drain_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let in_flight = Arc::new(InFlightTracker::default());
-        let fact_sink: Arc<OnceLock<broadcast::Sender<UiFactEvent>>> = Arc::new(OnceLock::new());
+        let fact_sink: Arc<OnceLock<EventLog<UiFactEvent>>> = Arc::new(OnceLock::new());
 
         let drv_store_path = store_path;
-        let drv_persist_err = last_persist_error.clone();
+        let writer = workspace_store.clone();
         let drv_drain_errs = drain_errors.clone();
         let drv_in_flight = in_flight.clone();
         let drv_facts = fact_sink.clone();
 
-        let session = FactSession::start(
-            initial,
+        let session = UiSession::start_from_store(
+            Store::new(initial),
             |_: &WorkspaceSnapshot| 0,
-            WorkFactMode::EmitOrderedWork,
+            |view, work| {
+                #[derive(Serialize)]
+                struct WorkspaceProjection<'a> {
+                    #[serde(flatten)]
+                    view: &'a WorkspaceSnapshot,
+                    pending_work: Vec<PendingWorkDirective<&'a WorkspaceWork>>,
+                }
+                serde_json::to_string(&WorkspaceProjection {
+                    view,
+                    pending_work: work.items(),
+                })
+            },
+            rows::Layout::Plain,
+            Delivery::Host {
+                generation: |work| work.directive().map(|_| 1),
+                reserve: WorkspaceSession::host_slots,
+                reply_slots: |_, _| 0,
+                private_slots: |_| 0,
+            },
             move |_id, work, _cancel| {
                 let registry = registry.clone();
                 let store_path = drv_store_path.clone();
-                let persist_err = drv_persist_err.clone();
+                let writer = writer.clone();
+                let revision =
+                    matches!(work, WorkspaceWork::PersistWorkspace { .. }).then(|| writer.issue());
                 let drain_errs = drv_drain_errs.clone();
                 let facts = drv_facts.clone();
                 let op_guard = matches!(
@@ -1600,32 +1682,22 @@ impl TroveUiApp {
                     let _op_guard = op_guard;
                     match work {
                         WorkspaceWork::PersistWorkspace { snapshot } => {
-                            if let Some(path) = store_path {
-                                match persist_workspace_snapshot(&path, &snapshot).await {
-                                    Ok(()) => {
-                                        *persist_err
-                                            .lock()
-                                            .unwrap_or_else(|err| err.into_inner()) = None;
-                                    }
-                                    Err(message) => {
-                                        *persist_err
-                                            .lock()
-                                            .unwrap_or_else(|err| err.into_inner()) =
-                                            Some(message.clone());
-                                        if let Some(tx) = facts.get() {
-                                            let _ = tx.send(UiFactEvent {
-                                                kind: "workspace_persist_failed".into(),
-                                                json: serde_json::json!({
-                                                    "kind": "workspace_persist_failed",
-                                                    "error": message,
-                                                })
-                                                .to_string(),
-                                            });
-                                        }
-                                    }
-                                }
+                            if let (Some(path), Some(revision)) = (store_path, revision)
+                                && let Some(message) =
+                                    writer.persist(revision, &path, &snapshot).await
+                                && let Some(tx) = facts.get()
+                            {
+                                let _ = tx.push(UiFactEvent {
+                                    cursor: 0,
+                                    kind: "workspace_persist_failed".into(),
+                                    json: serde_json::json!({
+                                        "kind": "workspace_persist_failed",
+                                        "error": message,
+                                    })
+                                    .to_string(),
+                                });
                             }
-                            Some(WorkspaceReply::Persisted)
+                            Ok(WorkspaceReply::Persisted)
                         }
                         WorkspaceWork::DrainTabResources {
                             tab_id,
@@ -1643,7 +1715,7 @@ impl TroveUiApp {
                                     errs.extend(report.errors);
                                 }
                             }
-                            Some(WorkspaceReply::TabDrained { tab_id })
+                            Ok(WorkspaceReply::TabDrained { tab_id })
                         }
                         WorkspaceWork::DrainAllSessions {
                             view_session_ids,
@@ -1663,7 +1735,7 @@ impl TroveUiApp {
                                     errs.extend(report.errors);
                                 }
                             }
-                            Some(WorkspaceReply::AllSessionsDrained)
+                            Ok(WorkspaceReply::AllSessionsDrained)
                         }
                         WorkspaceWork::CloneViewSession { .. }
                         | WorkspaceWork::OpenMediaInPane { .. }
@@ -1671,7 +1743,9 @@ impl TroveUiApp {
                         | WorkspaceWork::ResumeMediaPane { .. }
                         | WorkspaceWork::MuteAudioPane { .. }
                         | WorkspaceWork::ApplyAudioState { .. }
-                        | WorkspaceWork::StopAudioTrack { .. } => None,
+                        | WorkspaceWork::StopAudioTrack { .. } => {
+                            Err(rust_state::ActorError::ExecutorStopped)
+                        }
                     }
                 }
             },
@@ -1679,7 +1753,7 @@ impl TroveUiApp {
         let _ = fact_sink.set(session.fact_sender());
         let handle = Arc::new(TroveUiWorkspace {
             session,
-            last_persist_error,
+            workspace_store,
             drain_errors,
             in_flight,
         });
@@ -1874,19 +1948,19 @@ impl TroveUiApp {
         let _guard = self.registry.enter_factory(&self.library)?;
         let driver_lib = self.core_library.clone();
         let coordinator = self.coordinator.clone();
-        let session = FactSession::start(
+        let session = UiSession::start(
             InspectorSession::new(),
             |v: &InspectorSnapshot| v.generation,
-            WorkFactMode::FactsOnly,
+            rows::Layout::Plain,
             move |_id, work, _cancel| {
                 let lib = driver_lib.clone();
                 let coord = coordinator.clone();
                 async move {
                     if let Err(error) = coord.verify_library_pairing_ui().await {
                         let InspectorWork::LoadDetail { generation, .. } = work;
-                        return Some(InspectorReply::LoadFailed { generation, error });
+                        return Ok(InspectorReply::LoadFailed { generation, error });
                     }
-                    Some(execute_inspector_work(&lib, work).await)
+                    Ok(execute_inspector_work(&lib, work).await)
                 }
             },
         )?;
@@ -1934,12 +2008,12 @@ impl TroveUiApp {
         let driver_lib = self.core_library.clone();
         let driver_store = self.command_store.clone();
         let coordinator = self.coordinator.clone();
-        let session = FactSession::start_from_store(
+        let session = UiSession::start_from_store(
             store,
             |_: &ActionCenterSnapshot| 0,
             |view, _| serde_json::to_string(view),
-            |_| false,
-            WorkFactMode::FactsOnly,
+            rows::Layout::Plain,
+            Delivery::Internal,
             move |_id, work, _cancel| {
                 let lib = driver_lib.clone();
                 let st = driver_store.clone();
@@ -1967,7 +2041,7 @@ impl TroveUiApp {
                     if !matches!(work, ActionWork::PersistUnresolved { .. })
                         && let Err(error) = coord.verify_library_pairing_ui().await
                     {
-                        return Some(match work {
+                        return Ok(match work {
                             ActionWork::ExecuteCommand { command_id, .. }
                             | ActionWork::ExecuteWorkRating { command_id, .. } => {
                                 ActionReply::Failed { command_id, error }
@@ -2005,7 +2079,7 @@ impl TroveUiApp {
                         }
                         _ => {}
                     }
-                    Some(reply)
+                    Ok(reply)
                 }
             },
         )?;
@@ -2122,14 +2196,16 @@ impl TroveUiApp {
         let coordinator = self.coordinator.clone();
         let original_published_mount = Arc::new(AtomicBool::new(initial_orig_published));
         let drv_orig_published = original_published_mount.clone();
+        let checkpoints = save_as::Checkpoints::default();
+        let writer_checkpoints = checkpoints.clone();
         let drv_ledger = save_as_ledger.clone();
         let drv_ledger_key = ledger_key.clone();
-        let session = FactSession::start_from_store(
+        let session = UiSession::start_from_store(
             store,
             |_: &ViewEditorSnapshot| 0,
             |view, _| serde_json::to_string(view),
-            |_| false,
-            WorkFactMode::FactsOnly,
+            rows::Layout::Plain,
+            Delivery::Internal,
             move |_id, work, _cancel| {
                 let lib = driver_lib.clone();
                 let coord = coordinator.clone();
@@ -2141,15 +2217,17 @@ impl TroveUiApp {
                     | ViewEditorWork::SaveAsView { command_id, .. } => Some(command_id.clone()),
                     ViewEditorWork::RunIsolatedPreview { .. } => None,
                 };
-                let save_as_cmd_id = if let ViewEditorWork::SaveAsView {
+                let checkpoint = if let ViewEditorWork::SaveAsView {
                     ref command_id,
                     ref source_item_id,
                     ref new_name,
                     ref spec,
                 } = work
                 {
-                    ledger.record_in_flight(
-                        key.clone(),
+                    Some(writer_checkpoints.begin(
+                        &ledger,
+                        &coord.library_identity,
+                        key,
                         PendingSaveAsCommand {
                             command_id: command_id.clone(),
                             source_item_id: source_item_id.clone(),
@@ -2158,12 +2236,33 @@ impl TroveUiApp {
                             awaiting_reconcile: true,
                             reason: Some("in_flight_save_as".into()),
                         },
-                    );
-                    Some(command_id.clone())
+                    ))
                 } else {
                     None
                 };
+                let save_as_cmd_id = checkpoint.as_ref().and(save_cmd_id.clone());
                 async move {
+                    // Retain the command claim until the executor has finished
+                    // or its cancellation guard has completed.
+                    let _claim = match checkpoint {
+                        Some(Err(error)) => return Ok(ViewEditorReply::SaveFailed { error }),
+                        Some(Ok(mut claim)) => {
+                            if !claim.persisted().await {
+                                if let Some(id) = &save_as_cmd_id {
+                                    ledger
+                                        .mark_uncertain(id, "local checkpoint unavailable".into());
+                                }
+                                return Ok(ViewEditorReply::SaveFailed {
+                                    error: UiError::new(
+                                        UiErrorCode::Unavailable,
+                                        "save-as checkpoint unavailable, write not sent",
+                                    ),
+                                });
+                            }
+                            Some(claim)
+                        }
+                        None => None,
+                    };
                     if let Err(error) = coord.verify_library_pairing_ui().await {
                         if let Some(ref cmd_id) = save_as_cmd_id {
                             if is_transient_reconcile_error(&error) {
@@ -2173,11 +2272,11 @@ impl TroveUiApp {
                                     error
                                 };
                                 ledger.mark_uncertain(cmd_id, normalized.message.clone());
-                                return Some(ViewEditorReply::SaveFailed { error: normalized });
+                                return Ok(ViewEditorReply::SaveFailed { error: normalized });
                             }
                             ledger.settle_command_id(cmd_id);
                         }
-                        return Some(match work {
+                        return Ok(match work {
                             ViewEditorWork::RunIsolatedPreview { .. } => {
                                 ViewEditorReply::PreviewFailed { error }
                             }
@@ -2192,7 +2291,7 @@ impl TroveUiApp {
                             if let Err(error) = live_perms
                                 .check_save_allowed(spec, orig_published.load(Ordering::Acquire))
                             {
-                                return Some(ViewEditorReply::SaveFailed { error });
+                                return Ok(ViewEditorReply::SaveFailed { error });
                             }
                         }
                         ViewEditorWork::SaveAsView { spec, .. } => {
@@ -2201,7 +2300,7 @@ impl TroveUiApp {
                                 if let Some(ref cmd_id) = save_as_cmd_id {
                                     ledger.settle_command_id(cmd_id);
                                 }
-                                return Some(ViewEditorReply::SaveFailed { error });
+                                return Ok(ViewEditorReply::SaveFailed { error });
                             }
                         }
                         ViewEditorWork::RunIsolatedPreview { .. } => {}
@@ -2259,7 +2358,7 @@ impl TroveUiApp {
                         }
                         _ => {}
                     }
-                    Some(reply)
+                    Ok(reply)
                 }
             },
         )?;
@@ -2269,6 +2368,7 @@ impl TroveUiApp {
             requested_can_publish_mounts: can_publish_mounts,
             ledger: save_as_ledger,
             ledger_key,
+            checkpoints,
         });
         self.registry.register_view_editor_async(&handle).await?;
         Ok(handle)
@@ -2290,8 +2390,8 @@ impl TroveUiApp {
         let drv_media = active_media.clone();
         let ser_media = active_media.clone();
 
-        let session = Arc::new(FactSession::start_with_pending_work(
-            MediaStageSession::new(pane_id.clone()),
+        let session = Arc::new(UiSession::start_from_store(
+            Store::new(MediaStageSession::new(pane_id.clone())),
             |v: &MediaStageSnapshot| v.media_generation,
             move |view, pending_work| {
                 let active_gen = ser_media
@@ -2301,8 +2401,23 @@ impl TroveUiApp {
                     .map(|(held_gen, _)| *held_gen);
                 serialize_media_stage_snapshot(view, pending_work, active_gen)
             },
-            is_media_stage_host_work,
-            WorkFactMode::EmitWorkWithTaskId,
+            rows::Layout::Plain,
+            Delivery::Host {
+                generation: media_host_generation,
+                // Keep room for the next step of the five-phase close. The
+                // private read drain owns the first handoff until it settles.
+                reserve: |_, _| 3,
+                reply_slots: |_, reply| {
+                    usize::from(matches!(
+                        reply,
+                        MediaStageReply::AudioStopped { .. }
+                            | MediaStageReply::SurfacesReleased { .. }
+                    ))
+                },
+                private_slots: |work| {
+                    usize::from(matches!(work, MediaStageWork::DrainReads { .. }))
+                },
+            },
             move |_id, work, cancel| {
                 let library = library.clone();
                 let active_media = drv_media.clone();
@@ -2328,7 +2443,7 @@ impl TroveUiApp {
                                 let _ = prev_media.close().await;
                             }
                             if cancel.is_cancelled() {
-                                return None;
+                                return Err(rust_state::ActorError::Closed);
                             }
                             let open_target = LibraryMediaOpenTarget {
                                 item_id: target.file_id.clone(),
@@ -2345,7 +2460,7 @@ impl TroveUiApp {
                                 Ok(media) => {
                                     if cancel.is_cancelled() {
                                         let _ = media.close().await;
-                                        return None;
+                                        return Err(rust_state::ActorError::Closed);
                                     }
                                     if auto_play {
                                         let _ = media.media().command(MediaCommand::Play);
@@ -2366,12 +2481,12 @@ impl TroveUiApp {
                                     if let Some(old) = replaced {
                                         let _ = old.close().await;
                                     }
-                                    Some(MediaStageReply::MediaOpened {
+                                    Ok(MediaStageReply::MediaOpened {
                                         media_generation,
                                         duration_ms: None,
                                     })
                                 }
-                                Err(err) => Some(MediaStageReply::MediaOpenFailed {
+                                Err(err) => Ok(MediaStageReply::MediaOpenFailed {
                                     media_generation,
                                     error: map_library_error_to_stage_error(err),
                                 }),
@@ -2390,7 +2505,7 @@ impl TroveUiApp {
                                     .map(|(_, m)| m.clone())
                             };
                             let Some(media) = held else {
-                                return Some(MediaStageReply::SeekFailed {
+                                return Ok(MediaStageReply::SeekFailed {
                                     media_generation,
                                     error: MediaStageError {
                                         kind: MediaStageErrorKind::Unavailable,
@@ -2407,39 +2522,19 @@ impl TroveUiApp {
                             // playback observation, or an explicit user `Seek`.
                             let position_us = target_ms.saturating_mul(1_000);
                             match media.media().command(MediaCommand::Seek { position_us }) {
-                                Ok(_) => Some(MediaStageReply::SeekCompleted {
+                                Ok(_) => Ok(MediaStageReply::SeekCompleted {
                                     media_generation,
                                     position_ms: target_ms,
                                 }),
-                                Err(err) => Some(MediaStageReply::SeekFailed {
+                                Err(err) => Ok(MediaStageReply::SeekFailed {
                                     media_generation,
                                     error: map_media_error_to_stage_error(err),
                                 }),
                             }
                         }
-                        MediaStageWork::SetPlayback {
-                            media_generation,
-                            playing,
-                            ..
-                        } => {
-                            let held = {
-                                let slot =
-                                    active_media.lock().unwrap_or_else(|err| err.into_inner());
-                                slot.as_ref()
-                                    .filter(|(held_gen, _)| *held_gen == media_generation)
-                                    .map(|(_, m)| m.clone())
-                            };
-                            if let Some(media) = held {
-                                let cmd = if playing {
-                                    MediaCommand::Play
-                                } else {
-                                    MediaCommand::Pause
-                                };
-                                let _ = media.media().command(cmd);
-                            }
-                            None
+                        MediaStageWork::SetPlayback { .. } | MediaStageWork::ApplyAudio { .. } => {
+                            Err(rust_state::ActorError::ExecutorStopped)
                         }
-                        MediaStageWork::ApplyAudio { .. } => None,
                         MediaStageWork::DrainReads { .. } => {
                             let held = {
                                 active_media
@@ -2489,7 +2584,7 @@ impl TroveUiApp {
                                 }
                                 None => None,
                             };
-                            Some(MediaStageReply::ReadsDrained { error })
+                            Ok(MediaStageReply::ReadsDrained { error })
                         }
                         MediaStageWork::CloseRustReader { .. } => {
                             let held = active_media
@@ -2505,7 +2600,7 @@ impl TroveUiApp {
                                 },
                                 None => None,
                             };
-                            Some(MediaStageReply::RustReaderClosed { error })
+                            Ok(MediaStageReply::RustReaderClosed { error })
                         }
                         // Platform-owned directives: NEVER fabricate instant success. The host
                         // observes these via `pending_work_json()` / snapshot / `facts()` and
@@ -2514,8 +2609,7 @@ impl TroveUiApp {
                         | MediaStageWork::StopAudio { .. }
                         | MediaStageWork::ReleaseSurfaces { .. }
                         | MediaStageWork::AwaitBackendClose { .. } => {
-                            cancel.cancelled().await;
-                            None
+                            Err(rust_state::ActorError::ExecutorStopped)
                         }
                     }
                 }
@@ -2538,72 +2632,79 @@ impl TroveUiApp {
         let bridge_ws = workspace_binding.clone();
         let bridge_ws_notify = workspace_notify.clone();
         let bridge_pane_id = pane_id.clone();
-        let mut fact_rx = session.fact_sender().subscribe();
         let mut view_rx = session.subscribe_views();
-
+        let bridge_media = active_media.clone();
         let bridge_task = rust_runtime::spawn(async move {
             let mut last_synced: Option<SyncedStageSignature> = None;
+            let mut last_playback = None;
             loop {
                 tokio::select! {
                     biased;
                     _ = bridge_stop.cancelled() => break,
-                    fact_res = fact_rx.recv() => match fact_res {
-                        Ok(event) if event.kind == "sequence_boundary_requested" => {
-                            if let Ok(
-                                fact @ MediaStageFact::SequenceBoundaryRequested {
-                                    request_id,
-                                    direction,
-                                    ..
-                                },
-                            ) = serde_json::from_str::<MediaStageFact>(&event.json)
-                            {
-                                if let Err(error) = bridge_coord.verify_library_pairing_ui().await {
-                                    let _ = bridge_session
-                                        .dispatch(MediaStageIntent::SequenceBoundaryFailed {
-                                            request_id,
-                                            direction,
-                                            error,
-                                        })
-                                        .await;
-                                    continue;
-                                }
-                                let (seq_session_id, query_generation) = bridge_session
-                                    .current_view()
-                                    .ok()
-                                    .and_then(|v| {
-                                        v.current_target
-                                            .map(|t| (t.session_id, t.query_generation))
-                                    })
-                                    .unwrap_or_else(|| (bridge_pane_id.clone(), 1));
-                                let limit = bridge_limit.load(Ordering::Acquire).clamp(1, 128);
-                                let fulfilled = tokio::select! {
-                                    biased;
-                                    _ = bridge_stop.cancelled() => break,
-                                    intent = fulfill_media_stage_boundary_request(
-                                        &bridge_core,
-                                        &seq_session_id,
-                                        query_generation,
-                                        &fact,
-                                        limit,
-                                    ) => intent,
-                                };
-                                if let Some(intent) = fulfilled {
-                                    let _ = bridge_session.dispatch(intent).await;
-                                }
-                            }
-                        }
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    },
                     changed = view_rx.changed() => {
-                        if changed.is_err() {
-                            break;
+                        if changed.is_err() || view_rx.borrow_and_update().is_none(){break;}
+                    }
+                    _ = bridge_ws_notify.notified() => {}
+                }
+                let Ok(view) = bridge_session.current_view() else {
+                    break;
+                };
+                let playback = (view.media_generation, view.playback_intent);
+                if Some(playback) != last_playback {
+                    let held = bridge_media
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .filter(|(generation, _)| *generation == view.media_generation)
+                        .map(|(_, media)| media.clone());
+                    if let Some(media) = held {
+                        let command = match playback.1 {
+                            PlaybackIntent::Playing => MediaCommand::Play,
+                            PlaybackIntent::Paused => MediaCommand::Pause,
+                        };
+                        if media.media().command(command).is_ok() {
+                            last_playback = Some(playback);
                         }
-                        sync_media_stage_binding(&bridge_session, &bridge_ws, &mut last_synced).await;
                     }
-                    _ = bridge_ws_notify.notified() => {
-                        sync_media_stage_binding(&bridge_session, &bridge_ws, &mut last_synced).await;
+                }
+                sync_media_stage_binding(&bridge_session, &bridge_ws, &mut last_synced).await;
+                if let Some(
+                    fact @ MediaStageFact::SequenceBoundaryRequested {
+                        request_id,
+                        direction,
+                        ..
+                    },
+                ) = view.boundary_request
+                {
+                    if let Err(error) = bridge_coord.verify_library_pairing_ui().await {
+                        let _ = bridge_session
+                            .dispatch(MediaStageIntent::SequenceBoundaryFailed {
+                                request_id,
+                                direction,
+                                error,
+                            })
+                            .await;
+                        continue;
                     }
+                    let (session_id, generation) = view
+                        .current_target
+                        .map(|t| (t.session_id, t.query_generation))
+                        .unwrap_or_else(|| (bridge_pane_id.clone(), 1));
+                    let limit = bridge_limit.load(Ordering::Acquire).clamp(1, 128);
+                    let fulfilled = tokio::select! {biased;
+                        _=bridge_stop.cancelled()=>break,
+                        intent=fulfill_media_stage_boundary_request(&bridge_core,&session_id,generation,&fact,limit)=> intent,
+                    };
+                    let result =
+                        fulfilled.unwrap_or_else(|| MediaStageIntent::SequenceBoundaryFailed {
+                            request_id,
+                            direction,
+                            error: UiError::new(
+                                UiErrorCode::Internal,
+                                "cannot fulfill media boundary request",
+                            ),
+                        });
+                    let _ = bridge_session.dispatch(result).await;
                 }
             }
         });
@@ -2617,7 +2718,7 @@ impl TroveUiApp {
             workspace_binding,
             workspace_notify,
             bridge_cancel,
-            bridge_task: Mutex::new(Some(bridge_task)),
+            bridge_task: Arc::new(Mutex::new(Some(bridge_task))),
         });
         self.registry
             .try_register_sync(ChildTag::MediaStage { pane_id }, &handle)?;
@@ -2634,25 +2735,27 @@ impl TroveUiApp {
     /// outstanding work.
     pub fn open_thumbnails(&self) -> Result<Arc<TroveUiThumbnails>, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
-        let session = FactSession::start_with_pending_work(
-            ThumbnailWindowSession::new("default", ResourceBudget::default()),
+        let session = UiSession::start_from_store(
+            Store::new(ThumbnailWindowSession::new(
+                "default",
+                ResourceBudget::default(),
+            )),
             |v: &ThumbnailWindowSnapshot| v.generation,
             serialize_thumbnail_window_snapshot,
-            |_: &ThumbnailWork| true,
-            WorkFactMode::EmitWorkWithTaskId,
-            |_id, work, cancel| async move {
-                match work {
-                    ThumbnailWork::DecodeThumbnail { .. }
-                    | ThumbnailWork::ReleaseLease { .. }
-                    | ThumbnailWork::EvictCacheEntry { .. } => {
-                        // All thumbnail decode/release/evict directives are host-owned and
-                        // retained in `pending_work` until settled via `complete_work_json`
-                        // or cancelled by `Effect::Cancel`.
-                        cancel.cancelled().await;
-                        None
-                    }
-                }
+            rows::Layout::Plain,
+            Delivery::Host {
+                generation: |work| {
+                    Some(match work {
+                        ThumbnailWork::DecodeThumbnail { generation, .. } => *generation,
+                        ThumbnailWork::ReleaseLease { .. }
+                        | ThumbnailWork::EvictCacheEntry { .. } => 1,
+                    })
+                },
+                reserve: ThumbnailWindowSession::handoff_slots,
+                reply_slots: ThumbnailWindowSession::reply_slots,
+                private_slots: |_| 0,
             },
+            |_, _, _| async { Err(rust_state::ActorError::ExecutorStopped) },
         )?;
         let handle = Arc::new(TroveUiThumbnails { session });
         self.registry
@@ -2706,12 +2809,12 @@ impl TroveUiApp {
             }));
         }
 
-        let session = FactSession::start_from_store(
+        let session = UiSession::start_from_store(
             store,
             |v: &ConnectionSnapshot| v.route_generation,
             |view, _| serde_json::to_string(view),
-            |_| false,
-            WorkFactMode::EmitOrderedWork,
+            rows::Layout::Plain,
+            Delivery::Internal,
             move |_id, work, _cancel| {
                 let lib = driver_lib.clone();
                 let bound_node_id = bound_node_id.clone();
@@ -2727,7 +2830,7 @@ impl TroveUiApp {
                         } else {
                             ConnectionPhase::Offline
                         };
-                        return Some(match work {
+                        return Ok(match work {
                             ConnectionWork::VerifyRoute {
                                 route_generation, ..
                             }
@@ -2757,7 +2860,7 @@ impl TroveUiApp {
                         work,
                     )
                     .await;
-                    Some(reply)
+                    Ok(reply)
                 }
             },
         )?;
@@ -2805,8 +2908,8 @@ impl TroveUiApp {
 
         let initial = ActivitySession::new(effective_node, self.library.workspace_id())
             .with_management_control(effective_control);
-        let session = FactSession::start_with_pending_work(
-            initial,
+        let session = UiSession::start_from_store(
+            Store::new(initial),
             |_: &ActivitySnapshot| 0,
             move |view, pending_work| {
                 serialize_activity_snapshot(
@@ -2815,9 +2918,14 @@ impl TroveUiApp {
                     ser_can_control.load(Ordering::Acquire),
                 )
             },
-            is_activity_host_work,
-            WorkFactMode::EmitWorkWithTaskId,
-            move |_id, work, cancel| {
+            rows::Layout::Activity,
+            Delivery::Host {
+                generation: activity_host_generation,
+                reserve: ActivitySession::host_slots,
+                reply_slots: ActivitySession::reply_slots,
+                private_slots: |_| 0,
+            },
+            move |_id, work, _cancel| {
                 let lib = core_lib.clone();
                 let coord = drv_coord.clone();
                 async move {
@@ -2828,11 +2936,11 @@ impl TroveUiApp {
                             ..
                         } => {
                             if let Err(error) = coord.verify_library_pairing_ui().await {
-                                return Some(ActivityReply::Failed { error });
+                                return Ok(ActivityReply::Failed { error });
                             }
                             let visible_file_to_works =
                                 check_local_files_visibility(&lib, file_ids).await;
-                            Some(ActivityReply::LocalFileVisibilityChecked {
+                            Ok(ActivityReply::LocalFileVisibilityChecked {
                                 run_command_id,
                                 visible_file_to_works,
                             })
@@ -2846,8 +2954,7 @@ impl TroveUiApp {
                         | ActivityWork::ResumeJob { .. }
                         | ActivityWork::CancelJob { .. }
                         | ActivityWork::ListJobResults { .. } => {
-                            cancel.cancelled().await;
-                            None
+                            Err(rust_state::ActorError::ExecutorStopped)
                         }
                     }
                 }
@@ -3295,6 +3402,12 @@ impl TroveUiApp {
             .await
     }
 
+    /// Stable, opaque partition for host persistence. Never use a display name
+    /// or a workspace id alone to select a command ledger.
+    pub fn save_as_library_identity(&self) -> String {
+        self.coordinator.library_identity.clone()
+    }
+
     /// Export all unresolved Save-As command entries retained in this app's shared ledger as JSON
     /// scoped to this library's stable identity for safe persistence across process restarts.
     pub fn export_pending_save_as_ledger_json(&self) -> Result<String, UiFfiError> {
@@ -3474,7 +3587,11 @@ impl TroveUiApp {
             self.node_id.clone(),
             workspace_id,
             Arc::new(backend),
-            None,
+            if self.library.matches_management_socket(&management_sock) {
+                management::ProgressAuthority::Local(self.library.clone())
+            } else {
+                management::ProgressAuthority::Independent
+            },
             Some(client_handle),
             Some(self.core_library.clone()),
             Some(on_close),
@@ -3647,7 +3764,7 @@ impl TroveUiApp {
             management_node_id.clone(),
             workspace_id,
             Arc::new(backend),
-            Some(paired_library),
+            management::ProgressAuthority::Paired(paired_library, management_token.into()),
             None,
             Some(self.core_library.clone()),
             Some(on_close),
@@ -3742,10 +3859,10 @@ impl TroveUiApp {
         let drv_session_id = session_id.clone();
         let drv_view_id = initial_view_id.clone();
 
-        let session = Arc::new(FactSession::start(
+        let session = Arc::new(UiSession::start(
             initial,
             |v: &ViewSnapshot| v.generation,
-            WorkFactMode::FactsOnly,
+            rows::Layout::View,
             move |_id, work, _cancel| {
                 let lib = driver_lib.clone();
                 let spec_slot = drv_spec.clone();
@@ -3758,7 +3875,7 @@ impl TroveUiApp {
                 }
                 async move {
                     if let Err(error) = coord.verify_library_pairing_ui().await {
-                        return Some(match work {
+                        return Ok(match work {
                             ViewWork::QueryPage {
                                 generation,
                                 direction,
@@ -3840,7 +3957,7 @@ impl TroveUiApp {
                         }
                         _ => {}
                     }
-                    Some(reply)
+                    Ok(reply)
                 }
             },
         )?);
@@ -3890,7 +4007,7 @@ impl TroveUiApp {
             viewport_anchor: Mutex::new(None),
             canonical_alias,
             watch_cancel,
-            watch_task: Mutex::new(Some(watch_task)),
+            watch_task: Arc::new(Mutex::new(Some(watch_task))),
         });
         self.registry
             .register_view_async(session_id, &handle)
@@ -3964,75 +4081,6 @@ fn load_workspace_or_new(
     Ok(WorkspaceSession::new(workspace_id))
 }
 
-async fn persist_workspace_snapshot(
-    path: &str,
-    snapshot: &WorkspaceSnapshot,
-) -> Result<(), String> {
-    let payload = serde_json::to_vec_pretty(snapshot)
-        .map_err(|err| format!("failed to serialize workspace snapshot: {err}"))?;
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let target = std::path::PathBuf::from(path);
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            use std::io::Write;
-            let parent = target
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            std::fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create workspace store directory '{}': {err}",
-                    parent.display()
-                )
-            })?;
-            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!(
-                ".{}.{}.{seq}.tmp",
-                target
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("workspace"),
-                std::process::id(),
-            );
-            let tmp_path = parent.join(tmp_name);
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|err| {
-                    format!(
-                        "failed to open temporary workspace file '{}': {err}",
-                        tmp_path.display()
-                    )
-                })?;
-            if let Err(err) = file.write_all(&payload).and_then(|()| file.sync_all()) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "failed to write workspace store '{}': {err}",
-                    target.display()
-                ));
-            }
-            drop(file);
-            if let Err(err) = std::fs::rename(&tmp_path, &target) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "failed to commit workspace store '{}': {err}",
-                    target.display()
-                ));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|err| format!("workspace persistence worker failed: {err}"))?
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (path, payload);
-        Ok(())
-    }
-}
-
 fn default_mime_for_kind(kind: MediaItemKind) -> &'static str {
     match kind {
         MediaItemKind::Image => "image/png",
@@ -4102,14 +4150,22 @@ fn map_media_error_to_stage_error(err: MediaError) -> MediaStageError {
     }
 }
 
-fn is_media_stage_host_work(work: &MediaStageWork) -> bool {
-    matches!(
-        work,
-        MediaStageWork::RetireNativeMedia { .. }
-            | MediaStageWork::StopAudio { .. }
-            | MediaStageWork::ReleaseSurfaces { .. }
-            | MediaStageWork::AwaitBackendClose { .. }
-    )
+fn media_host_generation(work: &MediaStageWork) -> Option<u64> {
+    match work {
+        MediaStageWork::RetireNativeMedia { generation, .. } => Some(*generation),
+        MediaStageWork::StopAudio {
+            media_generation, ..
+        } => Some(media_generation.unwrap_or(0)),
+        MediaStageWork::ReleaseSurfaces { .. } | MediaStageWork::AwaitBackendClose { .. } => {
+            Some(0)
+        }
+        MediaStageWork::OpenMedia { .. }
+        | MediaStageWork::SetPlayback { .. }
+        | MediaStageWork::SeekMedia { .. }
+        | MediaStageWork::ApplyAudio { .. }
+        | MediaStageWork::DrainReads { .. }
+        | MediaStageWork::CloseRustReader { .. } => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -4209,8 +4265,8 @@ fn parse_view_open_context(
 
 #[derive(uniffi::Object)]
 pub struct TroveUiWorkspace {
-    session: FactSession<WorkspaceSession>,
-    last_persist_error: Arc<Mutex<Option<String>>>,
+    session: UiSession<WorkspaceSession>,
+    workspace_store: Arc<workspace_store::WorkspaceStore>,
     drain_errors: Arc<Mutex<Vec<String>>>,
     in_flight: Arc<InFlightTracker>,
 }
@@ -4228,7 +4284,32 @@ impl TroveUiWorkspace {
     pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts()
     }
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
+    }
 
+    pub fn pending_work_json(&self) -> Result<String, UiFfiError> {
+        self.session.pending_work_json()
+    }
+    pub async fn complete_work_json(
+        &self,
+        task: UiTaskRef,
+        reply_json: String,
+    ) -> Result<UiWorkResult, UiFfiError> {
+        let reply: WorkspaceReply =
+            serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
+        self.session.receive(task, reply).await
+    }
+
+    pub async fn reconcile_work(&self) -> Result<UiWorkState, UiFfiError> {
+        self.session.reconcile().await
+    }
+    pub fn work_disposition(&self, task: UiTaskRef) -> Result<UiWorkDisposition, UiFfiError> {
+        self.session.disposition(task)
+    }
+    pub fn acknowledge_work(&self, task: UiTaskRef) -> Result<bool, UiFfiError> {
+        self.session.acknowledge(task)
+    }
     pub async fn dispatch_json(
         &self,
         intent_json: String,
@@ -4240,10 +4321,7 @@ impl TroveUiWorkspace {
 
     /// Return the most recent workspace disk persistence error if persistence failed.
     pub fn last_persist_error(&self) -> Option<String> {
-        self.last_persist_error
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone()
+        self.workspace_store.last_error()
     }
 
     /// Compute exact pane frames, divider rects, and non-destructive narrow degradation JSON
@@ -4309,27 +4387,28 @@ impl TroveUiWorkspace {
     }
 
     pub async fn close(&self) -> UiCloseReport {
+        let session = self.session.clone();
+        let workspace_store = self.workspace_store.clone();
+        let drain_errors = self.drain_errors.clone();
+        let in_flight = self.in_flight.clone();
         self.session
-            .close_once(async {
-                let _ = self.session.dispatch(WorkspaceIntent::CloseWorkspace).await;
-                self.in_flight.wait_zero().await;
+            .close_once(async move {
+                let _ = session.cleanup(WorkspaceIntent::CloseWorkspace).await;
+                in_flight.wait_zero().await;
                 let mut errors = Vec::new();
-                if let Some(err) = self
-                    .last_persist_error
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .clone()
-                {
+                if let Some(err) = workspace_store.last_error() {
                     errors.push(err);
                 }
                 {
-                    let mut drained = self
-                        .drain_errors
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner());
+                    let mut drained = drain_errors.lock().unwrap_or_else(|err| err.into_inner());
                     errors.extend(std::mem::take(&mut *drained));
                 }
-                let shutdown = self.session.shutdown().await;
+                let _ = weft_core::timeout(
+                    MEDIA_STAGE_CLOSE_TIMEOUT,
+                    session.wait_until_no_pending_work(session.subscribe_views(), |_| true),
+                )
+                .await;
+                let shutdown = session.shutdown().await;
                 errors.extend(shutdown.errors);
                 UiCloseReport {
                     clean: errors.is_empty(),
@@ -4358,14 +4437,14 @@ impl Drop for TroveUiWorkspace {
 
 #[derive(uniffi::Object)]
 pub struct TroveUiView {
-    session: Arc<FactSession<ViewSession>>,
+    session: Arc<UiSession<ViewSession>>,
     coordinator: Arc<AppCoordinator>,
     effective_spec: Arc<Mutex<ViewSpec>>,
     directory_mount: Arc<Mutex<Option<DirectoryMountContext>>>,
     viewport_anchor: Mutex<Option<ViewViewportAnchor>>,
     canonical_alias: Option<BuiltinViewAlias>,
     watch_cancel: CancellationToken,
-    watch_task: Mutex<Option<TaskHandle<()>>>,
+    watch_task: Arc<Mutex<Option<TaskHandle<()>>>>,
 }
 
 impl TroveUiView {
@@ -4487,8 +4566,16 @@ impl TroveUiView {
         self.session.states()
     }
 
+    /// Each reader owns an independent revision. A skipped commit always yields a reset.
+    pub fn row_updates(&self) -> BoxStream<'static, Result<UiRowFrame, UiFfiError>> {
+        self.session.row_updates()
+    }
+
     pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts()
+    }
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
     }
 
     pub async fn dispatch_json(
@@ -4517,6 +4604,7 @@ impl TroveUiView {
                 return Err(UiFfiError::invalid_json(orig_err));
             }
         };
+        let intent = trove_ui::driver::prepare_view_intent(intent);
         match &intent {
             ViewIntent::ChangeQuery { spec, .. }
             | ViewIntent::SaveDefinition { spec }
@@ -4639,11 +4727,13 @@ impl TroveUiView {
     }
 
     pub async fn close(&self) -> UiCloseReport {
+        let session = self.session.clone();
+        let watch_cancel = self.watch_cancel.clone();
+        let watch_task = self.watch_task.clone();
         self.session
-            .close_once(async {
-                self.watch_cancel.cancel();
-                let task = self
-                    .watch_task
+            .close_once(async move {
+                watch_cancel.cancel();
+                let task = watch_task
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
                     .take();
@@ -4651,8 +4741,8 @@ impl TroveUiView {
                     handle.cancel();
                     let _ = handle.wait().await;
                 }
-                let _ = self.session.dispatch(ViewIntent::Close).await;
-                self.session.shutdown().await
+                let _ = session.cleanup(ViewIntent::Close).await;
+                session.shutdown().await
             })
             .await
     }
@@ -4685,7 +4775,7 @@ impl Drop for TroveUiView {
 
 #[derive(uniffi::Object)]
 pub struct TroveUiInspector {
-    session: FactSession<InspectorSession>,
+    session: UiSession<InspectorSession>,
 }
 
 #[uniffi::export]
@@ -4701,6 +4791,9 @@ impl TroveUiInspector {
     pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts()
     }
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
+    }
 
     pub async fn dispatch_json(
         &self,
@@ -4712,10 +4805,11 @@ impl TroveUiInspector {
     }
 
     pub async fn close(&self) -> UiCloseReport {
+        let session = self.session.clone();
         self.session
-            .close_once(async {
-                let _ = self.session.dispatch(InspectorIntent::Close).await;
-                self.session.shutdown().await
+            .close_once(async move {
+                let _ = session.cleanup(InspectorIntent::Close).await;
+                session.shutdown().await
             })
             .await
     }
@@ -4739,7 +4833,7 @@ impl Drop for TroveUiInspector {
 
 #[derive(uniffi::Object)]
 pub struct TroveUiActionCenter {
-    session: FactSession<ActionCenter>,
+    session: UiSession<ActionCenter>,
     core_library: Arc<Library>,
     coordinator: Arc<AppCoordinator>,
 }
@@ -4756,6 +4850,9 @@ impl TroveUiActionCenter {
 
     pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts()
+    }
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
     }
 
     pub async fn dispatch_json(
@@ -4856,21 +4953,22 @@ impl TroveUiActionCenter {
 
     /// Gracefully flush any unresolved commands to the durable command store before shutdown.
     pub async fn close(&self) -> UiCloseReport {
+        let session = self.session.clone();
         self.session
-            .close_once(async {
-                let rx = self.session.subscribe_views();
-                let already_closed = self.session.current_view().is_ok_and(|v| v.closed);
+            .close_once(async move {
+                let rx = session.subscribe_views();
+                let already_closed = session.current_view().is_ok_and(|v| v.closed);
                 if !already_closed {
-                    let _ = self.session.dispatch(ActionIntent::Close).await;
-                    self.session.wait_view_until(rx, |v| v.closed).await;
+                    let _ = session.cleanup(ActionIntent::Close).await;
+                    session.wait_view_until(rx, |v| v.closed).await;
                 }
                 let mut errors = Vec::new();
-                if let Ok(view) = self.session.current_view()
+                if let Ok(view) = session.current_view()
                     && let Some(persist_err) = view.last_persist_error
                 {
                     errors.push(persist_err.message);
                 }
-                let shutdown = self.session.shutdown().await;
+                let shutdown = session.shutdown().await;
                 errors.extend(shutdown.errors);
                 UiCloseReport {
                     clean: errors.is_empty(),
@@ -4899,11 +4997,12 @@ impl Drop for TroveUiActionCenter {
 
 #[derive(uniffi::Object)]
 pub struct TroveUiViewEditor {
-    session: FactSession<ViewEditorSession>,
+    session: UiSession<ViewEditorSession>,
     coordinator: Arc<AppCoordinator>,
     requested_can_publish_mounts: bool,
     ledger: SaveAsLedgerStore,
     ledger_key: PendingSaveAsKey,
+    checkpoints: save_as::Checkpoints,
 }
 
 impl TroveUiViewEditor {
@@ -4936,6 +5035,9 @@ impl TroveUiViewEditor {
     pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts()
     }
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
+    }
 
     pub async fn dispatch_json(
         &self,
@@ -4943,6 +5045,10 @@ impl TroveUiViewEditor {
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let mut intent: ViewEditorIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        intent = trove_ui::driver::prepare_editor_intent(
+            intent,
+            self.session.current_view()?.pending_save_as.as_ref(),
+        );
         match &mut intent {
             ViewEditorIntent::SetPermissions { permissions } => {
                 let ceiling = self
@@ -4967,6 +5073,23 @@ impl TroveUiViewEditor {
             _ => {}
         }
         self.session.dispatch(intent).await
+    }
+
+    /// After a Save-As dispatch, persist the whole app ledger for this
+    /// library. Re-read the checkpoint if the first response was lost.
+    pub fn save_as_checkpoint(&self) -> Result<Option<UiSaveAsCheckpoint>, UiFfiError> {
+        Ok(self.checkpoints.current())
+    }
+
+    /// Pass the exact committed bytes, or None on storage failure. A stale
+    /// token cannot authorize another attempt, even for the same command id.
+    pub fn confirm_save_as_checkpoint(
+        &self,
+        token: String,
+        committed_ledger_json: Option<String>,
+    ) -> Result<bool, UiFfiError> {
+        self.checkpoints
+            .confirm(&token, committed_ledger_json.as_deref())
     }
 
     /// Reconcile any unresolved Save-As command retained across timeout, cancel, or editor reopen
@@ -4995,16 +5118,18 @@ impl TroveUiViewEditor {
     }
 
     pub async fn close(&self) -> UiCloseReport {
+        let session = self.session.clone();
+        let ledger = self.ledger.clone();
+        let ledger_key = self.ledger_key.clone();
         self.session
-            .close_once(async {
-                let _ = self.session.dispatch(ViewEditorIntent::Cancel).await;
-                if let Ok(view) = self.session.current_view()
+            .close_once(async move {
+                let _ = session.cleanup(ViewEditorIntent::Cancel).await;
+                if let Ok(view) = session.current_view()
                     && let Some(pending) = view.pending_save_as
                 {
-                    self.ledger
-                        .retain_on_close(self.ledger_key.clone(), pending);
+                    ledger.retain_on_close(ledger_key.clone(), pending);
                 }
-                self.session.shutdown().await
+                session.shutdown().await
             })
             .await
     }
@@ -5052,7 +5177,7 @@ struct SyncedStageSignature {
 }
 
 async fn sync_media_stage_binding(
-    stage_session: &Arc<FactSession<MediaStageSession>>,
+    stage_session: &Arc<UiSession<MediaStageSession>>,
     binding_slot: &WorkspaceStageBindingSlot,
     last_synced: &mut Option<SyncedStageSignature>,
 ) {
@@ -5100,7 +5225,7 @@ async fn sync_media_stage_binding(
 
 #[derive(uniffi::Object)]
 pub struct TroveUiMediaStage {
-    session: Arc<FactSession<MediaStageSession>>,
+    session: Arc<UiSession<MediaStageSession>>,
     active_media: ActiveStageMedia,
     core_library: Arc<Library>,
     coordinator: Arc<AppCoordinator>,
@@ -5108,7 +5233,7 @@ pub struct TroveUiMediaStage {
     workspace_binding: WorkspaceStageBindingSlot,
     workspace_notify: Arc<Notify>,
     bridge_cancel: CancellationToken,
-    bridge_task: Mutex<Option<TaskHandle<()>>>,
+    bridge_task: Arc<Mutex<Option<TaskHandle<()>>>>,
 }
 
 #[uniffi::export]
@@ -5123,6 +5248,9 @@ impl TroveUiMediaStage {
 
     pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts()
+    }
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
     }
 
     pub async fn dispatch_json(
@@ -5280,7 +5408,7 @@ impl TroveUiMediaStage {
     }
 
     /// Return all unacknowledged host-owned work directives (`StopAudio`, `ReleaseSurfaces`,
-    /// `AwaitBackendClose`) as a deterministic JSON array of `{"task_id": u64, "work": ...}`.
+    /// `AwaitBackendClose`) as a deterministic JSON array of `{"session_id": string, "generation": u64, "task_id": u64, "work": ...}`.
     pub fn pending_work_json(&self) -> Result<String, UiFfiError> {
         self.session.pending_work_json()
     }
@@ -5289,12 +5417,22 @@ impl TroveUiMediaStage {
     /// `SurfacesReleased`, `BackendClosed`, etc.) for a `task_id` emitted in `pending_work` / `facts()`.
     pub async fn complete_work_json(
         &self,
-        task_id: u64,
+        task: UiTaskRef,
         reply_json: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    ) -> Result<UiWorkResult, UiFfiError> {
         let reply: MediaStageReply =
             serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
-        self.session.receive(task_id, reply).await
+        self.session.receive(task, reply).await
+    }
+
+    pub async fn reconcile_work(&self) -> Result<UiWorkState, UiFfiError> {
+        self.session.reconcile().await
+    }
+    pub fn work_disposition(&self, task: UiTaskRef) -> Result<UiWorkDisposition, UiFfiError> {
+        self.session.disposition(task)
+    }
+    pub fn acknowledge_work(&self, task: UiTaskRef) -> Result<bool, UiFfiError> {
+        self.session.acknowledge(task)
     }
 
     /// Drive the strict multi-phase close drain (`DrainingReads -> StoppingAudio ->
@@ -5302,13 +5440,15 @@ impl TroveUiMediaStage {
     ///
     /// Platform-owned phases wait for real host acknowledgements via `complete_work_json`.
     /// If the host fails to acknowledge before `MEDIA_STAGE_CLOSE_TIMEOUT`, surfaces an
-    /// explicit non-clean error while still closing any held Rust media reader to prevent leaks.
+    /// explicit non-clean result and hands deferred cleanup to the original media owner.
     pub async fn close(&self) -> UiCloseReport {
-        self.session
-            .close_once(async {
-                self.bridge_cancel.cancel();
-                let bridge = self
-                    .bridge_task
+        let session = self.session.clone();
+        let bridge_cancel = self.bridge_cancel.clone();
+        let bridge_task = self.bridge_task.clone();
+        let active_media = self.active_media.clone();
+        self.session.close_once(async move {
+                bridge_cancel.cancel();
+                let bridge = bridge_task
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
                     .take();
@@ -5317,25 +5457,23 @@ impl TroveUiMediaStage {
                     let _ = handle.wait().await;
                 }
                 let mut errors = Vec::new();
-                let rx = self.session.subscribe_views();
-                let current_phase = self
-                    .session
+                let rx = session.subscribe_views();
+                let current_phase = session
                     .current_view()
                     .ok()
                     .map(|v| v.close_phase);
                 if matches!(current_phase, Some(MediaStageClosePhase::Idle)) {
-                    let _ = self.session.dispatch(MediaStageIntent::Close).await;
+                    let _ = session.cleanup(MediaStageIntent::Close).await;
                 }
                 if !matches!(current_phase, Some(MediaStageClosePhase::Closed { .. })) {
-                    let wait = self.session.wait_view_until(rx, |v| {
+                    let wait = session.wait_view_until(rx, |v| {
                         matches!(v.close_phase, MediaStageClosePhase::Closed { .. })
                     });
                     if weft_core::timeout(MEDIA_STAGE_CLOSE_TIMEOUT, wait)
                         .await
                         .is_err()
                     {
-                        let stuck = self
-                            .session
+                        let stuck = session
                             .current_view()
                             .ok()
                             .map(|v| format!("{:?}", v.close_phase))
@@ -5345,8 +5483,8 @@ impl TroveUiMediaStage {
                         ));
                     }
                 }
-                let mut skipped_rust_reader_close = false;
-                if let Ok(view) = self.session.current_view()
+                let mut skipped_rust_reader_close = true;
+                if let Ok(view) = session.current_view()
                     && let MediaStageClosePhase::Closed { report } = view.close_phase
                 {
                     skipped_rust_reader_close = report.skipped_rust_reader_close;
@@ -5366,19 +5504,19 @@ impl TroveUiMediaStage {
                 }
                 // Close any remaining Rust media handle UNLESS backend release was unacknowledged
                 // (calling blocking `media.close().await` without backend release ack would deadlock!).
-                let leftover = self
-                    .active_media
+                let leftover = active_media
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
                     .take();
                 if let Some((_, media)) = leftover {
                     if skipped_rust_reader_close {
                         media.begin_close();
+                        errors.push("reader cleanup remains owned by the media session until native backend release".into());
                     } else if let Err(err) = media.close().await {
                         errors.push(err.to_string());
                     }
                 }
-                let shutdown = self.session.shutdown().await;
+                let shutdown = session.shutdown().await;
                 errors.extend(shutdown.errors);
                 UiCloseReport {
                     clean: errors.is_empty(),
@@ -5451,16 +5589,10 @@ struct JsonMediaStageSnapshot<'a> {
 
 fn serialize_media_stage_snapshot(
     view: &MediaStageSnapshot,
-    pending_work: &BTreeMap<TaskId, MediaStageWork>,
+    pending_work: Directives<'_, MediaStageWork>,
     active_media_generation: Option<u64>,
 ) -> Result<String, serde_json::Error> {
-    let directives: Vec<PendingWorkDirective<&MediaStageWork>> = pending_work
-        .iter()
-        .map(|(task_id, work)| PendingWorkDirective {
-            task_id: *task_id,
-            work,
-        })
-        .collect();
+    let directives = pending_work.items();
     let json_view = JsonMediaStageSnapshot {
         pane_id: &view.pane_id,
         media_generation: view.media_generation,
@@ -5493,7 +5625,7 @@ fn serialize_media_stage_snapshot(
 
 #[derive(uniffi::Object)]
 pub struct TroveUiThumbnails {
-    session: FactSession<ThumbnailWindowSession>,
+    session: UiSession<ThumbnailWindowSession>,
 }
 
 #[uniffi::export]
@@ -5509,6 +5641,9 @@ impl TroveUiThumbnails {
     pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts()
     }
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
+    }
 
     pub async fn dispatch_json(
         &self,
@@ -5521,7 +5656,7 @@ impl TroveUiThumbnails {
 
     /// Return all unacknowledged host-owned thumbnail directives (`DecodeThumbnail`,
     /// `ReleaseLease`, `EvictCacheEntry`) as a deterministic JSON array of
-    /// `{"task_id": u64, "work": ...}` so late subscribers or lagged fact consumers never lose work.
+    /// `{"session_id": string, "generation": u64, "task_id": u64, "work": ...}` so late subscribers or lagged fact consumers never lose work.
     pub fn pending_work_json(&self) -> Result<String, UiFfiError> {
         self.session.pending_work_json()
     }
@@ -5530,19 +5665,35 @@ impl TroveUiThumbnails {
     /// `LeaseReleased`, or `CacheEvicted`) for a `task_id` emitted in `pending_work` / `facts()`.
     pub async fn complete_work_json(
         &self,
-        task_id: u64,
+        task: UiTaskRef,
         reply_json: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    ) -> Result<UiWorkResult, UiFfiError> {
         let reply: ThumbnailReply =
             serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
-        self.session.receive(task_id, reply).await
+        self.session.receive(task, reply).await
+    }
+
+    pub async fn reconcile_work(&self) -> Result<UiWorkState, UiFfiError> {
+        self.session.reconcile().await
+    }
+    pub fn work_disposition(&self, task: UiTaskRef) -> Result<UiWorkDisposition, UiFfiError> {
+        self.session.disposition(task)
+    }
+    pub fn acknowledge_work(&self, task: UiTaskRef) -> Result<bool, UiFfiError> {
+        self.session.acknowledge(task)
     }
 
     pub async fn close(&self) -> UiCloseReport {
+        let session = self.session.clone();
         self.session
-            .close_once(async {
-                let _ = self.session.dispatch(ThumbnailIntent::Close).await;
-                self.session.shutdown().await
+            .close_once(async move {
+                let _ = session.cleanup(ThumbnailIntent::Close).await;
+                let _ = weft_core::timeout(
+                    MEDIA_STAGE_CLOSE_TIMEOUT,
+                    session.wait_until_no_pending_work(session.subscribe_views(), |_| true),
+                )
+                .await;
+                session.shutdown().await
             })
             .await
     }
@@ -5586,15 +5737,9 @@ struct JsonThumbnailWindowSnapshot<'a> {
 
 fn serialize_thumbnail_window_snapshot(
     view: &ThumbnailWindowSnapshot,
-    pending_work: &BTreeMap<TaskId, ThumbnailWork>,
+    pending_work: Directives<'_, ThumbnailWork>,
 ) -> Result<String, serde_json::Error> {
-    let directives: Vec<PendingWorkDirective<&ThumbnailWork>> = pending_work
-        .iter()
-        .map(|(task_id, work)| PendingWorkDirective {
-            task_id: *task_id,
-            work,
-        })
-        .collect();
+    let directives = pending_work.items();
     let json_view = JsonThumbnailWindowSnapshot {
         viewport_id: &view.viewport_id,
         generation: view.generation,
@@ -5621,7 +5766,7 @@ fn serialize_thumbnail_window_snapshot(
 
 #[derive(uniffi::Object)]
 pub struct TroveUiConnection {
-    session: FactSession<ConnectionSession>,
+    session: UiSession<ConnectionSession>,
     coordinator: Arc<AppCoordinator>,
 }
 
@@ -5683,6 +5828,9 @@ impl TroveUiConnection {
 
     pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts()
+    }
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
     }
 
     pub async fn dispatch_json(
@@ -5931,10 +6079,11 @@ impl TroveUiConnection {
     }
 
     pub async fn close(&self) -> UiCloseReport {
+        let session = self.session.clone();
         self.session
-            .close_once(async {
-                let _ = self.session.dispatch(ConnectionIntent::Close).await;
-                self.session.shutdown().await
+            .close_once(async move {
+                let _ = session.cleanup(ConnectionIntent::Close).await;
+                session.shutdown().await
             })
             .await
     }
@@ -5956,8 +6105,23 @@ impl Drop for TroveUiConnection {
 // TroveUiActivity (portable across native and wasm32)
 // ============================================================================
 
-fn is_activity_host_work(work: &ActivityWork) -> bool {
-    !matches!(work, ActivityWork::CheckLocalFileVisibility { .. })
+fn activity_host_generation(work: &ActivityWork) -> Option<u64> {
+    match work {
+        ActivityWork::CheckLocalFileVisibility { .. } => None,
+        ActivityWork::StartWatchJobProgress {
+            watch_generation, ..
+        }
+        | ActivityWork::StopWatchJobProgress {
+            watch_generation, ..
+        } => Some(*watch_generation),
+        ActivityWork::ListJobs { .. }
+        | ActivityWork::ReadDurableJobState { .. }
+        | ActivityWork::ListJobTargets { .. }
+        | ActivityWork::PauseJob { .. }
+        | ActivityWork::ResumeJob { .. }
+        | ActivityWork::CancelJob { .. }
+        | ActivityWork::ListJobResults { .. } => Some(1),
+    }
 }
 
 async fn check_local_files_visibility(
@@ -6010,16 +6174,10 @@ struct JsonActivitySnapshot<'a> {
 
 fn serialize_activity_snapshot(
     view: &ActivitySnapshot,
-    pending_work: &BTreeMap<TaskId, ActivityWork>,
+    pending_work: Directives<'_, ActivityWork>,
     can_control_jobs: bool,
 ) -> Result<String, serde_json::Error> {
-    let directives: Vec<PendingWorkDirective<&ActivityWork>> = pending_work
-        .iter()
-        .map(|(task_id, work)| PendingWorkDirective {
-            task_id: *task_id,
-            work,
-        })
-        .collect();
+    let directives = pending_work.items();
     let json_view = JsonActivitySnapshot {
         node_id: &view.node_id,
         workspace_id: &view.workspace_id,
@@ -6041,7 +6199,7 @@ fn serialize_activity_snapshot(
 
 #[derive(uniffi::Object)]
 pub struct TroveUiActivity {
-    session: FactSession<ActivitySession>,
+    session: UiSession<ActivitySession>,
     can_control_jobs: Arc<AtomicBool>,
     closed_flag: AtomicBool,
 }
@@ -6062,8 +6220,16 @@ impl TroveUiActivity {
         self.session.states()
     }
 
+    /// Each reader owns an independent revision. A skipped commit always yields a reset.
+    pub fn row_updates(&self) -> BoxStream<'static, Result<UiRowFrame, UiFfiError>> {
+        self.session.row_updates()
+    }
+
     pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts()
+    }
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
     }
 
     pub async fn dispatch_json(
@@ -6085,12 +6251,22 @@ impl TroveUiActivity {
 
     pub async fn complete_work_json(
         &self,
-        task_id: u64,
+        task: UiTaskRef,
         reply_json: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    ) -> Result<UiWorkResult, UiFfiError> {
         let reply: ActivityReply =
             serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
-        self.session.receive(task_id, reply).await
+        self.session.receive(task, reply).await
+    }
+
+    pub async fn reconcile_work(&self) -> Result<UiWorkState, UiFfiError> {
+        self.session.reconcile().await
+    }
+    pub fn work_disposition(&self, task: UiTaskRef) -> Result<UiWorkDisposition, UiFfiError> {
+        self.session.disposition(task)
+    }
+    pub fn acknowledge_work(&self, task: UiTaskRef) -> Result<bool, UiFfiError> {
+        self.session.acknowledge(task)
     }
 
     pub async fn pause_job(
@@ -6173,25 +6349,26 @@ impl TroveUiActivity {
     /// directives via `complete_work_json`. Reports `clean: false` with an explicit error if
     /// any host-owned watches remain unacknowledged.
     pub async fn close(&self) -> UiCloseReport {
-        self.session
-            .close_once(async {
-                self.closed_flag.store(true, Ordering::Release);
+        self.closed_flag.store(true, Ordering::Release);
+        let session = self.session.clone();
+        self.session.close_once(async move {
+
                 let mut errors = Vec::new();
-                let rx = self.session.subscribe_views();
-                let already_closed = self.session.current_view().is_ok_and(|v| v.closed);
+                let rx = session.subscribe_views();
+                let already_closed = session.current_view().is_ok_and(|v| v.closed);
                 if !already_closed {
-                    let _ = self.session.dispatch(ActivityIntent::Close).await;
+                    let _ = session.cleanup(ActivityIntent::Close).await;
                 }
                 let is_stop_watch = |work: &ActivityWork| {
                     matches!(work, ActivityWork::StopWatchJobProgress { .. })
                 };
-                if self.session.pending_work_count(is_stop_watch) > 0 {
-                    let wait = self.session.wait_until_no_pending_work(rx, is_stop_watch);
+                if session.pending_work_count(is_stop_watch) > 0 {
+                    let wait = session.wait_until_no_pending_work(rx, is_stop_watch);
                     if weft_core::timeout(ACTIVITY_CLOSE_TIMEOUT, wait)
                         .await
                         .is_err()
                     {
-                        let remaining = self.session.pending_work_count(is_stop_watch);
+                        let remaining = session.pending_work_count(is_stop_watch);
                         if remaining > 0 {
                             errors.push(format!(
                                 "activity close timed out with {remaining} unacknowledged StopWatchJobProgress directive(s)"
@@ -6199,7 +6376,7 @@ impl TroveUiActivity {
                         }
                     }
                 }
-                let shutdown = self.session.shutdown().await;
+                let shutdown = session.shutdown().await;
                 errors.extend(shutdown.errors);
                 UiCloseReport {
                     clean: errors.is_empty(),
@@ -6270,6 +6447,22 @@ impl TroveUiManagement {
         }
     }
 
+    /// Each reader owns an independent revision. A skipped commit always yields a reset.
+    pub fn row_updates(&self) -> BoxStream<'static, Result<UiRowFrame, UiFfiError>> {
+        #[cfg(unix)]
+        {
+            self.inner.row_updates()
+        }
+        #[cfg(not(unix))]
+        {
+            Box::pin(futures::stream::once(async {
+                Err(UiFfiError::Unsupported {
+                    message: "management sessions are only supported on Unix hosts".into(),
+                })
+            }))
+        }
+    }
+
     pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         #[cfg(unix)]
         {
@@ -6277,6 +6470,23 @@ impl TroveUiManagement {
         }
         #[cfg(not(unix))]
         {
+            Box::pin(futures::stream::once(async {
+                Err(UiFfiError::Unsupported {
+                    message: "management sessions are only supported on Unix hosts".into(),
+                })
+            }))
+        }
+    }
+
+    /// Resume from the last event delivered or from the reset envelope.
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        #[cfg(unix)]
+        {
+            self.inner.facts_after(cursor)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = cursor;
             Box::pin(futures::stream::once(async {
                 Err(UiFfiError::Unsupported {
                     message: "management sessions are only supported on Unix hosts".into(),
@@ -6298,6 +6508,21 @@ impl TroveUiManagement {
         #[cfg(not(unix))]
         {
             let _ = intent_json;
+            Err(UiFfiError::Unsupported {
+                message: "management sessions are only supported on Unix hosts".into(),
+            })
+        }
+    }
+
+    /// Refresh the displayed preview on foreground or reconnect. Neither
+    /// the preview identity nor the clock can be supplied by a UI client.
+    pub async fn refresh_subscription_clock(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        #[cfg(unix)]
+        {
+            self.inner.refresh_subscription_clock().await
+        }
+        #[cfg(not(unix))]
+        {
             Err(UiFfiError::Unsupported {
                 message: "management sessions are only supported on Unix hosts".into(),
             })
@@ -6621,6 +6846,71 @@ mod unit_tests {
         ));
     }
 
+    #[tokio::test]
+    async fn save_as_requires_the_correct_durable_command_before_each_attempt() {
+        let store = SaveAsLedgerStore::new();
+        let checkpoints = save_as::Checkpoints::default();
+        let key = PendingSaveAsKey::new("default", Some("view-src-1".into()));
+        let original = sample_save_as_cmd("copy", Some("view-src-1"), "First");
+        let mut attempt = checkpoints
+            .begin(&store, "lib:A", key.clone(), original.clone())
+            .unwrap();
+        let first = checkpoints.current().unwrap();
+        assert!(!checkpoints.confirm("not-live", None).unwrap());
+        let wrong_library = store.export_json("lib:B", "default").unwrap();
+        assert!(
+            checkpoints
+                .confirm(&first.token, Some(&wrong_library))
+                .is_err()
+        );
+        let snapshot = store.export_json("lib:A", "default").unwrap();
+        assert!(
+            checkpoints
+                .confirm(&first.token, Some(&snapshot.replace("First", "Second")))
+                .is_err()
+        );
+        assert!(checkpoints.confirm(&first.token, None).unwrap());
+        assert!(!attempt.persisted().await);
+        drop(attempt);
+        let changed = sample_save_as_cmd("copy", Some("view-src-1"), "Second");
+        assert!(
+            checkpoints
+                .begin(&store, "lib:A", key.clone(), changed)
+                .is_err()
+        );
+        let next = checkpoints
+            .begin(&store, "lib:A", key.clone(), original.clone())
+            .unwrap();
+        let token = checkpoints.current().unwrap().token;
+        assert_ne!(first.token, token);
+        assert!(!checkpoints.confirm(&first.token, Some(&snapshot)).unwrap());
+        drop(next);
+        assert!(!checkpoints.confirm(&token, Some(&snapshot)).unwrap());
+        let reopened = SaveAsLedgerStore::new();
+        reopened
+            .restore_json("lib:A", "default", &snapshot)
+            .unwrap();
+        let restored = reopened.get_for_key(&key).unwrap();
+        assert_eq!(restored.command_id, original.command_id);
+        assert!(restored.awaiting_reconcile);
+        let mut last = checkpoints
+            .begin(&reopened, "lib:A", key, restored)
+            .unwrap();
+        let checkpoint = checkpoints.current().unwrap();
+        let committed = reopened.export_json("lib:A", "default").unwrap();
+        assert!(
+            checkpoints
+                .confirm(&checkpoint.token, Some(&committed))
+                .unwrap()
+        );
+        assert!(last.persisted().await);
+        assert!(
+            !checkpoints
+                .confirm(&checkpoint.token, Some(&committed))
+                .unwrap()
+        );
+    }
+
     #[test]
     fn save_as_ledger_atomic_command_id_isolation_and_library_identity_guard() {
         let store = SaveAsLedgerStore::new();
@@ -6629,9 +6919,9 @@ mod unit_tests {
         // Concurrent editors A (C1) and B (C2) on the exact same source never overwrite each other.
         let c1 = sample_save_as_cmd("cmd-c1", Some("view-src-1"), "Copy A");
         let c2 = sample_save_as_cmd("cmd-c2", Some("view-src-1"), "Copy B");
-        store.record_in_flight(key.clone(), c1.clone());
+        store.record_in_flight(key.clone(), c1.clone()).unwrap();
         store.mark_uncertain("cmd-c1", "timeout".into());
-        store.record_in_flight(key.clone(), c2.clone());
+        store.record_in_flight(key.clone(), c2.clone()).unwrap();
         store.mark_uncertain("cmd-c2", "timeout".into());
 
         // Settling A's C1 removes ONLY C1; B's C2 remains intact!

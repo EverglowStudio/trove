@@ -1,17 +1,20 @@
 //! Unix-only live management session wiring `trove_ui::driver::ManagementOpsDriver`
 //! directly to `trove-management` Connect RPC over UDS or paired HTTPS.
 
-use super::{UiCloseReport, UiFactEvent, UiFfiError, UiSnapshotEnvelope};
+use super::{
+    UiCloseReport, UiFactEvent, UiFfiError, UiRowFrame, UiSnapshotEnvelope,
+    rows::{self, Frame, Layout},
+};
 use crate::library::{LibraryError, TroveLibrary};
 use futures::{StreamExt, stream};
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken, TaskHandle};
-use rust_state::Published;
+use rust_state::{EventLog, Published};
 use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use trove_core::library::{Library, catalog::SubscriptionDraft};
 use trove_management::api::{
     self, ApplyPaidSubscriptionSyncReceipt, ApplyPaidSubscriptionSyncRequest,
@@ -31,30 +34,102 @@ use trove_ui::{
 };
 use weft_core::{ConnectError, client::Client, transport::Transport};
 
+/// A standalone Unix attachment may point at a different daemon than the
+/// Library. Only its exact configured management socket can share local reads.
+pub(super) enum ProgressAuthority {
+    Independent,
+    Local(Arc<TroveLibrary>),
+    Paired(Arc<TroveLibrary>, Arc<str>),
+}
+
+impl ProgressAuthority {
+    fn paired_library(&self) -> Option<&Arc<TroveLibrary>> {
+        match self {
+            Self::Paired(library, _) => Some(library),
+            _ => None,
+        }
+    }
+}
+
+fn progress_error(error: LibraryError) -> ConnectError {
+    match error {
+        LibraryError::PermissionDenied => ConnectError::permission_denied("job access denied"),
+        LibraryError::Closed => ConnectError::failed_precondition("library session closed"),
+        other => ConnectError::unavailable(other.to_string()),
+    }
+}
+
 /// Wraps a Connect `ManagementServiceClient` with live local-daemon pairing verification so
 /// revoking/disabling the local pairing fails closed before every management RPC and stream
 /// frame even while the remote peer's bearer + management tokens remain valid.
 pub(super) struct LivePairingManagementBackend {
     inner: Arc<ManagementServiceClient<Transport>>,
-    paired_library: Option<Arc<TroveLibrary>>,
+    authority: ProgressAuthority,
 }
 
 impl LivePairingManagementBackend {
-    pub(super) fn new(
-        inner: Arc<ManagementServiceClient<Transport>>,
-        paired_library: Option<Arc<TroveLibrary>>,
-    ) -> Self {
-        Self {
-            inner,
-            paired_library,
-        }
-    }
-
     async fn ensure_pairing_active(&self) -> Result<(), ConnectError> {
-        let Some(library) = self.paired_library.as_ref() else {
+        let Some(library) = self.authority.paired_library() else {
             return Ok(());
         };
         verify_pairing_connect_error(library).await
+    }
+
+    fn progress(
+        &self,
+        req: JobKey,
+        activity: Option<trove_ui::JobObservationKey>,
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>>
+    {
+        Box::pin(async move {
+            self.ensure_pairing_active().await?;
+            let inner_stream: BoxStream<'static, Result<JobProgress, ConnectError>> =
+                match (&self.authority, activity) {
+                    (ProgressAuthority::Independent, _) | (_, None) => {
+                        ManagementBackend::watch_job_progress(self.inner.as_ref(), req).await?
+                    }
+                    (ProgressAuthority::Local(library), Some(key)) => Box::pin(
+                        library
+                            .activity_progress(key, None)
+                            .map_err(progress_error)?
+                            .map(|update| update.map_err(progress_error)),
+                    ),
+                    (ProgressAuthority::Paired(library, token), Some(key)) => Box::pin(
+                        library
+                            .activity_progress(key, Some(token.clone()))
+                            .map_err(progress_error)?
+                            .map(|update| update.map_err(progress_error)),
+                    ),
+                };
+            let paired_library = self.authority.paired_library().cloned();
+            let guarded: BoxStream<'static, Result<JobProgress, ConnectError>> =
+                Box::pin(stream::unfold(
+                    (inner_stream, paired_library, false),
+                    |(mut s, paired_lib, done)| async move {
+                        if done {
+                            return None;
+                        }
+                        if let Some(lib) = paired_lib.as_ref()
+                            && let Err(err) = verify_pairing_connect_error(lib).await
+                        {
+                            return Some((Err(err), (s, paired_lib, true)));
+                        }
+                        match s.next().await {
+                            Some(Ok(msg)) => {
+                                if let Some(lib) = paired_lib.as_ref()
+                                    && let Err(err) = verify_pairing_connect_error(lib).await
+                                {
+                                    return Some((Err(err), (s, paired_lib, true)));
+                                }
+                                Some((Ok(msg), (s, paired_lib, false)))
+                            }
+                            Some(Err(err)) => Some((Err(err), (s, paired_lib, true))),
+                            None => None,
+                        }
+                    },
+                ));
+            Ok(guarded)
+        })
     }
 }
 
@@ -266,39 +341,20 @@ impl ManagementBackend for LivePairingManagementBackend {
         req: JobKey,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>>
     {
-        Box::pin(async move {
-            self.ensure_pairing_active().await?;
-            let inner_stream =
-                ManagementBackend::watch_job_progress(self.inner.as_ref(), req).await?;
-            let paired_library = self.paired_library.clone();
-            let guarded: BoxStream<'static, Result<JobProgress, ConnectError>> =
-                Box::pin(stream::unfold(
-                    (inner_stream, paired_library, false),
-                    |(mut s, paired_lib, done)| async move {
-                        if done {
-                            return None;
-                        }
-                        if let Some(lib) = paired_lib.as_ref()
-                            && let Err(err) = verify_pairing_connect_error(lib).await
-                        {
-                            return Some((Err(err), (s, paired_lib, true)));
-                        }
-                        match s.next().await {
-                            Some(Ok(msg)) => {
-                                if let Some(lib) = paired_lib.as_ref()
-                                    && let Err(err) = verify_pairing_connect_error(lib).await
-                                {
-                                    return Some((Err(err), (s, paired_lib, true)));
-                                }
-                                Some((Ok(msg), (s, paired_lib, false)))
-                            }
-                            Some(Err(err)) => Some((Err(err), (s, paired_lib, true))),
-                            None => None,
-                        }
-                    },
-                ));
-            Ok(guarded)
-        })
+        self.progress(req, None)
+    }
+
+    fn watch_activity_progress(
+        &self,
+        key: trove_ui::JobObservationKey,
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>>
+    {
+        let req = JobKey {
+            command_id: key.run_command_id.clone(),
+            workspace_id: Some(key.workspace_id.clone()),
+            ..Default::default()
+        };
+        self.progress(req, Some(key))
     }
 
     fn get_status_digest(
@@ -409,6 +465,11 @@ impl PublishState {
             closed,
         };
         let initial_envelope = UiSnapshotEnvelope {
+            decision_json: None,
+            sequence: 0,
+            view_revision: 0,
+            pending_revision: 0,
+            event_cursor: 0,
             revision: 0,
             generation: 0,
             json: serde_json::to_string(&initial_snap).map_err(UiFfiError::serialization)?,
@@ -540,6 +601,11 @@ impl PublishState {
         let json = serde_json::to_string(&combined).map_err(UiFfiError::serialization)?;
         self.published_rev = self.published_rev.saturating_add(1);
         let envelope = UiSnapshotEnvelope {
+            decision_json: None,
+            sequence: self.published_rev,
+            view_revision: self.published_rev,
+            pending_revision: 0,
+            event_cursor: self.latest_envelope.event_cursor,
             revision: self.published_rev,
             generation: 0,
             json,
@@ -550,35 +616,48 @@ impl PublishState {
 }
 
 pub(super) struct ManagementInner {
-    driver: tokio::sync::RwLock<Option<ManagementOpsDriver<LivePairingManagementBackend>>>,
+    driver: ManagementOpsDriver<LivePairingManagementBackend>,
     paired_library: Option<Arc<TroveLibrary>>,
-    client_handle: tokio::sync::Mutex<Option<Client>>,
+    client_handle: Mutex<Option<Client>>,
     publish: Arc<Mutex<PublishState>>,
-    views_tx: watch::Sender<Option<UiSnapshotEnvelope>>,
-    views_rx: watch::Receiver<Option<UiSnapshotEnvelope>>,
-    facts_tx: broadcast::Sender<UiFactEvent>,
-    closed_notify: CancellationToken,
+    session: Arc<str>,
+    views_tx: rows::Sender,
+    views_rx: rows::Views,
+    facts_tx: EventLog<UiFactEvent>,
     closed_flag: AtomicBool,
     pump_cancel: CancellationToken,
     pump_task: Mutex<Option<TaskHandle<()>>>,
-    close_state: tokio::sync::Mutex<Option<UiCloseReport>>,
+    close_state: std::sync::OnceLock<rust_runtime::SharedTask<UiCloseReport>>,
     on_close: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
 }
 
 impl ManagementInner {
+    pub(super) fn set_metrics_enabled(&self, enabled: bool) {
+        self.driver.set_metrics_enabled(enabled);
+    }
+
+    pub(super) fn drain_diagnostics(&self) -> super::UiDiagnostics {
+        let mut snapshot = super::UiDiagnostics::default();
+        snapshot.append(self.driver.drain_subscription_diagnostics());
+        snapshot.append(self.driver.drain_route_diagnostics());
+        snapshot.append(self.driver.drain_activity_diagnostics());
+        snapshot
+    }
+
     pub(super) fn start(
         node_id: String,
         workspace_id: String,
         backend: Arc<ManagementServiceClient<Transport>>,
-        paired_library: Option<Arc<TroveLibrary>>,
+        authority: ProgressAuthority,
         client_handle: Option<Client>,
         library: Option<Arc<Library>>,
         on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
     ) -> Result<Arc<Self>, UiFfiError> {
-        let guarded_backend = Arc::new(LivePairingManagementBackend::new(
-            backend,
-            paired_library.clone(),
-        ));
+        let paired_library = authority.paired_library().cloned();
+        let guarded_backend = Arc::new(LivePairingManagementBackend {
+            inner: backend,
+            authority,
+        });
         let driver = ManagementOpsDriver::start(
             node_id.clone(),
             workspace_id.clone(),
@@ -599,10 +678,13 @@ impl ManagementInner {
         )?;
         let initial_envelope = publish_state.latest_envelope.clone();
 
-        let (views_tx, views_rx) = watch::channel(Some(initial_envelope));
-        let (facts_tx, _) = broadcast::channel(MANAGEMENT_FACT_CAPACITY);
+        let session: Arc<str> = uuid::Uuid::now_v7().to_string().into();
+        let initial = Frame::new(initial_envelope, Layout::Management, &session, None)?;
+        let (views_tx, views_rx) = watch::channel(Some(initial));
+        let pump_session = session.clone();
+        let facts_tx =
+            EventLog::new(std::num::NonZeroUsize::new(MANAGEMENT_FACT_CAPACITY).unwrap());
         let publish = Arc::new(Mutex::new(publish_state));
-        let closed_notify = CancellationToken::new();
         let pump_cancel = CancellationToken::new();
 
         let mut sub_updates = driver.subscription_updates();
@@ -647,45 +729,56 @@ impl ManagementInner {
                 };
 
                 if let Some(update) = update {
-                    let published = {
-                        let mut guard = pump_publish.lock().unwrap_or_else(|err| err.into_inner());
-                        match guard.apply_domain(update) {
-                            Ok(Some((envelope, fact))) => {
-                                // Send into the watch channel INSIDE the lock so published
-                                // revisions are strictly monotonic and never regress!
-                                pump_views.send_replace(Some(envelope.clone()));
-                                Some((envelope.revision, fact))
-                            }
-                            Ok(None) | Err(_) => None,
+                    let mut guard = pump_publish.lock().unwrap_or_else(|err| err.into_inner());
+                    let (mut envelope, fact) = match guard.apply_domain(update) {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            pump_views.send_replace(None);
+                            break;
                         }
                     };
-                    if let Some((next_rev, domain_fact)) = published {
-                        let _ = pump_facts.send(UiFactEvent {
-                            kind: domain_fact.into(),
-                            json: serde_json::json!({
-                                "kind": domain_fact,
-                                "revision": next_rev,
-                            })
-                            .to_string(),
-                        });
+                    envelope.event_cursor = pump_facts
+                        .push(UiFactEvent {
+                            cursor: 0,
+                            kind: fact.into(),
+                            json: serde_json::json!({"kind":fact,"revision":envelope.revision})
+                                .to_string(),
+                        })
+                        .unwrap_or_else(|| pump_facts.cursor());
+                    guard.latest_envelope.event_cursor = envelope.event_cursor;
+                    let frame = Frame::new(
+                        envelope,
+                        Layout::Management,
+                        &pump_session,
+                        pump_views.borrow().as_deref(),
+                    );
+                    match frame {
+                        Ok(frame) => {
+                            pump_views.send_replace(Some(frame));
+                        }
+                        Err(_) => {
+                            pump_views.send_replace(None);
+                            break;
+                        }
                     }
                 }
             }
         });
 
         Ok(Arc::new(Self {
-            driver: tokio::sync::RwLock::new(Some(driver)),
+            driver,
             paired_library,
-            client_handle: tokio::sync::Mutex::new(client_handle),
+            client_handle: Mutex::new(client_handle),
             publish,
+            session,
             views_tx,
             views_rx,
             facts_tx,
-            closed_notify,
             closed_flag: AtomicBool::new(false),
             pump_cancel,
             pump_task: Mutex::new(Some(pump_handle)),
-            close_state: tokio::sync::Mutex::new(None),
+            close_state: std::sync::OnceLock::new(),
             on_close: Mutex::new(on_close),
         }))
     }
@@ -703,18 +796,22 @@ impl ManagementInner {
 
     fn fire_on_close(&self) {
         self.closed_flag.store(true, Ordering::Release);
-        if let Some(callback) = self
+        let callback = self
             .on_close
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(callback) = callback {
             callback();
         }
     }
 
     pub(super) fn snapshot(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        self.views_rx.borrow().clone().ok_or(UiFfiError::Closed)
+        self.views_rx
+            .borrow()
+            .as_ref()
+            .map(|frame| frame.full.clone())
+            .ok_or(UiFfiError::Closed)
     }
 
     pub(super) fn states(&self) -> BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>> {
@@ -725,42 +822,24 @@ impl ManagementInner {
             if rx.changed().await.is_ok() {
                 let next = rx.borrow_and_update().clone();
                 if let Some(value) = next {
-                    return Some((Ok(value), Some(rx)));
+                    return Some((Ok(value.full.clone()), Some(rx)));
                 }
             }
             None
         }))
     }
 
+    pub(super) fn row_updates(&self) -> BoxStream<'static, Result<UiRowFrame, UiFfiError>> {
+        rows::updates(self.views_rx.clone(), self.session.clone())
+    }
     pub(super) fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
-        let rx = self.facts_tx.subscribe();
-        let closed = self.closed_notify.clone();
-        Box::pin(stream::unfold(
-            (rx, closed),
-            |(mut rx, closed)| async move {
-                loop {
-                    match rx.try_recv() {
-                        Ok(event) => return Some((Ok(event), (rx, closed))),
-                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::TryRecvError::Closed) => return None,
-                        Err(broadcast::error::TryRecvError::Empty) => {
-                            if closed.is_cancelled() {
-                                return None;
-                            }
-                        }
-                    }
-                    tokio::select! {
-                        biased;
-                        res = rx.recv() => match res {
-                            Ok(event) => return Some((Ok(event), (rx, closed))),
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => return None,
-                        },
-                        _ = closed.cancelled() => continue,
-                    }
-                }
-            },
-        ))
+        self.facts_after(self.facts_tx.cursor())
+    }
+    pub(super) fn facts_after(
+        &self,
+        cursor: u64,
+    ) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        super::session::event_stream(&self.facts_tx, cursor)
     }
 
     pub(super) async fn dispatch_json(
@@ -937,17 +1016,53 @@ impl ManagementInner {
         }
     }
 
+    pub(super) async fn refresh_subscription_clock(
+        &self,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if self.is_closed() {
+            return Err(UiFfiError::Closed);
+        }
+        let driver = &self.driver;
+        let Some(preview) = driver
+            .subscription_snapshot()
+            .ok_or(UiFfiError::Closed)?
+            .view
+            .paid_sync_preview
+        else {
+            return self.publish_now(driver);
+        };
+        let decision = driver
+            .dispatch_subscription(SubscriptionOpsIntent::PreviewClock {
+                preview_id: preview.preview_id,
+                expires_at_ms: preview.expires_at_ms,
+                sampled_unix_ms: None, // sampled by the authorized Rust driver
+            })
+            .await?;
+        let mut snapshot = self.publish_now(driver)?;
+        snapshot.respond(&decision)?;
+        Ok(snapshot)
+    }
+
     async fn dispatch_subscription(
         &self,
         intent: SubscriptionOpsIntent,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if matches!(intent, SubscriptionOpsIntent::PreviewClock { .. }) {
+            return Err(UiFfiError::invalid_input(
+                "preview clock is owned by the driver",
+            ));
+        }
         if !matches!(intent, SubscriptionOpsIntent::Close) {
             self.ensure_pairing_active().await?;
         }
-        let guard = self.driver.read().await;
-        let driver = guard.as_ref().ok_or(UiFfiError::Closed)?;
-        driver.dispatch_subscription(intent).await?;
-        self.publish_now(driver)
+        if self.is_closed() {
+            return Err(UiFfiError::Closed);
+        }
+        let driver = &self.driver;
+        let decision = driver.dispatch_subscription(intent).await?;
+        let mut response = self.publish_now(driver)?;
+        response.respond(&decision)?;
+        Ok(response)
     }
 
     async fn dispatch_route(
@@ -957,10 +1072,14 @@ impl ManagementInner {
         if !matches!(intent, RouteOpsIntent::Close) {
             self.ensure_pairing_active().await?;
         }
-        let guard = self.driver.read().await;
-        let driver = guard.as_ref().ok_or(UiFfiError::Closed)?;
-        driver.dispatch_route(intent).await?;
-        self.publish_now(driver)
+        if self.is_closed() {
+            return Err(UiFfiError::Closed);
+        }
+        let driver = &self.driver;
+        let decision = driver.dispatch_route(intent).await?;
+        let mut response = self.publish_now(driver)?;
+        response.respond(&decision)?;
+        Ok(response)
     }
 
     async fn dispatch_activity(
@@ -970,10 +1089,14 @@ impl ManagementInner {
         if !matches!(intent, ActivityIntent::Close) {
             self.ensure_pairing_active().await?;
         }
-        let guard = self.driver.read().await;
-        let driver = guard.as_ref().ok_or(UiFfiError::Closed)?;
-        driver.dispatch_activity(intent).await?;
-        self.publish_now(driver)
+        if self.is_closed() {
+            return Err(UiFfiError::Closed);
+        }
+        let driver = &self.driver;
+        let decision = driver.dispatch_activity(intent).await?;
+        let mut response = self.publish_now(driver)?;
+        response.respond(&decision)?;
+        Ok(response)
     }
 
     fn publish_now(
@@ -986,12 +1109,22 @@ impl ManagementInner {
         let mut guard = self.publish.lock().unwrap_or_else(|err| err.into_inner());
         let (envelope, changed) = guard.apply_combined(subs, routes, activity)?;
         if changed {
-            self.views_tx.send_replace(Some(envelope.clone()));
+            let frame = Frame::new(
+                envelope.clone(),
+                Layout::Management,
+                &self.session,
+                self.views_tx.borrow().as_deref(),
+            )?;
+            self.views_tx.send_replace(Some(frame));
         }
         Ok(envelope)
     }
 
     pub(super) fn cancel(&self) {
+        if self.close_state.get().is_some() {
+            return;
+        }
+        self.facts_tx.close();
         self.pump_cancel.cancel();
         if let Some(task) = self
             .pump_task
@@ -1003,12 +1136,25 @@ impl ManagementInner {
         }
     }
 
-    pub(super) async fn close(&self) -> UiCloseReport {
-        let mut guard = self.close_state.lock().await;
-        if let Some(report) = guard.as_ref() {
-            return report.clone();
+    pub(super) async fn close(self: &Arc<Self>) -> UiCloseReport {
+        let task = self.close_state.get_or_init(|| {
+            self.closed_flag.store(true, Ordering::Release);
+            let owner = self.clone();
+            rust_runtime::spawn(async move { owner.finish_close().await }).shared()
+        });
+        let outcome = task.wait().await;
+        let mut report = outcome.business.unwrap_or_else(|error| UiCloseReport {
+            clean: false,
+            errors: vec![error.to_string()],
+        });
+        if let Err(error) = outcome.cleanup {
+            report.clean = false;
+            report.errors.push(format!("management cleanup: {error:?}"));
         }
-        self.closed_flag.store(true, Ordering::Release);
+        report
+    }
+
+    async fn finish_close(&self) -> UiCloseReport {
         let mut errors = Vec::new();
         self.pump_cancel.cancel();
         let pump = self
@@ -1020,20 +1166,23 @@ impl ManagementInner {
             task.cancel();
             let _ = task.wait().await;
         }
-        let driver = self.driver.write().await.take();
-        if let Some(driver) = driver
-            && let Err(err) = driver.close().await
-        {
+        if let Err(err) = self.driver.close().await {
             errors.push(err.to_string());
         }
-        if let Some(client) = self.client_handle.lock().await.take() {
+        let client = self
+            .client_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(client) = client {
             client.close().await;
         }
-        let _ = self.facts_tx.send(UiFactEvent {
+        let _ = self.facts_tx.push(UiFactEvent {
+            cursor: 0,
             kind: "management_closed".into(),
             json: serde_json::json!({ "kind": "management_closed" }).to_string(),
         });
-        self.closed_notify.cancel();
+        self.facts_tx.close();
         {
             let mut publish = self.publish.lock().unwrap_or_else(|err| err.into_inner());
             publish.closed = true;
@@ -1045,7 +1194,6 @@ impl ManagementInner {
             clean: errors.is_empty(),
             errors,
         };
-        *guard = Some(report.clone());
         report
     }
 }

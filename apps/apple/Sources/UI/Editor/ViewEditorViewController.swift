@@ -29,6 +29,8 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
     private var editorInvalidatorToken: UUID?
     private var pendingMountDiffPresentation = false
     private var saveAfterMountConfirm = false
+    private var preparingSaveAs = false
+    private var expectedSaveAsCommand: String?
     private var presentedMountDiffProposedDigest: String?
     private var presentedMountDiffBaseDigest: String?
     private var initialLoadedSpec: ViewSpec?
@@ -174,8 +176,23 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
     func dispatch(_ intent: ViewEditorIntent) async -> ViewEditorSnapshot? {
         guard !isClosed else { return currentSnapshot }
         do {
-            let json = try UiJson.encode(intent)
-            let envelope = try await driver.dispatchJson(intentJson: json)
+            let envelope: UiSnapshotEnvelope
+            switch intent {
+            case .saveAs, .reconcilePendingSaveAs:
+                guard !preparingSaveAs else { return currentSnapshot }
+                preparingSaveAs = true
+                defer { preparingSaveAs = false }
+                if case .reconcilePendingSaveAs = intent {
+                    envelope = try await driver.reconcilePendingSaveAs()
+                } else {
+                    envelope = try await driver.dispatchJson(intentJson: UiJson.encode(intent))
+                }
+                if let command = try host.confirmPreparedSaveAs(driver) {
+                    expectedSaveAsCommand = command
+                }
+            default:
+                envelope = try await driver.dispatchJson(intentJson: UiJson.encode(intent))
+            }
             applyEnvelope(envelope)
             return currentSnapshot
         } catch {
@@ -243,7 +260,6 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
             return
         }
         _ = await dispatch(.saveAs(newName: trimmed))
-        _ = host.persistPendingSaveAsLedger()
     }
 
     /// Reconciles an unresolved Save-As command retained across timeout/cancel/reopen (F03 / P0-1).
@@ -254,14 +270,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
               !host.isReadOnlyEnforced,
               currentSnapshot?.permissions.canWriteViews != false
         else { return }
-        do {
-            let envelope = try await driver.reconcilePendingSaveAs()
-            applyEnvelope(envelope)
-            _ = host.persistPendingSaveAsLedger()
-        } catch {
-            validationBannerView.isHidden = false
-            validationBannerLabel.text = "Pending Save-As reconcile error: \(error.localizedDescription)"
-        }
+        _ = await dispatch(.reconcilePendingSaveAs)
     }
 
     /// Explicit "Overwrite Remote with Local" resolution (3B-P1-10).
@@ -323,6 +332,9 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
                 for try await env in states {
                     guard let self, !Task.isCancelled else { break }
                     self.applyEnvelope(env)
+                    if let receipt = self.currentSnapshot?.savedAsReceipt {
+                        await self.finishSaveAs(receipt, openUnpinnedTab: true)
+                    }
                 }
             } catch {}
         })
@@ -380,6 +392,27 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         }
     }
 
+    private func finishSaveAs(_ receipt: SavedAsReceipt, openUnpinnedTab: Bool) async {
+        guard !isClosed, receipt.commandId == expectedSaveAsCommand else { return }
+        expectedSaveAsCommand = nil
+        host.persistPendingSaveAsLedger()
+        await host.reloadViewsCatalog()
+        guard !isClosed, !host.isAuthorizationRevoked else { return }
+        let record = receipt.record
+        if openUnpinnedTab {
+            let tabId = "tab-saveas-\(record.itemId)-\(UUIDv7.generate().prefix(8))"
+            _ = await host.dispatchWorkspace(.addViewTab(
+                tabId: tabId,
+                viewId: record.itemId,
+                title: record.spec.name,
+                layout: record.spec.presentation.layout,
+                select: true
+            ))
+        }
+        onSavedAsNewView?(record, openUnpinnedTab)
+        await closeEditorAndDismiss()
+    }
+
     private func handleFact(_ fact: UiFactEvent) async {
         guard let decoded = try? UiJson.decode(ViewEditorFactEvent.self, from: fact.json) else { return }
         switch decoded {
@@ -390,21 +423,9 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
             onSavedInPlace?(itemId, spec)
             await closeEditorAndDismiss()
 
-        case let .savedAsNewView(_, record, openUnpinnedTab):
-            host.persistPendingSaveAsLedger()
-            await host.reloadViewsCatalog()
-            if openUnpinnedTab {
-                let tabId = "tab-saveas-\(record.itemId)-\(UUIDv7.generate().prefix(8))"
-                _ = await host.dispatchWorkspace(.addViewTab(
-                    tabId: tabId,
-                    viewId: record.itemId,
-                    title: record.spec.name,
-                    layout: record.spec.presentation.layout,
-                    select: true
-                ))
-            }
-            onSavedAsNewView?(record, openUnpinnedTab)
-            await closeEditorAndDismiss()
+        case let .savedAsNewView(commandId, itemId, record, openUnpinnedTab):
+            guard itemId == record.itemId else { return }
+            await finishSaveAs(SavedAsReceipt(commandId: commandId, record: record), openUnpinnedTab: openUnpinnedTab)
 
         case .mountConfirmationRequired:
             if let snap = currentSnapshot, let diff = snap.preview?.mountDiff {

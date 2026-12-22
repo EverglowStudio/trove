@@ -16,8 +16,8 @@ use super::{
 use crate::ImageViewport;
 use output::Output;
 use rust_runtime::BoxStream;
-use rust_state::{Admission, Effect, Input, Store, TaskId};
-use session::{Fact, Intent, Preview};
+use rust_state::{Admission, Effect, Hub, Input, TaskId};
+use session::{Decode, Decoded, Fact, Intent, Preview};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{oneshot, watch};
 use weft_core::{
@@ -112,7 +112,7 @@ enum DemandKind {
 
 struct Demand {
     task: TaskId,
-    kind: DemandKind,
+    source: Decode,
     reply: Reply,
 }
 struct Active {
@@ -123,6 +123,7 @@ struct Active {
 pub(super) struct Selection {
     key: ImageSelectionKey,
     parent: Weak<Shared>,
+    metrics: super::metrics::Sink,
     original: Arc<Media>,
     state: Mutex<State>,
     views: watch::Sender<LibraryImageView>,
@@ -130,7 +131,7 @@ pub(super) struct Selection {
 }
 
 struct State {
-    store: Store<Preview>,
+    hub: Hub<Preview>,
     active: Option<Active>,
     pending: Option<Demand>,
     outputs: Vec<Arc<Output>>,
@@ -157,12 +158,16 @@ impl Selection {
         (
             Arc::new(Self {
                 key,
+                metrics: parent
+                    .upgrade()
+                    .map(|owner| owner.metrics.clone())
+                    .unwrap_or_default(),
                 parent,
                 original,
                 views,
                 done,
                 state: Mutex::new(State {
-                    store: Store::new(preview),
+                    hub: Hub::new(preview),
                     active: None,
                     pending: None,
                     outputs: Vec::new(),
@@ -219,14 +224,11 @@ impl Selection {
     fn dispatch(
         &self,
         state: &mut State,
-        input: Input<Intent, Result<ImageSourceMetadata>>,
-    ) -> Result<Option<(TaskId, DemandKind)>> {
-        let transition = state.store.dispatch(input);
+        input: Input<Intent, Decoded>,
+    ) -> Result<Option<(TaskId, Decode)>> {
+        let transition = super::metrics::apply(&mut state.hub, input, &self.metrics);
         if transition.step.admission != Admission::Applied {
             return Err(LibraryError::Cancelled);
-        }
-        if let Some(parent) = self.parent.upgrade() {
-            parent.metrics.record_all(transition.metrics);
         }
         let mut reason = LibraryError::Cancelled;
         for fact in transition.step.facts {
@@ -254,6 +256,7 @@ impl Selection {
         for effect in transition.step.effects {
             match effect {
                 Effect::Run { id, work } => run = Some((id, work)),
+                Effect::Notify { .. } => unreachable!("decodes require a reply"),
                 Effect::Cancel { id } => {
                     if let Some(active) = &state.active
                         && active.task == id
@@ -271,14 +274,9 @@ impl Selection {
                 }
             }
         }
-        self.views.send_if_modified(|view| {
-            if *view == transition.view {
-                false
-            } else {
-                *view = transition.view;
-                true
-            }
-        });
+        if transition.changed {
+            self.views.send_replace(transition.view);
+        }
         Ok(run)
     }
 
@@ -311,7 +309,7 @@ impl Selection {
                 }
             }
         }
-        let (task, kind) = self
+        let (task, source) = self
             .dispatch(
                 &mut state,
                 Input::Send(Intent::Request {
@@ -322,7 +320,11 @@ impl Selection {
             )?
             .ok_or(LibraryError::Worker)?;
         let (reply, receive) = oneshot::channel();
-        state.pending = Some(Demand { task, kind, reply });
+        state.pending = Some(Demand {
+            task,
+            source,
+            reply,
+        });
         Ok(receive)
     }
 
@@ -425,6 +427,6 @@ impl Selection {
 
 impl State {
     fn preview(&self) -> &Preview {
-        self.store.state()
+        self.hub.state()
     }
 }

@@ -589,6 +589,36 @@ pub enum ActionMetric {
     UndoDispatched,
 }
 
+impl ActionCenterSnapshot {
+    /// Exactly the commands which may have reached durable storage.
+    pub fn unresolved_commands(&self) -> Vec<PersistedPendingCommand> {
+        unresolved_from_records(&self.commands)
+    }
+}
+
+fn unresolved_from_records(
+    records: &BTreeMap<String, ActionRecord>,
+) -> Vec<PersistedPendingCommand> {
+    records
+        .values()
+        .filter(|rec| {
+            matches!(
+                rec.status,
+                CommandStatus::Pending | CommandStatus::UnknownAwaitingReconcile { .. }
+            )
+        })
+        .map(|rec| PersistedPendingCommand {
+            command_id: rec.command_id.clone(),
+            category: rec.category,
+            action_key: rec.action_key.clone(),
+            target_entity_id: rec.target_entity_id.clone(),
+            frozen: rec.frozen.clone(),
+            idempotent_reconcilable: rec.idempotent_reconcilable,
+            created_at_ms: rec.created_at_ms,
+        })
+        .collect()
+}
+
 /// Portable `rust-state` feature owning per-entity serialized commands, receipts,
 /// reconciliation, and Work rating + Undo semantics.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -661,24 +691,7 @@ impl ActionCenter {
     /// Locally `Queued` commands have never been transmitted and are excluded so restart
     /// reconciliation never treats an unsent click as an uncertain server mutation.
     pub fn unresolved_commands(&self) -> Vec<PersistedPendingCommand> {
-        self.commands
-            .values()
-            .filter(|rec| {
-                matches!(
-                    rec.status,
-                    CommandStatus::Pending | CommandStatus::UnknownAwaitingReconcile { .. }
-                )
-            })
-            .map(|rec| PersistedPendingCommand {
-                command_id: rec.command_id.clone(),
-                category: rec.category,
-                action_key: rec.action_key.clone(),
-                target_entity_id: rec.target_entity_id.clone(),
-                frozen: rec.frozen.clone(),
-                idempotent_reconcilable: rec.idempotent_reconcilable,
-                created_at_ms: rec.created_at_ms,
-            })
-            .collect()
+        unresolved_from_records(&self.commands)
     }
 
     pub fn get(&self, command_id: &str) -> Option<&ActionRecord> {
@@ -926,7 +939,9 @@ impl ActionCenter {
             if self.commands.get(&next_id).is_some_and(|rec| {
                 matches!(rec.status, CommandStatus::UnknownAwaitingReconcile { .. })
             }) {
-                self.active_by_entity.insert(entity_id.to_owned(), next_id);
+                self.active_by_entity
+                    .insert(entity_id.to_owned(), next_id.clone());
+                self.reconcile_one(&next_id, cx);
                 break;
             }
         }
@@ -1037,6 +1052,28 @@ impl ActionCenter {
         self.release_entity_and_pump(&entity_id, command_id, cx);
     }
 
+    /// Reconcile only the head of each entity queue. A restored command already
+    /// crossed the durable boundary, so even its first dispatch here is a read.
+    fn reconcile_one(&mut self, command_id: &str, cx: &mut Context<ActionWork, ActionFact>) {
+        let Some(rec) = self.commands.get(command_id) else {
+            return;
+        };
+        if !rec.idempotent_reconcilable
+            || !matches!(rec.status, CommandStatus::UnknownAwaitingReconcile { .. })
+            || self.reconcile_tasks.contains_key(command_id)
+        {
+            return;
+        }
+        let task = cx.run(ActionWork::ReconcileCommand {
+            command_id: rec.command_id.clone(),
+            category: rec.category,
+            action_key: rec.action_key.clone(),
+            target_entity_id: rec.target_entity_id.clone(),
+            frozen: rec.frozen.clone(),
+        });
+        self.reconcile_tasks.insert(command_id.to_owned(), task);
+    }
+
     fn mark_unknown(
         &mut self,
         command_id: &str,
@@ -1057,8 +1094,70 @@ impl ActionCenter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionExpected {
+    Write(String),
+    Reconcile(String),
+    Persist,
+}
 impl Feature for ActionCenter {
-    const SCHEMA: &'static str = "trove.ui.action_center/v1";
+    type ExpectedReply = ActionExpected;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        use ActionExpected as E;
+        use ActionWork as W;
+        match work {
+            W::ExecuteCommand { command_id, .. } | W::ExecuteWorkRating { command_id, .. } => {
+                E::Write(command_id.clone())
+            }
+            W::ReconcileCommand { command_id, .. } => E::Reconcile(command_id.clone()),
+            W::PersistUnresolved { .. } => E::Persist,
+        }
+    }
+    fn accepts(
+        &self,
+        id: rust_state::TaskId,
+        expected: &Self::ExpectedReply,
+        reply: &Self::Reply,
+    ) -> bool {
+        use ActionExpected as E;
+        use ActionReply as R;
+        let owner = match expected {
+            E::Write(cmd) => self.active_tasks.get(cmd).copied(),
+            E::Reconcile(cmd) => self.reconcile_tasks.get(cmd).copied(),
+            E::Persist => self.persist_slot,
+        };
+        if owner != Some(id) {
+            return false;
+        }
+        match (expected, reply) {
+            (
+                E::Write(cmd),
+                R::Succeeded {
+                    command_id,
+                    receipt,
+                },
+            ) => cmd == command_id && receipt.command_id == *cmd,
+            (
+                E::Write(cmd),
+                R::Failed { command_id, .. } | R::OutcomeUnknown { command_id, .. },
+            ) => cmd == command_id,
+            (
+                E::Reconcile(cmd),
+                R::Reconciled {
+                    command_id,
+                    outcome,
+                },
+            ) => {
+                cmd == command_id
+                    && !matches!(outcome,ReconcileOutcome::ConfirmedSucceeded{receipt} if receipt.command_id!=*cmd)
+            }
+            (E::Persist, R::UnresolvedPersisted | R::PersistFailed { .. }) => true,
+            _ => false,
+        }
+    }
+
+    const SCHEMA: &'static str = "trove.ui.action_center/v3";
 
     type Intent = ActionIntent;
     type Reply = ActionReply;
@@ -1096,36 +1195,46 @@ impl Feature for ActionCenter {
         input: &Input<Self::Intent, Self::Reply>,
         step: &rust_state::Step<Self::Work, Self::Fact>,
     ) -> Vec<Self::Metric> {
-        let mut out = match input {
-            Input::Send(ActionIntent::Dispatch { .. } | ActionIntent::RateWork { .. }) => {
-                vec![ActionMetric::CommandDispatched]
-            }
-            Input::Send(ActionIntent::DispatchUndo { .. }) => vec![ActionMetric::UndoDispatched],
-            Input::Receive {
-                reply: ActionReply::Succeeded { .. },
-                ..
-            } => vec![ActionMetric::CommandSucceeded],
-            Input::Receive {
-                reply: ActionReply::Failed { .. },
-                ..
-            } => vec![ActionMetric::CommandFailed],
-            Input::Receive {
-                reply: ActionReply::OutcomeUnknown { .. },
-                ..
-            } => vec![ActionMetric::CommandUnknown],
-            Input::Receive {
-                reply: ActionReply::Reconciled { .. },
-                ..
-            } => vec![ActionMetric::CommandReconciled],
-            _ => Vec::new(),
-        };
-        if step
+        // Disconnect may retire several active commands. A transient
+        // reconciliation reply leaves precisely one outcome unresolved.
+        let mut out: Vec<_> = step
             .facts
             .iter()
-            .any(|f| matches!(f, ActionFact::CommandRejected { .. }))
-            && !out.contains(&ActionMetric::CommandFailed)
+            .filter_map(|fact| {
+                matches!(fact, ActionFact::AwaitingReconcile { .. })
+                    .then_some(ActionMetric::CommandUnknown)
+            })
+            .collect();
+        if out.is_empty()
+            && let Input::Receive { reply, .. } = input
         {
-            out.push(ActionMetric::CommandFailed);
+            match reply {
+                ActionReply::Succeeded { .. } => out.push(ActionMetric::CommandSucceeded),
+                ActionReply::Failed { .. } => out.push(ActionMetric::CommandFailed),
+                ActionReply::Reconciled { .. } => out.push(ActionMetric::CommandReconciled),
+                _ => {}
+            }
+        }
+        for effect in &step.effects {
+            if let rust_state::Effect::Run {
+                work:
+                    ActionWork::ExecuteCommand { command_id, .. }
+                    | ActionWork::ExecuteWorkRating { command_id, .. },
+                ..
+            } = effect
+            {
+                out.push(
+                    if self
+                        .commands
+                        .get(command_id)
+                        .is_some_and(ActionRecord::is_undo)
+                    {
+                        ActionMetric::UndoDispatched
+                    } else {
+                        ActionMetric::CommandDispatched
+                    },
+                );
+            }
         }
         out
     }
@@ -1569,46 +1678,9 @@ impl Feature for ActionCenter {
                     }
                 }
                 ActionIntent::ReconcilePending => {
-                    let to_reconcile: Vec<(
-                        String,
-                        ActionCategory,
-                        String,
-                        String,
-                        FrozenActionTarget,
-                    )> = self
-                        .commands
-                        .values()
-                        .filter(|rec| {
-                            rec.idempotent_reconcilable
-                                && matches!(
-                                    rec.status,
-                                    CommandStatus::UnknownAwaitingReconcile { .. }
-                                )
-                        })
-                        .map(|rec| {
-                            (
-                                rec.command_id.clone(),
-                                rec.category,
-                                rec.action_key.clone(),
-                                rec.target_entity_id.clone(),
-                                rec.frozen.clone(),
-                            )
-                        })
-                        .collect();
-                    // Never fabricate a retry for non-reconcilable commands!
-                    for (command_id, category, action_key, target_entity_id, frozen) in to_reconcile
-                    {
-                        if self.reconcile_tasks.contains_key(&command_id) {
-                            continue;
-                        }
-                        let task = cx.run(ActionWork::ReconcileCommand {
-                            command_id: command_id.clone(),
-                            category,
-                            action_key,
-                            target_entity_id,
-                            frozen,
-                        });
-                        self.reconcile_tasks.insert(command_id, task);
+                    let heads: Vec<_> = self.active_by_entity.values().cloned().collect();
+                    for command_id in heads {
+                        self.reconcile_one(&command_id, cx);
                     }
                 }
                 ActionIntent::DismissSettled { command_id } => {
@@ -1648,15 +1720,11 @@ impl Feature for ActionCenter {
                     command_id,
                     receipt,
                 } => {
-                    if self.active_tasks.get(command_id) == Some(id) {
-                        self.active_tasks.remove(command_id);
-                    }
+                    self.active_tasks.remove(command_id);
                     self.finalize_succeeded(command_id, (**receipt).clone(), cx);
                 }
                 ActionReply::Failed { command_id, error } => {
-                    if self.active_tasks.get(command_id) == Some(id) {
-                        self.active_tasks.remove(command_id);
-                    }
+                    self.active_tasks.remove(command_id);
                     if error.code == UiErrorCode::OutcomeUnknown {
                         self.mark_unknown(command_id, error.message.clone(), cx);
                     } else {
@@ -1664,18 +1732,14 @@ impl Feature for ActionCenter {
                     }
                 }
                 ActionReply::OutcomeUnknown { command_id, reason } => {
-                    if self.active_tasks.get(command_id) == Some(id) {
-                        self.active_tasks.remove(command_id);
-                    }
+                    self.active_tasks.remove(command_id);
                     self.mark_unknown(command_id, reason.clone(), cx);
                 }
                 ActionReply::Reconciled {
                     command_id,
                     outcome,
                 } => {
-                    if self.reconcile_tasks.get(command_id) == Some(id) {
-                        self.reconcile_tasks.remove(command_id);
-                    }
+                    self.reconcile_tasks.remove(command_id);
                     match outcome {
                         ReconcileOutcome::ConfirmedSucceeded { receipt } => {
                             self.finalize_succeeded(command_id, (**receipt).clone(), cx);

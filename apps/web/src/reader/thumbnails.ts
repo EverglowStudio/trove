@@ -71,9 +71,13 @@ export class BrowserThumbnails {
     try {
       while (next) {
         const { action, id } = next;
-        if (action.tag === "Drain") await this.drain();
-        else if (owner.isCurrent(id)) await this.attach(this.mounts[action.slot]!, owner, id);
-        next = owner.finish(id);
+        if (action.tag === "Drain") {
+          await this.drain();
+          next = owner.finishDrain(id);
+        } else {
+          if (owner.isCurrent(id)) await this.attach(this.mounts[action.slot]!, owner, id);
+          next = owner.finishOpen(id, action.slot);
+        }
       }
     } finally {
       this.running = null;

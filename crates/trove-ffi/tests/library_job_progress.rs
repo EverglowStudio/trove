@@ -1,7 +1,10 @@
 #![cfg(unix)]
 use futures::StreamExt;
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -348,6 +351,7 @@ async fn write_to_native_progress_stream_latency() {
 }
 
 struct Pair {
+    rejected_watches: Arc<AtomicUsize>,
     mac: Arc<trove_host::TroveHost>,
     revoke: weft_core::CancellationToken,
     stop: weft_core::CancellationToken,
@@ -407,6 +411,8 @@ async fn open_pair(authority: &Arc<trove_host::TroveHost>, root: &std::path::Pat
     ));
     let revoke = weft_core::CancellationToken::new();
     let revoked = revoke.clone();
+    let rejected_watches = Arc::new(AtomicUsize::new(0));
+    let rejected = rejected_watches.clone();
     let rpc = trove_management::rpc::Rpc::new(
         authority.management(),
         Arc::new(move |cx| {
@@ -418,6 +424,12 @@ async fn open_pair(authority: &Arc<trove_host::TroveHost>, root: &std::path::Pat
             {
                 Ok(())
             } else {
+                if cx
+                    .path()
+                    .is_some_and(|path| path.ends_with("/WatchJobProgress"))
+                {
+                    rejected.fetch_add(1, Ordering::SeqCst);
+                }
                 Err(weft_core::ConnectError::permission_denied(
                     "Management proof required",
                 ))
@@ -467,6 +479,7 @@ async fn open_pair(authority: &Arc<trove_host::TroveHost>, root: &std::path::Pat
             .unwrap();
     }
     Pair {
+        rejected_watches,
         mac,
         revoke,
         stop,
@@ -558,12 +571,56 @@ async fn revocation_ends_live_paired_progress_and_discards_unread_frames() {
     let watch = || lib.watch_paired_job_progress(command.clone(), MANAGEMENT.into());
     let mut live = watch();
     let mut slow = watch();
+    let node = host
+        .management()
+        .progress(&command)
+        .await
+        .unwrap()
+        .execution_node_id;
+    assert!(!node.is_empty());
+    let app = trove_ffi::TroveUiApp::from_library(lib.clone(), node.clone(), None).unwrap();
+    let management = app
+        .attach_management_paired(MANAGEMENT.into(), WORKSPACE.into())
+        .unwrap();
+    let key = trove_ui::JobObservationKey {
+        node_id: node,
+        workspace_id: WORKSPACE.into(),
+        namespace: trove_ui::CANONICAL_OBSERVATION_NAMESPACE.into(),
+        run_command_id: command.clone(),
+    };
     tokio::time::timeout(WAIT, async {
         for observer in [&mut live, &mut slow] {
             let initial = observer.next().await.unwrap().unwrap();
             assert_eq!(initial.command_id, command);
             assert_eq!(initial.bytes_done_total, 0);
             assert_ne!(initial.phase, LibraryJobPhase::Done);
+        }
+        // Activity joins a live Library observer after the producer has stopped
+        // at its gate. The current snapshot must be replayed without a new write.
+        let acquire = trove_ui::ActivityIntent::AcquireObservation {
+            key,
+            observer_id: "job-panel".into(),
+        };
+        management
+            .dispatch_activity_json(serde_json::to_string(&acquire).unwrap())
+            .await
+            .unwrap();
+        let mut states = management.states();
+        let progress = |envelope: trove_ffi::UiSnapshotEnvelope| {
+            let state: serde_json::Value = serde_json::from_str(&envelope.json).unwrap();
+            let activity: trove_ui::ActivitySnapshot =
+                serde_json::from_value(state["activity"].clone()).unwrap();
+            activity
+                .jobs
+                .into_iter()
+                .find(|job| job.run_command_id == command)
+                .map(|job| job.progress)
+        };
+        loop {
+            if let Some(initial) = progress(states.next().await.unwrap().unwrap()) {
+                assert_eq!(initial.completed, 0);
+                break;
+            }
         }
         // Register for the slow reader's next update without taking the value.
         let unread = Arc::new(Unread(tokio::sync::Notify::new()));
@@ -585,6 +642,13 @@ async fn revocation_ends_live_paired_progress_and_discards_unread_frames() {
                 break;
             }
         }
+        loop {
+            if progress(states.next().await.unwrap().unwrap())
+                .is_some_and(|frame| frame.completed == CHUNK)
+            {
+                break;
+            }
+        }
         assert_eq!(producer.read_u64().await.unwrap(), 2 * CHUNK);
         pair.revoke.cancel();
         producer.write_u8(1).await.unwrap();
@@ -593,13 +657,20 @@ async fn revocation_ends_live_paired_progress_and_discards_unread_frames() {
             Err(LibraryError::PermissionDenied)
         );
         assert!(live.next().await.is_none());
-        // Both observers have processed their terminal facts before the slow read.
-        let mut failed = Vec::new();
-        while failed.len() < 2 {
-            failed.extend(lib.drain_metrics().events);
-            tokio::task::yield_now().await;
+        // One server-side rejection and one failed source despite two Library
+        // readers and an Activity panel. Activity treats failure as disconnect.
+        loop {
+            if progress(states.next().await.unwrap().unwrap())
+                .is_some_and(|frame| frame.observation_stale)
+            {
+                break;
+            }
         }
-        assert_eq!(failed, [trove_ffi::LibraryMetric::JobObservationFailed; 2]);
+        assert_eq!(pair.rejected_watches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            lib.drain_metrics().events,
+            [trove_ffi::LibraryMetric::JobObservationFailed]
+        );
         assert_eq!(pending.await.unwrap(), Err(LibraryError::PermissionDenied));
         assert!(slow.next().await.is_none());
 
@@ -625,6 +696,9 @@ async fn revocation_ends_live_paired_progress_and_discards_unread_frames() {
     })
     .await
     .unwrap();
+    assert!(management.close().await.clean);
+    assert!(app.close().await.clean);
+    drop((management, app));
     let report = lib.close().await;
     assert_eq!(report.first_error, None);
     assert!(report.client_local_drained && report.cache_closed);

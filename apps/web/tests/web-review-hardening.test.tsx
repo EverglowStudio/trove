@@ -1,3 +1,6 @@
+import { emptyLedger, idleEditor, FixtureStorage, SaveAsOwner } from "./save-as-fixture.ts";
+import type { RowFrame, RowSessionHandle } from "../src/worker/row-frames.ts";
+import { seededActivity } from "./row-fixtures.ts";
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -34,13 +37,11 @@ import {
   WebCommandJournal,
   WorkerRpcError,
 } from "../src/worker/client.ts";
-import type { WorkerConnectConfig } from "../src/worker/protocol.ts";
+import type { WorkerConnectConfig, WorkerOutboundMessage, WorkerRequest } from "../src/worker/protocol.ts";
 import type {
-  WorkerActivityBridge,
   WorkerAsyncStream,
   WorkerLibraryHandle,
   WorkerOpenedBundle,
-  WorkerSessionHandle,
   WorkerSnapshotEnvelope,
   WorkerUiAppHandle,
   WorkerUniFfiMediaOpenTarget,
@@ -119,7 +120,8 @@ class ControlledPushStream<T> implements WorkerAsyncStream<T> {
 }
 
 interface ControlledSession<TSnap, TIntent> {
-  readonly handle: WorkerSessionHandle;
+  readonly handle: RowSessionHandle;
+  readonly pushDelta: (next: TSnap, header: TSnap, lists: RowFrame["lists"]) => WorkerSnapshotEnvelope;
   readonly pushSnapshot: (next: TSnap, revisionOverride?: number, generationOverride?: number) => void;
   readonly setDispatchOverride: (
     fn: ((intent: TIntent, defaultApply: () => Promise<WorkerSnapshotEnvelope>) => Promise<WorkerSnapshotEnvelope>) | null,
@@ -133,10 +135,12 @@ function createControlledSession<TSnap, TIntent>(
   initial: TSnap,
   reduce: (current: TSnap, intent: TIntent) => TSnap,
 ): ControlledSession<TSnap, TIntent> {
+  const rowId = crypto.randomUUID();
   let state = initial;
   let revision = 1;
   let generation = 1;
   const streams = new Set<ControlledPushStream<WorkerSnapshotEnvelope>>();
+  const rows = new Set<ControlledPushStream<RowFrame>>();
   const receivedIntents: TIntent[] = [];
   let dispatchOverride:
     | ((intent: TIntent, defaultApply: () => Promise<WorkerSnapshotEnvelope>) => Promise<WorkerSnapshotEnvelope>)
@@ -148,7 +152,13 @@ function createControlledSession<TSnap, TIntent>(
     json: JSON.stringify(snap),
   });
 
-  const handle: WorkerSessionHandle = {
+  const handle: RowSessionHandle = {
+    rowUpdates: () => {
+      const stream = new ControlledPushStream<RowFrame>();
+      rows.add(stream);
+      stream.push({ sessionId: rowId, base: null, snapshot: handle.snapshot(), lists: [] });
+      return stream;
+    },
     snapshot: () => toEnvelope(state),
     states: () => {
       const stream = new ControlledPushStream<WorkerSnapshotEnvelope>();
@@ -162,6 +172,7 @@ function createControlledSession<TSnap, TIntent>(
         state = reduce(state, intent);
         revision += 1;
         const env = toEnvelope(state);
+        for (const stream of rows) stream.push({ sessionId: rowId, base: null, snapshot: env, lists: [] });
         for (const stream of streams) {
           stream.push(env);
         }
@@ -177,6 +188,8 @@ function createControlledSession<TSnap, TIntent>(
         stream.cancel();
       }
       streams.clear();
+      for (const stream of rows) stream.cancel();
+      rows.clear();
       return { clean: true, errors: [] };
     },
   };
@@ -189,11 +202,20 @@ function createControlledSession<TSnap, TIntent>(
     setDispatchOverride: (fn) => {
       dispatchOverride = fn;
     },
+    pushDelta: (next, header, lists) => {
+      const base = BigInt(revision);
+      revision += 1;
+      state = next;
+      const frame = { sessionId: rowId, base, snapshot: toEnvelope(header), lists };
+      for (const stream of rows) stream.push(frame);
+      return toEnvelope(state);
+    },
     pushSnapshot: (next, revOverride, genOverride) => {
       state = next;
       revision = revOverride ?? revision + 1;
       generation = genOverride ?? generation;
       const env = toEnvelope(state, revision, generation);
+      for (const stream of rows) stream.push({ sessionId: rowId, base: null, snapshot: env, lists: [] });
       for (const stream of streams) {
         stream.push(env);
       }
@@ -287,6 +309,7 @@ function makeInspectorForWork(
 }
 
 interface ControllableBackendOptions {
+  readonly owner?: SaveAsOwner;
   readonly rows?: readonly ViewRow[];
   readonly initialInspector?: InspectorSnapshot;
   readonly includeActivity?: boolean;
@@ -306,6 +329,7 @@ interface ControllableBackendContext {
   latestConnectionSession: ControlledSession<ConnectionSnapshot, ConnectionIntent> | null;
   latestViewSession: ControlledSession<ViewSessionSnapshot, Record<string, unknown>> | null;
   latestInspectorSession: ControlledSession<InspectorSnapshot, InspectorIntent> | null;
+  latestActivitySession: ControlledSession<ActivitySnapshot, ActivityIntent> | null;
   latestActionSession: ControlledSession<ActionCenterSnapshot, ActionIntent> | null;
   latestEditorSession: ControlledSession<ViewEditorSnapshot, ViewEditorIntent> | null;
 }
@@ -329,6 +353,7 @@ function createControllableBackend(
     latestConnectionSession: null,
     latestViewSession: null,
     latestInspectorSession: null,
+    latestActivitySession: null,
     latestActionSession: null,
     latestEditorSession: null,
   };
@@ -469,9 +494,8 @@ function createControllableBackend(
       );
       ctx.latestActionSession = actionSession;
 
-      const activityBridge: WorkerActivityBridge | null = options.includeActivity
-        ? {
-            snapshot: (): ActivitySnapshot => ({
+      ctx.latestActivitySession = options.includeActivity && config.mode === "https_remote" && config.managementAuthorized
+        ? createControlledSession<ActivitySnapshot, ActivityIntent>({
               node_id: config.nodeId ?? "web-worker",
               workspace_id: config.workspaceId,
               jobs: [
@@ -526,12 +550,13 @@ function createControllableBackend(
               loading: false,
               last_error: null,
               closed: false,
-            }),
-            dispatch: async (_intent: ActivityIntent) => activityBridge!.snapshot(),
-          }
+          }, (state) => state)
         : null;
+      const activity = ctx.latestActivitySession && seededActivity(ctx.latestActivitySession.handle);
 
       const app: WorkerUiAppHandle = {
+        ...(activity && { openActivity: activity.openActivity }),
+        ...(options.owner?.app ?? emptyLedger(config.workspaceId)),
         openConnection: () => connSession.handle,
         openInspector: () => inspectorSession.handle,
         openActionCenter: () => actionSession.handle,
@@ -654,7 +679,7 @@ function createControllableBackend(
             (cur) => cur,
           );
           ctx.latestEditorSession = editorSession;
-          return editorSession.handle;
+          return options.owner?.editor(editorSession.handle) ?? idleEditor(editorSession.handle);
         },
         listViewsJson: async () => JSON.stringify({ builtin: [], persisted: [] }),
         openMediaTarget: async (target: WorkerUniFfiMediaOpenTarget) => {
@@ -682,7 +707,7 @@ function createControllableBackend(
       return {
         library,
         app,
-        activity: activityBridge,
+        activityExecutor: activity?.activityExecutor ?? null,
         opfsSupported: true,
         ...(options.playbackBridgeAvailable !== undefined
           ? { playbackBridgeAvailable: options.playbackBridgeAvailable }
@@ -811,7 +836,10 @@ describe("P0 #9: Authorization revocation and failed workspace switches wipe sen
     const { transport } = createInMemoryWorkerTransport(harness.backend);
     const client = new TroveUiWorkerClient(transport);
 
-    await client.connectOpfsLocal({ workspaceId: "ws-secret", storageKey: "opfs-secret" });
+    await client.connectHttpsRemote({
+      workspaceId: "ws-secret", url: "https://nas.example.test", token: "secret",
+      writable: true, managementAuthorized: true,
+    });
     await client.openViewEditor("recent_imports");
     await client.rateWork("work-1", 5, [{ peer_id: U64_MAX_STR, counter: 41 }]);
 
@@ -1781,5 +1809,376 @@ describe("P1 #20: Fatal Worker failure terminates client cleanly without hanging
     // Subsequent RPCs MUST fail immediately without turning busy back on!
     await expect(client.listViews()).rejects.toMatchObject({ code: "unavailable" });
     expect(client.statusStore.getSnapshot().busy).toBe(false);
+  });
+});
+
+describe("Row subscriptions, dispatch receipts and Worker message boundaries", () => {
+  const authorized = {
+    workspaceId: "same-workspace", url: "https://nas.example.test", token: "test-only",
+    managementAuthorized: true, writable: true,
+  };
+  const decision = (id: string) => JSON.stringify({
+    admission: "applied", facts: [{ kind: "result", id }], view_revision: 2, pending_revision: 0,
+  });
+
+  it("sends copies instead of full rows, correlates reversed receipts, and reloads a lost Window base", async () => {
+    const harness = createControllableBackend();
+    const { transport } = createInMemoryWorkerTransport(harness.backend);
+    const sent: WorkerOutboundMessage[] = [];
+    const requests: WorkerRequest[] = [];
+    let damageNextBase = false;
+    const client = new TroveUiWorkerClient({
+      ...transport,
+      postMessage: (request) => {
+        requests.push(request);
+        transport.postMessage(structuredClone(request));
+      },
+      onMessage: (listener) => transport.onMessage((message) => {
+        sent.push(message);
+        if (damageNextBase && message.type === "snapshot" && message.domain === "view" && message.edits) {
+          damageNextBase = false;
+          listener({ ...message, edits: { ...message.edits, base: 0n } });
+        } else {
+          listener(structuredClone(message));
+        }
+      }),
+    });
+    await client.connectOpfsLocal({ workspaceId: "orders", storageKey: "orders" });
+    const session = harness.latestViewSession!;
+    const before = session.getState();
+    const [a, b] = before.rows;
+    const moved = { ...before, layout: "gallery" as const, rows: [b!, a!] };
+    const header = { ...moved, rows: [] };
+    const reverse = [{
+      column: null, beforeCount: 2, afterCount: 2,
+      runs: [{ start: 1, count: 1, json: null }, { start: 0, count: 1, json: null }],
+    }];
+    sent.length = 0;
+    const slow = createDeferred<WorkerSnapshotEnvelope>();
+    const first = session.handle.snapshot();
+    let calls = 0;
+    const receipts: (string | null)[] = [];
+    session.setDispatchOverride(async () => {
+      if (++calls === 1) return slow.promise;
+      return {
+        ...first, revision: BigInt(session.getRevision() + 1), json: JSON.stringify(moved),
+        decisionJson: decision("second"),
+      };
+    });
+    const command = { kind: "set_layout", layout: "gallery" } as const;
+    const earlier = client.dispatchView(command, (json) => { receipts[0] = json; });
+    const later = client.dispatchView(command, (json) => { receipts[1] = json; });
+    await flushMicrotasks();
+    expect(calls).toBe(2);
+    expect(receipts).toEqual([]);
+    expect(client.viewStore.getSnapshot().rows).toEqual([a, b]);
+    session.pushDelta(moved, header, reverse);
+    expect((await later).rows).toEqual([b, a]);
+    slow.resolve({ ...first, decisionJson: decision("first") });
+    expect((await earlier).rows).toEqual([b, a]);
+    expect(receipts).toEqual([decision("first"), decision("second")]);
+    const pushes = sent.filter((m) => m.type === "snapshot" && m.domain === "view");
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]).toMatchObject({ snapshot: { rows: [] }, edits: { lists: [{
+      column: null, runs: [{ start: 1, values: null }, { start: 0, values: null }],
+    }] } });
+    const responses = sent.filter((m) => m.type === "response");
+    expect(responses).toHaveLength(2);
+    for (const response of responses) expect(response).toMatchObject({ ok: true, result: null });
+
+    damageNextBase = true;
+    session.setDispatchOverride(async () => session.pushDelta(before, { ...before, rows: [] }, reverse));
+    const recovered = await client.dispatchView({ kind: "set_layout", layout: "list" });
+    expect(recovered.rows).toEqual([a, b]);
+    expect(recovered.layout).toBe("list");
+    expect(requests.filter((r) => r.method === "reset_rows")).toHaveLength(1);
+    await client.close();
+  });
+
+  it("uses projected job inserts and rejects outstanding requests after capability loss and same-workspace reconnect", async () => {
+    const harness = createControllableBackend({ includeActivity: true });
+    const { transport } = createInMemoryWorkerTransport(harness.backend);
+    const sent: WorkerOutboundMessage[] = [];
+    transport.onMessage((message) => sent.push(message));
+    const client = new TroveUiWorkerClient(transport);
+    await client.connectHttpsRemote(authorized);
+    const session = harness.latestActivitySession!;
+    const initial = session.getState();
+    const job = { ...initial.jobs[0]!, expanded: true };
+    const intent = { kind: "set_job_expanded", run_command_id: job.run_command_id, expanded: true } as const;
+    const receipts: (string | null)[] = [];
+    sent.length = 0;
+    session.setDispatchOverride(async () => ({
+      ...session.pushDelta({ ...initial, jobs: [job] }, { ...initial, jobs: [] }, [{
+        column: null, beforeCount: 1, afterCount: 1,
+        runs: [{ start: null, count: 1, json: JSON.stringify([job]) }],
+      }]),
+      decisionJson: decision("expand"),
+    }));
+    const result = await client.dispatchActivity(intent, (value) => receipts.push(value));
+    expect(result.jobs[0]?.expanded).toBe(true);
+    expect(result.jobs[0]?.can_pause).toBe(false);
+    expect(sent.find((m) => m.type === "snapshot" && m.domain === "activity")).toMatchObject({
+      snapshot: { jobs: [] }, edits: { lists: [{ runs: [{ values: [{ expanded: true, can_pause: false }] }] }] },
+    });
+    await expect(client.dispatchActivity({ kind: "pause_job", run_command_id: job.run_command_id }))
+      .rejects.toMatchObject({ code: "failed_precondition" });
+
+    const late = createDeferred<WorkerSnapshotEnvelope>();
+    session.setDispatchOverride(() => late.promise);
+    const previous = client.dispatchActivity(intent, (value) => receipts.push(value));
+    await flushMicrotasks();
+    const conn = harness.latestConnectionSession!;
+    const state = conn.getState();
+    conn.pushSnapshot({ ...state, capabilities: { ...state.capabilities, remote_management: false } });
+    await flushMicrotasks();
+    expect(client.activityStore.getSnapshot().jobs).toEqual([]);
+    expect(client.viewStore.getSnapshot().rows).toEqual([]);
+    await client.connectHttpsRemote(authorized);
+    late.resolve({ ...session.handle.snapshot(), decisionJson: decision("stale") });
+    await expect(previous).rejects.toMatchObject({ code: "cancelled" });
+    expect(receipts).toEqual([decision("expand")]);
+    expect(client.activityStore.getSnapshot().jobs[0]?.expanded).toBe(false);
+    expect(client.connectionStore.getSnapshot().phase).toBe("connected");
+    await client.close();
+  });
+
+  it("stops waiting for an unpublished revision on disconnect and ignores the prior owner on resubscribe", async () => {
+    const harness = createControllableBackend();
+    const { transport } = createInMemoryWorkerTransport(harness.backend);
+    const client = new TroveUiWorkerClient(transport);
+    await client.connectHttpsRemote(authorized);
+    const first = harness.latestViewSession!;
+    first.setDispatchOverride(async () => ({ ...first.handle.snapshot(), revision: 999n, decisionJson: decision("orphan") }));
+    const receipts: (string | null)[] = [];
+    const pending = client.dispatchView({ kind: "set_layout", layout: "gallery" }, (value) => receipts.push(value));
+    const rejected = expect(pending).rejects.toMatchObject({ code: "cancelled" });
+    await flushMicrotasks();
+    await client.disconnect();
+    await rejected;
+    await client.connectHttpsRemote(authorized);
+    first.pushSnapshot({ ...first.getState(), layout: "gallery" }, 1000);
+    await flushMicrotasks();
+    expect(receipts).toEqual([]);
+    expect(client.viewStore.getSnapshot().layout).toBe("list");
+    await client.close();
+  });
+});
+
+describe("Pending command identity and recovery evidence", () => {
+  it("never turns an incomplete frozen display record or another command's replay into a rating write", async () => {
+    const journal = new WebCommandJournal(createMemoryCommandJournalStorage());
+    const original = {
+      command_id: "unresolved", workspace_id: "journal", target_entity_id: "work-1",
+      category: "work_write", action_key: "work.rate", created_at_ms: 10,
+      status: "unknown_awaiting_reconcile", idempotent_reconcilable: true,
+      frozen: { target_entity_id: "work-1", params: { kind: "unrecognized" } },
+    } as const;
+    await journal.recordPending(original);
+    await journal.recordPending({
+      ...original, command_id: "mismatched",
+      replay_intent: {
+        kind: "rate_work", command_id: "foreign", work_id: "work-1", binding_id: null,
+        input: { kind: "stars", stars: 1 }, expected_version: null,
+        previous_rating100: null, active_filter_may_exclude: false,
+      },
+    });
+    const harness = createControllableBackend();
+    const { transport } = createInMemoryWorkerTransport(harness.backend, { commandJournal: journal });
+    const client = new TroveUiWorkerClient(transport);
+    await client.connectOpfsLocal({ workspaceId: "journal", storageKey: "journal" });
+    await client.reconcilePending();
+    expect(harness.receivedActions).toEqual([]);
+    expect(client.actionCenterStore.getSnapshot().commands.unresolved?.status.status)
+      .toBe("unknown_awaiting_reconcile");
+    expect(await journal.loadWorkspace("journal")).toHaveLength(2);
+    await client.close();
+  });
+
+  it("keeps an undo bound to its original command and refuses settlement by a different target", async () => {
+    const journal = new WebCommandJournal(createMemoryCommandJournalStorage());
+    const harness = createControllableBackend();
+    const { transport } = createInMemoryWorkerTransport(harness.backend, { commandJournal: journal });
+    const client = new TroveUiWorkerClient(transport);
+    await client.connectOpfsLocal({ workspaceId: "undo", storageKey: "undo" });
+    await client.undoRating({
+      work_id: "work-1", restore_rating100: null, original_command_id: "rate-1", retain_playback: true,
+      confirmed_version: [{ peer_id: U64_MAX_STR, counter: 4 }],
+    }, "undo-1");
+    const pending = await journal.loadWorkspace("undo");
+    expect(pending).toMatchObject([{
+      action_key: "work.undo_rating", command_id: "undo-1",
+      replay_intent: { kind: "dispatch_undo", undo_token: { original_command_id: "rate-1" } },
+    }]);
+    const previous = pending[0]!;
+    const record = {
+      ...previous, target_entity_id: "work-2", updated_at_ms: 20,
+      status: { status: "failed", error: { code: "not_found", message: "Other command" } },
+    } as const;
+    const snapshot = client.actionCenterStore.getSnapshot();
+    await journal.syncFromActionSnapshot("undo", { ...snapshot, commands: { "undo-1": record } });
+    expect(await journal.loadWorkspace("undo")).toEqual(pending);
+    await journal.syncFromActionSnapshot("undo", {
+      ...snapshot, commands: { "undo-1": { ...record, target_entity_id: "work-1" } },
+    });
+    expect(await journal.loadWorkspace("undo")).toEqual([]);
+    await client.close();
+  });
+
+  it("rejects a concurrent reuse of a pending command ID without overwriting its frozen target", async () => {
+    const journal = new WebCommandJournal(createMemoryCommandJournalStorage());
+    const harness = createControllableBackend({ actionMode: "stay_pending" });
+    const { transport } = createInMemoryWorkerTransport(harness.backend, { commandJournal: journal });
+    const client = new TroveUiWorkerClient(transport);
+    await client.connectOpfsLocal({ workspaceId: "original", storageKey: "original" });
+    const pending = client.rateWork("work-1", 5, null, { commandId: "exact" });
+    const replaced = client.rateWork("work-2", 1, null, { commandId: "exact" });
+    await expect(replaced).rejects.toMatchObject({ code: "conflict" });
+    await pending;
+    expect(harness.receivedActions).toHaveLength(1);
+    expect(await journal.loadWorkspace("original")).toMatchObject([{
+      command_id: "exact", target_entity_id: "work-1",
+      replay_intent: { kind: "rate_work", work_id: "work-1", input: { kind: "stars", stars: 5 } },
+    }]);
+    await client.close();
+  });
+});
+
+describe("Rust admission and durable Web command ownership", () => {
+  const config = { workspaceId: "same", storageKey: "local" };
+  const save = { kind: "save_as", new_name: "Copy" } as const;
+
+  it("removes only an unadmitted duplicate, then settles A without replaying B on restart", async () => {
+    const commandJournal = new WebCommandJournal(createMemoryCommandJournalStorage());
+    const harness = createControllableBackend({ actionMode: "stay_pending" });
+    const client = new TroveUiWorkerClient(createInMemoryWorkerTransport(harness.backend, { commandJournal }).transport);
+    await client.connectOpfsLocal(config);
+    const actions = harness.latestActionSession!;
+    const version = [{ peer_id: U64_MAX_STR, counter: 41 }];
+    await client.rateWork("work-1", 4, version, { commandId: "A" });
+    const duplicate = {
+      kind: "duplicate_deduplicated", existing_command_id: "A", target_entity_id: "work-1", action_key: "work.rate",
+    };
+    const rejected = { kind: "command_rejected", command_id: "C", action_key: "work.rate" };
+    for (const [id, admission, facts] of [
+      ["B", "applied", [duplicate]], ["C", "applied", [rejected]], ["D", "busy", []],
+    ] as const) {
+      actions.setDispatchOverride(async () => ({
+        ...actions.handle.snapshot(), decisionJson: JSON.stringify({ admission, facts, view_revision: 2, pending_revision: 1 }),
+      }));
+      await client.rateWork("work-1", 4, version, { commandId: id });
+      expect((await commandJournal.loadWorkspace("same")).map(x => x.command_id)).toEqual(["A"]);
+    }
+    const before = actions.getState();
+    actions.pushSnapshot({
+      ...before, active_by_entity: {}, unresolved_count: 0,
+      commands: { A: { ...before.commands.A!, status: {
+        status: "succeeded", receipt: { command_id: "A", confirmed_version: version, rating_cleared: false, new_rating100: 80 },
+      } } },
+    });
+    await flushMicrotasks();
+    await client.close();
+    expect(await commandJournal.loadWorkspace("same")).toEqual([]);
+    const next = createControllableBackend();
+    const restarted = new TroveUiWorkerClient(createInMemoryWorkerTransport(next.backend, { commandJournal }).transport);
+    await restarted.connectOpfsLocal(config);
+    expect(next.receivedActions).toEqual([]);
+    await restarted.close();
+  });
+
+  async function open(owner: SaveAsOwner, storage: FixtureStorage) {
+    const harness = createControllableBackend({ owner });
+    const worker = createInMemoryWorkerTransport(harness.backend, { ledgerStorage: storage });
+    const client = new TroveUiWorkerClient(worker.transport);
+    await client.connectOpfsLocal(config);
+    await client.openViewEditor("recent_imports");
+    return { client, harness, worker };
+  }
+
+  it("waits for durable bytes, restores once by library and checkpoints the original command after a crash", async () => {
+    const storage = new FixtureStorage();
+    const first = new SaveAsOwner("one");
+    const { client, worker } = await open(first, storage);
+    const entered = createDeferred<void>();
+    const commit = createDeferred<void>();
+    storage.beforeCommit = () => { entered.resolve(); return commit.promise; };
+    const request = client.dispatchEditor(save);
+    await entered.promise;
+    expect(first.sent).toEqual([]);
+    expect(storage.bytes.size).toBe(0);
+    commit.resolve();
+    await request;
+    const original = first.sent[0]!;
+    expect(original).toBeTruthy();
+    expect(storage.bytes.get("one")).toBe(first.app.exportPendingSaveAsLedgerJson());
+    worker.failWorker(new Error("crash after release"));
+    const other = new SaveAsOwner("two");
+    const unrelated = await open(other, storage);
+    expect(other.restores).toBe(0);
+    expect(other.sent).toEqual([]);
+    await unrelated.client.close();
+    const next = new SaveAsOwner("one");
+    const restarted = await open(next, storage);
+    expect(next.restores).toBe(1);
+    expect(next.sent).toEqual([original]);
+    next.pending = null;
+    const editor = restarted.harness.latestEditorSession!;
+    editor.pushSnapshot({ ...editor.getState(), dirty: false });
+    await flushMicrotasks();
+    expect(storage.bytes.get("one")).toBe(next.app.exportPendingSaveAsLedgerJson());
+    await restarted.client.closeViewEditor();
+    await restarted.client.openViewEditor("recent_imports");
+    expect(next.restores).toBe(1);
+    expect(next.sent).toEqual([original]);
+    await restarted.client.close();
+  });
+
+  it("fails closed on damaged storage, rejected transactions and a replaced editor during commit", async () => {
+    const storage = new FixtureStorage();
+    storage.bytes.set("corrupt", "{");
+    const broken = new SaveAsOwner("corrupt");
+    const first = await open(broken, storage);
+    await expect(first.client.dispatchEditor(save)).rejects.toMatchObject({ code: "unavailable" });
+    expect(broken.pending).toBeNull();
+    expect(storage.bytes.get("corrupt")).toBe("{");
+    await first.client.close();
+
+    storage.fail = true;
+    const full = new SaveAsOwner("full");
+    const second = await open(full, storage);
+    await expect(second.client.dispatchEditor(save)).rejects.toMatchObject({ code: "unavailable" });
+    expect(full.rejected).toEqual([full.pending!]);
+    expect(full.sent).toEqual([]);
+    expect(storage.bytes.has("full")).toBe(false);
+    await second.client.close();
+
+    storage.fail = false;
+    const stale = new SaveAsOwner("stale");
+    const third = await open(stale, storage);
+    const entered = createDeferred<void>();
+    const gate = createDeferred<void>();
+    storage.beforeCommit = () => { entered.resolve(); return gate.promise; };
+    const pending = third.client.dispatchEditor(save);
+    const refused = expect(pending).rejects.toMatchObject({ code: "unavailable" });
+    await entered.promise;
+    const closing = third.client.closeViewEditor();
+    await flushMicrotasks();
+    gate.resolve();
+    await refused;
+    await closing;
+    expect(stale.sent).toEqual([]);
+    expect(stale.rejected).toHaveLength(1);
+    await third.client.close();
+  });
+
+  it("can recover a prepared checkpoint when the dispatch return was lost", async () => {
+    const storage = new FixtureStorage();
+    const owner = new SaveAsOwner("lost");
+    const { client } = await open(owner, storage);
+    owner.loseResponse = true;
+    await expect(client.dispatchEditor(save)).rejects.toThrow("response lost");
+    expect(storage.bytes.get("lost")).toBe(owner.app.exportPendingSaveAsLedgerJson());
+    expect(owner.sent).toEqual([owner.pending!]);
+    await client.close();
   });
 });

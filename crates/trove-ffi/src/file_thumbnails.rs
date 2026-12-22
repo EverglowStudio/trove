@@ -2,7 +2,7 @@
 //! Library entries, publication proofs and the Library's shared media slots.
 //! Only visible positions and platform image hints enter the rule.
 
-use rust_state::{Context, Effect, Feature, Input, Store, TaskId};
+use rust_state::{Context, Effect, Feature, Hub, Input, TaskId};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -47,104 +47,125 @@ pub struct FileThumbnailTask {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Intent {
     Show(Vec<bool>),
+    ReleaseCancelledOpen { id: TaskId, slot: u32 },
     Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Completion {
+    OpenFinished { slot: u32 },
+    Drained,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Window {
     slots: VecDeque<u32>,
-    opening: Option<TaskId>,
-    draining: bool,
+    retired: Option<(TaskId, u32)>,
+    current: Option<FileThumbnailTask>,
     closed: bool,
 }
 
+impl Window {
+    fn drain(&mut self, cx: &mut Context<FileThumbnailAction, ()>) {
+        let action = FileThumbnailAction::Drain;
+        self.current = Some(FileThumbnailTask {
+            id: cx.run(action),
+            action,
+        });
+    }
+}
+
 impl Feature for Window {
-    const SCHEMA: &'static str = "trove.file-thumbnails.v1";
+    const SCHEMA: &'static str = "trove.file-thumbnails.v2";
     type Intent = Intent;
     type Work = FileThumbnailAction;
-    type Reply = ();
-    type View = ();
+    type Reply = Completion;
+    type ExpectedReply = Completion;
+    type View = Option<FileThumbnailTask>;
     type Fact = ();
     type Metric = ();
 
-    fn view(&self) {}
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        match *work {
+            FileThumbnailAction::Open { slot } => Completion::OpenFinished { slot },
+            FileThumbnailAction::Drain => Completion::Drained,
+        }
+    }
 
-    fn reduce(&mut self, input: &Input<Intent, ()>, cx: &mut Context<Self::Work, ()>) {
+    fn accepts(&self, id: TaskId, expected: &Completion, reply: &Completion) -> bool {
+        expected == reply && self.current.is_some_and(|task| task.id == id)
+    }
+
+    fn view(&self) -> Self::View {
+        self.current
+    }
+
+    fn reduce(&mut self, input: &Input<Intent, Completion>, cx: &mut Context<Self::Work, ()>) {
         match input {
+            Input::Send(Intent::ReleaseCancelledOpen { id, slot }) => {
+                if self.retired == Some((*id, *slot)) && cx.drained(*id) {
+                    self.retired = None;
+                    self.drain(cx);
+                }
+            }
             Input::Send(_) if self.closed => {}
             Input::Send(intent) => {
                 self.slots.clear();
-                match intent {
-                    Intent::Show(images) => {
-                        // A movie occupies a visible row too. Never pull in the next page.
-                        self.slots.extend(
-                            images
-                                .iter()
-                                .take(PAGE_SIZE as usize)
-                                .enumerate()
-                                .filter_map(|(slot, image)| image.then_some(slot as u32)),
-                        );
-                    }
-                    Intent::Close => self.closed = true,
+                if let Intent::Show(images) = intent {
+                    // Non-images occupy visible positions too.
+                    self.slots.extend(
+                        images
+                            .iter()
+                            .take(PAGE_SIZE as usize)
+                            .enumerate()
+                            .filter_map(|(slot, image)| image.then_some(slot as u32)),
+                    );
+                } else {
+                    self.closed = true;
                 }
-                cx.cancel_slot(&mut self.opening);
-                // Replacements during a drain coalesce. Never cancel a real cleanup.
-                if !self.draining {
-                    self.draining = true;
-                    cx.run(FileThumbnailAction::Drain);
+                if let Some(FileThumbnailTask {
+                    id,
+                    action: FileThumbnailAction::Open { slot },
+                }) = self.current
+                {
+                    // The platform must dispose a late source before the next drain can run.
+                    self.current = None;
+                    self.retired = Some((id, slot));
+                    cx.drain(id);
+                } else if self.current.is_none() && self.retired.is_none() {
+                    self.drain(cx);
                 }
             }
             Input::Receive { .. } => {
-                self.draining = false;
-                self.opening = self
-                    .slots
-                    .pop_front()
-                    .map(|slot| cx.run(FileThumbnailAction::Open { slot }));
+                self.current = self.slots.pop_front().map(|slot| {
+                    let action = FileThumbnailAction::Open { slot };
+                    FileThumbnailTask {
+                        id: cx.run(action),
+                        action,
+                    }
+                });
             }
         }
     }
 }
 
-struct Handoff {
-    store: Store<Window>,
-    issued: Option<TaskId>,
-    deferred: Option<FileThumbnailTask>,
-}
-
-impl Handoff {
-    fn dispatch(&mut self, input: Input<Intent, ()>) -> Option<FileThumbnailTask> {
-        if let Input::Receive { id, .. } = input {
-            if self.issued != Some(id) {
-                return None;
-            }
-            self.issued = None;
-        }
-        for effect in self.store.dispatch(input).step.effects {
-            match effect {
-                Effect::Run { id, work } => {
-                    self.deferred = Some(FileThumbnailTask { id, action: work });
-                }
-                Effect::Cancel { id } => {
-                    // A cancelled file open can still return a live source. Its owner
-                    // must close it before the pending drain can start.
-                    debug_assert_eq!(self.issued, Some(id));
-                }
-            }
-        }
-        if self.issued.is_some() {
-            return None;
-        }
-        let task = self.deferred.take()?;
-        self.issued = Some(task.id);
-        Some(task)
-    }
-}
-
-/// One serial executor per strip. Every returned task must be finished on this
-/// owner, including failed or cancelled opens. None leaves an existing task alone.
+/// A strip has a single serial platform executor. Every returned task must
+/// finish after its platform resources have been transferred or released.
 #[derive(uniffi::Object)]
 pub struct TroveFileThumbnails {
-    handoff: Mutex<Handoff>,
+    hub: Mutex<Hub<Window>>,
+}
+
+fn advance(hub: &mut Hub<Window>, input: Input<Intent, Completion>) -> Option<FileThumbnailTask> {
+    let batch = hub.apply(input, 0);
+    batch
+        .step
+        .effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Run { id, work } => Some(FileThumbnailTask { id, action: work }),
+            Effect::Cancel { .. } | Effect::Notify { .. } => None,
+        })
 }
 
 #[uniffi::export]
@@ -152,41 +173,47 @@ impl TroveFileThumbnails {
     #[uniffi::constructor]
     pub fn open() -> Arc<Self> {
         Arc::new(Self {
-            handoff: Mutex::new(Handoff {
-                store: Store::new(Window::default()),
-                issued: None,
-                deferred: None,
-            }),
+            hub: Mutex::new(Hub::new(Window::default())),
         })
     }
 
-    /// Invalidate old opens synchronously. Empty input withdraws a reusable page.
     pub fn show(&self, images: Vec<bool>) -> Option<FileThumbnailTask> {
-        self.handoff
-            .lock()
-            .unwrap()
-            .dispatch(Input::Send(Intent::Show(images)))
+        advance(
+            &mut self.hub.lock().unwrap(),
+            Input::Send(Intent::Show(images)),
+        )
     }
 
-    /// Check immediately before attaching a platform surface, after any await.
     pub fn is_current(&self, id: u64) -> bool {
-        self.handoff.lock().unwrap().store.state().opening == Some(id)
+        matches!(self.hub.lock().unwrap().view(), Some(FileThumbnailTask { id: current, action: FileThumbnailAction::Open { .. } }) if *current == id)
     }
 
-    /// Acknowledge the actual platform handoff, after releasing stale resources.
-    pub fn finish(&self, id: u64) -> Option<FileThumbnailTask> {
-        self.handoff
-            .lock()
-            .unwrap()
-            .dispatch(Input::Receive { id, reply: () })
+    /// Called after an open completes, including failures and cancelled opens.
+    pub fn finish_open(&self, id: u64, slot: u32) -> Option<FileThumbnailTask> {
+        let mut hub = self.hub.lock().unwrap();
+        let input = if hub.draining().contains(&id) {
+            Input::Send(Intent::ReleaseCancelledOpen { id, slot })
+        } else {
+            Input::Receive {
+                id,
+                reply: Completion::OpenFinished { slot },
+            }
+        };
+        advance(&mut hub, input)
     }
 
-    /// Retire permanently. The executor joins its outstanding task and final drain.
+    pub fn finish_drain(&self, id: u64) -> Option<FileThumbnailTask> {
+        advance(
+            &mut self.hub.lock().unwrap(),
+            Input::Receive {
+                id,
+                reply: Completion::Drained,
+            },
+        )
+    }
+
     pub fn begin_close(&self) -> Option<FileThumbnailTask> {
-        self.handoff
-            .lock()
-            .unwrap()
-            .dispatch(Input::Send(Intent::Close))
+        advance(&mut self.hub.lock().unwrap(), Input::Send(Intent::Close))
     }
 }
 

@@ -173,6 +173,7 @@ export interface WorkerCloseReport {
 }
 
 export type WorkerRequest =
+  | { readonly type: "request"; readonly id: number; readonly method: "reset_rows"; readonly domain: "view" | "activity"; readonly handleId: number }
   | { readonly type: "request"; readonly id: number; readonly method: "connect"; readonly config: WorkerConnectConfig }
   | {
       readonly type: "request";
@@ -236,6 +237,7 @@ export interface WorkerSuccessResponse {
   readonly id: number;
   readonly ok: true;
   readonly result: unknown;
+  readonly decisionJson?: string | null;
 }
 
 export interface WorkerErrorResponse {
@@ -260,6 +262,7 @@ export interface SnapshotPushMessage<K extends SnapshotDomain = SnapshotDomain> 
   /** Monotonic local projection overlay sequence for the same `(handleId, rustGeneration, rustRevision)`. */
   readonly overlaySeq?: number;
   readonly snapshot: WorkerSnapshotMap[K];
+  readonly edits?: import("./row-frames.ts").DisplayPatch;
 }
 
 export interface RuntimeMetaPushMessage {

@@ -391,7 +391,6 @@ export function createWasmWorkerBackend(
       return {
         library,
         app,
-        activity: null,
         activityExecutor,
         opfsSupported,
         opfsUnavailableReason,

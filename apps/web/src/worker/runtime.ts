@@ -1,3 +1,4 @@
+import { SaveAsJournal, browserLedgerStorage, type EditorHandle, type LedgerStorage } from "./save-as.ts";
 /**
  * Worker-side `trove-ui` & WASM session runtime.
  *
@@ -7,6 +8,7 @@
  * and `WebCommandJournal` for deterministic offline Bun tests.
  */
 
+import { RowReader, displayFrame, type DisplayPatch, type RowFrame, type RowSessionHandle } from "./row-frames.ts";
 import {
   normalizeItemVersion,
   normalizeUndoToken,
@@ -52,6 +54,7 @@ import {
 } from "./activity-bridge.ts";
 import {
   createMemoryCommandJournalStorage,
+  matchesCommand,
   persistedEntryToActionRecord,
   WebCommandJournal,
 } from "./command-journal.ts";
@@ -85,6 +88,7 @@ import {
 // ---------------------------------------------------------------------------
 
 export interface WorkerSnapshotEnvelope {
+  readonly decisionJson?: string | null;
   readonly revision: bigint | number;
   readonly generation: bigint | number;
   readonly json: string;
@@ -120,18 +124,21 @@ export interface WorkerUniFfiMediaOpenTarget {
 }
 
 export interface WorkerUiAppHandle {
+  saveAsLibraryIdentity(): string;
+  exportPendingSaveAsLedgerJson(): string;
+  restorePendingSaveAsLedgerJson(json: string): void;
   readonly openConnection: () => WorkerSessionHandle;
   readonly openView: (
     sessionId: string,
     viewId: string,
     specJson: string | null,
-  ) => Promise<WorkerSessionHandle>;
+  ) => Promise<RowSessionHandle>;
   readonly openInspector: () => WorkerSessionHandle;
   readonly openActionCenter: () => WorkerSessionHandle;
   readonly openViewEditor: (
     existingViewId: string | null,
     canPublishMounts: boolean,
-  ) => Promise<WorkerSessionHandle>;
+  ) => Promise<EditorHandle>;
   readonly openActivity?: (
     managementNodeId: string | null,
     canControlJobs: boolean | null,
@@ -151,21 +158,9 @@ export interface WorkerLibraryHandle {
   readonly close: () => Promise<{ readonly firstError?: unknown } | void>;
 }
 
-export interface WorkerActivityBridge {
-  readonly snapshot: () => ActivitySnapshot;
-  readonly dispatch: (intent: ActivityIntent) => Promise<ActivitySnapshot>;
-  readonly subscribe?: (listener: (snapshot: ActivitySnapshot) => void) => () => void;
-  readonly start?: () => void;
-  readonly setCanControlJobs?: (allowed: boolean) => void;
-  readonly tickStaleness?: () => void;
-  readonly close?: () => Promise<void>;
-}
-
 export interface WorkerOpenedBundle {
   readonly library: WorkerLibraryHandle;
   readonly app: WorkerUiAppHandle;
-  /** Optional test-double activity bridge (production WASM uses Rust `TroveUiActivity` + `activityExecutor`). */
-  readonly activity?: WorkerActivityBridge | null;
   /** Thin stateless ConnectRPC HTTPS work executor paired with Rust `TroveUiActivity`. */
   readonly activityExecutor?: WebManagementActivityExecutor | null;
   readonly opfsSupported?: boolean;
@@ -181,6 +176,7 @@ export interface WorkerWasmBackend {
 }
 
 export interface TroveWorkerRuntimeOptions {
+  readonly ledgerStorage?: LedgerStorage;
   readonly commandJournal?: WebCommandJournal;
 }
 
@@ -224,12 +220,19 @@ export const AUTHORITATIVE_ACTION_CATEGORIES: Readonly<Record<string, ActionCate
 // Internal stream pump, handle cursor, and resource tracking
 // ---------------------------------------------------------------------------
 
+interface DispatchReceipt {
+  decisionJson: string | null;
+}
+
 interface ActiveSessionPump {
+  readonly ledger: SaveAsJournal | null;
+  readonly waiting: Set<() => void>;
+  ended: boolean;
   readonly domain: SnapshotDomain;
   readonly name: string;
   readonly handleId: number;
   readonly handle: WorkerSessionHandle;
-  readonly stream: WorkerAsyncStream<WorkerSnapshotEnvelope>;
+  readonly stream: WorkerAsyncStream<WorkerSnapshotEnvelope | RowFrame>;
   cancelling: boolean;
   pump: Promise<void>;
 }
@@ -255,7 +258,6 @@ interface DetachedResources {
   readonly connection: ActiveSessionPump | null;
   readonly activityPump: ActiveSessionPump | null;
   readonly activityExecutor: WebManagementActivityExecutor | null;
-  readonly activity: WorkerActivityBridge | null;
   readonly media: RetainedMediaHandle | null;
   readonly app: WorkerUiAppHandle | null;
   readonly library: WorkerLibraryHandle | null;
@@ -524,17 +526,19 @@ function buildJournalEntryForAction(
   }
   if (intent.kind === "dispatch_undo") {
     const token = normalizeUndoToken(intent.undo_token);
-    const actionKey = token.restore_rating100 == null ? "work.clearRating" : "work.rate";
+    const actionKey = "work.undo_rating";
     const frozen: FrozenActionTarget = {
       target_entity_id: token.work_id,
       binding_id: null,
       expected_version: token.confirmed_version,
-      params:
-        token.restore_rating100 == null
+      params: {
+        patch: token.restore_rating100 == null
           ? { kind: "clear" }
           : { kind: "exact", rating100: token.restore_rating100 },
+        undo_of_command_id: token.original_command_id,
+      },
       previous_rating100: null,
-      active_filter_may_exclude: false,
+      active_filter_may_exclude: token.retain_playback,
     };
     return {
       command_id: intent.new_command_id,
@@ -576,47 +580,6 @@ function buildJournalEntryForAction(
   return null;
 }
 
-function buildReplayIntentForEntry(entry: PersistedCommandEntry): ActionIntent {
-  if (entry.replay_intent) {
-    return normalizeActionIntentForWire(entry.replay_intent);
-  }
-  if (entry.action_key === "work.rate" || entry.action_key === "work.clearRating") {
-    const rawParams = entry.frozen.params as
-      | { readonly kind?: string; readonly stars?: number; readonly rating100?: number }
-      | null
-      | undefined;
-    const input =
-      entry.action_key === "work.clearRating" || rawParams?.kind === "clear"
-        ? ({ kind: "clear" } as const)
-        : rawParams?.kind === "stars" && typeof rawParams.stars === "number"
-          ? ({ kind: "stars", stars: rawParams.stars } as const)
-          : rawParams?.kind === "exact" && typeof rawParams.rating100 === "number"
-            ? ({ kind: "exact", rating100: rawParams.rating100 } as const)
-            : ({ kind: "clear" } as const);
-    return {
-      kind: "rate_work",
-      command_id: entry.command_id,
-      work_id: entry.target_entity_id,
-      binding_id: entry.frozen.binding_id ?? null,
-      expected_version:
-        entry.frozen.expected_version != null
-          ? normalizeItemVersion(entry.frozen.expected_version)
-          : null,
-      previous_rating100: entry.frozen.previous_rating100 ?? null,
-      input,
-      active_filter_may_exclude: Boolean(entry.frozen.active_filter_may_exclude),
-    };
-  }
-  return {
-    kind: "dispatch",
-    command_id: entry.command_id,
-    category: entry.category,
-    action_key: entry.action_key,
-    frozen: entry.frozen,
-    idempotent_reconcilable: entry.idempotent_reconcilable,
-  };
-}
-
 function isDefinitiveNonTransportError(code: UiErrorCode): boolean {
   return (
     code === "invalid_argument" ||
@@ -640,9 +603,7 @@ export class TroveWorkerRuntime {
 
   private library: WorkerLibraryHandle | null = null;
   private app: WorkerUiAppHandle | null = null;
-  private activityBridge: WorkerActivityBridge | null = null;
   private activityExecutor: WebManagementActivityExecutor | null = null;
-  private activityUnsubscribe: (() => void) | null = null;
   private activeMediaHandle: RetainedMediaHandle | null = null;
   private activeWorkspaceId: string | null = null;
 
@@ -661,6 +622,8 @@ export class TroveWorkerRuntime {
   private opfsUnavailableReason: string | null = null;
   private meta: WebRuntimeSessionMeta = createInitialRuntimeMeta();
 
+  private readonly ledgerStorage: LedgerStorage;
+  private ledger: SaveAsJournal | null = null;
   private readonly commandJournal: WebCommandJournal;
   private readonly restoredUnresolved = new Map<string, PersistedCommandEntry>();
   private readonly reconcilingEntities = new Set<string>();
@@ -688,6 +651,7 @@ export class TroveWorkerRuntime {
     private readonly emit: (message: WorkerOutboundMessage) => void,
     options: TroveWorkerRuntimeOptions = {},
   ) {
+    this.ledgerStorage = options.ledgerStorage ?? browserLedgerStorage;
     this.commandJournal =
       options.commandJournal ?? new WebCommandJournal(createMemoryCommandJournalStorage());
   }
@@ -697,16 +661,12 @@ export class TroveWorkerRuntime {
   }
 
   /**
-   * Manually drive one staleness tick into Rust `TroveUiActivity` (or legacy test bridge)
+   * Manually drive one staleness tick into Rust `TroveUiActivity`
    * for deterministic clock-driven tests.
    */
   async tickActivityStaleness(): Promise<void> {
     if (this.closed) return;
-    if (this.activityExecutor) {
-      await this.activityExecutor.tickStaleness();
-      return;
-    }
-    this.activityBridge?.tickStaleness?.();
+    await this.activityExecutor?.tickStaleness();
   }
 
   /**
@@ -736,15 +696,27 @@ export class TroveWorkerRuntime {
       return;
     }
 
+    const receipt: DispatchReceipt = { decisionJson: null };
+    const operation = this.dispatchRequest(request, receipt);
+    // Connect and disconnect invalidate their previous route synchronously.
+    const requestEpoch = this.connectEpoch;
     try {
-      const result = await this.dispatchRequest(request);
-      this.emit({ type: "response", id: request.id, ok: true, result });
+      const value = await operation;
+      if ("intent" in request && request.method !== "dispatch_connection" &&
+          requestEpoch !== this.connectEpoch) {
+        throw { code: "cancelled", message: "Dispatch owner changed" } satisfies UiError;
+      }
+      // Snapshot pushes are ordered before acknowledgements on this port.
+      // Acknowledge list dispatches without sending the same rows twice.
+      const result = request.method === "dispatch_view" || request.method === "dispatch_activity"
+        || request.method === "open_view" ? null : value;
+      this.emit({ type: "response", id: request.id, ok: true, result, ...receipt });
     } catch (error) {
       const uiError = classifyError(error);
       // Authoritative backend PermissionDenied OR Unauthenticated immediately
       // revokes the active session and clears all sensitive domain snapshots.
       // Local HostCapabilityError denials keep read-only sessions connected.
-      if (isAuthRevocationError(error, uiError)) {
+      if (isAuthRevocationError(error, uiError) && requestEpoch === this.connectEpoch) {
         await this.applyRevocation("unauthorized", uiError);
       }
       this.emit({ type: "response", id: request.id, ok: false, error: uiError });
@@ -753,6 +725,7 @@ export class TroveWorkerRuntime {
 
   private async dispatchRequest(
     request: Exclude<WorkerRequest, { method: "close" }>,
+    receipt: DispatchReceipt,
   ): Promise<unknown> {
     switch (request.method) {
       case "connect":
@@ -761,6 +734,20 @@ export class TroveWorkerRuntime {
         return this.disconnect(request.reason, request.message);
       case "open_view":
         return this.openView(request.viewId, request.spec ?? null);
+      case "reset_rows": {
+        const domain = request.domain;
+        const cursor = this.cursors[domain];
+        if (cursor.handleId === request.handleId) {
+          this.emit({
+            type: "snapshot", domain, handleId: cursor.handleId,
+            generation: toSafeWireNumber(cursor.rustGeneration),
+            revision: toSafeWireNumber(cursor.rustRevision),
+            rustGeneration: String(cursor.rustGeneration), rustRevision: String(cursor.rustRevision),
+            overlaySeq: cursor.overlaySeq, snapshot: this.snapshots[domain],
+          });
+        }
+        return null;
+      }
       case "list_views":
         return this.listViews();
       case "open_view_editor":
@@ -768,17 +755,17 @@ export class TroveWorkerRuntime {
       case "close_view_editor":
         return this.closeViewEditor();
       case "dispatch_view":
-        return this.dispatchView(request.intent);
+        return this.dispatchView(request.intent, receipt);
       case "dispatch_inspector":
-        return this.dispatchInspector(request.intent);
+        return this.dispatchInspector(request.intent, receipt);
       case "dispatch_action":
-        return this.dispatchAction(request.intent);
+        return this.dispatchAction(request.intent, receipt);
       case "dispatch_editor":
-        return this.dispatchEditor(request.intent);
+        return this.dispatchEditor(request.intent, receipt);
       case "dispatch_activity":
-        return this.dispatchActivity(request.intent);
+        return this.dispatchActivity(request.intent, receipt);
       case "dispatch_connection":
-        return this.dispatchConnection(request.intent);
+        return this.dispatchConnection(request.intent, receipt);
       case "open_media_target":
         return this.openMediaTarget(request.target);
       case "close_media_target":
@@ -932,9 +919,7 @@ export class TroveWorkerRuntime {
 
       for (const [cmdId, entry] of this.restoredUnresolved.entries()) {
         const existing = commands[cmdId];
-        if (existing) {
-          continue;
-        }
+        if (existing && matchesCommand(entry, existing)) continue;
         commands[cmdId] = persistedEntryToActionRecord(entry);
         if (!activeByEntity[entry.target_entity_id]) {
           activeByEntity[entry.target_entity_id] = cmdId;
@@ -981,6 +966,8 @@ export class TroveWorkerRuntime {
     domain: K,
     envelope: WorkerSnapshotEnvelope,
     pump: ActiveSessionPump,
+    decoded?: WorkerSnapshotMap["view" | "activity"],
+    edits?: DisplayPatch | null,
   ): boolean {
     if (this.closed || pump.cancelling || !this.isActivePump(pump)) {
       return false;
@@ -1006,7 +993,7 @@ export class TroveWorkerRuntime {
     let activityPendingWork: readonly PendingActivityWorkDirective[] | null = null;
     if (domain === "activity") {
       const matrix = this.currentCapabilities();
-      const projectedActivity = parseAndProjectRustActivitySnapshot(envelope.json, {
+      const projectedActivity = parseAndProjectRustActivitySnapshot((decoded as ActivitySnapshot | undefined) ?? envelope.json, {
         canControlJobs: matrix.jobControls.allowed,
         ...(this.activityExecutor
           ? {
@@ -1017,24 +1004,8 @@ export class TroveWorkerRuntime {
       });
       parsed = projectedActivity.snapshot as WorkerSnapshotMap[K];
       activityPendingWork = projectedActivity.pendingWork;
-      if (
-        activityPendingWork.length === 0 &&
-        "pendingWorkJson" in pump.handle &&
-        typeof (pump.handle as WorkerActivitySessionHandle).pendingWorkJson === "function"
-      ) {
-        try {
-          const fromMethod = JSON.parse(
-            (pump.handle as WorkerActivitySessionHandle).pendingWorkJson(),
-          ) as PendingActivityWorkDirective[];
-          if (Array.isArray(fromMethod) && fromMethod.length > 0) {
-            activityPendingWork = fromMethod;
-          }
-        } catch {
-          // Ignore malformed fallback pendingWorkJson during teardown
-        }
-      }
     } else {
-      parsed = JSON.parse(envelope.json) as WorkerSnapshotMap[K];
+      parsed = (decoded ?? JSON.parse(envelope.json)) as WorkerSnapshotMap[K];
     }
 
     // Any streamed or returned authorization revocation immediately wipes ALL
@@ -1052,7 +1023,9 @@ export class TroveWorkerRuntime {
       const actionSnap = parsed as ActionCenterSnapshot;
       for (const rec of Object.values(actionSnap.commands)) {
         if (rec.status.status === "succeeded" || rec.status.status === "failed") {
-          if (this.restoredUnresolved.delete(rec.command_id)) {
+          const entry = this.restoredUnresolved.get(rec.command_id);
+          if (entry && matchesCommand(entry, rec)) {
+            this.restoredUnresolved.delete(rec.command_id);
             settledRestoredAny = true;
           }
         }
@@ -1062,6 +1035,21 @@ export class TroveWorkerRuntime {
 
     const projected = domain === "activity" ? parsed : this.projectDomainSnapshot(domain, parsed);
 
+    if (domain === "connection" && this.activityPump &&
+        this.snapshots.connection.capabilities.remote_management &&
+        (projected as ConnectionSnapshot).phase === "connected" &&
+        !(projected as ConnectionSnapshot).capabilities.remote_management) {
+      this.scheduleRevocation("unauthorized", {
+        code: "permission_denied", message: WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED,
+      });
+      return false;
+    }
+
+    const display = edits && (domain === "view" || domain === "activity")
+      && cursor.hasPublishedRustEnvelope && cursor.rustGeneration === rustGen
+      && cursor.rustRevision === edits.base
+      ? displayFrame(this.snapshots[domain] as WorkerSnapshotMap["view" | "activity"], projected as WorkerSnapshotMap["view" | "activity"], edits)
+      : null;
     cursor.hasPublishedRustEnvelope = true;
     cursor.rustGeneration = rustGen;
     cursor.rustRevision = rustRev;
@@ -1077,9 +1065,14 @@ export class TroveWorkerRuntime {
       rustGeneration: rustGen.toString(10),
       rustRevision: rustRev.toString(10),
       overlaySeq: 0,
-      snapshot: projected,
+      ...(display ?? { snapshot: projected }),
     });
 
+    if (pump.ledger) {
+      void pump.ledger.flush().catch(() => {
+        if (this.isActivePump(pump)) this.reportLedgerFailure();
+      });
+    }
     if (domain === "activity" && activityPendingWork !== null) {
       this.activityExecutor?.syncFromRustSnapshot(
         projected as ActivitySnapshot,
@@ -1098,13 +1091,31 @@ export class TroveWorkerRuntime {
     return true;
   }
 
+  // A dispatch response is an acknowledgement, never a second row producer.
+  // A slow reader may jump past the acknowledged revision via a full reset.
+  private async waitForRows(pump: ActiveSessionPump, envelope: WorkerSnapshotEnvelope): Promise<void> {
+    const generation = toBigIntVersion(envelope.generation);
+    const revision = toBigIntVersion(envelope.revision);
+    while (!this.closed && !pump.cancelling && this.isActivePump(pump)) {
+      const cursor = this.cursors[pump.domain];
+      if (cursor.handleId !== pump.handleId) break;
+      if (cursor.hasPublishedRustEnvelope && (cursor.rustGeneration > generation ||
+          (cursor.rustGeneration === generation && cursor.rustRevision >= revision))) return;
+      if (pump.ended) break;
+      await new Promise<void>((resolve) => pump.waiting.add(resolve));
+    }
+    throw { code: "cancelled", message: "Row subscription was replaced or closed" } satisfies UiError;
+  }
+
   private startSessionPump(
     domain: SnapshotDomain,
     name: string,
     handle: WorkerSessionHandle,
   ): ActiveSessionPump {
     const handleId = this.allocateHandleId(domain);
-    const stream = handle.states();
+    const reader = domain === "view" || domain === "activity"
+      ? new RowReader(domain, () => handle.snapshot()) : null;
+    const stream = reader ? (handle as RowSessionHandle).rowUpdates() : handle.states();
     const entry: ActiveSessionPump = {
       domain,
       name,
@@ -1112,14 +1123,24 @@ export class TroveWorkerRuntime {
       handle,
       stream,
       cancelling: false,
+      ended: false,
+      waiting: new Set(),
+      ledger: domain === "editor" ? this.ledger : null,
       pump: Promise.resolve(),
     };
 
     entry.pump = (async () => {
       try {
-        for await (const envelope of stream) {
+        for await (const frame of stream) {
           if (entry.cancelling || this.closed || !this.isActivePump(entry)) break;
-          this.tryPublishRustEnvelope(domain, envelope, entry);
+          if ("lists" in frame) {
+            const update = reader!.read(frame);
+            if (update) this.tryPublishRustEnvelope(domain, update.envelope, entry, update.value, update.patch);
+            for (const wake of entry.waiting) wake();
+            entry.waiting.clear();
+          } else {
+            this.tryPublishRustEnvelope(domain, frame, entry);
+          }
         }
       } catch (error) {
         if (entry.cancelling || this.closed || !this.isActivePump(entry)) return;
@@ -1128,6 +1149,10 @@ export class TroveWorkerRuntime {
         if (isAuthRevocationError(error, uiError)) {
           await this.applyRevocation("unauthorized", uiError);
         }
+      } finally {
+        entry.ended = true;
+        for (const wake of entry.waiting) wake();
+        entry.waiting.clear();
       }
     })();
 
@@ -1141,8 +1166,12 @@ export class TroveWorkerRuntime {
   ): Promise<void> {
     if (!pump) return;
     pump.cancelling = true;
+    for (const wake of pump.waiting) wake();
+    pump.waiting.clear();
+    if (pump.ledger) await pump.ledger.flush().catch(() => errors.push("Save-As checkpoint drain failed"));
     try {
       const report = await pump.handle.close();
+      if (pump.ledger) await pump.ledger.flush().catch(() => errors.push("Save-As ledger flush failed"));
       drainedSessions.push(pump.name);
       if (!report.clean) {
         errors.push(...report.errors);
@@ -1209,7 +1238,6 @@ export class TroveWorkerRuntime {
       connection: this.connectionPump,
       activityPump: this.activityPump,
       activityExecutor: this.activityExecutor,
-      activity: this.activityBridge,
       media: this.activeMediaHandle,
       app: this.app,
       library: this.library,
@@ -1229,17 +1257,9 @@ export class TroveWorkerRuntime {
     this.connectionPump = null;
     this.activityPump = null;
     this.activityExecutor = null;
-    if (this.activityUnsubscribe) {
-      try {
-        this.activityUnsubscribe();
-      } catch {
-        // Ignore unsubscribe failures during teardown.
-      }
-      this.activityUnsubscribe = null;
-    }
-    this.activityBridge = null;
     this.activeMediaHandle = null;
     this.app = null;
+    this.ledger = null;
     this.library = null;
     this.activeWorkspaceId = null;
     this.restoredUnresolved.clear();
@@ -1274,15 +1294,6 @@ export class TroveWorkerRuntime {
       this.stopSessionPump(detached.activityPump, errors, drainedSessions),
       this.closeRetainedMediaHandle(detached.media, errors, drainedSessions),
     ]);
-
-    if (detached.activity?.close) {
-      try {
-        await detached.activity.close();
-        drainedSessions.push("activity");
-      } catch (error) {
-        errors.push(`activity close failed: ${String(error)}`);
-      }
-    }
 
     if (detached.app) {
       try {
@@ -1411,17 +1422,30 @@ export class TroveWorkerRuntime {
       if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(actionPump)) {
         return;
       }
-      if (!entry.idempotent_reconcilable) {
-        continue;
+      // A frozen display record is not an executable command. Missing intent
+      // evidence, changed permissions and mismatched identities stay unresolved.
+      const replayIntent = entry.replay_intent;
+      if (!entry.idempotent_reconcilable || !replayIntent || entry.workspace_id !== workspaceId ||
+          this.reconcilingEntities.has(entry.target_entity_id)) continue;
+      const command = buildJournalEntryForAction(workspaceId, replayIntent, entry.created_at_ms);
+      if (!command?.idempotent_reconcilable || command.command_id !== entry.command_id ||
+          command.target_entity_id !== entry.target_entity_id || command.action_key !== entry.action_key ||
+          command.category !== entry.category) continue;
+      try {
+        this.validateActionIntentGate(replayIntent);
+      } catch (error) {
+        if (error instanceof HostCapabilityError) continue;
+        throw error;
       }
 
       this.reconcilingEntities.add(entry.target_entity_id);
       try {
-        const replayIntent = buildReplayIntentForEntry(entry);
         const envelope = await actionPump.handle.dispatchJson(JSON.stringify(replayIntent));
         if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(actionPump)) {
           return;
         }
+        await this.settleAdmission(entry, envelope, true);
+        if (!this.isActivePump(actionPump)) return;
         this.tryPublishRustEnvelope("actions", envelope, actionPump);
 
         // If backend put the replayed command in `unknown_awaiting_reconcile`, trigger reconcile_pending.
@@ -1436,6 +1460,7 @@ export class TroveWorkerRuntime {
           this.tryPublishRustEnvelope("actions", recEnv, actionPump);
         }
       } catch (error) {
+        if (!this.isActivePump(actionPump)) return;
         const uiError = classifyError(error);
         if (isAuthRevocationError(error, uiError)) {
           await this.applyRevocation("unauthorized", uiError);
@@ -1446,7 +1471,7 @@ export class TroveWorkerRuntime {
           await this.commandJournal.removeCommands(workspaceId, [entry.command_id]);
         }
       } finally {
-        this.reconcilingEntities.delete(entry.target_entity_id);
+        if (this.isActivePump(actionPump)) this.reconcilingEntities.delete(entry.target_entity_id);
       }
     }
   }
@@ -1513,7 +1538,6 @@ export class TroveWorkerRuntime {
           connection: null,
           activityPump: null,
           activityExecutor: bundle.activityExecutor ?? null,
-          activity: bundle.activity ?? null,
           media: null,
           app: bundle.app,
           library: bundle.library,
@@ -1526,7 +1550,6 @@ export class TroveWorkerRuntime {
 
     this.library = bundle.library;
     this.app = bundle.app;
-    this.activityBridge = bundle.activity ?? null;
     this.activityExecutor = bundle.activityExecutor ?? null;
     this.activeWorkspaceId = config.workspaceId;
     this.opfsSupported = bundle.opfsSupported ?? true;
@@ -1534,6 +1557,12 @@ export class TroveWorkerRuntime {
 
     // P1 #15: Load persisted unresolved commands for this workspace before opening sessions
     // so they are restored immediately on reconnect and block subsequent same-entity writes!
+    this.ledger = new SaveAsJournal(bundle.app, this.ledgerStorage);
+    try {
+      await this.ledger.restore(() => this.app === bundle.app && !this.closed);
+    } catch {
+      if (this.app === bundle.app) this.reportLedgerFailure();
+    }
     const persistedEntries = await this.commandJournal.loadWorkspace(config.workspaceId);
     if (this.closed || this.connectEpoch !== myConnectEpoch) {
       throw { code: "closed", message: "Web Worker runtime was closed or superseded during connect" } satisfies UiError;
@@ -1557,8 +1586,7 @@ export class TroveWorkerRuntime {
       opfsSupported: this.opfsSupported,
       opfsUnavailableReason: this.opfsUnavailableReason,
       // Fail-closed until real management auth is verified and Rust `TroveUiActivity` opens
-      // (or a unit-test double `bundle.activity` is explicitly provided).
-      activityBackendAvailable: Boolean(bundle.activity),
+      activityBackendAvailable: false,
       hasPlaybackBridge,
     });
 
@@ -1691,10 +1719,12 @@ export class TroveWorkerRuntime {
           this.activityPump = actSessionPump;
 
           executor.attach(activityHandle, {
-            onSnapshotEnvelope: (env) => {
-              this.tryPublishRustEnvelope("activity", env, actSessionPump);
+            onDeliveryError: (error) => {
+              if (!this.isActivePump(actSessionPump)) return;
+              this.publishLocalOverlay("activity", { ...this.snapshots.activity, last_error: error });
             },
             onAuthRevoked: (err) => {
+              if (!this.isActivePump(actSessionPump)) return;
               void bundle.app.setManagementAuthorization?.(false, false, null).catch(() => {});
               this.scheduleRevocation("unauthorized", err);
             },
@@ -1719,75 +1749,10 @@ export class TroveWorkerRuntime {
               this.connectEpoch === myConnectEpoch &&
               this.isActivePump(actSessionPump)
             ) {
-              this.tryPublishRustEnvelope("activity", loadEnv, actSessionPump);
+              await this.waitForRows(actSessionPump, loadEnv);
             }
           }
         }
-      }
-    } else if (this.activityBridge) {
-      const bridge = this.activityBridge;
-      const remoteMgmtDeniedByServer =
-        config.mode === "https_remote" &&
-        !this.snapshots.connection.capabilities.remote_management;
-
-      if (remoteMgmtDeniedByServer) {
-        this.activityBridge = null;
-        if (bridge.close) {
-          await bridge.close().catch(() => {});
-        }
-        if (this.closed || this.connectEpoch !== myConnectEpoch) {
-          return this.snapshots.connection;
-        }
-        this.publishMeta({
-          ...this.meta,
-          activityBackendAvailable: false,
-        });
-        const unavailableReason =
-          !(config.writable ?? true) && !config.managementAuthorized
-            ? WEB_CAPABILITY_REASONS.REMOTE_READONLY_ACTIVITY
-            : config.managementAuthorized
-              ? WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED
-              : WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE;
-        const reasonCode: ActivityUnavailableReasonCode =
-          !(config.writable ?? true) && !config.managementAuthorized
-            ? "read_only_no_management"
-            : "management_unauthorized";
-        this.publishSyntheticReset(
-          "activity",
-          createUnavailableActivitySnapshot(
-            nodeId,
-            config.workspaceId,
-            unavailableReason,
-            reasonCode,
-          ),
-        );
-      } else {
-        const matrix = this.currentCapabilities();
-        bridge.setCanControlJobs?.(matrix.jobControls.allowed);
-        const bridgeHandleId = this.allocateHandleId("activity");
-        const initialSnap = bridge.snapshot();
-        this.snapshots = { ...this.snapshots, activity: initialSnap };
-        this.emit({
-          type: "snapshot",
-          domain: "activity",
-          handleId: bridgeHandleId,
-          generation: 1,
-          revision: 1,
-          rustGeneration: "1",
-          rustRevision: "1",
-          overlaySeq: 0,
-          snapshot: initialSnap,
-        });
-        this.cursors.activity.hasPublishedRustEnvelope = true;
-        this.cursors.activity.rustGeneration = 1n;
-        this.cursors.activity.rustRevision = 1n;
-
-        if (bridge.subscribe) {
-          this.activityUnsubscribe = bridge.subscribe((pushedSnap) => {
-            this.publishActivityBridgeSnapshot(pushedSnap, bridge, bridgeHandleId);
-          });
-        }
-        bridge.start?.();
       }
     } else {
       // Never publish a misleading empty ready ActivitySnapshot when no activity
@@ -1883,7 +1848,7 @@ export class TroveWorkerRuntime {
     if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(pump)) {
       return this.snapshots.view;
     }
-    this.tryPublishRustEnvelope("view", firstPageEnvelope, pump);
+    await this.waitForRows(pump, firstPageEnvelope);
     return this.snapshots.view;
   }
 
@@ -1901,6 +1866,17 @@ export class TroveWorkerRuntime {
         spec: normalizeViewSpec(rec.spec),
       })),
     };
+  }
+
+  private reportLedgerFailure(): void {
+    this.emit({ type: "fact", domain: "editor", kind: "ledger_unavailable",
+      payload: { code: "unavailable", message: "Save-As ledger unavailable or invalid" } });
+  }
+
+  private dispatchEditorWrite(pump: ActiveSessionPump, json: string, expectedCommand?: string) {
+    return pump.ledger!.dispatch(pump.handle as EditorHandle, json, () =>
+      !this.closed && this.isActivePump(pump) && this.currentCapabilities().editView.allowed &&
+        this.snapshots.editor?.permissions.can_write_views === true, expectedCommand);
   }
 
   private async openViewEditor(existingViewId: string | null): Promise<ViewEditorSnapshot> {
@@ -1934,6 +1910,17 @@ export class TroveWorkerRuntime {
     const pump = this.startSessionPump("editor", "view_editor", handle);
     this.viewEditorPump = pump;
     this.tryPublishRustEnvelope("editor", handle.snapshot(), pump);
+    const opened = this.snapshots.editor as (ViewEditorSnapshot & {
+      pending_save_as?: { command_id: string; awaiting_reconcile: boolean };
+    }) | null;
+    const pending = opened?.pending_save_as;
+    if (pending?.awaiting_reconcile && pending.command_id && opened?.permissions.can_write_views) {
+      const result = await this.dispatchEditorWrite(
+        pump, JSON.stringify({ kind: "reconcile_pending_save_as" }), pending.command_id,
+      );
+      if (!this.isActivePump(pump)) throw { code: "cancelled", message: "Editor replaced" };
+      this.tryPublishRustEnvelope("editor", result, pump);
+    }
     const snapshot = this.snapshots.editor;
     if (!snapshot) {
       throw { code: "internal", message: "ViewEditor returned null snapshot" } satisfies UiError;
@@ -1954,7 +1941,7 @@ export class TroveWorkerRuntime {
     return null;
   }
 
-  private async dispatchView(intent: WebViewIntent): Promise<ViewSessionSnapshot> {
+  private async dispatchView(intent: WebViewIntent, receipt: DispatchReceipt): Promise<ViewSessionSnapshot> {
     const matrix = this.currentCapabilities();
     if (
       (intent.kind === "enter_search" ||
@@ -1976,11 +1963,12 @@ export class TroveWorkerRuntime {
     if (this.closed || !this.isActivePump(pump)) {
       throw { code: "cancelled", message: "ViewSession was replaced or closed during dispatch" } satisfies UiError;
     }
-    this.tryPublishRustEnvelope("view", envelope, pump);
+    await this.waitForRows(pump, envelope);
+    receipt.decisionJson = envelope.decisionJson ?? null;
     return this.snapshots.view;
   }
 
-  private async dispatchInspector(intent: InspectorIntent): Promise<InspectorSnapshot> {
+  private async dispatchInspector(intent: InspectorIntent, receipt: DispatchReceipt): Promise<InspectorSnapshot> {
     const pump = this.inspectorPump;
     if (!pump) {
       throw {
@@ -1997,6 +1985,7 @@ export class TroveWorkerRuntime {
         message: "InspectorSession was replaced or closed during dispatch",
       } satisfies UiError;
     }
+    receipt.decisionJson = envelope.decisionJson ?? null;
     this.tryPublishRustEnvelope("inspector", envelope, pump);
     return this.snapshots.inspector;
   }
@@ -2087,7 +2076,26 @@ export class TroveWorkerRuntime {
     }
   }
 
-  private async dispatchAction(intent: ActionIntent): Promise<ActionCenterSnapshot> {
+  private async settleAdmission(entry: PersistedCommandEntry, envelope: WorkerSnapshotEnvelope, replay = false): Promise<void> {
+    if (!envelope.decisionJson) return;
+    const decision = JSON.parse(envelope.decisionJson) as {
+      admission: string;
+      facts: { kind: string; existing_command_id?: string; command_id?: string;
+        target_entity_id?: string; action_key?: string }[];
+    };
+    // A replay refused by the engine says nothing about the original attempt.
+    const rejected = (!replay && ["busy", "stale", "invalid_reply", "time_went_back", "unknown_task"].includes(decision.admission))
+      || decision.facts.some(fact =>
+        (fact.kind === "command_rejected" && fact.command_id === entry.command_id) ||
+        (fact.kind === "duplicate_deduplicated" && fact.existing_command_id &&
+          fact.existing_command_id !== entry.command_id && fact.target_entity_id === entry.target_entity_id &&
+          fact.action_key === entry.action_key));
+    if (!rejected) return;
+    this.restoredUnresolved.delete(entry.command_id);
+    await this.commandJournal.removeCommands(entry.workspace_id, [entry.command_id]);
+  }
+
+  private async dispatchAction(intent: ActionIntent, receipt: DispatchReceipt): Promise<ActionCenterSnapshot> {
     this.validateActionIntentGate(intent);
 
     const pump = this.actionCenterPump;
@@ -2134,7 +2142,7 @@ export class TroveWorkerRuntime {
     try {
       envelope = await pump.handle.dispatchJson(JSON.stringify(normalized));
     } catch (error) {
-      if (journalEntry && workspaceId !== null) {
+      if (journalEntry && workspaceId !== null && this.isActivePump(pump)) {
         const uiError = classifyError(error);
         if (isDefinitiveNonTransportError(uiError.code)) {
           await this.commandJournal.removeCommands(workspaceId, [journalEntry.command_id]);
@@ -2151,11 +2159,14 @@ export class TroveWorkerRuntime {
         message: "ActionCenter was replaced or closed during dispatch",
       } satisfies UiError;
     }
+    receipt.decisionJson = envelope.decisionJson ?? null;
+    if (journalEntry) await this.settleAdmission(journalEntry, envelope);
+    if (!this.isActivePump(pump)) throw { code: "cancelled", message: "Action owner changed" };
     this.tryPublishRustEnvelope("actions", envelope, pump);
     return this.snapshots.actions;
   }
 
-  private async dispatchEditor(intent: ViewEditorIntent): Promise<ViewEditorSnapshot | null> {
+  private async dispatchEditor(intent: ViewEditorIntent, receipt: DispatchReceipt): Promise<ViewEditorSnapshot | null> {
     const matrix = this.currentCapabilities();
     if (intent.kind === "set_mount" && intent.mount?.publish && !matrix.publishMounts.allowed) {
       throw new HostCapabilityError(
@@ -2179,59 +2190,24 @@ export class TroveWorkerRuntime {
         message: "No active ViewEditorSession in Web Worker",
       } satisfies UiError;
     }
-    const envelope = await pump.handle.dispatchJson(
-      JSON.stringify(normalizeEditorIntentForWire(intent)),
-    );
+    const json = JSON.stringify(normalizeEditorIntentForWire(intent));
+    const envelope = isWriteEditorIntent(intent)
+      ? await this.dispatchEditorWrite(pump, json)
+      : await pump.handle.dispatchJson(json);
     if (this.closed || !this.isActivePump(pump)) {
       throw {
         code: "cancelled",
         message: "ViewEditorSession was replaced or closed during dispatch",
       } satisfies UiError;
     }
+    receipt.decisionJson = envelope.decisionJson ?? null;
     this.tryPublishRustEnvelope("editor", envelope, pump);
     return this.snapshots.editor;
   }
 
-  private publishActivityBridgeSnapshot(
-    next: ActivitySnapshot,
-    bridge: WorkerActivityBridge,
-    expectedHandleId: number,
-  ): void {
-    if (
-      this.closed ||
-      this.activityBridge !== bridge ||
-      this.cursors.activity.handleId !== expectedHandleId
-    ) {
-      return;
-    }
-    if (Object.is(this.snapshots.activity, next)) {
-      return;
-    }
-    const revocationError = extractRevocationErrorFromSnapshot("activity", next);
-    if (revocationError !== null) {
-      this.scheduleRevocation("unauthorized", revocationError);
-      return;
-    }
-    const cursor = this.cursors.activity;
-    cursor.rustRevision += 1n;
-    cursor.overlaySeq = 0;
-    this.snapshots = { ...this.snapshots, activity: next };
-    this.emit({
-      type: "snapshot",
-      domain: "activity",
-      handleId: cursor.handleId,
-      generation: toSafeWireNumber(cursor.rustGeneration),
-      revision: toSafeWireNumber(cursor.rustRevision),
-      rustGeneration: cursor.rustGeneration.toString(10),
-      rustRevision: cursor.rustRevision.toString(10),
-      overlaySeq: 0,
-      snapshot: next,
-    });
-  }
-
-  private async dispatchActivity(intent: ActivityIntent): Promise<ActivitySnapshot> {
+  private async dispatchActivity(intent: ActivityIntent, receipt: DispatchReceipt): Promise<ActivitySnapshot> {
     const matrix = this.currentCapabilities();
-    if (!matrix.activityAvailable || (!this.activityPump && !this.activityBridge)) {
+    if (!matrix.activityAvailable || !this.activityPump) {
       throw new HostCapabilityError(
         "unsupported",
         matrix.activity.reason ?? WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE,
@@ -2296,45 +2272,20 @@ export class TroveWorkerRuntime {
       }
     }
 
-    // Production WASM path: Rust `TroveUiActivity` owns ALL state reduction and
-    // local `CheckLocalFileVisibility` execution!
-    if (this.activityPump) {
-      const pump = this.activityPump;
-      const envelope = await pump.handle.dispatchJson(JSON.stringify(intent));
-      if (this.closed || !this.isActivePump(pump)) {
-        throw {
-          code: "cancelled",
-          message: "Activity session was replaced or closed during dispatch",
-        } satisfies UiError;
-      }
-      this.tryPublishRustEnvelope("activity", envelope, pump);
-      return this.snapshots.activity;
-    }
-
-    // Legacy unit-test double path (`bundle.activity`)
-    const bridge = this.activityBridge!;
-    const capturedHandleId = this.cursors.activity.handleId;
-    const next = await bridge.dispatch(intent);
-    if (
-      this.closed ||
-      this.activityBridge !== bridge ||
-      this.cursors.activity.handleId !== capturedHandleId
-    ) {
+    const pump = this.activityPump;
+    const envelope = await pump.handle.dispatchJson(JSON.stringify(intent));
+    if (this.closed || !this.isActivePump(pump)) {
       throw {
         code: "cancelled",
         message: "Activity session was replaced or closed during dispatch",
       } satisfies UiError;
     }
-    const revocationError = extractRevocationErrorFromSnapshot("activity", next);
-    if (revocationError !== null) {
-      await this.applyRevocation("unauthorized", revocationError);
-      return this.snapshots.activity;
-    }
-    this.publishActivityBridgeSnapshot(next, bridge, capturedHandleId);
+    await this.waitForRows(pump, envelope);
+    receipt.decisionJson = envelope.decisionJson ?? null;
     return this.snapshots.activity;
   }
 
-  private async dispatchConnection(intent: ConnectionIntent): Promise<ConnectionSnapshot> {
+  private async dispatchConnection(intent: ConnectionIntent, receipt: DispatchReceipt): Promise<ConnectionSnapshot> {
     if (intent.kind === "disconnect") {
       return this.disconnect("offline", intent.reason);
     }
@@ -2352,6 +2303,7 @@ export class TroveWorkerRuntime {
         message: "ConnectionSession was replaced or closed during dispatch",
       } satisfies UiError;
     }
+    receipt.decisionJson = envelope.decisionJson ?? null;
     this.tryPublishRustEnvelope("connection", envelope, pump);
     return this.snapshots.connection;
   }

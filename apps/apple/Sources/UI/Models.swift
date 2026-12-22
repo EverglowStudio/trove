@@ -2832,7 +2832,7 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
     let path: [String]
     let directoryKey: JSONValue?
     let generation: UInt64
-    let rows: [ViewRow]
+    fileprivate(set) var rows: [ViewRow]
     let selection: String?
     let cursor: String?
     let hasMore: Bool
@@ -2913,7 +2913,7 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
 struct ColumnNavigatorSnapshot: Sendable, Codable, Equatable, Hashable {
     let breadcrumbCollapsedAncestors: [String]
     let visibleColumnIndices: [Int]
-    let columns: [ColumnState]
+    fileprivate(set) var columns: [ColumnState]
     let inspectorFile: ViewRow?
 
     enum CodingKeys: String, CodingKey {
@@ -2961,7 +2961,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
     let activeSortField: String?
     let activeSortDirection: OrderDirection?
     let sections: [SectionSnapshot]
-    let rows: [ViewRow]
+    fileprivate(set) var rows: [ViewRow]
     let selection: String?
     let anchor: ViewAnchor?
     let hasPrevious: Bool
@@ -2971,7 +2971,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
     let pendingActions: [String]
     let refreshNotice: RefreshNotice?
     let search: SearchUiState
-    let columnNavigator: ColumnNavigatorSnapshot?
+    fileprivate(set) var columnNavigator: ColumnNavigatorSnapshot?
     let listColumns: ListColumnsLayoutSnapshot
     let resolvedMedia: MediaOpenTarget?
     let mediaError: UiError?
@@ -3724,6 +3724,7 @@ enum InspectorPhase: Sendable, Codable, Equatable, Hashable {
 }
 
 struct FrozenWriteTarget: Sendable, Codable, Equatable, Hashable {
+    let previousRating100: Int64?
     let targetId: String
     let bindingId: String?
     let expectedVersion: ItemVersion?
@@ -3731,12 +3732,42 @@ struct FrozenWriteTarget: Sendable, Codable, Equatable, Hashable {
     let params: JSONValue
 
     enum CodingKeys: String, CodingKey {
+        case previousRating100 = "previous_rating100"
         case targetId = "target_id"
         case bindingId = "binding_id"
         case expectedVersion = "expected_version"
         case actionKey = "action_key"
         case params
     }
+}
+
+extension FrozenWriteTarget {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Explicit null is an observed unrated work. A missing field is an
+        // incomplete write credential and cannot safely authorize Undo.
+        previousRating100 = try c.decode(Int64?.self, forKey: .previousRating100)
+        targetId = try c.decode(String.self, forKey: .targetId)
+        bindingId = try c.decodeIfPresent(String.self, forKey: .bindingId)
+        expectedVersion = try c.decodeIfPresent(ItemVersion.self, forKey: .expectedVersion)
+        actionKey = try c.decode(String.self, forKey: .actionKey)
+        params = try c.decode(JSONValue.self, forKey: .params)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(previousRating100, forKey: .previousRating100)
+        try c.encode(targetId, forKey: .targetId)
+        try c.encodeIfPresent(bindingId, forKey: .bindingId)
+        try c.encodeIfPresent(expectedVersion, forKey: .expectedVersion)
+        try c.encode(actionKey, forKey: .actionKey)
+        try c.encode(params, forKey: .params)
+    }
+}
+
+struct InspectorWriteDecision: Decodable {
+    let admission: String
+    let facts: [InspectorFactEvent]
 }
 
 enum InspectorFactEvent: Sendable, Decodable, Equatable {
@@ -4567,13 +4598,86 @@ enum MediaStageWork: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-struct PendingMediaStageWork: Sendable, Codable, Equatable, Hashable {
+/// A task number is local to one session. A newly opened pane may reuse it.
+struct HostTask: Sendable, Equatable, Hashable {
+    let sessionId: String
+    let generation: UInt64
     let taskId: UInt64
-    let work: MediaStageWork
+}
+
+struct PendingHostWork<Work: Sendable & Decodable>: Decodable, Sendable {
+    let sessionId: String
+    let generation: UInt64
+    let taskId: UInt64
+    let work: Work
+
+    var identity: HostTask {
+        HostTask(sessionId: sessionId, generation: generation, taskId: taskId)
+    }
 
     enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case generation
         case taskId = "task_id"
         case work
+    }
+}
+
+extension PendingHostWork: Encodable where Work: Encodable {}
+extension PendingHostWork: Equatable where Work: Equatable {}
+extension PendingHostWork: Hashable where Work: Hashable {}
+
+typealias PendingMediaStageWork = PendingHostWork<MediaStageWork>
+typealias PendingThumbnailWork = PendingHostWork<ThumbnailWork>
+typealias PendingWorkspaceWork = PendingHostWork<WorkspaceWorkDirective>
+
+struct WorkspaceDirectives: Decodable {
+    let pendingWork: [PendingWorkspaceWork]
+
+    enum CodingKeys: String, CodingKey {
+        case pendingWork = "pending_work"
+    }
+}
+
+struct WorkspaceCompletion: Encodable {
+    let kind = "directive_completed"
+    let directiveKind: String
+    let target: String
+    let error: UiError?
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case directiveKind = "directive_kind"
+        case target, error
+    }
+
+    init(_ work: WorkspaceWorkDirective, error: UiError?) throws {
+        self.error = error
+        switch work {
+        case let .cloneViewSession(_, toSessionId, _):
+            directiveKind = "clone_view_session"
+            target = toSessionId
+        case let .openMediaInPane(_, paneId, _):
+            directiveKind = "open_media_in_pane"
+            target = paneId
+        case let .pauseMediaPane(paneId):
+            directiveKind = "pause_media_pane"
+            target = paneId
+        case let .resumeMediaPane(paneId, _):
+            directiveKind = "resume_media_pane"
+            target = paneId
+        case let .muteAudioPane(paneId):
+            directiveKind = "mute_audio_pane"
+            target = paneId
+        case let .applyAudioState(paneId, _, _):
+            directiveKind = "apply_audio_state"
+            target = paneId
+        case let .stopAudioTrack(paneId):
+            directiveKind = "stop_audio_track"
+            target = paneId
+        case .drainTabResources, .drainAllSessions, .persistWorkspace, .unknown:
+            throw UiError(code: .invalidArgument, message: "Unexpected workspace directive")
+        }
     }
 }
 
@@ -4951,16 +5055,6 @@ enum ThumbnailWork: Sendable, Codable, Equatable, Hashable {
             try c.encode("evict_cache_entry", forKey: .kind)
             try c.encode(key, forKey: .key)
         }
-    }
-}
-
-struct PendingThumbnailWork: Sendable, Codable, Equatable, Hashable {
-    let taskId: UInt64
-    let work: ThumbnailWork
-
-    enum CodingKeys: String, CodingKey {
-        case taskId = "task_id"
-        case work
     }
 }
 
@@ -5717,6 +5811,16 @@ struct PendingSaveAsCommand: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+struct SavedAsReceipt: Sendable, Codable, Equatable, Hashable {
+    let commandId: String
+    let record: ViewRecord
+
+    enum CodingKeys: String, CodingKey {
+        case commandId = "command_id"
+        case record
+    }
+}
+
 struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
     let originalItemId: String?
     let phase: ViewEditorPhase
@@ -5735,6 +5839,7 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
     let preview: ViewPreviewResult?
     let lastRerandomizedScope: [String]?
     let pendingSaveAs: PendingSaveAsCommand?
+    let savedAsReceipt: SavedAsReceipt?
 
     enum CodingKeys: String, CodingKey {
         case originalItemId = "original_item_id"
@@ -5751,6 +5856,7 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         case preview
         case lastRerandomizedScope = "last_rerandomized_scope"
         case pendingSaveAs = "pending_save_as"
+        case savedAsReceipt = "saved_as_receipt"
     }
 
     init(
@@ -5770,7 +5876,8 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         previewProposedMountDigest: String? = nil,
         preview: ViewPreviewResult? = nil,
         lastRerandomizedScope: [String]? = nil,
-        pendingSaveAs: PendingSaveAsCommand? = nil
+        pendingSaveAs: PendingSaveAsCommand? = nil,
+        savedAsReceipt: SavedAsReceipt? = nil
     ) {
         self.originalItemId = originalItemId
         self.phase = phase
@@ -5789,6 +5896,7 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         self.preview = preview
         self.lastRerandomizedScope = lastRerandomizedScope
         self.pendingSaveAs = pendingSaveAs
+        self.savedAsReceipt = savedAsReceipt
     }
 
     init(from decoder: Decoder) throws {
@@ -5810,6 +5918,7 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         preview = try c.decodeIfPresent(ViewPreviewResult.self, forKey: .preview)
         lastRerandomizedScope = try c.decodeIfPresent([String].self, forKey: .lastRerandomizedScope)
         pendingSaveAs = try c.decodeIfPresent(PendingSaveAsCommand.self, forKey: .pendingSaveAs)
+        savedAsReceipt = try c.decodeIfPresent(SavedAsReceipt.self, forKey: .savedAsReceipt)
     }
 }
 
@@ -5965,7 +6074,7 @@ enum ViewEditorIntent: Sendable, Encodable, Equatable {
 
 enum ViewEditorFactEvent: Sendable, Decodable, Equatable {
     case savedInPlace(itemId: String, spec: ViewSpec, newVersion: ItemVersion)
-    case savedAsNewView(itemId: String, record: ViewRecord, openUnpinnedTab: Bool)
+    case savedAsNewView(commandId: String, itemId: String, record: ViewRecord, openUnpinnedTab: Bool)
     case mountConfirmationRequired(currentDigest: String?, proposedDigest: String?)
     case validationBlocked(errors: [String])
     case cancelled
@@ -5973,6 +6082,7 @@ enum ViewEditorFactEvent: Sendable, Decodable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case kind, spec, record, errors
+        case commandId = "command_id"
         case itemId = "item_id"
         case newVersion = "new_version"
         case openUnpinnedTab = "open_unpinned_tab"
@@ -5992,6 +6102,7 @@ enum ViewEditorFactEvent: Sendable, Decodable, Equatable {
             )
         case "saved_as_new_view":
             self = .savedAsNewView(
+                commandId: try c.decode(String.self, forKey: .commandId),
                 itemId: try c.decode(String.self, forKey: .itemId),
                 record: try c.decode(ViewRecord.self, forKey: .record),
                 openUnpinnedTab: try c.decodeIfPresent(Bool.self, forKey: .openUnpinnedTab) ?? true
@@ -8739,7 +8850,7 @@ struct ViewThisBatchState: Sendable, Codable, Equatable, Hashable {
 struct ActivitySnapshot: Sendable, Codable, Equatable {
     let nodeId: String
     let workspaceId: String
-    let jobs: [JobRowState]
+    fileprivate(set) var jobs: [JobRowState]
     let nextCursor: String?
     let hasMore: Bool
     let badge: JobsBadge
@@ -8913,7 +9024,7 @@ struct ManagementSnapshot: Sendable, Codable, Equatable {
     let workspaceId: String
     let subscriptions: SubscriptionOpsSnapshot
     let routes: RouteOpsSnapshot
-    let activity: ActivitySnapshot
+    fileprivate(set) var activity: ActivitySnapshot
     let closed: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -8936,5 +9047,49 @@ struct ManagementSnapshot: Sendable, Codable, Equatable {
         self.routes = routes
         self.activity = activity
         self.closed = closed
+    }
+}
+
+// List zero is the root. Subsequent lists follow the navigator's array order,
+// independent of the business column index displayed to the user.
+protocol UiRowModel: Decodable {
+    associatedtype Row: Decodable
+    var rowLists: [[Row]] { get }
+    func canApplyRows(from previous: Self) -> Bool
+    mutating func installRowLists(_ lists: [[Row]])
+}
+
+extension ViewSnapshot: UiRowModel {
+    var rowLists: [[ViewRow]] { [rows] + (columnNavigator?.columns.map(\.rows) ?? []) }
+
+    func canApplyRows(from previous: Self) -> Bool {
+        guard sessionId == previous.sessionId, viewId == previous.viewId,
+              generation == previous.generation else { return false }
+        let next = columnNavigator?.columns ?? []
+        let old = previous.columnNavigator?.columns ?? []
+        return next.count == old.count && zip(next, old).allSatisfy { a, b in
+            a.columnIndex == b.columnIndex && a.path == b.path &&
+                a.directoryKey == b.directoryKey && a.generation == b.generation
+        }
+    }
+
+    mutating func installRowLists(_ lists: [[ViewRow]]) {
+        rows = lists[0]
+        for index in lists.indices.dropFirst() {
+            columnNavigator?.columns[index - 1].rows = lists[index]
+        }
+    }
+}
+
+extension ManagementSnapshot: UiRowModel {
+    var rowLists: [[JobRowState]] { [activity.jobs] }
+
+    func canApplyRows(from previous: Self) -> Bool {
+        nodeId == previous.nodeId && workspaceId == previous.workspaceId &&
+            activity.nodeId == previous.activity.nodeId && activity.workspaceId == previous.activity.workspaceId
+    }
+
+    mutating func installRowLists(_ lists: [[JobRowState]]) {
+        activity.jobs = lists[0]
     }
 }

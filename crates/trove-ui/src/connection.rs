@@ -278,6 +278,7 @@ pub struct ConnectionSession {
     remote_confirmed_watermark: Option<String>,
     sync_commits: BTreeMap<String, SyncCommitRecord>,
     in_flight_commands: BTreeMap<String, TrackedCommand>,
+    route_scope: rust_state::Scope<u64>,
     verify_slot: Option<TaskId>,
     active_reads: BTreeMap<String, TaskId>,
     reconcile_tasks: BTreeMap<String, TaskId>,
@@ -296,6 +297,7 @@ impl ConnectionSession {
             remote_confirmed_watermark: None,
             sync_commits: BTreeMap::new(),
             in_flight_commands: BTreeMap::new(),
+            route_scope: rust_state::Scope::default(),
             verify_slot: None,
             active_reads: BTreeMap::new(),
             reconcile_tasks: BTreeMap::new(),
@@ -342,22 +344,8 @@ impl ConnectionSession {
         self.phase = next_phase;
         self.last_error = error;
 
-        cx.cancel_slot(&mut self.verify_slot);
-
         let cancelled_reads = self.active_reads.len();
-        let read_ids: Vec<TaskId> = std::mem::take(&mut self.active_reads)
-            .into_values()
-            .collect();
-        for task_id in read_ids {
-            cx.cancel(task_id);
-        }
-
-        let reconcile_ids: Vec<TaskId> = std::mem::take(&mut self.reconcile_tasks)
-            .into_values()
-            .collect();
-        for task_id in reconcile_ids {
-            cx.cancel(task_id);
-        }
+        self.retire_route(cx);
 
         let mut moved = Vec::new();
         for cmd in self.in_flight_commands.values_mut() {
@@ -395,13 +383,29 @@ impl ConnectionSession {
         });
     }
 
+    fn retire_route(&mut self, cx: &mut Context<ConnectionWork, ConnectionFact>) {
+        self.route_scope.transition(None, cx);
+        self.verify_slot = None;
+        self.active_reads.clear();
+        self.reconcile_tasks.clear();
+    }
+
+    fn track(&mut self, id: TaskId, cx: &mut Context<ConnectionWork, ConnectionFact>) {
+        self.route_scope.transition(Some(self.route_generation), cx);
+        self.route_scope.track(id);
+    }
+
     fn start_verify(&mut self, cx: &mut Context<ConnectionWork, ConnectionFact>) {
         let work = ConnectionWork::VerifyRoute {
             node_id: self.node_id.clone(),
             workspace_id: self.workspace_id.clone(),
             route_generation: self.route_generation,
         };
-        cx.run_latest(&mut self.verify_slot, work);
+        if let Some(previous) = self.verify_slot {
+            self.route_scope.retire(previous);
+        }
+        let id = cx.run_latest(&mut self.verify_slot, work);
+        self.track(id, cx);
     }
 
     fn dispatch_reconciliations(&mut self, cx: &mut Context<ConnectionWork, ConnectionFact>) {
@@ -419,13 +423,92 @@ impl ConnectionSession {
                 command_id: command_id.clone(),
                 route_generation: self.route_generation,
             });
+            self.track(task, cx);
             self.reconcile_tasks.insert(command_id, task);
         }
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionExpected {
+    Route(u64),
+    Read(u64, String),
+    Command(u64, String),
+}
 impl Feature for ConnectionSession {
-    const SCHEMA: &'static str = "trove.ui.connection/v1";
+    type ExpectedReply = ConnectionExpected;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        use ConnectionExpected as E;
+        use ConnectionWork as W;
+        match work {
+            W::VerifyRoute {
+                route_generation, ..
+            } => E::Route(*route_generation),
+            W::RunScopedRead {
+                route_generation,
+                read_key,
+            } => E::Read(*route_generation, read_key.clone()),
+            W::ReconcileCommand {
+                route_generation,
+                command_id,
+            } => E::Command(*route_generation, command_id.clone()),
+        }
+    }
+    fn accepts(
+        &self,
+        id: rust_state::TaskId,
+        expected: &Self::ExpectedReply,
+        reply: &Self::Reply,
+    ) -> bool {
+        use ConnectionExpected as E;
+        use ConnectionReply as R;
+        match (expected, reply) {
+            (
+                E::Route(g),
+                R::RouteVerified {
+                    node_id,
+                    workspace_id,
+                    route_generation,
+                    ..
+                },
+            ) => {
+                self.verify_slot == Some(id)
+                    && g == route_generation
+                    && self.route_generation == *g
+                    && *node_id == self.node_id
+                    && *workspace_id == self.workspace_id
+            }
+            (
+                E::Route(g),
+                R::RouteFailed {
+                    route_generation, ..
+                },
+            ) => {
+                self.verify_slot == Some(id) && g == route_generation && self.route_generation == *g
+            }
+            (
+                E::Read(g, k),
+                R::ScopedReadCompleted {
+                    read_key,
+                    route_generation,
+                },
+            ) => {
+                k == read_key
+                    && g == route_generation
+                    && self.route_generation == *g
+                    && self.active_reads.get(k) == Some(&id)
+            }
+            (E::Command(g, cmd), R::CommandReconciled { command_id, .. }) => {
+                cmd == command_id
+                    && self.route_generation == *g
+                    && self.reconcile_tasks.get(cmd) == Some(&id)
+            }
+            _ => false,
+        }
+    }
+
+    const SCHEMA: &'static str = "trove.ui.connection/v3";
 
     type Intent = ConnectionIntent;
     type Reply = ConnectionReply;
@@ -457,15 +540,51 @@ impl Feature for ConnectionSession {
 
     fn metrics(
         &self,
-        _input: &Input<Self::Intent, Self::Reply>,
+        input: &Input<Self::Intent, Self::Reply>,
         step: &rust_state::Step<Self::Work, Self::Fact>,
     ) -> Vec<Self::Metric> {
         let mut out = Vec::new();
+        match input {
+            Input::Send(ConnectionIntent::BeginReconnect)
+                if step.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        rust_state::Effect::Run {
+                            work: ConnectionWork::VerifyRoute { .. },
+                            ..
+                        }
+                    )
+                }) =>
+            {
+                out.push(ConnectionMetric::Reconnecting)
+            }
+            Input::Receive {
+                reply:
+                    ConnectionReply::RouteFailed {
+                        phase: ConnectionPhase::Offline | ConnectionPhase::DaemonUnavailable,
+                        ..
+                    },
+                ..
+            } => out.push(ConnectionMetric::Disconnected),
+            Input::Receive {
+                reply:
+                    ConnectionReply::RouteFailed {
+                        phase: ConnectionPhase::Reconnecting,
+                        ..
+                    },
+                ..
+            } => out.push(ConnectionMetric::Reconnecting),
+            _ => {}
+        }
         for fact in &step.facts {
             match fact {
-                ConnectionFact::AuthorizationRevoked { .. } => {
+                // Switching workspaces also clears the previous grant.
+                ConnectionFact::AuthorizationRevoked { .. }
+                    if self.phase == ConnectionPhase::Unauthorized =>
+                {
                     out.push(ConnectionMetric::Unauthorized);
                 }
+                ConnectionFact::AuthorizationRevoked { .. } => {}
                 ConnectionFact::ReadyForSessionRebuild { .. } => {
                     out.push(ConnectionMetric::Connected);
                 }
@@ -519,12 +638,14 @@ impl Feature for ConnectionSession {
                         return;
                     }
                     if let Some(prev) = self.active_reads.remove(read_key) {
+                        self.route_scope.retire(prev);
                         cx.cancel(prev);
                     }
                     let task = cx.run(ConnectionWork::RunScopedRead {
                         read_key: read_key.clone(),
                         route_generation: self.route_generation,
                     });
+                    self.track(task, cx);
                     self.active_reads.insert(read_key.clone(), task);
                 }
                 ConnectionIntent::TrackInFlightCommand { command_id } => {
@@ -539,6 +660,7 @@ impl Feature for ConnectionSession {
                 ConnectionIntent::SettleCommand { command_id } => {
                     self.in_flight_commands.remove(command_id);
                     if let Some(task) = self.reconcile_tasks.remove(command_id) {
+                        self.route_scope.retire(task);
                         cx.cancel(task);
                     }
                 }
@@ -603,18 +725,18 @@ impl Feature for ConnectionSession {
                         });
                         return;
                     }
-                    self.remote_confirmed_watermark = Some(trimmed.to_owned());
+
                     let now = cx.now_ms();
                     let mut confirmed = Vec::new();
                     for commit_id in commit_ids {
                         if let Some(record) = self.sync_commits.get_mut(commit_id) {
                             let local_version = match &record.state {
                                 SyncCommitState::LocalSaved { local_version }
-                                | SyncCommitState::PendingSync { local_version }
-                                | SyncCommitState::RemoteConfirmed { local_version, .. } => {
+                                | SyncCommitState::PendingSync { local_version } => {
                                     Some(local_version.clone())
                                 }
-                                SyncCommitState::Conflict { .. } => None,
+                                SyncCommitState::RemoteConfirmed { .. }
+                                | SyncCommitState::Conflict { .. } => None,
                             };
                             if let Some(local_version) = local_version
                                 && !local_version.is_empty()
@@ -629,6 +751,13 @@ impl Feature for ConnectionSession {
                             }
                         }
                     }
+                    if confirmed.is_empty() {
+                        cx.fact(ConnectionFact::RemoteWatermarkRejected {
+                            reason: "no matching unconfirmed local commit".into(),
+                        });
+                        return;
+                    }
+                    self.remote_confirmed_watermark = Some(trimmed.to_owned());
                     cx.fact(ConnectionFact::RemoteWatermarkConfirmed {
                         commit_ids: confirmed,
                         watermark: trimmed.to_owned(),
@@ -700,86 +829,52 @@ impl Feature for ConnectionSession {
                 }
                 ConnectionIntent::Close => {
                     self.closed = true;
-                    cx.cancel_slot(&mut self.verify_slot);
-                    for task_id in std::mem::take(&mut self.active_reads).into_values() {
-                        cx.cancel(task_id);
-                    }
-                    for task_id in std::mem::take(&mut self.reconcile_tasks).into_values() {
-                        cx.cancel(task_id);
-                    }
+                    self.retire_route(cx);
                 }
             },
-            Input::Receive { id, reply } => match reply {
-                ConnectionReply::RouteVerified {
-                    node_id,
-                    workspace_id,
-                    route_generation,
-                    capabilities,
-                } => {
-                    if self.verify_slot == Some(*id) {
+            Input::Receive { id, reply } => {
+                self.route_scope.retire(*id);
+                match reply {
+                    ConnectionReply::RouteVerified { capabilities, .. } => {
                         self.verify_slot = None;
+                        self.phase = ConnectionPhase::Connected;
+                        self.capabilities = *capabilities;
+                        self.last_error = None;
+                        // Connected network alone NEVER promotes LocalSaved/PendingSync to RemoteConfirmed!
+                        self.dispatch_reconciliations(cx);
+                        cx.fact(ConnectionFact::ReadyForSessionRebuild {
+                            route_generation: self.route_generation,
+                            workspace_id: self.workspace_id.clone(),
+                        });
                     }
-                    if *route_generation != self.route_generation
-                        || *node_id != self.node_id
-                        || *workspace_id != self.workspace_id
-                    {
-                        return;
-                    }
-                    self.phase = ConnectionPhase::Connected;
-                    self.capabilities = *capabilities;
-                    self.last_error = None;
-                    // Connected network alone NEVER promotes LocalSaved/PendingSync to RemoteConfirmed!
-                    self.dispatch_reconciliations(cx);
-                    cx.fact(ConnectionFact::ReadyForSessionRebuild {
-                        route_generation: self.route_generation,
-                        workspace_id: self.workspace_id.clone(),
-                    });
-                }
-                ConnectionReply::RouteFailed {
-                    route_generation,
-                    phase,
-                    error,
-                } => {
-                    if self.verify_slot == Some(*id) {
+                    ConnectionReply::RouteFailed { phase, error, .. } => {
                         self.verify_slot = None;
+                        if *phase == ConnectionPhase::Unauthorized {
+                            self.invalidate_route_inner(
+                                ConnectionPhase::Unauthorized,
+                                Some(error.clone()),
+                                true,
+                                cx,
+                            );
+                        } else {
+                            self.phase = *phase;
+                            self.last_error = Some(error.clone());
+                        }
                     }
-                    if *route_generation != self.route_generation {
-                        return;
-                    }
-                    if *phase == ConnectionPhase::Unauthorized {
-                        self.invalidate_route_inner(
-                            ConnectionPhase::Unauthorized,
-                            Some(error.clone()),
-                            true,
-                            cx,
-                        );
-                    } else {
-                        self.phase = *phase;
-                        self.last_error = Some(error.clone());
-                    }
-                }
-                ConnectionReply::ScopedReadCompleted {
-                    read_key,
-                    route_generation,
-                } => {
-                    if *route_generation == self.route_generation
-                        && self.active_reads.get(read_key) == Some(id)
-                    {
+                    ConnectionReply::ScopedReadCompleted { read_key, .. } => {
                         self.active_reads.remove(read_key);
                     }
-                }
-                ConnectionReply::CommandReconciled {
-                    command_id,
-                    settled,
-                } => {
-                    if self.reconcile_tasks.get(command_id) == Some(id) {
+                    ConnectionReply::CommandReconciled {
+                        command_id,
+                        settled,
+                    } => {
                         self.reconcile_tasks.remove(command_id);
-                    }
-                    if *settled {
-                        self.in_flight_commands.remove(command_id);
+                        if *settled {
+                            self.in_flight_commands.remove(command_id);
+                        }
                     }
                 }
-            },
+            }
         }
     }
 }

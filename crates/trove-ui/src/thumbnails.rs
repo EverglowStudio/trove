@@ -20,6 +20,9 @@ pub const DEFAULT_MAX_CONCURRENT_DECODES: usize = 4;
 pub const DEFAULT_MAX_DECODED_PIXEL_BYTES: u64 = 64 * 1024 * 1024;
 /// Default rebuildable thumbnail cache budget (128 MiB).
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+/// Bound metadata and the worst-case number of eviction handoffs even for
+/// zero-byte cache entries. This is independent of the byte watermark.
+pub const MAX_CACHE_ENTRIES: usize = 256;
 /// Default low watermark after cache reclamation (64 MiB).
 pub const DEFAULT_CACHE_LOW_WATERMARK_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -263,6 +266,7 @@ pub struct ThumbnailWindowSession {
     prefetch_set: BTreeSet<ThumbnailKey>,
     in_flight: BTreeMap<ThumbnailKey, InFlightDecode>,
     ready_leases: BTreeMap<ThumbnailKey, OutputLease>,
+    releasing: BTreeSet<String>,
     lease_lru: VecDeque<ThumbnailKey>,
     cache_entries: BTreeMap<ThumbnailKey, u64>,
     cache_lru: VecDeque<ThumbnailKey>,
@@ -284,6 +288,100 @@ impl Default for ThumbnailWindowSession {
 }
 
 impl ThumbnailWindowSession {
+    /// Leave space for a decode to return a lease, evict the cache and
+    /// schedule another burst, even if no other owner has a receipt to ack.
+    pub fn handoff_slots(&self, intent: &ThumbnailIntent) -> usize {
+        let burst = self.host_slots(intent);
+        let budget = match intent {
+            ThumbnailIntent::SetViewport { .. } | ThumbnailIntent::RetryFailed => &self.budget,
+            ThumbnailIntent::UpdateBudget { budget } => budget,
+            _ => return burst,
+        };
+        let decodes = budget
+            .max_concurrent_decodes
+            .min(budget.max_visible_output_leases);
+        if decodes == 0 {
+            return burst;
+        }
+        // Old entries can be evicted only once, across both steps.
+        let worst_pair = MAX_CACHE_ENTRIES
+            .saturating_add(2)
+            .saturating_add(self.ready_leases.len())
+            .saturating_add(decodes.saturating_mul(2));
+        burst.max(worst_pair)
+    }
+
+    pub fn reply_slots(&self, reply: &ThumbnailReply) -> usize {
+        // A decode may evict every prefetch lease, release its own output,
+        // trim the cache and fill all available decoder slots in one step.
+        let reads = self
+            .budget
+            .max_concurrent_decodes
+            .min(self.budget.max_visible_output_leases);
+        let schedule = self.ready_leases.len().saturating_add(reads);
+        match reply {
+            ThumbnailReply::Decoded { cache_bytes, .. } => {
+                let evictions = if *cache_bytes > 0 {
+                    self.cache_entries.len().saturating_add(1)
+                } else {
+                    0
+                };
+                schedule.saturating_add(1).saturating_add(evictions)
+            }
+            ThumbnailReply::DecodeFailed { .. } => schedule,
+            ThumbnailReply::LeaseReleased { .. } | ThumbnailReply::CacheEvicted { .. } => 0,
+        }
+    }
+
+    /// Charge the whole burst before changing the viewport. A release or
+    /// eviction can be requested once per retained object, while new decode
+    /// work is limited by both execution slots and output leases.
+    pub fn host_slots(&self, intent: &ThumbnailIntent) -> usize {
+        let leases = self.ready_leases.len();
+        let cache = self.cache_entries.len();
+        let decodes = |budget: &ResourceBudget| {
+            budget
+                .max_concurrent_decodes
+                .min(budget.max_visible_output_leases)
+        };
+        match intent {
+            ThumbnailIntent::SetActivePlayers { .. } => 0,
+            ThumbnailIntent::SetViewport { .. } | ThumbnailIntent::RetryFailed => {
+                leases.saturating_add(decodes(&self.budget))
+            }
+            ThumbnailIntent::InvalidateHashes { .. } | ThumbnailIntent::ApplyBudgetPressure => {
+                leases.saturating_add(cache)
+            }
+            ThumbnailIntent::UpdateBudget { budget } => {
+                leases.saturating_add(cache).saturating_add(decodes(budget))
+            }
+            ThumbnailIntent::TrackCacheEntry { entry } => {
+                let prior = self.cache_entries.get(&entry.key).copied();
+                let projected = self
+                    .cache_bytes
+                    .saturating_sub(prior.unwrap_or(0))
+                    .saturating_add(entry.cache_bytes);
+                if projected > self.budget.max_cache_bytes {
+                    cache.saturating_add(1)
+                } else {
+                    usize::from(cache == MAX_CACHE_ENTRIES && prior.is_none())
+                }
+            }
+            ThumbnailIntent::Close => leases,
+        }
+    }
+
+    fn enforce_cache_budget(&mut self, cx: &mut Context<ThumbnailWork, ThumbnailFact>) {
+        let target = if self.cache_bytes > self.budget.max_cache_bytes {
+            self.budget
+                .cache_low_watermark_bytes
+                .min(self.budget.max_cache_bytes)
+        } else {
+            self.cache_bytes
+        };
+        self.reclaim_cache_to_watermark(target, cx);
+    }
+
     pub fn new(viewport_id: impl Into<String>, budget: ResourceBudget) -> Self {
         Self {
             viewport_id: viewport_id.into(),
@@ -296,6 +394,7 @@ impl ThumbnailWindowSession {
             prefetch_set: BTreeSet::new(),
             in_flight: BTreeMap::new(),
             ready_leases: BTreeMap::new(),
+            releasing: BTreeSet::new(),
             lease_lru: VecDeque::new(),
             cache_entries: BTreeMap::new(),
             cache_lru: VecDeque::new(),
@@ -337,6 +436,7 @@ impl ThumbnailWindowSession {
         if let Some(lease) = self.ready_leases.remove(key) {
             self.decoded_pixel_bytes = self.decoded_pixel_bytes.saturating_sub(lease.decoded_bytes);
             self.lease_lru.retain(|k| k != key);
+            self.releasing.insert(lease.lease_id.clone());
             cx.run(ThumbnailWork::ReleaseLease {
                 lease_id: lease.lease_id,
                 key: lease.key,
@@ -441,7 +541,7 @@ impl ThumbnailWindowSession {
         cx: &mut Context<ThumbnailWork, ThumbnailFact>,
     ) -> usize {
         let mut evicted = 0;
-        while self.cache_bytes > target_watermark {
+        while self.cache_bytes > target_watermark || self.cache_entries.len() > MAX_CACHE_ENTRIES {
             let next_key = self
                 .cache_lru
                 .iter()
@@ -559,8 +659,61 @@ impl ThumbnailWindowSession {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThumbnailExpected {
+    Decode(ThumbnailKey, u64),
+    Release(String),
+    Evict(ThumbnailKey),
+}
 impl Feature for ThumbnailWindowSession {
-    const SCHEMA: &'static str = "trove.ui.thumbnails/v1";
+    type ExpectedReply = ThumbnailExpected;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        use ThumbnailExpected as E;
+        use ThumbnailWork as W;
+        match work {
+            W::DecodeThumbnail {
+                generation,
+                request,
+                ..
+            } => E::Decode(request.key.clone(), *generation),
+            W::ReleaseLease { lease_id, .. } => E::Release(lease_id.clone()),
+            W::EvictCacheEntry { key } => E::Evict(key.clone()),
+        }
+    }
+    fn accepts(
+        &self,
+        id: rust_state::TaskId,
+        expected: &Self::ExpectedReply,
+        reply: &Self::Reply,
+    ) -> bool {
+        use ThumbnailExpected as E;
+        use ThumbnailReply as R;
+        match (expected, reply) {
+            (
+                E::Decode(k, g),
+                R::Decoded {
+                    key, generation, ..
+                }
+                | R::DecodeFailed {
+                    key, generation, ..
+                },
+            ) => {
+                k == key
+                    && g == generation
+                    && self
+                        .in_flight
+                        .get(k)
+                        .is_some_and(|job| job.task_id == id && job.generation == *g)
+                    && !matches!(reply,R::Decoded{lease_id,..} if lease_id.is_empty() || self.releasing.contains(lease_id) || self.ready_leases.values().any(|lease|lease.lease_id==*lease_id))
+            }
+            (E::Release(expected), R::LeaseReleased { lease_id }) => expected == lease_id,
+            (E::Evict(expected), R::CacheEvicted { key }) => expected == key,
+            _ => false,
+        }
+    }
+
+    const SCHEMA: &'static str = "trove.ui.thumbnails/v3";
 
     type Intent = ThumbnailIntent;
     type Reply = ThumbnailReply;
@@ -596,19 +749,37 @@ impl Feature for ThumbnailWindowSession {
 
     fn metrics(
         &self,
-        _input: &Input<Self::Intent, Self::Reply>,
+        input: &Input<Self::Intent, Self::Reply>,
         step: &rust_state::Step<Self::Work, Self::Fact>,
     ) -> Vec<Self::Metric> {
         let mut out = Vec::new();
+        // A decode is useful only when the state actually accepts its lease.
+        if let Input::Receive {
+            reply: ThumbnailReply::Decoded { key, lease_id, .. },
+            ..
+        } = input
+            && self
+                .ready_leases
+                .get(key)
+                .is_some_and(|lease| lease.lease_id == *lease_id)
+        {
+            out.push(ThumbnailMetric::Decoded);
+        }
         for fact in &step.facts {
             match fact {
                 ThumbnailFact::LateCompletionDiscarded { .. } => {
                     out.push(ThumbnailMetric::LateDiscarded);
                 }
-                ThumbnailFact::PressureReclaimed { .. } => {
-                    out.push(ThumbnailMetric::PressureReclaimed);
+                ThumbnailFact::PressureReclaimed {
+                    cancelled_prefetch: 0,
+                    evicted_offscreen_leases: 0,
+                    evicted_cache_entries: 0,
+                    ..
                 }
-                ThumbnailFact::Closed => {}
+                | ThumbnailFact::Closed => {}
+                ThumbnailFact::PressureReclaimed { .. } => {
+                    out.push(ThumbnailMetric::PressureReclaimed)
+                }
             }
         }
         out
@@ -619,7 +790,7 @@ impl Feature for ThumbnailWindowSession {
         input: &Input<Self::Intent, Self::Reply>,
         cx: &mut Context<Self::Work, Self::Fact>,
     ) {
-        if self.closed {
+        if self.closed && matches!(input, Input::Send(_)) {
             return;
         }
         match input {
@@ -633,8 +804,8 @@ impl Feature for ThumbnailWindowSession {
                     if *generation < self.generation && *viewport_id == self.viewport_id {
                         return;
                     }
-                    let generation_changed =
-                        *generation > self.generation || *viewport_id != self.viewport_id;
+                    let viewport_changed = *viewport_id != self.viewport_id;
+                    let generation_changed = *generation > self.generation || viewport_changed;
                     self.viewport_id = viewport_id.clone();
                     self.generation = *generation;
                     if generation_changed {
@@ -675,7 +846,8 @@ impl Feature for ThumbnailWindowSession {
                         .in_flight
                         .keys()
                         .filter(|k| {
-                            self.visible_set.is_empty()
+                            viewport_changed
+                                || self.visible_set.is_empty()
                                 || (!self.visible_set.contains(*k)
                                     && !self.prefetch_set.contains(*k))
                         })
@@ -693,7 +865,7 @@ impl Feature for ThumbnailWindowSession {
                     for (key, dec) in &mut self.in_flight {
                         if self.visible_set.contains(key) {
                             dec.priority = ThumbnailPriority::Visible;
-                            dec.generation = self.generation;
+                            // Preserve the issuing generation until its reply is consumed.
                         }
                     }
 
@@ -777,10 +949,7 @@ impl Feature for ThumbnailWindowSession {
                         self.prefetch_suspended = false;
                     }
                     let _ = self.evict_offscreen_leases(false, cx);
-                    if self.cache_bytes > self.budget.max_cache_bytes {
-                        let _ = self
-                            .reclaim_cache_to_watermark(self.budget.cache_low_watermark_bytes, cx);
-                    }
+                    self.enforce_cache_budget(cx);
                     self.schedule_pending(cx);
                 }
                 ThumbnailIntent::RetryFailed => {
@@ -797,10 +966,7 @@ impl Feature for ThumbnailWindowSession {
                     }
                     self.cache_bytes = self.cache_bytes.saturating_add(entry.cache_bytes);
                     self.touch_cache_lru(&entry.key);
-                    if self.cache_bytes > self.budget.max_cache_bytes {
-                        let _ = self
-                            .reclaim_cache_to_watermark(self.budget.cache_low_watermark_bytes, cx);
-                    }
+                    self.enforce_cache_budget(cx);
                 }
                 ThumbnailIntent::Close => {
                     self.closed = true;
@@ -818,7 +984,7 @@ impl Feature for ThumbnailWindowSession {
                     cx.fact(ThumbnailFact::Closed);
                 }
             },
-            Input::Receive { id, reply } => match reply {
+            Input::Receive { reply, .. } => match reply {
                 ThumbnailReply::Decoded {
                     key,
                     generation,
@@ -826,15 +992,14 @@ impl Feature for ThumbnailWindowSession {
                     decoded_bytes,
                     cache_bytes,
                 } => {
-                    if self.in_flight.get(key).is_some_and(|d| d.task_id == *id) {
-                        self.in_flight.remove(key);
-                    }
+                    self.in_flight.remove(key);
                     let still_wanted =
                         self.visible_set.contains(key) || self.prefetch_set.contains(key);
                     // Late completion from an older generation (or no longer wanted):
                     // discard immediately AND release its lease!
                     if *generation < self.generation || !still_wanted {
                         self.late_discarded_count = self.late_discarded_count.saturating_add(1);
+                        self.releasing.insert(lease_id.clone());
                         cx.run(ThumbnailWork::ReleaseLease {
                             lease_id: lease_id.clone(),
                             key: key.clone(),
@@ -881,10 +1046,7 @@ impl Feature for ThumbnailWindowSession {
                     {
                         self.evicted_prefetch_keys.insert(key.clone());
                     }
-                    if self.cache_bytes > self.budget.max_cache_bytes {
-                        let _ = self
-                            .reclaim_cache_to_watermark(self.budget.cache_low_watermark_bytes, cx);
-                    }
+                    self.enforce_cache_budget(cx);
 
                     self.schedule_pending(cx);
                 }
@@ -893,9 +1055,7 @@ impl Feature for ThumbnailWindowSession {
                     generation,
                     error,
                 } => {
-                    if self.in_flight.get(key).is_some_and(|d| d.task_id == *id) {
-                        self.in_flight.remove(key);
-                    }
+                    self.in_flight.remove(key);
                     if *generation >= self.generation {
                         if !error.retryable {
                             self.failed_keys.insert(key.clone());
@@ -909,7 +1069,10 @@ impl Feature for ThumbnailWindowSession {
                     }
                     self.schedule_pending(cx);
                 }
-                ThumbnailReply::LeaseReleased { .. } | ThumbnailReply::CacheEvicted { .. } => {}
+                ThumbnailReply::LeaseReleased { lease_id } => {
+                    self.releasing.remove(lease_id);
+                }
+                ThumbnailReply::CacheEvicted { .. } => {}
             },
         }
     }

@@ -16,8 +16,7 @@ use trove_core::library::{
         ActionCategory as RegistryActionCategory, ActionRegistry, AppPredicate, FieldOp,
         FieldRegistry, MountDiffPreview, OrderDirection, OrderKind, ScopedOrder,
         TimeRangePredicate, ViewActionSpec, ViewFieldDisplay, ViewLayout, ViewMountSpec,
-        ViewPresentation, ViewRecord, ViewSource, ViewSourceKind, ViewSpec, generate_random_seed,
-        validate_view_spec,
+        ViewPresentation, ViewRecord, ViewSource, ViewSourceKind, ViewSpec, validate_view_spec,
     },
 };
 
@@ -443,7 +442,15 @@ pub struct PendingSaveAsCommand {
     pub reason: Option<String>,
 }
 
-/// Snapshot emitted by `ViewEditorSession`.
+/// The last completed copy belongs to this command, never to a title match.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveAsReceipt {
+    pub command_id: String,
+    pub record: Box<ViewRecord>,
+}
+
+/// Snapshot emitted by ViewEditorSession.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewEditorSnapshot {
@@ -471,6 +478,8 @@ pub struct ViewEditorSnapshot {
     /// Retained uncertain Save-As command awaiting confirmation or deterministic rejection (F03).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_save_as: Option<PendingSaveAsCommand>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_as_receipt: Option<SaveAsReceipt>,
 }
 
 /// Intents driving `ViewEditorSession`.
@@ -580,7 +589,7 @@ pub enum ViewEditorIntent {
     },
     /// Save an independent copy under a new ID, stripping `mount`/publish and opening an Unpinned tab.
     ///
-    /// When `command_id` is omitted, `ViewEditorSession` assigns one idempotent command ID and
+    /// When `command_id` is omitted, the SDK assigns one idempotent command ID and
     /// reuses it across retries of the same Save-As draft so disconnect-after-commit never creates
     /// duplicate saved views (F03).
     SaveAs {
@@ -606,6 +615,42 @@ pub enum ViewEditorIntent {
     /// Discard isolated draft and cancel any in-flight preview cleanly.
     /// Any in-flight or uncertain Save-As `command_id` is preserved for reconciliation (F03).
     Cancel,
+}
+
+impl ViewEditorIntent {
+    /// Keep generated seeds in the input so replay never reads system entropy.
+    pub fn prepare_random_seed(mut self, allocate: impl FnOnce() -> String) -> Self {
+        match &mut self {
+            Self::AddRandomOrder { seed, .. } | Self::ReRandomize { new_seed: seed, .. }
+                if seed.is_none() =>
+            {
+                *seed = Some(allocate())
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Prepare the recorded command at the SDK boundary, before the reducer runs.
+    /// A pending operation is authoritative, including across a lost acknowledgement.
+    pub fn prepare_save_as(
+        mut self,
+        pending: Option<&PendingSaveAsCommand>,
+        allocate: impl FnOnce() -> String,
+    ) -> Self {
+        if let Self::SaveAs {
+            new_name,
+            command_id,
+        } = &mut self
+        {
+            if let Some(existing) = pending.filter(|p| p.new_name == *new_name) {
+                *command_id = Some(existing.command_id.clone());
+            } else if command_id.is_none() {
+                *command_id = Some(allocate());
+            }
+        }
+        self
+    }
 }
 
 /// Asynchronous work emitted by `ViewEditorSession`.
@@ -666,6 +711,7 @@ pub enum ViewEditorReply {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewEditorFact {
+    ReRandomized,
     SavedInPlace {
         item_id: String,
         spec: Box<ViewSpec>,
@@ -673,6 +719,7 @@ pub enum ViewEditorFact {
         new_version: ItemVersion,
     },
     SavedAsNewView {
+        command_id: String,
         item_id: String,
         record: Box<ViewRecord>,
         open_unpinned_tab: bool,
@@ -737,6 +784,7 @@ pub struct ViewEditorSession {
     /// Retained pending/uncertain Save-As command preserved across timeouts, cancel/close,
     /// and editor reopen until explicitly confirmed or deterministically rejected (F03).
     pending_save_as_command: Option<PendingSaveAsCommand>,
+    saved_as_receipt: Option<SaveAsReceipt>,
     preview_slot: Option<TaskId>,
     save_slot: Option<TaskId>,
 }
@@ -768,6 +816,7 @@ impl ViewEditorSession {
             confirmed_mount: None,
             last_rerandomized_scope: None,
             pending_save_as_command: None,
+            saved_as_receipt: None,
             preview_slot: None,
             save_slot: None,
         };
@@ -801,6 +850,7 @@ impl ViewEditorSession {
             confirmed_mount: None,
             last_rerandomized_scope: None,
             pending_save_as_command: None,
+            saved_as_receipt: None,
             preview_slot: None,
             save_slot: None,
         };
@@ -1113,6 +1163,7 @@ impl ViewEditorSession {
             });
             return false;
         }
+        self.saved_as_receipt = None;
         self.phase = ViewEditorPhase::Saving;
         cx.run_latest(
             &mut self.save_slot,
@@ -1170,6 +1221,7 @@ impl ViewEditorSession {
             cx.fact(ViewEditorFact::ValidationBlocked { errors });
             return;
         }
+        self.saved_as_receipt = None;
         self.phase = ViewEditorPhase::Saving;
         cx.run_latest(
             &mut self.save_slot,
@@ -1274,8 +1326,58 @@ fn strip_invalid_predicates(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewEditorExpected {
+    Preview,
+    Save(Option<String>),
+    SaveAs(String),
+}
 impl Feature for ViewEditorSession {
-    const SCHEMA: &'static str = "trove.ui.view_editor/v1";
+    type ExpectedReply = ViewEditorExpected;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        use ViewEditorExpected as E;
+        use ViewEditorWork as W;
+        match work {
+            W::RunIsolatedPreview { .. } => E::Preview,
+            W::SaveView { item_id, .. } => E::Save(item_id.clone()),
+            W::SaveAsView { command_id, .. } => E::SaveAs(command_id.clone()),
+        }
+    }
+    fn accepts(
+        &self,
+        id: rust_state::TaskId,
+        expected: &Self::ExpectedReply,
+        reply: &Self::Reply,
+    ) -> bool {
+        use ViewEditorExpected as E;
+        use ViewEditorReply as R;
+        match (expected, reply) {
+            (E::Preview, R::PreviewReady { .. } | R::PreviewFailed { .. }) => {
+                self.preview_slot == Some(id)
+            }
+            (E::Save(item), R::Saved { record, .. }) => {
+                self.save_slot == Some(id)
+                    && item
+                        .as_ref()
+                        .is_none_or(|item_id| item_id == &record.item_id)
+            }
+            (E::Save(Some(item)), R::SaveConflict { current_remote, .. }) => {
+                self.save_slot == Some(id) && item == &current_remote.item_id
+            }
+            (E::Save(_), R::SaveFailed { .. }) => self.save_slot == Some(id),
+            (E::SaveAs(command), R::SavedAs { .. } | R::SaveFailed { .. }) => {
+                self.save_slot == Some(id)
+                    && self
+                        .pending_save_as_command
+                        .as_ref()
+                        .is_some_and(|pending| pending.command_id == *command)
+            }
+            _ => false,
+        }
+    }
+
+    const SCHEMA: &'static str = "trove.ui.view_editor/v4";
 
     type Intent = ViewEditorIntent;
     type Reply = ViewEditorReply;
@@ -1309,13 +1411,14 @@ impl Feature for ViewEditorSession {
             preview: self.preview.clone(),
             last_rerandomized_scope: self.last_rerandomized_scope.clone(),
             pending_save_as: self.pending_save_as_command.clone(),
+            saved_as_receipt: self.saved_as_receipt.clone(),
         }
     }
 
     fn metrics(
         &self,
         input: &Input<Self::Intent, Self::Reply>,
-        _step: &rust_state::Step<Self::Work, Self::Fact>,
+        step: &rust_state::Step<Self::Work, Self::Fact>,
     ) -> Vec<Self::Metric> {
         match input {
             Input::Receive {
@@ -1334,10 +1437,16 @@ impl Feature for ViewEditorSession {
                 reply: ViewEditorReply::SaveConflict { .. },
                 ..
             } => vec![ViewEditorMetric::ConflictEncountered],
-            Input::Send(ViewEditorIntent::ReRandomize { .. }) => {
+            Input::Send(ViewEditorIntent::ReRandomize { .. })
+                if step.facts.contains(&ViewEditorFact::ReRandomized) =>
+            {
                 vec![ViewEditorMetric::ReRandomized]
             }
-            Input::Send(ViewEditorIntent::Cancel) => vec![ViewEditorMetric::Cancelled],
+            Input::Send(ViewEditorIntent::Cancel)
+                if step.facts.contains(&ViewEditorFact::Cancelled) =>
+            {
+                vec![ViewEditorMetric::Cancelled]
+            }
             _ => Vec::new(),
         }
     }
@@ -1458,7 +1567,12 @@ impl Feature for ViewEditorSession {
                     self.recompute_validation();
                 }
                 ViewEditorIntent::AddRandomOrder { scope, seed } => {
-                    let chosen_seed = seed.clone().unwrap_or_else(generate_random_seed);
+                    let Some(chosen_seed) = seed.clone().filter(|s| !s.trim().is_empty()) else {
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec!["random order requires a seed".into()],
+                        });
+                        return;
+                    };
                     self.draft
                         .query
                         .orders
@@ -1505,7 +1619,17 @@ impl Feature for ViewEditorSession {
                     };
                     let scope = order.scope.clone();
                     if let OrderKind::Random { seed } = &mut order.kind {
-                        *seed = new_seed.clone().unwrap_or_else(generate_random_seed);
+                        let Some(replacement) = new_seed
+                            .as_ref()
+                            .filter(|s| !s.trim().is_empty() && *s != seed)
+                        else {
+                            cx.fact(ViewEditorFact::ValidationBlocked {
+                                errors: vec!["re-randomization requires a new seed".into()],
+                            });
+                            return;
+                        };
+                        seed.clone_from(replacement);
+                        cx.fact(ViewEditorFact::ReRandomized);
                         self.last_rerandomized_scope = Some(scope);
                         self.recompute_validation();
                         if self.validation_errors.is_empty() {
@@ -1681,6 +1805,13 @@ impl Feature for ViewEditorSession {
                         existing.awaiting_reconcile = false;
                         existing.reason = None;
                         existing.command_id.clone()
+                    } else if self.pending_save_as_command.is_some() {
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec![
+                                "reconcile the pending SaveAs before changing the draft".into(),
+                            ],
+                        });
+                        return;
                     } else if let Some(cmd) = explicit_cmd {
                         self.pending_save_as_command = Some(PendingSaveAsCommand {
                             command_id: cmd.clone(),
@@ -1692,17 +1823,12 @@ impl Feature for ViewEditorSession {
                         });
                         cmd
                     } else {
-                        let cmd = format!("trove:view:save-as:{}", uuid::Uuid::now_v7());
-                        self.pending_save_as_command = Some(PendingSaveAsCommand {
-                            command_id: cmd.clone(),
-                            source_item_id: self.original_item_id.clone(),
-                            new_name: new_name.clone(),
-                            spec: copy_spec.clone(),
-                            awaiting_reconcile: false,
-                            reason: None,
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec!["missing SaveAs command identity".into()],
                         });
-                        cmd
+                        return;
                     };
+                    self.saved_as_receipt = None;
                     self.phase = ViewEditorPhase::Saving;
                     cx.run_latest(
                         &mut self.save_slot,
@@ -1906,10 +2032,17 @@ impl Feature for ViewEditorSession {
                     if self.save_slot != Some(*id) {
                         return;
                     }
+                    let Some(command) = self.pending_save_as_command.take() else {
+                        return;
+                    };
                     self.save_slot = None;
-                    self.pending_save_as_command = None;
                     self.phase = ViewEditorPhase::Saved;
+                    self.saved_as_receipt = Some(SaveAsReceipt {
+                        command_id: command.command_id.clone(),
+                        record: record.clone(),
+                    });
                     cx.fact(ViewEditorFact::SavedAsNewView {
+                        command_id: command.command_id,
                         item_id: record.item_id.clone(),
                         record: record.clone(),
                         open_unpinned_tab: true,

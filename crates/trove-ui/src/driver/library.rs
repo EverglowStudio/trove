@@ -63,7 +63,8 @@ use trove_core::library::{
         MountDiffPreview, MountPresetKind, OrderKind, ResolvedSimilarClusterMembers,
         ResolvedWorkMembers, SimilarMemberRow, VIEW_TYPE, ViewAnchor, ViewEntry, ViewLookupRequest,
         ViewPage, ViewPageRequest, ViewQueryPage, ViewQueryRequest, ViewRecord, ViewRowPayload,
-        ViewSectionHeader, ViewSource, ViewSpec, ViewTarget, order_work_artifacts,
+        ViewSectionHeader, ViewSource, ViewSpec, ViewTarget, generate_random_seed,
+        order_work_artifacts,
         presets::{AppBuiltinMountRefs, app_builtin_views_with_refs},
         select_primary_work_member,
     },
@@ -4044,17 +4045,35 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-type SharedEngine<F> = Arc<Engine<F>>;
-#[cfg(target_arch = "wasm32")]
-type SharedEngine<F> = std::rc::Rc<Engine<F>>;
+/// Resolve entropy at the SDK boundary. The applied input is safe to replay.
+pub fn prepare_view_intent(intent: ViewIntent) -> ViewIntent {
+    intent.prepare_random_seed(generate_random_seed)
+}
+
+pub fn prepare_editor_intent(
+    intent: ViewEditorIntent,
+    pending: Option<&PendingSaveAsCommand>,
+) -> ViewEditorIntent {
+    intent
+        .prepare_random_seed(generate_random_seed)
+        .prepare_save_as(pending, || uuid::Uuid::now_v7().to_string())
+}
 
 /// Live `Engine`-backed `ViewSession` driver bound to an `Arc<Library>` with live change watch.
 pub struct LiveViewSession {
-    engine: SharedEngine<ViewSession>,
+    engine: Engine<ViewSession>,
     library: Arc<Library>,
     watch_cancel: CancellationToken,
     watch_task: Option<TaskHandle<()>>,
+}
+
+impl Drop for LiveViewSession {
+    fn drop(&mut self) {
+        self.watch_cancel.cancel();
+        if let Some(handle) = self.watch_task.take() {
+            handle.cancel();
+        }
+    }
 }
 
 impl LiveViewSession {
@@ -4071,10 +4090,10 @@ impl LiveViewSession {
     /// Start a `LiveViewSession` from a pre-configured `ViewSession` (e.g. with batch context or scope).
     pub fn start_session(initial: ViewSession, library: Arc<Library>) -> Result<Self, ActorError> {
         let driver_lib = library.clone();
-        let engine = SharedEngine::new(Engine::start(initial, move |work| {
+        let engine = Engine::start(initial, move |work| {
             let lib = driver_lib.clone();
             async move { execute_view_work(&lib, work).await }
-        })?);
+        })?;
         Ok(Self {
             engine,
             library,
@@ -4130,15 +4149,13 @@ impl LiveViewSession {
 
     /// Enforce or lift a read-only ceiling on this live view session.
     pub async fn set_read_only_ceiling(&self, read_only: bool) -> Result<(), ActorError> {
-        self.engine
-            .dispatch(ViewIntent::SetReadOnlyCeiling { read_only })
+        self.dispatch(ViewIntent::SetReadOnlyCeiling { read_only })
             .await
     }
 
     /// Update whether this live view session holds view-definition write authorization.
     pub async fn set_write_authorization(&self, can_write_views: bool) -> Result<(), ActorError> {
-        self.engine
-            .dispatch(ViewIntent::SetWriteAuthorization { can_write_views })
+        self.dispatch(ViewIntent::SetWriteAuthorization { can_write_views })
             .await
     }
 
@@ -4149,7 +4166,7 @@ impl LiveViewSession {
         }
         let mut stream = self.library.watch();
         let cancel = self.watch_cancel.clone();
-        let engine = self.engine.clone();
+        let engine = self.engine.inbox();
         let handle = rust_runtime::spawn(async move {
             loop {
                 tokio::select! {
@@ -4178,7 +4195,10 @@ impl LiveViewSession {
     }
 
     pub async fn dispatch(&self, intent: ViewIntent) -> Result<(), ActorError> {
-        self.engine.dispatch(intent).await
+        self.engine
+            .dispatch(prepare_view_intent(intent))
+            .await
+            .map(drop)
     }
 
     pub fn snapshot(&self) -> Option<Published<ViewSnapshot>> {
@@ -4732,7 +4752,7 @@ impl LiveInspectorSession {
     }
 
     pub async fn dispatch(&self, intent: InspectorIntent) -> Result<(), ActorError> {
-        self.engine.dispatch(intent).await
+        self.engine.dispatch(intent).await.map(drop)
     }
 
     pub fn snapshot(&self) -> Option<Published<InspectorSnapshot>> {
@@ -4966,12 +4986,61 @@ impl LiveActionCenter {
         let persisted = store.load_unresolved()?;
         let initial = ActionCenter::from_persisted(persisted);
         let driver_store = store.clone();
-        let engine = Engine::start(initial, move |work| {
-            let lib = library.clone();
-            let st = driver_store.clone();
-            async move { execute_action_work_with_store(&lib, &*st, work).await }
-        })
-        .map_err(|err| UiError::new(UiErrorCode::Internal, err.to_string()))?;
+        // The observer only captures business data. Writes are serialized on
+        // the driver side, where a failed checkpoint can prevent transmission.
+        let pending = Arc::new(Mutex::new(initial.unresolved_commands()));
+        let updates = pending.clone();
+        let writer = Arc::new(Mutex::new(()));
+        let engine = Engine::builder(initial)
+            .observe(move |publication| {
+                if publication.batch.changed {
+                    *updates.lock().unwrap() = publication.batch.view.unresolved_commands();
+                }
+                Ok(())
+            })
+            .start(move |_, work, _| {
+                let lib = library.clone();
+                let st = driver_store.clone();
+                let pending = pending.clone();
+                let writer = writer.clone();
+                async move {
+                    {
+                        let _guard = writer.lock().unwrap();
+                        match &work {
+                            ActionWork::ExecuteCommand { command_id, .. }
+                            | ActionWork::ExecuteWorkRating { command_id, .. } => {
+                                let snapshot = pending.lock().unwrap().clone();
+                                if !snapshot
+                                    .iter()
+                                    .any(|record| record.command_id == *command_id)
+                                {
+                                    return Ok(ActionReply::Failed {
+                                        command_id: command_id.clone(),
+                                        error: UiError::failed_precondition(
+                                            "command is no longer pending",
+                                        ),
+                                    });
+                                }
+                                if let Err(error) = st.save_unresolved(&snapshot) {
+                                    return Ok(ActionReply::Failed {
+                                        command_id: command_id.clone(),
+                                        error,
+                                    });
+                                }
+                            }
+                            ActionWork::PersistUnresolved { commands } => {
+                                return Ok(match st.save_unresolved(commands) {
+                                    Ok(()) => ActionReply::UnresolvedPersisted,
+                                    Err(error) => ActionReply::PersistFailed { error },
+                                });
+                            }
+                            ActionWork::ReconcileCommand { .. } => {}
+                        }
+                    }
+                    Ok(execute_action_work_with_store(&lib, &*st, work).await)
+                }
+            })
+            .map_err(|err| UiError::new(UiErrorCode::Internal, err.to_string()))?;
         Ok(Self { engine, store })
     }
 
@@ -4980,7 +5049,7 @@ impl LiveActionCenter {
     }
 
     pub async fn dispatch(&self, intent: ActionIntent) -> Result<(), ActorError> {
-        self.engine.dispatch(intent).await
+        self.engine.dispatch(intent).await.map(drop)
     }
 
     /// Build and dispatch a row-level `ViewSpec.actions` (`available_actions`) command through
@@ -5332,7 +5401,7 @@ pub async fn execute_view_editor_work(library: &Library, work: ViewEditorWork) -
 
 /// Live `Engine`-backed `ViewEditorSession` bound to `Arc<Library>`.
 pub struct LiveViewEditorSession {
-    engine: SharedEngine<ViewEditorSession>,
+    engine: Engine<ViewEditorSession>,
     ledger: Option<(PendingSaveAsLedger, PendingSaveAsKey)>,
 }
 
@@ -5358,7 +5427,7 @@ impl LiveViewEditorSession {
             false
         };
         let work_ledger = ledger.clone();
-        let engine = SharedEngine::new(Engine::start(initial, move |work| {
+        let engine = Engine::start(initial, move |work| {
             let lib = library.clone();
             let ledger_ctx = work_ledger.clone();
             async move {
@@ -5405,9 +5474,9 @@ impl LiveViewEditorSession {
                 }
                 reply
             }
-        })?);
+        })?;
         if should_auto_reconcile {
-            let eng = engine.clone();
+            let eng = engine.inbox();
             let _ = rust_runtime::spawn(async move {
                 let _ = eng.dispatch(ViewEditorIntent::ReconcilePendingSaveAs).await;
             });
@@ -5492,7 +5561,15 @@ impl LiveViewEditorSession {
     }
 
     pub async fn dispatch(&self, intent: ViewEditorIntent) -> Result<(), ActorError> {
-        self.engine.dispatch(intent).await
+        let pending = if matches!(intent, ViewEditorIntent::SaveAs { .. }) {
+            self.export_pending_save_as()
+        } else {
+            None
+        };
+        self.engine
+            .dispatch(prepare_editor_intent(intent, pending.as_ref()))
+            .await
+            .map(drop)
     }
 
     pub fn snapshot(&self) -> Option<Published<ViewEditorSnapshot>> {
@@ -5892,6 +5969,12 @@ impl LiveConnectionSession {
     }
 
     pub async fn dispatch(&self, intent: ConnectionIntent) -> Result<(), ActorError> {
+        if matches!(
+            intent,
+            ConnectionIntent::SwitchWorkspace { .. } | ConnectionIntent::RevokeAuthorization { .. }
+        ) {
+            self.tracked_versions.lock().unwrap().clear();
+        }
         if let ConnectionIntent::RecordLocalWrite {
             ref commit_id,
             ref local_version,
@@ -5903,7 +5986,7 @@ impl LiveConnectionSession {
         {
             guard.insert(commit_id.clone(), local_version.clone());
         }
-        self.engine.dispatch(intent).await
+        self.engine.dispatch(intent).await.map(drop)
     }
 
     /// Record a committed `ActionCenter` rating receipt onto this `ConnectionSession`.
@@ -6011,39 +6094,42 @@ impl LiveConnectionSession {
         before: &ConnectionSnapshot,
         intent: ConnectionIntent,
     ) -> Result<Vec<String>, UiError> {
-        let candidate_ids = match &intent {
-            ConnectionIntent::ConfirmRemoteWatermark { commit_ids, .. } => commit_ids.clone(),
-            _ => Vec::new(),
-        };
-        let already_confirmed: BTreeSet<&str> = before
-            .sync_commits
-            .iter()
-            .filter_map(|(id, rec)| {
-                matches!(
-                    rec.state,
-                    crate::connection::SyncCommitState::RemoteConfirmed { .. }
-                )
-                .then_some(id.as_str())
-            })
-            .collect();
-        self.dispatch(intent)
-            .await
-            .map_err(|err| UiError::new(UiErrorCode::Internal, err.to_string()))?;
-        let Some(after) = self.snapshot() else {
+        // An asynchronous sample may outlive its route or the tracked local version.
+        let Some(current) = self.snapshot() else {
             return Ok(Vec::new());
         };
-        Ok(candidate_ids
-            .into_iter()
-            .filter(|id| {
-                !already_confirmed.contains(id.as_str())
-                    && after.view.sync_commits.get(id).is_some_and(|rec| {
-                        matches!(
-                            rec.state,
-                            crate::connection::SyncCommitState::RemoteConfirmed { .. }
-                        )
-                    })
+        if current.view.route_generation != before.route_generation {
+            return Ok(Vec::new());
+        }
+        let ConnectionIntent::ConfirmRemoteWatermark {
+            mut commit_ids,
+            watermark,
+        } = intent
+        else {
+            return Ok(Vec::new());
+        };
+        commit_ids.retain(|id| current.view.sync_commits.get(id) == before.sync_commits.get(id));
+        if commit_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let decision = self
+            .engine
+            .dispatch(ConnectionIntent::ConfirmRemoteWatermark {
+                commit_ids,
+                watermark,
             })
-            .collect())
+            .await
+            .map_err(|err| UiError::new(UiErrorCode::Internal, err.to_string()))?;
+        Ok(decision
+            .facts
+            .into_iter()
+            .find_map(|fact| match fact {
+                crate::ConnectionFact::RemoteWatermarkConfirmed { commit_ids, .. } => {
+                    Some(commit_ids)
+                }
+                _ => None,
+            })
+            .unwrap_or_default())
     }
 
     pub fn snapshot(&self) -> Option<Published<ConnectionSnapshot>> {

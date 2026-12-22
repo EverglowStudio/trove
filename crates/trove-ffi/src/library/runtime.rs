@@ -17,7 +17,7 @@ use super::{
 use futures::{StreamExt, future::join_all};
 use rust_runtime::BoxFuture;
 use rust_runtime::BoxStream;
-use rust_state::{Admission, Effect, Input, Store, TaskId};
+use rust_state::{Admission, Effect, Hub, Input, TaskId};
 use std::future::{Future, pending};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -229,7 +229,7 @@ pub(super) struct Shared {
     pub(super) stop: CancellationToken,
 }
 pub(super) struct State {
-    directory: Store<Directory>,
+    directory: Hub<Directory>,
     pub(super) media: Vec<MediaSlot>,
     pub(super) reserved: usize,
     selection: Option<Arc<Selection>>,
@@ -342,6 +342,13 @@ enum Command {
 }
 
 impl Runtime {
+    #[cfg(unix)]
+    pub(super) fn matches_management_socket(&self, socket: &str) -> bool {
+        matches!(self.backing.as_ref(), Backing::Daemon(daemon)
+            if daemon.location == super::LibraryLocation::Local
+                && daemon.management_sock.as_deref() == Some(socket))
+    }
+
     #[cfg(unix)]
     pub(super) fn job_access(&self, token: Option<&str>) -> Result<super::job_progress::Access> {
         use super::{LibraryLocation, job_progress::Access};
@@ -897,7 +904,7 @@ impl Shared {
     fn new(_space: ItemSpaceKey) -> Self {
         let metrics = super::metrics::Sink::default();
         let state = State {
-            directory: Store::new(Directory::default()),
+            directory: Hub::new(Directory::default()),
             media: Vec::new(),
             reserved: 0,
             selection: None,
@@ -923,22 +930,22 @@ impl Shared {
     pub(super) fn dispatch(
         &self,
         state: &mut State,
-        input: Input<Intent, Result<Loaded>>,
+        input: Input<Intent, directory::Read>,
     ) -> Result<Option<(TaskId, Query)>> {
         let generation = state.directory().generation;
-        let transition = state.directory.dispatch(input);
+        let transition = super::metrics::apply(&mut state.directory, input, &self.metrics);
         if transition.step.admission != Admission::Applied {
             state.ensure_open()?;
             return Err(LibraryError::Cancelled);
         }
-        self.metrics.record_all(transition.metrics);
         let mut query = None;
         for effect in transition.step.effects {
             match effect {
                 Effect::Run { id, work } => query = Some((id, work)),
                 // Already-issued Client reads finish on their original owner. Queued
-                // reads check the same Store task set before touching storage.
+                // reads check the same Hub task set before touching storage.
                 Effect::Cancel { .. } => {}
+                Effect::Notify { .. } => unreachable!("directory reads require a reply"),
             }
         }
         let mut error = None;
@@ -1163,8 +1170,8 @@ impl State {
         self.directory.state()
     }
     fn view(&self) -> LibraryView {
-        self.directory()
-            .page
+        self.directory
+            .view()
             .clone()
             .with_thumbnails(self.thumbnails.view(self.directory()))
     }

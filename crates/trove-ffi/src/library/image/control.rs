@@ -353,15 +353,19 @@ async fn execute(
 ) {
     let Demand {
         task,
-        kind,
+        source,
         mut reply,
     } = demand;
+    let kind = source.kind;
     if reply.is_closed() {
         let _ = selection.dispatch(
             &mut selection.lock(),
             Input::Receive {
                 id: task,
-                reply: Err(LibraryError::Cancelled),
+                reply: Decoded {
+                    source,
+                    result: Err(LibraryError::Cancelled),
+                },
             },
         );
         return;
@@ -379,21 +383,45 @@ async fn execute(
                 if reply.as_ref().is_none_or(|reply| reply.is_closed()) {
                     cancel.cancel();
                 }
-                let admission = {
-                    let state = selection.lock();
-                    state.preview().current_demand(kind).and_then(|()| {
-                        if cancel.is_cancelled() {
-                            Err(LibraryError::Cancelled)
-                        } else if state.preview().view.source_validation_pending
-                            || state.preview().validation_generation != prepared.generation
-                        {
-                            Err(LibraryError::NotReady)
-                        } else {
-                            Ok(())
-                        }
-                    })
+                // Commit and hand off under the same lock as invalidation and close.
+                let delivery = {
+                    let mut state = selection.lock();
+                    if cancel.is_cancelled() {
+                        Err(LibraryError::Cancelled)
+                    } else if state.preview().view.source_validation_pending
+                        || state.preview().validation_generation != prepared.generation
+                    {
+                        Err(LibraryError::NotReady)
+                    } else {
+                        selection
+                            .dispatch(
+                                &mut state,
+                                Input::Receive {
+                                    id: task,
+                                    reply: Decoded {
+                                        source,
+                                        result: Ok((prepared.generation, prepared.metadata)),
+                                    },
+                                },
+                            )
+                            .map(|_| {
+                                reply.take().is_some_and(|sender| {
+                                    sender
+                                        .send(Ok(Arc::new(TroveLibraryImageOutput {
+                                            inner: prepared.output.clone(),
+                                        })))
+                                        .is_ok()
+                                })
+                            })
+                    }
                 };
-                match admission {
+                match delivery {
+                    Ok(delivered) => {
+                        if !delivered {
+                            drain_candidate(&selection, &prepared.output).await;
+                        }
+                        return;
+                    }
                     Err(LibraryError::NotReady) => {
                         match verified_generation(
                             &selection,
@@ -419,44 +447,6 @@ async fn execute(
                         drain_candidate(&selection, &prepared.output).await;
                         break Err(Failure::new(error));
                     }
-                    Ok(()) => {}
-                }
-                // Re-lock and atomically guard the send against watch/set_view/close.
-                let delivered = {
-                    let mut state = selection.lock();
-                    if state.preview().current_demand(kind).is_err()
-                        || cancel.is_cancelled()
-                        || state.preview().view.source_validation_pending
-                        || state.preview().validation_generation != prepared.generation
-                    {
-                        None
-                    } else {
-                        let result = selection.dispatch(
-                            &mut state,
-                            Input::Receive {
-                                id: task,
-                                reply: Ok(prepared.metadata),
-                            },
-                        );
-                        if result.is_err() {
-                            cancel.cancel();
-                            continue;
-                        }
-                        reply.take().map(|reply| {
-                            reply.send(Ok(Arc::new(TroveLibraryImageOutput {
-                                inner: prepared.output.clone(),
-                            })))
-                        })
-                    }
-                };
-                match delivered {
-                    None => continue,
-                    Some(sent) => {
-                        if sent.is_err() {
-                            drain_candidate(&selection, &prepared.output).await;
-                        }
-                        return;
-                    }
                 }
             }
         }
@@ -469,7 +459,7 @@ async fn execute(
             parent.control_uncertain();
         }
         let primary = failure.primary;
-        remember(&selection, task, failure);
+        remember(&selection, (task, source), failure);
         if let Some(reply) = reply {
             let _ = reply.send(Err(primary));
         }
@@ -482,7 +472,7 @@ async fn drain_candidate(selection: &Selection, output: &Output) {
     selection.prune();
 }
 
-pub(super) fn remember(selection: &Selection, task: TaskId, failure: Failure) {
+pub(super) fn remember(selection: &Selection, (task, source): (TaskId, Decode), failure: Failure) {
     let mut state = selection.lock();
     let identity = failure
         .operation
@@ -516,7 +506,10 @@ pub(super) fn remember(selection: &Selection, task: TaskId, failure: Failure) {
             &mut state,
             Input::Receive {
                 id: task,
-                reply: Err(failure.primary),
+                reply: Decoded {
+                    source,
+                    result: Err(failure.primary),
+                },
             },
         );
     }

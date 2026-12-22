@@ -32,7 +32,8 @@ import type {
   UiErrorCode,
   WaitingReason,
 } from "@trove/panels";
-import type { WorkerSessionHandle, WorkerSnapshotEnvelope } from "./runtime.ts";
+import type { WorkerSnapshotEnvelope } from "./runtime.ts";
+import type { RowSessionHandle } from "./row-frames.ts";
 
 const MANAGEMENT_SERVICE_PREFIX = "/trove.management.v1.ManagementService";
 const MANAGEMENT_HEADER_NAME = "x-trove-management";
@@ -247,10 +248,12 @@ export type ActivityWorkDirective =
     }
   | {
       readonly kind: "start_watch_job_progress";
+      readonly watch_generation: number;
       readonly key: JobObservationKey;
     }
   | {
       readonly kind: "stop_watch_job_progress";
+      readonly watch_generation: number;
       readonly key: JobObservationKey;
     }
   | {
@@ -293,7 +296,23 @@ export type ActivityWorkDirective =
       readonly file_ids: readonly string[];
     };
 
+export interface ActivityTask {
+  readonly sessionId: string;
+  readonly generation: bigint;
+  readonly taskId: bigint;
+}
+
+type WorkDisposition = "Outstanding" | "Accepted" | "Duplicate" | "Conflict" |
+  "WrongSource" | "Retired" | "Busy" | "InvalidReply";
+
+interface ActivityWorkState {
+  readonly snapshot: WorkerSnapshotEnvelope;
+  readonly unacknowledged: readonly ActivityTask[];
+}
+
 export interface PendingActivityWorkDirective {
+  readonly session_id: string;
+  readonly generation: number | string;
   readonly task_id: number | string;
   readonly work: ActivityWorkDirective;
 }
@@ -342,12 +361,16 @@ export type RustActivityReply =
 /**
  * Generated UniFFI `TroveUiActivity` session handle (available on BOTH native and WASM).
  */
-export interface WorkerActivitySessionHandle extends WorkerSessionHandle {
+export interface WorkerActivitySessionHandle extends RowSessionHandle {
   readonly pendingWorkJson: () => string;
   readonly completeWorkJson: (
-    taskId: bigint,
+    task: ActivityTask,
     replyJson: string,
-  ) => Promise<WorkerSnapshotEnvelope>;
+  ) => Promise<{ readonly disposition: WorkDisposition; readonly state: ActivityWorkState }>;
+  readonly workDisposition: (task: ActivityTask) => WorkDisposition;
+  readonly acknowledgeWork: (task: ActivityTask) => boolean;
+  readonly reconcileWork: () => Promise<ActivityWorkState>;
+  readonly beginClose: () => Promise<WorkerSnapshotEnvelope>;
   readonly setManagementCapabilities?: (
     canControlJobs: boolean,
   ) => Promise<WorkerSnapshotEnvelope>;
@@ -368,8 +391,8 @@ export interface WebManagementActivityExecutorOptions {
 }
 
 export interface ActivityExecutorAttachHooks {
-  readonly onSnapshotEnvelope: (envelope: WorkerSnapshotEnvelope) => void;
   readonly onAuthRevoked: (error: UiError) => void;
+  readonly onDeliveryError?: (error: UiError) => void;
 }
 
 export interface AuthoritativeJobCapabilities {
@@ -1386,7 +1409,7 @@ export interface RawRustActivitySnapshotEnvelopeJson extends ActivitySnapshot {
  * - `pendingWork`: unacknowledged host-transport `ActivityWork` directives embedded by Rust.
  */
 export function parseAndProjectRustActivitySnapshot(
-  rawJson: string,
+  rawJson: string | RawRustActivitySnapshotEnvelopeJson,
   options: {
     readonly canControlJobs: boolean;
     readonly getAuthoritativeJobCapabilities?: (
@@ -1397,7 +1420,7 @@ export function parseAndProjectRustActivitySnapshot(
   readonly snapshot: ActivitySnapshot;
   readonly pendingWork: readonly PendingActivityWorkDirective[];
 } {
-  const parsed = JSON.parse(rawJson) as RawRustActivitySnapshotEnvelopeJson;
+  const parsed = typeof rawJson === "string" ? JSON.parse(rawJson) as RawRustActivitySnapshotEnvelopeJson : rawJson;
   const pendingWork = Array.isArray(parsed.pending_work) ? parsed.pending_work : [];
   const effectiveControl =
     options.canControlJobs && (parsed.can_control_jobs ?? true);
@@ -1525,6 +1548,7 @@ export function parseAndProjectRustActivitySnapshot(
 // ---------------------------------------------------------------------------
 
 interface ActiveStreamRecord {
+  readonly generation: number;
   readonly key: JobObservationKey;
   readonly controller: AbortController;
   reader: ReadableStreamDefaultReader<Uint8Array> | null;
@@ -1542,13 +1566,19 @@ function observationKeyId(key: JobObservationKey): string {
   return `${key.node_id}\0${key.workspace_id}\0${key.namespace}\0${key.run_command_id}`;
 }
 
-function taskIdKey(taskId: number | string | bigint): string {
-  return typeof taskId === "bigint" ? taskId.toString(10) : String(taskId);
+function hostIdentity(work: PendingActivityWorkDirective): ActivityTask {
+  return { sessionId: work.session_id, generation: toBigIntTaskId(work.generation), taskId: toBigIntTaskId(work.task_id) };
+}
+
+function taskIdKey(task: ActivityTask): string {
+  return [task.sessionId, task.generation, task.taskId].join("/");
 }
 
 function toBigIntTaskId(taskId: number | string | bigint): bigint {
   if (typeof taskId === "bigint") return taskId;
-  if (typeof taskId === "number") return BigInt(Math.trunc(taskId));
+  if (typeof taskId === "number" && !Number.isSafeInteger(taskId)) {
+    throw new Error("Invalid activity task identity");
+  }
   return BigInt(taskId);
 }
 
@@ -1580,6 +1610,9 @@ export function createWebManagementActivityExecutor(
   const inFlightControllers = new Set<AbortController>();
   const pendingTaskControllers = new Map<string, AbortController>();
   const startedTaskIds = new Set<string>();
+  // Retain a completed transport result only until the two-sided handoff succeeds.
+  const replies = new Map<string, { task: ActivityTask; json: string }>();
+  const receipts = new Map<string, ActivityTask>();
   const activeStreams = new Map<string, ActiveStreamRecord>();
 
   // Thin transport-ordering & listing-reconciliation metadata (NOT business state):
@@ -1764,20 +1797,48 @@ export function createWebManagementActivityExecutor(
     return null;
   }
 
+  function acknowledge(session: WorkerActivitySessionHandle, task: ActivityTask): void {
+    const id = taskIdKey(task);
+    receipts.set(id, task);
+    if (session.acknowledgeWork(task) || session.workDisposition(task) === "Retired") {
+      receipts.delete(id);
+      replies.delete(id);
+    }
+  }
+
+  async function submitResult(session: WorkerActivitySessionHandle, task: ActivityTask, json: string): Promise<void> {
+    const id = taskIdKey(task);
+    replies.set(id, { task, json });
+    try {
+      const result = await session.completeWorkJson(task, json);
+      if (result.disposition === "Accepted" || result.disposition === "Duplicate") {
+        acknowledge(session, task);
+      } else if (result.disposition === "Retired") {
+        replies.delete(id);
+      } else {
+        throw new Error("Mismatched activity result: " + result.disposition);
+      }
+    } catch {
+      // A lost response cannot justify a second Pause/Resume/Cancel RPC.
+      try {
+        await session.reconcileWork();
+        const status = session.workDisposition(task);
+        if (status === "Accepted") acknowledge(session, task);
+        if (status === "Retired") replies.delete(id);
+      } catch {
+        // Keep the original result for the next reconciliation on this session.
+      }
+      if (replies.has(id)) attachedHooks?.onDeliveryError?.(makeRustUiError("outcome_unknown", "Activity receipt remains unresolved"));
+    }
+  }
+
   async function deliverCompleteWork(
     session: WorkerActivitySessionHandle,
-    taskId: bigint,
+    task: ActivityTask,
     reply: RustActivityReply,
   ): Promise<void> {
     if (closed || attachedSession !== session) return;
-    try {
-      const env = await session.completeWorkJson(taskId, JSON.stringify(reply));
-      if (!closed && attachedSession === session) {
-        attachedHooks?.onSnapshotEnvelope(env);
-      }
-    } catch {
-      // Session may have been closed or superseded concurrently.
-    }
+    await submitResult(session, task, JSON.stringify(reply));
   }
 
   async function deliverIntent(
@@ -1786,18 +1847,15 @@ export function createWebManagementActivityExecutor(
   ): Promise<void> {
     if (closed || attachedSession !== session) return;
     try {
-      const env = await session.dispatchJson(JSON.stringify(intent));
-      if (!closed && attachedSession === session) {
-        attachedHooks?.onSnapshotEnvelope(env);
-      }
+      await session.dispatchJson(JSON.stringify(intent));
     } catch {
       // Session may have been closed or superseded concurrently.
     }
   }
 
-  async function stopStreamAndAwait(keyId: string): Promise<void> {
+  async function stopStreamAndAwait(keyId: string, generation?: number): Promise<void> {
     const record = activeStreams.get(keyId);
-    if (!record) return;
+    if (!record || (generation !== undefined && record.generation !== generation)) return;
     record.controller.abort();
     if (record.reader) {
       try {
@@ -1815,18 +1873,13 @@ export function createWebManagementActivityExecutor(
   function startWatchStream(
     session: WorkerActivitySessionHandle,
     key: JobObservationKey,
+    generation: number,
   ): void {
     if (closed || attachedSession !== session) return;
     const keyId = observationKeyId(key);
     const existing = activeStreams.get(keyId);
-    if (existing) {
-      // Abort & replace any lingering stream for the same key.
-      existing.controller.abort();
-      if (existing.reader) {
-        void existing.reader.cancel().catch(() => {});
-      }
-      activeStreams.delete(keyId);
-    }
+    if (existing && existing.generation >= generation) return;
+    if (existing) void trackTask(stopStreamAndAwait(keyId, existing.generation));
 
     const controller = trackController();
     let record!: ActiveStreamRecord;
@@ -1896,6 +1949,7 @@ export function createWebManagementActivityExecutor(
 
           await deliverIntent(session, {
             kind: "receive_progress_frame",
+            watch_generation: generation,
             key,
             progress: mapped.progress,
             active_targets: mapped.activeTargets,
@@ -2052,12 +2106,14 @@ export function createWebManagementActivityExecutor(
       ) {
         await deliverIntent(session, {
           kind: "stream_completed",
+          watch_generation: generation,
           key,
           status: lastObsStatus,
         });
       } else {
         await deliverIntent(session, {
           kind: "stream_disconnected",
+          watch_generation: generation,
           key,
         });
       }
@@ -2065,6 +2121,7 @@ export function createWebManagementActivityExecutor(
 
     record = {
       key,
+      generation,
       controller,
       reader: null,
       done: trackTask(pumpPromise),
@@ -2077,7 +2134,8 @@ export function createWebManagementActivityExecutor(
     directive: PendingActivityWorkDirective,
   ): void {
     if (closed || attachedSession !== session) return;
-    const tKey = taskIdKey(directive.task_id);
+    const taskId = hostIdentity(directive);
+    const tKey = taskIdKey(taskId);
     if (startedTaskIds.has(tKey)) return;
 
     const work = directive.work;
@@ -2087,8 +2145,13 @@ export function createWebManagementActivityExecutor(
       return;
     }
 
+    if (session.workDisposition(taskId) !== "Outstanding") return;
     startedTaskIds.add(tKey);
-    const taskId = toBigIntTaskId(directive.task_id);
+    const existing = replies.get(tKey);
+    if (existing) {
+      void trackTask(submitResult(session, existing.task, existing.json).finally(() => startedTaskIds.delete(tKey)));
+      return;
+    }
     const controller = trackController();
     pendingTaskControllers.set(tKey, controller);
 
@@ -2153,34 +2216,26 @@ export function createWebManagementActivityExecutor(
             if (closed || controller.signal.aborted) return;
 
             const mapped = mapWireJobToRustRow(resp, work.key.node_id || nodeId, work.key.workspace_id);
-            if (!mapped) {
+            if (!mapped || mapped.row.run_command_id !== work.key.run_command_id) {
               await deliverCompleteWork(session, taskId, {
                 kind: "failed",
                 error: makeRustUiError("internal", "GetJob returned an invalid Job payload"),
               });
               return;
             }
-            // Fix #6: Reject stale pre-control / older-attempt GetJob responses without
-            // clobbering newer lifecycle state (settle pending task cleanly with WatchAcknowledged).
+            // Preserve the read's reply category even when a newer control won the race.
             const fresher = isStaleDurableRow(mapped.row, startedControlEpoch);
-            if (fresher) {
-              await deliverCompleteWork(session, taskId, {
-                kind: "watch_acknowledged",
-                key: work.key,
-              });
-              return;
-            }
-            recordJobMetadata(mapped.row, mapped.capabilities, false);
+            if (!fresher) recordJobMetadata(mapped.row, mapped.capabilities, false);
             await deliverCompleteWork(session, taskId, {
               kind: "durable_job_loaded",
               key: work.key,
-              job: mapped.row,
+              job: fresher?.row ?? mapped.row,
             });
             return;
           }
 
           case "start_watch_job_progress": {
-            startWatchStream(session, work.key);
+            startWatchStream(session, work.key, work.watch_generation);
             await deliverCompleteWork(session, taskId, {
               kind: "watch_acknowledged",
               key: work.key,
@@ -2190,7 +2245,7 @@ export function createWebManagementActivityExecutor(
 
           case "stop_watch_job_progress": {
             // Fix #8: Await full stream/reader drain BEFORE acknowledging StopWatchJobProgress!
-            await stopStreamAndAwait(observationKeyId(work.key));
+            await stopStreamAndAwait(observationKeyId(work.key), work.watch_generation);
             await deliverCompleteWork(session, taskId, {
               kind: "watch_acknowledged",
               key: work.key,
@@ -2265,7 +2320,7 @@ export function createWebManagementActivityExecutor(
             if (closed || controller.signal.aborted) return;
 
             const mapped = mapWireJobToRustRow(resp, nodeId, work.workspace_id);
-            if (!mapped) {
+            if (!mapped || mapped.row.run_command_id !== work.run_command_id) {
               await deliverCompleteWork(session, taskId, {
                 kind: "failed",
                 error: makeRustUiError("internal", `${rpcMethod} returned an invalid Job payload`),
@@ -2373,22 +2428,26 @@ export function createWebManagementActivityExecutor(
       jobsById.set(job.run_command_id, job);
     }
 
+    // Paused and terminal jobs may have no active watch. Their metadata
+    // belongs to the current listing just like that of running jobs.
+    for (const id of lastSeenStateByJob.keys()) {
+      if (jobsById.has(id)) continue;
+      lastSeenStateByJob.delete(id);
+      lastReacquiredListGenByJob.delete(id);
+      durableFreshnessByJob.delete(id);
+      authoritativeCapabilitiesByJob.delete(id);
+    }
+
     // Fix #7: Release automatic watches for jobs that LEFT the listing OR transitioned to paused/terminal!
     for (const [runCommandId, key] of Array.from(panelWatchedKeys.entries())) {
       const currentJob = jobsById.get(runCommandId);
-      const leftListing = currentJob === undefined;
       const shouldRelease =
-        leftListing ||
+        !currentJob || currentJob.namespace !== key.namespace ||
+        currentJob.node_id !== key.node_id || currentJob.workspace_id !== key.workspace_id ||
         isTerminalState(currentJob.progress.state) ||
         currentJob.progress.state === "paused";
       if (shouldRelease) {
         panelWatchedKeys.delete(runCommandId);
-        if (leftListing) {
-          lastSeenStateByJob.delete(runCommandId);
-          lastReacquiredListGenByJob.delete(runCommandId);
-          durableFreshnessByJob.delete(runCommandId);
-          authoritativeCapabilitiesByJob.delete(runCommandId);
-        }
         void trackTask(
           deliverIntent(session, {
             kind: "release_observation",
@@ -2535,7 +2594,7 @@ export function createWebManagementActivityExecutor(
     if (closed || !session) return;
 
     // 1. Cancel any in-flight transport request whose `task_id` was cancelled by Rust!
-    const currentTaskIds = new Set(pendingWork.map((d) => taskIdKey(d.task_id)));
+    const currentTaskIds = new Set(pendingWork.map((d) => taskIdKey(hostIdentity(d))));
     for (const [tKey, controller] of Array.from(pendingTaskControllers.entries())) {
       if (!currentTaskIds.has(tKey)) {
         controller.abort();
@@ -2555,6 +2614,12 @@ export function createWebManagementActivityExecutor(
   async function tickStaleness(): Promise<void> {
     const session = attachedSession;
     if (closed || !session) return;
+    for (const task of receipts.values()) acknowledge(session, task);
+    for (const [id, pending] of replies) {
+      if (startedTaskIds.has(id)) continue;
+      startedTaskIds.add(id);
+      await trackTask(submitResult(session, pending.task, pending.json).finally(() => startedTaskIds.delete(id)));
+    }
     await trackTask(deliverIntent(session, { kind: "tick_staleness" }));
   }
 
@@ -2566,6 +2631,26 @@ export function createWebManagementActivityExecutor(
       if (stalenessTimer !== null) {
         clearInterval(stalenessTimer);
         stalenessTimer = null;
+      }
+
+      const session = attachedSession;
+      let failure: unknown;
+      if (session) {
+        try {
+          // Freeze normal work, then drain the exact watch generations Rust retained.
+          await session.beginClose();
+          const pending = JSON.parse(session.pendingWorkJson()) as PendingActivityWorkDirective[];
+          for (const item of pending) {
+            const work = item.work;
+            if (work.kind !== "stop_watch_job_progress") continue;
+            await stopStreamAndAwait(observationKeyId(work.key), work.watch_generation);
+            await submitResult(session, hostIdentity(item), JSON.stringify({ kind: "watch_acknowledged", key: work.key }));
+          }
+          const state = await session.reconcileWork();
+          for (const task of state.unacknowledged) acknowledge(session, task);
+        } catch (error) {
+          failure = error;
+        }
       }
 
       // Abort every active stream controller and cancel every active stream reader.
@@ -2598,6 +2683,8 @@ export function createWebManagementActivityExecutor(
       authoritativeCapabilitiesByJob.clear();
       attachedSession = null;
       attachedHooks = null;
+      if (failure) throw failure;
+      if (receipts.size || replies.size) throw new Error("Activity work remains unacknowledged");
     })();
 
     return closingPromise;
