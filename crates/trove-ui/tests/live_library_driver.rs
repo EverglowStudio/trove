@@ -7509,3 +7509,126 @@ async fn live_remote_search_media_path_propagates_unsupported_without_swallowing
         "must never fall back to library scan RPCs: {paths:?}"
     );
 }
+
+#[tokio::test]
+async fn recent_imports_relocates_stale_list_cursor_before_gallery_continuation() {
+    async fn insert(library: &Library, i: i64) -> String {
+        let title = format!("scroll-{i}");
+        seed_work_with_artifacts(
+            library,
+            &title,
+            None,
+            vec![SeededArtifactSpec {
+                title: &title,
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 1,
+                latest_import_ms: Some(DAY_TODAY_MS + i),
+                first_import_ms: Some(DAY_TODAY_MS + i),
+                representations: vec![("scroll.jpg", "orig", true, 1024)],
+            }],
+        )
+        .await
+        .0
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "scroll-recovery").await;
+    let mut expected = Vec::new();
+    for i in 0..195 {
+        expected.push(insert(&library, i).await);
+    }
+    expected.reverse();
+    let mut store = rust_state::Store::new(ViewSession::new(
+        "scroll",
+        "recent_imports",
+        preset_spec("recent_imports"),
+    ));
+    let mut failed = 0;
+    let mut original = None;
+    let mut snapshot = None;
+    // Compare every published window, including the partial second page and fourth-page eviction.
+    use PageRequestDirection::{Initial, Next, Prev};
+    for (direction, start, end) in [
+        (Initial, 0, 64),
+        (Next, 0, 125),
+        (Next, 0, 189),
+        (Next, 61, 195),
+        (Prev, 0, 189),
+    ] {
+        let mut step = store.send(ViewIntent::RequestPage { direction });
+        assert!(!step.step.effects.is_empty());
+        while !step.step.effects.is_empty() {
+            let [Effect::Run { id, work }] = step.step.effects.as_slice() else {
+                panic!(
+                    "expected a single page request, got {:?}",
+                    step.step.effects
+                );
+            };
+            let reply = execute_view_work(&library, work.clone()).await;
+            if let ViewReply::Failed { error, .. } = &reply {
+                assert_eq!(error.code, UiErrorCode::VersionChanged);
+                failed += 1;
+            }
+            step = store.receive(*id, reply);
+            assert_eq!(step.view.phase, ViewPhase::Ready);
+            assert!(step.view.resident_page_count <= MAX_RESIDENT_PAGES);
+            if !step.step.effects.is_empty() {
+                assert_eq!(step.view.rows.len(), 64);
+                assert_eq!(step.view.read_version, original);
+            }
+        }
+        let view = &step.view;
+        assert_eq!(
+            view.rows
+                .iter()
+                .map(|r| r.work_id.clone().unwrap())
+                .collect::<Vec<_>>(),
+            expected[start..end]
+        );
+        if end == 64 {
+            original = view.read_version.clone();
+            let _ = store.send(ViewIntent::Select {
+                row_id: Some(view.rows[63].row_id.clone()),
+            });
+            let _ = store.send(ViewIntent::SetVisible {
+                first_visible_row_id: Some(view.rows[54].row_id.clone()),
+                visible_row_ids: view.rows[54..].iter().map(|r| r.row_id.clone()).collect(),
+            });
+            for i in 195..198 {
+                insert(&library, i).await;
+            }
+            let state = library.state().await.unwrap();
+            snapshot = Some(state.applied_version);
+            let _ = store.send(ViewIntent::ExternalChangeObserved {
+                new_version: trove_core::library::ItemReadVersion {
+                    epoch: state.epoch,
+                    change_head: state.change_head,
+                },
+            });
+        } else {
+            assert_ne!(view.read_version, original);
+            assert!(view.rows.iter().all(|r| r.work_version == snapshot));
+            assert!(matches!(
+                view.refresh_notice,
+                Some(RefreshNotice::NewItemsAvailable { .. })
+            ));
+            if end == 125 {
+                let gallery = store.send(ViewIntent::SetLayout {
+                    layout: ViewLayout::Gallery,
+                });
+                assert_eq!(gallery.view.phase, ViewPhase::Ready);
+                assert_eq!(gallery.view.layout, ViewLayout::Gallery);
+                assert_eq!(gallery.view.anchor.unwrap().row_id, view.rows[54].row_id);
+                assert_eq!(gallery.view.selection.as_ref(), Some(&view.rows[63].row_id));
+            }
+        }
+    }
+    assert_eq!(failed, 1);
+    assert!(
+        store
+            .send(ViewIntent::ApplyRefresh)
+            .view
+            .refresh_notice
+            .is_none()
+    );
+}

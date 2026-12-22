@@ -2434,6 +2434,23 @@ pub enum ViewMetric {
     ColumnDrilled,
 }
 
+/// A replacement window is published only once all its pages share one read version.
+#[derive(Clone, Debug, PartialEq)]
+struct PageRecovery {
+    forward: bool,
+    attempts: u8,
+    version: Option<ItemReadVersion>,
+    pages: VecDeque<ResidentPage>,
+    neighbor: Option<String>,
+}
+
+fn row_anchor(row: &ViewRow) -> ViewAnchor {
+    ViewAnchor {
+        row_id: row.row_id.clone(),
+        last_known_keys: (!row.sort_keys.is_empty()).then(|| row.sort_keys.clone()),
+    }
+}
+
 /// Portable `rust-state` feature owning one independent view session instance.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewSession {
@@ -2485,6 +2502,9 @@ pub struct ViewSession {
     available_width: f64,
     /// Replaceable slot for query change, search, initial load, refresh, and relocate.
     primary_query_slot: Option<TaskId>,
+    recovery: Option<PageRecovery>,
+    // Keep newly prepended rows behind the refresh notice, even after eviction and Prev.
+    browsing_start: Option<ViewAnchor>,
     /// Independent forward page slot deduped by cursor (NEVER cancels `prev_page_slot`).
     next_page_slot: Option<(String, TaskId)>,
     /// Independent backward page slot deduped by cursor (NEVER cancels `next_page_slot`).
@@ -2564,6 +2584,8 @@ impl ViewSession {
             search_column_prefs: ListColumnPreferences::search_results(),
             available_width: 1000.0,
             primary_query_slot: None,
+            recovery: None,
+            browsing_start: None,
             next_page_slot: None,
             prev_page_slot: None,
             prefetch_slot: None,
@@ -2672,6 +2694,8 @@ impl ViewSession {
     }
 
     fn cancel_page_slots(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
+        self.recovery = None;
+        self.browsing_start = None;
         if let Some((_, id)) = self.next_page_slot.take() {
             cx.cancel(id);
         }
@@ -2825,7 +2849,20 @@ impl ViewSession {
         Some(nav.clone())
     }
 
+    fn uses_view_cursor(&self) -> bool {
+        !self.search.is_active
+            && matches!(self.spec.source, ViewSource::Works | ViewSource::Similar)
+    }
+
+    fn continuation_blocked(&self) -> bool {
+        self.uses_view_cursor()
+            && (self.primary_query_slot.is_some() || matches!(self.phase, ViewPhase::Stale))
+    }
+
     fn request_next_page(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
+        if self.continuation_blocked() {
+            return;
+        }
         let Some(cursor) = self
             .pages
             .back()
@@ -2863,30 +2900,20 @@ impl ViewSession {
                 reanchor_page_index: None,
             }
         } else {
-            let effective = self.effective_spec();
-            let display_fields = self.requested_display_fields(&effective);
-            let batch_member_ids = self.batch_member_ids();
-            ViewWork::QueryPage {
-                session_id: self.session_id.clone(),
-                view_id: self.view_id.clone(),
-                generation: self.generation,
-                spec: Box::new(effective),
-                scope: self.scope.clone(),
-                direction: PageRequestDirection::Next,
-                cursor: Some(cursor.clone()),
-                expected_read_version: self.read_version.clone(),
-                limit: VIEW_PAGE_SIZE,
-                display_fields,
-                directory_mount: self.directory_mount.clone().map(Box::new),
-                directory_key: self.active_directory_key.clone(),
-                batch_member_ids,
-            }
+            self.page_work(
+                PageRequestDirection::Next,
+                Some(cursor.clone()),
+                self.read_version.clone(),
+            )
         };
         let id = cx.run(work);
         self.next_page_slot = Some((cursor, id));
     }
 
     fn request_prev_page(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
+        if self.continuation_blocked() {
+            return;
+        }
         if self.search.is_active {
             if self.search_window_start_index <= self.search_checkpoint_base_index {
                 return;
@@ -2940,24 +2967,11 @@ impl ViewSession {
             if let Some((_, old_prev)) = self.prev_page_slot.take() {
                 cx.cancel(old_prev);
             }
-            let effective = self.effective_spec();
-            let display_fields = self.requested_display_fields(&effective);
-            let batch_member_ids = self.batch_member_ids();
-            let work = ViewWork::QueryPage {
-                session_id: self.session_id.clone(),
-                view_id: self.view_id.clone(),
-                generation: self.generation,
-                spec: Box::new(effective),
-                scope: self.scope.clone(),
-                direction: PageRequestDirection::Prev,
-                cursor: checkpoint_cursor,
-                expected_read_version: self.read_version.clone(),
-                limit: VIEW_PAGE_SIZE,
-                display_fields,
-                directory_mount: self.directory_mount.clone().map(Box::new),
-                directory_key: self.active_directory_key.clone(),
-                batch_member_ids,
-            };
+            let work = self.page_work(
+                PageRequestDirection::Prev,
+                checkpoint_cursor,
+                self.read_version.clone(),
+            );
             let id = cx.run(work);
             self.prev_page_slot = Some((slot_key, id));
             return;
@@ -2981,24 +2995,11 @@ impl ViewSession {
         if let Some((_, old_prev)) = self.prev_page_slot.take() {
             cx.cancel(old_prev);
         }
-        let effective = self.effective_spec();
-        let display_fields = self.requested_display_fields(&effective);
-        let batch_member_ids = self.batch_member_ids();
-        let work = ViewWork::QueryPage {
-            session_id: self.session_id.clone(),
-            view_id: self.view_id.clone(),
-            generation: self.generation,
-            spec: Box::new(effective),
-            scope: self.scope.clone(),
-            direction: PageRequestDirection::Prev,
-            cursor: Some(cursor.clone()),
-            expected_read_version: self.read_version.clone(),
-            limit: VIEW_PAGE_SIZE,
-            display_fields,
-            directory_mount: self.directory_mount.clone().map(Box::new),
-            directory_key: self.active_directory_key.clone(),
-            batch_member_ids,
-        };
+        let work = self.page_work(
+            PageRequestDirection::Prev,
+            Some(cursor.clone()),
+            self.read_version.clone(),
+        );
         let id = cx.run(work);
         self.prev_page_slot = Some((cursor, id));
     }
@@ -3134,27 +3135,255 @@ impl ViewSession {
     ) {
         self.cancel_page_slots(cx);
         self.reset_search_checkpoints();
-        let generation = self.bump_generation();
+        self.bump_generation();
         self.phase = ViewPhase::Loading;
+        self.run_primary_page(direction, None, None, cx);
+    }
+
+    fn run_primary_page(
+        &mut self,
+        direction: PageRequestDirection,
+        cursor: Option<String>,
+        expected_read_version: Option<ItemReadVersion>,
+        cx: &mut Context<ViewWork, ViewFact>,
+    ) {
+        let work = self.page_work(direction, cursor, expected_read_version);
+        cx.run_latest(&mut self.primary_query_slot, work);
+    }
+
+    fn page_work(
+        &self,
+        direction: PageRequestDirection,
+        cursor: Option<String>,
+        expected_read_version: Option<ItemReadVersion>,
+    ) -> ViewWork {
         let effective = self.effective_spec();
         let display_fields = self.requested_display_fields(&effective);
         let batch_member_ids = self.batch_member_ids();
-        let work = ViewWork::QueryPage {
+        ViewWork::QueryPage {
             session_id: self.session_id.clone(),
             view_id: self.view_id.clone(),
-            generation,
+            generation: self.generation,
             spec: Box::new(effective),
             scope: self.scope.clone(),
             direction,
-            cursor: None,
-            expected_read_version: None,
+            cursor,
+            expected_read_version,
             limit: VIEW_PAGE_SIZE,
             display_fields,
             directory_mount: self.directory_mount.clone().map(Box::new),
             directory_key: self.active_directory_key.clone(),
             batch_member_ids,
+        }
+    }
+
+    fn take_page_slot(&mut self, id: TaskId, direction: &PageRequestDirection) -> bool {
+        let slot = match direction {
+            PageRequestDirection::Next => &mut self.next_page_slot,
+            PageRequestDirection::Prev => &mut self.prev_page_slot,
+            _ => return false,
         };
-        cx.run_latest(&mut self.primary_query_slot, work);
+        slot.take_if(|(_, task)| *task == id).is_some()
+    }
+
+    fn recover_page(
+        &mut self,
+        forward: bool,
+        attempts: u8,
+        cx: &mut Context<ViewWork, ViewFact>,
+    ) -> bool {
+        if attempts > 3 {
+            return false;
+        }
+        let edge = if forward {
+            self.pages.back().and_then(|p| p.rows.last())
+        } else {
+            self.pages.front().and_then(|p| p.rows.first())
+        };
+        let Some(anchor) = edge.map(row_anchor) else {
+            return false;
+        };
+        let start = self.browsing_start.take();
+        self.cancel_page_slots(cx);
+        self.browsing_start = start;
+        self.bump_generation();
+        self.recovery = Some(PageRecovery {
+            forward,
+            attempts,
+            version: None,
+            pages: VecDeque::new(),
+            neighbor: None,
+        });
+        self.run_primary_page(PageRequestDirection::Relocate { anchor }, None, None, cx);
+        true
+    }
+
+    fn trim_before_start(&self, page: &mut ResidentPage) {
+        let Some(start) = &self.browsing_start else {
+            return;
+        };
+        let offset = page
+            .rows
+            .iter()
+            .position(|r| r.row_id == start.row_id)
+            .or_else(|| {
+                let keys = start.last_known_keys.as_ref()?;
+                let index = page.rows.partition_point(|r| r.sort_keys < *keys);
+                (index > 0).then_some(index)
+            });
+        if let Some(offset) = offset {
+            page.rows.drain(..offset);
+            page.sections
+                .retain(|s| page.rows.iter().any(|r| r.group_path.starts_with(&s.path)));
+            page.has_previous = false;
+            page.prev_cursor = None;
+        }
+    }
+
+    fn receive_recovery_page(
+        &mut self,
+        mut recovery: PageRecovery,
+        reply: &ViewReply,
+        cx: &mut Context<ViewWork, ViewFact>,
+    ) {
+        let ViewReply::PageLoaded {
+            direction,
+            read_version: version,
+            page,
+            anchor_row_id,
+            total_rows,
+            ..
+        } = reply
+        else {
+            unreachable!()
+        };
+        let anchor_id = anchor_row_id.as_deref();
+        let mut page = page.clone();
+        if recovery.version.as_ref().is_some_and(|v| v != version) {
+            if self.recover_page(recovery.forward, recovery.attempts + 1, cx) {
+                return;
+            }
+            self.refresh_notice
+                .get_or_insert(RefreshNotice::CursorInvalidated);
+            self.phase = ViewPhase::Stale;
+            self.revision = self.revision.saturating_add(1);
+            return;
+        }
+        recovery.version = Some(version.clone());
+        self.trim_before_start(&mut page);
+        // Keep the whole relocated page, including the unvisited suffix/prefix.
+        // Only cross the next cursor immediately if the boundary is at the edge.
+        let mut follow = None;
+        if let PageRequestDirection::Relocate { anchor } = direction {
+            recovery.neighbor = anchor_id.map(str::to_owned);
+            if recovery.forward {
+                if page.rows.last().is_some_and(|r| r.row_id == anchor.row_id) {
+                    follow = page
+                        .next_cursor
+                        .clone()
+                        .map(|c| (PageRequestDirection::Next, c));
+                }
+            } else if page
+                .rows
+                .first()
+                .is_some_and(|r| Some(r.row_id.as_str()) == anchor_id)
+            {
+                follow = page
+                    .prev_cursor
+                    .clone()
+                    .map(|c| (PageRequestDirection::Prev, c));
+            }
+        }
+        if !page.rows.is_empty() {
+            if matches!(direction, PageRequestDirection::Prev) {
+                recovery.pages.push_front(page);
+            } else {
+                recovery.pages.push_back(page);
+            }
+        } else if let Some(front) = recovery.pages.front_mut() {
+            front.has_previous = false;
+            front.prev_cursor = None;
+        }
+        // Restore context on the other side of the boundary for scroll compensation.
+        if follow.is_none() && recovery.pages.len() < MAX_RESIDENT_PAGES {
+            let far = if recovery.forward {
+                self.pages.front().and_then(|p| p.rows.first())
+            } else {
+                self.pages.back().and_then(|p| p.rows.last())
+            };
+            if far.is_some_and(|old| {
+                !recovery
+                    .pages
+                    .iter()
+                    .flat_map(|p| &p.rows)
+                    .any(|r| r.row_id == old.row_id)
+            }) {
+                follow = if recovery.forward {
+                    recovery
+                        .pages
+                        .front()
+                        .and_then(|p| p.prev_cursor.clone())
+                        .map(|c| (PageRequestDirection::Prev, c))
+                } else {
+                    recovery
+                        .pages
+                        .back()
+                        .and_then(|p| p.next_cursor.clone())
+                        .map(|c| (PageRequestDirection::Next, c))
+                };
+            }
+        }
+        if let Some((dir, cursor)) = follow {
+            self.recovery = Some(recovery);
+            self.run_primary_page(dir, Some(cursor), Some(version.clone()), cx);
+            return;
+        }
+
+        let old = std::mem::replace(&mut self.pages, recovery.pages);
+        let retained: BTreeSet<_> = self
+            .pages
+            .iter()
+            .flat_map(|p| &p.rows)
+            .map(|r| r.row_id.as_str())
+            .collect();
+        let evicted_row_ids: Vec<_> = old
+            .into_iter()
+            .flat_map(|p| p.rows)
+            .filter(|r| !retained.contains(r.row_id.as_str()))
+            .map(|r| r.row_id)
+            .collect();
+        if !evicted_row_ids.is_empty() {
+            cx.fact(ViewFact::PagesEvicted {
+                session_id: self.session_id.clone(),
+                evicted_row_ids,
+            });
+        }
+        self.anchor = self
+            .anchor
+            .as_ref()
+            .and_then(|a| self.find_row(&a.row_id))
+            .or_else(|| self.visible_row_ids.iter().find_map(|id| self.find_row(id)))
+            .or_else(|| {
+                recovery
+                    .neighbor
+                    .as_deref()
+                    .and_then(|id| self.find_row(id))
+            })
+            .map(row_anchor);
+        if self.refresh_notice.is_none() {
+            self.refresh_notice = Some(RefreshNotice::NewItemsAvailable {
+                version: version.clone(),
+            });
+        }
+        self.read_version = Some(version.clone());
+        self.total_rows = *total_rows;
+        self.phase = if self.pages.is_empty() {
+            ViewPhase::Empty
+        } else {
+            ViewPhase::Ready
+        };
+        self.last_refresh_error = None;
+        self.revision = self.revision.saturating_add(1);
     }
 
     fn dispatch_search(&mut self, cursor: Option<String>, cx: &mut Context<ViewWork, ViewFact>) {
@@ -4729,24 +4958,21 @@ impl Feature for ViewSession {
                     anchor_row_id,
                     directory_mount,
                 } => {
+                    if *generation != self.generation {
+                        return;
+                    }
                     if self.primary_query_slot == Some(*id) {
                         self.primary_query_slot = None;
-                    }
-                    if self
-                        .next_page_slot
-                        .as_ref()
-                        .is_some_and(|(_, tid)| tid == id)
+                        if let Some(recovery) = self.recovery.take() {
+                            self.receive_recovery_page(recovery, reply, cx);
+                            return;
+                        }
+                    } else if !self.take_page_slot(*id, direction) {
+                        return;
+                    } else if self.uses_view_cursor()
+                        && self.read_version.as_ref() != Some(read_version)
                     {
-                        self.next_page_slot = None;
-                    }
-                    if self
-                        .prev_page_slot
-                        .as_ref()
-                        .is_some_and(|(_, tid)| tid == id)
-                    {
-                        self.prev_page_slot = None;
-                    }
-                    if *generation != self.generation {
+                        self.recover_page(matches!(direction, PageRequestDirection::Next), 1, cx);
                         return;
                     }
                     self.read_version = Some(read_version.clone());
@@ -4756,7 +4982,12 @@ impl Feature for ViewSession {
                         self.definition_version = Some(ver);
                     }
                     self.total_rows = *total_rows;
-                    self.refresh_notice = None;
+                    if !matches!(
+                        self.refresh_notice,
+                        Some(RefreshNotice::NewItemsAvailable { .. })
+                    ) {
+                        self.refresh_notice = None;
+                    }
                     self.last_refresh_error = None;
                     self.underlying_view_stale = false;
                     if let Some(mount) = directory_mount {
@@ -4766,6 +4997,9 @@ impl Feature for ViewSession {
                     match direction {
                         PageRequestDirection::Initial | PageRequestDirection::Relocate { .. } => {
                             self.pages.clear();
+                            if self.uses_view_cursor() && !page.has_previous {
+                                self.browsing_start = page.rows.first().map(row_anchor);
+                            }
                             if is_directory {
                                 self.reset_directory_checkpoints();
                                 self.record_directory_checkpoint(0, None);
@@ -4848,8 +5082,14 @@ impl Feature for ViewSession {
                                 };
                                 restored_page.has_more = true;
                             }
-                            self.pages.push_front(restored_page);
-                            self.evict_back_if_needed(cx);
+                            self.trim_before_start(&mut restored_page);
+                            if !restored_page.rows.is_empty() {
+                                self.pages.push_front(restored_page);
+                                self.evict_back_if_needed(cx);
+                            } else if let Some(first) = self.pages.front_mut() {
+                                first.has_previous = false;
+                                first.prev_cursor = None;
+                            }
                             if let Some(nav) = &mut self.column_navigator {
                                 let is_root = nav.columns.len() == 1;
                                 if let Some(active) = nav.columns.last_mut()
@@ -5069,29 +5309,22 @@ impl Feature for ViewSession {
                 }
                 ViewReply::Failed {
                     generation,
-                    direction: _,
+                    direction,
                     error,
                 } => {
-                    if self.primary_query_slot == Some(*id) {
-                        self.primary_query_slot = None;
-                    }
-                    if self
-                        .next_page_slot
-                        .as_ref()
-                        .is_some_and(|(_, tid)| tid == id)
-                    {
-                        self.next_page_slot = None;
-                    }
-                    if self
-                        .prev_page_slot
-                        .as_ref()
-                        .is_some_and(|(_, tid)| tid == id)
-                    {
-                        self.prev_page_slot = None;
-                    }
                     if *generation != self.generation {
                         return;
                     }
+                    let primary = self.primary_query_slot == Some(*id);
+                    let continuation = direction
+                        .as_ref()
+                        .is_some_and(|dir| self.take_page_slot(*id, dir));
+                    let recovery = if primary {
+                        self.primary_query_slot = None;
+                        self.recovery.take()
+                    } else {
+                        None
+                    };
                     if matches!(
                         error.code,
                         UiErrorCode::PermissionDenied | UiErrorCode::Unauthenticated
@@ -5099,10 +5332,33 @@ impl Feature for ViewSession {
                         self.handle_authorization_revoked(cx);
                         return;
                     }
+                    if !primary
+                        && !continuation
+                        && matches!(
+                            direction,
+                            Some(PageRequestDirection::Next | PageRequestDirection::Prev)
+                        )
+                    {
+                        return;
+                    }
+                    if error.code == UiErrorCode::VersionChanged && self.uses_view_cursor() {
+                        let retry = recovery.map(|r| (r.forward, r.attempts + 1)).or_else(|| {
+                            continuation.then_some((
+                                matches!(direction, Some(PageRequestDirection::Next)),
+                                1,
+                            ))
+                        });
+                        if let Some((forward, attempts)) = retry
+                            && self.recover_page(forward, attempts, cx)
+                        {
+                            return;
+                        }
+                    }
                     self.phase = match error.code {
                         UiErrorCode::Unavailable => ViewPhase::Disconnected,
                         UiErrorCode::VersionChanged | UiErrorCode::Conflict => {
-                            self.refresh_notice = Some(RefreshNotice::CursorInvalidated);
+                            self.refresh_notice
+                                .get_or_insert(RefreshNotice::CursorInvalidated);
                             ViewPhase::Stale
                         }
                         _ => ViewPhase::Error {

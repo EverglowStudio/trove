@@ -10293,3 +10293,159 @@ fn activity_preserves_readable_name_and_reapplies_filters_on_live_updates() {
         "subscription row loaded via DurableJobLoaded must not leak into capture-filtered view"
     );
 }
+
+#[test]
+fn view_session_prev_recovers_deleted_edge_and_bounds_repeated_version_changes() {
+    use PageRequestDirection::{Initial, Next, Prev, Relocate};
+    let mut store = Store::new(ViewSession::new(
+        "prev",
+        "recent_imports",
+        preset_spec("recent_imports"),
+    ));
+    let init = store.send(ViewIntent::RequestPage { direction: Initial });
+    let Effect::Run { id, .. } = &init.step.effects[0] else {
+        panic!()
+    };
+    let row = |id: &str| sample_row(id, Some(id), None, false);
+    let loaded = store.receive(
+        *id,
+        ViewReply::PageLoaded {
+            generation: init.view.generation,
+            direction: Initial,
+            read_version: read_ver(1),
+            page: sample_page(vec![row("b"), row("c")], Some("next"), Some("prev")),
+            total_rows: 6,
+            anchor_row_id: None,
+            directory_mount: None,
+        },
+    );
+    let _ = store.send(ViewIntent::ExternalChangeObserved {
+        new_version: read_ver(2),
+    });
+    let next = store.send(ViewIntent::RequestPage { direction: Next });
+    let Effect::Run { id: next_id, .. } = &next.step.effects[0] else {
+        panic!()
+    };
+    let prev = store.send(ViewIntent::RequestPage { direction: Prev });
+    let Effect::Run { id, .. } = &prev.step.effects[0] else {
+        panic!()
+    };
+    let failed = |generation, direction| ViewReply::Failed {
+        generation,
+        direction: Some(direction),
+        error: UiError::version_changed("changed"),
+    };
+    let retry = store.receive(*id, failed(loaded.view.generation, Prev));
+    assert!(
+        retry
+            .step
+            .effects
+            .contains(&Effect::Cancel { id: *next_id })
+    );
+    assert_eq!(retry.view.phase, ViewPhase::Ready);
+    assert_eq!(
+        store
+            .receive(*next_id, failed(loaded.view.generation, Next))
+            .step
+            .admission,
+        Admission::Stale
+    );
+    let (id, direction) = retry
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work:
+                    ViewWork::QueryPage {
+                        direction: dir @ Relocate { anchor },
+                        cursor: None,
+                        expected_read_version: None,
+                        ..
+                    },
+            } => {
+                assert_eq!(anchor.row_id, "b");
+                assert_eq!(anchor.last_known_keys.as_ref(), Some(&row("b").sort_keys));
+                Some((*id, dir.clone()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let neighbor = store.receive(
+        id,
+        ViewReply::PageLoaded {
+            generation: retry.view.generation,
+            direction,
+            read_version: read_ver(2),
+            page: sample_page(vec![row("c"), row("d")], Some("next2"), Some("prev2")),
+            total_rows: 5,
+            anchor_row_id: Some("c".into()),
+            directory_mount: None,
+        },
+    );
+    assert_eq!(neighbor.view.rows, loaded.view.rows);
+    assert_eq!(neighbor.view.read_version, Some(read_ver(1)));
+    let [
+        Effect::Run {
+            id,
+            work:
+                ViewWork::QueryPage {
+                    direction: Prev,
+                    expected_read_version: Some(version),
+                    cursor: Some(cursor),
+                    ..
+                },
+        },
+    ] = neighbor.step.effects.as_slice()
+    else {
+        panic!()
+    };
+    assert_eq!(version, &read_ver(2));
+    assert_eq!(cursor, "prev2");
+    let done = store.receive(
+        *id,
+        ViewReply::PageLoaded {
+            generation: retry.view.generation,
+            direction: Prev,
+            read_version: read_ver(2),
+            page: sample_page(vec![row("a")], Some("to-c"), None),
+            total_rows: 5,
+            anchor_row_id: None,
+            directory_mount: None,
+        },
+    );
+    assert_eq!(
+        done.view
+            .rows
+            .iter()
+            .map(|r| r.row_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "c", "d"]
+    );
+    assert_eq!(done.view.phase, ViewPhase::Ready);
+    let mut step = store.send(ViewIntent::RequestPage { direction: Next });
+    for _ in 0..4 {
+        let [
+            Effect::Run {
+                id,
+                work: ViewWork::QueryPage { direction, .. },
+            },
+        ] = step.step.effects.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(step.view.phase, ViewPhase::Ready);
+        step = store.receive(*id, failed(step.view.generation, direction.clone()));
+    }
+    assert!(step.step.effects.is_empty());
+    assert_eq!(step.view.phase, ViewPhase::Stale);
+    assert_eq!(step.view.refresh_notice, done.view.refresh_notice);
+    assert!(
+        store
+            .send(ViewIntent::RequestPage { direction: Next })
+            .step
+            .effects
+            .is_empty()
+    );
+}
