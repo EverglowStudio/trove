@@ -18,6 +18,18 @@ final class ImageSwitchContracts: XCTestCase {
         try await runSwitches(prefetch: true)
     }
 
+    private static func acceptsHitSample(count: Int, p95: Double?) -> Bool {
+        count >= 100 && (p95 ?? .infinity) <= 150
+    }
+
+    func testPrefetchGateRequiresOneHundredMeasuredHits() {
+        XCTAssertFalse(Self.acceptsHitSample(count: 1, p95: 1))
+        XCTAssertFalse(Self.acceptsHitSample(count: 99, p95: 100))
+        XCTAssertFalse(Self.acceptsHitSample(count: 100, p95: nil))
+        XCTAssertFalse(Self.acceptsHitSample(count: 100, p95: 150.01))
+        XCTAssertTrue(Self.acceptsHitSample(count: 100, p95: 150))
+    }
+
     private func runSwitches(prefetch: Bool) async throws {
         guard ProcessInfo.processInfo.environment["TROVE_E03_IMAGES"] == (prefetch ? "prefetch" : "diagnostic") else {
             throw XCTSkip("Requires the isolated E03 image fixture")
@@ -69,7 +81,8 @@ final class ImageSwitchContracts: XCTestCase {
         }
         defer {
             let unknown = switches.count - hits.count - misses.count
-            let accepted = prefetch && switches.count == 100 && unknown == 0 && (p95(hits) ?? .infinity) <= 150
+            let accepted = prefetch && switches.count == 100 && unknown == 0
+                && Self.acceptsHitSample(count: hits.count, p95: p95(hits))
             print("E03 images switches=\(switches.count) missing=\(100 - switches.count) "
                 + "demandP95Ms=\(metric(prefetch ? [] : switches)) prefetchHits=\(hits.count) "
                 + "prefetchMisses=\(misses.count) unclassified=\(unknown) missP95Ms=\(metric(misses)) "
@@ -124,7 +137,8 @@ final class ImageSwitchContracts: XCTestCase {
         XCTAssertEqual(originals.count, 101)
         if prefetch {
             XCTAssertEqual(hits.count + misses.count, 100)
-            XCTAssertLessThanOrEqual(try XCTUnwrap(p95(hits)), 150)
+            XCTAssertTrue(Self.acceptsHitSample(count: hits.count, p95: p95(hits)),
+                          "Need at least 100 verified hits within the P95 limit, got (hits.count) hits")
         }
     }
 
