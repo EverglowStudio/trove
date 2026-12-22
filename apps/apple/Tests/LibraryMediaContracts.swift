@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import TroveFfiApple
 import UIKit
+import class WeftMediaApple.MPVVideoBackend
 import XCTest
 @testable import Trove
 
@@ -187,6 +188,118 @@ final class LibraryMediaContracts: XCTestCase {
         XCTAssertEqual(media.snapshot().phase, .closed)
         XCTAssertEqual(media.snapshot().budget.resources, 0)
         XCTAssertEqual(media.snapshot().budget.compressedBytes, 0)
+        assertDrained(try await presentation.close())
+    }
+
+    func testRealStageSilentBackendTimeoutKeepsReaderOwnedUntilNativeDrain() async throws {
+        let fixture = try fixture()
+        let presentation = try await open(fixture)
+        let library = presentation.library
+        try await library.showDirectory(parentItemId: fixture.mediaFolderId)
+        let entry = try XCTUnwrap(library.snapshot().entries.first { $0.itemId == fixture.videoItemId })
+        let file = try XCTUnwrap(entry.file)
+        let app = try TroveUiApp.fromLibrary(library: library, nodeId: "test-stage", commandStorePath: nil)
+        let stage: any UiMediaStageDriver = try app.openMediaStage(paneId: "silent-stage")
+        let target = MediaOpenTarget(
+            sessionId: "local-video", queryGeneration: 1, rowId: entry.rowIdentity,
+            title: entry.displayName, workId: nil, artifactId: nil, bindingId: entry.entryId,
+            fileId: entry.itemId, expectedHash: file.hash, expectedSize: file.size,
+            aliasOccurrence: nil, mediaKind: .video
+        )
+        _ = try await stage.dispatchJson(intentJson: UiJson.encode(MediaStageIntent.openTarget(target: target)))
+        let updates = stage.states()
+        for try await update in updates {
+            let view = try UiJson.decode(MediaStageSnapshot.self, from: update.json)
+            if case .error(let error) = view.playbackState {
+                throw UiError(code: .internal, message: "Stage failed to open: \(error)")
+            }
+            if view.activeMediaGeneration == view.mediaGeneration, view.currentTarget == target { break }
+        }
+        try await updates.close()
+        let selection = try XCTUnwrap(stage.activeMedia())
+        selections.append(selection)
+        let media = selection.media()
+        XCTAssertEqual(media.snapshot().source.identity, .cas(hash: file.hash))
+        let length = UInt32(min(file.size, 256 * 1024))
+        let read = try media.readAt(generation: media.snapshot().generation, offset: 0,
+            length: length, priority: .visible)
+        held = try await read.wait()
+        let bridge = TroveVideoBridge(session: media) { error in XCTFail("Backend error: \(error)") }
+        let backend = MPVVideoBackend(bridge: bridge)
+        let requests = try media.attachBackend()
+
+        // No playback request has reached the backend. There is no audio or mounted surface.
+        // Keep the actual CAS buffer resident while forwarding only the close request.
+        _ = try await stage.dispatchJson(intentJson: UiJson.encode(MediaStageIntent.close))
+        let phases = stage.states()
+        for try await update in phases {
+            let view = try UiJson.decode(MediaStageSnapshot.self, from: update.json)
+            if view.closePhase == .stoppingAudio, !view.pendingWork.isEmpty { break }
+        }
+        try await phases.close()
+        for (phase, reply) in [(MediaStageClosePhase.stoppingAudio, MediaStageReply.audioStopped()),
+                               (.releasingSurfaces, .surfacesReleased())] {
+            let view = try UiJson.decode(MediaStageSnapshot.self, from: stage.snapshot().json)
+            XCTAssertEqual(view.closePhase, phase)
+            let task = try XCTUnwrap(view.pendingWork.first).identity.native
+            let result = try await stage.completeWorkJson(task: task, replyJson: UiJson.encode(reply))
+            XCTAssertEqual(result.disposition, .accepted)
+            XCTAssertTrue(try stage.acknowledgeWork(task: task))
+        }
+        let waiting = try UiJson.decode(MediaStageSnapshot.self, from: stage.snapshot().json)
+        XCTAssertEqual(waiting.closePhase, .awaitingBackendAck)
+        XCTAssertEqual(waiting.pendingWork.count, 1)
+        let pending = try XCTUnwrap(waiting.pendingWork.first)
+        XCTAssertEqual(pending.work, .awaitBackendClose(paneId: "silent-stage"))
+        XCTAssertEqual(try stage.workDisposition(task: pending.identity.native), .outstanding)
+        var closeRequest: BackendRequest?
+        for try await request in requests where request.target.intent == .closed {
+            closeRequest = request
+            break
+        }
+        backend.apply(try bridge.request(XCTUnwrap(closeRequest)))
+
+        // Withhold BackendClosed entirely. The production deadline must return an honest
+        // non-clean report without waiting on the live buffer or consuming the missing receipt.
+        let report = try await stage.close()
+        XCTAssertFalse(report.clean)
+        XCTAssertTrue(report.errors.contains(
+            "media stage close timed out awaiting host acknowledgements in phase AwaitingBackendAck"
+        ), "\(report.errors)")
+        XCTAssertTrue(report.errors.contains(
+            "reader cleanup remains owned by the media session until native backend release"
+        ))
+        XCTAssertTrue(report.errors.contains("1 outstanding work"))
+        XCTAssertNil(stage.activeMedia())
+        XCTAssertEqual(held?.length(), length)
+        XCTAssertEqual(media.snapshot().phase, .closing)
+        XCTAssertGreaterThan(media.snapshot().budget.resources, 0)
+        XCTAssertNil(media.snapshot().closeResult)
+
+        held = nil
+        let native = await backend.waitUntilClosed()
+        XCTAssertTrue(native.result.drained)
+        XCTAssertNil(native.result.firstError)
+        XCTAssertTrue(native.result.cleanupErrors.isEmpty)
+        XCTAssertEqual(native.result.omittedCleanupErrors, 0)
+        XCTAssertNil(native.acknowledgementError)
+        try await requests.close()
+        guard native.acknowledged else { throw SourceCloseIssue.incomplete }
+        try await selection.close()
+        let drained = media.snapshot()
+        XCTAssertEqual(drained.phase, .closed)
+        XCTAssertNotNil(drained.closeResult)
+        XCTAssertNil(drained.closeResult?.firstError)
+        XCTAssertEqual(drained.closeResult?.cleanupErrors.count, 0)
+        XCTAssertEqual(drained.closeResult?.omittedCleanupErrors, 0)
+        XCTAssertEqual(drained.budget.resources, 0)
+        XCTAssertEqual(drained.budget.inFlight, 0)
+        XCTAssertEqual(drained.budget.compressedBytes, 0)
+        XCTAssertEqual(drained.budget.decodedBytes, 0)
+        let repeated = try await stage.close()
+        XCTAssertFalse(repeated.clean)
+        XCTAssertEqual(repeated.errors, report.errors)
+        _ = try await app.close()
         assertDrained(try await presentation.close())
     }
 

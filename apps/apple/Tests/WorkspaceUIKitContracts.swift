@@ -3190,6 +3190,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let actionCenter = ContractActionCenterDriver()
     let connection: ContractConnectionDriver
     let thumbnails = ContractThumbnailsDriver()
+    private let thumbnailOverride: (any UiThumbnailsDriver)?
     let saveAsLedger: ContractSaveAsLedgerStore
     let viewDrivers: LockedBox<[String: ContractViewDriver]>
     let inspectorDrivers = LockedBox<[ContractInspectorDriver]>([])
@@ -3210,6 +3211,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
 
     init(
         workspace: ContractWorkspaceDriver,
+        thumbnailOverride: (any UiThumbnailsDriver)? = nil,
         views: [String: ContractViewDriver] = [:],
         connection: ContractConnectionDriver = ContractConnectionDriver(),
         saveAsLedger: ContractSaveAsLedgerStore = ContractSaveAsLedgerStore(),
@@ -3232,6 +3234,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
         )
     ) {
         self.workspace = workspace
+        self.thumbnailOverride = thumbnailOverride
         self.connection = connection
         self.saveAsLedger = saveAsLedger
         self.viewDrivers = LockedBox(views)
@@ -3241,7 +3244,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     func openWorkspaceDriver(persistedJson: String?, storePath: String?) throws -> any UiWorkspaceDriver { workspace }
     func openActionCenterDriver() throws -> any UiActionCenterDriver { actionCenter }
     func openConnectionDriver() throws -> any UiConnectionDriver { connection }
-    func openThumbnailsDriver() throws -> any UiThumbnailsDriver { thumbnails }
+    func openThumbnailsDriver() throws -> any UiThumbnailsDriver { thumbnailOverride ?? thumbnails }
 
     func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver {
         try await openViewWithContextDriver(sessionId: sessionId, viewId: viewId, specJson: specJson, contextJson: nil)
@@ -3463,6 +3466,111 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     }
     func searchReadinessJson() async throws -> String { #"{"phase":"ready"}"# }
     func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
+}
+
+/// Pause only the first staged result. All decisions and acknowledgements come from Rust.
+private final class ThumbnailDeliveryGate: UiThumbnailsDriver {
+    private struct Reply: Decodable {
+        let kind: String
+        let leaseId: String?
+
+        enum CodingKeys: String, CodingKey {
+            case kind
+            case leaseId = "lease_id"
+        }
+    }
+
+    private let owner: any UiThumbnailsDriver
+    private let accepted = LockedBox<[HostTask: Reply]>([:])
+    let first = LockedBox<(task: UiTaskRef, lease: String)?>(nil)
+    let barrier = ContractReturnBarrier()
+    let staged = XCTestExpectation(description: "First decode passed the host cancellation check")
+    let adopted = XCTestExpectation(description: "Rust acknowledged the replacement decode")
+    let released = XCTestExpectation(description: "Rust acknowledged lease release")
+    let evicted = XCTestExpectation(description: "Rust acknowledged cache eviction")
+    let releasedLease = LockedBox<String?>(nil)
+
+    init(_ owner: any UiThumbnailsDriver) { self.owner = owner }
+
+    private func identity(_ task: UiTaskRef) -> HostTask {
+        HostTask(sessionId: task.sessionId, generation: task.generation, taskId: task.taskId)
+    }
+
+    func completeWorkJson(task: UiTaskRef, replyJson: String) async throws -> UiWorkResult {
+        let reply = try UiJson.decode(Reply.self, from: replyJson)
+        let pause = first.withLock { first in
+            guard first == nil, reply.kind == "decoded", let lease = reply.leaseId else { return false }
+            first = (task, lease)
+            return true
+        }
+        if pause {
+            staged.fulfill()
+            await barrier.hold()
+        }
+        let result = try await owner.completeWorkJson(task: task, replyJson: replyJson)
+        XCTAssertEqual(result.disposition, pause ? .retired : .accepted)
+        if result.disposition == .accepted {
+            accepted.withLock { $0[identity(task)] = reply }
+        }
+        return result
+    }
+
+    func acknowledgeWork(task: UiTaskRef) throws -> Bool {
+        let acknowledged = try owner.acknowledgeWork(task: task)
+        XCTAssertTrue(acknowledged)
+        let reply = accepted.withLock { $0.removeValue(forKey: identity(task)) }
+        switch reply?.kind {
+        case "decoded": adopted.fulfill()
+        case "lease_released":
+            releasedLease.withLock { $0 = reply?.leaseId }
+            released.fulfill()
+        case "cache_evicted": evicted.fulfill()
+        default: XCTFail("Unexpected acknowledgement for \(task)")
+        }
+        return acknowledged
+    }
+
+    func snapshot() throws -> UiSnapshotEnvelope { try owner.snapshot() }
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { owner.states() }
+    func facts() -> UniFfiStream<UiFactEvent> { owner.facts() }
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        try await owner.dispatchJson(intentJson: intentJson)
+    }
+    func pendingWorkJson() throws -> String { try owner.pendingWorkJson() }
+    func workDisposition(task: UiTaskRef) throws -> UiWorkDisposition { try owner.workDisposition(task: task) }
+    func reconcileWork() async throws -> UiWorkState { try await owner.reconcileWork() }
+    func close() async throws -> UiCloseReport { try await owner.close() }
+}
+
+/// Observe the lifetime of the actual pixel storage without retaining the CGImage in the test.
+private final class ThumbnailPixels: Sendable {
+    let released = XCTestExpectation(description: "Core Graphics released the thumbnail pixels")
+    let identity = LockedBox<ObjectIdentifier?>(nil)
+
+    func decode() throws -> (CGImage, UInt64) {
+        let pixels = UnsafeMutableRawPointer.allocate(byteCount: 16, alignment: 4)
+        pixels.initializeMemory(as: UInt8.self, repeating: 255, count: 16)
+        let storage = Unmanaged.passRetained(self)
+        guard let provider = CGDataProvider(dataInfo: storage.toOpaque(), data: pixels, size: 16, releaseData: {
+            info, data, _ in
+            UnsafeMutableRawPointer(mutating: data).deallocate()
+            let pixels = Unmanaged<ThumbnailPixels>.fromOpaque(info!).takeRetainedValue()
+            pixels.identity.withLock { $0 = nil }
+            pixels.released.fulfill()
+        }) else {
+            storage.release()
+            pixels.deallocate()
+            throw UiError(code: .internal, message: "Cannot allocate pixel provider")
+        }
+        let image = try XCTUnwrap(CGImage(
+            width: 2, height: 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 8,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+        identity.withLock { $0 = ObjectIdentifier(image) }
+        return (image, 16)
+    }
 }
 
 // MARK: - Pure UIKit Workspace & Media Stage Contract Tests
@@ -3718,6 +3826,111 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertTrue(report.clean, "\(report.errors)")
         _ = try await app.close()
         _ = try await library.close()
+    }
+
+    func testRealThumbnailOwnerRetiresStagedPixelsWithoutReplacingTheAdoptedImage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("trove-pixels-\(UUID().uuidString)")
+        tempURLs.append(root)
+        let library = try await TroveLibrary.initializeLocal(root: root.path, workspaceId: "default")
+        let app = try TroveUiApp.fromLibrary(library: library, nodeId: "test-thumbnails", commandStorePath: nil)
+        let owner = try app.openThumbnailsDriver()
+        let gate = ThumbnailDeliveryGate(owner)
+        let host = try UiHostController(appDriver: ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()), thumbnailOverride: gate
+        ))
+        self.host = host
+        defer { Task { await gate.barrier.release() } }
+        let key = ThumbnailKey(fileHash: String(repeating: "a", count: 64), derivationKind: .imagePreview, pixelTier: .medium)
+        let request = ThumbnailRequest(key: key, fileId: "same-file", expectedSize: 16)
+        let old = ThumbnailPixels()
+        let replacement = ThumbnailPixels()
+        let inputs = LockedBox([old, replacement])
+        host.thumbnailDecoder = { request in
+            XCTAssertEqual(request.key, key)
+            let pixels = try XCTUnwrap(inputs.withLock { $0.isEmpty ? nil : $0.removeFirst() })
+            return try pixels.decode()
+        }
+        var published: [ObjectIdentifier?] = []
+        let token = host.observeThumbnailImage { observed, image in
+            XCTAssertEqual(observed, key)
+            published.append(image?.cgImage.map { ObjectIdentifier($0) })
+        }
+        defer { host.removeThumbnailImageObserver(token) }
+
+        func snapshot() throws -> ThumbnailWindowSnapshot {
+            try UiJson.decode(ThumbnailWindowSnapshot.self, from: owner.snapshot().json)
+        }
+        func waitFor(_ signal: XCTestExpectation) async throws {
+            let result = await XCTWaiter.fulfillment(of: [signal], timeout: 5)
+            guard result == .completed else {
+                throw UiError(code: .internal, message: "Missing ownership transition: \(signal.expectationDescription)")
+            }
+        }
+
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
+        try await waitFor(gate.staged)
+        let first = try XCTUnwrap(gate.first.withLock { $0 })
+        XCTAssertNil(host.decodedThumbnail(for: key))
+        XCTAssertEqual(try owner.workDisposition(task: first.task), .outstanding)
+        let invalid = try await owner.completeWorkJson(
+            task: first.task, replyJson: UiJson.encode(ThumbnailReply.leaseReleased(leaseId: first.lease))
+        )
+        XCTAssertEqual(invalid.disposition, .invalidReply)
+        XCTAssertEqual(try owner.workDisposition(task: first.task), .outstanding)
+        await host.clearGalleryThumbnailViewport(paneId: "gallery")
+        XCTAssertEqual(try owner.workDisposition(task: first.task), .retired)
+        let withdrawn = try snapshot()
+        XCTAssertEqual(withdrawn.cancelledObsoleteCount, 1)
+        XCTAssertTrue(withdrawn.pendingWork.isEmpty)
+        XCTAssertTrue(withdrawn.readyLeases.isEmpty)
+        XCTAssertTrue(published.isEmpty)
+
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
+        try await waitFor(gate.adopted)
+        let live = try snapshot()
+        let lease = try XCTUnwrap(live.readyLeases.first)
+        XCTAssertEqual(lease.key, key)
+        XCTAssertEqual(lease.generation, live.generation)
+        XCTAssertNotEqual(lease.leaseId, first.lease)
+        XCTAssertEqual(live.decodedPixelBytes, 16)
+        XCTAssertEqual(live.cacheBytes, 16)
+        let image = try XCTUnwrap(replacement.identity.withLock { $0 })
+        XCTAssertNotEqual(try XCTUnwrap(old.identity.withLock { $0 }), image)
+        XCTAssertEqual(published, [image])
+
+        await gate.barrier.release()
+        try await waitFor(old.released)
+        XCTAssertNil(old.identity.withLock { $0 })
+        XCTAssertEqual(replacement.identity.withLock { $0 }, image)
+        XCTAssertEqual(try snapshot().readyLeases, [lease])
+        XCTAssertEqual(host.decodedThumbnail(for: key)?.cgImage.map { ObjectIdentifier($0) }, image)
+        XCTAssertEqual(published, [image])
+
+        await host.clearGalleryThumbnailViewport(paneId: "gallery")
+        try await waitFor(gate.released)
+        try await waitFor(replacement.released)
+        XCTAssertNil(replacement.identity.withLock { $0 })
+        XCTAssertEqual(gate.releasedLease.withLock { $0 }, lease.leaseId)
+        XCTAssertNil(host.decodedThumbnail(for: key))
+        XCTAssertEqual(published, [image, nil])
+        _ = await host.dispatchThumbnails(.invalidateHashes(fileHashes: [key.fileHash]))
+        try await waitFor(gate.evicted)
+        let drained = try await owner.reconcileWork()
+        let final = try UiJson.decode(ThumbnailWindowSnapshot.self, from: drained.snapshot.json)
+        XCTAssertTrue(drained.unacknowledged.isEmpty)
+        XCTAssertTrue(final.pendingWork.isEmpty)
+        XCTAssertTrue(final.readyLeases.isEmpty)
+        XCTAssertEqual(final.inFlightVisible, 0)
+        XCTAssertEqual(final.inFlightPrefetch, 0)
+        XCTAssertEqual(final.decodedPixelBytes, 0)
+        XCTAssertEqual(final.cacheBytes, 0)
+        let report = await host.closeAll()
+        XCTAssertTrue(report.clean, "\(report.errors)")
+        let appReport = try await app.close()
+        XCTAssertTrue(appReport.clean, "\(appReport.errors)")
+        let libraryReport = try await library.close()
+        XCTAssertTrue(libraryReport.mediaDrained)
+        XCTAssertNil(libraryReport.firstError)
     }
 
     func testSameKeyViewportAdvanceDuringLostResponseRetainsOriginalLeaseUntilRelease() async throws {
