@@ -543,6 +543,13 @@ final class ViewPaneViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         view.accessibilityIdentifier = "trove.view-pane.\(paneId)"
+        if Self.awaitingFirstViewport {
+            // Key-window activation can follow the initial layout and the first snapshot.
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(launchWindowBecameKey(_:)),
+                name: UIWindow.didBecomeKeyNotification, object: nil
+            )
+        }
 
         buildToolbar()
         buildPhaseBanner()
@@ -646,6 +653,11 @@ final class ViewPaneViewController: UIViewController {
     // viewport, never a query completion, loading placeholder or raw library data.
     private static var awaitingFirstViewport = ProcessInfo.processInfo.environment["TROVE_MEASURE_LAUNCH"] == "1"
     private var launchCheckScheduled = false
+
+    @objc private func launchWindowBecameKey(_ notification: Notification) {
+        guard let window = notification.object as? UIWindow, viewIfLoaded?.window === window else { return }
+        checkLaunchViewport()
+    }
 
     private func checkLaunchViewport() {
         guard Self.awaitingFirstViewport, !launchCheckScheduled, viewIfLoaded?.window != nil else { return }
@@ -2855,6 +2867,7 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
     }
 
     func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+        checkLaunchViewport()
         // Prefetched cells can miss a divider drag or a page changing the action budget.
         if collectionView === listCollectionView {
             (cell as? CompactListRowCell)?.updateWidths(listColumnWidths)
