@@ -409,6 +409,8 @@ final class ViewPaneViewController: UIViewController {
     private var lastViewportReport: ViewportReport?
     private var pendingViewportReport: ViewportReport?
     private var viewportReportTask: Task<Void, Never>?
+    private var viewportReportDelay: Task<Void, Never>?
+    private var focusingSearch = false
     private(set) var lastKnownViewportAnchor: ViewportAnchorState?
     private var preSearchViewportAnchor: ViewportAnchorState?
     private struct PendingColumnRestoreTarget {
@@ -746,9 +748,16 @@ final class ViewPaneViewController: UIViewController {
     }
 
     func focusSearchBar() {
+        guard !focusingSearch else { return }
+        focusingSearch = true
+        // EnterSearch saves Rust's current anchor. Interrupt only the throttle,
+        // then drain both the in-flight report and the latest coalesced scroll.
+        viewportReportDelay?.cancel()
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.focusingSearch = false }
             await self.sessionOpenTask?.value
+            while let report = self.viewportReportTask { await report.value }
             _ = await self.host.dispatchView(sessionId: self.sessionId, .enterSearch)
             self.toolbarView.expandSearchField()
             self.toolbarView.searchField.becomeFirstResponder()
@@ -1455,7 +1464,10 @@ final class ViewPaneViewController: UIViewController {
         let previousLayout = previousSnapshot?.layout
         let previousSearchActive = wasSearchActive
         let enteringSearch = !previousSearchActive && snapshot.search.isActive
-        let exitingSearch = previousSearchActive && !snapshot.search.isActive
+        // ExitSearch can publish loading with the old hits before relocation completes.
+        let awaitingRelocation = previousSearchActive && !snapshot.search.isActive
+            && preSearchViewportAnchor != nil && snapshot.phase == .loading
+        let exitingSearch = previousSearchActive && !snapshot.search.isActive && !awaitingRelocation
 
         // Capture pre-search scroll/column anchors BEFORE replacing rendered contents (A04/A07).
         if enteringSearch {
@@ -1480,20 +1492,19 @@ final class ViewPaneViewController: UIViewController {
             pendingColumnRestore = nil
         }
 
-        // Capture exact visible row `(rowId, savedDelta)` BEFORE `reloadData()` when the sliding window origin
-        // shifts (e.g. Page 1 evicts when Page 4 loads, or Page 1 prepends on upward scroll) so the visible Work
-        // stays rock-steady with ZERO visual jump (A03/A07/E02)!
+        // Even an append with an unchanged first ID may reload grouped sections
+        // while Rust still has the previous scroll report.
         let oldFirstRowId = previousSnapshot?.rows.first?.rowId
         let newFirstRowId = snapshot.rows.first?.rowId
-        let windowOriginShifted = previousLayout == snapshot.layout
+        let preserveViewport = previousLayout == snapshot.layout
             && (snapshot.layout == .list || snapshot.layout == .gallery)
             && previousSnapshot?.generation == snapshot.generation
             && previousSearchActive == snapshot.search.isActive
             && oldFirstRowId != nil
             && newFirstRowId != nil
-            && oldFirstRowId != newFirstRowId
+            && (oldFirstRowId != newFirstRowId || snapshot.rows.count > (previousSnapshot?.rows.count ?? 0))
         let preReloadVisibleAnchors: [(rowId: String, savedDelta: CGFloat)]
-        if windowOriginShifted {
+        if preserveViewport {
             let activeCV = (snapshot.layout == .list) ? listCollectionView! : galleryCollectionView!
             preReloadVisibleAnchors = captureVisibleRowDeltas(in: activeCV)
         } else {
@@ -1509,7 +1520,7 @@ final class ViewPaneViewController: UIViewController {
             }
         }
 
-        let windowChanged = previousSnapshot?.rows.first?.rowId != snapshot.rows.first?.rowId
+        let windowChanged = oldFirstRowId != newFirstRowId
             || previousSnapshot?.rows.last?.rowId != snapshot.rows.last?.rowId
             || previousSnapshot?.rows.count != snapshot.rows.count
         if snapshot.generation != lastPaginationGeneration || windowChanged {
@@ -1548,7 +1559,7 @@ final class ViewPaneViewController: UIViewController {
             || previousSnapshot?.sourceKind != snapshot.sourceKind
             || previousSnapshot?.readOnlyCeiling != snapshot.readOnlyCeiling
         let sections = rowsChanged ? Self.buildRenderedSections(from: snapshot) : renderedSections
-        let pagedList = windowChanged && !presentationChanged
+        let pagedList = windowChanged && !exitingSearch && !presentationChanged
             && applyListPage(snapshot, sections: sections)
         if !pagedList {
             currentSnapshot = snapshot
@@ -1573,7 +1584,7 @@ final class ViewPaneViewController: UIViewController {
             configureRerandomizeControl(for: snapshot)
         }
         updateWriteCeilingButtons()
-        wasSearchActive = snapshot.search.isActive
+        wasSearchActive = snapshot.search.isActive || awaitingRelocation
         toolbarView.apply(snapshot)
 
         // Propagate D06 batch-member highlights for the selected row to the pane-local Inspector.
@@ -1610,7 +1621,7 @@ final class ViewPaneViewController: UIViewController {
                 activeSortField: snapshot.activeSortField,
                 activeSortDirection: snapshot.activeSortDirection
             )
-            if windowOriginShifted {
+            if preserveViewport && (!pagedList || oldFirstRowId != newFirstRowId) {
                 didCompensateSlidingWindow = compensateSlidingWindowOffset(
                     in: listCollectionView,
                     previousAnchors: preReloadVisibleAnchors,
@@ -1619,7 +1630,7 @@ final class ViewPaneViewController: UIViewController {
             }
 
         case .gallery:
-            if windowOriginShifted {
+            if preserveViewport {
                 didCompensateSlidingWindow = compensateSlidingWindowOffset(
                     in: galleryCollectionView,
                     previousAnchors: preReloadVisibleAnchors,
@@ -1633,7 +1644,7 @@ final class ViewPaneViewController: UIViewController {
 
         // A03/A07: Restore visual scroll anchor + pixel offset after exiting search, switching layouts,
         // or relocating a page — NEVER stomping an exact sliding-window eviction compensation!
-        if !didCompensateSlidingWindow, !pagedList,
+        if !didCompensateSlidingWindow, !pagedList, !awaitingRelocation,
            rowsChanged || exitingSearch || previousSnapshot?.generation != snapshot.generation,
            snapshot.layout == .list || snapshot.layout == .gallery,
            !snapshot.rows.isEmpty
@@ -1830,7 +1841,14 @@ final class ViewPaneViewController: UIViewController {
                     sessionId: self.sessionId, firstVisibleRowId: next.first,
                     visibleRowIds: next.visible, pixelOffset: next.offset
                 )
-                try? await Task.sleep(for: .milliseconds(150))
+                if !self.focusingSearch {
+                    let delay = Task<Void, Never> {
+                        try? await Task.sleep(for: .milliseconds(150))
+                    }
+                    self.viewportReportDelay = delay
+                    await delay.value
+                    self.viewportReportDelay = nil
+                }
             }
         }
     }

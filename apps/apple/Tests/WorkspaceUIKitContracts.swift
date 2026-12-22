@@ -815,6 +815,8 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         box.withLock { $0.reportedViewportAnchors }
     }
 
+    let viewportReplyGate = LockedBox<(row: String, stream: AsyncStream<Void>)?>(nil)
+
     var reRandomizeRuleRequests: [(commandId: String, ruleKey: String?, scope: [String]?, orderIndex: Int?, expectedVersion: ItemVersion?)] {
         box.withLock { $0.reRandomizeRuleRequests }
     }
@@ -843,6 +845,9 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             return UiSnapshotEnvelope(revision: s.revision, generation: s.snapshot.generation, json: try UiJson.encode(s.snapshot))
         }
         stateChannel.yield(env)
+        if let gate = viewportReplyGate.withLock({ $0 }), gate.row == firstVisibleRowId {
+            for await _ in gate.stream { break }
+        }
         return env
     }
 
@@ -916,6 +921,12 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             var definitionVersion = snap.definitionVersion
             var randomOrderRules = snap.randomOrderRules
             var title = snap.title
+
+            // Paged lists use the first visible row accepted before the intent.
+            if !s.pagedDataset.isEmpty, let first = s.latestViewportAnchor?.firstVisibleRowId,
+               kind == "request_page" || kind == "enter_search" {
+                anchor = ViewAnchor(rowId: first, lastKnownKeys: nil)
+            }
 
             switch kind {
             case "request_page":
@@ -1180,10 +1191,13 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                         colNav = savedCols
                     }
                 }
-                if !s.preSearchRows.isEmpty {
-                    rows = s.preSearchRows
+                if !s.pagedDataset.isEmpty {
+                    // Keep the hits until the test delivers the relocated page.
+                    phase = .loading
+                } else {
+                    if !s.preSearchRows.isEmpty { rows = s.preSearchRows }
+                    phase = .ready
                 }
-                phase = .ready
 
             case "column_select_entry":
                 if let colIdx = obj["column_index"] as? Int, let rowId = obj["row_id"] as? String, let nav = colNav {
@@ -6249,6 +6263,120 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(lateSettledSnap.positionIsExplicit, true)
         _ = try await realApp.close()
         _ = try await realLib.close()
+    }
+
+    private func mountPagedList(_ driver: ContractViewDriver) async throws -> ViewPaneViewController {
+        let app = ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()),
+            views: ["sess-view-1": driver]
+        )
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1",
+            sessionId: "sess-view-1", viewId: "recent_imports"
+        )
+        _ = try mountInWindow(pane, size: CGSize(width: 960, height: 530))
+        try await eventually { pane.currentSnapshot != nil }
+        pane.view.layoutIfNeeded()
+        return pane
+    }
+
+    private func scrollList(_ pane: ViewPaneViewController, to index: IndexPath, offset: CGFloat) throws {
+        let list = pane.compactListCollectionView
+        list.layoutIfNeeded()
+        let top = try XCTUnwrap(list.layoutAttributesForItem(at: index)).frame.minY
+        list.setContentOffset(CGPoint(x: 0, y: top + offset), animated: false)
+        list.layoutIfNeeded()
+        pane.scrollViewDidScroll(list)
+    }
+
+    func testGroupedPageAppendPreservesLiveFirstRowBeforeTrailingViewportReport() async throws {
+        let dates = ["2026-12-18", "2026-12-17"]
+        let sections = dates.map {
+            SectionSnapshot(sectionId: $0, level: 0, label: $0, path: [$0], continuedFromPrevious: false,
+                            totalItems: $0 == dates[0] ? 32 : 96)
+        }
+        let rows = (1...128).map { i in
+            ViewRow(rowId: "r\(i)", groupPath: [dates[i <= 32 ? 0 : 1]], title: "Row \(i)")
+        }
+        let initial = ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent",
+            sections: sections, rows: Array(rows.prefix(64)), hasNext: true, totalRows: 128
+        )
+        let driver = ContractViewDriver(initial: initial, pagedDataset: rows)
+        let pane = try await mountPagedList(driver)
+        let list = pane.compactListCollectionView
+        XCTAssertEqual(list.numberOfSections, 2)
+        let (hold, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        driver.viewportReplyGate.withLock { $0 = ("r35", hold) }
+        try scrollList(pane, to: IndexPath(item: 2, section: 1), offset: 4)
+        try await eventually { driver.reportedViewportAnchors.last?.firstVisibleRowId == "r35" }
+        let live = IndexPath(item: 16, section: 1)
+        try scrollList(pane, to: live, offset: 11)
+        try await eventually { pane.currentSnapshot?.rows.count == 128 }
+        XCTAssertEqual(pane.currentSnapshot?.anchor?.rowId, "r35")
+        list.layoutIfNeeded()
+        let cell = try XCTUnwrap(list.cellForItem(at: live))
+        XCTAssertEqual(cell.accessibilityIdentifier, "trove.view.list.row.r49")
+        XCTAssertEqual(list.contentOffset.y - cell.frame.minY, 11, accuracy: 0.5)
+        release.finish()
+        try await eventually { driver.reportedViewportAnchors.last?.firstVisibleRowId == "r49" }
+        XCTAssertEqual(list.contentOffset.y - cell.frame.minY, 11, accuracy: 0.5)
+    }
+
+    func testImmediateSearchFlushesThirdPageBeforeEnterAndRestoresAfterLoading() async throws {
+        let rows = (1...192).map { ViewRow(rowId: "r\($0)", title: "Row \($0)") }
+        let initial = ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent",
+            rows: rows, residentPageCount: 3, totalRows: 192
+        )
+        let driver = ContractViewDriver(initial: initial, pagedDataset: rows)
+        let pane = try await mountPagedList(driver)
+        let (hold, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        driver.viewportReplyGate.withLock { $0 = ("r35", hold) }
+        try scrollList(pane, to: IndexPath(item: 34, section: 0), offset: 4)
+        try await eventually { driver.reportedViewportAnchors.last?.firstVisibleRowId == "r35" }
+        let start = driver.receivedIntents.count
+        try scrollList(pane, to: IndexPath(item: 149, section: 0), offset: 13)
+        pane.focusSearchBar()
+        release.finish()
+        try await eventually { pane.currentSnapshot?.search.inputExpanded == true && pane.inlineSearchTextField.isFirstResponder }
+        let order = driver.receivedIntents.dropFirst(start).filter { $0 == "set_viewport_anchor" || $0 == "enter_search" }
+        XCTAssertEqual(order, ["set_viewport_anchor", "enter_search"])
+        XCTAssertEqual(driver.reportedViewportAnchors.last?.firstVisibleRowId, "r150")
+        XCTAssertEqual(driver.reportedViewportAnchors.last?.pixelOffset, 13)
+        pane.inlineSearchTextField.text = "Row"
+        pane.handleSearchTextEdited(immediateDebounceForTesting: true)
+        try await eventually { pane.currentSnapshot?.search.isActive == true }
+        // The same row is a hit at another offset. Loading must not consume the saved offset.
+        try driver.pushCustomSnapshot { old in
+            ViewSnapshot(sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                         generation: 2, rows: Array(rows[140...]), search: old.search)
+        }
+        try await eventually { pane.currentSnapshot?.generation == 2 }
+        try scrollList(pane, to: IndexPath(item: 9, section: 0), offset: 2)
+        try await eventually {
+            let report = driver.reportedViewportAnchors.last
+            return report?.firstVisibleRowId == "r150" && report?.pixelOffset == 2
+        }
+        pane.exitSearch()
+        try await eventually { pane.currentSnapshot?.phase == .loading }
+        let saved = try XCTUnwrap(pane.currentSnapshot?.anchor)
+        XCTAssertEqual(saved.rowId, "r150")
+        let pageStart = try XCTUnwrap(rows.firstIndex { $0.rowId == saved.rowId }) / 64 * 64
+        try driver.pushCustomSnapshot { old in
+            ViewSnapshot(sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                         generation: old.generation, rows: Array(rows[pageStart..<(pageStart + 64)]), anchor: saved)
+        }
+        try await eventually { pane.currentSnapshot?.phase == .ready }
+        let list = pane.compactListCollectionView
+        list.layoutIfNeeded()
+        let cell = try XCTUnwrap(list.cellForItem(at: IndexPath(item: 21, section: 0)))
+        XCTAssertEqual(cell.accessibilityIdentifier, "trove.view.list.row.r150")
+        XCTAssertEqual(list.contentOffset.y - cell.frame.minY, 13, accuracy: 0.5)
     }
 
     // MARK: Wave S4A-4 (A02/A03/A04/A07/E02): Gallery Anchor, Page-4 Eviction Compensation & Column Search/Bidirectional Paging
