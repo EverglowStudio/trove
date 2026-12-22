@@ -5084,6 +5084,19 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
         _ = try mountInWindow(root, size: CGSize(width: 1100, height: 640))
 
+        // A tab can change selection without any diffable item identity changing.
+        let sidebar = root.sidebarController.view!
+        let first = try XCTUnwrap(findView(withAccessibilityId: "trove.sidebar.tab.tab-a", in: sidebar) as? UICollectionViewCell)
+        let second = try XCTUnwrap(findView(withAccessibilityId: "trove.sidebar.tab.tab-b", in: sidebar) as? UICollectionViewCell)
+        _ = await host.dispatchWorkspace(.selectTab(tabId: "tab-b"))
+        try await eventually {
+            first.contentView.backgroundColor == .clear && second.contentView.backgroundColor != .clear
+        }
+        _ = await host.dispatchWorkspace(.selectTab(tabId: "tab-a"))
+        try await eventually {
+            first.contentView.backgroundColor != .clear && second.contentView.backgroundColor == .clear
+        }
+
         // 1. Drag open sidebar tab (`tab-b`) directly onto `pane-a`'s right drop edge!
         let tabDragItem = try XCTUnwrap(root.sidebarController.dragItem(for: .tab(tabId: "tab-b", pinState: .normal)))
         let tabDropped = await root.paneTreeController.handleDragItemDrop(tabDragItem, ontoPaneId: "pane-a", edge: .right)

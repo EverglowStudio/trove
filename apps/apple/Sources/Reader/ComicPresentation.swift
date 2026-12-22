@@ -260,7 +260,9 @@ final class ComicReaderView: UIView {
         ])
 
         stageView.translatesAutoresizingMaskIntoConstraints = false
-        stageView.heightAnchor.constraint(greaterThanOrEqualToConstant: minStageHeight).isActive = true
+        let minimum = stageView.heightAnchor.constraint(greaterThanOrEqualToConstant: minStageHeight)
+        minimum.priority = .defaultHigh
+        minimum.isActive = true
         stack.addArrangedSubview(stageView)
 
         positionLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)

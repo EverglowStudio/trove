@@ -359,10 +359,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             reader.translatesAutoresizingMaskIntoConstraints = false
             stageCanvas.addSubview(reader)
             NSLayoutConstraint.activate([
-                reader.topAnchor.constraint(equalTo: stageCanvas.topAnchor),
+                reader.topAnchor.constraint(equalTo: topOverlayBar.bottomAnchor),
                 reader.leadingAnchor.constraint(equalTo: stageCanvas.leadingAnchor),
                 reader.trailingAnchor.constraint(equalTo: stageCanvas.trailingAnchor),
-                reader.bottomAnchor.constraint(equalTo: stageCanvas.bottomAnchor),
+                reader.bottomAnchor.constraint(equalTo: bottomOverlayBar.topAnchor),
             ])
             comicReaderView = reader
 

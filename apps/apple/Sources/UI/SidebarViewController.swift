@@ -367,7 +367,7 @@ final class SidebarViewController: UIViewController {
                 let isSelected = self.currentWorkspace?.activeFixedEntry == nil && self.currentWorkspace?.activeTabId == tabId
                 let showClose = (pinState == .unpinned) || tab.isSplitTab
                 cell.configure(
-                    title: self.widthMode == .compactIcons ? "" : tab.title,
+                    title: tab.title,
                     symbolName: Self.symbolName(for: tab),
                     selected: isSelected,
                     compact: self.widthMode == .compactIcons,
@@ -380,7 +380,7 @@ final class SidebarViewController: UIViewController {
                 }
             case let .catalogView(viewId, title):
                 cell.configure(
-                    title: self.widthMode == .compactIcons ? "" : title,
+                    title: title,
                     symbolName: Self.symbolName(forViewId: viewId),
                     selected: false,
                     compact: self.widthMode == .compactIcons,
@@ -389,7 +389,7 @@ final class SidebarViewController: UIViewController {
                 )
             case .newViewAction:
                 cell.configure(
-                    title: self.widthMode == .compactIcons ? "" : "New View…",
+                    title: "New View…",
                     symbolName: "plus.circle",
                     selected: false,
                     compact: self.widthMode == .compactIcons,
@@ -554,9 +554,10 @@ final class SidebarViewController: UIViewController {
     // MARK: - Snapshot Rendering
 
     private func applyWorkspace(_ snapshot: WorkspaceSnapshot) {
+        let previous = currentWorkspace
         currentWorkspace = snapshot
         updateFooterSelection(snapshot)
-        reloadSnapshot()
+        reloadSnapshot(previous: previous)
     }
 
     private func updateFooterSelection(_ snapshot: WorkspaceSnapshot) {
@@ -596,7 +597,7 @@ final class SidebarViewController: UIViewController {
         status.apply(to: targetStatusButton, compact: isCompact)
     }
 
-    private func reloadSnapshot() {
+    private func reloadSnapshot(previous: WorkspaceSnapshot? = nil) {
         guard isViewLoaded else { return }
         var snap = NSDiffableDataSourceSnapshot<Section, Item>()
         guard let ws = currentWorkspace else {
@@ -651,6 +652,18 @@ final class SidebarViewController: UIViewController {
             snap.appendItems(catalogItems, toSection: .catalog)
         }
 
+        // The diffable identity is stable across title, selection and width changes.
+        let existing = Set(dataSource.snapshot().itemIdentifiers)
+        let changed = snap.itemIdentifiers.filter { item in
+            guard existing.contains(item) else { return false }
+            guard let previous else { return true }
+            guard case let .tab(id, _) = item else { return false }
+            let wasSelected = previous.activeFixedEntry == nil && previous.activeTabId == id
+            let selected = ws.activeFixedEntry == nil && ws.activeTabId == id
+            return wasSelected != selected || previous.tabs[id]?.title != ws.tabs[id]?.title
+                || previous.tabs[id]?.kind != ws.tabs[id]?.kind
+        }
+        snap.reconfigureItems(changed)
         dataSource.apply(snap, animatingDifferences: false)
     }
 
