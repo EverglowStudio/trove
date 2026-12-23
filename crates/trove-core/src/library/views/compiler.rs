@@ -608,7 +608,7 @@ impl QueryRead for ViewCompiler<'_> {
 
 // Owner::storage exposes Store errors locally; preserve the same typed categories
 // as the shared Item service without exposing database diagnostics in messages.
-fn item_error(value: ItemError) -> ConnectError {
+pub(super) fn item_error(value: ItemError) -> ConnectError {
     use ItemError::*;
     let mapped = match value {
         InvalidKey | InvalidMutation | InvalidVersion | InvalidBatch | InvalidPage

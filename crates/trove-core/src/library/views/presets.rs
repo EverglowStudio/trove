@@ -1710,6 +1710,27 @@ pub struct AppBuiltinViewPreset {
     pub spec: ViewSpec,
 }
 
+pub(super) fn recent_imports_query() -> AppViewQuery {
+    AppViewQuery {
+        predicate: None,
+        groups: vec!["work.importDay".into()],
+        orders: vec![
+            ScopedOrder::field(
+                std::iter::empty::<&str>(),
+                "work.importDay",
+                OrderDirection::Desc,
+            ),
+            ScopedOrder::field(
+                ["work.importDay"],
+                "work.latestImport",
+                OrderDirection::Desc,
+            ),
+            ScopedOrder::field(["work.importDay"], "work.id", OrderDirection::Asc),
+        ],
+        group_tz: Some(date_layout::GROUP_TZ.into()),
+    }
+}
+
 /// Built-in app view presets for the unified workspace:
 /// - Icon-only pinned: `subscriptions`, `recent_imports` (replaces `date-type` in app,
 ///   merges by Work, hides `_objects`), `rated`.
@@ -1802,24 +1823,7 @@ pub fn app_builtin_views_with_refs(
                 version: VIEW_SPEC_VERSION,
                 name: "Recent Imports".into(),
                 source: ViewSource::Works,
-                query: AppViewQuery {
-                    predicate: None,
-                    groups: vec!["work.importDay".into()],
-                    orders: vec![
-                        ScopedOrder::field(
-                            std::iter::empty::<&str>(),
-                            "work.importDay",
-                            OrderDirection::Desc,
-                        ),
-                        ScopedOrder::field(
-                            ["work.importDay"],
-                            "work.latestImport",
-                            OrderDirection::Desc,
-                        ),
-                        ScopedOrder::field(["work.importDay"], "work.id", OrderDirection::Asc),
-                    ],
-                    group_tz: Some(date_layout::GROUP_TZ.into()),
-                },
+                query: recent_imports_query(),
                 presentation: ViewPresentation {
                     layout: ViewLayout::List,
                     fields: vec![

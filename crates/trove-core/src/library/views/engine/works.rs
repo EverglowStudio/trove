@@ -11,6 +11,9 @@
 //!    ONLY for the selected page rows (`<= 128` works), filtering every relation target
 //!    through `filter_ids_in_scope()`.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod recent;
+
 use super::{
     CursorSortKey, GroupSegment, IndexedRow, IndexedRowTarget, ViewResultRow, ViewRowPayload,
     batch, random::canonical_random_key_hex,
@@ -62,12 +65,19 @@ const ALL_WORK_DISPLAY_PATHS: [&str; 10] = [
     USER_NOTE_PROPERTY,
 ];
 
-const ALL_ARTIFACT_INDEX_PATHS: [&str; 7] = [
-    MEDIA_ROLE,
+const IMPORT_PATHS: [&str; 4] = [
     TimeField::LatestImport.property(),
     TimeField::LatestImport.civil_property(),
     TimeField::FirstImport.property(),
     TimeField::FirstImport.civil_property(),
+];
+
+const ALL_ARTIFACT_INDEX_PATHS: [&str; 7] = [
+    MEDIA_ROLE,
+    IMPORT_PATHS[0],
+    IMPORT_PATHS[1],
+    IMPORT_PATHS[2],
+    IMPORT_PATHS[3],
     MEDIA_KIND,
     DURATION_MS,
 ];
@@ -1121,10 +1131,7 @@ fn eval_scalar_ord<T: Ord>(actual: T, target: T, op: ItemPropertyOperator) -> bo
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProjectedWorkMemberSummary {
-    /// Maximum `LatestImport` (fallback `FirstImport`) instant ms across visible content Artifacts.
-    pub max_import_instant_ms: Option<i64>,
-    /// Maximum civil-day-only import day across visible content Artifacts lacking instant ms.
-    pub max_import_civil_days: Option<i64>,
+    imports: ImportTimes,
     pub has_video: bool,
     pub has_image: bool,
     pub media_count: u64,
@@ -1135,21 +1142,36 @@ pub(crate) struct ProjectedWorkMemberSummary {
     pub witness_file_ids: Vec<String>,
 }
 
-impl ProjectedWorkMemberSummary {
+#[derive(Clone, Debug, Default)]
+struct ImportTimes {
+    max_import_instant_ms: Option<i64>,
+    max_import_civil_days: Option<i64>,
+}
+
+impl ImportTimes {
+    // Pick one value per artifact before comparing maxima across artifacts.
+    fn include(&mut self, [latest, latest_day, first, first_day]: [Option<i64>; 4]) {
+        for (instant, civil) in [(latest, latest_day), (first, first_day)] {
+            if instant.is_some() {
+                self.max_import_instant_ms = self.max_import_instant_ms.max(instant);
+                return;
+            }
+            if civil.is_some() {
+                self.max_import_civil_days = self.max_import_civil_days.max(civil);
+                return;
+            }
+        }
+    }
+
     fn resolve_latest_import_ms(&self, tz: &jiff::tz::TimeZone) -> Option<i64> {
         let civil_ms = self
             .max_import_civil_days
             .and_then(|days| civil_days_to_midnight_ms(days, tz));
-        match (self.max_import_instant_ms, civil_ms) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        self.max_import_instant_ms.max(civil_ms)
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ProjectedWorkFact {
     pub work_id: String,
     pub title: String,
@@ -1908,7 +1930,7 @@ pub(crate) fn index_works_from_facts(
     let mut indexed = Vec::with_capacity(facts.len());
     for fact in facts {
         let latest_import_ms = needs_import_time
-            .then(|| fact.member_summary.resolve_latest_import_ms(&tz))
+            .then(|| fact.member_summary.imports.resolve_latest_import_ms(&tz))
             .flatten();
         let import_day = latest_import_ms.and_then(|ms| format_day_in_tz(ms, &tz));
         let published_at_ms = needs_published
@@ -2145,20 +2167,9 @@ async fn summarize_work_members_for_index(
 
             summary.media_count += 1;
             if let Some(p) = a_props {
-                match extract_artifact_import_raw(p) {
-                    ArtifactImportRaw::InstantMs(ms) => {
-                        summary.max_import_instant_ms =
-                            Some(summary.max_import_instant_ms.map_or(ms, |cur| cur.max(ms)));
-                    }
-                    ArtifactImportRaw::CivilDays(days) => {
-                        summary.max_import_civil_days = Some(
-                            summary
-                                .max_import_civil_days
-                                .map_or(days, |cur| cur.max(days)),
-                        );
-                    }
-                    ArtifactImportRaw::None => {}
-                }
+                summary
+                    .imports
+                    .include(IMPORT_PATHS.map(|key| p.get(key).and_then(Value::as_i64)));
             }
             let kind = a_props
                 .and_then(|p| p.get(MEDIA_KIND))
@@ -2183,24 +2194,6 @@ async fn summarize_work_members_for_index(
     }
 
     Ok(summaries)
-}
-
-enum ArtifactImportRaw {
-    InstantMs(i64),
-    CivilDays(i64),
-    None,
-}
-
-fn extract_artifact_import_raw(props: &ItemProperties) -> ArtifactImportRaw {
-    for field in [TimeField::LatestImport, TimeField::FirstImport] {
-        if let Some(ms) = props.get(field.property()).and_then(Value::as_i64) {
-            return ArtifactImportRaw::InstantMs(ms);
-        }
-        if let Some(days) = props.get(field.civil_property()).and_then(Value::as_i64) {
-            return ArtifactImportRaw::CivilDays(days);
-        }
-    }
-    ArtifactImportRaw::None
 }
 
 // ============================================================================

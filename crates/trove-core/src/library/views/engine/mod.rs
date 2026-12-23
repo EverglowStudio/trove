@@ -982,6 +982,16 @@ impl<'a> AppViewEngine<'a> {
             return works::index_works_direct(self.library, query, scope, read_version).await;
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if *scope == ItemQueryScope::All
+            && *query == super::presets::recent_imports_query()
+            && let Some(owner) = self.library.local_owner()
+            && let Some(rows) =
+                works::recent::index(owner, query, space, read_version, applied_key).await?
+        {
+            return Ok(rows);
+        }
+
         let sql_filter = query
             .predicate
             .as_ref()
@@ -1941,12 +1951,13 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. Cold build at v1 using `recent_imports` -> populates `members = true`, `authors = false`.
-        let recent_spec = presets::app_builtin_views()
+        // A custom timezone exercises the full member projection without authors.
+        let mut recent_spec = presets::app_builtin_views()
             .into_iter()
             .find(|v| v.id == "recent_imports")
             .unwrap()
             .spec;
+        recent_spec.query.group_tz = Some("UTC".into());
         let p1 = library
             .view_engine()
             .query_spec(&recent_spec, ViewQueryRequest::default())

@@ -412,7 +412,8 @@ fn find_seed_ordering_first_before_second(
 #[tokio::test]
 async fn a03_work_aggregation_cross_day_merge_scope_and_deletion_revert() {
     let dir = tempfile::tempdir().unwrap();
-    let (_owner, library) = open_library(&dir, "a03").await;
+    let (owner, library) = open_library(&dir, "a03").await;
+    let local = Library::local(owner, "a03");
 
     // Work W_mixed: 2 images on 2026-03-10 (+08:00), 1 video at exact midnight 2026-03-11T00:00:00+08:00!
     // Image #1 has TWO encodings (orig preferred + webp) -> counts as ONE logical Artifact!
@@ -572,6 +573,16 @@ async fn a03_work_aggregation_cross_day_merge_scope_and_deletion_revert() {
         .await
         .unwrap();
 
+    assert_eq!(
+        local
+            .view_engine()
+            .query_spec(&recent_spec, ViewQueryRequest::default())
+            .await
+            .unwrap(),
+        page,
+    );
+    assert_eq!(local.view_engine().projection_stats().work_projections, 0);
+
     let section_keys: Vec<&str> = page.sections.iter().map(|s| s.group_key.as_str()).collect();
     assert_eq!(
         section_keys,
@@ -716,7 +727,7 @@ async fn a03_work_aggregation_cross_day_merge_scope_and_deletion_revert() {
         .created_items["sd"]
         .clone();
 
-    let scoped_page = library
+    let scoped_page = local
         .view_engine()
         .query_spec(
             &recent_spec,
@@ -758,6 +769,14 @@ async fn a03_work_aggregation_cross_day_merge_scope_and_deletion_revert() {
         .query_spec(&recent_spec, ViewQueryRequest::default())
         .await
         .unwrap();
+    assert_eq!(
+        local
+            .view_engine()
+            .query_spec(&recent_spec, ViewQueryRequest::default())
+            .await
+            .unwrap(),
+        after_del,
+    );
     let w_mixed_after = after_del
         .rows
         .iter()
@@ -775,6 +794,161 @@ async fn a03_work_aggregation_cross_day_merge_scope_and_deletion_revert() {
         .await
         .unwrap();
     assert!(after_del_vid.rows.is_empty());
+}
+
+#[tokio::test]
+async fn sqlite_recent_imports_matches_generic_pages_and_invalidates_old_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, generic) = open_library(&dir, "recent").await;
+    let local = Library::local(owner.clone(), "recent");
+    let other = Library::local(owner.clone(), "other");
+    other.catalog().initialize().await.unwrap();
+    seed_work_with_artifacts(&other, "Other space", None, vec![]).await;
+    let spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|p| p.id == "recent_imports")
+        .unwrap()
+        .spec;
+    let engine = local.view_engine();
+    let empty = engine
+        .query_spec(&spec, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(empty.total_rows, 0);
+
+    let day = 20_000_i64;
+    let midnight = day * 86_400_000 - 8 * 3_600_000;
+    let art = |latest, first| SeededArtifactSpec {
+        title: "image",
+        media_kind: "image",
+        media_mime: "image/jpeg",
+        page_ordinal: 1,
+        latest_import_ms: latest,
+        first_import_ms: first,
+        representations: vec![("image.jpg", "original", true, 500)],
+    };
+    let later = midnight + 86_400_000;
+    let mut missing = art(Some(later), None);
+    missing.representations.clear();
+    let (mixed, ids, files) = seed_work_with_artifacts(
+        &generic,
+        "Mixed",
+        None,
+        vec![
+            art(None, Some(later)),
+            art(Some(midnight - 1), Some(later)),
+            art(Some(later), None),
+            art(Some(later), None),
+            art(Some(later), None),
+            missing,
+        ],
+    )
+    .await;
+    let (tie, first, _) =
+        seed_work_with_artifacts(&generic, "Civil only", None, vec![art(None, None)]).await;
+    let (undated, _, _) = seed_work_with_artifacts(&generic, "Empty", None, vec![]).await;
+    let (deleted, _, _) = seed_work_with_artifacts(&generic, "Deleted", None, vec![]).await;
+    let set = |id: &str, key: &str, value| ItemMutation::SetProperty {
+        item: ItemRef::Id(id.into()),
+        key: key.into(),
+        value: Some(value),
+    };
+    generic
+        .apply(
+            new_id(),
+            None,
+            vec![
+                set(
+                    &ids[0],
+                    TimeField::LatestImport.civil_property(),
+                    day.into(),
+                ),
+                set(&ids[2], MEDIA_ROLE, "cover".into()),
+                set(&ids[3], MEDIA_ROLE, "sidecar".into()),
+                set(
+                    &first[0],
+                    TimeField::FirstImport.civil_property(),
+                    day.into(),
+                ),
+                ItemMutation::Delete {
+                    item: ItemRef::Id(files[4].clone()),
+                },
+                ItemMutation::Delete {
+                    item: ItemRef::Id(deleted),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let request = |cursor| ViewQueryRequest {
+        limit: 1,
+        cursor,
+        ..Default::default()
+    };
+    let mut cursor = None;
+    let mut ties = [mixed, tie];
+    ties.sort();
+    for (i, expected) in [&ties[0], &ties[1], &undated].into_iter().enumerate() {
+        let req = request(cursor);
+        let page = engine.query_spec(&spec, req.clone()).await.unwrap();
+        assert_eq!(
+            page,
+            generic.view_engine().query_spec(&spec, req).await.unwrap()
+        );
+        assert_eq!(page.total_rows, 3);
+        assert_eq!(&page.rows[0].row_id, expected);
+        assert_eq!(
+            unwrap_work(&page.rows[0].payload).latest_import_ms,
+            (i < 2).then_some(midnight)
+        );
+        assert_eq!(page.sections[0].continued_from_previous, i == 1);
+        cursor = page.next_cursor;
+    }
+    assert!(cursor.is_none());
+    assert_eq!(engine.projection_stats().work_projections, 0);
+    assert!(engine.cache_stats().hits >= 2);
+    let stale = engine
+        .query_spec(&spec, request(None))
+        .await
+        .unwrap()
+        .next_cursor
+        .unwrap();
+
+    generic
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Restore {
+                item: ItemRef::Id(files[4].clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .query_spec(&spec, request(Some(stale)))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    let refreshed = engine.query_spec(&spec, request(None)).await.unwrap();
+    assert_eq!(
+        refreshed,
+        generic
+            .view_engine()
+            .query_spec(&spec, request(None))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        unwrap_work(&refreshed.rows[0].payload).latest_import_ms,
+        Some(later)
+    );
+
+    drop((local, generic, other));
+    owner.close().await.unwrap();
 }
 
 // ============================================================================
@@ -5276,6 +5450,17 @@ async fn work_first_member_selection_unified_across_view_engine_search_and_rpc()
 // Incremental Change-Log Projection Parity (Works + SQL Pushdown + Similar)
 // ============================================================================
 
+// Keep incremental and layer-backfill tests on the generic projection path.
+fn recent_projection_spec() -> ViewSpec {
+    let mut spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|v| v.id == "recent_imports")
+        .unwrap()
+        .spec;
+    spec.query.group_tz = Some("UTC".into());
+    spec
+}
+
 async fn collect_all_pages(
     library: &Library,
     spec: &ViewSpec,
@@ -5371,11 +5556,7 @@ async fn incremental_projection_matches_cold_build_for_works_pushdown_and_simila
     )
     .await;
 
-    let recent_spec = presets::app_builtin_views()
-        .into_iter()
-        .find(|v| v.id == "recent_imports")
-        .unwrap()
-        .spec;
+    let recent_spec = recent_projection_spec();
     let rated_spec = presets::app_builtin_views()
         .into_iter()
         .find(|v| v.id == "rated")
@@ -5399,7 +5580,7 @@ async fn incremental_projection_matches_cold_build_for_works_pushdown_and_simila
         }
     };
 
-    // 1. Cold build on `recent_imports`
+    // 1. Cold build on the custom Recent Imports query
     let r0 = assert_matches_cold(&recent_spec).await;
     assert_eq!(r0.len(), 3);
     let s0 = library.view_engine().projection_stats();
@@ -5891,11 +6072,7 @@ async fn index_cache_budget_exceeds_200k_rows_and_view_query_service_rpc_contrac
     )
     .await;
 
-    let recent_spec = presets::app_builtin_views()
-        .into_iter()
-        .find(|v| v.id == "recent_imports")
-        .unwrap()
-        .spec;
+    let recent_spec = recent_projection_spec();
     let saved_view_id = local_lib
         .view_store()
         .create(new_id(), None, recent_spec.clone(), true)
@@ -6911,11 +7088,7 @@ async fn concurrent_layer_backfills_and_incremental_updates_never_drop_work_rela
             mount: None,
         };
 
-    let recent_spec = presets::app_builtin_views()
-        .into_iter()
-        .find(|v| v.id == "recent_imports")
-        .unwrap()
-        .spec;
+    let recent_spec = recent_projection_spec();
     let authors_spec = make_filter_spec(
         "By Authors",
         "work.authors",
@@ -6935,7 +7108,7 @@ async fn concurrent_layer_backfills_and_incremental_updates_never_drop_work_rela
         Some(json!("Collection ")),
     );
 
-    // Start with `recent_imports` (only `members` layer populated).
+    // Start with only the members layer populated.
     assert_eq!(
         collect_all_pages(&library, &recent_spec, &ItemQueryScope::All, 16)
             .await
