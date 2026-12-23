@@ -1,0 +1,510 @@
+"""Regression tests for cross-worktree Apple binding cache, tamper checks, and consumer contracts."""
+from __future__ import annotations
+
+import argparse
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+TOOLS_DIR = Path(__file__).resolve().parent
+with patch.object(sys, "path", [str(TOOLS_DIR), *sys.path]):
+    apple_sources = importlib.import_module("apple_sources")
+    apple = importlib.import_module("apple")
+
+
+def _write_fake_apple_bundle(bindings_dir: Path, *, payload: bytes = b"fake-macho") -> None:
+    """Create a realistic managed Apple bindings tree including Catalyst versioned symlinks."""
+    bindings_dir.mkdir(parents=True, exist_ok=True)
+    (bindings_dir / ".uniffi-managed-owner").write_text("uniffi-managed-package\n")
+    (bindings_dir / ".gitignore").write_text("*\n")
+    src = bindings_dir / "src/ffi/swift"
+    src.mkdir(parents=True, exist_ok=True)
+    (src / "trove_ffi.swift").write_text("// generated swift\n")
+
+    package = bindings_dir / "artifacts/apple"
+    swift_sources = package / "Sources/TroveFfiApple"
+    swift_sources.mkdir(parents=True, exist_ok=True)
+    (package / "Package.swift").write_text(
+        '// swift-tools-version: 6.0\n'
+        'import PackageDescription\n'
+        'let package = Package(\n'
+        '    name: "TroveFfiApple",\n'
+        '    platforms: [.iOS("16.0"), .macCatalyst("16.0")],\n'
+        '    products: [.library(name: "TroveFfiApple", targets: ["TroveFfiApple"])],\n'
+        '    targets: [\n'
+        '        .binaryTarget(name: "trove_ffiFFI", path: "trove_ffi.xcframework"),\n'
+        '        .target(name: "TroveFfiApple", dependencies: ["trove_ffiFFI"], path: "Sources/TroveFfiApple"),\n'
+        '    ]\n'
+        ')\n'
+    )
+    (swift_sources / "TroveFfiApple.swift").write_text("@_exported import trove_ffiFFI\n")
+
+    xcfw = package / "trove_ffi.xcframework"
+    xcfw.mkdir(parents=True, exist_ok=True)
+    info = {
+        "AvailableLibraries": [
+            {
+                "LibraryIdentifier": "ios-arm64-simulator",
+                "LibraryPath": "trove_ffiFFI.framework",
+                "SupportedArchitectures": ["arm64"],
+                "SupportedPlatform": "ios",
+                "SupportedPlatformVariant": "simulator",
+            },
+            {
+                "LibraryIdentifier": "ios-arm64-maccatalyst",
+                "LibraryPath": "trove_ffiFFI.framework",
+                "SupportedArchitectures": ["arm64"],
+                "SupportedPlatform": "ios",
+                "SupportedPlatformVariant": "maccatalyst",
+            },
+        ]
+    }
+    (xcfw / "Info.plist").write_bytes(plistlib.dumps(info))
+
+    sim_fw = xcfw / "ios-arm64-simulator/trove_ffiFFI.framework"
+    (sim_fw / "Headers").mkdir(parents=True, exist_ok=True)
+    (sim_fw / "Headers/trove_ffiFFI.h").write_text("// header\n")
+    (sim_fw / "trove_ffiFFI").write_bytes(b"SIM:" + payload)
+
+    cat_fw = xcfw / "ios-arm64-maccatalyst/trove_ffiFFI.framework"
+    ver_a = cat_fw / "Versions/A"
+    (ver_a / "Headers").mkdir(parents=True, exist_ok=True)
+    (ver_a / "Modules").mkdir(parents=True, exist_ok=True)
+    (ver_a / "Resources").mkdir(parents=True, exist_ok=True)
+    (ver_a / "Headers/trove_ffiFFI.h").write_text("// header\n")
+    (ver_a / "Modules/module.modulemap").write_text("framework module trove_ffiFFI {}\n")
+    (ver_a / "Resources/Info.plist").write_text("{}\n")
+    (ver_a / "trove_ffiFFI").write_bytes(b"CAT:" + payload)
+    (cat_fw / "Versions/Current").symlink_to("A")
+    (cat_fw / "Headers").symlink_to("Versions/Current/Headers")
+    (cat_fw / "Modules").symlink_to("Versions/Current/Modules")
+    (cat_fw / "Resources").symlink_to("Versions/Current/Resources")
+    (cat_fw / "trove_ffiFFI").symlink_to("Versions/Current/trove_ffiFFI")
+
+
+def _fake_vtool(argv: list[str], cwd: Path = apple_sources.ROOT, *, env=None) -> str:
+    if argv[:2] == ["xcrun", "vtool"]:
+        path = argv[-1]
+        if "maccatalyst" in path:
+            return "platform MACCATALYST\n"
+        if "simulator" in path:
+            return "platform IOSSIMULATOR\n"
+        return "platform IOS\n"
+    if argv[:2] == ["rustc", "-vV"]:
+        return "rustc 1.88.0 (fixture)\nhost: aarch64-apple-darwin\n"
+    if argv[:2] == ["cargo", "-Vv"]:
+        return "cargo 1.88.0 (fixture)\n"
+    if argv[:2] == ["xcrun", "swiftc"]:
+        return "Apple Swift version 6.1 (fixture)\n"
+    if argv[:2] == ["xcrun", "--sdk"]:
+        return f"sdk-{argv[2]}-18.2\n"
+    if argv[:3] == ["rustup", "target", "list"]:
+        return "aarch64-apple-ios-sim\naarch64-apple-ios-macabi\naarch64-apple-ios\n"
+    raise AssertionError(f"Unexpected command in fixture: {argv}")
+
+
+class AppleBindingsCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.cache_dir = self.tmp / "shared-cache"
+        self.gen_dir = self.tmp / "weft-source/tools/weft-bindgen"
+        (self.gen_dir / "src").mkdir(parents=True)
+        (self.gen_dir / "Cargo.toml").write_text('[package]\nname = "weft-bindgen"\n')
+        (self.gen_dir / "Cargo.lock").write_text("version = 4\n")
+        (self.gen_dir / "src/main.rs").write_text("fn main() {}\n")
+        self.gen_bin = self.tmp / "weft-bindgen-bin"
+        self.gen_bin.write_text("#!/bin/sh\nexit 0\n")
+        self.gen_bin.chmod(0o700)
+
+    def _make_worktree(self, name: str, *, revision: str, swift_text: str = "struct View {}", rust_text: str = "pub fn api() {}"):
+        root = self.tmp / name / "trove"
+        (root / "crates/trove-ffi/src").mkdir(parents=True)
+        (root / "crates/trove-ffi/Cargo.toml").write_text('[package]\nname = "trove-ffi"\n')
+        (root / "crates/trove-ffi/src/lib.rs").write_text(rust_text)
+        (root / "apps/apple/Sources").mkdir(parents=True)
+        (root / "apps/apple/Sources/App.swift").write_text(swift_text)
+        (root / "tools").mkdir(parents=True)
+        shutil.copy2(TOOLS_DIR / "apple.py", root / "tools/apple.py")
+        shutil.copy2(TOOLS_DIR / "apple_sources.py", root / "tools/apple_sources.py")
+        (root / "Cargo.toml").write_text("[workspace]\n")
+        (root / "Cargo.lock").write_text("version = 4\n")
+        (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.88.0"\n')
+        target = root / "target"
+        target.mkdir()
+        trove_inputs = {
+            "Cargo.toml": apple_sources.digest(root / "Cargo.toml"),
+            "Cargo.lock": apple_sources.digest(root / "Cargo.lock"),
+            "rust-toolchain.toml": apple_sources.digest(root / "rust-toolchain.toml"),
+            **{f"crates/trove-ffi/{k}": v for k, v in apple_sources.hashes_excluding_target(root / "crates/trove-ffi").items()},
+        }
+        facts = {
+            "trove": {"root": str(root), "revision": revision},
+            "platform": {
+                "root": str(self.tmp / name / "weft-checkout"),
+                "revision": "1" * 40,
+                "status": "",
+                "diff_sha256": "2" * 64,
+                "untracked_sha256": {},
+            },
+            "platform_source": f"git+https://github.com/EverglowStudio/weft.git?rev={'1' * 40}#{'1' * 40}",
+            "uniffi": {
+                "root": str(self.tmp / name / "weft-checkout/uniffi-rs"),
+                "revision": "3" * 40,
+                "status": "",
+                "diff_sha256": "4" * 64,
+                "untracked_sha256": {},
+            },
+            "uniffi_gitlink": "3" * 40,
+            "runtime": {
+                "rust-runtime": "git+https://github.com/EverglowStudio/rust-runtime.git?rev=aaaa#aaaa",
+                "rust-state": "git+https://github.com/EverglowStudio/rust-state.git?rev=bbbb#bbbb",
+            },
+            "generator_manifest": str(self.gen_dir / "Cargo.toml"),
+            "generator_lock": apple_sources.digest(self.gen_dir / "Cargo.lock"),
+            "cargo_target_directory": str(target),
+            "trove_inputs": trove_inputs,
+        }
+        return root, facts
+
+    def _run_bindings(self, root: Path, facts: dict, *, no_cache: bool = False, extra_env: dict | None = None,
+                      build_counter: list[int] | None = None, payload: bytes = b"macho-v1"):
+        out = root / ".artifacts/apple"
+        package = out / "bindings/artifacts/apple"
+        report = out / "bindings.json"
+        evidence = out / f"evidence/run-{len(build_counter or [])}-{id(facts)}"
+        evidence.mkdir(parents=True, exist_ok=True)
+        env = {
+            "HOME": str(self.tmp),
+            "TROVE_APPLE_BINDINGS_CACHE_DIR": str(self.cache_dir),
+            "CARGO_BUILD_JOBS": "2",
+            "CARGO_INCREMENTAL": "0",
+            "IPHONEOS_DEPLOYMENT_TARGET": "16.0",
+            "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0",
+            **(extra_env or {}),
+        }
+        args = argparse.Namespace(offline=True, device_slice=False, no_cache=no_cache)
+
+        def fake_run(argv, ev, name, *, env, cwd=root):
+            self.assertEqual(name, "bindings")
+            self.assertEqual(env["CARGO_TARGET_DIR"], facts["cargo_target_directory"])
+            self.assertEqual(env["WEFT_CARGO_CONSUMER_ROOT"], str(root))
+            self.assertEqual(env["WEFT_CARGO_CONSUMER_TARGET"], facts["cargo_target_directory"])
+            if build_counter is not None:
+                build_counter.append(1)
+            pkg_dir = Path(argv[argv.index("--package-dir") + 1])
+            _write_fake_apple_bundle(pkg_dir, payload=payload)
+            return "ok"
+
+        with (
+            patch.object(apple_sources, "ROOT", root),
+            patch.object(apple, "ROOT", root),
+            patch.object(apple, "OUT", out),
+            patch.object(apple, "PACKAGE", package),
+            patch.object(apple, "REPORT", report),
+            patch.object(apple, "sources", return_value=facts),
+            patch.object(apple, "owned_target", side_effect=lambda v: Path(v).resolve()),
+            patch.object(apple, "build_generator", return_value=self.gen_bin) as mock_gen,
+            patch.object(apple, "run", side_effect=fake_run),
+            patch.object(apple_sources, "output", side_effect=_fake_vtool),
+            patch.object(apple, "output", side_effect=_fake_vtool),
+            patch.object(sys, "stdout", io.StringIO()),
+            patch.object(sys, "stderr", io.StringIO()) as stderr,
+        ):
+            apple.bindings(args, evidence, env)
+        return json.loads(report.read_text()), evidence, mock_gen.call_count, stderr.getvalue()
+
+    def test_cross_worktree_cache_hit_preserves_target_contract_and_skips_rust_build(self):
+        root_a, facts_a = self._make_worktree("wt-a", revision="a" * 40, swift_text="struct A {}")
+        root_b, facts_b = self._make_worktree("wt-b", revision="b" * 40, swift_text="struct B { let changed = true }")
+
+        builds: list[int] = []
+        receipt_a, ev_a, gen_a, _ = self._run_bindings(root_a, facts_a, build_counter=builds)
+        self.assertEqual(builds, [1])
+        self.assertEqual(gen_a, 1)
+        self.assertFalse(receipt_a["cache_hit"])
+        self.assertEqual(receipt_a["sources"]["cargo_target_directory"], str(root_a / "target"))
+
+        # Verify cache identity contains ZERO local checkout or target absolute paths.
+        identity_json = (ev_a / "cache-identity.json").read_text()
+        for forbidden in (str(root_a), facts_a["cargo_target_directory"], facts_a["platform"]["root"],
+                          facts_a["uniffi"]["root"], facts_a["generator_manifest"], facts_a["trove"]["revision"]):
+            self.assertNotIn(forbidden, identity_json)
+
+        # Second worktree with different path, different Trove commit, different Swift, different CARGO_BUILD_JOBS -> HIT!
+        receipt_b, ev_b, gen_b, stderr_b = self._run_bindings(
+            root_b, facts_b, build_counter=builds, extra_env={"CARGO_BUILD_JOBS": "8"}
+        )
+        self.assertEqual(builds, [1])
+        self.assertEqual(gen_b, 0)
+        self.assertTrue(receipt_b["cache_hit"])
+        self.assertIn("Reused cached Apple bindings", stderr_b)
+        self.assertEqual(receipt_b["cache_key"], receipt_a["cache_key"])
+        self.assertEqual(receipt_b["artifacts"], receipt_a["artifacts"])
+        # Worktree B receipt keeps its own checkout's cargo_target_directory and sources.
+        self.assertEqual(receipt_b["sources"]["cargo_target_directory"], str(root_b / "target"))
+        self.assertEqual(receipt_b["sources"]["trove"]["revision"], "b" * 40)
+        # apple.py build staleness check passes directly on Worktree B's restored receipt.
+        with patch.object(apple, "output", side_effect=_fake_vtool):
+            restored_artifacts = apple.check_package(root_b / ".artifacts/apple/bindings/artifacts/apple")
+        stale = apple.changes(
+            {"rust": apple.rust_inputs(receipt_b["sources"]), "artifacts": receipt_b["artifacts"]},
+            {"rust": apple.rust_inputs(facts_b), "artifacts": restored_artifacts},
+        )
+        self.assertEqual(stale, [])
+        # Catalyst framework relative symlinks must remain symlinks after restore.
+        cat_fw = root_b / ".artifacts/apple/bindings/artifacts/apple/trove_ffi.xcframework/ios-arm64-maccatalyst/trove_ffiFFI.framework"
+        self.assertTrue((cat_fw / "Versions/Current").is_symlink())
+        self.assertEqual(os.readlink(cat_fw / "Versions/Current"), "A")
+        self.assertTrue((cat_fw / "trove_ffiFFI").is_symlink())
+        self.assertEqual(os.readlink(cat_fw / "trove_ffiFFI"), "Versions/Current/trove_ffiFFI")
+        self.assertEqual(json.loads((ev_b / "cache.json").read_text())["status"], "hit")
+
+    def test_tampered_cache_entry_is_rejected_and_falls_back_to_cold_build(self):
+        root_a, facts_a = self._make_worktree("wt-tamper-a", revision="a" * 40)
+        root_b, facts_b = self._make_worktree("wt-tamper-b", revision="b" * 40)
+        builds: list[int] = []
+        receipt_a, _, _, _ = self._run_bindings(root_a, facts_a, build_counter=builds, payload=b"v1")
+        entry_dir = self.cache_dir / "entries" / receipt_a["cache_key"]
+        self.assertTrue(entry_dir.is_dir())
+
+        # Case 1: Tamper with cached binary bytes -> SHA-256 mismatch rejects cache & rebuilds.
+        cached_bin = (
+            entry_dir
+            / "bindings/artifacts/apple/trove_ffi.xcframework/ios-arm64-simulator/trove_ffiFFI.framework/trove_ffiFFI"
+        )
+        cached_bin.write_bytes(b"TAMPERED")
+        receipt_b, ev_b, gen_b, stderr_b = self._run_bindings(root_b, facts_b, build_counter=builds, payload=b"v2")
+        self.assertEqual(builds, [1, 1])
+        self.assertEqual(gen_b, 1)
+        self.assertFalse(receipt_b["cache_hit"])
+        self.assertIn("tampered:", stderr_b)
+        self.assertTrue(json.loads((ev_b / "cache.json").read_text())["status"].startswith("tampered:"))
+        self.assertTrue(json.loads((ev_b / "cache.json").read_text())["stored"])
+
+        # Case 2: Escaping symlink added to cache entry -> rejected cleanly.
+        escape = entry_dir / "bindings/escape"
+        outside = self.tmp / "outside.txt"
+        outside.write_text("secret")
+        escape.symlink_to(os.path.relpath(outside, escape.parent))
+        artifacts, status = apple_sources.restore_apple_bindings_cache(
+            self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS), root_b / ".artifacts/apple/restored", apple.check_package
+        )
+        self.assertIsNone(artifacts)
+        self.assertTrue(status.startswith("tampered:"), status)
+        self.assertFalse((root_b / ".artifacts/apple/restored").exists())
+        escape.unlink()
+
+        # Case 3: Extra unexpected file in cache entry -> rejected cleanly.
+        extra = entry_dir / "bindings/unexpected.txt"
+        extra.write_text("injected")
+        artifacts, status = apple_sources.restore_apple_bindings_cache(
+            self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS), root_b / ".artifacts/apple/restored", apple.check_package
+        )
+        self.assertIsNone(artifacts)
+        self.assertTrue(status.startswith("tampered:"), status)
+        extra.unlink()
+
+        # Case 4: Hardlinked file (st_nlink > 1) -> rejected cleanly.
+        alias = self.tmp / "hardlink-alias"
+        os.link(cached_bin, alias)
+        try:
+            artifacts, status = apple_sources.restore_apple_bindings_cache(
+                self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS), root_b / ".artifacts/apple/restored", apple.check_package
+            )
+            self.assertIsNone(artifacts)
+            self.assertTrue(status.startswith("tampered:"), status)
+        finally:
+            alias.unlink()
+
+    def test_default_target_cold_build_and_no_cache_flag(self):
+        root_a, facts_a = self._make_worktree("wt-cold-a", revision="a" * 40)
+        root_b, facts_b = self._make_worktree("wt-cold-b", revision="b" * 40)
+        builds: list[int] = []
+        # Cold build when cache is empty populates cache.
+        receipt_a, ev_a, gen_a, _ = self._run_bindings(root_a, facts_a, build_counter=builds)
+        self.assertEqual(builds, [1])
+        self.assertEqual(gen_a, 1)
+        self.assertEqual(json.loads((ev_a / "cache.json").read_text())["status"], "miss")
+        # --no-cache forces a cold build even when a valid cache entry exists.
+        receipt_b, ev_b, gen_b, _ = self._run_bindings(root_b, facts_b, no_cache=True, build_counter=builds)
+        self.assertEqual(builds, [1, 1])
+        self.assertEqual(gen_b, 1)
+        self.assertFalse(receipt_b["cache_hit"])
+        self.assertEqual(json.loads((ev_b / "cache.json").read_text()), {"cache_key": receipt_b["cache_key"], "status": "disabled", "stored": False})
+
+    def test_rust_or_generator_or_flags_change_invalidates_cache_key(self):
+        _, facts_a = self._make_worktree("wt-key-a", revision="a" * 40, rust_text="pub fn v1() {}")
+        _, facts_b = self._make_worktree("wt-key-b", revision="b" * 40, rust_text="pub fn v2() {}")
+        base_env = {"IPHONEOS_DEPLOYMENT_TARGET": "16.0", "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0"}
+        with patch.object(apple_sources, "output", side_effect=_fake_vtool):
+            key_a = apple_sources.shareable_cache_key(
+                apple_sources.shareable_cache_identity(facts_a, apple.TARGETS, base_env)
+            )
+            key_b = apple_sources.shareable_cache_key(
+                apple_sources.shareable_cache_identity(facts_b, apple.TARGETS, base_env)
+            )
+            key_device = apple_sources.shareable_cache_key(
+                apple_sources.shareable_cache_identity(facts_a, (*apple.TARGETS, "aarch64-apple-ios"), base_env)
+            )
+            key_flags = apple_sources.shareable_cache_key(
+                apple_sources.shareable_cache_identity(facts_a, apple.TARGETS, {**base_env, "RUSTFLAGS": "-C opt-level=s"})
+            )
+            # CARGO_TARGET_DIR and CARGO_BUILD_JOBS must NOT change the shareable key.
+            key_same = apple_sources.shareable_cache_key(
+                apple_sources.shareable_cache_identity(
+                    facts_a,
+                    apple.TARGETS,
+                    {**base_env, "CARGO_TARGET_DIR": "/other/target", "CARGO_BUILD_JOBS": "9"},
+                )
+            )
+            (self.gen_dir / "src/main.rs").write_text("fn main() { /* changed */ }\n")
+            key_gen = apple_sources.shareable_cache_key(
+                apple_sources.shareable_cache_identity(facts_a, apple.TARGETS, base_env)
+            )
+        self.assertEqual(key_a, key_same)
+        self.assertNotEqual(key_a, key_b)
+        self.assertNotEqual(key_a, key_device)
+        self.assertNotEqual(key_a, key_flags)
+        self.assertNotEqual(key_a, key_gen)
+
+    def test_dev_link_cache_identity_strips_all_local_checkout_paths(self):
+        root_a, facts_a = self._make_worktree("wt-dev-a", revision="a" * 40)
+        root_b, facts_b = self._make_worktree("wt-dev-b", revision="b" * 40)
+        for root, facts in ((root_a, facts_a), (root_b, facts_b)):
+            platform_root = facts["platform"]["root"]
+            facts["platform_source"] = None
+            facts["platform"]["libraries"] = {
+                "rust-runtime": {"root": f"{platform_root}/rust-runtime", "revision": "5" * 40, "status": "", "diff_sha256": "6" * 64, "untracked_sha256": {}},
+                "rust-state": {"root": f"{platform_root}/rust-state", "revision": "7" * 40, "status": "", "diff_sha256": "8" * 64, "untracked_sha256": {}},
+            }
+            facts["runtime"] = {
+                "rust-runtime": f"path+file://{platform_root}/rust-runtime#0.1.0",
+                "rust-state": f"path+file://{platform_root}/rust-state#0.1.0",
+            }
+        env = {"IPHONEOS_DEPLOYMENT_TARGET": "16.0", "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0"}
+        with patch.object(apple_sources, "output", side_effect=_fake_vtool):
+            with patch.object(apple_sources, "ROOT", root_a):
+                ident_a = apple_sources.shareable_cache_identity(facts_a, apple.TARGETS, env)
+            with patch.object(apple_sources, "ROOT", root_b):
+                ident_b = apple_sources.shareable_cache_identity(facts_b, apple.TARGETS, env)
+        self.assertEqual(ident_a, ident_b)
+        self.assertEqual(apple_sources.shareable_cache_key(ident_a), apple_sources.shareable_cache_key(ident_b))
+        blob = json.dumps(ident_a)
+        for forbidden in (str(root_a), facts_a["platform"]["root"], facts_a["uniffi"]["root"]):
+            self.assertNotIn(forbidden, blob)
+
+    def test_sources_preserves_cargo_target_directory_contract_for_all_consumers(self):
+        """Verify sources() preserves cargo_target_directory and owned_target() for all 4 consumers."""
+        root = self.tmp / "consumer-check/trove"
+        weft = self.tmp / "consumer-check/weft"
+        uniffi = weft / "uniffi-rs"
+        gen = weft / "tools/weft-bindgen"
+        target = root / "target"
+        for directory in (
+            root / "crates/trove-ffi/src",
+            root / "crates/trove-browser-contract/src",
+            root / "crates/trove-browser-contract/target/debug",
+            root / "proto",
+            target,
+            uniffi,
+            gen / "src",
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+        (root / "Cargo.toml").write_text("[workspace]\n")
+        (root / "Cargo.lock").write_text("version = 4\n")
+        (root / "crates/trove-ffi/src/lib.rs").write_text("pub fn ok() {}\n")
+        (root / "crates/trove-browser-contract/src/lib.rs").write_text("pub fn contract() {}\n")
+        (root / "crates/trove-browser-contract/target/debug/ignored").write_text("build output")
+        (root / "proto/api.proto").write_text("syntax = \"proto3\";\n")
+        (gen / "Cargo.toml").write_text('[package]\nname = "weft-bindgen"\n')
+        (gen / "Cargo.lock").write_text("version = 4\n")
+        weft_rev = "a" * 40
+        uniffi_rev = "b" * 40
+        src = f"git+https://github.com/EverglowStudio/weft.git?rev={weft_rev}#{weft_rev}"
+        (weft / "Cargo.toml").write_text(
+            '[workspace.dependencies]\n'
+            f'rust-runtime = {{ git = "https://github.com/EverglowStudio/rust-runtime.git", rev = "{weft_rev}" }}\n'
+            f'rust-state = {{ git = "https://github.com/EverglowStudio/rust-state.git", rev = "{weft_rev}" }}\n'
+        )
+        root_meta = {
+            "target_directory": str(target),
+            "build_directory": str(target),
+            "packages": [
+                {"name": name, "source": src, "id": f"{name}-id", "manifest_path": str(weft / "crates" / name / "Cargo.toml")}
+                for name in ("weft-core", "weft-storage", "weft-ui", "weft-media", "weft-archive")
+            ]
+            + [
+                {"name": name, "source": src, "id": f"{name}-id", "manifest_path": str(uniffi / name / "Cargo.toml")}
+                for name in ("uniffi", "uniffi_core", "uniffi_macros", "uniffi_pipeline")
+            ]
+            + [
+                {
+                    "name": name,
+                    "source": f"git+https://github.com/EverglowStudio/{name}.git?rev={weft_rev}#{weft_rev}",
+                    "id": f"{name}-id",
+                    "manifest_path": str(weft / name / "Cargo.toml"),
+                }
+                for name in ("rust-runtime", "rust-state")
+            ],
+        }
+        gen_meta = {
+            "workspace_members": ["weft-bindgen-id"],
+            "packages": [
+                {"name": "weft-bindgen", "source": None, "id": "weft-bindgen-id", "manifest_path": str(gen / "Cargo.toml")},
+                *[
+                    {"name": name, "source": None, "id": f"gen-{name}", "manifest_path": str(uniffi / name / "Cargo.toml")}
+                    for name in ("uniffi", "uniffi_core", "uniffi_macros", "uniffi_pipeline", "uniffi_bindgen", "uniffi_bindgen_javascript")
+                ],
+            ],
+        }
+
+        def fake_meta(manifest: Path, offline: bool, *args: str) -> dict:
+            return root_meta if manifest == root / "Cargo.toml" else gen_meta
+
+        def fake_output(argv: list[str], cwd: Path = root, *, env=None) -> str:
+            if argv[:2] == ["git", "rev-parse"]:
+                return weft_rev if cwd == weft else uniffi_rev if cwd == uniffi else "c" * 40
+            if argv[:2] == ["git", "ls-tree"]:
+                return f"160000 commit {uniffi_rev}\tuniffi-rs"
+            if argv[:2] == ["git", "diff"] or argv[:2] == ["git", "status"] or argv[:2] == ["git", "ls-files"]:
+                return ""
+            if argv[:2] == ["cargo", "locate-project"]:
+                return str(root / "Cargo.toml")
+            raise AssertionError(f"Unexpected output call: {argv} in {cwd}")
+
+        with (
+            patch.object(apple_sources, "ROOT", root),
+            patch.object(apple_sources, "metadata", side_effect=fake_meta),
+            patch.object(apple_sources, "output", side_effect=fake_output),
+        ):
+            origin = apple_sources.sources(offline=True)
+            # Contract required by apple.py, node-smoke.py, web-bindings.py, electron-bindings.py:
+            for key in (
+                "trove", "platform", "platform_source", "uniffi", "uniffi_gitlink",
+                "runtime", "generator_manifest", "generator_lock", "cargo_target_directory", "trove_inputs",
+            ):
+                self.assertIn(key, origin)
+            self.assertEqual(origin["cargo_target_directory"], str(target))
+            self.assertEqual(apple_sources.owned_target(origin["cargo_target_directory"]), target)
+            # Verify crates/trove-browser-contract/src and proto/ are hashed, while target/ is excluded.
+            self.assertIn("crates/trove-browser-contract/src/lib.rs", origin["trove_inputs"])
+            self.assertIn("proto/api.proto", origin["trove_inputs"])
+            self.assertNotIn("crates/trove-browser-contract/target/debug/ignored", origin["trove_inputs"])
+            # Verify all local consumer scripts still index cargo_target_directory cleanly.
+            for script in ("apple.py", "node-smoke.py", "web-bindings.py"):
+                text = (TOOLS_DIR / script).read_text(encoding="utf-8")
+                self.assertIn('["cargo_target_directory"]', text)
+                self.assertIn("owned_target(", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

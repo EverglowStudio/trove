@@ -12,7 +12,20 @@ import subprocess
 import sys
 import time
 
-from apple_sources import ROOT, build_generator, owned_target, digest, hashes, output, sources
+from apple_sources import (
+    ROOT,
+    build_generator,
+    default_apple_cache_dir,
+    digest,
+    hashes,
+    output,
+    owned_target,
+    restore_apple_bindings_cache,
+    shareable_cache_identity,
+    shareable_cache_key,
+    sources,
+    store_apple_bindings_cache,
+)
 
 APP = ROOT / "apps/apple"
 OUT = ROOT / ".artifacts/apple"
@@ -139,25 +152,59 @@ def bindings(args, evidence: Path, env: dict) -> None:
     target = str(owned_target(before["cargo_target_directory"]))
     env.update(CARGO_TARGET_DIR=target, WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=target)
     targets = [*TARGETS, *(["aarch64-apple-ios"] if args.device_slice else [])]
-    installed = output(["rustup", "target", "list", "--installed"]).splitlines()
-    missing = set(targets) - set(installed)
-    if missing:
-        raise RuntimeError("未安装 Rust target；请由主 agent 协调：" + ", ".join(sorted(missing)))
-    generator = build_generator(before, env)
-    write(evidence / "generator.json", {"manifest": before["generator_manifest"], "executable": str(generator)})
-    command = [generator, "artifacts", "build", "--release",
-               "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
-               "--cargo-feature", "native-file-bindings",
-               "--managed-layout", "--package-dir", OUT / "bindings", "--no-format", "--crate", "trove_ffi"]
-    for target in targets:
-        command += ["--apple-target", target]
-    run(command, evidence, "bindings", env=env)
-    artifacts = check_package(PACKAGE)
-    after = sources(args.offline)
-    write(evidence / "sources-after.json", after)
-    require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
+    cache_identity = shareable_cache_identity(before, targets, env)
+    cache_key = shareable_cache_key(cache_identity)
+    cache_dir = default_apple_cache_dir(env)
+    write(evidence / "cache-identity.json", {"cache_key": cache_key, "identity": cache_identity})
+
+    artifacts = None
+    cache_status = "disabled"
+    if not getattr(args, "no_cache", False):
+        artifacts, cache_status = restore_apple_bindings_cache(
+            cache_dir, cache_key, targets, OUT / "bindings", check_package
+        )
+        if cache_status.startswith("tampered:"):
+            print(
+                f"Shared Apple bindings cache rejected ({cache_status}); rebuilding locally",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if artifacts is not None:
+        after = sources(args.offline)
+        write(evidence / "sources-after.json", after)
+        require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
+        write(evidence / "cache.json", {"cache_key": cache_key, "status": "hit", "stored": False})
+        print(f"Reused cached Apple bindings ({cache_key[:12]})", file=sys.stderr, flush=True)
+    else:
+        installed = output(["rustup", "target", "list", "--installed"]).splitlines()
+        missing = set(targets) - set(installed)
+        if missing:
+            raise RuntimeError("未安装 Rust target；请由主 agent 协调：" + ", ".join(sorted(missing)))
+        generator = build_generator(before, env)
+        write(evidence / "generator.json", {"manifest": before["generator_manifest"], "executable": str(generator)})
+        command = [generator, "artifacts", "build", "--release",
+                   "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
+                   "--cargo-feature", "native-file-bindings",
+                   "--managed-layout", "--package-dir", OUT / "bindings", "--no-format", "--crate", "trove_ffi"]
+        for apple_target in targets:
+            command += ["--apple-target", apple_target]
+        run(command, evidence, "bindings", env=env)
+        artifacts = check_package(PACKAGE)
+        after = sources(args.offline)
+        write(evidence / "sources-after.json", after)
+        require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
+        stored = False
+        if not getattr(args, "no_cache", False):
+            store_apple_bindings_cache(
+                cache_dir, cache_key, cache_identity, targets, OUT / "bindings", artifacts, digest(generator)
+            )
+            stored = True
+        write(evidence / "cache.json", {"cache_key": cache_key, "status": cache_status, "stored": stored})
+
     write(REPORT, {"package": str(PACKAGE), "sources": before, "artifacts": artifacts,
-                   "evidence": str(evidence), "build": "passed", "runtime": "not run"})
+                   "evidence": str(evidence), "cache_key": cache_key,
+                   "cache_hit": cache_status == "hit", "build": "passed", "runtime": "not run"})
     print(PACKAGE)
 
 
@@ -232,6 +279,7 @@ def main() -> None:
     dependency.add_argument("--bundle", type=Path, help="prepare 必填：完整封存依赖目录；不下载或构建")
     binding = sub.add_parser("bindings", help="生成 simulator 和 macabi Swift package")
     binding.add_argument("--device-slice", action="store_true", help="同时生成 iOS 真机 slice")
+    binding.add_argument("--no-cache", action="store_true", help="Disable shared cross-worktree cache and cold-build")
     app = sub.add_parser("build", help="Tuist 生成工程并编译所选平台；运行必须另行验证")
     app.add_argument("--platform", choices=("simulator", "catalyst"), required=True)
     args = parser.parse_args()
