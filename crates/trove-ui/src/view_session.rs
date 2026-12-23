@@ -2797,7 +2797,12 @@ impl ViewSession {
 
     fn accept_read_version(&mut self, version: &ItemReadVersion) {
         self.read_version = Some(version.clone());
-        let Some(observed) = &self.pending_observation else {
+        self.reconcile_pending_observation();
+    }
+
+    fn reconcile_pending_observation(&mut self) {
+        let (Some(version), Some(observed)) = (&self.read_version, &self.pending_observation)
+        else {
             return;
         };
         if Self::covers(version, observed) {
@@ -5646,6 +5651,10 @@ impl Feature for ViewSession {
                             error: error.clone(),
                         },
                     };
+                    if primary {
+                        // ApplyRefresh hid the notice, but the previous page is still loaded.
+                        self.reconcile_pending_observation();
+                    }
                     self.revision = self.revision.saturating_add(1);
                 }
                 ViewReply::ColumnFailed {

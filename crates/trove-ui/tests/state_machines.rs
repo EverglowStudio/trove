@@ -11133,7 +11133,74 @@ fn view_session_watch_preserves_definition_notice_and_pending_epoch_change() {
 }
 
 #[test]
+fn view_session_failed_refresh_restores_only_uncovered_watch_notice() {
+    let mut store = Store::new(ViewSession::new(
+        "watch",
+        "recent_imports",
+        preset_spec("recent_imports"),
+    ));
+    let open = store.send(ViewIntent::ApplyRefresh);
+    let [Effect::Run { id, .. }] = open.step.effects.as_slice() else {
+        panic!()
+    };
+    store.receive(*id, initial_view_page(open.view.generation, 7));
+    let changed = store.send(ViewIntent::ExternalChangeObserved {
+        new_version: read_ver(8),
+    });
+    let notice = Some(RefreshNotice::NewItemsAvailable {
+        version: read_ver(8),
+    });
+    assert_eq!(changed.view.refresh_notice, notice);
+
+    // Once a retry has loaded version 8, another failure must not revive the notice.
+    for (head, expected) in [(7, notice), (8, None)] {
+        let refresh = store.send(ViewIntent::ApplyRefresh);
+        let [Effect::Run { id, .. }] = refresh.step.effects.as_slice() else {
+            panic!()
+        };
+        assert!(refresh.view.refresh_notice.is_none());
+        let failed = store.receive(
+            *id,
+            ViewReply::Failed {
+                generation: refresh.view.generation,
+                direction: Some(PageRequestDirection::Initial),
+                error: UiError::new(UiErrorCode::DeadlineExceeded, "refresh timed out"),
+            },
+        );
+        assert_eq!(failed.view.read_version, Some(read_ver(head)));
+        assert_eq!(failed.view.refresh_notice, expected);
+        assert!(failed.step.effects.is_empty());
+        for new_version in [read_ver(8), read_ver(7)] {
+            let heartbeat = store.send(ViewIntent::ExternalChangeObserved { new_version });
+            assert_eq!(heartbeat.view, failed.view);
+            assert!(heartbeat.step.effects.is_empty());
+        }
+
+        let retry = store.send(ViewIntent::ApplyRefresh);
+        let [Effect::Run { id, .. }] = retry.step.effects.as_slice() else {
+            panic!()
+        };
+        let ready = store.receive(*id, initial_view_page(retry.view.generation, 8));
+        assert_eq!(ready.view.phase, ViewPhase::Ready);
+        assert!(ready.view.refresh_notice.is_none());
+    }
+}
+
+#[test]
 fn view_session_directory_deadline_allows_retry_without_restarting_first_page() {
+    let error = UiError::new(UiErrorCode::DeadlineExceeded, "directory read timed out");
+    assert_directory_retry(error.clone(), ViewPhase::Error { error });
+}
+
+#[test]
+fn view_session_disconnected_directory_retries_empty_first_page_once() {
+    assert_directory_retry(
+        UiError::new(UiErrorCode::Unavailable, "directory disconnected"),
+        ViewPhase::Disconnected,
+    );
+}
+
+fn assert_directory_retry(error: UiError, phase: ViewPhase) {
     let mut store = Store::new(ViewSession::new("retry", "native", preset_spec("native")));
     let open = store.send(ViewIntent::RequestPage {
         direction: PageRequestDirection::Initial,
@@ -11141,16 +11208,16 @@ fn view_session_directory_deadline_allows_retry_without_restarting_first_page() 
     let [Effect::Run { id, .. }] = open.step.effects.as_slice() else {
         panic!()
     };
-    let error = UiError::new(UiErrorCode::DeadlineExceeded, "directory read timed out");
     let failed = store.receive(
         *id,
         ViewReply::Failed {
             generation: open.view.generation,
             direction: Some(PageRequestDirection::Initial),
-            error: error.clone(),
+            error,
         },
     );
-    assert_eq!(failed.view.phase, ViewPhase::Error { error });
+    assert_eq!(failed.view.phase, phase);
+    assert!(failed.view.rows.is_empty());
     assert!(failed.view.last_refresh_error.is_some_and(|e| e.retryable));
     assert!(failed.step.effects.is_empty());
 
