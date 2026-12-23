@@ -103,7 +103,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     // Idempotent shared close drain (3A-P0-6).
     private var drainTask: Task<[String], Never>?
     private var accumulatedDrainErrors: [String] = []
-    private var reachedTerminalClose = false
+    private var finishedObservingClose = false
     private var closePhaseContinuations: [CheckedContinuation<Void, Never>] = []
     var isWaitingForTerminalClose: Bool { !closePhaseContinuations.isEmpty }
 
@@ -519,7 +519,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                 enqueuePendingWork(item)
             }
 
-            // Wait until Rust reaches terminal `MediaStageClosePhase.closed` (NEVER breaking early on empty pendingWork during DrainingReads!).
+            // An empty pendingWork during DrainingReads is not terminal. Keep servicing native work
+            // until the closed snapshot arrives or Rust ends this driver's state stream.
             await waitForTerminalClosePhaseIfNeeded()
         }
 
@@ -546,14 +547,22 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             enqueuePendingWork(pending)
         }
         if case .closed = phase {
-            // The terminal reply may precede waiter registration, even after the UI snapshot was cleared.
-            reachedTerminalClose = true
-            resumeClosePhaseWaiters()
+            finishCloseObservation()
         }
     }
 
+    func mediaStageStatesEnded() {
+        finishCloseObservation()
+    }
+
+    private func finishCloseObservation() {
+        // Both signals can precede waiter registration, even after the UI snapshot was cleared.
+        finishedObservingClose = true
+        resumeClosePhaseWaiters()
+    }
+
     private func waitForTerminalClosePhaseIfNeeded() async {
-        guard host.hasMediaStageDriver(paneId: paneId), !reachedTerminalClose else { return }
+        guard host.hasMediaStageDriver(paneId: paneId), !finishedObservingClose else { return }
         // An idle driver did not start a drain. A revoked UI snapshot cannot establish that.
         if !host.isAuthorizationRevoked, currentSnapshot?.closePhase == .idle { return }
         await withCheckedContinuation { continuation in

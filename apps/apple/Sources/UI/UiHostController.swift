@@ -590,6 +590,7 @@ protocol MediaStageDrainParticipant: AnyObject {
     func openMediaSequenceFromWorkspace(_ sequence: MediaSequence, groupIndex: Int, memberIndex: Int, tabId: String)
     func detachProtectedMediaForAuthRevocation()
     func receiveMediaDrainProgress(phase: MediaStageClosePhase, pendingWork: [PendingMediaStageWork])
+    func mediaStageStatesEnded()
     func drainForClose() async -> [String]
 }
 
@@ -2332,7 +2333,14 @@ final class UiHostController {
                         guard let self, !Task.isCancelled else { break }
                         self.applyMediaStageEnvelope(paneId: paneId, envelope: envelope)
                     }
-                } catch {}
+                } catch {
+                    if !Task.isCancelled { self?.recordError(error) }
+                }
+                guard let self, !Task.isCancelled, self.mediaStageDrivers[paneId] === driver else { return }
+                // Workspace retirement can end the watch before it delivers the final snapshot.
+                // Only release the snapshot wait. Every drain owner still joins driver.close().
+                let participant = self.retiringMediaParticipants[paneId] ?? self.mediaParticipants[paneId]?.value
+                participant?.mediaStageStatesEnded()
             }
             let facts = driver.facts()
             let factTask = Task { @MainActor [weak self] in

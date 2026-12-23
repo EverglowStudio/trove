@@ -144,7 +144,7 @@ final class InteractiveQueryContracts: XCTestCase {
     }
 
     private func withFixture(
-        _ measure: (UiHostController, WorkspaceRootViewController, QueryClock, String, String) async throws -> Void
+        _ measure: @MainActor (UiHostController, WorkspaceRootViewController, QueryClock, String, String) async throws -> Void
     ) async throws {
         guard let file = ProcessInfo.processInfo.environment["TROVE_E03_LAKE_FILE"], !file.isEmpty
         else { throw Failure("Missing E03 reference file") }

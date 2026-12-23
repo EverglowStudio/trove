@@ -2099,6 +2099,7 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
         var snapshot: MediaStageSnapshot
         var completedReplies: [String] = []
         var deferReadDrain = false
+        var coalesceTerminalState = false
         var phasesAtDriverClose: [MediaStageClosePhase] = []
         var lastBackendClosedAcknowledged: Bool?
         var skippedRustReaderClose: Bool = false
@@ -2134,6 +2135,10 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
     var restoreSettledCalls: [(generation: UInt64, positionMs: UInt64)] { box.withLock { $0.restoreSettledCalls } }
 
     var phasesAtDriverClose: [MediaStageClosePhase] { box.withLock { $0.phasesAtDriverClose } }
+
+    func coalesceTerminalState() {
+        box.withLock { $0.coalesceTerminalState = true }
+    }
 
     func deferReadDrain() {
         box.withLock { $0.deferReadDrain = true }
@@ -2627,6 +2632,14 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
             s.revision += 1
             s.snapshot = cur
             return UiSnapshotEnvelope(revision: s.revision, generation: cur.mediaGeneration, json: try UiJson.encode(cur))
+        }
+        if kind == "backend_closed", box.withLock({ $0.coalesceTerminalState }) {
+            // Workspace shutdown can finish the watch before Swift observes the closed snapshot.
+            let last = MediaStageSnapshot(
+                paneId: paneId, mediaGeneration: env.generation, closePhase: .awaitingRustClose
+            )
+            stateChannel.finish()
+            return UiSnapshotEnvelope(revision: env.revision, generation: env.generation, json: try UiJson.encode(last))
         }
         stateChannel.yield(env)
         return env
@@ -4496,6 +4509,26 @@ final class WorkspaceUIKitContracts: XCTestCase {
     }
 
     // MARK: 3A-P0-1: Auth Revocation Invalidates All Sessions, Surfaces & Rejects Further Dispatches
+
+    func testMediaQuitJoinsRetainedReportWhenWorkspaceFinishesStateStream() async throws {
+        for acknowledged in [true, false] {
+            let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+            let host = try UiHostController(appDriver: app)
+            let pane = "pane-media-1"
+            let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
+            stage.loadViewIfNeeded()
+            let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+            driver.coalesceTerminalState()
+            stage.simulateUnacknowledgedBackendCloseForTesting = !acknowledged
+            host.retainMediaParticipantForRetirement(paneId: pane)
+            var report: UiCloseReport?
+            Task { @MainActor in report = await host.closeAll() }
+            try await eventually { report != nil }
+            XCTAssertEqual(try XCTUnwrap(report).clean, acknowledged)
+            XCTAssertEqual(driver.completedReplies, ["audio_stopped", "surfaces_released", "backend_closed"])
+            XCTAssertFalse(stage.isWaitingForTerminalClose)
+        }
+    }
 
     func testRevocationDuringReadDrainFinishesCloseWithoutRepublishingMedia() async throws {
         let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
