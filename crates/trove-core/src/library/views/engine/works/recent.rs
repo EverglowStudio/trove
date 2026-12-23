@@ -1,5 +1,9 @@
 //! Index the built-in Recent Imports query from one SQLite WAL snapshot.
 //! Only the normal page hydrator reads full facts, titles and representations.
+use super::super::{
+    AppViewEngine, MAX_INCREMENTAL_SUMMARY_PAGES, MAX_INCREMENTAL_TOUCHED_ITEMS,
+    SharedViewProjectionCache,
+};
 use super::{
     ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AppViewQuery, FILE_TYPE, IMPORT_PATHS, ImportTimes,
     IndexedRow, IndexedRowTarget, ItemReadVersion, MEDIA_ROLE, ProjectedWorkFact,
@@ -7,28 +11,96 @@ use super::{
     is_work_non_content_role, resolve_group_tz,
 };
 use crate::library::{
-    ItemSpaceKey,
+    ItemChangeSummary, ItemSpaceKey,
     views::{compiler::item_error, engine::canonical_applied_version_key},
 };
 use serde_json::Value;
-use std::collections::HashMap;
-use weft_core::{ConnectError, service::Owner};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+use uuid::Uuid;
+use weft_core::ConnectError;
 use weft_storage::{
     Store,
     items::{ItemError, ItemResult, space_exists_in},
     sea_orm::{
-        ConnectionTrait, DatabaseConnection, DbBackend, TransactionTrait,
+        ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, QueryResult,
+        TransactionTrait,
         sea_query::{Expr, ExprTrait, Func, IntoTableRef, Query, SelectStatement},
     },
 };
 
+const SQL_BATCH: usize = 512;
+
+// One immutable snapshot per session. These facts cannot satisfy general Work queries.
+pub(in crate::library::views::engine) struct RecentFacts {
+    space: ItemSpaceKey,
+    version: ItemReadVersion,
+    applied: Vec<(u64, u32)>,
+    times: HashMap<Uuid, ImportTimes>,
+}
+
+fn publish(
+    cache: &SharedViewProjectionCache,
+    observed: Option<&Arc<RecentFacts>>,
+    next: Arc<RecentFacts>,
+    updated: Option<u64>,
+) {
+    let mut inner = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(current) = &inner.recent {
+        // Only compare heads within a single history. Across spaces or epochs,
+        // replace only the exact snapshot observed before opening the reader.
+        let same_history =
+            current.space == next.space && current.version.epoch == next.version.epoch;
+        let unchanged = observed.is_some_and(|base| Arc::ptr_eq(base, current));
+        if same_history {
+            if current.version.change_head > next.version.change_head
+                || (current.version == next.version
+                    && (!unchanged || current.applied == next.applied))
+            {
+                return;
+            }
+        } else if !unchanged {
+            return;
+        }
+    }
+    let previous = inner.recent.replace(next);
+    if let Some(count) = updated {
+        inner.stats.incremental_updates += 1;
+        inner.stats.incremental_entities_updated += count;
+        inner.stats.last_incremental_entities_updated = count;
+    }
+    drop(inner);
+    drop(previous);
+}
+
 pub(in crate::library::views::engine) async fn index(
-    owner: &Owner,
+    engine: &AppViewEngine<'_>,
     query: &AppViewQuery,
     space: &ItemSpaceKey,
     version: &ItemReadVersion,
     applied_key: &[(u64, u32)],
 ) -> Result<Option<Vec<IndexedRow>>, ConnectError> {
+    let Some(owner) = engine.library.local_owner() else {
+        return Ok(None);
+    };
+    let observed = engine
+        .projections
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .recent
+        .clone();
+    let base = observed
+        .as_ref()
+        .filter(|f| f.space == *space && f.version.epoch == version.epoch);
+    if let Some(base) = base
+        && base.version == *version
+        && base.applied == applied_key
+    {
+        return rows(query, base).map(Some);
+    }
     let read = owner
         .storage(|store| {
             Box::pin(async move {
@@ -44,16 +116,48 @@ pub(in crate::library::views::engine) async fn index(
     let Some(read) = read else {
         return Ok(None);
     };
-    let times = read_imports(&read, space, version, applied_key)
+    let delta = if let Some(base) = base
+        && base.version.change_head < version.change_head
+    {
+        engine
+            .library
+            .change_summary_since(
+                &base.version,
+                version,
+                MAX_INCREMENTAL_SUMMARY_PAGES,
+                MAX_INCREMENTAL_TOUCHED_ITEMS,
+            )
+            .await?
+            .map(|summary| (base.as_ref(), summary))
+    } else {
+        None
+    };
+    let (times, updated) = read_imports(&read, space, version, applied_key, delta)
         .await
         .map_err(item_error)?;
+    let facts = Arc::new(RecentFacts {
+        space: space.clone(),
+        version: version.clone(),
+        applied: applied_key.to_vec(),
+        times,
+    });
+    publish(
+        &engine.projections,
+        observed.as_ref(),
+        Arc::clone(&facts),
+        updated,
+    );
+    rows(query, &facts).map(Some)
+}
+
+fn rows(query: &AppViewQuery, facts: &RecentFacts) -> Result<Vec<IndexedRow>, ConnectError> {
     let tz = resolve_group_tz(query)?;
-    let mut rows = Vec::with_capacity(times.len());
-    for (work_id, imports) in times.into_values() {
+    let mut rows = Vec::with_capacity(facts.times.len());
+    for (work_id, imports) in &facts.times {
         // Only the ID and import fields participate in this exact query. Never
         // install this temporary sort input in the incremental projection.
         let fact = ProjectedWorkFact {
-            work_id,
+            work_id: work_id.to_string(),
             ..Default::default()
         };
         let latest_import_ms = imports.resolve_latest_import_ms(&tz);
@@ -72,7 +176,7 @@ pub(in crate::library::views::engine) async fn index(
             sort_keys,
         });
     }
-    Ok(Some(rows))
+    Ok(rows)
 }
 
 async fn read_imports(
@@ -80,7 +184,8 @@ async fn read_imports(
     space: &ItemSpaceKey,
     version: &ItemReadVersion,
     applied_key: &[(u64, u32)],
-) -> ItemResult<HashMap<i64, (String, ImportTimes)>> {
+    delta: Option<(&RecentFacts, ItemChangeSummary)>,
+) -> ItemResult<(HashMap<Uuid, ImportTimes>, Option<u64>)> {
     let tx = read.begin().await?;
     let state = Store::item_state_in_transaction(&tx, space).await?;
     if ItemReadVersion::from(&state) != *version
@@ -93,22 +198,130 @@ async fn read_imports(
             return Err(ItemError::Schema);
         }
         tx.commit().await?;
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), None));
     };
 
-    let works = tx.query_all(&live_works(space_id)).await?;
-    let mut times = HashMap::with_capacity(works.len());
+    let patch = if let Some((base, summary)) = delta {
+        let changed = summary
+            .touched_item_ids
+            .union(&summary.edge_endpoint_ids)
+            .map(|id| Uuid::parse_str(id).map_err(|_| ItemError::Schema))
+            .collect::<ItemResult<Vec<_>>>()?;
+        affected_ids(&tx, space_id, changed)
+            .await?
+            .map(|ids| (base, ids))
+    } else {
+        None
+    };
+    let mut batches = Vec::new();
+    if let Some((_, ids)) = &patch {
+        for batch in ids.chunks(SQL_BATCH) {
+            batches.push(read_batch(&tx, space_id, Some(batch)).await?);
+        }
+    } else {
+        batches.push(read_batch(&tx, space_id, None).await?);
+    }
+    // Release the WAL reader before parsing Artifact JSON or copying the snapshot.
+    tx.commit().await?;
+    let mut fresh = HashMap::new();
+    for (mut works, artifacts) in batches {
+        include_artifacts(&mut works, artifacts)?;
+        fresh.extend(works.into_values());
+    }
+    let Some((base, ids)) = patch else {
+        return Ok((fresh, None));
+    };
+    let mut times = base.times.clone();
+    // Count live recomputations and actual removals, never non-Work endpoints.
+    let mut count = fresh.len() as u64;
+    for id in ids {
+        if !fresh.contains_key(&id) && times.remove(&id).is_some() {
+            count += 1;
+        }
+    }
+    times.extend(fresh);
+    Ok((times, Some(count)))
+}
+
+fn local_keys(space_id: i64, ids: &[Uuid]) -> SelectStatement {
+    Query::select()
+        .column("local_id")
+        .from("weft_item")
+        .and_where(Expr::col("space_id").eq(space_id))
+        .and_where(Expr::col("item_id").is_in(ids.iter().map(|id| id.as_bytes().to_vec())))
+        .take()
+}
+
+fn parents(space_id: i64, relation: &'static str, ids: &[Uuid]) -> SelectStatement {
+    Query::select()
+        .distinct()
+        .column(("p", "item_id"))
+        .from_as("weft_item_edge", "e")
+        .cross_join("weft_item".into_table_ref().alias("p"))
+        .and_where(Expr::col(("e", "space_id")).eq(space_id))
+        .and_where(Expr::col(("e", "relation_id")).eq(name_id(space_id, relation)))
+        .and_where(Expr::col(("e", "alive")).eq(true))
+        .and_where(Expr::col(("e", "child_key")).in_subquery(local_keys(space_id, ids)))
+        .and_where(Expr::col(("p", "local_id")).equals(("e", "parent_key")))
+        .and_where(Expr::col(("p", "space_id")).eq(space_id))
+        .limit(MAX_INCREMENTAL_TOUCHED_ITEMS as u64 + 1)
+        .take()
+}
+
+// Deleted edges already contribute both endpoints. Follow surviving incoming
+// edges without filtering either item's current type or liveness: deleting a
+// File or removing its type can invalidate the last witness of an Artifact.
+async fn affected_ids(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    changed: Vec<Uuid>,
+) -> ItemResult<Option<Vec<Uuid>>> {
+    let mut candidates = HashSet::<Uuid>::from_iter(changed.iter().copied());
+    let mut children = changed;
+    for relation in [ARTIFACT_FILE_RELATION, WORK_ARTIFACT_RELATION] {
+        for batch in children.chunks(SQL_BATCH) {
+            for row in tx.query_all(&parents(space_id, relation, batch)).await? {
+                let bytes: Vec<u8> = row.try_get("", "item_id")?;
+                candidates.insert(Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?);
+                if candidates.len() > MAX_INCREMENTAL_TOUCHED_ITEMS {
+                    return Ok(None);
+                }
+            }
+        }
+        children = candidates.iter().copied().collect();
+    }
+    Ok(Some(children))
+}
+
+type LocalWorks = HashMap<i64, (Uuid, ImportTimes)>;
+
+async fn read_batch(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    ids: Option<&[Uuid]>,
+) -> ItemResult<(LocalWorks, Vec<QueryResult>)> {
+    let mut work_query = live_works(space_id);
+    if let Some(ids) = ids {
+        work_query.and_where(Expr::col(("t", "owner_key")).in_subquery(local_keys(space_id, ids)));
+    }
+    let works = tx.query_all(&work_query).await?;
+    let mut times = LocalWorks::with_capacity(works.len());
     for row in works {
         let bytes: Vec<u8> = row.try_get("", "item_id")?;
-        let id = uuid::Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
-        times.insert(
-            row.try_get("", "local_id")?,
-            (id.to_string(), ImportTimes::default()),
-        );
+        let id = Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
+        times.insert(row.try_get("", "local_id")?, (id, ImportTimes::default()));
     }
-    let artifacts = tx.query_all(&live_artifacts(space_id)).await?;
-    tx.commit().await?;
+    let mut artifact_query = live_artifacts(space_id);
+    if ids.is_some() {
+        if times.is_empty() {
+            return Ok((times, Vec::new()));
+        }
+        artifact_query.and_where(Expr::col(("wa", "parent_key")).is_in(times.keys().copied()));
+    }
+    Ok((times, tx.query_all(&artifact_query).await?))
+}
 
+fn include_artifacts(times: &mut LocalWorks, artifacts: Vec<QueryResult>) -> ItemResult<()> {
     for row in artifacts {
         // An edge can outlive its parent. Membership also checks the live Work type.
         let key: i64 = row.try_get("", "parent_key")?;
@@ -122,7 +335,7 @@ async fn read_imports(
             imports.include([latest, latest_day, first, first_day].map(|v| v.as_i64()));
         }
     }
-    Ok(times)
+    Ok(())
 }
 
 // The Item projection uses space-local dictionary IDs for both types and relations.
@@ -213,6 +426,47 @@ mod tests {
         sea_query::{ExplainStatement, SqliteQueryBuilder},
     };
 
+    #[test]
+    fn recent_imports_rejects_late_and_duplicate_publications() {
+        let cache = SharedViewProjectionCache::new();
+        let snapshot = |epoch: &str, change_head| {
+            Arc::new(RecentFacts {
+                space: ItemSpaceKey {
+                    app_id: "trove".into(),
+                    workspace_id: "recent".into(),
+                },
+                version: ItemReadVersion {
+                    epoch: epoch.into(),
+                    change_head,
+                },
+                applied: vec![],
+                times: HashMap::new(),
+            })
+        };
+        let base = snapshot("first", 1);
+        publish(&cache, None, base.clone(), None);
+        let latest = snapshot("first", 3);
+        publish(&cache, Some(&base), latest.clone(), Some(2));
+        publish(&cache, Some(&base), snapshot("first", 2), Some(1));
+        publish(&cache, Some(&base), snapshot("first", 3), Some(2));
+        assert!(Arc::ptr_eq(
+            cache.0.lock().unwrap().recent.as_ref().unwrap(),
+            &latest
+        ));
+
+        let reset = snapshot("next", 1);
+        publish(&cache, Some(&latest), reset.clone(), None);
+        publish(&cache, Some(&latest), snapshot("first", 4), Some(1));
+        assert!(Arc::ptr_eq(
+            cache.0.lock().unwrap().recent.as_ref().unwrap(),
+            &reset
+        ));
+        let stats = cache.stats();
+        assert_eq!(stats.incremental_updates, 1);
+        assert_eq!(stats.incremental_entities_updated, 2);
+        assert_eq!(stats.work_projections, 0);
+    }
+
     #[tokio::test]
     async fn recent_imports_uses_indexed_sqlite_lookups_and_checks_snapshot() {
         let dir = tempfile::tempdir().unwrap();
@@ -227,10 +481,14 @@ mod tests {
         let read = store.read_connection();
         assert!(!std::ptr::eq(read, store.connection()));
         assert!(matches!(
-            read_imports(read, &space, &version, &[(1, 1)]).await,
+            read_imports(read, &space, &version, &[(1, 1)], None).await,
             Err(ItemError::StaleVersion)
         ));
-        for (query, edge_lookup) in [(live_works(1), false), (live_artifacts(1), true)] {
+        for (query, edge_lookup) in [
+            (live_works(1), false),
+            (live_artifacts(1), true),
+            (parents(1, ARTIFACT_FILE_RELATION, &[Uuid::nil()]), false),
+        ] {
             let (sql, values) = ExplainStatement::new()
                 .statement(query)
                 .query_plan()

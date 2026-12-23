@@ -951,6 +951,120 @@ async fn sqlite_recent_imports_matches_generic_pages_and_invalidates_old_cursors
     owner.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn sqlite_recent_imports_refreshes_shared_witnesses_edges_and_work_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, generic) = open_library(&dir, "recent-delta").await;
+    let local = Library::local(owner.clone(), "recent-delta");
+    let engine = local.view_engine();
+    let spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|p| p.id == "recent_imports")
+        .unwrap()
+        .spec;
+    let (_, artifacts, files) = seed_work_with_artifacts(
+        &generic,
+        "First",
+        None,
+        vec![SeededArtifactSpec {
+            title: "Image",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(1_700_000_000_000),
+            first_import_ms: None,
+            representations: vec![("first.jpg", "original", true, 500)],
+        }],
+    )
+    .await;
+    let (second, _, _) = seed_work_with_artifacts(&generic, "Second", None, vec![]).await;
+    let edge = generic
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Link {
+                temp_id: "shared".into(),
+                parent: ItemRef::Id(second.clone()),
+                child: ItemRef::Id(artifacts[0].clone()),
+                relation: WORK_ARTIFACT_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                properties: Default::default(),
+                order: ItemOrderTarget::End,
+            }],
+        )
+        .await
+        .unwrap()
+        .created_edges["shared"]
+        .clone();
+    let check = async |updates: u64, touched: u64| {
+        let page = engine
+            .query_spec(&spec, ViewQueryRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            page,
+            generic
+                .view_engine()
+                .query_spec(&spec, ViewQueryRequest::default())
+                .await
+                .unwrap()
+        );
+        let stats = engine.projection_stats();
+        assert_eq!(stats.work_projections, 0);
+        assert_eq!(stats.incremental_updates, updates);
+        assert_eq!(stats.last_incremental_entities_updated, touched);
+    };
+    check(0, 0).await;
+    seed_work_with_artifacts(&generic, "Unrelated", None, vec![]).await;
+    check(1, 1).await;
+    let file = ItemRef::Id(files[0].clone());
+    let artifact = ItemRef::Id(artifacts[0].clone());
+    let work = ItemRef::Id(second);
+    for (i, (mutation, touched)) in [
+        (ItemMutation::Delete { item: file.clone() }, 2),
+        (ItemMutation::Restore { item: file }, 2),
+        (
+            ItemMutation::Delete {
+                item: artifact.clone(),
+            },
+            2,
+        ),
+        (ItemMutation::Restore { item: artifact }, 2),
+        (
+            ItemMutation::Unlink {
+                edge_id: edge.clone(),
+            },
+            2,
+        ),
+        (
+            ItemMutation::RemoveType {
+                item: work.clone(),
+                type_id: WORK_TYPE.into(),
+            },
+            1,
+        ),
+        (
+            ItemMutation::AddType {
+                item: work.clone(),
+                type_id: WORK_TYPE.into(),
+            },
+            1,
+        ),
+        (ItemMutation::RestoreEdge { edge_id: edge }, 2),
+        (ItemMutation::Delete { item: work.clone() }, 1),
+        (ItemMutation::Restore { item: work }, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        generic.apply(new_id(), None, vec![mutation]).await.unwrap();
+        check(i as u64 + 2, touched).await;
+    }
+    drop((local, generic));
+    owner.close().await.unwrap();
+}
+
 // ============================================================================
 // A06: Explicit Work Rating Clear (0 / Clear deletes property), 1..=5 stars ->
 //      20..=100, historical 0 stays Present, 79 != >= 80, locks & OCC

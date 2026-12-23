@@ -490,6 +490,8 @@ struct SimilarProjectionKey {
 }
 
 struct ProjectionCacheInner {
+    #[cfg(not(target_arch = "wasm32"))]
+    recent: Option<Arc<works::recent::RecentFacts>>,
     work_projections: BTreeMap<WorkProjectionKey, works::WorkProjectionState>,
     similar_projections: BTreeMap<SimilarProjectionKey, similar::SimilarProjectionState>,
     clock: u64,
@@ -502,6 +504,8 @@ struct SharedViewProjectionCache(Arc<Mutex<ProjectionCacheInner>>);
 impl SharedViewProjectionCache {
     fn new() -> Self {
         Self(Arc::new(Mutex::new(ProjectionCacheInner {
+            #[cfg(not(target_arch = "wasm32"))]
+            recent: None,
             work_projections: BTreeMap::new(),
             similar_projections: BTreeMap::new(),
             clock: 0,
@@ -985,9 +989,8 @@ impl<'a> AppViewEngine<'a> {
         #[cfg(not(target_arch = "wasm32"))]
         if *scope == ItemQueryScope::All
             && *query == super::presets::recent_imports_query()
-            && let Some(owner) = self.library.local_owner()
             && let Some(rows) =
-                works::recent::index(owner, query, space, read_version, applied_key).await?
+                works::recent::index(self, query, space, read_version, applied_key).await?
         {
             return Ok(rows);
         }
