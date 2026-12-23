@@ -2514,6 +2514,7 @@ pub struct ViewSession {
     generation: u64,
     revision: u64,
     read_version: Option<ItemReadVersion>,
+    pending_observation: Option<ItemReadVersion>,
     definition_version: Option<ItemVersion>,
     read_only_ceiling: bool,
     can_write_views: bool,
@@ -2606,6 +2607,7 @@ impl ViewSession {
             generation: 1,
             revision: 0,
             read_version: None,
+            pending_observation: None,
             definition_version: None,
             read_only_ceiling: false,
             can_write_views: true,
@@ -2758,6 +2760,52 @@ impl ViewSession {
         }
         if let Some((_, id)) = self.prev_page_slot.take() {
             cx.cancel(id);
+        }
+    }
+
+    // Heads are ordered only within one library epoch.
+    fn covers(version: &ItemReadVersion, observed: &ItemReadVersion) -> bool {
+        version.epoch == observed.epoch && version.change_head >= observed.change_head
+    }
+
+    fn observe_change(&mut self, observed: &ItemReadVersion) {
+        if observed.epoch.trim().is_empty()
+            || matches!(self.phase, ViewPhase::PermissionDenied)
+            || self
+                .read_version
+                .iter()
+                .chain(&self.pending_observation)
+                .any(|version| Self::covers(version, observed))
+        {
+            return;
+        }
+
+        // A watch emits its initial state before the first page may have arrived.
+        self.pending_observation = Some(observed.clone());
+        if self.read_version.is_some()
+            && matches!(
+                self.refresh_notice,
+                None | Some(RefreshNotice::NewItemsAvailable { .. })
+            )
+        {
+            self.refresh_notice = Some(RefreshNotice::NewItemsAvailable {
+                version: observed.clone(),
+            });
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    fn accept_read_version(&mut self, version: &ItemReadVersion) {
+        self.read_version = Some(version.clone());
+        let Some(observed) = &self.pending_observation else {
+            return;
+        };
+        if Self::covers(version, observed) {
+            self.pending_observation = None;
+        } else if self.refresh_notice.is_none() {
+            self.refresh_notice = Some(RefreshNotice::NewItemsAvailable {
+                version: observed.clone(),
+            });
         }
     }
 
@@ -3068,6 +3116,7 @@ impl ViewSession {
         self.visible_row_ids.clear();
         self.total_rows = 0;
         self.read_version = None;
+        self.pending_observation = None;
         self.refresh_notice = None;
         self.directory_mount = None;
         self.resolved_media = None;
@@ -3408,12 +3457,12 @@ impl ViewSession {
         self.directory_checkpoint_base_index = active.checkpoint_base_index;
         self.total_rows = active.rows.len() as u64;
         self.directory_mount = recovery.mount;
-        self.read_version = Some(version.clone());
         self.directory_retries = 0;
         self.last_refresh_error = None;
         if matches!(self.refresh_notice, Some(RefreshNotice::CursorInvalidated)) {
             self.refresh_notice = None;
         }
+        self.accept_read_version(version);
         self.phase = if self.pages.is_empty() {
             ViewPhase::Empty
         } else {
@@ -3617,7 +3666,7 @@ impl ViewSession {
                 version: version.clone(),
             });
         }
-        self.read_version = Some(version.clone());
+        self.accept_read_version(version);
         self.total_rows = *total_rows;
         self.phase = if self.pages.is_empty() {
             ViewPhase::Empty
@@ -4765,12 +4814,7 @@ impl Feature for ViewSession {
                     }
                 }
                 ViewIntent::ExternalChangeObserved { new_version } => {
-                    if self.read_version.as_ref() != Some(new_version) {
-                        self.refresh_notice = Some(RefreshNotice::NewItemsAvailable {
-                            version: new_version.clone(),
-                        });
-                        self.revision = self.revision.saturating_add(1);
-                    }
+                    self.observe_change(new_version);
                 }
                 ViewIntent::TargetedWorkInvalidated {
                     work_id,
@@ -4982,6 +5026,9 @@ impl Feature for ViewSession {
                     }
                 }
                 ViewIntent::ApplyRefresh => {
+                    if self.read_version.is_none() && self.primary_query_slot.is_some() {
+                        return;
+                    }
                     self.refresh_notice = None;
                     let dir = match self.anchor.clone() {
                         Some(anchor) => PageRequestDirection::Relocate { anchor },
@@ -5265,19 +5312,17 @@ impl Feature for ViewSession {
                         self.recover_page(matches!(direction, PageRequestDirection::Next), 1, cx);
                         return;
                     }
-                    self.read_version = Some(read_version.clone());
                     if self.definition_version.is_none()
                         && let Some(ver) = page.verified_definition_version.clone()
                     {
                         self.definition_version = Some(ver);
                     }
                     self.total_rows = *total_rows;
-                    if !matches!(
-                        self.refresh_notice,
-                        Some(RefreshNotice::NewItemsAvailable { .. })
-                    ) {
+                    // Only replacing the window can satisfy a refresh notice.
+                    if !continuation {
                         self.refresh_notice = None;
                     }
+                    self.accept_read_version(read_version);
                     self.last_refresh_error = None;
                     self.underlying_view_stale = false;
                     if let Some(mount) = directory_mount {
@@ -5422,7 +5467,7 @@ impl Feature for ViewSession {
                     }
                     self.search.readiness = *readiness;
                     if let Some(rv) = read_version {
-                        self.read_version = Some(rv.clone());
+                        self.accept_read_version(rv);
                     }
                     self.total_rows = *total_rows;
                     match direction {
@@ -5776,9 +5821,9 @@ impl Feature for ViewSession {
                         cx.cancel_slot(&mut self.primary_query_slot);
                         // Advance generation so any stale cursors from the old seed are strictly rejected.
                         let _ = self.bump_generation();
-                        self.read_version = Some(rv.clone());
                         self.total_rows = total_rows.unwrap_or(loaded_page.rows.len() as u64);
                         self.refresh_notice = None;
+                        self.accept_read_version(rv);
                         self.pages.clear();
                         if !loaded_page.rows.is_empty() {
                             self.pages.push_back(loaded_page.clone());

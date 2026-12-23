@@ -11014,6 +11014,181 @@ fn view_session_prev_recovers_deleted_edge_and_bounds_repeated_version_changes()
     );
 }
 
+fn initial_view_page(generation: u64, head: u64) -> ViewReply {
+    ViewReply::PageLoaded {
+        generation,
+        direction: PageRequestDirection::Initial,
+        read_version: read_ver(head),
+        page: sample_page(vec![sample_row("first", None, None, false)], None, None),
+        total_rows: 1,
+        anchor_row_id: None,
+        directory_mount: None,
+    }
+}
+
+#[test]
+fn view_session_watch_waits_for_first_page_and_ignores_old_heartbeats() {
+    for head in [4, 5, 6] {
+        let mut store = Store::new(ViewSession::new(
+            "watch",
+            "recent_imports",
+            preset_spec("recent_imports"),
+        ));
+        let open = store.send(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        });
+        let [Effect::Run { id, .. }] = open.step.effects.as_slice() else {
+            panic!()
+        };
+        for new_version in [read_ver(3), read_ver(5), read_ver(5), read_ver(4)] {
+            let watch = store.send(ViewIntent::ExternalChangeObserved { new_version });
+            assert_eq!(watch.view, open.view);
+            assert!(watch.step.effects.is_empty());
+        }
+        let ready = store.receive(*id, initial_view_page(open.view.generation, head));
+        assert_eq!(ready.view.phase, ViewPhase::Ready);
+        assert_eq!(
+            ready.view.refresh_notice,
+            (head < 5).then(|| RefreshNotice::NewItemsAvailable {
+                version: read_ver(5)
+            })
+        );
+        for new_version in [read_ver(head), read_ver(5), read_ver(3)] {
+            assert_eq!(
+                store
+                    .send(ViewIntent::ExternalChangeObserved { new_version })
+                    .view,
+                ready.view
+            );
+        }
+    }
+}
+
+#[test]
+fn view_session_watch_preserves_definition_notice_and_pending_epoch_change() {
+    let mut store = Store::new(ViewSession::new(
+        "watch",
+        "recent_imports",
+        preset_spec("recent_imports"),
+    ));
+    let open = store.send(ViewIntent::ApplyRefresh);
+    let [Effect::Run { id, .. }] = open.step.effects.as_slice() else {
+        panic!()
+    };
+    let ready = store.receive(*id, initial_view_page(open.view.generation, 7));
+    let changed = store.send(ViewIntent::ExternalChangeObserved {
+        new_version: read_ver(8),
+    });
+    assert_eq!(changed.view.revision, ready.view.revision + 1);
+    assert_eq!(
+        changed.view.refresh_notice,
+        Some(RefreshNotice::NewItemsAvailable {
+            version: read_ver(8)
+        })
+    );
+    assert_eq!(
+        store
+            .send(ViewIntent::ExternalChangeObserved {
+                new_version: read_ver(8)
+            })
+            .view,
+        changed.view
+    );
+
+    // Refresh can race the watch and return a page from before the change.
+    for head in [7, 8] {
+        let refresh = store.send(ViewIntent::ApplyRefresh);
+        let [Effect::Run { id, .. }] = refresh.step.effects.as_slice() else {
+            panic!()
+        };
+        let loaded = store.receive(*id, initial_view_page(refresh.view.generation, head));
+        assert_eq!(loaded.view.refresh_notice.is_some(), head == 7);
+    }
+
+    let reload = store.send(ViewIntent::DefinitionRefreshed {
+        view_id: "recent_imports".into(),
+        spec: Box::new(preset_spec("recent_imports")),
+        rerandomized_scope: None,
+    });
+    let [Effect::Run { id, .. }] = reload.step.effects.as_slice() else {
+        panic!()
+    };
+    assert!(matches!(
+        reload.view.refresh_notice,
+        Some(RefreshNotice::DefinitionUpdated { .. })
+    ));
+    let version = ItemReadVersion {
+        epoch: "epoch-2".into(),
+        change_head: 0,
+    };
+    let watch = store.send(ViewIntent::ExternalChangeObserved {
+        new_version: version.clone(),
+    });
+    assert_eq!(watch.view, reload.view);
+    let loaded = store.receive(*id, initial_view_page(reload.view.generation, 9));
+    assert_eq!(
+        loaded.view.refresh_notice,
+        Some(RefreshNotice::NewItemsAvailable { version })
+    );
+}
+
+#[test]
+fn view_session_directory_deadline_allows_retry_without_restarting_first_page() {
+    let mut store = Store::new(ViewSession::new("retry", "native", preset_spec("native")));
+    let open = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Initial,
+    });
+    let [Effect::Run { id, .. }] = open.step.effects.as_slice() else {
+        panic!()
+    };
+    let error = UiError::new(UiErrorCode::DeadlineExceeded, "directory read timed out");
+    let failed = store.receive(
+        *id,
+        ViewReply::Failed {
+            generation: open.view.generation,
+            direction: Some(PageRequestDirection::Initial),
+            error: error.clone(),
+        },
+    );
+    assert_eq!(failed.view.phase, ViewPhase::Error { error });
+    assert!(failed.view.last_refresh_error.is_some_and(|e| e.retryable));
+    assert!(failed.step.effects.is_empty());
+
+    let retry = store.send(ViewIntent::ApplyRefresh);
+    let [
+        Effect::Run {
+            id: fresh,
+            work:
+                ViewWork::QueryPage {
+                    direction: PageRequestDirection::Initial,
+                    cursor: None,
+                    ..
+                },
+        },
+    ] = retry.step.effects.as_slice()
+    else {
+        panic!()
+    };
+    assert!(retry.view.generation > open.view.generation);
+    let duplicate = store.send(ViewIntent::ApplyRefresh);
+    assert!(duplicate.step.effects.is_empty());
+    assert_eq!(duplicate.view, retry.view);
+    assert_eq!(
+        store
+            .receive(*id, initial_view_page(open.view.generation, 1))
+            .view,
+        retry.view
+    );
+    let ready = store.receive(*fresh, initial_view_page(retry.view.generation, 2));
+    assert_eq!(ready.view.phase, ViewPhase::Ready);
+    assert!(ready.view.last_refresh_error.is_none());
+    assert_eq!(ready.view.rows[0].row_id, "first");
+
+    let refresh = store.send(ViewIntent::ApplyRefresh);
+    let newer = store.send(ViewIntent::ApplyRefresh);
+    assert!(newer.view.generation > refresh.view.generation);
+}
+
 #[test]
 fn view_session_directory_initial_reopens_after_import_and_bounds_retries() {
     use PageRequestDirection::Initial;
