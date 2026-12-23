@@ -412,6 +412,7 @@ final class ViewPaneViewController: UIViewController {
     private var lastRestoredAnchorKey: String?
     private var wasSearchActive = false
     private var lastSyncedWorkspaceContext: ViewPaneContext?
+    private var pendingSearchQuery: String?
     private var isAdjustingScrollOffset = false
     private struct ViewportReport: Equatable {
         let generation: UInt64
@@ -512,6 +513,9 @@ final class ViewPaneViewController: UIViewController {
         self.sessionId = sessionId
         self.viewId = viewId
         self.initialContext = initialContext
+        if let query = initialContext?.searchQuery, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pendingSearchQuery = query
+        }
         self.inspectorController = InspectorViewController(host: host, paneId: paneId)
         super.init(nibName: nil, bundle: nil)
     }
@@ -624,16 +628,11 @@ final class ViewPaneViewController: UIViewController {
                 return
             }
             // A failed first read must wait for a user action, even with a saved search.
-            if case .error = snapshot.phase { return }
-            // B01/B08: Restore cloned/rehydrated search query in collapsed icon+query badge form!
-            if let query = self.initialContext?.searchQuery, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                await self.host.restoreSearchContextIfNeeded(
-                    sessionId: self.sessionId,
-                    searchQuery: query,
-                    selection: self.initialContext?.selection,
-                    anchor: self.initialContext?.anchor
-                )
+            switch snapshot.phase {
+            case .error, .disconnected: return
+            default: break
             }
+            await self.restorePendingSearch()
             // 3A-P1-13: Replay measured content width immediately after ViewSession opens.
             let measuredWidth = Double(self.contentArea.bounds.width)
             if measuredWidth > 20 {
@@ -644,6 +643,16 @@ final class ViewPaneViewController: UIViewController {
                 )
             }
         }
+    }
+
+    private func restorePendingSearch() async {
+        guard let query = pendingSearchQuery else { return }
+        await host.restoreSearchContextIfNeeded(
+            sessionId: sessionId, searchQuery: query, selection: initialContext?.selection, anchor: initialContext?.anchor
+        )
+        guard let snapshot = currentSnapshot, snapshot.search.isActive, snapshot.search.queryText == query else { return }
+        pendingSearchQuery = nil
+        syncContextToWorkspaceIfChanged(snapshot)
     }
 
     private func dispatchViewIntent(_ intent: ViewIntent) {
@@ -830,6 +839,7 @@ final class ViewPaneViewController: UIViewController {
     }
 
     func exitSearch() {
+        pendingSearchQuery = nil
         rowMenuGeneration &+= 1
         searchDebounceTask?.cancel()
         // ExitSearch already collapses the input. Avoid a second snapshot and reload on blur.
@@ -993,6 +1003,7 @@ final class ViewPaneViewController: UIViewController {
         if toolbarView.searchField.markedTextRange != nil {
             return
         }
+        pendingSearchQuery = nil
         let text = toolbarView.searchField.text ?? ""
         searchDebounceTask?.cancel()
         if immediateDebounceForTesting {
@@ -2168,6 +2179,8 @@ final class ViewPaneViewController: UIViewController {
     }
 
     private func syncContextToWorkspaceIfChanged(_ snapshot: ViewSnapshot) {
+        // The native open context omits the saved search. Never persist its intermediate plain view.
+        guard pendingSearchQuery == nil else { return }
         let context = ViewPaneContext(
             viewId: snapshot.viewId,
             layout: snapshot.layout,
@@ -2210,24 +2223,38 @@ final class ViewPaneViewController: UIViewController {
         phaseRetryButton.isHidden = !canRetry || host.isClosed || host.isAuthorizationRevoked
     }
 
+    private func canRetryFirstPage(_ snapshot: ViewSnapshot) -> Bool {
+        guard snapshot.rows.isEmpty, !host.isClosed, !host.isAuthorizationRevoked else { return false }
+        switch snapshot.phase {
+        case .disconnected: return snapshot.lastRefreshError?.retryable ?? true
+        case let .error(error): return error.retryable
+        default: return false
+        }
+    }
+
     @objc private func handlePhaseRetry() {
         guard firstPageTask == nil, !phaseRetryButton.isHidden, !host.isClosed, !host.isAuthorizationRevoked else { return }
         guard let snapshot = currentSnapshot else {
             openSession()
             return
         }
-        guard snapshot.rows.isEmpty, case let .error(error) = snapshot.phase, error.retryable else { return }
+        guard canRetryFirstPage(snapshot) else { return }
         firstPageTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.firstPageTask = nil }
             guard let current = self.currentSnapshot, current.generation == snapshot.generation,
-                  current.phase == snapshot.phase, current.rows.isEmpty else { return }
-            _ = await self.host.dispatchView(sessionId: self.sessionId, .applyRefresh)
+                  current.phase == snapshot.phase, self.canRetryFirstPage(current) else { return }
+            if let query = self.pendingSearchQuery, !current.search.isActive || current.search.queryText != query {
+                await self.restorePendingSearch()
+            } else {
+                self.pendingSearchQuery = nil
+                _ = await self.host.dispatchView(sessionId: self.sessionId, .applyRefresh)
+            }
         }
     }
 
     private func renderPhaseBanner(_ snapshot: ViewSnapshot) {
-        phaseRetryButton.isHidden = true
+        phaseRetryButton.isHidden = !canRetryFirstPage(snapshot)
         phaseBannerView.accessibilityIdentifier = "trove.view.phase-banner"
         switch snapshot.phase {
         case .indexPreparing:
@@ -2262,7 +2289,6 @@ final class ViewPaneViewController: UIViewController {
             phaseBannerLabel.text = err.code == .deadlineExceeded
                 ? "Loading items timed out."
                 : "Couldn’t load items."
-            phaseRetryButton.isHidden = !snapshot.rows.isEmpty || !err.retryable
         case .idle, .loading, .ready, .closed:
             if snapshot.search.isActive && snapshot.search.readiness == .preparing {
                 phaseBannerView.isHidden = false

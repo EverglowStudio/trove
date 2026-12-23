@@ -61,6 +61,7 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
         var revision: UInt64 = 1
         var snapshot: WorkspaceSnapshot
         var resizeCommits: [Bool] = []
+        var contextUpdates: [ViewPaneContext] = []
         var preview: (tabId: String, splitId: String, ratio: Double)?
     }
 
@@ -69,6 +70,7 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
     private let factChannel = StreamChannel<UiFactEvent>()
 
     var resizeCommits: [Bool] { box.withLock { $0.resizeCommits } }
+    var contextUpdates: [ViewPaneContext] { box.withLock { $0.contextUpdates } }
 
     init(initial: WorkspaceSnapshot) {
         self.box = LockedBox(State(revision: 1, snapshot: initial))
@@ -329,6 +331,7 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                    let ctx = try? UiJson.decode(ViewPaneContext.self, from: String(decoding: data, as: UTF8.self)),
                    let tab = tabs[tabId]
                 {
+                    s.contextUpdates.append(ctx)
                     let updatedRoot = Self.updateViewPane(in: tab.root, paneId: paneId) { vs in
                         ViewPaneState(
                             sessionId: vs.sessionId,
@@ -996,15 +999,18 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                     s.receivedRemovedFromFilterPatches.append(removed)
                 }
 
-            case "submit_search":
+            case "update_search_text", "submit_search":
+                let text = obj["text"] as? String ?? search.queryText
                 search = SearchUiState(
-                    isActive: !search.queryText.isEmpty,
-                    inputExpanded: search.inputExpanded,
-                    queryText: search.queryText,
+                    isActive: !text.isEmpty,
+                    inputExpanded: kind == "update_search_text" || search.inputExpanded,
+                    queryText: text,
                     readiness: .ready,
                     restoreContext: search.restoreContext
                 )
-                if search.isActive && !s.searchPagedDataset.isEmpty {
+                if text == "__no_hits__" {
+                    phase = .empty
+                } else if search.isActive && !s.searchPagedDataset.isEmpty {
                     s.searchWindowStartPage = 0
                     s.searchWindowPageCount = 1
                     let endIdx = min(s.searchPagedDataset.count, s.pageSize)
@@ -1177,11 +1183,9 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                 }
                 search = SearchUiState(isActive: search.isActive, inputExpanded: true, queryText: search.queryText, readiness: search.readiness, restoreContext: nil)
 
-            case "update_search_text":
-                let text = obj["text"] as? String ?? ""
-                search = SearchUiState(isActive: !text.isEmpty, inputExpanded: true, queryText: text, readiness: search.readiness, restoreContext: nil)
-                if text == "__no_hits__" {
-                    phase = .empty
+            case "set_visible":
+                if let first = obj["first_visible_row_id"] as? String, rows.contains(where: { $0.rowId == first }) {
+                    anchor = ViewAnchor(rowId: first, lastKnownKeys: nil)
                 }
 
             case "exit_search":
@@ -3504,13 +3508,14 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     private func makeSplitWorkspace(
         ratio: Double = 0.35,
-        mediaPaneCount: Int = 1
+        mediaPaneCount: Int = 1,
+        viewContext: ViewPaneContext = ViewPaneContext(viewId: "recent_imports", layout: .list)
     ) -> WorkspaceSnapshot {
         let viewPane = Pane(
             paneId: "pane-view-1",
             kind: .view(ViewPaneState(
                 sessionId: "sess-view-1",
-                context: ViewPaneContext(viewId: "recent_imports", layout: .list)
+                context: viewContext
             ))
         )
         let media1 = Pane(
@@ -3625,9 +3630,20 @@ final class WorkspaceUIKitContracts: XCTestCase {
     }
 
     func testRetryableFirstPageRefreshesExistingSessionOnce() async throws {
+        try await checkFirstPageRetry(
+            phase: .error(UiError(code: .deadlineExceeded, message: "private detail", retryable: true)),
+            banner: "Loading items timed out."
+        )
+    }
+
+    func testDisconnectedFirstPageRefreshesExistingSessionOnce() async throws {
+        // Unavailable becomes Disconnected without an embedded UiError for ordinary views.
+        try await checkFirstPageRetry(phase: .disconnected, banner: "Disconnected.")
+    }
+
+    private func checkFirstPageRetry(phase: ViewPhase, banner: String) async throws {
         let driver = ContractViewDriver(initial: ViewSnapshot(
-            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent",
-            phase: .error(UiError(code: .deadlineExceeded, message: "private detail", retryable: true))
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent", phase: phase
         ))
         let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()), views: ["sess-view-1": driver])
         let host = try UiHostController(appDriver: app)
@@ -3637,13 +3653,14 @@ final class WorkspaceUIKitContracts: XCTestCase {
         )
         pane.loadViewIfNeeded()
         await pane.firstPageTask?.value
-        XCTAssertEqual(pane.visiblePhaseBannerText, "Loading items timed out.")
+        XCTAssertEqual(pane.visiblePhaseBannerText, banner)
         XCTAssertFalse(driver.receivedIntents.contains("apply_refresh"))
         driver.stageSnapshot(ViewSnapshot(
             sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent", generation: 2,
             rows: [ViewRow(rowId: "new", workId: "work", title: "Imported")]
         ))
         let retry = try XCTUnwrap(findView(withAccessibilityId: "trove.view.phase-retry", in: pane.view) as? UIButton)
+        XCTAssertFalse(retry.isHidden)
         retry.sendActions(for: .touchUpInside)
         retry.sendActions(for: .touchUpInside)
         await pane.firstPageTask?.value
@@ -3652,6 +3669,90 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertNil(pane.visiblePhaseBannerText)
         XCTAssertEqual(driver.receivedIntents.filter { $0 == "apply_refresh" }.count, 1)
         XCTAssertEqual(app.openViewCallCountBySession.withLock { $0["sess-view-1"] }, 1)
+    }
+
+    func testDisconnectedRetryPreservesCachedRowsAndHonorsRevocation() async throws {
+        let cached = ViewRow(rowId: "cached", workId: "one", title: "Cached")
+        let driver = ContractViewDriver(initial: ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent", phase: .disconnected, rows: [cached]
+        ))
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()), views: ["sess-view-1": driver])
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: "sess-view-1", viewId: "recent_imports"
+        )
+        pane.loadViewIfNeeded()
+        await pane.firstPageTask?.value
+        let retry = try XCTUnwrap(findView(withAccessibilityId: "trove.view.phase-retry", in: pane.view) as? UIButton)
+        XCTAssertTrue(retry.isHidden)
+        XCTAssertEqual(pane.currentSnapshot?.rows, [cached])
+        await host.handleAuthorizationRevoked(reason: "Revoked")
+        retry.sendActions(for: .touchUpInside)
+        XCTAssertEqual(pane.currentSnapshot?.phase, .permissionDenied)
+        XCTAssertTrue(pane.currentSnapshot?.rows.isEmpty == true)
+        XCTAssertTrue(retry.isHidden)
+        XCTAssertNil(pane.firstPageTask)
+        XCTAssertFalse(driver.receivedIntents.contains("apply_refresh"))
+    }
+
+    func testFailedFirstPageRestoresSavedSearchOnlyOnRetryWithoutClearingWorkspace() async throws {
+        let saved = ViewPaneContext(
+            viewId: "recent_imports", layout: .list, selection: "hit-2",
+            anchor: ViewAnchor(rowId: "hit-1", lastKnownKeys: nil), searchQuery: "Hit"
+        )
+        let workspace = ContractWorkspaceDriver(initial: makeSplitWorkspace(viewContext: saved))
+        let hits = [
+            ViewRow(rowId: "hit-1", workId: "one", title: "Hit one"),
+            ViewRow(rowId: "hit-2", workId: "two", title: "Hit two"),
+        ]
+        // ViewOpenContextInput does not read search_query. Only the search intent can return these hits.
+        let driver = ContractViewDriver(initial: ViewSnapshot(
+            sessionId: "sess-view-1", viewId: saved.viewId, title: "Recent",
+            phase: .error(UiError(code: .deadlineExceeded, message: "timeout", retryable: true))
+        ), searchPagedDataset: hits)
+        let app = ContractAppDriver(workspace: workspace, views: ["sess-view-1": driver])
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: "sess-view-1",
+            viewId: saved.viewId, initialContext: saved
+        )
+        pane.loadViewIfNeeded()
+        await pane.firstPageTask?.value
+        XCTAssertTrue(workspace.contextUpdates.isEmpty)
+        let synced = XCTestExpectation(description: "Restored search context reached the workspace")
+        let token = host.observeWorkspace { snapshot in
+            if !workspace.contextUpdates.isEmpty,
+               snapshot.activeTab?.root.findPane("pane-view-1")?.viewState?.context == saved {
+                synced.fulfill()
+            }
+        }
+        defer { host.removeWorkspaceObserver(token) }
+        XCTAssertFalse(driver.receivedIntents.contains("enter_search"))
+        XCTAssertEqual(pane.currentSnapshot?.search.isActive, false)
+        let retry = try XCTUnwrap(findView(withAccessibilityId: "trove.view.phase-retry", in: pane.view) as? UIButton)
+        XCTAssertFalse(retry.isHidden)
+        retry.sendActions(for: .touchUpInside)
+        retry.sendActions(for: .touchUpInside)
+        await pane.firstPageTask?.value
+
+        let restored = try XCTUnwrap(pane.currentSnapshot)
+        XCTAssertEqual(restored.phase, .ready)
+        XCTAssertEqual(restored.rows, hits)
+        XCTAssertEqual(restored.selection, saved.selection)
+        XCTAssertEqual(restored.anchor, saved.anchor)
+        XCTAssertEqual(restored.search.queryText, saved.searchQuery)
+        XCTAssertTrue(restored.search.isActive)
+        XCTAssertFalse(restored.search.inputExpanded)
+        XCTAssertTrue(retry.isHidden)
+        XCTAssertEqual(driver.receivedIntents.filter {
+            ["apply_refresh", "update_search_text", "submit_search", "request_page"].contains($0)
+        }, ["update_search_text"])
+        XCTAssertEqual(app.openViewCallCountBySession.withLock { $0["sess-view-1"] }, 1)
+        let result = await XCTWaiter.fulfillment(of: [synced], timeout: 5)
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(workspace.contextUpdates, [saved])
     }
 
     // MARK: A01 + A08: Compact List Density (>= 14 rows at 1024x600), Sticky Header Drag Never Sorts, Narrow Auto-Collapse

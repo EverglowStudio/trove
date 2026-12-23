@@ -2099,8 +2099,8 @@ final class UiHostController {
             return
         }
         _ = await dispatchView(sessionId: sessionId, .enterSearch)
+        // UpdateSearchText already starts the Rust query. SubmitSearch would restart it.
         _ = await dispatchView(sessionId: sessionId, .updateSearchText(text: searchQuery))
-        _ = await dispatchView(sessionId: sessionId, .submitSearch)
         _ = await dispatchView(sessionId: sessionId, .collapseSearchInput)
         if let selection {
             _ = await dispatchView(sessionId: sessionId, .select(rowId: selection))
@@ -4492,11 +4492,15 @@ final class UiHostController {
                 listColumnPrefs: loadListColumnPreferences(forViewId: context.viewId)
             )
             let contextJson = try? UiJson.encode(payload)
-            _ = try? await ensureViewSession(
+            guard let opened = try? await ensureViewSession(
                 sessionId: toSessionId,
                 viewId: context.viewId,
                 contextJson: contextJson
-            )
+            ) else { return }
+            switch opened.phase {
+            case .error, .disconnected: return
+            default: break
+            }
             if let searchQuery = context.searchQuery, !searchQuery.isEmpty {
                 await restoreSearchContextIfNeeded(
                     sessionId: toSessionId,
