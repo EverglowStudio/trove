@@ -952,6 +952,87 @@ async fn sqlite_recent_imports_matches_generic_pages_and_invalidates_old_cursors
 }
 
 #[tokio::test]
+async fn sqlite_recent_imports_cold_ranges_match_generic_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, generic) = open_library(&dir, "recent-ranges").await;
+    let spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|p| p.id == "recent_imports")
+        .unwrap()
+        .spec;
+
+    // Keep dated Works at both ends and the midpoint of the local key range.
+    let gap = async || {
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let batch = (0..128)
+                .map(|i| ItemMutation::Create {
+                    temp_id: format!("w{i}"),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                    title: format!("Unlinked {i}"),
+                    properties: [(SOURCE_PROVIDER.into(), "fixture".into())].into(),
+                    file: None,
+                })
+                .collect();
+            let seeded = generic.apply(new_id(), None, batch).await.unwrap();
+            ids.extend(seeded.created_items.into_values());
+        }
+        ids
+    };
+    let image = |day: i64| SeededArtifactSpec {
+        title: "Image",
+        media_kind: "image",
+        media_mime: "image/jpeg",
+        page_ordinal: 1,
+        latest_import_ms: Some(1_700_000_000_000 + day * 86_400_000),
+        first_import_ms: None,
+        representations: vec![("image.jpg", "original", true, 500)],
+    };
+    let (first, _, _) = seed_work_with_artifacts(&generic, "First", None, vec![image(2)]).await;
+    let mut undated = gap().await;
+    let mut missing = image(4);
+    missing.representations.clear();
+    let (middle, _, _) =
+        seed_work_with_artifacts(&generic, "Middle", None, vec![image(1), missing]).await;
+    undated.extend(gap().await);
+    let (last, _, _) = seed_work_with_artifacts(&generic, "Last", None, vec![image(3)]).await;
+    undated.sort();
+    let mut expected = vec![last, first, middle];
+    expected.extend(undated);
+
+    let local = Library::local(owner.clone(), "recent-ranges");
+    let engine = local.view_engine();
+    let mut cursor = None;
+    for ids in expected.chunks(128) {
+        let request = ViewQueryRequest {
+            limit: 128,
+            cursor,
+            ..Default::default()
+        };
+        let page = engine.query_spec(&spec, request.clone()).await.unwrap();
+        assert_eq!(
+            page,
+            generic
+                .view_engine()
+                .query_spec(&spec, request)
+                .await
+                .unwrap()
+        );
+        assert_eq!(page.total_rows, 515);
+        assert_eq!(page.rows.len(), ids.len());
+        for (row, id) in page.rows.iter().zip(ids) {
+            assert_eq!(&row.row_id, id);
+        }
+        cursor = page.next_cursor;
+    }
+    assert!(cursor.is_none());
+    assert_eq!(engine.projection_stats().work_projections, 0);
+    drop((local, generic));
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_recent_imports_refreshes_shared_witnesses_edges_and_work_membership() {
     let dir = tempfile::tempdir().unwrap();
     let (owner, generic) = open_library(&dir, "recent-delta").await;

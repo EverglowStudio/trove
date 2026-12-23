@@ -1,4 +1,4 @@
-//! Index the built-in Recent Imports query from one SQLite WAL snapshot.
+//! Index the built-in Recent Imports query at one verified SQLite Item version.
 //! Only the normal page hydrator reads full facts, titles and representations.
 use super::super::{
     AppViewEngine, MAX_INCREMENTAL_SUMMARY_PAGES, MAX_INCREMENTAL_TOUCHED_ITEMS,
@@ -186,15 +186,9 @@ async fn read_imports(
     applied_key: &[(u64, u32)],
     delta: Option<(&RecentFacts, ItemChangeSummary)>,
 ) -> ItemResult<(HashMap<Uuid, ImportTimes>, Option<u64>)> {
-    let tx = read.begin().await?;
-    let state = Store::item_state_in_transaction(&tx, space).await?;
-    if ItemReadVersion::from(&state) != *version
-        || canonical_applied_version_key(&state.applied_version) != applied_key
-    {
-        return Err(ItemError::StaleVersion);
-    }
+    let (tx, has_items) = checked_reader(read, space, version, applied_key).await?;
     let Some(space_id) = space_exists_in(&tx, space).await? else {
-        if state.item_count != 0 {
+        if has_items {
             return Err(ItemError::Schema);
         }
         tx.commit().await?;
@@ -213,24 +207,48 @@ async fn read_imports(
     } else {
         None
     };
-    let mut batches = Vec::new();
-    if let Some((_, ids)) = &patch {
-        for batch in ids.chunks(SQL_BATCH) {
-            batches.push(read_batch(&tx, space_id, Some(batch)).await?);
+    let Some((base, ids)) = patch else {
+        let mut works = read_works(&tx, space_id, None).await?;
+        if works.len() <= SQL_BATCH {
+            let artifacts = read_artifacts(&tx, space_id, &works).await?;
+            tx.commit().await?;
+            include_artifacts(&mut works, artifacts)?;
+        } else {
+            // Release the first connection before acquiring any more. Split
+            // the covering relation index at a live Work key, not at a row
+            // offset: fan-out and missing edges must never split a Work.
+            tx.commit().await?;
+            let mut keys: Vec<_> = works.keys().copied().collect();
+            let middle = keys.len() / 2;
+            let pivot = *keys.select_nth_unstable(middle).1;
+            let partition = |lower: bool| async move {
+                let (tx, _) = checked_reader(read, space, version, applied_key).await?;
+                let key = Expr::col(("wa", "parent_key"));
+                let mut query = live_artifacts(space_id);
+                query.and_where(if lower { key.lt(pivot) } else { key.gte(pivot) });
+                let rows = tx.query_all(&query).await?;
+                tx.commit().await?;
+                Ok::<_, ItemError>(rows)
+            };
+            // Drain both reads on failure and publish only a complete version.
+            let (left, right) = futures::join!(partition(true), partition(false));
+            include_artifacts(&mut works, left?)?;
+            include_artifacts(&mut works, right?)?;
         }
-    } else {
-        batches.push(read_batch(&tx, space_id, None).await?);
+        return Ok((works.into_values().collect(), None));
+    };
+    let mut batches = Vec::new();
+    for batch in ids.chunks(SQL_BATCH) {
+        let works = read_works(&tx, space_id, Some(batch)).await?;
+        let artifacts = read_artifacts(&tx, space_id, &works).await?;
+        batches.push((works, artifacts));
     }
-    // Release the WAL reader before parsing Artifact JSON or copying the snapshot.
     tx.commit().await?;
     let mut fresh = HashMap::new();
     for (mut works, artifacts) in batches {
         include_artifacts(&mut works, artifacts)?;
         fresh.extend(works.into_values());
     }
-    let Some((base, ids)) = patch else {
-        return Ok((fresh, None));
-    };
     let mut times = base.times.clone();
     // Count live recomputations and actual removals, never non-Work endpoints.
     let mut count = fresh.len() as u64;
@@ -295,11 +313,27 @@ async fn affected_ids(
 
 type LocalWorks = HashMap<i64, (Uuid, ImportTimes)>;
 
-async fn read_batch(
+async fn checked_reader(
+    read: &DatabaseConnection,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    applied_key: &[(u64, u32)],
+) -> ItemResult<(DatabaseTransaction, bool)> {
+    let tx = read.begin().await?;
+    let state = Store::item_state_in_transaction(&tx, space).await?;
+    if ItemReadVersion::from(&state) != *version
+        || canonical_applied_version_key(&state.applied_version) != applied_key
+    {
+        return Err(ItemError::StaleVersion);
+    }
+    Ok((tx, state.item_count != 0))
+}
+
+async fn read_works(
     tx: &DatabaseTransaction,
     space_id: i64,
     ids: Option<&[Uuid]>,
-) -> ItemResult<(LocalWorks, Vec<QueryResult>)> {
+) -> ItemResult<LocalWorks> {
     let mut work_query = live_works(space_id);
     if let Some(ids) = ids {
         work_query.and_where(Expr::col(("t", "owner_key")).in_subquery(local_keys(space_id, ids)));
@@ -311,14 +345,20 @@ async fn read_batch(
         let id = Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
         times.insert(row.try_get("", "local_id")?, (id, ImportTimes::default()));
     }
-    let mut artifact_query = live_artifacts(space_id);
-    if ids.is_some() {
-        if times.is_empty() {
-            return Ok((times, Vec::new()));
-        }
-        artifact_query.and_where(Expr::col(("wa", "parent_key")).is_in(times.keys().copied()));
+    Ok(times)
+}
+
+async fn read_artifacts(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    works: &LocalWorks,
+) -> ItemResult<Vec<QueryResult>> {
+    if works.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok((times, tx.query_all(&artifact_query).await?))
+    let mut query = live_artifacts(space_id);
+    query.and_where(Expr::col(("wa", "parent_key")).is_in(works.keys().copied()));
+    Ok(tx.query_all(&query).await?)
 }
 
 fn include_artifacts(times: &mut LocalWorks, artifacts: Vec<QueryResult>) -> ItemResult<()> {
