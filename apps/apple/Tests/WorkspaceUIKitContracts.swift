@@ -926,6 +926,12 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         var emittedFacts: [UiFactEvent] = []
         let env: UiSnapshotEnvelope = try box.withLock { s in
             s.receivedIntents.append(kind)
+            if kind == "apply_refresh", let next = s.unpublishedSnapshot {
+                s.revision += 1
+                s.snapshot = next
+                s.unpublishedSnapshot = nil
+                return UiSnapshotEnvelope(revision: s.revision, generation: next.generation, json: try UiJson.encode(next))
+            }
             var snap = s.snapshot
             var cols = snap.listColumns
             var search = snap.search
@@ -3187,6 +3193,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let openMediaSequenceFromViewCount = LockedBox(0)
     let lastSequenceOpenAnchor = LockedBox<(rowId: String?, memberIndex: UInt32?, fileId: String?)?>(nil)
     let openViewCallCountBySession = LockedBox<[String: Int]>([:])
+    let nextOpenError = LockedBox<UiError?>(nil)
     let openViewDelayMs = LockedBox<UInt64>(0)
     let deferMediaOpenForNewStages = LockedBox(false)
     let attachedManagementDrivers = LockedBox<[SpyManagementDriver]>([])
@@ -3244,6 +3251,12 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
         let decodedCtx = contextJson.flatMap { try? UiJson.decode(ViewOpenContextPayload.self, from: $0) }
         if let decodedCtx {
             openedContextPayloads.withLock { $0[sessionId] = decodedCtx }
+        }
+        if let error = nextOpenError.withLock({ value in
+            defer { value = nil }
+            return value
+        }) {
+            throw error
         }
         return viewDrivers.withLock { map in
             if let existing = map[sessionId] { return existing }
@@ -3556,6 +3569,89 @@ final class WorkspaceUIKitContracts: XCTestCase {
             tabs: ["tab-main": tab],
             closed: false
         )
+    }
+
+    func testHiddenTabDefersOpeningAndKeepsSplitControllersAcrossSelection() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        _ = await host.dispatchWorkspace(.addViewTab(
+            tabId: "later", viewId: "other", title: "Other", layout: .list, select: false
+        ))
+        let tree = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(tree, size: CGSize(width: 1100, height: 700))
+        let first = try XCTUnwrap(tree.viewPaneController(for: "pane-view-1"))
+        let media = try XCTUnwrap(tree.mediaStageController(for: "pane-media-1"))
+        let later = try XCTUnwrap(tree.viewPaneController(for: "pane-later"))
+        await first.firstPageTask?.value
+        XCTAssertNotNil(first.currentSnapshot)
+        XCTAssertFalse(later.isViewLoaded)
+        XCTAssertNil(app.openViewCallCountBySession.withLock { $0["sess-later"] })
+
+        _ = await host.dispatchWorkspace(.selectTab(tabId: "later"))
+        await later.firstPageTask?.value
+        XCTAssertEqual(later.currentSnapshot?.viewId, "other")
+        XCTAssertTrue(media.isViewLoaded)
+        _ = await host.dispatchWorkspace(.selectTab(tabId: "tab-main"))
+        XCTAssertTrue(tree.viewPaneController(for: "pane-view-1") === first)
+        XCTAssertTrue(tree.mediaStageController(for: "pane-media-1") === media)
+        XCTAssertEqual(app.openViewCallCountBySession.withLock { $0["sess-view-1"] }, 1)
+    }
+
+    func testFailedOpenRetriesOriginalContextOnlyOnTap() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        app.nextOpenError.withLock { $0 = UiError(code: .unavailable, message: "private detail", retryable: true) }
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: "sess-view-1", viewId: "recent_imports",
+            initialContext: ViewPaneContext(viewId: "recent_imports", layout: .list, selection: "row-hit-2", searchQuery: "Hit")
+        )
+        pane.loadViewIfNeeded()
+        XCTAssertEqual(pane.visiblePhaseBannerText, "Loading items…")
+        await pane.firstPageTask?.value
+        XCTAssertNil(pane.currentSnapshot)
+        XCTAssertEqual(pane.visiblePhaseBannerText, "Couldn’t open this view.")
+        let retry = try XCTUnwrap(findView(withAccessibilityId: "trove.view.phase-retry", in: pane.view) as? UIButton)
+        XCTAssertFalse(retry.isHidden)
+        retry.sendActions(for: .touchUpInside)
+        XCTAssertFalse(retry.isEnabled)
+        retry.sendActions(for: .touchUpInside)
+        await pane.firstPageTask?.value
+        XCTAssertEqual(pane.currentSnapshot?.selection, "row-hit-2")
+        XCTAssertEqual(pane.currentSnapshot?.search.queryText, "Hit")
+        XCTAssertEqual(app.openViewCallCountBySession.withLock { $0["sess-view-1"] }, 2)
+        XCTAssertNil(pane.visiblePhaseBannerText)
+    }
+
+    func testRetryableFirstPageRefreshesExistingSessionOnce() async throws {
+        let driver = ContractViewDriver(initial: ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent",
+            phase: .error(UiError(code: .deadlineExceeded, message: "private detail", retryable: true))
+        ))
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()), views: ["sess-view-1": driver])
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: "sess-view-1", viewId: "recent_imports"
+        )
+        pane.loadViewIfNeeded()
+        await pane.firstPageTask?.value
+        XCTAssertEqual(pane.visiblePhaseBannerText, "Loading items timed out.")
+        XCTAssertFalse(driver.receivedIntents.contains("apply_refresh"))
+        driver.stageSnapshot(ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent", generation: 2,
+            rows: [ViewRow(rowId: "new", workId: "work", title: "Imported")]
+        ))
+        let retry = try XCTUnwrap(findView(withAccessibilityId: "trove.view.phase-retry", in: pane.view) as? UIButton)
+        retry.sendActions(for: .touchUpInside)
+        retry.sendActions(for: .touchUpInside)
+        await pane.firstPageTask?.value
+        XCTAssertEqual(pane.currentSnapshot?.rows.first?.rowId, "new")
+        XCTAssertTrue(retry.isHidden)
+        XCTAssertNil(pane.visiblePhaseBannerText)
+        XCTAssertEqual(driver.receivedIntents.filter { $0 == "apply_refresh" }.count, 1)
+        XCTAssertEqual(app.openViewCallCountBySession.withLock { $0["sess-view-1"] }, 1)
     }
 
     // MARK: A01 + A08: Compact List Density (>= 14 rows at 1024x600), Sticky Header Drag Never Sorts, Narrow Auto-Collapse

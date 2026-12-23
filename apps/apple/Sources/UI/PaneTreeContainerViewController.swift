@@ -291,9 +291,11 @@ final class PaneTreeContainerViewController: UIViewController {
                 if let mediaVC = vc as? MediaStageViewController {
                     host.retainMediaParticipantForRetirement(paneId: paneId, participant: mediaVC)
                 }
-                vc.willMove(toParent: nil)
-                vc.view.removeFromSuperview()
-                vc.removeFromParent()
+                if vc.parent === self {
+                    vc.willMove(toParent: nil)
+                    vc.viewIfLoaded?.removeFromSuperview()
+                    vc.removeFromParent()
+                }
             }
             if let wrapper = paneWrappers.removeValue(forKey: paneId) {
                 wrapper.removeFromSuperview()
@@ -360,11 +362,10 @@ final class PaneTreeContainerViewController: UIViewController {
                 }
             }
 
-            addChild(controller)
-            controller.view.frame = wrapper.bounds
-            controller.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            wrapper.addSubview(controller.view)
-            controller.didMove(toParent: self)
+            // Media participates in playback even offscreen. A view opens its session on first attachment.
+            if controller is MediaStageViewController {
+                attach(controller, to: wrapper)
+            }
 
             wrapper.isHidden = true
             canvasView.addSubview(wrapper)
@@ -374,13 +375,21 @@ final class PaneTreeContainerViewController: UIViewController {
         }
     }
 
+    private func attach(_ controller: UIViewController, to wrapper: PaneWrapperView) {
+        addChild(controller)
+        controller.view.frame = wrapper.bounds
+        controller.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        wrapper.addSubview(controller.view)
+        controller.didMove(toParent: self)
+    }
+
     func recomputeAndApplyLayout() {
         guard let ws = currentWorkspace, let activeTab = ws.activeTab else {
             return
         }
-        let canvasBounds = canvasView.bounds
-        let width = Double(canvasBounds.width > 1 ? canvasBounds.width : view.bounds.width)
-        let height = Double(canvasBounds.height > 1 ? canvasBounds.height : view.bounds.height)
+        // Before the first layout, the controller's default bounds can expose a split that will be stacked.
+        let width = Double(canvasView.bounds.width)
+        let height = Double(canvasView.bounds.height)
         guard width > 1, height > 1 else { return }
 
         guard let layout = host.computeWorkspaceLayout(width: width, height: height, chrome: layoutChrome) else {
@@ -399,7 +408,8 @@ final class PaneTreeContainerViewController: UIViewController {
                 wrapper.isHidden = true
                 continue
             }
-            if computed.degradation.stackedHidden {
+            let viewVC = paneControllers[paneId] as? ViewPaneViewController
+            if computed.degradation.stackedHidden || (ws.activeFixedEntry != nil && viewVC != nil) {
                 wrapper.isHidden = true
                 continue
             }
@@ -407,7 +417,10 @@ final class PaneTreeContainerViewController: UIViewController {
             wrapper.frame = computed.frame.cgRect
             wrapper.setFocused(paneId == focusedPaneId)
 
-            if let viewVC = paneControllers[paneId] as? ViewPaneViewController {
+            if let viewVC {
+                if viewVC.parent == nil {
+                    attach(viewVC, to: wrapper)
+                }
                 viewVC.applyDegradation(computed.degradation)
             }
         }

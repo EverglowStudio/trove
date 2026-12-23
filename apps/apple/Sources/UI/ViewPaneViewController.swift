@@ -399,7 +399,9 @@ final class ViewPaneViewController: UIViewController {
     private var connectionToken: UUID?
     private var targetStatusToken: UUID?
     private var thumbnailImageToken: UUID?
-    private var sessionOpenTask: Task<Void, Never>?
+    private(set) var firstPageTask: Task<Void, Never>? {
+        didSet { phaseRetryButton.isEnabled = firstPageTask == nil }
+    }
     private var lastReportedWidth: Double = 0
     private var searchDebounceTask: Task<Void, Never>?
     private var resigningForSearchExit = false
@@ -439,8 +441,9 @@ final class ViewPaneViewController: UIViewController {
     // Banners stack (collapses to 0pt when both phase banner & conflict banner are hidden)
     private let bannersStackView = UIStackView()
     // Phase banner (IndexPreparing / IndexCatchingUp / Empty / Error / Disconnected / PermissionDenied)
-    private let phaseBannerView = UIView()
+    private let phaseBannerView = UIStackView()
     private let phaseBannerLabel = UILabel()
+    private let phaseRetryButton = UIButton(type: .system)
     // Concurrent view-definition OCC conflict banner (G02/G03)
     private let conflictBannerView = UIView()
     private let conflictBannerLabel = UILabel()
@@ -578,53 +581,57 @@ final class ViewPaneViewController: UIViewController {
             self?.applyDecodedThumbnail(key: key, image: image)
         }
 
-        // 3A-P1-8, 3A-P1-13 & B01/B08: Restore initial context (including searchQuery!) + persisted device
-        // list column preferences, and replay measured viewport width right after async ViewSession acquisition!
-        let openContextJson: String?
-        if let ctx = initialContext {
-            let payload = ViewOpenContextPayload(
-                layout: ctx.layout,
-                columnPath: ctx.columnPath,
-                queryOverrideJson: ctx.queryOverrideJson,
-                selection: ctx.selection,
-                anchor: ctx.anchor,
-                searchQuery: ctx.searchQuery,
-                listColumnPrefs: host.loadListColumnPreferences(forViewId: viewId)
-            )
-            openContextJson = try? UiJson.encode(payload)
-        } else if let savedPrefs = host.loadListColumnPreferences(forViewId: viewId) {
-            let payload = ViewOpenContextPayload(listColumnPrefs: savedPrefs)
-            openContextJson = try? UiJson.encode(payload)
-        } else {
-            openContextJson = nil
-        }
+        openSession()
+    }
 
-        let initialBatchContext = initialContext?.batchContext
-        let initialSearchQuery = initialContext?.searchQuery
-        let initialSelection = initialContext?.selection
-        let initialAnchor = initialContext?.anchor
+    private func openContextJson() throws -> String? {
+        guard let ctx = initialContext else { return nil }
+        return try UiJson.encode(ViewOpenContextPayload(
+            layout: ctx.layout,
+            columnPath: ctx.columnPath,
+            queryOverrideJson: ctx.queryOverrideJson,
+            selection: ctx.selection,
+            anchor: ctx.anchor,
+            searchQuery: ctx.searchQuery,
+            listColumnPrefs: host.loadListColumnPreferences(forViewId: viewId)
+        ))
+    }
 
-        sessionOpenTask = Task { @MainActor [weak self] in
+    private func openSession() {
+        guard firstPageTask == nil else { return }
+        if currentSnapshot == nil { showLoadingBanner() }
+        firstPageTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            if let batchCtx = initialBatchContext {
-                _ = try? await self.host.openBatchViewSession(
-                    sessionId: self.sessionId,
-                    context: batchCtx
-                )
-            } else {
-                _ = try? await self.host.ensureViewSession(
-                    sessionId: self.sessionId,
-                    viewId: self.viewId,
-                    contextJson: openContextJson
-                )
+            defer { self.firstPageTask = nil }
+            do {
+                if self.currentSnapshot == nil {
+                    if let batch = self.initialContext?.batchContext {
+                        try await self.host.openBatchViewSession(sessionId: self.sessionId, context: batch)
+                    } else {
+                        try await self.host.ensureViewSession(
+                            sessionId: self.sessionId, viewId: self.viewId, contextJson: self.openContextJson()
+                        )
+                    }
+                }
+            } catch {
+                if self.currentSnapshot == nil {
+                    self.showOpenFailure(canRetry: (error as? UiError)?.retryable ?? true)
+                }
+                return
             }
+            guard let snapshot = self.currentSnapshot else {
+                self.showOpenFailure(canRetry: false)
+                return
+            }
+            // A failed first read must wait for a user action, even with a saved search.
+            if case .error = snapshot.phase { return }
             // B01/B08: Restore cloned/rehydrated search query in collapsed icon+query badge form!
-            if let query = initialSearchQuery, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let query = self.initialContext?.searchQuery, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 await self.host.restoreSearchContextIfNeeded(
                     sessionId: self.sessionId,
                     searchQuery: query,
-                    selection: initialSelection,
-                    anchor: initialAnchor
+                    selection: self.initialContext?.selection,
+                    anchor: self.initialContext?.anchor
                 )
             }
             // 3A-P1-13: Replay measured content width immediately after ViewSession opens.
@@ -642,7 +649,7 @@ final class ViewPaneViewController: UIViewController {
     private func dispatchViewIntent(_ intent: ViewIntent) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.sessionOpenTask?.value
+            await self.firstPageTask?.value
             // Initial layout reports queued during opening must not overwrite a later resize.
             if case let .setAvailableWidth(width) = intent, width != self.lastReportedWidth { return }
             _ = await self.host.dispatchView(sessionId: self.sessionId, intent)
@@ -814,7 +821,7 @@ final class ViewPaneViewController: UIViewController {
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.focusingSearch = false }
-            await self.sessionOpenTask?.value
+            await self.firstPageTask?.value
             while let report = self.viewportReportTask { await report.value }
             _ = await self.host.dispatchView(sessionId: self.sessionId, .enterSearch)
             self.toolbarView.expandSearchField()
@@ -1055,7 +1062,10 @@ final class ViewPaneViewController: UIViewController {
         bannersStackView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bannersStackView)
 
-        phaseBannerView.translatesAutoresizingMaskIntoConstraints = false
+        phaseBannerView.alignment = .center
+        phaseBannerView.spacing = 8
+        phaseBannerView.isLayoutMarginsRelativeArrangement = true
+        phaseBannerView.directionalLayoutMargins = .init(top: 6, leading: 10, bottom: 6, trailing: 10)
         phaseBannerView.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
         phaseBannerView.isHidden = true
         phaseBannerView.accessibilityIdentifier = "trove.view.phase-banner"
@@ -1063,15 +1073,14 @@ final class ViewPaneViewController: UIViewController {
         phaseBannerLabel.font = .systemFont(ofSize: 12, weight: .medium)
         phaseBannerLabel.textColor = .label
         phaseBannerLabel.numberOfLines = 2
-        phaseBannerLabel.translatesAutoresizingMaskIntoConstraints = false
-        phaseBannerView.addSubview(phaseBannerLabel)
+        phaseBannerView.addArrangedSubview(phaseBannerLabel)
 
-        NSLayoutConstraint.activate([
-            phaseBannerLabel.topAnchor.constraint(equalTo: phaseBannerView.topAnchor, constant: 6),
-            phaseBannerLabel.bottomAnchor.constraint(equalTo: phaseBannerView.bottomAnchor, constant: -6),
-            phaseBannerLabel.leadingAnchor.constraint(equalTo: phaseBannerView.leadingAnchor, constant: 10),
-            phaseBannerLabel.trailingAnchor.constraint(equalTo: phaseBannerView.trailingAnchor, constant: -10),
-        ])
+        phaseRetryButton.setTitle("Retry", for: .normal)
+        phaseRetryButton.accessibilityIdentifier = "trove.view.phase-retry"
+        phaseRetryButton.addTarget(self, action: #selector(handlePhaseRetry), for: .touchUpInside)
+        phaseRetryButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        phaseRetryButton.isHidden = true
+        phaseBannerView.addArrangedSubview(phaseRetryButton)
 
         conflictBannerView.translatesAutoresizingMaskIntoConstraints = false
         conflictBannerView.backgroundColor = UIColor.systemRed.withAlphaComponent(0.14)
@@ -1224,7 +1233,7 @@ final class ViewPaneViewController: UIViewController {
         stickyHeaderView.onResizeColumn = { [weak self] fieldKey, newWidth in
             guard let self else { return }
             Task { @MainActor in
-                await self.sessionOpenTask?.value
+                await self.firstPageTask?.value
                 if let updated = await self.host.dispatchView(
                     sessionId: self.sessionId,
                     .resizeListColumn(fieldKey: fieldKey, width: newWidth)
@@ -1237,7 +1246,7 @@ final class ViewPaneViewController: UIViewController {
         stickyHeaderView.onReorderColumn = { [weak self] fromIdx, toIdx in
             guard let self else { return }
             Task { @MainActor in
-                await self.sessionOpenTask?.value
+                await self.firstPageTask?.value
                 if let updated = await self.host.dispatchView(
                     sessionId: self.sessionId,
                     .reorderListColumn(fromIndex: fromIdx, toIndex: toIdx)
@@ -1949,7 +1958,7 @@ final class ViewPaneViewController: UIViewController {
         pendingViewportReport = report
         guard viewportReportTask == nil else { return }
         viewportReportTask = Task { @MainActor [weak self] in
-            await self?.sessionOpenTask?.value
+            await self?.firstPageTask?.value
             while !Task.isCancelled {
                 guard let self else { return }
                 guard let next = self.pendingViewportReport else {
@@ -2187,7 +2196,39 @@ final class ViewPaneViewController: UIViewController {
         toolbarView.setReadOnly(isReadOnly)
     }
 
+    private func showLoadingBanner() {
+        phaseBannerView.isHidden = false
+        phaseBannerView.backgroundColor = .secondarySystemFill
+        phaseBannerLabel.text = "Loading items…"
+        phaseRetryButton.isHidden = true
+    }
+
+    private func showOpenFailure(canRetry: Bool) {
+        phaseBannerView.isHidden = false
+        phaseBannerView.backgroundColor = UIColor.systemRed.withAlphaComponent(0.14)
+        phaseBannerLabel.text = "Couldn’t open this view."
+        phaseRetryButton.isHidden = !canRetry || host.isClosed || host.isAuthorizationRevoked
+    }
+
+    @objc private func handlePhaseRetry() {
+        guard firstPageTask == nil, !phaseRetryButton.isHidden, !host.isClosed, !host.isAuthorizationRevoked else { return }
+        guard let snapshot = currentSnapshot else {
+            openSession()
+            return
+        }
+        guard snapshot.rows.isEmpty, case let .error(error) = snapshot.phase, error.retryable else { return }
+        firstPageTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.firstPageTask = nil }
+            guard let current = self.currentSnapshot, current.generation == snapshot.generation,
+                  current.phase == snapshot.phase, current.rows.isEmpty else { return }
+            _ = await self.host.dispatchView(sessionId: self.sessionId, .applyRefresh)
+        }
+    }
+
     private func renderPhaseBanner(_ snapshot: ViewSnapshot) {
+        phaseRetryButton.isHidden = true
+        phaseBannerView.accessibilityIdentifier = "trove.view.phase-banner"
         switch snapshot.phase {
         case .indexPreparing:
             phaseBannerView.isHidden = false
@@ -2210,7 +2251,7 @@ final class ViewPaneViewController: UIViewController {
         case .disconnected:
             phaseBannerView.isHidden = false
             phaseBannerView.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
-            phaseBannerLabel.text = "Disconnected — showing cached results."
+            phaseBannerLabel.text = snapshot.rows.isEmpty ? "Disconnected." : "Disconnected — showing cached results."
         case .stale:
             phaseBannerView.isHidden = false
             phaseBannerView.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.16)
@@ -2218,26 +2259,28 @@ final class ViewPaneViewController: UIViewController {
         case let .error(err):
             phaseBannerView.isHidden = false
             phaseBannerView.backgroundColor = UIColor.systemRed.withAlphaComponent(0.14)
-            phaseBannerLabel.text = "Error: \(err.message)"
+            phaseBannerLabel.text = err.code == .deadlineExceeded
+                ? "Loading items timed out."
+                : "Couldn’t load items."
+            phaseRetryButton.isHidden = !snapshot.rows.isEmpty || !err.retryable
         case .idle, .loading, .ready, .closed:
             if snapshot.search.isActive && snapshot.search.readiness == .preparing {
                 phaseBannerView.isHidden = false
                 phaseBannerView.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.14)
                 phaseBannerLabel.text = "Building search index…"
-                phaseBannerView.accessibilityIdentifier = "trove.view.phase-banner"
             } else if snapshot.search.isActive && snapshot.search.readiness == .catchingUp {
                 phaseBannerView.isHidden = false
                 phaseBannerView.backgroundColor = UIColor.systemTeal.withAlphaComponent(0.14)
                 phaseBannerLabel.text = "Search index catching up…"
-                phaseBannerView.accessibilityIdentifier = "trove.view.phase-banner"
             } else if let batchCtx = snapshot.batchContext, batchCtx.hasPendingSync {
                 phaseBannerView.isHidden = false
                 phaseBannerView.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
                 phaseBannerLabel.text = "Pending Sync: \(batchCtx.pendingSyncFileIds.count) newly imported file(s) awaiting sync."
                 phaseBannerView.accessibilityIdentifier = "trove.view.batch-pending-sync"
+            } else if snapshot.rows.isEmpty && (snapshot.phase == .idle || snapshot.phase == .loading) {
+                showLoadingBanner()
             } else {
                 phaseBannerView.isHidden = true
-                phaseBannerView.accessibilityIdentifier = "trove.view.phase-banner"
             }
         }
     }
