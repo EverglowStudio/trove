@@ -1552,6 +1552,19 @@ async fn custom_native_mtimes_and_partitions_fixture() {
                     vec![WORK_TYPE.into()],
                     "w-unreg",
                 ),
+                item(
+                    "Work Before Shared",
+                    [
+                        (SOURCE_PROVIDER.into(), serde_json::json!("Before")),
+                        (
+                            TimeField::Published.property().into(),
+                            serde_json::json!(day_late_ms),
+                        ),
+                    ]
+                    .into(),
+                    vec![WORK_TYPE.into()],
+                    "w-before",
+                ),
                 // Undated Artifact for retained_import_day_partitions regression (#22).
                 item(
                     "Undated Art",
@@ -1619,20 +1632,46 @@ async fn custom_native_mtimes_and_partitions_fixture() {
         .created_items[CREATED_VIEW]
         .clone();
     let custom_plan = store.open_mount(view_id.clone()).await.unwrap();
-    let custom_roots = store
-        .page_mount(
-            view_id.clone(),
-            ViewPageRequest {
-                view: custom_plan.definition.identity.clone(),
-                directory: custom_plan.root.clone(),
-                generation: Some(custom_plan.generation.clone()),
-                after: String::new(),
-                limit: 128,
-            },
-        )
+    let root_request = ViewPageRequest {
+        view: custom_plan.definition.identity.clone(),
+        directory: custom_plan.root.clone(),
+        generation: Some(custom_plan.generation.clone()),
+        after: String::new(),
+        limit: 128,
+    };
+    let mounted = store
+        .page_mount(view_id.clone(), root_request.clone())
         .await
-        .unwrap()
-        .entries;
+        .unwrap();
+    let display = store
+        .page_directory_for_display(view_id.clone(), root_request.clone())
+        .await
+        .unwrap();
+    assert_eq!(display, mounted);
+    let custom_roots = mounted.entries;
+
+    // The first three names are unique, but the final provider collides across pages.
+    let mut request = ViewPageRequest {
+        limit: 3,
+        ..root_request
+    };
+    for (expected_more, expected_entries) in
+        [(true, &custom_roots[..3]), (false, &custom_roots[3..])]
+    {
+        let mounted = store
+            .page_mount(view_id.clone(), request.clone())
+            .await
+            .unwrap();
+        let display = store
+            .page_directory_for_display(view_id.clone(), request.clone())
+            .await
+            .unwrap();
+        assert_eq!(display, mounted);
+        assert_eq!(display.has_more, expected_more);
+        assert_eq!(display.entries, expected_entries);
+        assert!(display.entries.last().unwrap().mtime_ns.is_some());
+        request.after = display.through;
+    }
 
     // Verify unknown provider "Shared" got exact semantic mtime via Tier 1B property batching!
     let shared_entries: Vec<_> = custom_roots
@@ -1652,6 +1691,8 @@ async fn custom_native_mtimes_and_partitions_fixture() {
         .iter()
         .find(|entry| matches!(&entry.identity, EntryIdentity::Directory { key } if key.groups.iter().any(|g| matches!(&g.value, GroupValue::Scalar { value: ItemScalar::String(v) } if v == "Shared"))))
         .expect("unregistered Shared partition missing");
+    assert_eq!(unreg_entry.name, "Shared");
+    assert_eq!(alpha_entry.name, "Shared (2)");
     assert_eq!(
         unreg_entry.mtime_ns,
         Some(expected_early_mtime),

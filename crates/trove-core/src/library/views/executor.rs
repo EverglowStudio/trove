@@ -694,8 +694,23 @@ impl<'a, R: ViewRead> Views<'a, R> {
         // These operations contain the generic reader's complete query futures.
         // Keep them out of the public page/lookup state machines, including
         // construction while a saved-view or native callback is being polled.
-        let (mut executed, through, has_more) = self
-            .execute_entries(
+        let context = DirectoryRead {
+            plan: &plan,
+            directory: &request.directory,
+            node,
+        };
+        let (mut executed, through, has_more) = if matches!(names, PageNames::Display)
+            && request.after.is_empty()
+            && request.directory == plan.root
+            && let Operation::Branch {
+                branches,
+                directories: false,
+            } = &node.operation
+            && plan.has_partitioned_native(&request.directory)
+        {
+            Box::pin(self.transparent_page(context, branches, backend, request.limit, true)).await?
+        } else {
+            self.execute_entries(
                 &plan,
                 &request.directory,
                 node,
@@ -703,7 +718,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 backend,
                 request.limit,
             )
-            .await?;
+            .await?
+        };
         if executed.len() > request.limit as usize {
             return Err(name_capacity());
         }
@@ -729,17 +745,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     item.normalize_literal();
                 }
             } else if !fixed_unique_names && !executed.is_empty() {
-                Box::pin(self.date_page_resolve(
-                    DirectoryRead {
-                        plan: &plan,
-                        directory: &request.directory,
-                        node,
-                    },
-                    &selection,
-                    &mut executed,
-                    complete,
-                ))
-                .await?;
+                Box::pin(self.date_page_resolve(context, &selection, &mut executed, complete))
+                    .await?;
             }
             executed.into_iter().map(|item| item.entry).collect()
         } else {
@@ -1915,6 +1922,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 branches,
                 after,
                 limit,
+                false,
             )))
         } else {
             futures::future::Either::Right(Box::pin(
@@ -1929,6 +1937,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         branches: &[Branch],
         after: String,
         limit: u32,
+        display_native: bool,
     ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
         let DirectoryRead {
             plan,
@@ -1958,16 +1967,42 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 &branch.next,
             );
             let (_, branch_selection) = Box::pin(self.resolve(plan, &child)).await?;
-            let (page, through, more) = self
-                .execute_entries(
+            let remaining = limit - entries.len() as u32;
+            // Only the final provider group can see every earlier sibling.
+            let (page, through, more) = if display_native
+                && cursor.branch + 1 == branches.len()
+                && let Operation::Group {
+                    key: key @ Grouping::Property { .. },
+                    direction,
+                    next,
+                } = &branch.next.operation
+            {
+                Box::pin(self.node_page_group(
+                    DirectoryRead {
+                        plan,
+                        directory: &child,
+                        node: &branch.next,
+                    },
+                    branch_selection,
+                    key,
+                    *direction,
+                    next,
+                    cursor.after,
+                    remaining,
+                    Some(&entries),
+                ))
+                .await?
+            } else {
+                self.execute_entries(
                     plan,
                     &child,
                     &branch.next,
                     branch_selection,
                     cursor.after,
-                    limit - entries.len() as u32,
+                    remaining,
                 )
-                .await?;
+                .await?
+            };
             entries.extend(page);
             if more {
                 cursor.after = through;
@@ -2011,9 +2046,9 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 direction,
                 next,
             } => {
-                Box::pin(
-                    self.node_page_group(context, selection, key, *direction, next, after, limit),
-                )
+                Box::pin(self.node_page_group(
+                    context, selection, key, *direction, next, after, limit, None,
+                ))
                 .await
             }
             Operation::OptionalLevel { key, next } => {
@@ -2183,6 +2218,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         next: &Node,
         after: String,
         limit: u32,
+        display_prefix: Option<&[ExecutedEntry]>,
     ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
         let parent = context
             .directory
@@ -2202,6 +2238,29 @@ impl<'a, R: ViewRead> Views<'a, R> {
             limit,
         ))
         .await?;
+        // Display only needs semantic times to order colliding clean names.
+        // Reuse the same group rows for exact rendering if any siblings collide.
+        if let Some(prefix) = display_prefix
+            && !page.has_more
+        {
+            let entries = Box::pin(self.group_entries(
+                context,
+                &selection,
+                key,
+                next,
+                page.entries.clone(),
+                false,
+            ))
+            .await?;
+            let mut names = BTreeSet::new();
+            if prefix
+                .iter()
+                .chain(&entries)
+                .all(|item| names.insert(date_names::normalized_literal(item)))
+            {
+                return Ok((entries, page.through, false));
+            }
+        }
         let entries =
             Box::pin(self.group_entries(context, &selection, key, next, page.entries, true))
                 .await?;

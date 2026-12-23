@@ -333,7 +333,7 @@ pub(super) fn strip_collision_ordinal(name: &str, is_dir: bool) -> Option<(&str,
     (number >= 2).then_some((prefix, extension, number))
 }
 
-fn normalized_literal(item: &ExecutedEntry) -> String {
+pub(super) fn normalized_literal(item: &ExecutedEntry) -> String {
     let is_dir = matches!(item.entry.target, ViewTarget::Directory { .. });
     if item.escaped {
         unescape_to_literal(&item.entry.name, is_dir)
@@ -936,17 +936,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn streaming_date_resolver_handles_over_4096_entries_without_resource_exhausted() {
+    fn listing_stub(total: usize) -> impl ViewRead {
         use crate::library::ItemQueryOrder;
-        use crate::library::views::names::{NameTemplate, NameToken};
         use weft_core::items::{DateCount, DateMember, DateMemberPage, ItemReadVersion};
 
-        struct LargeDayStub {
+        struct ListingStub {
             total: usize,
         }
 
-        impl ViewRead for LargeDayStub {
+        impl ViewRead for ListingStub {
             async fn occurrences(
                 &self,
                 _: Selection,
@@ -978,7 +976,24 @@ mod tests {
                 _: String,
                 _: u32,
             ) -> Result<GroupPage, ConnectError> {
-                unimplemented!()
+                Ok(GroupPage {
+                    entries: vec![GroupRow {
+                        key: GroupValue::Scalar {
+                            value: crate::library::ItemScalar::String("remote".into()),
+                        },
+                        title: "remote".into(),
+                    }],
+                    through: String::new(),
+                    has_more: false,
+                })
+            }
+            async fn group_latest_mtimes(
+                &self,
+                _: &Selection,
+                _: &Grouping,
+                _: &[GroupValue],
+            ) -> Result<BTreeMap<String, i64>, ConnectError> {
+                panic!("unexpected semantic group time query")
             }
             async fn members(
                 &self,
@@ -1115,7 +1130,45 @@ mod tests {
             }
         }
 
-        let stub = LargeDayStub { total: 4_500 };
+        ListingStub { total }
+    }
+
+    #[tokio::test]
+    async fn complete_native_display_skips_semantic_time_reads_for_unique_names() {
+        let reader = listing_stub(0);
+        let definition = presets::native();
+        let views = Views::new(
+            &reader,
+            presets::registry().unwrap(),
+            vec![definition.clone()],
+        )
+        .unwrap();
+        let plan = views.open(&definition.identity).await.unwrap();
+        let page = Box::pin(views.page_inner(
+            ViewPageRequest {
+                view: definition.identity,
+                directory: plan.root,
+                generation: Some(plan.generation.clone()),
+                after: String::new(),
+                limit: 64,
+            },
+            PageNames::Display,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(page.generation, plan.generation);
+        assert!(!page.has_more && page.through.is_empty());
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].name, "local");
+        assert_eq!(page.entries[1].name, "remote");
+        assert_eq!(page.entries[1].mtime_ns, None);
+    }
+
+    #[tokio::test]
+    async fn streaming_date_resolver_handles_over_4096_entries_without_resource_exhausted() {
+        use crate::library::views::names::{NameTemplate, NameToken};
+
+        let stub = listing_stub(4_500);
         let query = QueryRef {
             id: "large-day-query".into(),
             version: 1,
