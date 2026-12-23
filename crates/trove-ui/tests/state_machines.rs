@@ -11143,7 +11143,8 @@ fn view_session_failed_refresh_restores_only_uncovered_watch_notice() {
     let [Effect::Run { id, .. }] = open.step.effects.as_slice() else {
         panic!()
     };
-    store.receive(*id, initial_view_page(open.view.generation, 7));
+    let loaded = store.receive(*id, initial_view_page(open.view.generation, 7));
+    assert!(loaded.view.refresh_notice.is_none());
     let changed = store.send(ViewIntent::ExternalChangeObserved {
         new_version: read_ver(8),
     });
