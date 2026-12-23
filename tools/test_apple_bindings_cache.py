@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -116,6 +118,9 @@ class AppleBindingsCacheTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.cache_dir = self.tmp / "shared-cache"
+        self.prov_dir = self.tmp / "shared-provenance"
+        self.cargo_home = self.tmp / "cargo-home"
+        self.cargo_home.mkdir()
         self.gen_dir = self.tmp / "weft-source/tools/weft-bindgen"
         (self.gen_dir / "src").mkdir(parents=True)
         (self.gen_dir / "Cargo.toml").write_text('[package]\nname = "weft-bindgen"\n')
@@ -184,7 +189,9 @@ class AppleBindingsCacheTests(unittest.TestCase):
         evidence.mkdir(parents=True, exist_ok=True)
         env = {
             "HOME": str(self.tmp),
+            "CARGO_HOME": str(self.cargo_home),
             "TROVE_APPLE_BINDINGS_CACHE_DIR": str(self.cache_dir),
+            "TROVE_APPLE_BINDINGS_PROVENANCE_DIR": str(self.prov_dir),
             "CARGO_BUILD_JOBS": "2",
             "CARGO_INCREMENTAL": "0",
             "IPHONEOS_DEPLOYMENT_TARGET": "16.0",
@@ -296,18 +303,45 @@ class AppleBindingsCacheTests(unittest.TestCase):
         outside.write_text("secret")
         escape.symlink_to(os.path.relpath(outside, escape.parent))
         artifacts, status = apple_sources.restore_apple_bindings_cache(
-            self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS), root_b / ".artifacts/apple/restored", apple.check_package
+            self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS),
+            root_b / ".artifacts/apple/restored", apple.check_package, provenance_dir=self.prov_dir,
         )
         self.assertIsNone(artifacts)
         self.assertTrue(status.startswith("tampered:"), status)
         self.assertFalse((root_b / ".artifacts/apple/restored").exists())
         escape.unlink()
 
+        # Case 2b: Escaping .swiftpm directory symlink injected into cache entry -> rejected cleanly (Finding 4).
+        outside_dir = self.tmp / "outside-swiftpm"
+        outside_dir.mkdir()
+        (outside_dir / "leak.txt").write_text("secret")
+        swiftpm_link = entry_dir / "bindings/artifacts/apple/.swiftpm"
+        swiftpm_link.symlink_to(os.path.relpath(outside_dir, swiftpm_link.parent))
+        artifacts, status = apple_sources.restore_apple_bindings_cache(
+            self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS),
+            root_b / ".artifacts/apple/restored", apple.check_package, provenance_dir=self.prov_dir,
+        )
+        self.assertIsNone(artifacts)
+        self.assertTrue(status.startswith("tampered:"), status)
+        self.assertFalse((root_b / ".artifacts/apple/restored").exists())
+        swiftpm_link.unlink()
+
+        # Case 2c: Even an unexpected real .swiftpm directory in cache entry -> rejected cleanly.
+        swiftpm_link.mkdir()
+        artifacts, status = apple_sources.restore_apple_bindings_cache(
+            self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS),
+            root_b / ".artifacts/apple/restored", apple.check_package, provenance_dir=self.prov_dir,
+        )
+        self.assertIsNone(artifacts)
+        self.assertTrue(status.startswith("tampered:"), status)
+        swiftpm_link.rmdir()
+
         # Case 3: Extra unexpected file in cache entry -> rejected cleanly.
         extra = entry_dir / "bindings/unexpected.txt"
         extra.write_text("injected")
         artifacts, status = apple_sources.restore_apple_bindings_cache(
-            self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS), root_b / ".artifacts/apple/restored", apple.check_package
+            self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS),
+            root_b / ".artifacts/apple/restored", apple.check_package, provenance_dir=self.prov_dir,
         )
         self.assertIsNone(artifacts)
         self.assertTrue(status.startswith("tampered:"), status)
@@ -318,12 +352,165 @@ class AppleBindingsCacheTests(unittest.TestCase):
         os.link(cached_bin, alias)
         try:
             artifacts, status = apple_sources.restore_apple_bindings_cache(
-                self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS), root_b / ".artifacts/apple/restored", apple.check_package
+                self.cache_dir, receipt_b["cache_key"], list(apple.TARGETS),
+                root_b / ".artifacts/apple/restored", apple.check_package, provenance_dir=self.prov_dir,
             )
             self.assertIsNone(artifacts)
             self.assertTrue(status.startswith("tampered:"), status)
         finally:
             alias.unlink()
+
+    def test_rewritten_cache_and_colocated_entry_json_rejected_by_independent_provenance(self):
+        root_a, facts_a = self._make_worktree("wt-prov-a", revision="a" * 40)
+        root_b, facts_b = self._make_worktree("wt-prov-b", revision="b" * 40)
+        builds: list[int] = []
+        receipt_a, _, _, _ = self._run_bindings(root_a, facts_a, build_counter=builds, payload=b"authentic")
+        key = receipt_a["cache_key"]
+        entry_dir = self.cache_dir / "entries" / key
+
+        # Rewrite BOTH cached payload AND colocated entry.json consistently with the same cache_key.
+        shutil.rmtree(entry_dir / "bindings")
+        _write_fake_apple_bundle(entry_dir / "bindings", payload=b"forged-binary")
+        apple_sources._strip_group_other_write(entry_dir / "bindings")
+        files, symlinks, dirs = apple_sources._bundle_inventory(entry_dir / "bindings", require_single_link=True)
+        with patch.object(apple, "output", side_effect=_fake_vtool):
+            forged_artifacts = apple.check_package(entry_dir / "bindings/artifacts/apple")
+        colocated = json.loads((entry_dir / "entry.json").read_text(encoding="utf-8"))
+        colocated.update(
+            files=files,
+            symlinks=symlinks,
+            dirs=dirs,
+            artifacts_sha256=forged_artifacts["sha256"],
+            libraries=forged_artifacts["libraries"],
+        )
+        (entry_dir / "entry.json").write_text(json.dumps(colocated, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        # Colocated verification alone would match, but independent provenance MUST reject it!
+        artifacts, status = apple_sources.restore_apple_bindings_cache(
+            self.cache_dir, key, list(apple.TARGETS),
+            root_b / ".artifacts/apple/restored", apple.check_package, provenance_dir=self.prov_dir,
+        )
+        self.assertIsNone(artifacts)
+        self.assertEqual(status, "tampered:provenance_mismatch")
+        self.assertFalse((root_b / ".artifacts/apple/restored").exists())
+
+        # Full apple.bindings rejects forged cache and falls back to cold rebuild.
+        receipt_b, ev_b, gen_b, stderr_b = self._run_bindings(root_b, facts_b, build_counter=builds, payload=b"rebuilt")
+        self.assertEqual(builds, [1, 1])
+        self.assertEqual(gen_b, 1)
+        self.assertFalse(receipt_b["cache_hit"])
+        self.assertIn("provenance_mismatch", stderr_b)
+
+        # Missing provenance or permissive provenance mode or colocated provenance dir are also rejected.
+        prov_file = self.prov_dir / f"{key}.json"
+        saved = prov_file.read_bytes()
+        prov_file.chmod(0o644)
+        _, bad_mode = apple_sources.restore_apple_bindings_cache(
+            self.cache_dir, key, list(apple.TARGETS),
+            root_b / ".artifacts/apple/restored", apple.check_package, provenance_dir=self.prov_dir,
+        )
+        self.assertEqual(bad_mode, "tampered:unsafe_provenance")
+        prov_file.unlink()
+        _, missing = apple_sources.restore_apple_bindings_cache(
+            self.cache_dir, key, list(apple.TARGETS),
+            root_b / ".artifacts/apple/restored", apple.check_package, provenance_dir=self.prov_dir,
+        )
+        self.assertEqual(missing, "tampered:missing_provenance")
+        prov_file.write_bytes(saved)
+        prov_file.chmod(0o600)
+        _, colocated_err = apple_sources.restore_apple_bindings_cache(
+            self.cache_dir, key, list(apple.TARGETS),
+            root_b / ".artifacts/apple/restored", apple.check_package, provenance_dir=self.cache_dir / "prov",
+        )
+        self.assertIn("separate", colocated_err)
+
+    def test_checkout_lock_serializes_concurrent_bindings_and_publishes_atomically(self):
+        root, facts = self._make_worktree("wt-concurrent", revision="c" * 40)
+        out = root / ".artifacts/apple"
+        package = out / "bindings/artifacts/apple"
+        report = out / "bindings.json"
+        out.mkdir(parents=True, exist_ok=True)
+        # Seed an existing active package to exercise atomic_replace_dir swap too.
+        _write_fake_apple_bundle(out / "bindings", payload=b"old-active")
+        env = {
+            "HOME": str(self.tmp),
+            "CARGO_HOME": str(self.cargo_home),
+            "TROVE_APPLE_BINDINGS_CACHE_DIR": str(self.cache_dir),
+            "TROVE_APPLE_BINDINGS_PROVENANCE_DIR": str(self.prov_dir),
+            "CARGO_BUILD_JOBS": "2",
+            "CARGO_INCREMENTAL": "0",
+            "IPHONEOS_DEPLOYMENT_TARGET": "16.0",
+            "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0",
+        }
+        events: list[str] = []
+        entered_first = threading.Event()
+        active_builds = 0
+        max_concurrent = 0
+        state_lock = threading.Lock()
+
+        def slow_run(argv, ev, name, *, env, cwd=root):
+            nonlocal active_builds, max_concurrent
+            with state_lock:
+                active_builds += 1
+                max_concurrent = max(max_concurrent, active_builds)
+                events.append("build-start")
+            entered_first.set()
+            time.sleep(0.15)
+            pkg_dir = Path(argv[argv.index("--package-dir") + 1])
+            _write_fake_apple_bundle(pkg_dir, payload=b"concurrent-v2")
+            with state_lock:
+                active_builds -= 1
+                events.append("build-end")
+            return "ok"
+
+        results: list[dict] = []
+        errors: list[BaseException] = []
+
+        def worker(idx: int):
+            ev = out / f"evidence/conc-{idx}"
+            ev.mkdir(parents=True, exist_ok=True)
+            args = argparse.Namespace(offline=True, device_slice=False, no_cache=False)
+            try:
+                apple.bindings(args, ev, dict(env))
+                results.append(json.loads(report.read_text()))
+            except BaseException as exc:
+                errors.append(exc)
+
+        with (
+            patch.object(apple_sources, "ROOT", root),
+            patch.object(apple, "ROOT", root),
+            patch.object(apple, "OUT", out),
+            patch.object(apple, "PACKAGE", package),
+            patch.object(apple, "REPORT", report),
+            patch.object(apple, "sources", return_value=facts),
+            patch.object(apple, "owned_target", side_effect=lambda v: Path(v).resolve()),
+            patch.object(apple, "build_generator", return_value=self.gen_bin),
+            patch.object(apple, "run", side_effect=slow_run),
+            patch.object(apple_sources, "output", side_effect=_fake_vtool),
+            patch.object(apple, "output", side_effect=_fake_vtool),
+            patch.object(sys, "stdout", io.StringIO()),
+            patch.object(sys, "stderr", io.StringIO()),
+        ):
+            t1 = threading.Thread(target=worker, args=(1,))
+            t2 = threading.Thread(target=worker, args=(2,))
+            t1.start()
+            self.assertTrue(entered_first.wait(timeout=5))
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            # Only ONE cold build ran; the second waiter serialized on OUT/.bindings.lock and hit cache!
+            self.assertEqual(max_concurrent, 1)
+            self.assertEqual(events, ["build-start", "build-end"])
+            self.assertEqual(sorted(r["cache_hit"] for r in results), [False, True])
+            live_artifacts = apple.check_package(package)
+            live_receipt = json.loads(report.read_text())
+            self.assertEqual(live_receipt["artifacts"], live_artifacts)
+            self.assertEqual(
+                (package / "trove_ffi.xcframework/ios-arm64-simulator/trove_ffiFFI.framework/trove_ffiFFI").read_bytes(),
+                b"SIM:concurrent-v2",
+            )
 
     def test_default_target_cold_build_and_no_cache_flag(self):
         root_a, facts_a = self._make_worktree("wt-cold-a", revision="a" * 40)
@@ -342,10 +529,15 @@ class AppleBindingsCacheTests(unittest.TestCase):
         self.assertEqual(json.loads((ev_b / "cache.json").read_text()), {"cache_key": receipt_b["cache_key"], "status": "disabled", "stored": False})
 
     def test_rust_or_generator_or_flags_change_invalidates_cache_key(self):
-        _, facts_a = self._make_worktree("wt-key-a", revision="a" * 40, rust_text="pub fn v1() {}")
-        _, facts_b = self._make_worktree("wt-key-b", revision="b" * 40, rust_text="pub fn v2() {}")
-        base_env = {"IPHONEOS_DEPLOYMENT_TARGET": "16.0", "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0"}
-        with patch.object(apple_sources, "output", side_effect=_fake_vtool):
+        root_a, facts_a = self._make_worktree("wt-key-a", revision="a" * 40, rust_text="pub fn v1() {}")
+        root_b, facts_b = self._make_worktree("wt-key-b", revision="b" * 40, rust_text="pub fn v2() {}")
+        base_env = {
+            "HOME": str(self.tmp),
+            "CARGO_HOME": str(self.cargo_home),
+            "IPHONEOS_DEPLOYMENT_TARGET": "16.0",
+            "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0",
+        }
+        with patch.object(apple_sources, "output", side_effect=_fake_vtool), patch.object(apple_sources, "ROOT", root_a):
             key_a = apple_sources.shareable_cache_key(
                 apple_sources.shareable_cache_identity(facts_a, apple.TARGETS, base_env)
             )
@@ -358,14 +550,34 @@ class AppleBindingsCacheTests(unittest.TestCase):
             key_flags = apple_sources.shareable_cache_key(
                 apple_sources.shareable_cache_identity(facts_a, apple.TARGETS, {**base_env, "RUSTFLAGS": "-C opt-level=s"})
             )
+            key_build_rustflags = apple_sources.shareable_cache_key(
+                apple_sources.shareable_cache_identity(
+                    facts_a, apple.TARGETS, {**base_env, "CARGO_BUILD_RUSTFLAGS": "-C debuginfo=2"}
+                )
+            )
             # CARGO_TARGET_DIR and CARGO_BUILD_JOBS must NOT change the shareable key.
             key_same = apple_sources.shareable_cache_key(
                 apple_sources.shareable_cache_identity(
                     facts_a,
                     apple.TARGETS,
-                    {**base_env, "CARGO_TARGET_DIR": "/other/target", "CARGO_BUILD_JOBS": "9"},
+                    {**base_env, "CARGO_TARGET_DIR": "/other/target", "CARGO_BUILD_JOBS": "9",
+                     "CARGO_BUILD_TARGET_DIR": "/other/t", "CARGO_BUILD_BUILD_DIR": "/other/b"},
                 )
             )
+            # Ancestor .cargo/config.toml and CARGO_HOME/config.toml MUST change the shareable key.
+            ancestor_cfg = root_a.parent / ".cargo/config.toml"
+            ancestor_cfg.parent.mkdir(parents=True, exist_ok=True)
+            ancestor_cfg.write_text('[build]\nrustflags = ["-C", "target-cpu=native"]\n')
+            key_ancestor_cfg = apple_sources.shareable_cache_key(
+                apple_sources.shareable_cache_identity(facts_a, apple.TARGETS, base_env)
+            )
+            ancestor_cfg.unlink()
+            home_cfg = self.cargo_home / "config.toml"
+            home_cfg.write_text('[target.aarch64-apple-ios-macabi]\nrustflags = ["-C", "opt-level=z"]\n')
+            key_home_cfg = apple_sources.shareable_cache_key(
+                apple_sources.shareable_cache_identity(facts_a, apple.TARGETS, base_env)
+            )
+            home_cfg.unlink()
             (self.gen_dir / "src/main.rs").write_text("fn main() { /* changed */ }\n")
             key_gen = apple_sources.shareable_cache_key(
                 apple_sources.shareable_cache_identity(facts_a, apple.TARGETS, base_env)
@@ -374,7 +586,28 @@ class AppleBindingsCacheTests(unittest.TestCase):
         self.assertNotEqual(key_a, key_b)
         self.assertNotEqual(key_a, key_device)
         self.assertNotEqual(key_a, key_flags)
+        self.assertNotEqual(key_a, key_build_rustflags)
+        self.assertNotEqual(key_a, key_ancestor_cfg)
+        self.assertNotEqual(key_a, key_home_cfg)
         self.assertNotEqual(key_a, key_gen)
+
+    def test_symlinked_rust_source_file_is_rejected(self):
+        root, _ = self._make_worktree("wt-symlink-src", revision="d" * 40)
+        external = self.tmp / "external.rs"
+        external.write_text("pub fn sneaky() {}\n")
+        link = root / "crates/trove-ffi/src/linked.rs"
+        link.symlink_to(external)
+        with self.assertRaisesRegex(RuntimeError, "Symlinked source input"):
+            apple_sources.hashes_excluding_target(root / "crates/trove-ffi")
+        link.unlink()
+        # Symlinked directory inside crate is also rejected.
+        ext_dir = self.tmp / "external-mod"
+        ext_dir.mkdir()
+        (ext_dir / "mod.rs").write_text("pub fn sneaky() {}\n")
+        dir_link = root / "crates/trove-ffi/src/extmod"
+        dir_link.symlink_to(ext_dir)
+        with self.assertRaisesRegex(RuntimeError, "Symlinked source input"):
+            apple_sources.hashes_excluding_target(root / "crates/trove-ffi")
 
     def test_dev_link_cache_identity_strips_all_local_checkout_paths(self):
         root_a, facts_a = self._make_worktree("wt-dev-a", revision="a" * 40)

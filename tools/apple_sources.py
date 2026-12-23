@@ -1,6 +1,9 @@
 """Resolve Trove's actual Cargo platform and the generator shipped with that source."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -23,6 +26,10 @@ _CACHE_ENV_EXACT = frozenset({
     "MACOSX_DEPLOYMENT_TARGET",
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_INCREMENTAL",
     "CC",
     "CXX",
     "AR",
@@ -33,8 +40,10 @@ _CACHE_ENV_EXACT = frozenset({
     "SDKROOT",
 })
 _CACHE_ENV_PREFIXES = (
+    "CARGO_BUILD_",
     "CARGO_PROFILE_RELEASE_",
     "CARGO_TARGET_",
+    "CARGO_UNSTABLE_",
     "CC_",
     "CXX_",
     "AR_",
@@ -42,13 +51,19 @@ _CACHE_ENV_PREFIXES = (
     "CXXFLAGS_",
     "LDFLAGS_",
 )
-_CACHE_ENV_EXCLUDE = frozenset({"CARGO_TARGET_DIR"})
+_CACHE_ENV_EXCLUDE = frozenset({
+    "CARGO_BUILD_JOBS",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_BUILD_DIR",
+})
 _TARGET_SDKS = {
     "aarch64-apple-ios-sim": "iphonesimulator",
     "aarch64-apple-ios-macabi": "macosx",
     "aarch64-apple-ios": "iphoneos",
 }
 _CACHE_KEY_RE = re.compile(r"[0-9a-f]{64}")
+_RENAME_SWAP = 0x00000002
 
 
 def output(argv: list[str], cwd: Path = ROOT, *, env=None) -> str:
@@ -132,16 +147,33 @@ def hashes(root: Path) -> dict[str, str]:
 
 
 def hashes_excluding_target(root: Path) -> dict[str, str]:
-    """Hash regular files under root while skipping Cargo target and VCS directories."""
+    """Hash regular files under root while skipping Cargo target/VCS dirs and rejecting symlinks."""
+    if root.is_symlink():
+        raise RuntimeError(f"Symlinked source input is not supported: {root}")
+    base = root.resolve(strict=True)
     result: dict[str, str] = {}
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        rel = path.relative_to(root)
-        if any(part in ("target", ".artifacts", ".git") for part in rel.parts):
-            continue
-        result[rel.as_posix()] = digest(path)
-    return result
+    for current, dirs, names in os.walk(base, followlinks=False):
+        current_path = Path(current)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirs):
+            candidate = current_path / dname
+            rel = candidate.relative_to(base).as_posix()
+            if candidate.is_symlink():
+                raise RuntimeError(f"Symlinked source input is not supported: {rel}")
+            if dname in ("target", ".artifacts", ".git"):
+                continue
+            kept_dirs.append(dname)
+        dirs[:] = kept_dirs
+        for name in sorted(names):
+            candidate = current_path / name
+            rel = candidate.relative_to(base).as_posix()
+            info = candidate.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise RuntimeError(f"Symlinked source input is not supported: {rel}")
+            if not stat.S_ISREG(info.st_mode):
+                raise RuntimeError(f"Unsupported source input type: {rel}")
+            result[rel] = digest(candidate)
+    return dict(sorted(result.items()))
 
 
 def checkout(root: Path) -> dict:
@@ -230,18 +262,27 @@ def sources(offline: bool = False) -> dict:
         if (Path(package["manifest_path"]).resolve() != fork / name / "Cargo.toml"
                 or package["source"] is not None):
             raise RuntimeError(f"生成器 {name} 与运行时源码不一致")
-    inputs = {
-        name: digest(ROOT / name)
-        for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
-        if (ROOT / name).is_file()
-    }
+    inputs: dict[str, str] = {}
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/config"):
+        candidate = ROOT / name
+        if candidate.is_symlink():
+            raise RuntimeError(f"Symlinked source input is not supported: {name}")
+        if candidate.is_file():
+            inputs[name] = digest(candidate)
     crates_dir = ROOT / "crates"
+    if crates_dir.is_symlink():
+        raise RuntimeError("Symlinked source input is not supported: crates")
     if crates_dir.is_dir():
-        for crate in sorted(p for p in crates_dir.iterdir() if p.is_dir()):
-            inputs.update({f"crates/{crate.name}/{path}": value
-                           for path, value in hashes_excluding_target(crate).items()})
+        for crate in sorted(crates_dir.iterdir()):
+            if crate.is_symlink():
+                raise RuntimeError(f"Symlinked source input is not supported: crates/{crate.name}")
+            if crate.is_dir():
+                inputs.update({f"crates/{crate.name}/{path}": value
+                               for path, value in hashes_excluding_target(crate).items()})
     for extra in ("browser-helper/receiver", "proto"):
         directory = ROOT / extra
+        if directory.is_symlink():
+            raise RuntimeError(f"Symlinked source input is not supported: {extra}")
         if directory.is_dir():
             inputs.update({f"{extra}/{path}": value
                            for path, value in hashes_excluding_target(directory).items()})
@@ -288,6 +329,43 @@ def toolchain_identity(targets: list[str] | tuple[str, ...], env: dict[str, str]
     return info
 
 
+def _cargo_config_digests(start: Path, cargo_home: Path) -> list[str]:
+    """Hash effective Cargo config files in precedence order without recording absolute paths."""
+    resolved_start = start.resolve()
+    candidates: list[Path] = []
+    for directory in (resolved_start, *resolved_start.parents):
+        candidates.append(directory / ".cargo/config.toml")
+        candidates.append(directory / ".cargo/config")
+    candidates.append(cargo_home / "config.toml")
+    candidates.append(cargo_home / "config")
+    seen: set[Path] = set()
+    digests: list[str] = []
+    for cfg in candidates:
+        if not cfg.exists() and not cfg.is_symlink():
+            continue
+        if cfg.is_symlink() and not cfg.exists():
+            raise RuntimeError(f"Broken Cargo config symlink: {cfg}")
+        real = cfg.resolve()
+        if real in seen or not real.is_file():
+            continue
+        seen.add(real)
+        digests.append(digest(real))
+    return digests
+
+
+def effective_cargo_configs(generator_dir: Path, env: dict[str, str]) -> dict[str, list[str]]:
+    raw_home = env.get("CARGO_HOME")
+    if raw_home:
+        cargo_home = (ROOT / raw_home).expanduser().resolve() if not Path(raw_home).expanduser().is_absolute() else Path(raw_home).expanduser().resolve()
+    else:
+        cargo_home = (Path(env.get("HOME") or Path.home()) / ".cargo").expanduser().resolve()
+    consumer_start = ROOT / "crates/trove-ffi" if (ROOT / "crates/trove-ffi").is_dir() else ROOT
+    return {
+        "consumer": _cargo_config_digests(consumer_start, cargo_home),
+        "generator": _cargo_config_digests(generator_dir, cargo_home),
+    }
+
+
 def shareable_cache_identity(
     facts: dict,
     targets: list[str] | tuple[str, ...],
@@ -312,6 +390,7 @@ def shareable_cache_identity(
         "generator_lock": facts["generator_lock"],
         "generator_inputs": hashes_excluding_target(generator_dir),
         "trove_inputs": facts["trove_inputs"],
+        "cargo_configs": effective_cargo_configs(generator_dir, env),
         "targets": sorted(targets),
         "profile": profile,
         "crate": "trove_ffi",
@@ -321,9 +400,13 @@ def shareable_cache_identity(
     }
 
 
-def shareable_cache_key(identity: dict) -> str:
-    payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+def _json_sha256(value: object) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(payload).hexdigest()
+
+
+def shareable_cache_key(identity: dict) -> str:
+    return _json_sha256(identity)
 
 
 def default_apple_cache_dir(env: dict[str, str] | None = None) -> Path:
@@ -332,22 +415,42 @@ def default_apple_cache_dir(env: dict[str, str] | None = None) -> Path:
         return Path(override).expanduser().resolve()
     if xdg := source.get("XDG_CACHE_HOME"):
         return Path(xdg).expanduser().resolve() / "trove/apple-bindings"
-    return Path.home().resolve() / ".cache/trove/apple-bindings"
+    home = Path(source.get("HOME") or Path.home()).expanduser().resolve()
+    return home / ".cache/trove/apple-bindings"
 
 
-def _ensure_private_dir(path: Path) -> Path:
+def default_apple_provenance_dir(env: dict[str, str] | None = None) -> Path:
+    """Independent private state directory sealing verified cold-built binding digests."""
+    source = os.environ if env is None else env
+    if override := source.get("TROVE_APPLE_BINDINGS_PROVENANCE_DIR"):
+        return Path(override).expanduser().resolve()
+    if xdg_state := source.get("XDG_STATE_HOME"):
+        return Path(xdg_state).expanduser().resolve() / "trove/apple-bindings-provenance"
+    home = Path(source.get("HOME") or Path.home()).expanduser().resolve()
+    return home / ".local/state/trove/apple-bindings-provenance"
+
+
+def _ensure_private_dir(path: Path, *, strict_mode: bool = False) -> Path:
     created = False
     if not path.exists() and not path.is_symlink():
         path.mkdir(parents=True, mode=0o700, exist_ok=True)
         created = True
     if path.is_symlink():
-        raise RuntimeError(f"Refusing symlink cache directory: {path}")
+        raise RuntimeError(f"Refusing symlink directory: {path}")
     if created:
         os.chmod(path, 0o700)
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-        raise RuntimeError(f"Unsafe cache directory permissions or owner: {path}")
+    forbidden = 0o077 if strict_mode else 0o022
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & forbidden:
+        raise RuntimeError(f"Unsafe directory permissions or owner: {path}")
     return path
+
+
+def _require_separate_provenance(cache_dir: Path, provenance_dir: Path) -> None:
+    cache_real = cache_dir.expanduser().resolve()
+    prov_real = provenance_dir.expanduser().resolve()
+    if prov_real == cache_real or prov_real.is_relative_to(cache_real) or cache_real.is_relative_to(prov_real):
+        raise RuntimeError("Provenance directory must be separate from cache directory")
 
 
 def _strip_group_other_write(root: Path) -> None:
@@ -361,22 +464,29 @@ def _strip_group_other_write(root: Path) -> None:
                 os.chmod(candidate, stat.S_IMODE(info.st_mode) & ~0o022)
 
 
-def _bundle_inventory(root: Path, *, require_single_link: bool = False) -> tuple[dict[str, dict], dict[str, str]]:
-    """Inventory regular files and contained relative symlinks in a binding bundle."""
+def _bundle_inventory(root: Path, *, require_single_link: bool = False) -> tuple[dict[str, dict], dict[str, str], list[str]]:
+    """Inventory every regular file, directory, and contained relative symlink with zero exclusions."""
     base = root.resolve(strict=True)
     if root.is_symlink() or not root.is_dir():
         raise RuntimeError(f"Invalid binding bundle directory: {root}")
     files: dict[str, dict] = {}
     symlinks: dict[str, str] = {}
+    directories: list[str] = []
     for current, dirs, names in os.walk(base, followlinks=False):
         current_path = Path(current)
-        # Keep SwiftPM metadata generated later by Xcode out of the binding inventory.
-        dirs[:] = sorted(d for d in dirs if d != ".swiftpm")
-        for dname in list(dirs):
+        real_dirs: list[str] = []
+        for dname in sorted(dirs):
             candidate = current_path / dname
             if candidate.is_symlink():
-                dirs.remove(dname)
                 names.append(dname)
+            else:
+                if require_single_link:
+                    dinfo = candidate.lstat()
+                    if dinfo.st_uid != os.geteuid() or dinfo.st_mode & 0o022:
+                        raise RuntimeError(f"Unsafe cached binding directory: {candidate.relative_to(base).as_posix()}")
+                directories.append(candidate.relative_to(base).as_posix())
+                real_dirs.append(dname)
+        dirs[:] = real_dirs
         for name in sorted(names):
             candidate = current_path / name
             rel = candidate.relative_to(base).as_posix()
@@ -397,24 +507,144 @@ def _bundle_inventory(root: Path, *, require_single_link: bool = False) -> tuple
                 files[rel] = {"sha256": digest(candidate), "mode": stat.S_IMODE(info.st_mode)}
             else:
                 raise RuntimeError(f"Unsupported file type in binding bundle: {rel}")
-    return dict(sorted(files.items())), dict(sorted(symlinks.items()))
+    return dict(sorted(files.items())), dict(sorted(symlinks.items())), sorted(directories)
 
 
-def _open_lock_fd(locks_dir: Path, name: str) -> int:
+def _open_lock_fd(locks_dir: Path, name: str, *, strict_mode: bool = False) -> int:
     lock_path = locks_dir / name
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
     fd = os.open(lock_path, flags, 0o600)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-            raise RuntimeError(f"Unsafe cache lock file: {lock_path}")
+        forbidden = 0o077 if strict_mode else 0o022
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & forbidden:
+            raise RuntimeError(f"Unsafe lock file: {lock_path}")
         return fd
     except Exception:
         os.close(fd)
         raise
 
 
-def verify_apple_bindings_cache_entry(entry_dir: Path, cache_key: str, targets: list[str] | tuple[str, ...]) -> dict:
+@contextmanager
+def checkout_bindings_lock(out_dir: Path, *, exclusive: bool = True):
+    """Serialize checkout-local OUT/bindings and bindings.json mutations."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if out_dir.is_symlink():
+        raise RuntimeError(f"Refusing symlink bindings output directory: {out_dir}")
+    fd = _open_lock_fd(out_dir, ".bindings.lock")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def atomic_replace_dir(staged: Path, dest: Path) -> None:
+    """Atomically publish staged into dest with zero active-directory gap on macOS."""
+    if dest.is_symlink():
+        raise RuntimeError(f"Refusing symlink bindings destination: {dest}")
+    if not dest.exists():
+        staged.rename(dest)
+        return
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        rc = libc.renamex_np(os.fsencode(staged), os.fsencode(dest), ctypes.c_uint(_RENAME_SWAP))
+        if rc == 0:
+            shutil.rmtree(staged, ignore_errors=True)
+            return
+        err = ctypes.get_errno()
+        if err not in (errno.ENOTSUP, errno.EINVAL, errno.EXDEV):
+            raise OSError(err, os.strerror(err), str(staged), None, str(dest))
+    backup = dest.parent / f".old-{dest.name}-{os.getpid()}-{os.urandom(4).hex()}"
+    dest.rename(backup)
+    try:
+        staged.rename(dest)
+    except OSError:
+        if backup.exists() and not dest.exists():
+            backup.rename(dest)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
+
+
+def _ignore_real_swiftpm_dir(directory: str, names: list[str]) -> set[str]:
+    ignored: set[str] = set()
+    if ".swiftpm" in names:
+        candidate = Path(directory) / ".swiftpm"
+        if not candidate.is_symlink() and candidate.is_dir():
+            ignored.add(".swiftpm")
+    return ignored
+
+
+def _provenance_digest(files: dict, symlinks: dict, directories: list[str]) -> str:
+    return _json_sha256({"files": files, "symlinks": symlinks, "dirs": directories})
+
+
+def _write_provenance(provenance_dir: Path, cache_key: str, record: dict) -> Path:
+    _ensure_private_dir(provenance_dir, strict_mode=True)
+    locks_dir = _ensure_private_dir(provenance_dir / "locks", strict_mode=True)
+    lock_fd = _open_lock_fd(locks_dir, f"{cache_key}.lock", strict_mode=True)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".prov-{cache_key[:12]}-", dir=provenance_dir)
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(tmp_fd, 0o600)
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            target = provenance_dir / f"{cache_key}.json"
+            os.replace(tmp_path, target)
+            return target
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    finally:
+        os.close(lock_fd)
+
+
+def _read_provenance(provenance_dir: Path, cache_key: str, targets: list[str] | tuple[str, ...]) -> dict:
+    _ensure_private_dir(provenance_dir, strict_mode=True)
+    path = provenance_dir / f"{cache_key}.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError as exc:
+        raise RuntimeError("missing_provenance") from exc
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise RuntimeError("unsafe_provenance")
+        stream = os.fdopen(fd, "rb")
+        fd = -1
+        with stream:
+            raw = stream.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    record = json.loads(raw.decode("utf-8"))
+    if (not isinstance(record, dict) or record.get("schema") != 1
+            or record.get("cache_key") != cache_key
+            or record.get("targets") != sorted(targets)
+            or not isinstance(record.get("inventory_sha256"), str)
+            or not _CACHE_KEY_RE.fullmatch(record["inventory_sha256"])
+            or not isinstance(record.get("artifacts_sha256"), str)
+            or not _CACHE_KEY_RE.fullmatch(record["artifacts_sha256"])
+            or not isinstance(record.get("libraries_sha256"), str)
+            or not _CACHE_KEY_RE.fullmatch(record["libraries_sha256"])
+            or not isinstance(record.get("generator_sha256"), str)
+            or not _CACHE_KEY_RE.fullmatch(record["generator_sha256"])):
+        raise RuntimeError("invalid_provenance")
+    return record
+
+
+def verify_apple_bindings_cache_entry(
+    entry_dir: Path,
+    cache_key: str,
+    targets: list[str] | tuple[str, ...],
+    *,
+    provenance: dict | None = None,
+) -> dict:
     if not _CACHE_KEY_RE.fullmatch(cache_key):
         raise RuntimeError("Invalid cache key")
     if entry_dir.is_symlink() or not entry_dir.is_dir():
@@ -433,12 +663,20 @@ def verify_apple_bindings_cache_entry(entry_dir: Path, cache_key: str, targets: 
             or entry.get("targets") != sorted(targets)
             or not isinstance(entry.get("files"), dict)
             or not isinstance(entry.get("symlinks"), dict)
+            or not isinstance(entry.get("dirs"), list)
             or not isinstance(entry.get("artifacts_sha256"), dict)
-            or not isinstance(entry.get("libraries"), list)):
+            or not isinstance(entry.get("libraries"), list)
+            or not isinstance(entry.get("generator_sha256"), str)):
         raise RuntimeError("Cache entry metadata mismatch")
-    files, symlinks = _bundle_inventory(entry_dir / "bindings", require_single_link=True)
-    if files != entry["files"] or symlinks != entry["symlinks"]:
-        raise RuntimeError("Cached binding files SHA-256 or symlink inventory mismatch")
+    files, symlinks, directories = _bundle_inventory(entry_dir / "bindings", require_single_link=True)
+    if files != entry["files"] or symlinks != entry["symlinks"] or directories != entry["dirs"]:
+        raise RuntimeError("Cached binding files, directories, or symlinks mismatch")
+    if provenance is not None:
+        if (_provenance_digest(files, symlinks, directories) != provenance["inventory_sha256"]
+                or _json_sha256(entry["artifacts_sha256"]) != provenance["artifacts_sha256"]
+                or _json_sha256(entry["libraries"]) != provenance["libraries_sha256"]
+                or entry["generator_sha256"] != provenance["generator_sha256"]):
+            raise RuntimeError("provenance_mismatch")
     return entry
 
 
@@ -450,10 +688,14 @@ def store_apple_bindings_cache(
     bindings_dir: Path,
     artifacts: dict,
     generator_sha256: str,
+    *,
+    provenance_dir: Path | None = None,
 ) -> Path:
-    """Atomically store and SHA-256-seal verified Apple bindings under a per-key lock."""
+    """Atomically store SHA-256-sealed bindings and seal independent private build provenance."""
     if not _CACHE_KEY_RE.fullmatch(cache_key):
         raise RuntimeError("Invalid cache key")
+    prov_dir = default_apple_provenance_dir() if provenance_dir is None else provenance_dir
+    _require_separate_provenance(cache_dir, prov_dir)
     _ensure_private_dir(cache_dir)
     entries_dir = _ensure_private_dir(cache_dir / "entries")
     locks_dir = _ensure_private_dir(cache_dir / "locks")
@@ -468,10 +710,10 @@ def store_apple_bindings_cache(
             bindings_dir,
             stage / "bindings",
             symlinks=True,
-            ignore=shutil.ignore_patterns(".swiftpm"),
+            ignore=_ignore_real_swiftpm_dir,
         )
         _strip_group_other_write(stage / "bindings")
-        files, symlinks = _bundle_inventory(stage / "bindings", require_single_link=True)
+        files, symlinks, directories = _bundle_inventory(stage / "bindings", require_single_link=True)
         entry = {
             "schema": 1,
             "cache_key": cache_key,
@@ -481,12 +723,22 @@ def store_apple_bindings_cache(
             "libraries": artifacts["libraries"],
             "files": files,
             "symlinks": symlinks,
+            "dirs": directories,
+            "generator_sha256": generator_sha256,
+        }
+        provenance = {
+            "schema": 1,
+            "cache_key": cache_key,
+            "targets": sorted(targets),
+            "inventory_sha256": _provenance_digest(files, symlinks, directories),
+            "artifacts_sha256": _json_sha256(artifacts["sha256"]),
+            "libraries_sha256": _json_sha256(artifacts["libraries"]),
             "generator_sha256": generator_sha256,
         }
         meta_path = stage / "entry.json"
         meta_path.write_text(json.dumps(entry, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.chmod(meta_path, 0o600)
-        verify_apple_bindings_cache_entry(stage, cache_key, targets)
+        verify_apple_bindings_cache_entry(stage, cache_key, targets, provenance=provenance)
 
         lock_fd = _open_lock_fd(locks_dir, f"{cache_key}.lock")
         try:
@@ -494,10 +746,11 @@ def store_apple_bindings_cache(
             target = entries_dir / cache_key
             if target.exists() or target.is_symlink():
                 try:
-                    verify_apple_bindings_cache_entry(target, cache_key, targets)
+                    existing_prov = _read_provenance(prov_dir, cache_key, targets)
+                    verify_apple_bindings_cache_entry(target, cache_key, targets, provenance=existing_prov)
                     return target
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError, json.JSONDecodeError):
-                    stale = entries_dir / f".stale-{cache_key[:12]}-{os.getpid()}"
+                    stale = entries_dir / f".stale-{cache_key[:12]}-{os.getpid()}-{os.urandom(4).hex()}"
                     if target.is_symlink() or target.is_file():
                         target.unlink()
                     else:
@@ -505,6 +758,7 @@ def store_apple_bindings_cache(
                         shutil.rmtree(stale, ignore_errors=True)
             stage.rename(target)
             stage = None
+            _write_provenance(prov_dir, cache_key, provenance)
             return target
         finally:
             os.close(lock_fd)
@@ -519,15 +773,19 @@ def restore_apple_bindings_cache(
     targets: list[str] | tuple[str, ...],
     dest_bindings: Path,
     check_package_fn,
+    *,
+    provenance_dir: Path | None = None,
 ) -> tuple[dict | None, str]:
-    """Restore verified Apple bindings from the shared cache or report miss/tamper."""
+    """Restore bindings verified against both cache payload inventory and independent private provenance."""
     if not _CACHE_KEY_RE.fullmatch(cache_key):
         return None, "tampered:invalid_key"
+    prov_dir = default_apple_provenance_dir() if provenance_dir is None else provenance_dir
     entries_dir = cache_dir / "entries"
     entry_dir = entries_dir / cache_key
     if not entry_dir.exists() and not entry_dir.is_symlink():
         return None, "miss"
     try:
+        _require_separate_provenance(cache_dir, prov_dir)
         _ensure_private_dir(cache_dir)
         _ensure_private_dir(entries_dir)
         locks_dir = _ensure_private_dir(cache_dir / "locks")
@@ -536,7 +794,8 @@ def restore_apple_bindings_cache(
             fcntl.flock(lock_fd, fcntl.LOCK_SH)
             if not entry_dir.exists() and not entry_dir.is_symlink():
                 return None, "miss"
-            entry = verify_apple_bindings_cache_entry(entry_dir, cache_key, targets)
+            provenance = _read_provenance(prov_dir, cache_key, targets)
+            entry = verify_apple_bindings_cache_entry(entry_dir, cache_key, targets, provenance=provenance)
             if dest_bindings.is_symlink():
                 raise RuntimeError("Refusing symlink bindings destination")
             dest_bindings.parent.mkdir(parents=True, exist_ok=True)
@@ -544,27 +803,17 @@ def restore_apple_bindings_cache(
             try:
                 staged_bindings = stage / "bindings"
                 shutil.copytree(entry_dir / "bindings", staged_bindings, symlinks=True)
-                files, symlinks = _bundle_inventory(staged_bindings, require_single_link=True)
-                if files != entry["files"] or symlinks != entry["symlinks"]:
+                files, symlinks, directories = _bundle_inventory(staged_bindings, require_single_link=True)
+                if (files != entry["files"] or symlinks != entry["symlinks"] or directories != entry["dirs"]
+                        or _provenance_digest(files, symlinks, directories) != provenance["inventory_sha256"]):
                     raise RuntimeError("Restored copy inventory mismatch")
                 restored_artifacts = check_package_fn(staged_bindings / "artifacts/apple")
                 if (restored_artifacts.get("sha256") != entry["artifacts_sha256"]
-                        or restored_artifacts.get("libraries") != entry["libraries"]):
+                        or restored_artifacts.get("libraries") != entry["libraries"]
+                        or _json_sha256(restored_artifacts["sha256"]) != provenance["artifacts_sha256"]
+                        or _json_sha256(restored_artifacts["libraries"]) != provenance["libraries_sha256"]):
                     raise RuntimeError("Restored package SHA-256 or libraries mismatch")
-                backup = None
-                if dest_bindings.exists():
-                    backup = dest_bindings.parent / f".old-bindings-{os.getpid()}"
-                    if backup.exists():
-                        shutil.rmtree(backup)
-                    dest_bindings.rename(backup)
-                try:
-                    staged_bindings.rename(dest_bindings)
-                except OSError:
-                    if backup is not None and backup.exists() and not dest_bindings.exists():
-                        backup.rename(dest_bindings)
-                    raise
-                if backup is not None and backup.exists():
-                    shutil.rmtree(backup, ignore_errors=True)
+                atomic_replace_dir(staged_bindings, dest_bindings)
                 return restored_artifacts, "hit"
             finally:
                 if stage.exists():

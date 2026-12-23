@@ -8,14 +8,19 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 from apple_sources import (
     ROOT,
+    atomic_replace_dir,
     build_generator,
+    checkout_bindings_lock,
     default_apple_cache_dir,
+    default_apple_provenance_dir,
     digest,
     hashes,
     output,
@@ -38,6 +43,21 @@ PLATFORMS = {"simulator": "IOSSIMULATOR", "maccatalyst": "MACCATALYST", "device"
 def write(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def write_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def rust_inputs(facts: dict) -> dict:
@@ -143,77 +163,92 @@ def check_package(package: Path) -> dict:
 
 
 def bindings(args, evidence: Path, env: dict) -> None:
-    # An interrupted rebuild must not leave an old successful receipt usable.
-    REPORT.unlink(missing_ok=True)
-    before = sources(args.offline)
-    write(evidence / "sources.json", before)
-    inputs = {"rust": rust_inputs(before), "orchestration": orchestration_inputs()}
-    write(evidence / "inputs-before.json", inputs)
-    target = str(owned_target(before["cargo_target_directory"]))
-    env.update(CARGO_TARGET_DIR=target, WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=target)
-    targets = [*TARGETS, *(["aarch64-apple-ios"] if args.device_slice else [])]
-    cache_identity = shareable_cache_identity(before, targets, env)
-    cache_key = shareable_cache_key(cache_identity)
-    cache_dir = default_apple_cache_dir(env)
-    write(evidence / "cache-identity.json", {"cache_key": cache_key, "identity": cache_identity})
+    with checkout_bindings_lock(OUT, exclusive=True):
+        stage_root = Path(tempfile.mkdtemp(prefix=".stage-bindings-", dir=OUT))
+        staged_bindings = stage_root / "bindings"
+        staged_package = staged_bindings / "artifacts/apple"
+        try:
+            before = sources(args.offline)
+            write(evidence / "sources.json", before)
+            inputs = {"rust": rust_inputs(before), "orchestration": orchestration_inputs()}
+            write(evidence / "inputs-before.json", inputs)
+            target = str(owned_target(before["cargo_target_directory"]))
+            env.update(CARGO_TARGET_DIR=target, WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=target)
+            targets = [*TARGETS, *(["aarch64-apple-ios"] if args.device_slice else [])]
+            cache_identity = shareable_cache_identity(before, targets, env)
+            cache_key = shareable_cache_key(cache_identity)
+            cache_dir = default_apple_cache_dir(env)
+            provenance_dir = default_apple_provenance_dir(env)
+            write(evidence / "cache-identity.json", {"cache_key": cache_key, "identity": cache_identity})
 
-    artifacts = None
-    cache_status = "disabled"
-    if not getattr(args, "no_cache", False):
-        artifacts, cache_status = restore_apple_bindings_cache(
-            cache_dir, cache_key, targets, OUT / "bindings", check_package
-        )
-        if cache_status.startswith("tampered:"):
-            print(
-                f"Shared Apple bindings cache rejected ({cache_status}); rebuilding locally",
-                file=sys.stderr,
-                flush=True,
-            )
+            artifacts = None
+            cache_status = "disabled"
+            if not getattr(args, "no_cache", False):
+                artifacts, cache_status = restore_apple_bindings_cache(
+                    cache_dir, cache_key, targets, staged_bindings, check_package, provenance_dir=provenance_dir
+                )
+                if cache_status.startswith("tampered:"):
+                    print(
+                        f"Shared Apple bindings cache rejected ({cache_status}); rebuilding locally",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
-    if artifacts is not None:
-        after = sources(args.offline)
-        write(evidence / "sources-after.json", after)
-        require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
-        write(evidence / "cache.json", {"cache_key": cache_key, "status": "hit", "stored": False})
-        print(f"Reused cached Apple bindings ({cache_key[:12]})", file=sys.stderr, flush=True)
-    else:
-        installed = output(["rustup", "target", "list", "--installed"]).splitlines()
-        missing = set(targets) - set(installed)
-        if missing:
-            raise RuntimeError("未安装 Rust target；请由主 agent 协调：" + ", ".join(sorted(missing)))
-        generator = build_generator(before, env)
-        write(evidence / "generator.json", {"manifest": before["generator_manifest"], "executable": str(generator)})
-        command = [generator, "artifacts", "build", "--release",
-                   "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
-                   "--cargo-feature", "native-file-bindings",
-                   "--managed-layout", "--package-dir", OUT / "bindings", "--no-format", "--crate", "trove_ffi"]
-        for apple_target in targets:
-            command += ["--apple-target", apple_target]
-        run(command, evidence, "bindings", env=env)
-        artifacts = check_package(PACKAGE)
-        after = sources(args.offline)
-        write(evidence / "sources-after.json", after)
-        require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
-        stored = False
-        if not getattr(args, "no_cache", False):
-            store_apple_bindings_cache(
-                cache_dir, cache_key, cache_identity, targets, OUT / "bindings", artifacts, digest(generator)
-            )
-            stored = True
-        write(evidence / "cache.json", {"cache_key": cache_key, "status": cache_status, "stored": stored})
+            if artifacts is not None:
+                after = sources(args.offline)
+                write(evidence / "sources-after.json", after)
+                require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
+                write(evidence / "cache.json", {"cache_key": cache_key, "status": "hit", "stored": False})
+                print(f"Reused cached Apple bindings ({cache_key[:12]})", file=sys.stderr, flush=True)
+            else:
+                installed = output(["rustup", "target", "list", "--installed"]).splitlines()
+                missing = set(targets) - set(installed)
+                if missing:
+                    raise RuntimeError("未安装 Rust target；请由主 agent 协调：" + ", ".join(sorted(missing)))
+                generator = build_generator(before, env)
+                write(evidence / "generator.json", {"manifest": before["generator_manifest"], "executable": str(generator)})
+                command = [generator, "artifacts", "build", "--release",
+                           "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
+                           "--cargo-feature", "native-file-bindings",
+                           "--managed-layout", "--package-dir", staged_bindings, "--no-format", "--crate", "trove_ffi"]
+                for apple_target in targets:
+                    command += ["--apple-target", apple_target]
+                run(command, evidence, "bindings", env=env)
+                artifacts = check_package(staged_package)
+                after = sources(args.offline)
+                write(evidence / "sources-after.json", after)
+                require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
+                stored = False
+                if not getattr(args, "no_cache", False):
+                    store_apple_bindings_cache(
+                        cache_dir, cache_key, cache_identity, targets, staged_bindings, artifacts, digest(generator),
+                        provenance_dir=provenance_dir,
+                    )
+                    stored = True
+                write(evidence / "cache.json", {"cache_key": cache_key, "status": cache_status, "stored": stored})
 
-    write(REPORT, {"package": str(PACKAGE), "sources": before, "artifacts": artifacts,
-                   "evidence": str(evidence), "cache_key": cache_key,
-                   "cache_hit": cache_status == "hit", "build": "passed", "runtime": "not run"})
-    print(PACKAGE)
+            # Atomically publish the verified package and receipt while holding the checkout lock.
+            atomic_replace_dir(staged_bindings, OUT / "bindings")
+            write_atomic(REPORT, {"package": str(PACKAGE), "sources": before, "artifacts": artifacts,
+                                  "evidence": str(evidence), "cache_key": cache_key,
+                                  "cache_hit": cache_status == "hit", "build": "passed", "runtime": "not run"})
+            print(PACKAGE)
+        except Exception:
+            # An interrupted or failed rebuild must not leave a previous receipt usable.
+            REPORT.unlink(missing_ok=True)
+            raise
+        finally:
+            if stage_root.exists():
+                shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def build(args, evidence: Path, env: dict) -> None:
-    if not REPORT.is_file():
-        raise RuntimeError("请先用 bindings 子命令生成并核验正式来源制品")
-    receipt = json.loads(REPORT.read_text())
-    before = sources(args.offline)
-    artifacts = check_package(PACKAGE)
+    with checkout_bindings_lock(OUT, exclusive=False):
+        if not REPORT.is_file():
+            raise RuntimeError("请先用 bindings 子命令生成并核验正式来源制品")
+        receipt = json.loads(REPORT.read_text())
+        before = sources(args.offline)
+        artifacts = check_package(PACKAGE)
     write(evidence / "sources.json", before)
     stale = changes({"rust": rust_inputs(receipt["sources"]), "artifacts": receipt["artifacts"]},
                     {"rust": rust_inputs(before), "artifacts": artifacts})
