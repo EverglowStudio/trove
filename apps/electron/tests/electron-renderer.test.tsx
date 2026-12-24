@@ -1,0 +1,2362 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import type {
+  ActionCenterSnapshot,
+  ActivitySnapshot,
+  ComputedLayout,
+  ConnectionSnapshot,
+  InspectorSnapshot,
+  MediaOpenTarget,
+  MediaStageSnapshot,
+  MediaSurfaceRenderContext,
+  RouteOpsSnapshot,
+  SubscriptionOpsSnapshot,
+  ViewEditorSnapshot,
+  ViewSessionSnapshot,
+  WorkspaceSnapshot,
+} from "@trove/panels";
+import {
+  MockDocument,
+  MockElement,
+  MockEvent,
+  act,
+  fireEvent,
+  installMockDom,
+  mountReact,
+  setControlValue,
+} from "../../../packages/components/tests/dom-harness.ts";
+import type { MountedRender } from "../../../packages/components/tests/dom-harness.ts";
+import { App } from "../src/App.tsx";
+import {
+  ElectronMediaSurface,
+  detachAllActiveMediaElements,
+} from "../src/ElectronMediaSurface.tsx";
+import type {
+  DesktopCapabilitiesResponse,
+  DesktopConnectConfig,
+  DesktopHostError,
+  DesktopSnapshotBatch,
+  DesktopSnapshotCursor,
+  TroveDesktopBridge,
+} from "../src/desktop-bridge.ts";
+import { createElectronTroveHostClient } from "../src/host-client.ts";
+import type { MountedElectronApp } from "../src/main.tsx";
+
+const UUID_V7_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+let activeMount: MountedRender | null = null;
+let extraDomRestore: (() => void) | null = null;
+
+afterEach(() => {
+  detachAllActiveMediaElements();
+  activeMount?.cleanup();
+  activeMount = null;
+  extraDomRestore?.();
+  extraDomRestore = null;
+});
+
+interface AudioLogEntry {
+  readonly id: string;
+  readonly muted: boolean;
+}
+
+class MockHTMLMediaElement extends MockElement {
+  private _muted = false;
+  private _currentTime = 0;
+  private _volume = 1;
+  readyState = 0;
+  duration = Number.NaN;
+  paused = true;
+  error: { code: number; message: string } | null = null;
+  playCalls = 0;
+  pauseCalls = 0;
+  loadCalls = 0;
+  readonly currentTimeHistory: number[] = [];
+  readonly audioLog: AudioLogEntry[];
+  readonly logId: string;
+
+  constructor(tagName: string, doc: MockDocument, audioLog: AudioLogEntry[], logId: string) {
+    super(tagName, doc);
+    this.audioLog = audioLog;
+    this.logId = logId;
+  }
+
+  get src(): string {
+    return this.getAttribute("src") ?? "";
+  }
+  set src(val: string) {
+    if (val === "") {
+      this.removeAttribute("src");
+    } else {
+      this.setAttribute("src", val);
+    }
+  }
+
+  get muted(): boolean {
+    return this._muted;
+  }
+  set muted(val: boolean) {
+    const next = Boolean(val);
+    if (this._muted !== next) {
+      this._muted = next;
+      this.audioLog.push({ id: this.logId, muted: next });
+    }
+  }
+
+  get volume(): number {
+    return this._volume;
+  }
+  set volume(val: number) {
+    this._volume = val;
+  }
+
+  get currentTime(): number {
+    return this._currentTime;
+  }
+  set currentTime(val: number) {
+    this._currentTime = val;
+    this.currentTimeHistory.push(val);
+  }
+
+  play(): Promise<void> {
+    this.playCalls += 1;
+    this.paused = false;
+    return Promise.resolve();
+  }
+
+  pause(): void {
+    this.pauseCalls += 1;
+    this.paused = true;
+  }
+
+  load(): void {
+    this.loadCalls += 1;
+  }
+}
+
+function patchMediaElementsInDom(doc: MockDocument): {
+  readonly mediaElements: MockHTMLMediaElement[];
+  readonly audioLog: AudioLogEntry[];
+} {
+  const mediaElements: MockHTMLMediaElement[] = [];
+  const audioLog: AudioLogEntry[] = [];
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tagName: string): MockElement => {
+    const lower = tagName.toLowerCase();
+    if (lower === "video" || lower === "audio") {
+      const id = `${lower}-${mediaElements.length + 1}`;
+      const el = new MockHTMLMediaElement(lower, doc, audioLog, id);
+      mediaElements.push(el);
+      return el;
+    }
+    return origCreate(tagName);
+  };
+  return { mediaElements, audioLog };
+}
+
+function makeSampleTarget(overrides: Partial<MediaOpenTarget> = {}): MediaOpenTarget {
+  return {
+    session_id: "vs-1",
+    query_generation: 1,
+    row_id: "row-1",
+    title: "Alpine Sunset.mp4",
+    work_id: "work-1",
+    artifact_id: "art-1",
+    binding_id: "bind-1",
+    file_id: "file-1",
+    expected_hash: "hash-file-1",
+    expected_size: 1_048_576,
+    media_kind: "video",
+    ...overrides,
+  };
+}
+
+function makeMediaStageSnap(overrides: Partial<MediaStageSnapshot> = {}): MediaStageSnapshot {
+  return {
+    pane_id: "pane-media-1",
+    media_generation: 3,
+    current_target: makeSampleTarget(),
+    group_index: 0,
+    member_index: 0,
+    group_count: 2,
+    member_count: 1,
+    playback_state: { state: "paused" },
+    playback_intent: "paused",
+    position_ms: 0,
+    restore_pending_position_ms: null,
+    position_is_explicit: false,
+    duration_ms: 120_000,
+    volume: 1,
+    user_muted: false,
+    last_rendered_frame_generation: null,
+    boundary_notice: null,
+    has_prev_page: false,
+    has_next_page: false,
+    loading_boundary: false,
+    close_phase: { phase: "idle" },
+    ...overrides,
+  };
+}
+
+function makeSplitWorkspaceSnap(): WorkspaceSnapshot {
+  return {
+    workspace_id: "ws-desktop",
+    active_tab_id: "tab-split",
+    active_fixed_entry: null,
+    focused_pane_id: "pane-view-1",
+    active_audio_pane_id: "pane-media-1",
+    icon_only_tabs: [],
+    normal_tabs: ["tab-split", "tab-subs"],
+    unpinned_tabs: [],
+    fixed_bottom: [
+      { kind: "routes", title: "Routes" },
+      { kind: "jobs", title: "Activity", jobs_badge: { active_count: 1, has_error: false } },
+    ],
+    tabs: {
+      "tab-split": {
+        tab_id: "tab-split",
+        title: "Library Split",
+        pin_state: "normal",
+        kind: { kind: "split", source_tab_id: "tab-split", source_view_id: "recent_imports" },
+        root: {
+          node: "split",
+          id: "split-root",
+          axis: "horizontal",
+          ratio: 0.5,
+          first: {
+            node: "leaf",
+            pane_id: "pane-view-1",
+            kind: {
+              kind: "view",
+              session_id: "vs-1",
+              context: { view_id: "recent_imports", layout: "list" },
+            },
+          },
+          second: {
+            node: "leaf",
+            pane_id: "pane-media-1",
+            kind: {
+              kind: "media",
+              binding: {
+                title: "Alpine Sunset.mp4",
+                row_id: "row-1",
+                work_id: "work-1",
+                artifact_id: "art-1",
+                binding_id: "bind-1",
+                file_id: "file-1",
+                expected_hash: "hash-file-1",
+                expected_size: 1_048_576,
+                media_kind: "video",
+              },
+              position_ms: 0,
+              is_playing: false,
+              was_playing_before_leave: false,
+              player_pinned: false,
+              volume: 1,
+              user_muted: false,
+            },
+          },
+        },
+        maximized_pane_id: null,
+        stacked_selections: {},
+      },
+      "tab-subs": {
+        tab_id: "tab-subs",
+        title: "Subscriptions",
+        pin_state: "normal",
+        kind: { kind: "independent", view_id: "subscriptions" },
+        root: {
+          node: "leaf",
+          pane_id: "pane-subs-1",
+          kind: {
+            kind: "view",
+            session_id: "vs-subs",
+            context: { view_id: "subscriptions", layout: "list" },
+          },
+        },
+        maximized_pane_id: null,
+        stacked_selections: {},
+      },
+    },
+    closed: false,
+  };
+}
+
+function makeViewSnap(overrides: Partial<ViewSessionSnapshot> = {}): ViewSessionSnapshot {
+  return {
+    session_id: "vs-1",
+    view_id: "recent_imports",
+    title: "Recent Imports",
+    source_kind: "works",
+    generation: 1,
+    revision: 1,
+    phase: { phase: "ready" },
+    capabilities: {
+      can_search: true,
+      can_rate: true,
+      can_edit_view: true,
+      can_rerandomize: false,
+      supported_layouts: ["list", "gallery", "column"],
+    },
+    layout: "list",
+    sections: [],
+    rows: [
+      {
+        row_id: "row-1",
+        work_id: "work-1",
+        title: "Alpine Sunset",
+        fields: [{ key: "work.rating100", format: "rating", value: { kind: "rating100", value: 80 } }],
+        media_ref: {
+          file_id: "file-1",
+          expected_hash: "hash-file-1",
+          expected_size: 1_048_576,
+          media_type: "video/mp4",
+          media_kind: "video",
+        },
+        binding: {
+          artifact_id: "art-1",
+          binding_id: "bind-1",
+          file_id: "file-1",
+          expected_hash: "hash-file-1",
+          expected_size: 1_048_576,
+          is_directory: false,
+        },
+        available_actions: [{ key: "work.rate", scope: "row", enabled: true }],
+        current_rating100: 80,
+        work_version: [{ peer_id: "1", counter: 7 }],
+      },
+    ],
+    selection: "row-1",
+    has_previous: false,
+    has_next: false,
+    resident_page_count: 1,
+    total_rows: 1,
+    pending_actions: [],
+    search: { is_active: false, input_expanded: false, query_text: "", readiness: "ready" },
+    list_columns: {
+      is_compact: false,
+      show_sticky_header: true,
+      available_width: 600,
+      min_wide_width: 400,
+      visible_columns: [
+        { field_key: "work.title", label: "Title", width: 240, min_width: 140, sortable: true, compact_priority: 0 },
+      ],
+      overflow_to_inspector: [],
+    },
+    ...overrides,
+  };
+}
+
+function createMockDesktopBridge(options: {
+  readonly computeLayoutImpl?: (req: { bounds: { width: number; height: number } }) => Promise<ComputedLayout>;
+} = {}) {
+  const batchListeners = new Set<(batch: DesktopSnapshotBatch) => void>();
+  const errorListeners = new Set<(err: DesktopHostError) => void>();
+  const closeListeners = new Set<() => void>();
+  const calls: Array<{ readonly method: string; readonly arg?: unknown }> = [];
+  const snapshots = new Map<string, DesktopSnapshotCursor>();
+  let connected = false;
+  let seq = 1;
+  let acknowledgedCloseCalls: Array<string | null | undefined> = [];
+
+  const emitBatch = (updates: readonly DesktopSnapshotCursor[]) => {
+    const batch: DesktopSnapshotBatch = { seq: seq++, updates };
+    for (const cursor of updates) {
+      if (!cursor.rowPatch) {
+        snapshots.set(`${cursor.domain}:${cursor.handleId}`, cursor);
+      }
+    }
+    for (const listener of Array.from(batchListeners)) {
+      listener(batch);
+    }
+  };
+
+  const emitError = (error: DesktopHostError) => {
+    for (const listener of Array.from(errorListeners)) {
+      listener(error);
+    }
+  };
+
+  const emitPrepareClose = () => {
+    for (const listener of Array.from(closeListeners)) {
+      listener();
+    }
+  };
+
+  const makeCapabilities = (): DesktopCapabilitiesResponse => ({
+    connected,
+    lifecycleState: connected ? "open" : "idle",
+    hostPolicy: {
+      readOnlyCeiling: false,
+      canWriteViews: true,
+      localManagement: true,
+      remoteManagement: false,
+      managementNodeId: "node-local",
+      canControlJobs: true,
+      canManageSubscriptions: true,
+      canManageRoutes: true,
+      canPublishMounts: true,
+    },
+    saveAsLedgerRestoreFailed: false,
+    nativeManagementAttached: connected,
+    portableManagementUnbacked: false,
+    connection: connected
+      ? {
+          mode: "daemon",
+          workspaceId: "ws-desktop",
+          nodeId: "electron-desktop",
+          readOnlyCeiling: false,
+          nativeManagementAttached: true,
+        }
+      : null,
+    capabilities: connected
+      ? {
+          library_node_id: "electron-desktop",
+          workspace_id: "ws-desktop",
+          capabilities: {
+            local_library: true,
+            local_management: true,
+            remote_media: false,
+            remote_management: false,
+            search_ready: true,
+          },
+          read_only_ceiling: false,
+          can_write_views: true,
+        }
+      : null,
+    openPanes: {
+      views: connected ? ["vs-1"] : [],
+      mediaStages: connected ? ["pane-media-1"] : [],
+      inspectors: [],
+    },
+  });
+
+  const bridge: TroveDesktopBridge = {
+    async connect(config: DesktopConnectConfig) {
+      calls.push({ method: "connect", arg: config });
+      connected = true;
+      return {
+        connected: true,
+        mode: config.mode,
+        workspaceId: config.workspaceId,
+        nodeId: config.nodeId ?? "electron-desktop",
+        primaryCacheDir: "/tmp/cache",
+        readOnlyCeiling: false,
+        nativeManagementAttached: true,
+        saveAsLedgerRestoreFailed: false,
+        capabilities: makeCapabilities().capabilities,
+        domains: ["workspace", "connection", "actionCenter", "activity", "subscriptions", "routes"],
+      };
+    },
+    async disconnect() {
+      calls.push({ method: "disconnect" });
+      connected = false;
+      return { clean: true, unsettledTasks: 0, releasedHandles: 1, leakedHandles: 0, errors: [] };
+    },
+    async getCapabilities() {
+      calls.push({ method: "getCapabilities" });
+      return makeCapabilities();
+    },
+    async getSnapshot(domain, handleId = "default") {
+      calls.push({ method: "getSnapshot", arg: { domain, handleId } });
+      return snapshots.get(`${domain}:${handleId}`) ?? null;
+    },
+    async dispatch(request) {
+      calls.push({ method: "dispatch", arg: request });
+      return null;
+    },
+    async openPaneSession(request) {
+      calls.push({ method: "openPaneSession", arg: request });
+      return snapshots.get(`${request.domain}:${request.paneId}`) ?? null;
+    },
+    async closePaneSession(request) {
+      calls.push({ method: "closePaneSession", arg: request });
+      return { closed: true, paneId: request.paneId, domain: request.domain };
+    },
+    async computeWorkspaceLayout(request) {
+      calls.push({ method: "computeWorkspaceLayout", arg: request });
+      if (options.computeLayoutImpl) {
+        return options.computeLayoutImpl(request);
+      }
+      const w = request.bounds.width;
+      const h = request.bounds.height;
+      const half = Math.max(1, w / 2);
+      return {
+        content_bounds: request.bounds,
+        panes: {
+          "pane-view-1": {
+            pane_id: "pane-view-1",
+            frame: { x: 0, y: 0, width: half, height: h },
+            content_frame: { x: 0, y: 36, width: half, height: Math.max(0, h - 36) },
+            degradation: {
+              collapsed_search_and_secondary_tools: false,
+              collapsed_secondary_list_columns: false,
+              collapsed_distant_ancestor_columns: false,
+              stacked_hidden: false,
+            },
+          },
+          "pane-media-1": {
+            pane_id: "pane-media-1",
+            frame: { x: half, y: 0, width: half, height: h },
+            content_frame: { x: half, y: 0, width: half, height: h },
+            degradation: {
+              collapsed_search_and_secondary_tools: false,
+              collapsed_secondary_list_columns: false,
+              collapsed_distant_ancestor_columns: false,
+              stacked_hidden: false,
+            },
+          },
+        },
+        dividers: [],
+        degradation: {
+          any_search_collapsed: false,
+          any_list_columns_collapsed: false,
+          any_ancestor_columns_collapsed: false,
+          stacked_subtrees: [],
+        },
+      };
+    },
+    async openBatchView(request) {
+      calls.push({ method: "openBatchView", arg: request });
+      return {
+        domain: "view",
+        handleId: request.paneId,
+        sessionInstanceId: 5,
+        generation: 1,
+        revision: 1,
+        payloadJson: JSON.stringify(
+          makeViewSnap({
+            session_id: request.paneId,
+            view_id: `batch:${request.batchContext?.run_command_id ?? "run-1"}`,
+            title: "Batch Results",
+            batch_context: request.batchContext ?? null,
+          }),
+        ),
+        emittedAtMs: Date.now(),
+      };
+    },
+    async setViewportAnchor(request) {
+      calls.push({ method: "setViewportAnchor", arg: request });
+      return null;
+    },
+    async reloadViewDefinition(request) {
+      calls.push({ method: "reloadViewDefinition", arg: request });
+      return null;
+    },
+    async dispatchViewRowAction(request) {
+      calls.push({ method: "dispatchViewRowAction", arg: request });
+      const snap: ActionCenterSnapshot = {
+        commands: {
+          [request.commandId]: {
+            command_id: request.commandId,
+            category: "work_write",
+            action_key: request.actionKey,
+            target_entity_id: request.rowId,
+            frozen: { target_entity_id: request.rowId, params: {} },
+            idempotent_reconcilable: true,
+            status: { status: "pending" },
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        },
+        active_by_entity: { [request.rowId]: request.commandId },
+        unresolved_count: 1,
+        latest_undo: null,
+        last_persist_error: null,
+        read_only_ceiling: false,
+        closed: false,
+      };
+      return {
+        domain: "actionCenter",
+        handleId: "default",
+        sessionInstanceId: 1,
+        generation: 0,
+        revision: 2,
+        payloadJson: JSON.stringify(snap),
+        emittedAtMs: Date.now(),
+      };
+    },
+    async openMediaSequenceFromView(request) {
+      calls.push({ method: "openMediaSequenceFromView", arg: request });
+      return {
+        domain: "mediaStage",
+        handleId: request.paneId,
+        sessionInstanceId: 2,
+        generation: 1,
+        revision: 3,
+        payloadJson: JSON.stringify(makeMediaStageSnap({ pane_id: request.paneId })),
+        emittedAtMs: Date.now(),
+        mediaStream: {
+          url: "trove-media://media/tok-abc/handle-1",
+          handleId: "handle-1",
+          contentType: "video/mp4",
+          sizeBytes: 1_048_576,
+          etag: '"hash-file-1"',
+        },
+      };
+    },
+    async openViewEditor(request) {
+      calls.push({ method: "openViewEditor", arg: request });
+      const editorSnap: ViewEditorSnapshot = {
+        original_item_id: request?.existingViewId ?? null,
+        phase: { phase: "editing" },
+        draft: {
+          version: 1,
+          name: "Recent Imports",
+          source: { kind: "Works" },
+          presentation: { layout: "list" },
+        },
+        dirty: false,
+        permissions: {
+          can_write_views: true,
+          can_publish_mounts: true,
+          granted_action_permissions: [],
+          denied_field_keys: [],
+        },
+        validation_errors: [],
+        source_change_impact: {
+          invalid_predicate_fields: [],
+          invalid_groups: [],
+          invalid_order_indices: [],
+          invalid_presentation_fields: [],
+          invalid_inspector_fields: [],
+          invalid_actions: [],
+        },
+        invalidated_order_indices: [],
+        order_targets: [],
+        mount_plan_changed: false,
+        mount_confirmation_required: false,
+        mount_changes_confirmed: false,
+      };
+      return {
+        domain: "viewEditor",
+        handleId: "default",
+        sessionInstanceId: 1,
+        generation: 0,
+        revision: 1,
+        payloadJson: JSON.stringify(editorSnap),
+        emittedAtMs: Date.now(),
+      };
+    },
+    async closeViewEditor() {
+      calls.push({ method: "closeViewEditor" });
+      return { closed: true };
+    },
+    async reconcilePendingSaveAs() {
+      calls.push({ method: "reconcilePendingSaveAs" });
+      return null;
+    },
+    async resolveWorkRatingContext(request) {
+      calls.push({ method: "resolveWorkRatingContext", arg: request });
+      if (request.workId === "work-remote-only") {
+        return {
+          work_id: "work-remote-only",
+          expected_version: [{ peer_id: "9007199254740993", counter: 4 }],
+          previous_rating100: 60,
+          binding_id: "bind-remote",
+        };
+      }
+      return null;
+    },
+    async requestThumbnail(request) {
+      calls.push({ method: "requestThumbnail", arg: request });
+      return null;
+    },
+    async listPendingSaveAs() {
+      return [];
+    },
+    async recordPendingSaveAs() {
+      return [];
+    },
+    async clearPendingSaveAs() {
+      return [];
+    },
+    onSnapshotBatch(listener) {
+      batchListeners.add(listener);
+      return () => batchListeners.delete(listener);
+    },
+    onHostError(listener) {
+      errorListeners.add(listener);
+      return () => errorListeners.delete(listener);
+    },
+    onPrepareClose(listener) {
+      closeListeners.add(listener);
+      return () => closeListeners.delete(listener);
+    },
+    acknowledgeClose(error) {
+      acknowledgedCloseCalls.push(error);
+    },
+  };
+
+  return {
+    bridge,
+    calls,
+    snapshots,
+    emitBatch,
+    emitError,
+    emitPrepareClose,
+    getBatchListenerCount: () => batchListeners.size,
+    getErrorListenerCount: () => errorListeners.size,
+    getCloseListenerCount: () => closeListeners.size,
+    getAcknowledgedCloseCalls: () => acknowledgedCloseCalls,
+    setConnected: (flag: boolean) => {
+      connected = flag;
+    },
+  };
+}
+
+describe("createElectronTroveHostClient", () => {
+  it("enforces monotonic (sessionInstanceId, revision) ordering and strict referential stability", async () => {
+    const mock = createMockDesktopBridge();
+    const client = createElectronTroveHostClient(mock.bridge);
+
+    const viewStore = client.getViewStore("vs-1");
+    let viewNotifies = 0;
+    const unsubView = viewStore.subscribe(() => {
+      viewNotifies += 1;
+    });
+
+    const payloadA = JSON.stringify(makeViewSnap({ title: "Alpha", revision: 5 }));
+    mock.emitBatch([
+      {
+        domain: "view",
+        handleId: "vs-1",
+        sessionInstanceId: 1,
+        generation: 1,
+        revision: 5,
+        payloadJson: payloadA,
+        emittedAtMs: 100,
+      },
+    ]);
+    expect(viewNotifies).toBe(1);
+    const snapAfterFirst = viewStore.getSnapshot();
+    expect(snapAfterFirst.title).toBe("Alpha");
+
+    // 1. Older revision (3 < 5) on same sessionInstanceId MUST be dropped!
+    mock.emitBatch([
+      {
+        domain: "view",
+        handleId: "vs-1",
+        sessionInstanceId: 1,
+        generation: 1,
+        revision: 3,
+        payloadJson: JSON.stringify(makeViewSnap({ title: "Stale", revision: 3 })),
+        emittedAtMs: 101,
+      },
+    ]);
+    expect(viewNotifies).toBe(1);
+    expect(Object.is(viewStore.getSnapshot(), snapAfterFirst)).toBe(true);
+
+    // 2. Identical payload at higher revision MUST preserve exact reference & NOT notify React!
+    mock.emitBatch([
+      {
+        domain: "view",
+        handleId: "vs-1",
+        sessionInstanceId: 1,
+        generation: 1,
+        revision: 6,
+        payloadJson: payloadA,
+        emittedAtMs: 102,
+      },
+    ]);
+    expect(viewNotifies).toBe(1);
+    expect(Object.is(viewStore.getSnapshot(), snapAfterFirst)).toBe(true);
+
+    // 3. Reopened pane with higher sessionInstanceId=2 resets revision to 1 and MUST be accepted!
+    mock.emitBatch([
+      {
+        domain: "view",
+        handleId: "vs-1",
+        sessionInstanceId: 2,
+        generation: 1,
+        revision: 1,
+        payloadJson: JSON.stringify(makeViewSnap({ title: "Reopened", revision: 1 })),
+        emittedAtMs: 103,
+      },
+    ]);
+    expect(viewNotifies).toBe(2);
+    expect(viewStore.getSnapshot().title).toBe("Reopened");
+    const snapReopened = viewStore.getSnapshot();
+
+    // 4. Late message from older sessionInstanceId=1 with high revision=99 MUST be dropped!
+    mock.emitBatch([
+      {
+        domain: "view",
+        handleId: "vs-1",
+        sessionInstanceId: 1,
+        generation: 1,
+        revision: 99,
+        payloadJson: JSON.stringify(makeViewSnap({ title: "Zombie", revision: 99 })),
+        emittedAtMs: 104,
+      },
+    ]);
+    expect(viewNotifies).toBe(2);
+    expect(Object.is(viewStore.getSnapshot(), snapReopened)).toBe(true);
+
+    // 5. Referential stability for mediaStreamUrlsStore & thumbnailUrlsStore
+    let mediaUrlNotifies = 0;
+    const unsubMedia = client.mediaStreamUrlsStore.subscribe(() => {
+      mediaUrlNotifies += 1;
+    });
+    const desc = {
+      url: "trove-media://media/tok-1/h1",
+      handleId: "h1",
+      contentType: "video/mp4",
+      sizeBytes: 1024,
+    };
+    mock.emitBatch([
+      {
+        domain: "mediaStage",
+        handleId: "pane-m1",
+        sessionInstanceId: 1,
+        generation: 1,
+        revision: 1,
+        payloadJson: JSON.stringify(makeMediaStageSnap({ pane_id: "pane-m1" })),
+        emittedAtMs: 105,
+        mediaStream: desc,
+      },
+    ]);
+    expect(mediaUrlNotifies).toBe(1);
+    const urlsRef = client.mediaStreamUrlsStore.getSnapshot();
+    mock.emitBatch([
+      {
+        domain: "mediaStage",
+        handleId: "pane-m1",
+        sessionInstanceId: 1,
+        generation: 1,
+        revision: 2,
+        payloadJson: JSON.stringify(makeMediaStageSnap({ pane_id: "pane-m1", position_ms: 500 })),
+        emittedAtMs: 106,
+        mediaStream: { ...desc },
+      },
+    ]);
+    expect(mediaUrlNotifies).toBe(1);
+    expect(Object.is(client.mediaStreamUrlsStore.getSnapshot(), urlsRef)).toBe(true);
+
+    unsubView();
+    unsubMedia();
+    client.dispose();
+    expect(mock.getBatchListenerCount()).toBe(0);
+    expect(mock.getErrorListenerCount()).toBe(0);
+    expect(client.hostStatusStore.getSnapshot().disposed).toBe(true);
+  });
+
+  it("cancels out-of-order computeWorkspaceLayout races so slower older results never overwrite newer layout", async () => {
+    const resolvers: Array<{ width: number; resolve: (layout: ComputedLayout) => void }> = [];
+    const mock = createMockDesktopBridge({
+      computeLayoutImpl: (req) =>
+        new Promise<ComputedLayout>((resolve) => {
+          resolvers.push({ width: req.bounds.width, resolve });
+        }),
+    });
+    const client = createElectronTroveHostClient(mock.bridge);
+    await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-1" });
+
+    const pSlowOld = client.computeWorkspaceLayout({ x: 0, y: 0, width: 800, height: 600 });
+    const pFastNew = client.computeWorkspaceLayout({ x: 0, y: 0, width: 1400, height: 900 });
+
+    const makeLayout = (w: number, h: number): ComputedLayout => ({
+      content_bounds: { x: 0, y: 0, width: w, height: h },
+      panes: {},
+      dividers: [],
+      degradation: {
+        any_search_collapsed: false,
+        any_list_columns_collapsed: false,
+        any_ancestor_columns_collapsed: false,
+        stacked_subtrees: [],
+      },
+    });
+
+    // Newer 1400px request settles FIRST
+    resolvers[1]!.resolve(makeLayout(1400, 900));
+    const fastResult = await pFastNew;
+    expect(fastResult.content_bounds.width).toBe(1400);
+
+    // Older slow 800px request settles LATER -> MUST NOT regress to 800!
+    resolvers[0]!.resolve(makeLayout(800, 600));
+    const slowResult = await pSlowOld;
+    expect(slowResult.content_bounds.width).toBe(1400);
+
+    client.dispose();
+  });
+
+  it("implements resolveWorkRatingContext, dispatchViewRowAction (UUID v7), openBatchView, and editor lifecycle", async () => {
+    const mock = createMockDesktopBridge();
+    const client = createElectronTroveHostClient(mock.bridge);
+    await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-1" });
+
+    // Hydrate view with work-1 having authoritative OCC version
+    mock.emitBatch([
+      {
+        domain: "view",
+        handleId: "vs-1",
+        sessionInstanceId: 1,
+        generation: 1,
+        revision: 1,
+        payloadJson: JSON.stringify(makeViewSnap()),
+        emittedAtMs: 10,
+      },
+    ]);
+
+    const fromView = await client.resolveWorkRatingContext!("work-1");
+    expect(fromView).toEqual({
+      work_id: "work-1",
+      expected_version: [{ peer_id: "1", counter: 7 }],
+      previous_rating100: 80,
+      binding_id: "bind-1",
+    });
+
+    // Hydrate pane-local inspector with fresher OCC version -> inspector takes priority
+    const inspSnap: InspectorSnapshot = {
+      generation: 2,
+      phase: { phase: "ready" },
+      target: { row_id: "row-1", work_id: "work-1", binding_id: "bind-1" },
+      detail: {
+        title: "Alpine Sunset",
+        media_count: 1,
+        rating100: 100,
+        expected_version: [{ peer_id: "1", counter: 9 }],
+        disambiguation: {
+          kind: "single_work",
+          work_id: "work-1",
+          work_title: "Alpine Sunset",
+          binding_id: "bind-1",
+          rating100: 100,
+        },
+      },
+      can_preview: true,
+      can_rate: true,
+      resolved_work_id: "work-1",
+      resolved_binding_id: "bind-1",
+    };
+    mock.emitBatch([
+      {
+        domain: "inspector",
+        handleId: "pane-view-1",
+        sessionInstanceId: 1,
+        generation: 2,
+        revision: 2,
+        payloadJson: JSON.stringify(inspSnap),
+        emittedAtMs: 11,
+      },
+    ]);
+    const fromInspector = await client.resolveWorkRatingContext!("work-1");
+    expect(fromInspector?.expected_version).toEqual([{ peer_id: "1", counter: 9 }]);
+    expect(fromInspector?.previous_rating100).toBe(100);
+
+    // Remote host lookup preserves lossless u64 peer_id string; unknown work returns null (never blind null version!)
+    const fromRemote = await client.resolveWorkRatingContext!("work-remote-only");
+    expect(fromRemote?.expected_version).toEqual([{ peer_id: "9007199254740993", counter: 4 }]);
+    expect(await client.resolveWorkRatingContext!("work-unknown")).toBeNull();
+
+    // dispatchViewRowAction generates RFC 9562 UUID v7 and updates actionCenterStore
+    await client.dispatchViewRowAction("vs-1", "row-1", "work.rate", JSON.stringify({ stars: 5 }));
+    const rowActionCall = mock.calls.find((c) => c.method === "dispatchViewRowAction")?.arg as {
+      paneId: string;
+      rowId: string;
+      actionKey: string;
+      commandId: string;
+      payloadJson: string;
+    };
+    expect(rowActionCall.paneId).toBe("vs-1");
+    expect(rowActionCall.actionKey).toBe("work.rate");
+    expect(UUID_V7_RE.test(rowActionCall.commandId)).toBe(true);
+    expect(client.actionCenterStore.getSnapshot().unresolved_count).toBe(1);
+
+    // openBatchView updates view store
+    await client.openBatchView("vs-batch", {
+      run_command_id: "run-42",
+      work_ids: ["work-1"],
+      batch_member_ids: ["file-1"],
+    });
+    expect(client.getViewStore("vs-batch").getSnapshot().title).toBe("Batch Results");
+
+    // openViewEditor -> reconcilePendingSaveAs -> closeViewEditor
+    await client.openViewEditor("recent_imports");
+    expect(client.viewEditorStore.getSnapshot()?.draft.name).toBe("Recent Imports");
+    await client.reconcilePendingSaveAs();
+    await client.closeViewEditor();
+    expect(client.viewEditorStore.getSnapshot()).toBeNull();
+
+    client.dispose();
+  });
+});
+
+describe("ElectronMediaSurface hardware streaming, true restore settle, Seek(0) guard, dual audio handoff, and teardown", () => {
+  function mountSurfaceWithMockMedia(element: JSX.Element) {
+    const dom = installMockDom();
+    const { mediaElements, audioLog } = patchMediaElementsInDom(dom.document);
+    extraDomRestore = dom.restore;
+
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const { createRoot } = require("react-dom/client") as typeof import("react-dom/client");
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(element);
+    });
+    return {
+      container,
+      document: dom.document,
+      mediaElements,
+      audioLog,
+      rerender: (next: JSX.Element) => {
+        act(() => {
+          root.render(next);
+        });
+      },
+      unmount: () => {
+        act(() => {
+          root.unmount();
+        });
+      },
+    };
+  }
+
+  it("waits for loadedmetadata -> seek -> seeked before dispatching restore_position_settled (never fakes settle)", () => {
+    const settledPositions: number[] = [];
+    const observedPositions: number[] = [];
+
+    const makeCtx = (
+      snapOverrides: Partial<MediaStageSnapshot> = {},
+    ): MediaSurfaceRenderContext => {
+      const snap = makeMediaStageSnap({
+        restore_pending_position_ms: 42_500,
+        ...snapOverrides,
+      });
+      return {
+        snapshot: snap,
+        target: snap.current_target!,
+        isActiveAudio: true,
+        effectiveMuted: false,
+        isPlaying: false,
+        restorePendingPositionMs: snap.restore_pending_position_ms ?? null,
+        onObservePosition: (pos) => observedPositions.push(pos),
+        onObserveFrame: () => {},
+        onObserveError: () => {},
+        onRestorePositionSettled: (pos) => settledPositions.push(pos),
+      };
+    };
+
+    const descriptor = {
+      url: "trove-media://media/tok-xyz/h-restore",
+      handleId: "h-restore",
+      contentType: "video/mp4",
+    };
+
+    const mounted = mountSurfaceWithMockMedia(
+      <ElectronMediaSurface ctx={makeCtx()} streamDescriptor={descriptor} />,
+    );
+    const video = mounted.mediaElements[0]!;
+    expect(video.getAttribute("src")).toBe(descriptor.url);
+    expect(video.getAttribute("preload")).toBe("metadata");
+
+    // 1. Before loadedmetadata: MUST NOT seek or settle!
+    expect(video.currentTime).toBe(0);
+    expect(settledPositions).toEqual([]);
+
+    // Premature timeupdate at 0 ms before restore settles MUST be suppressed!
+    act(() => {
+      video.dispatchEvent(new MockEvent("timeupdate", { bubbles: false }));
+    });
+    expect(observedPositions).toEqual([]);
+
+    // 2. loadedmetadata fires -> seeks to 42.5s, STILL does NOT settle before `seeked`!
+    video.readyState = 1;
+    video.duration = 120;
+    act(() => {
+      video.dispatchEvent(new MockEvent("loadedmetadata", { bubbles: false }));
+    });
+    expect(video.currentTime).toBe(42.5);
+    expect(settledPositions).toEqual([]);
+
+    // 3. `seeked` fires -> NOW dispatches restore_position_settled(42500)!
+    act(() => {
+      video.dispatchEvent(new MockEvent("seeked", { bubbles: false }));
+    });
+    expect(settledPositions).toEqual([42_500]);
+
+    // 4. Unmount -> pauses, mutes, clears src, and calls load() to abort Range stream!
+    mounted.unmount();
+    expect(video.pauseCalls).toBeGreaterThanOrEqual(1);
+    expect(video.muted).toBe(true);
+    expect(video.getAttribute("src")).toBeNull();
+    expect(video.loadCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  it("settles 0 ms restore only after loadedmetadata confirms currentTime === 0", () => {
+    const settledPositions: number[] = [];
+    const snap = makeMediaStageSnap({ restore_pending_position_ms: 0 });
+    const ctx: MediaSurfaceRenderContext = {
+      snapshot: snap,
+      target: snap.current_target!,
+      isActiveAudio: true,
+      effectiveMuted: false,
+      isPlaying: false,
+      restorePendingPositionMs: 0,
+      onObservePosition: () => {},
+      onObserveFrame: () => {},
+      onObserveError: () => {},
+      onRestorePositionSettled: (pos) => settledPositions.push(pos),
+    };
+    const descriptor = {
+      url: "trove-media://media/tok-zero/h-zero",
+      handleId: "h-zero",
+      contentType: "video/mp4",
+    };
+
+    const mounted = mountSurfaceWithMockMedia(
+      <ElectronMediaSurface ctx={ctx} streamDescriptor={descriptor} />,
+    );
+    const video = mounted.mediaElements[0]!;
+    expect(settledPositions).toEqual([]);
+
+    video.readyState = 1;
+    video.duration = 60;
+    act(() => {
+      video.dispatchEvent(new MockEvent("loadedmetadata", { bubbles: false }));
+    });
+    expect(settledPositions).toEqual([0]);
+
+    mounted.unmount();
+  });
+
+  it("protects explicit user Seek(0) from being clobbered by a stale restore_pending_position_ms", () => {
+    const settledPositions: number[] = [];
+    const descriptor = {
+      url: "trove-media://media/tok-seek/h-seek",
+      handleId: "h-seek",
+      contentType: "video/mp4",
+    };
+
+    const makeCtx = (snap: MediaStageSnapshot): MediaSurfaceRenderContext => ({
+      snapshot: snap,
+      target: snap.current_target!,
+      isActiveAudio: true,
+      effectiveMuted: false,
+      isPlaying: false,
+      restorePendingPositionMs: snap.restore_pending_position_ms ?? null,
+      onObservePosition: () => {},
+      onObserveFrame: () => {},
+      onObserveError: () => {},
+      onRestorePositionSettled: (pos) => settledPositions.push(pos),
+    });
+
+    const initialSnap = makeMediaStageSnap({
+      restore_pending_position_ms: 30_000,
+      position_ms: 30_000,
+      position_is_explicit: false,
+    });
+    const mounted = mountSurfaceWithMockMedia(
+      <ElectronMediaSurface ctx={makeCtx(initialSnap)} streamDescriptor={descriptor} />,
+    );
+    const video = mounted.mediaElements[0]!;
+    video.readyState = 1;
+    video.duration = 120;
+    act(() => {
+      video.dispatchEvent(new MockEvent("loadedmetadata", { bubbles: false }));
+    });
+    expect(video.currentTime).toBe(30);
+
+    // User explicitly seeks to 0 while stale restore_pending_position_ms=30000 is still present!
+    const explicitZeroSnap = makeMediaStageSnap({
+      restore_pending_position_ms: 30_000,
+      position_ms: 0,
+      position_is_explicit: true,
+      playback_state: { state: "seeking", target_ms: 0 },
+    });
+    mounted.rerender(
+      <ElectronMediaSurface ctx={makeCtx(explicitZeroSnap)} streamDescriptor={descriptor} />,
+    );
+    expect(video.currentTime).toBe(0);
+
+    // Firing seeked after explicit Seek(0) MUST NOT emit stale restore settle for 30000 or jump back!
+    act(() => {
+      video.dispatchEvent(new MockEvent("seeked", { bubbles: false }));
+    });
+    expect(video.currentTime).toBe(0);
+    expect(settledPositions).toEqual([]);
+
+    mounted.unmount();
+  });
+
+  it("enforces dual-playback mute-before-activate handoff regardless of DOM order and obeys user_muted", () => {
+    const descA = { url: "trove-media://media/tok/hA", handleId: "hA", contentType: "video/mp4" };
+    const descB = { url: "trove-media://media/tok/hB", handleId: "hB", contentType: "video/mp4" };
+
+    const makeCtx = (
+      paneId: string,
+      fileId: string,
+      isActiveAudio: boolean,
+      userMuted = false,
+    ): MediaSurfaceRenderContext => {
+      const snap = makeMediaStageSnap({
+        pane_id: paneId,
+        user_muted: userMuted,
+        current_target: makeSampleTarget({ file_id: fileId, expected_hash: `hash-${fileId}` }),
+      });
+      return {
+        snapshot: snap,
+        target: snap.current_target!,
+        isActiveAudio,
+        effectiveMuted: userMuted || !isActiveAudio,
+        isPlaying: true,
+        restorePendingPositionMs: null,
+        onObservePosition: () => {},
+        onObserveFrame: () => {},
+        onObserveError: () => {},
+        onRestorePositionSettled: () => {},
+      };
+    };
+
+    // Put Pane B BEFORE Pane A in DOM so B's layout effect runs FIRST during handoff!
+    const mounted = mountSurfaceWithMockMedia(
+      <div>
+        <ElectronMediaSurface ctx={makeCtx("pane-B", "fB", false)} streamDescriptor={descB} />
+        <ElectronMediaSurface ctx={makeCtx("pane-A", "fA", true)} streamDescriptor={descA} />
+      </div>,
+    );
+
+    const elB = mounted.mediaElements[0]!;
+    const elA = mounted.mediaElements[1]!;
+    expect(elB.muted).toBe(true);
+    expect(elA.muted).toBe(false);
+
+    mounted.audioLog.length = 0;
+
+    // Transfer active audio from A -> B even though B is earlier in React commit order!
+    mounted.rerender(
+      <div>
+        <ElectronMediaSurface ctx={makeCtx("pane-B", "fB", true)} streamDescriptor={descB} />
+        <ElectronMediaSurface ctx={makeCtx("pane-A", "fA", false)} streamDescriptor={descA} />
+      </div>,
+    );
+
+    expect(elA.muted).toBe(true);
+    expect(elB.muted).toBe(false);
+    // Outgoing elA MUST be muted strictly BEFORE incoming elB is unmuted!
+    expect(mounted.audioLog).toEqual([
+      { id: elA.logId, muted: true },
+      { id: elB.logId, muted: false },
+    ]);
+
+    // Manual user_muted=true on active audio pane B MUST mute it immediately
+    mounted.rerender(
+      <div>
+        <ElectronMediaSurface ctx={makeCtx("pane-B", "fB", true, true)} streamDescriptor={descB} />
+        <ElectronMediaSurface ctx={makeCtx("pane-A", "fA", false)} streamDescriptor={descA} />
+      </div>,
+    );
+    expect(elB.muted).toBe(true);
+
+    mounted.unmount();
+  });
+});
+
+describe("Electron <App /> + <WorkspaceShell /> + mountElectronApp prepare-close drain", () => {
+  it("mounts shared WorkspaceShell, connects safely, renders split media/subs/routes/activity, and drains prepare-close cleanly", async () => {
+    const dom = installMockDom();
+    const { mediaElements } = patchMediaElementsInDom(dom.document);
+    extraDomRestore = dom.restore;
+
+    const mock = createMockDesktopBridge();
+    const wsSnap = makeSplitWorkspaceSnap();
+    const viewSnap = makeViewSnap();
+    const mediaSnap = makeMediaStageSnap();
+    const connSnap: ConnectionSnapshot = {
+      node_id: "electron-desktop",
+      workspace_id: "ws-desktop",
+      route_generation: 1,
+      phase: "connected",
+      capabilities: {
+        local_library: true,
+        local_management: true,
+        remote_media: false,
+        remote_management: false,
+        search_ready: true,
+      },
+      sync_commits: {},
+      reconciling_commands: [],
+      closed: false,
+    };
+    const subsSnap: SubscriptionOpsSnapshot = {
+      node_id: "electron-desktop",
+      workspace_id: "ws-desktop",
+      groups: [
+        {
+          provider_id: "provider.alpha",
+          label: "Alpha Feed",
+          plugin_available: true,
+          authorized: true,
+          total_subscription_count: 1,
+          supports_paid_sync: false,
+          route_ready: true,
+          accounts: [],
+          entries: [],
+          has_more: false,
+          loading_page: false,
+        },
+      ],
+      loading_groups: false,
+      closed: false,
+    };
+    const routesSnap: RouteOpsSnapshot = {
+      node_id: "electron-desktop",
+      catalog: {
+        generation: 1,
+        direct_enabled: true,
+        active_leases: 0,
+        queued_leases: 0,
+        closed: false,
+        candidate_pending: false,
+        subscriptions: [],
+        nodes: [{ id: "node-1", name: "Edge Relay", enabled: true, subscription_id: "rs-1" }],
+        pools: [],
+      },
+      provider_overrides: {},
+      frozen_run_routes: {},
+      refreshing_subscriptions: [],
+      loading: false,
+      closed: false,
+    };
+    const activitySnap: ActivitySnapshot = {
+      node_id: "electron-desktop",
+      workspace_id: "ws-desktop",
+      jobs: [],
+      has_more: false,
+      badge: { active_count: 1, has_error: false },
+      active_observation_counts: {},
+      loading: false,
+      closed: false,
+    };
+
+    const seedAllSnapshots = () => {
+      mock.emitBatch([
+        {
+          domain: "connection",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 0,
+          revision: 1,
+          payloadJson: JSON.stringify(connSnap),
+          emittedAtMs: 1,
+        },
+        {
+          domain: "workspace",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 0,
+          revision: 1,
+          payloadJson: JSON.stringify(wsSnap),
+          emittedAtMs: 1,
+        },
+        {
+          domain: "view",
+          handleId: "vs-1",
+          sessionInstanceId: 1,
+          generation: 1,
+          revision: 1,
+          payloadJson: JSON.stringify(viewSnap),
+          emittedAtMs: 1,
+        },
+        {
+          domain: "mediaStage",
+          handleId: "pane-media-1",
+          sessionInstanceId: 1,
+          generation: 3,
+          revision: 1,
+          payloadJson: JSON.stringify(mediaSnap),
+          emittedAtMs: 1,
+          mediaStream: {
+            url: "trove-media://media/tok-split/h-video-1",
+            handleId: "h-video-1",
+            contentType: "video/mp4",
+            sizeBytes: 1_048_576,
+          },
+        },
+        {
+          domain: "thumbnails",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 1,
+          revision: 1,
+          payloadJson: JSON.stringify({ cache_bytes: 2048, closed: false }),
+          emittedAtMs: 1,
+          thumbnailUrls: {
+            "hash-file-1:video_poster:small": "trove-media://thumb/tok-split/hash-file-1",
+          },
+        },
+        {
+          domain: "subscriptions",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 0,
+          revision: 1,
+          payloadJson: JSON.stringify(subsSnap),
+          emittedAtMs: 1,
+        },
+        {
+          domain: "routes",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 0,
+          revision: 1,
+          payloadJson: JSON.stringify(routesSnap),
+          emittedAtMs: 1,
+        },
+        {
+          domain: "activity",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 0,
+          revision: 1,
+          payloadJson: JSON.stringify(activitySnap),
+          emittedAtMs: 1,
+        },
+      ]);
+    };
+
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+
+    const { mountElectronApp } = await import("../src/main.tsx");
+    let mountedApp!: MountedElectronApp;
+    act(() => {
+      mountedApp = mountElectronApp(container as unknown as Element, mock.bridge, {
+        autoHydrate: false,
+      });
+    });
+
+    // 1. Open Library Picker and connect strictly with safe fields (no forbidden host fields!)
+    const toggleBtn = container.querySelector('[data-testid="electron-toggle-connect-picker"]')!;
+    fireEvent(toggleBtn, "click");
+    const rootInput = container.querySelector('[data-testid="electron-connect-root"]')!;
+    setControlValue(rootInput, "/Users/test/trove-lib");
+    const form = container.querySelector('[data-testid="electron-connect-form"]')!;
+    fireEvent(form, "submit");
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const connectCall = mock.calls.find((c) => c.method === "connect")?.arg as Record<string, unknown>;
+    expect(connectCall).toBeDefined();
+    expect(connectCall.mode).toBe("openExisting");
+    expect(connectCall.root).toBe("/Users/test/trove-lib");
+    expect("readOnlyCeiling" in connectCall).toBe(false);
+    expect("workspaceStorePath" in connectCall).toBe(false);
+    expect("commandStorePath" in connectCall).toBe(false);
+
+    // 2. Push split workspace + mediaStream + thumbnails -> verify zero-copy URLs rendered!
+    await act(async () => {
+      seedAllSnapshots();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector('[data-testid="workspace-shell"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="workspace-view-pane-pane-view-1"]')).not.toBeNull();
+    const video = container.querySelector('[data-testid="electron-media-video-pane-media-1"]');
+    expect(video).not.toBeNull();
+    expect(video?.getAttribute("src")).toBe("trove-media://media/tok-split/h-video-1");
+    expect(mediaElements.length).toBeGreaterThanOrEqual(1);
+
+    // 3. Switch fixed bottom entries -> verify Routes, Activity, and Subscriptions panels render!
+    act(() => {
+      mock.emitBatch([
+        {
+          domain: "workspace",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 0,
+          revision: 2,
+          payloadJson: JSON.stringify({ ...wsSnap, active_fixed_entry: "routes" }),
+          emittedAtMs: 2,
+        },
+      ]);
+    });
+    expect(container.textContent).toContain("Edge Relay");
+
+    act(() => {
+      mock.emitBatch([
+        {
+          domain: "workspace",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 0,
+          revision: 3,
+          payloadJson: JSON.stringify({ ...wsSnap, active_fixed_entry: "jobs" }),
+          emittedAtMs: 3,
+        },
+      ]);
+    });
+    expect(container.querySelector('[data-testid="jobs-activity-panel"]')).not.toBeNull();
+
+    act(() => {
+      mock.emitBatch([
+        {
+          domain: "workspace",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 0,
+          revision: 4,
+          payloadJson: JSON.stringify({
+            ...wsSnap,
+            active_fixed_entry: null,
+            active_tab_id: "tab-subs",
+          }),
+          emittedAtMs: 4,
+        },
+      ]);
+    });
+    expect(container.textContent).toContain("Alpha Feed");
+
+    // Switch back to split tab so active <video> is mounted before prepare-close!
+    act(() => {
+      mock.emitBatch([
+        {
+          domain: "workspace",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 0,
+          revision: 5,
+          payloadJson: JSON.stringify(wsSnap),
+          emittedAtMs: 5,
+        },
+      ]);
+    });
+    const activeVideo = mediaElements[mediaElements.length - 1]!;
+    expect(activeVideo.getAttribute("src")).toBe("trove-media://media/tok-split/h-video-1");
+
+    // 4. Main process triggers prepare-close -> detaches <video>, disposes client, unmounts React, calls acknowledgeClose(null)!
+    act(() => {
+      mock.emitPrepareClose();
+    });
+
+    expect(activeVideo.pauseCalls).toBeGreaterThanOrEqual(1);
+    expect(activeVideo.getAttribute("src")).toBeNull();
+    expect(activeVideo.loadCalls).toBeGreaterThanOrEqual(1);
+    expect(mountedApp.client.hostStatusStore.getSnapshot().disposed).toBe(true);
+    expect(mock.getAcknowledgedCloseCalls()).toEqual([null]);
+    expect(container.childNodes.length).toBe(0);
+  });
+});
+
+describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stability, restore seek guard, full-viewport thumbnails, editor close", () => {
+  function mountSurfaceWithMockMedia(element: JSX.Element) {
+    const dom = installMockDom();
+    const { mediaElements, audioLog } = patchMediaElementsInDom(dom.document);
+    extraDomRestore = dom.restore;
+
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const { createRoot } = require("react-dom/client") as typeof import("react-dom/client");
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(element);
+    });
+    return {
+      container,
+      document: dom.document,
+      mediaElements,
+      audioLog,
+      rerender: (next: JSX.Element) => {
+        act(() => {
+          root.render(next);
+        });
+      },
+      unmount: () => {
+        act(() => {
+          root.unmount();
+        });
+      },
+    };
+  }
+
+  function makeSingleViewWorkspace(
+    workspaceId: string,
+    sessionId: string,
+    viewId = "recent_imports",
+    extraMediaPaneId?: string,
+  ): WorkspaceSnapshot {
+    const viewLeaf = {
+      node: "leaf" as const,
+      pane_id: `pane-${sessionId}`,
+      kind: {
+        kind: "view" as const,
+        session_id: sessionId,
+        context: {
+          view_id: viewId,
+          layout: "list" as const,
+          column_path: [],
+          query_override_json: null,
+          selection: null,
+          anchor: null,
+        },
+        inspector_visible: false,
+      },
+    };
+    const root = extraMediaPaneId
+      ? {
+          node: "split" as const,
+          id: "split-root",
+          axis: "horizontal" as const,
+          ratio: 0.5,
+          first: viewLeaf,
+          second: {
+            node: "leaf" as const,
+            pane_id: extraMediaPaneId,
+            kind: {
+              kind: "media" as const,
+              binding: null,
+              position_ms: 0,
+              is_playing: false,
+              was_playing_before_leave: false,
+              player_pinned: false,
+              volume: 1,
+              user_muted: false,
+            },
+          },
+        }
+      : viewLeaf;
+
+    return {
+      workspace_id: workspaceId,
+      active_tab_id: "tab-1",
+      active_fixed_entry: null,
+      focused_pane_id: `pane-${sessionId}`,
+      active_audio_pane_id: null,
+      icon_only_tabs: [],
+      normal_tabs: ["tab-1"],
+      unpinned_tabs: [],
+      fixed_bottom: [],
+      tabs: {
+        "tab-1": {
+          tab_id: "tab-1",
+          title: "Main",
+          pin_state: "normal",
+          kind: { kind: "independent", view_id: viewId },
+          root,
+          maximized_pane_id: null,
+          stacked_selections: {},
+        },
+      },
+      closed: false,
+    };
+  }
+
+  it("P1-1: switching libraries clears stale sessions & snapshots even when new library reuses vs-4", async () => {
+    let activeLib = 0;
+    const openedCalls: Array<{ lib: number; paneId: string }> = [];
+
+    const mock = createMockDesktopBridge();
+    const bridge: TroveDesktopBridge = {
+      ...mock.bridge,
+      async connect(config) {
+        activeLib += 1;
+        return mock.bridge.connect(config);
+      },
+      async getCapabilities() {
+        const base = await mock.bridge.getCapabilities();
+        return {
+          ...base,
+          connected: activeLib > 0,
+          connectionInstanceId: activeLib,
+          openPanes: { views: [], mediaStages: [], inspectors: [] },
+        };
+      },
+      async getSnapshot(domain, handleId = "default") {
+        if (domain === "workspace") {
+          return {
+            domain: "workspace",
+            handleId: "default",
+            sessionInstanceId: activeLib * 10,
+            generation: 0,
+            revision: 1,
+            payloadJson: JSON.stringify(makeSingleViewWorkspace(`ws-lib-${activeLib}`, "vs-4")),
+            emittedAtMs: activeLib * 100,
+          };
+        }
+        return null;
+      },
+      async openPaneSession(request) {
+        openedCalls.push({ lib: activeLib, paneId: request.paneId });
+        return {
+          domain: "view",
+          handleId: request.paneId,
+          sessionInstanceId: activeLib * 10 + 1,
+          generation: 1,
+          revision: 1,
+          payloadJson: JSON.stringify(
+            makeViewSnap({
+              session_id: request.paneId,
+              title: activeLib === 1 ? "Library One View" : "Library Two View",
+            }),
+          ),
+          emittedAtMs: activeLib * 100 + 1,
+        };
+      },
+    };
+
+    const client = createElectronTroveHostClient(bridge);
+    const viewStore = client.getViewStore("vs-4");
+
+    // Connect Library 1 -> opens vs-4 -> displays "Library One View"
+    await client.connect({ mode: "openExisting", root: "/tmp/lib-1", workspaceId: "ws-lib-1" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(openedCalls).toEqual([{ lib: 1, paneId: "vs-4" }]);
+    expect(viewStore.getSnapshot().title).toBe("Library One View");
+
+    // Switch to Library 2 (which ALSO uses vs-4!) -> MUST reset & re-open vs-4 and display "Library Two View"!
+    await client.connect({ mode: "openExisting", root: "/tmp/lib-2", workspaceId: "ws-lib-2" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(openedCalls).toEqual([
+      { lib: 1, paneId: "vs-4" },
+      { lib: 2, paneId: "vs-4" },
+    ]);
+    expect(viewStore.getSnapshot().title).toBe("Library Two View");
+
+    client.dispose();
+  });
+
+  it("P1-2: second window hydrate() never closes active main-process sessions already owned by another window", async () => {
+    const closeCalls: Array<{ domain: string; paneId: string }> = [];
+    const openCalls: Array<{ domain: string; paneId: string }> = [];
+    const mock = createMockDesktopBridge();
+
+    let resolveWorkspaceSnapshot!: (cursor: DesktopSnapshotCursor | null) => void;
+    const workspaceDeferred = new Promise<DesktopSnapshotCursor | null>((resolve) => {
+      resolveWorkspaceSnapshot = resolve;
+    });
+
+    const bridge: TroveDesktopBridge = {
+      ...mock.bridge,
+      async getCapabilities() {
+        const base = await mock.bridge.getCapabilities();
+        return {
+          ...base,
+          connected: true,
+          lifecycleState: "open",
+          connectionInstanceId: 1,
+          openPanes: {
+            views: ["vs-4"],
+            mediaStages: ["pane-m4"],
+            inspectors: [],
+          },
+        };
+      },
+      async getSnapshot(domain, handleId = "default") {
+        if (domain === "workspace") {
+          return workspaceDeferred;
+        }
+        if (domain === "view" && handleId === "vs-4") {
+          return {
+            domain: "view",
+            handleId: "vs-4",
+            sessionInstanceId: 4,
+            generation: 1,
+            revision: 3,
+            payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-4", title: "Shared Active View" })),
+            emittedAtMs: 50,
+          };
+        }
+        if (domain === "mediaStage" && handleId === "pane-m4") {
+          return {
+            domain: "mediaStage",
+            handleId: "pane-m4",
+            sessionInstanceId: 5,
+            generation: 1,
+            revision: 2,
+            payloadJson: JSON.stringify(makeMediaStageSnap({ pane_id: "pane-m4" })),
+            emittedAtMs: 50,
+          };
+        }
+        return null;
+      },
+      async openPaneSession(request) {
+        openCalls.push({ domain: request.domain, paneId: request.paneId });
+        return null;
+      },
+      async closePaneSession(request) {
+        closeCalls.push({ domain: request.domain, paneId: request.paneId });
+        return { closed: true, domain: request.domain, paneId: request.paneId };
+      },
+    };
+
+    const window2Client = createElectronTroveHostClient(bridge);
+    const hydratePromise = window2Client.hydrate();
+
+    // Flush microtasks BEFORE workspace snapshot resolves (simulating the race where caps arrived first!)
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(closeCalls).toEqual([]);
+    expect(openCalls).toEqual([]);
+
+    // Now resolve workspace snapshot with vs-4 & pane-m4 still active
+    resolveWorkspaceSnapshot({
+      domain: "workspace",
+      handleId: "default",
+      sessionInstanceId: 2,
+      generation: 0,
+      revision: 1,
+      payloadJson: JSON.stringify(makeSingleViewWorkspace("ws-shared", "vs-4", "recent_imports", "pane-m4")),
+      emittedAtMs: 55,
+    });
+    await hydratePromise;
+    await Promise.resolve();
+
+    expect(closeCalls).toEqual([]);
+    expect(openCalls).toEqual([]);
+    expect(window2Client.getViewStore("vs-4").getSnapshot().title).toBe("Shared Active View");
+
+    window2Client.dispose();
+  });
+
+  it("P1-3: removing a pane during pending async open or calling dispose() immediately closes the late-resolved session", async () => {
+    const closeCalls: Array<{ domain: string; paneId: string }> = [];
+    const pendingResolvers = new Map<string, (cursor: DesktopSnapshotCursor | null) => void>();
+
+    const mock = createMockDesktopBridge();
+    const bridge: TroveDesktopBridge = {
+      ...mock.bridge,
+      async getCapabilities() {
+        const base = await mock.bridge.getCapabilities();
+        return {
+          ...base,
+          connected: true,
+          connectionInstanceId: 1,
+          openPanes: { views: [], mediaStages: [], inspectors: [] },
+        };
+      },
+      async openPaneSession(request) {
+        return new Promise<DesktopSnapshotCursor | null>((resolve) => {
+          pendingResolvers.set(request.paneId, resolve);
+        });
+      },
+      async closePaneSession(request) {
+        closeCalls.push({ domain: request.domain, paneId: request.paneId });
+        return { closed: true, domain: request.domain, paneId: request.paneId };
+      },
+    };
+
+    const client = createElectronTroveHostClient(bridge);
+    await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-race" });
+
+    // Case A: Workspace adds vs-pending -> openPaneSession starts -> workspace removes vs-pending BEFORE open resolves!
+    mock.emitBatch([
+      {
+        domain: "workspace",
+        handleId: "default",
+        sessionInstanceId: 1,
+        generation: 0,
+        revision: 1,
+        payloadJson: JSON.stringify(makeSingleViewWorkspace("ws-race", "vs-pending")),
+        emittedAtMs: 10,
+      },
+    ]);
+    expect(pendingResolvers.has("vs-pending")).toBe(true);
+
+    // Replace workspace pane with vs-keep BEFORE vs-pending resolves!
+    mock.emitBatch([
+      {
+        domain: "workspace",
+        handleId: "default",
+        sessionInstanceId: 1,
+        generation: 0,
+        revision: 2,
+        payloadJson: JSON.stringify(makeSingleViewWorkspace("ws-race", "vs-keep")),
+        emittedAtMs: 11,
+      },
+    ]);
+    expect(pendingResolvers.has("vs-keep")).toBe(true);
+
+    // Now vs-pending resolves late -> MUST immediately call closePaneSession("vs-pending")!
+    pendingResolvers.get("vs-pending")!({
+      domain: "view",
+      handleId: "vs-pending",
+      sessionInstanceId: 2,
+      generation: 1,
+      revision: 1,
+      payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-pending" })),
+      emittedAtMs: 12,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(closeCalls).toEqual([{ domain: "view", paneId: "vs-pending" }]);
+
+    // Case B: Call dispose() while vs-keep open is still pending -> resolve vs-keep -> MUST close vs-keep!
+    client.dispose();
+    pendingResolvers.get("vs-keep")!({
+      domain: "view",
+      handleId: "vs-keep",
+      sessionInstanceId: 3,
+      generation: 1,
+      revision: 1,
+      payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-keep" })),
+      emittedAtMs: 13,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(closeCalls).toEqual([
+      { domain: "view", paneId: "vs-pending" },
+      { domain: "view", paneId: "vs-keep" },
+    ]);
+  });
+
+  it("P1-4: active <video> stays unmuted across ordinary React re-renders (position_ms ticks)", () => {
+    const descriptor = {
+      url: "trove-media://media/tok-unmuted/h-active",
+      handleId: "h-active",
+      contentType: "video/mp4",
+    };
+
+    const makeCtx = (positionMs: number): MediaSurfaceRenderContext => {
+      const snap = makeMediaStageSnap({
+        pane_id: "pane-active",
+        position_ms: positionMs,
+        user_muted: false,
+        playback_state: { state: "playing" },
+      });
+      return {
+        snapshot: snap,
+        target: snap.current_target!,
+        isActiveAudio: true,
+        effectiveMuted: false,
+        isPlaying: true,
+        restorePendingPositionMs: null,
+        onObservePosition: () => {},
+        onObserveFrame: () => {},
+        onObserveError: () => {},
+        onRestorePositionSettled: () => {},
+      };
+    };
+
+    const mounted = mountSurfaceWithMockMedia(
+      <ElectronMediaSurface ctx={makeCtx(0)} streamDescriptor={descriptor} />,
+    );
+    const video = mounted.mediaElements[0]!;
+    expect(video.muted).toBe(false);
+
+    // Simulate repeated position_ms tick re-renders (previously caused inline ref to remount and set muted = true!)
+    for (const posMs of [250, 1000, 2500, 5000]) {
+      mounted.rerender(<ElectronMediaSurface ctx={makeCtx(posMs)} streamDescriptor={descriptor} />);
+      expect(video.muted).toBe(false);
+    }
+
+    mounted.unmount();
+  });
+
+  it("P1-6: spurious early seeked at 0 ms does NOT falsely settle 42500 ms restore_pending_position_ms", () => {
+    const settledPositions: number[] = [];
+    const observedPositions: number[] = [];
+    const descriptor = {
+      url: "trove-media://media/tok-spurious/h-spurious",
+      handleId: "h-spurious",
+      contentType: "video/mp4",
+    };
+    const snap = makeMediaStageSnap({ restore_pending_position_ms: 42_500 });
+    const ctx: MediaSurfaceRenderContext = {
+      snapshot: snap,
+      target: snap.current_target!,
+      isActiveAudio: true,
+      effectiveMuted: false,
+      isPlaying: false,
+      restorePendingPositionMs: 42_500,
+      onObservePosition: (pos) => observedPositions.push(pos),
+      onObserveFrame: () => {},
+      onObserveError: () => {},
+      onRestorePositionSettled: (pos) => settledPositions.push(pos),
+    };
+
+    const mounted = mountSurfaceWithMockMedia(
+      <ElectronMediaSurface ctx={ctx} streamDescriptor={descriptor} />,
+    );
+    const video = mounted.mediaElements[0]!;
+    video.readyState = 1;
+    video.duration = 120;
+
+    act(() => {
+      video.dispatchEvent(new MockEvent("loadedmetadata", { bubbles: false }));
+    });
+    expect(video.currentTime).toBe(42.5);
+    expect(settledPositions).toEqual([]);
+
+    // Spurious early seeked event fires at currentTime = 0 (far from 42.5s)!
+    video.currentTime = 0;
+    act(() => {
+      video.dispatchEvent(new MockEvent("seeked", { bubbles: false }));
+    });
+    // MUST NOT falsely settle at 0, MUST NOT report 0 observation, and MUST re-seek to 42.5s!
+    expect(settledPositions).toEqual([]);
+    expect(observedPositions).toEqual([]);
+    expect(video.currentTime).toBe(42.5);
+
+    // Genuine seeked lands at 42.5s -> NOW settles cleanly at 42500 ms!
+    act(() => {
+      video.dispatchEvent(new MockEvent("seeked", { bubbles: false }));
+    });
+    expect(settledPositions).toEqual([42_500]);
+
+    mounted.unmount();
+  });
+
+  it("P1-7: coalesces all visible thumbnails into ONE full-viewport SetViewport batch and recovers after cache eviction", async () => {
+    const dom = installMockDom();
+    extraDomRestore = dom.restore;
+
+    const thumbBatches: Array<Array<string>> = [];
+    const mock = createMockDesktopBridge();
+    const bridge: TroveDesktopBridge = {
+      ...mock.bridge,
+      async requestThumbnail(request) {
+        thumbBatches.push(
+          request.visible.map(
+            (v) => `${v.key.file_hash}:${v.key.derivation_kind}:${v.key.pixel_tier}`,
+          ),
+        );
+        return null;
+      },
+    };
+
+    const client = createElectronTroveHostClient(bridge);
+    await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-thumbs" });
+
+    const makeRow = (n: number) => ({
+      row_id: `row-${n}`,
+      work_id: `work-${n}`,
+      binding_id: `bind-${n}`,
+      title: `Item ${n}`,
+      media_count: 1,
+      primary_media_kind: "image" as const,
+      media_ref: {
+        file_id: `file-${n}`,
+        expected_hash: `hash-${n}`,
+        expected_size: 1024 * n,
+        media_kind: "image" as const,
+      },
+      members: [
+        {
+          file_id: `file-${n}`,
+          expected_hash: `hash-${n}`,
+          expected_size: 1024 * n,
+          media_kind: "image" as const,
+          display_name: `item-${n}.png`,
+        },
+      ],
+    });
+
+    const wsSnap = makeSingleViewWorkspace("ws-thumbs", "vs-1");
+    mock.emitBatch([
+      {
+        domain: "workspace",
+        handleId: "default",
+        sessionInstanceId: 1,
+        generation: 0,
+        revision: 1,
+        payloadJson: JSON.stringify(wsSnap),
+        emittedAtMs: 1,
+      },
+      {
+        domain: "view",
+        handleId: "vs-1",
+        sessionInstanceId: 1,
+        generation: 1,
+        revision: 1,
+        payloadJson: JSON.stringify(
+          makeViewSnap({
+            session_id: "vs-1",
+            rows: [makeRow(1), makeRow(2), makeRow(3)],
+            total_count: 3,
+          }),
+        ),
+        emittedAtMs: 1,
+      },
+    ]);
+
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const { createRoot } = require("react-dom/client") as typeof import("react-dom/client");
+    const root = createRoot(container as unknown as Element);
+
+    await act(async () => {
+      root.render(<App client={client} autoHydrate={false} />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // ALL 3 visible rows MUST coalesce into a SINGLE full-viewport SetViewport call (never 3 single-item overwrites!)
+    expect(thumbBatches.length).toBe(1);
+    expect([...thumbBatches[0]!].sort()).toEqual([
+      "hash-1:image_preview:small",
+      "hash-2:image_preview:small",
+      "hash-3:image_preview:small",
+    ]);
+
+    // Update view so row-3 unmounts -> next coalesced SetViewport contains ONLY rows 1 & 2!
+    await act(async () => {
+      mock.emitBatch([
+        {
+          domain: "view",
+          handleId: "vs-1",
+          sessionInstanceId: 1,
+          generation: 1,
+          revision: 2,
+          payloadJson: JSON.stringify(
+            makeViewSnap({
+              session_id: "vs-1",
+              rows: [makeRow(1), makeRow(2)],
+              total_count: 2,
+            }),
+          ),
+          emittedAtMs: 2,
+        },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(thumbBatches.length).toBe(2);
+    expect([...thumbBatches[1]!].sort()).toEqual([
+      "hash-1:image_preview:small",
+      "hash-2:image_preview:small",
+    ]);
+
+    // Both thumbnails load, then hash-2 is evicted from Rust cache while still visible -> MUST auto re-request!
+    await act(async () => {
+      mock.emitBatch([
+        {
+          domain: "thumbnails",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 1,
+          revision: 1,
+          payloadJson: JSON.stringify({ cache_bytes: 2048 }),
+          emittedAtMs: 3,
+          thumbnailUrls: {
+            "hash-1:image_preview:small": "trove-media://thumb/tok/hash-1",
+            "hash-2:image_preview:small": "trove-media://thumb/tok/hash-2",
+          },
+        },
+      ]);
+      await Promise.resolve();
+    });
+    expect(thumbBatches.length).toBe(2);
+
+    await act(async () => {
+      mock.emitBatch([
+        {
+          domain: "thumbnails",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: 1,
+          revision: 2,
+          payloadJson: JSON.stringify({ cache_bytes: 1024 }),
+          emittedAtMs: 4,
+          thumbnailUrls: {
+            "hash-1:image_preview:small": "trove-media://thumb/tok/hash-1",
+          },
+        },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(thumbBatches.length).toBe(3);
+    expect([...thumbBatches[2]!].sort()).toEqual([
+      "hash-1:image_preview:small",
+      "hash-2:image_preview:small",
+    ]);
+
+    act(() => {
+      root.unmount();
+    });
+    client.dispose();
+  });
+
+  it("P1-8: renderer clears viewEditorStore to null when receiving monotonic close cursor from another window", async () => {
+    const mock = createMockDesktopBridge();
+    const client = createElectronTroveHostClient(mock.bridge);
+
+    const openSnap: ViewEditorSnapshot = {
+      original_item_id: "recent_imports",
+      phase: { phase: "editing" },
+      draft: {
+        version: 1,
+        name: "Window 1 Editor",
+        source: { kind: "Works" },
+        presentation: { layout: "list" },
+      },
+      dirty: true,
+      permissions: {
+        can_write_views: true,
+        can_publish_mounts: true,
+        granted_action_permissions: [],
+        denied_field_keys: [],
+      },
+      validation_errors: [],
+      source_change_impact: {
+        invalid_predicate_fields: [],
+        invalid_groups: [],
+        invalid_order_indices: [],
+        invalid_presentation_fields: [],
+        invalid_inspector_fields: [],
+        invalid_actions: [],
+      },
+      invalidated_order_indices: [],
+      order_targets: [],
+      mount_plan_changed: false,
+      mount_confirmation_required: false,
+      mount_changes_confirmed: false,
+    };
+
+    mock.emitBatch([
+      {
+        domain: "viewEditor",
+        handleId: "default",
+        sessionInstanceId: 11,
+        generation: 0,
+        revision: 2,
+        payloadJson: JSON.stringify(openSnap),
+        emittedAtMs: 100,
+      },
+    ]);
+    expect(client.viewEditorStore.getSnapshot()?.draft.name).toBe("Window 1 Editor");
+
+    // Monotonic close cursor carrying same sessionInstanceId=11 and revision=3 clears store to null!
+    mock.emitBatch([
+      {
+        domain: "viewEditor",
+        handleId: "default",
+        sessionInstanceId: 11,
+        generation: 0,
+        revision: 3,
+        payloadJson: "null",
+        emittedAtMs: 101,
+      },
+    ]);
+    expect(client.viewEditorStore.getSnapshot()).toBeNull();
+
+    client.dispose();
+  });
+
+  it("Stage 2: applies immutable rowPatch deltas over IPC and recovers full snapshot on patch gap", async () => {
+    const mock = createMockDesktopBridge();
+    const client = createElectronTroveHostClient(mock.bridge);
+
+    const rowA = { row_id: "r-a", title: "One" };
+    const rowB = { row_id: "r-b", title: "Two" };
+    const rowC = { row_id: "r-c", title: "Three" };
+    const makeView = (rows: readonly unknown[], rev: number) => ({
+      session_id: "vs-patch",
+      view_id: "recent_imports",
+      title: "Recent Imports",
+      source_kind: "works",
+      generation: 1,
+      revision: rev,
+      phase: { phase: "ready" },
+      capabilities: {
+        can_search: true,
+        can_rate: true,
+        can_edit_view: true,
+        can_rerandomize: false,
+        supported_layouts: ["list"],
+      },
+      layout: "list",
+      sections: [],
+      rows,
+      selection: null,
+      anchor: null,
+      has_previous: false,
+      has_next: false,
+      resident_page_count: 1,
+      total_rows: rows.length,
+      pending_actions: [],
+      refresh_notice: null,
+      search: { is_active: false, input_expanded: false, query_text: "", readiness: "ready" },
+      column_navigator: null,
+      list_columns: {
+        is_compact: false,
+        show_sticky_header: true,
+        available_width: 800,
+        min_wide_width: 520,
+        visible_columns: [],
+        overflow_to_inspector: [],
+      },
+    });
+
+    // 1. Seed initial full snapshot at rev 1
+    mock.emitBatch([
+      {
+        domain: "view",
+        handleId: "vs-patch",
+        sessionInstanceId: 5,
+        generation: 1,
+        revision: 1,
+        payloadJson: JSON.stringify(makeView([rowA, rowB], 1)),
+        emittedAtMs: 10,
+      },
+    ]);
+    const store = client.getViewStore("vs-patch");
+    const prevRowsRef = store.getSnapshot().rows;
+    expect(prevRowsRef.map((r) => r.row_id)).toEqual(["r-a", "r-b"]);
+
+    // 2. Apply contiguous delta rev 1 -> rev 2 (copy rowB, insert rowC)
+    mock.emitBatch([
+      {
+        domain: "view",
+        handleId: "vs-patch",
+        sessionInstanceId: 5,
+        generation: 1,
+        revision: 2,
+        payloadJson: JSON.stringify(makeView([], 2)),
+        rowPatch: {
+          baseRevision: 1,
+          lists: [
+            {
+              column: null,
+              beforeCount: 2,
+              afterCount: 2,
+              runs: [
+                { start: 1, count: 1, values: null },
+                { start: null, count: 1, values: [rowC] },
+              ],
+            },
+          ],
+        },
+        emittedAtMs: 11,
+      },
+    ]);
+    expect(store.getSnapshot().rows.map((r) => r.row_id)).toEqual(["r-b", "r-c"]);
+    // Previous array was NEVER mutated in place!
+    expect(prevRowsRef.map((r) => r.row_id)).toEqual(["r-a", "r-b"]);
+
+    // 3. Gap patch (rev 4 with baseRevision 3 while client is at rev 2) triggers full getSnapshot recovery!
+    mock.snapshots.set("view:vs-patch", {
+      domain: "view",
+      handleId: "vs-patch",
+      sessionInstanceId: 5,
+      generation: 1,
+      revision: 4,
+      payloadJson: JSON.stringify(makeView([rowC, rowA], 4)),
+      emittedAtMs: 13,
+    });
+    mock.emitBatch([
+      {
+        domain: "view",
+        handleId: "vs-patch",
+        sessionInstanceId: 5,
+        generation: 1,
+        revision: 4,
+        payloadJson: JSON.stringify(makeView([], 4)),
+        rowPatch: {
+          baseRevision: 3,
+          lists: [{ column: null, beforeCount: 2, afterCount: 1, runs: [{ start: 0, count: 1, values: null }] }],
+        },
+        emittedAtMs: 12,
+      },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(store.getSnapshot().rows.map((r) => r.row_id)).toEqual(["r-c", "r-a"]);
+    client.dispose();
+  });
+});
