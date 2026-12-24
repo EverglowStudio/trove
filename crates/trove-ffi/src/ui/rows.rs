@@ -427,13 +427,13 @@ impl KeyExtractor<CompactJobKey> for CompactJobKeyExtractor {
     }
 }
 
-trait RowIdentity: PartialEq + Sized {
+trait RowIdentity: Sized {
     type StoredKey: Clone + Eq + std::hash::Hash;
     type Extractor: KeyExtractor<Self::StoredKey> + Copy;
 
     fn extractor() -> Self::Extractor;
     fn to_stored_key(&self) -> Self::StoredKey;
-    fn same_key(&self, other: &Self) -> bool;
+    fn key_matches_stored(&self, stored: &Self::StoredKey) -> bool;
     fn lookup_position(
         &self,
         projection: &IndexedProjection<Self::Extractor, Self::StoredKey>,
@@ -452,8 +452,8 @@ impl RowIdentity for ViewRow {
         CompactKey::from_str(&self.row_id)
     }
 
-    fn same_key(&self, other: &Self) -> bool {
-        self.row_id == other.row_id
+    fn key_matches_stored(&self, stored: &Self::StoredKey) -> bool {
+        self.row_id == stored.as_str()
     }
 
     fn lookup_position(
@@ -476,11 +476,19 @@ impl RowIdentity for JobRowState {
         CompactJobKey::from_row(self)
     }
 
-    fn same_key(&self, other: &Self) -> bool {
-        self.node_id == other.node_id
-            && self.workspace_id == other.workspace_id
-            && self.namespace == other.namespace
-            && self.run_command_id == other.run_command_id
+    fn key_matches_stored(&self, stored: &Self::StoredKey) -> bool {
+        let l0 = stored.lengths[0] as usize;
+        let l1 = stored.lengths[1] as usize;
+        let l2 = stored.lengths[2] as usize;
+        let fields = stored.fields.as_str();
+        self.node_id.len() == l0
+            && self.workspace_id.len() == l1
+            && self.namespace.len() == l2
+            && fields.len() == l0 + l1 + l2 + self.run_command_id.len()
+            && fields[..l0] == *self.node_id
+            && fields[l0..l0 + l1] == *self.workspace_id
+            && fields[l0 + l1..l0 + l1 + l2] == *self.namespace
+            && fields[l0 + l1 + l2..] == *self.run_command_id
     }
 
     fn lookup_position(
@@ -506,16 +514,113 @@ fn push_insert(segments: &mut Vec<SliceSegment>, new_idx: usize) {
     }
 }
 
-/// Typed row list pairing zero-copy owned `Arc<Vec<V>>` with an R1
-/// [`IndexedProjection`] over compact inline keys.
+const JSON_CHUNK_ROWS: usize = 16;
+
+/// Immutable chunk of up to `JSON_CHUNK_ROWS` pre-serialized row JSON objects stored
+/// contiguously (`row0,row1,...`) with exact per-row end offsets.
 ///
-/// Invariant: `rows` has the exact same length and key at every position `i` as
-/// `projection.rows()`, so `projection.position(k)` addresses the exact slot in
-/// `rows` without ever copying `Vec<V>` into `Arc<[V]>`.
+/// Enables zero-clone borrowed `&ViewSnapshot` / `&ActivitySnapshot` projection (P1-17):
+/// - Initial frames stream the full JSON **once** into one pre-sized `Arc<String>` and store
+///   zero-copy `Borrowed` chunk slices (eliminating both double-serialization AND `Vec` growth!).
+/// - Incremental `advance` frames share untouched chunks in O(1) via `Arc::clone` and rebuild
+///   only mutated 32-row chunks as `Owned`.
+enum JsonRowChunk {
+    Borrowed {
+        backing: Arc<String>,
+        base: u32,
+        ends: Vec<u32>,
+    },
+    Owned {
+        ends: Vec<u32>,
+        json: String,
+    },
+}
+
+impl JsonRowChunk {
+    fn from_slice<V: Serialize>(rows: &[V], per_row_est: usize) -> Result<Arc<Self>, UiFfiError> {
+        let mut buf = Vec::with_capacity(rows.len().saturating_mul(per_row_est).max(64));
+        let mut ends = Vec::with_capacity(rows.len());
+        for (idx, row) in rows.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            serde_json::to_writer(&mut buf, row).map_err(UiFfiError::serialization)?;
+            ends.push(size(buf.len())?);
+        }
+        let json = String::from_utf8(buf).map_err(|_| invalid())?;
+        Ok(Arc::new(Self::Owned { ends, json }))
+    }
+
+    fn from_borrowed(backing: Arc<String>, base: u32, ends: Vec<u32>) -> Arc<Self> {
+        Arc::new(Self::Borrowed {
+            backing,
+            base,
+            ends,
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed { ends, .. } | Self::Owned { ends, .. } => ends.len(),
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        self.as_bytes().len()
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned { json, .. } => json.as_bytes(),
+            Self::Borrowed {
+                backing,
+                base,
+                ends,
+            } => match ends.last() {
+                Some(&last) => &backing.as_bytes()[*base as usize..last as usize],
+                None => b"",
+            },
+        }
+    }
+
+    fn row_bytes(&self, local_idx: usize) -> &[u8] {
+        match self {
+            Self::Owned { ends, json } => {
+                let start = if local_idx == 0 {
+                    0
+                } else {
+                    ends[local_idx - 1] as usize + 1
+                };
+                let end = ends[local_idx] as usize;
+                &json.as_bytes()[start..end]
+            }
+            Self::Borrowed {
+                backing,
+                base,
+                ends,
+            } => {
+                let start = if local_idx == 0 {
+                    *base as usize
+                } else {
+                    ends[local_idx - 1] as usize + 1
+                };
+                let end = ends[local_idx] as usize;
+                &backing.as_bytes()[start..end]
+            }
+        }
+    }
+}
+
+/// Typed row list pairing structurally shared [`JsonRowChunk`]s with an R1
+/// [`IndexedProjection`] over compact inline keys. Operates strictly on borrowed
+/// `&[V]` slices so publication NEVER clones `ViewSnapshot` or `ViewRow` trees.
 struct TypedRowList<V: RowIdentity> {
     scope: Scope,
     projection: Arc<IndexedProjection<V::Extractor, V::StoredKey>>,
-    rows: Arc<Vec<V>>,
+    chunks: Vec<Arc<JsonRowChunk>>,
+    len: usize,
+    total_json_bytes: usize,
+    _marker: std::marker::PhantomData<V>,
 }
 
 impl<V: RowIdentity> Clone for TypedRowList<V> {
@@ -523,29 +628,75 @@ impl<V: RowIdentity> Clone for TypedRowList<V> {
         Self {
             scope: self.scope.clone(),
             projection: Arc::clone(&self.projection),
-            rows: Arc::clone(&self.rows),
+            chunks: self.chunks.clone(),
+            len: self.len,
+            total_json_bytes: self.total_json_bytes,
+            _marker: std::marker::PhantomData,
         }
     }
 }
 
-impl<V: RowIdentity> TypedRowList<V> {
-    fn initial(scope: Scope, rows: Vec<V>) -> Result<Self, UiFfiError> {
+impl<V: RowIdentity + Serialize> TypedRowList<V> {
+    fn estimate_row_bytes(rows: &[V], scratch: &mut Vec<u8>) -> usize {
+        let Some(first) = rows.first() else {
+            return 192;
+        };
+        scratch.clear();
+        if serde_json::to_writer(&mut *scratch, first).is_ok() {
+            scratch.len().saturating_add(12)
+        } else {
+            192
+        }
+    }
+
+    fn from_borrowed_spans(
+        scope: Scope,
+        rows: &[V],
+        backing: Arc<String>,
+        spans: Vec<(u32, Vec<u32>)>,
+    ) -> Result<Self, UiFfiError> {
         let keys: Vec<V::StoredKey> = rows.iter().map(RowIdentity::to_stored_key).collect();
         let projection =
             Arc::new(IndexedProjection::new(keys, V::extractor()).map_err(|_| invalid())?);
+        let mut chunks = Vec::with_capacity(spans.len());
+        let mut total_json_bytes = 0usize;
+        for (base, ends) in spans {
+            let chunk = JsonRowChunk::from_borrowed(Arc::clone(&backing), base, ends);
+            if !chunks.is_empty() {
+                total_json_bytes = total_json_bytes.saturating_add(1);
+            }
+            total_json_bytes = total_json_bytes.saturating_add(chunk.byte_len());
+            chunks.push(chunk);
+        }
         Ok(Self {
             scope,
             projection,
-            rows: Arc::new(rows),
+            chunks,
+            len: rows.len(),
+            total_json_bytes,
+            _marker: std::marker::PhantomData,
         })
     }
 
-    fn rows(&self) -> &[V] {
-        self.rows.as_slice()
+    fn len(&self) -> usize {
+        self.len
     }
 
-    fn len(&self) -> usize {
-        self.rows.len()
+    fn row_bytes(&self, index: usize) -> &[u8] {
+        let chunk_idx = index / JSON_CHUNK_ROWS;
+        let local_idx = index % JSON_CHUNK_ROWS;
+        self.chunks[chunk_idx].row_bytes(local_idx)
+    }
+
+    fn write_json_array(&self, out: &mut Vec<u8>) {
+        out.push(b'[');
+        for (idx, chunk) in self.chunks.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(chunk.as_bytes());
+        }
+        out.push(b']');
     }
 
     #[cfg(test)]
@@ -553,70 +704,133 @@ impl<V: RowIdentity> TypedRowList<V> {
         self.projection.shares_index(&other.projection)
     }
 
-    /// Advance from `self` to `next_rows` within a matching scope, returning
-    /// the updated typed list and its R1 [`SliceSegment`] edit plan.
-    fn advance(&self, next_rows: Vec<V>) -> Result<(Self, Vec<SliceSegment>), UiFfiError> {
-        let prior_rows = self.rows();
-        if prior_rows.len() == next_rows.len() {
+    /// Advance from `self` to borrowed `next_rows` within a matching scope, returning
+    /// the updated typed list (structurally sharing all untouched chunks) and its R1
+    /// [`SliceSegment`] edit plan.
+    fn advance(
+        &self,
+        next_rows: &[V],
+        scratch: &mut Vec<u8>,
+    ) -> Result<(Self, Vec<SliceSegment>), UiFfiError> {
+        if self.len == next_rows.len() {
+            let stored_keys = self.projection.rows();
             let mut same_order = true;
-            let mut has_change = false;
             let mut segments = Vec::new();
-            for (i, (old_row, new_row)) in prior_rows.iter().zip(next_rows.iter()).enumerate() {
-                if !old_row.same_key(new_row) {
-                    same_order = false;
-                    break;
+            let mut next_chunks: Option<Vec<Arc<JsonRowChunk>>> = None;
+            let mut total_json_bytes = self.total_json_bytes;
+
+            'chunks: for (chunk_idx, prior_chunk) in self.chunks.iter().enumerate() {
+                let base = chunk_idx * JSON_CHUNK_ROWS;
+                let count = prior_chunk.len();
+                let mut chunk_dirty = false;
+                for local_idx in 0..count {
+                    let global_idx = base + local_idx;
+                    let row = &next_rows[global_idx];
+                    if !row.key_matches_stored(&stored_keys[global_idx]) {
+                        same_order = false;
+                        break 'chunks;
+                    }
+                    scratch.clear();
+                    serde_json::to_writer(&mut *scratch, row).map_err(UiFfiError::serialization)?;
+                    if scratch.as_slice() == prior_chunk.row_bytes(local_idx) {
+                        push_copy(&mut segments, global_idx);
+                    } else {
+                        chunk_dirty = true;
+                        push_insert(&mut segments, global_idx);
+                    }
                 }
-                if old_row == new_row {
-                    push_copy(&mut segments, i);
-                } else {
-                    has_change = true;
-                    push_insert(&mut segments, i);
+                if chunk_dirty {
+                    let vec = next_chunks.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(self.chunks.len());
+                        v.extend(self.chunks[..chunk_idx].iter().cloned());
+                        v
+                    });
+                    let per_row = (prior_chunk.byte_len() / count.max(1)).saturating_add(16);
+                    let rebuilt =
+                        JsonRowChunk::from_slice(&next_rows[base..base + count], per_row)?;
+                    total_json_bytes = total_json_bytes
+                        .saturating_sub(prior_chunk.byte_len())
+                        .saturating_add(rebuilt.byte_len());
+                    vec.push(rebuilt);
+                } else if let Some(vec) = next_chunks.as_mut() {
+                    vec.push(Arc::clone(prior_chunk));
                 }
             }
+
             if same_order {
-                if !has_change {
-                    return Ok((self.clone(), segments));
-                }
-                return Ok((
-                    Self {
-                        scope: self.scope.clone(),
-                        projection: Arc::clone(&self.projection),
-                        rows: Arc::new(next_rows),
-                    },
-                    segments,
-                ));
+                return match next_chunks {
+                    None => Ok((self.clone(), segments)),
+                    Some(chunks) => Ok((
+                        Self {
+                            scope: self.scope.clone(),
+                            projection: Arc::clone(&self.projection),
+                            chunks,
+                            len: next_rows.len(),
+                            total_json_bytes,
+                            _marker: std::marker::PhantomData,
+                        },
+                        segments,
+                    )),
+                };
             }
         }
 
         // Key order or length changed: validate uniqueness via R1 IndexedProjection,
-        // then diff against `prior_rows` via O(1) position lookup.
+        // serialize new chunks once, and diff against `self` via O(1) position lookup.
         let keys: Vec<V::StoredKey> = next_rows.iter().map(RowIdentity::to_stored_key).collect();
         let next_proj =
             Arc::new(IndexedProjection::new(keys, V::extractor()).map_err(|_| invalid())?);
+        let per_row = Self::estimate_row_bytes(next_rows, scratch);
+        let mut next_chunks = Vec::with_capacity(next_rows.len().div_ceil(JSON_CHUNK_ROWS));
+        let mut total_json_bytes = 0usize;
         let mut segments = Vec::new();
-        for (at, new_row) in next_rows.iter().enumerate() {
-            match new_row.lookup_position(&self.projection) {
-                Some(old_idx) if prior_rows[old_idx] == *new_row => {
-                    push_copy(&mut segments, old_idx)
+        let mut global_idx = 0usize;
+
+        for slice in next_rows.chunks(JSON_CHUNK_ROWS) {
+            let mut buf = Vec::with_capacity(slice.len().saturating_mul(per_row).max(64));
+            let mut ends = Vec::with_capacity(slice.len());
+            for (local_idx, row) in slice.iter().enumerate() {
+                if local_idx > 0 {
+                    buf.push(b',');
                 }
-                _ => push_insert(&mut segments, at),
+                let start = buf.len();
+                serde_json::to_writer(&mut buf, row).map_err(UiFfiError::serialization)?;
+                let end = buf.len();
+                ends.push(size(end)?);
+                match row.lookup_position(&self.projection) {
+                    Some(old_idx) if self.row_bytes(old_idx) == &buf[start..end] => {
+                        push_copy(&mut segments, old_idx);
+                    }
+                    _ => push_insert(&mut segments, global_idx),
+                }
+                global_idx += 1;
             }
+            let json = String::from_utf8(buf).map_err(|_| invalid())?;
+            if !next_chunks.is_empty() {
+                total_json_bytes = total_json_bytes.saturating_add(1);
+            }
+            total_json_bytes = total_json_bytes.saturating_add(json.len());
+            next_chunks.push(Arc::new(JsonRowChunk::Owned { ends, json }));
         }
+
         Ok((
             Self {
                 scope: self.scope.clone(),
                 projection: next_proj,
-                rows: Arc::new(next_rows),
+                chunks: next_chunks,
+                len: next_rows.len(),
+                total_json_bytes,
+                _marker: std::marker::PhantomData,
             },
             segments,
         ))
     }
 }
 
-fn segments_to_batch<V: Serialize>(
+fn segments_to_batch<V: RowIdentity + Serialize>(
     column: Option<u32>,
     before_count: usize,
-    next_rows: &[V],
+    next_list: &TypedRowList<V>,
     segments: &[SliceSegment],
 ) -> Result<UiRowBatch, UiFfiError> {
     let mut runs = Vec::with_capacity(segments.len());
@@ -630,9 +844,19 @@ fn segments_to_batch<V: Serialize>(
                 });
             }
             SliceSegment::Insert(range) => {
-                let slice = &next_rows[range.clone()];
-                let mut buf = Vec::with_capacity(slice.len().saturating_mul(256).max(64));
-                serde_json::to_writer(&mut buf, slice).map_err(UiFfiError::serialization)?;
+                let est: usize = range
+                    .clone()
+                    .map(|idx| next_list.row_bytes(idx).len() + 1)
+                    .sum();
+                let mut buf = Vec::with_capacity(est.saturating_add(2));
+                buf.push(b'[');
+                for (offset, idx) in range.clone().enumerate() {
+                    if offset > 0 {
+                        buf.push(b',');
+                    }
+                    buf.extend_from_slice(next_list.row_bytes(idx));
+                }
+                buf.push(b']');
                 let json = String::from_utf8(buf).map_err(|_| invalid())?;
                 runs.push(UiRowRun {
                     start: None,
@@ -645,278 +869,802 @@ fn segments_to_batch<V: Serialize>(
     Ok(UiRowBatch {
         column,
         before_count: size(before_count)?,
-        after_count: size(next_rows.len())?,
+        after_count: size(next_list.len())?,
         runs,
     })
 }
 
-fn serialize_presized<T: Serialize>(
-    value: &T,
-    estimated_bytes: usize,
-) -> Result<String, UiFfiError> {
-    let mut buf = Vec::with_capacity(estimated_bytes);
-    serde_json::to_writer(&mut buf, value).map_err(UiFfiError::serialization)?;
-    String::from_utf8(buf).map_err(|_| invalid())
-}
-
 // ============================================================================
-// Zero-Copy Typed Wire Serializers (View, Activity, Management)
+// Zero-Row-Clone Borrowed Headers & Single-Pass JSON Writers (View & Activity)
 // ============================================================================
 
-#[derive(Serialize)]
-struct ColumnStateWire<'a> {
+struct ColumnHeader {
     column_index: usize,
-    title: &'a str,
-    path: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    directory_key: Option<&'a DirectoryKey>,
+    title: String,
+    path: Vec<String>,
+    directory_key: Option<DirectoryKey>,
+    directory_identity_key: String,
     generation: u64,
-    rows: &'a [ViewRow],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    selection: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cursor: Option<&'a str>,
+    selection: Option<String>,
+    cursor: Option<String>,
     has_more: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prev_cursor: Option<&'a str>,
+    prev_cursor: Option<String>,
     has_prev: bool,
     window_start_index: usize,
     resident_page_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    anchor: Option<&'a ViewAnchor>,
+    anchor: Option<ViewAnchor>,
     loading: bool,
 }
 
-impl<'a> ColumnStateWire<'a> {
-    fn new(col: &'a ColumnState, rows: &'a [ViewRow]) -> Self {
+impl ColumnHeader {
+    fn from_borrowed(col: &ColumnState) -> Self {
+        let directory_identity_key = if col.directory_identity_key.is_empty() {
+            trove_ui::column_directory_identity_key(col)
+        } else {
+            col.directory_identity_key.clone()
+        };
         Self {
             column_index: col.column_index,
-            title: &col.title,
-            path: &col.path,
-            directory_key: col.directory_key.as_ref(),
+            title: col.title.clone(),
+            path: col.path.clone(),
+            directory_key: col.directory_key.clone(),
+            directory_identity_key,
             generation: col.generation,
-            rows,
-            selection: col.selection.as_deref(),
-            cursor: col.cursor.as_deref(),
+            selection: col.selection.clone(),
+            cursor: col.cursor.clone(),
             has_more: col.has_more,
-            prev_cursor: col.prev_cursor.as_deref(),
+            prev_cursor: col.prev_cursor.clone(),
             has_prev: col.has_prev,
             window_start_index: col.window_start_index,
             resident_page_count: col.resident_page_count,
-            anchor: col.anchor.as_ref(),
+            anchor: col.anchor.clone(),
             loading: col.loading,
         }
     }
 }
 
-#[derive(Serialize)]
-struct ColumnNavigatorWire<'a> {
-    breadcrumb_collapsed_ancestors: &'a [String],
-    visible_column_indices: &'a [usize],
-    columns: Vec<ColumnStateWire<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    inspector_file: Option<&'a ViewRow>,
+struct ColumnNavigatorHeader {
+    breadcrumb_collapsed_ancestors: Vec<String>,
+    visible_column_indices: Vec<usize>,
+    columns: Vec<ColumnHeader>,
+    inspector_file: Option<Box<ViewRow>>,
 }
 
-#[derive(Serialize)]
-struct ViewSnapshotWire<'a> {
-    session_id: &'a str,
-    view_id: &'a str,
-    title: &'a str,
+struct ViewHeader {
+    session_id: String,
+    view_id: String,
+    title: String,
     source_kind: ViewSourceKind,
     generation: u64,
     revision: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    read_version: Option<&'a ItemReadVersion>,
-    #[serde(
-        with = "trove_ui::item_version_serde::option",
-        skip_serializing_if = "Option::is_none"
-    )]
+    read_version: Option<ItemReadVersion>,
     definition_version: Option<ItemVersion>,
-    phase: &'a ViewPhase,
-    capabilities: &'a ViewCapabilities,
+    phase: ViewPhase,
+    capabilities: ViewCapabilities,
     read_only_ceiling: bool,
     layout: ViewLayout,
-    #[serde(skip_serializing_if = "slice_is_empty")]
-    path: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    active_sort_field: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Vec<String>,
+    active_sort_field: Option<String>,
     active_sort_direction: Option<SortDirection>,
-    sections: &'a [SectionSnapshot],
-    #[serde(skip_serializing_if = "slice_is_empty")]
-    rendered_groups: &'a [RenderedRowGroup],
-    rows: &'a [ViewRow],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    selection: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    anchor: Option<&'a ViewAnchor>,
+    sections: Vec<SectionSnapshot>,
+    rendered_groups: Vec<RenderedRowGroup>,
+    selection: Option<String>,
+    anchor: Option<ViewAnchor>,
     has_previous: bool,
     has_next: bool,
     resident_page_count: usize,
     total_rows: u64,
-    pending_actions: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    refresh_notice: Option<&'a RefreshNotice>,
-    search: &'a SearchUiState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    column_navigator: Option<ColumnNavigatorWire<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    column_anchor_restore: Option<&'a ColumnAnchorRestoreSnapshot>,
-    list_columns: &'a ListColumnsLayoutSnapshot,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    resolved_media: Option<&'a MediaOpenTarget>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    media_error: Option<&'a UiError>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_refresh_error: Option<&'a UiError>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    batch_context: Option<&'a BatchViewOpenContext>,
-    #[serde(skip_serializing_if = "slice_is_empty")]
-    random_order_rules: &'a [RandomOrderRuleDescriptor],
+    pending_actions: Vec<String>,
+    refresh_notice: Option<RefreshNotice>,
+    search: SearchUiState,
+    column_navigator: Option<ColumnNavigatorHeader>,
+    column_anchor_restore: Option<ColumnAnchorRestoreSnapshot>,
+    list_columns: ListColumnsLayoutSnapshot,
+    resolved_media: Option<MediaOpenTarget>,
+    media_error: Option<UiError>,
+    last_refresh_error: Option<UiError>,
+    batch_context: Option<BatchViewOpenContext>,
+    random_order_rules: Vec<RandomOrderRuleDescriptor>,
 }
 
-fn slice_is_empty<T>(slice: &&[T]) -> bool {
-    slice.is_empty()
-}
-
-fn serialize_view_wire(
-    header: &ViewSnapshot,
-    root_rows: &[ViewRow],
-    col_rows: &[&[ViewRow]],
-) -> Result<String, UiFfiError> {
-    let column_navigator = header.column_navigator.as_ref().map(|nav| {
-        let columns = nav
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(idx, col)| {
-                let rows = col_rows.get(idx).copied().unwrap_or(&[]);
-                ColumnStateWire::new(col, rows)
-            })
-            .collect();
-        ColumnNavigatorWire {
-            breadcrumb_collapsed_ancestors: &nav.breadcrumb_collapsed_ancestors,
-            visible_column_indices: &nav.visible_column_indices,
-            columns,
-            inspector_file: nav.inspector_file.as_deref(),
+impl ViewHeader {
+    fn from_borrowed(view: &ViewSnapshot) -> Self {
+        let column_navigator = view
+            .column_navigator
+            .as_ref()
+            .map(|nav| ColumnNavigatorHeader {
+                breadcrumb_collapsed_ancestors: nav.breadcrumb_collapsed_ancestors.clone(),
+                visible_column_indices: nav.visible_column_indices.clone(),
+                columns: nav
+                    .columns
+                    .iter()
+                    .map(ColumnHeader::from_borrowed)
+                    .collect(),
+                inspector_file: nav.inspector_file.clone(),
+            });
+        Self {
+            session_id: view.session_id.clone(),
+            view_id: view.view_id.clone(),
+            title: view.title.clone(),
+            source_kind: view.source_kind,
+            generation: view.generation,
+            revision: view.revision,
+            read_version: view.read_version.clone(),
+            definition_version: view.definition_version.clone(),
+            phase: view.phase.clone(),
+            capabilities: view.capabilities.clone(),
+            read_only_ceiling: view.read_only_ceiling,
+            layout: view.layout,
+            path: view.path.clone(),
+            active_sort_field: view.active_sort_field.clone(),
+            active_sort_direction: view.active_sort_direction,
+            sections: view.sections.clone(),
+            rendered_groups: view.rendered_groups.clone(),
+            selection: view.selection.clone(),
+            anchor: view.anchor.clone(),
+            has_previous: view.has_previous,
+            has_next: view.has_next,
+            resident_page_count: view.resident_page_count,
+            total_rows: view.total_rows,
+            pending_actions: view.pending_actions.clone(),
+            refresh_notice: view.refresh_notice.clone(),
+            search: view.search.clone(),
+            column_navigator,
+            column_anchor_restore: view.column_anchor_restore.clone(),
+            list_columns: view.list_columns.clone(),
+            resolved_media: view.resolved_media.clone(),
+            media_error: view.media_error.clone(),
+            last_refresh_error: view.last_refresh_error.clone(),
+            batch_context: view.batch_context.clone(),
+            random_order_rules: view.random_order_rules.clone(),
         }
-    });
-    let total_rows = root_rows.len() + col_rows.iter().map(|c| c.len()).sum::<usize>();
-    let wire = ViewSnapshotWire {
-        session_id: &header.session_id,
-        view_id: &header.view_id,
-        title: &header.title,
-        source_kind: header.source_kind,
-        generation: header.generation,
-        revision: header.revision,
-        read_version: header.read_version.as_ref(),
-        definition_version: header.definition_version.clone(),
-        phase: &header.phase,
-        capabilities: &header.capabilities,
-        read_only_ceiling: header.read_only_ceiling,
-        layout: header.layout,
-        path: &header.path,
-        active_sort_field: header.active_sort_field.as_deref(),
-        active_sort_direction: header.active_sort_direction,
-        sections: &header.sections,
-        rendered_groups: &header.rendered_groups,
-        rows: root_rows,
-        selection: header.selection.as_deref(),
-        anchor: header.anchor.as_ref(),
-        has_previous: header.has_previous,
-        has_next: header.has_next,
-        resident_page_count: header.resident_page_count,
-        total_rows: header.total_rows,
-        pending_actions: &header.pending_actions,
-        refresh_notice: header.refresh_notice.as_ref(),
-        search: &header.search,
-        column_navigator,
-        column_anchor_restore: header.column_anchor_restore.as_ref(),
-        list_columns: &header.list_columns,
-        resolved_media: header.resolved_media.as_ref(),
-        media_error: header.media_error.as_ref(),
-        last_refresh_error: header.last_refresh_error.as_ref(),
-        batch_context: header.batch_context.as_ref(),
-        random_order_rules: &header.random_order_rules,
-    };
-    let per_row = root_rows
-        .first()
-        .or_else(|| col_rows.iter().copied().find_map(|c| c.first()))
-        .and_then(|sample| serde_json::to_string(sample).ok())
-        .map_or(192, |s| s.len().saturating_add(16));
-    let estimated = 2048 + total_rows.saturating_mul(per_row);
-    serialize_presized(&wire, estimated)
+    }
+}
+
+struct ActivityHeader {
+    node_id: String,
+    workspace_id: String,
+    can_control_jobs: bool,
+    next_cursor: Option<String>,
+    has_more: bool,
+    status_filter: Option<String>,
+    provider_filter: Option<String>,
+    origin_filter: Option<String>,
+    badge: JobsBadge,
+    active_observation_counts: std::collections::BTreeMap<String, usize>,
+    focused_run_command_id: Option<String>,
+    view_this_batch: Option<ViewThisBatchState>,
+    loading: bool,
+    last_error: Option<UiError>,
+    closed: bool,
+}
+
+impl ActivityHeader {
+    fn from_borrowed(view: &ActivitySnapshot) -> Self {
+        Self {
+            node_id: view.node_id.clone(),
+            workspace_id: view.workspace_id.clone(),
+            can_control_jobs: view.can_control_jobs,
+            next_cursor: view.next_cursor.clone(),
+            has_more: view.has_more,
+            status_filter: view.status_filter.clone(),
+            provider_filter: view.provider_filter.clone(),
+            origin_filter: view.origin_filter.clone(),
+            badge: view.badge,
+            active_observation_counts: view.active_observation_counts.clone(),
+            focused_run_command_id: view.focused_run_command_id.clone(),
+            view_this_batch: view.view_this_batch.clone(),
+            loading: view.loading,
+            last_error: view.last_error.clone(),
+            closed: view.closed,
+        }
+    }
+}
+
+fn push_json_field<T: Serialize>(
+    out: &mut Vec<u8>,
+    first: &mut bool,
+    key: &str,
+    val: &T,
+) -> Result<(), UiFfiError> {
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    out.push(b'"');
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(b"\":");
+    serde_json::to_writer(&mut *out, val).map_err(UiFfiError::serialization)
+}
+
+fn push_raw_field(
+    out: &mut Vec<u8>,
+    first: &mut bool,
+    key: &str,
+    write_val: impl FnOnce(&mut Vec<u8>),
+) {
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    out.push(b'"');
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(b"\":");
+    write_val(out);
 }
 
 #[derive(Serialize)]
-struct ActivityWire<'a> {
-    node_id: &'a str,
-    workspace_id: &'a str,
-    can_control_jobs: bool,
-    jobs: &'a [JobRowState],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    next_cursor: Option<&'a str>,
-    has_more: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status_filter: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider_filter: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    origin_filter: Option<&'a str>,
-    badge: &'a JobsBadge,
-    active_observation_counts: &'a std::collections::BTreeMap<String, usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    focused_run_command_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    view_this_batch: Option<&'a ViewThisBatchState>,
-    loading: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_error: Option<&'a UiError>,
-    closed: bool,
-    pending_work: &'a RawValue,
+struct DefinitionVersionWrap<'a>(#[serde(with = "trove_ui::item_version_serde")] &'a ItemVersion);
+
+fn write_column_header_json(
+    out: &mut Vec<u8>,
+    col: &ColumnHeader,
+    rows: Option<&TypedRowList<ViewRow>>,
+) -> Result<(), UiFfiError> {
+    out.push(b'{');
+    let mut first = true;
+    push_json_field(out, &mut first, "column_index", &col.column_index)?;
+    push_json_field(out, &mut first, "title", &col.title)?;
+    push_json_field(out, &mut first, "path", &col.path)?;
+    if let Some(dk) = &col.directory_key {
+        push_json_field(out, &mut first, "directory_key", dk)?;
+    }
+    push_json_field(
+        out,
+        &mut first,
+        "directory_identity_key",
+        &col.directory_identity_key,
+    )?;
+    push_json_field(out, &mut first, "generation", &col.generation)?;
+    push_raw_field(out, &mut first, "rows", |buf| match rows {
+        Some(list) => list.write_json_array(buf),
+        None => buf.extend_from_slice(b"[]"),
+    });
+    if let Some(sel) = &col.selection {
+        push_json_field(out, &mut first, "selection", sel)?;
+    }
+    if let Some(cur) = &col.cursor {
+        push_json_field(out, &mut first, "cursor", cur)?;
+    }
+    push_json_field(out, &mut first, "has_more", &col.has_more)?;
+    if let Some(prev) = &col.prev_cursor {
+        push_json_field(out, &mut first, "prev_cursor", prev)?;
+    }
+    push_json_field(out, &mut first, "has_prev", &col.has_prev)?;
+    push_json_field(
+        out,
+        &mut first,
+        "window_start_index",
+        &col.window_start_index,
+    )?;
+    push_json_field(
+        out,
+        &mut first,
+        "resident_page_count",
+        &col.resident_page_count,
+    )?;
+    if let Some(anc) = &col.anchor {
+        push_json_field(out, &mut first, "anchor", anc)?;
+    }
+    push_json_field(out, &mut first, "loading", &col.loading)?;
+    out.push(b'}');
+    Ok(())
 }
 
-fn serialize_activity_wire(
-    header: &ActivitySnapshot,
-    jobs: &[JobRowState],
+fn serialize_view_header_json(
+    header: &ViewHeader,
+    root_rows: Option<&TypedRowList<ViewRow>>,
+    col_rows: Option<&[TypedRowList<ViewRow>]>,
+) -> Result<String, UiFfiError> {
+    let extra_bytes = root_rows.map_or(0, |l| l.total_json_bytes)
+        + col_rows.map_or(0, |cols| cols.iter().map(|c| c.total_json_bytes).sum());
+    let mut out = Vec::with_capacity(2048usize.saturating_add(extra_bytes));
+    out.push(b'{');
+    let mut first = true;
+    push_json_field(&mut out, &mut first, "session_id", &header.session_id)?;
+    push_json_field(&mut out, &mut first, "view_id", &header.view_id)?;
+    push_json_field(&mut out, &mut first, "title", &header.title)?;
+    push_json_field(&mut out, &mut first, "source_kind", &header.source_kind)?;
+    push_json_field(&mut out, &mut first, "generation", &header.generation)?;
+    push_json_field(&mut out, &mut first, "revision", &header.revision)?;
+    if let Some(rv) = &header.read_version {
+        push_json_field(&mut out, &mut first, "read_version", rv)?;
+    }
+    if let Some(dv) = &header.definition_version {
+        push_json_field(
+            &mut out,
+            &mut first,
+            "definition_version",
+            &DefinitionVersionWrap(dv),
+        )?;
+    }
+    push_json_field(&mut out, &mut first, "phase", &header.phase)?;
+    push_json_field(&mut out, &mut first, "capabilities", &header.capabilities)?;
+    push_json_field(
+        &mut out,
+        &mut first,
+        "read_only_ceiling",
+        &header.read_only_ceiling,
+    )?;
+    push_json_field(&mut out, &mut first, "layout", &header.layout)?;
+    if !header.path.is_empty() {
+        push_json_field(&mut out, &mut first, "path", &header.path)?;
+    }
+    if let Some(sf) = &header.active_sort_field {
+        push_json_field(&mut out, &mut first, "active_sort_field", sf)?;
+    }
+    if let Some(sd) = &header.active_sort_direction {
+        push_json_field(&mut out, &mut first, "active_sort_direction", sd)?;
+    }
+    push_json_field(&mut out, &mut first, "sections", &header.sections)?;
+    if !header.rendered_groups.is_empty() {
+        push_json_field(
+            &mut out,
+            &mut first,
+            "rendered_groups",
+            &header.rendered_groups,
+        )?;
+    }
+    push_raw_field(&mut out, &mut first, "rows", |buf| match root_rows {
+        Some(list) => list.write_json_array(buf),
+        None => buf.extend_from_slice(b"[]"),
+    });
+    if let Some(sel) = &header.selection {
+        push_json_field(&mut out, &mut first, "selection", sel)?;
+    }
+    if let Some(anc) = &header.anchor {
+        push_json_field(&mut out, &mut first, "anchor", anc)?;
+    }
+    push_json_field(&mut out, &mut first, "has_previous", &header.has_previous)?;
+    push_json_field(&mut out, &mut first, "has_next", &header.has_next)?;
+    push_json_field(
+        &mut out,
+        &mut first,
+        "resident_page_count",
+        &header.resident_page_count,
+    )?;
+    push_json_field(&mut out, &mut first, "total_rows", &header.total_rows)?;
+    push_json_field(
+        &mut out,
+        &mut first,
+        "pending_actions",
+        &header.pending_actions,
+    )?;
+    if let Some(rn) = &header.refresh_notice {
+        push_json_field(&mut out, &mut first, "refresh_notice", rn)?;
+    }
+    push_json_field(&mut out, &mut first, "search", &header.search)?;
+    if let Some(nav) = &header.column_navigator {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.extend_from_slice(b"\"column_navigator\":{");
+        let mut nf = true;
+        push_json_field(
+            &mut out,
+            &mut nf,
+            "breadcrumb_collapsed_ancestors",
+            &nav.breadcrumb_collapsed_ancestors,
+        )?;
+        push_json_field(
+            &mut out,
+            &mut nf,
+            "visible_column_indices",
+            &nav.visible_column_indices,
+        )?;
+        if !nf {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"\"columns\":[");
+        for (idx, col) in nav.columns.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            let list = col_rows.and_then(|cols| cols.get(idx));
+            write_column_header_json(&mut out, col, list)?;
+        }
+        out.push(b']');
+        if let Some(insp) = &nav.inspector_file {
+            push_json_field(&mut out, &mut nf, "inspector_file", insp)?;
+        }
+        out.push(b'}');
+    }
+    if let Some(car) = &header.column_anchor_restore {
+        push_json_field(&mut out, &mut first, "column_anchor_restore", car)?;
+    }
+    push_json_field(&mut out, &mut first, "list_columns", &header.list_columns)?;
+    if let Some(rm) = &header.resolved_media {
+        push_json_field(&mut out, &mut first, "resolved_media", rm)?;
+    }
+    if let Some(me) = &header.media_error {
+        push_json_field(&mut out, &mut first, "media_error", me)?;
+    }
+    if let Some(lre) = &header.last_refresh_error {
+        push_json_field(&mut out, &mut first, "last_refresh_error", lre)?;
+    }
+    if let Some(bc) = &header.batch_context {
+        push_json_field(&mut out, &mut first, "batch_context", bc)?;
+    }
+    if !header.random_order_rules.is_empty() {
+        push_json_field(
+            &mut out,
+            &mut first,
+            "random_order_rules",
+            &header.random_order_rules,
+        )?;
+    }
+    out.push(b'}');
+    String::from_utf8(out).map_err(|_| invalid())
+}
+
+fn serialize_activity_header_json(
+    header: &ActivityHeader,
+    jobs: Option<&TypedRowList<JobRowState>>,
     pending_work: &RawValue,
 ) -> Result<String, UiFfiError> {
-    let wire = ActivityWire {
-        node_id: &header.node_id,
-        workspace_id: &header.workspace_id,
-        can_control_jobs: header.can_control_jobs,
-        jobs,
-        next_cursor: header.next_cursor.as_deref(),
-        has_more: header.has_more,
-        status_filter: header.status_filter.as_deref(),
-        provider_filter: header.provider_filter.as_deref(),
-        origin_filter: header.origin_filter.as_deref(),
-        badge: &header.badge,
-        active_observation_counts: &header.active_observation_counts,
-        focused_run_command_id: header.focused_run_command_id.as_deref(),
-        view_this_batch: header.view_this_batch.as_ref(),
-        loading: header.loading,
-        last_error: header.last_error.as_ref(),
-        closed: header.closed,
-        pending_work,
-    };
-    let per_job = jobs
-        .first()
-        .and_then(|sample| serde_json::to_string(sample).ok())
-        .map_or(256, |s| s.len().saturating_add(16));
-    let estimated = 1024 + pending_work.get().len() + jobs.len().saturating_mul(per_job);
-    serialize_presized(&wire, estimated)
+    let extra = jobs.map_or(0, |j| j.total_json_bytes) + pending_work.get().len();
+    let mut out = Vec::with_capacity(1024usize.saturating_add(extra));
+    out.push(b'{');
+    let mut first = true;
+    push_json_field(&mut out, &mut first, "node_id", &header.node_id)?;
+    push_json_field(&mut out, &mut first, "workspace_id", &header.workspace_id)?;
+    push_json_field(
+        &mut out,
+        &mut first,
+        "can_control_jobs",
+        &header.can_control_jobs,
+    )?;
+    push_raw_field(&mut out, &mut first, "jobs", |buf| match jobs {
+        Some(list) => list.write_json_array(buf),
+        None => buf.extend_from_slice(b"[]"),
+    });
+    if let Some(nc) = &header.next_cursor {
+        push_json_field(&mut out, &mut first, "next_cursor", nc)?;
+    }
+    push_json_field(&mut out, &mut first, "has_more", &header.has_more)?;
+    if let Some(sf) = &header.status_filter {
+        push_json_field(&mut out, &mut first, "status_filter", sf)?;
+    }
+    if let Some(pf) = &header.provider_filter {
+        push_json_field(&mut out, &mut first, "provider_filter", pf)?;
+    }
+    if let Some(of) = &header.origin_filter {
+        push_json_field(&mut out, &mut first, "origin_filter", of)?;
+    }
+    push_json_field(&mut out, &mut first, "badge", &header.badge)?;
+    push_json_field(
+        &mut out,
+        &mut first,
+        "active_observation_counts",
+        &header.active_observation_counts,
+    )?;
+    if let Some(focused) = &header.focused_run_command_id {
+        push_json_field(&mut out, &mut first, "focused_run_command_id", focused)?;
+    }
+    if let Some(vtb) = &header.view_this_batch {
+        push_json_field(&mut out, &mut first, "view_this_batch", vtb)?;
+    }
+    push_json_field(&mut out, &mut first, "loading", &header.loading)?;
+    if let Some(err) = &header.last_error {
+        push_json_field(&mut out, &mut first, "last_error", err)?;
+    }
+    push_json_field(&mut out, &mut first, "closed", &header.closed)?;
+    push_raw_field(&mut out, &mut first, "pending_work", |buf| {
+        buf.extend_from_slice(pending_work.get().as_bytes());
+    });
+    out.push(b'}');
+    String::from_utf8(out).map_err(|_| invalid())
+}
+
+fn write_rows_array_with_spans<V: Serialize>(
+    out: &mut Vec<u8>,
+    rows: &[V],
+) -> Result<Vec<(u32, Vec<u32>)>, UiFfiError> {
+    out.push(b'[');
+    let mut chunks = Vec::with_capacity(rows.len().div_ceil(JSON_CHUNK_ROWS));
+    for (chunk_idx, slice) in rows.chunks(JSON_CHUNK_ROWS).enumerate() {
+        if chunk_idx > 0 {
+            out.push(b',');
+        }
+        let base = size(out.len())?;
+        let mut ends = Vec::with_capacity(slice.len());
+        for (local_idx, row) in slice.iter().enumerate() {
+            if local_idx > 0 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut *out, row).map_err(UiFfiError::serialization)?;
+            ends.push(size(out.len())?);
+        }
+        chunks.push((base, ends));
+    }
+    out.push(b']');
+    Ok(chunks)
+}
+
+fn write_column_header_json_streaming(
+    out: &mut Vec<u8>,
+    col: &ColumnHeader,
+    rows: &[ViewRow],
+) -> Result<Vec<(u32, Vec<u32>)>, UiFfiError> {
+    out.push(b'{');
+    let mut first = true;
+    push_json_field(out, &mut first, "column_index", &col.column_index)?;
+    push_json_field(out, &mut first, "title", &col.title)?;
+    push_json_field(out, &mut first, "path", &col.path)?;
+    if let Some(dk) = &col.directory_key {
+        push_json_field(out, &mut first, "directory_key", dk)?;
+    }
+    push_json_field(
+        out,
+        &mut first,
+        "directory_identity_key",
+        &col.directory_identity_key,
+    )?;
+    push_json_field(out, &mut first, "generation", &col.generation)?;
+    if !first {
+        out.push(b',');
+    }
+    first = false;
+    out.extend_from_slice(b"\"rows\":");
+    let spans = write_rows_array_with_spans(out, rows)?;
+    if let Some(sel) = &col.selection {
+        push_json_field(out, &mut first, "selection", sel)?;
+    }
+    if let Some(cur) = &col.cursor {
+        push_json_field(out, &mut first, "cursor", cur)?;
+    }
+    push_json_field(out, &mut first, "has_more", &col.has_more)?;
+    if let Some(prev) = &col.prev_cursor {
+        push_json_field(out, &mut first, "prev_cursor", prev)?;
+    }
+    push_json_field(out, &mut first, "has_prev", &col.has_prev)?;
+    push_json_field(
+        out,
+        &mut first,
+        "window_start_index",
+        &col.window_start_index,
+    )?;
+    push_json_field(
+        out,
+        &mut first,
+        "resident_page_count",
+        &col.resident_page_count,
+    )?;
+    if let Some(anc) = &col.anchor {
+        push_json_field(out, &mut first, "anchor", anc)?;
+    }
+    push_json_field(out, &mut first, "loading", &col.loading)?;
+    out.push(b'}');
+    Ok(spans)
+}
+
+#[allow(clippy::type_complexity)]
+fn serialize_view_full_and_spans(
+    header: &ViewHeader,
+    root_rows: &[ViewRow],
+    col_rows: &[&[ViewRow]],
+    est_bytes: usize,
+) -> Result<(Arc<String>, Vec<(u32, Vec<u32>)>, Vec<Vec<(u32, Vec<u32>)>>), UiFfiError> {
+    let mut out = Vec::with_capacity(2048usize.saturating_add(est_bytes));
+    out.push(b'{');
+    let mut first = true;
+    push_json_field(&mut out, &mut first, "session_id", &header.session_id)?;
+    push_json_field(&mut out, &mut first, "view_id", &header.view_id)?;
+    push_json_field(&mut out, &mut first, "title", &header.title)?;
+    push_json_field(&mut out, &mut first, "source_kind", &header.source_kind)?;
+    push_json_field(&mut out, &mut first, "generation", &header.generation)?;
+    push_json_field(&mut out, &mut first, "revision", &header.revision)?;
+    if let Some(rv) = &header.read_version {
+        push_json_field(&mut out, &mut first, "read_version", rv)?;
+    }
+    if let Some(dv) = &header.definition_version {
+        push_json_field(
+            &mut out,
+            &mut first,
+            "definition_version",
+            &DefinitionVersionWrap(dv),
+        )?;
+    }
+    push_json_field(&mut out, &mut first, "phase", &header.phase)?;
+    push_json_field(&mut out, &mut first, "capabilities", &header.capabilities)?;
+    push_json_field(
+        &mut out,
+        &mut first,
+        "read_only_ceiling",
+        &header.read_only_ceiling,
+    )?;
+    push_json_field(&mut out, &mut first, "layout", &header.layout)?;
+    if !header.path.is_empty() {
+        push_json_field(&mut out, &mut first, "path", &header.path)?;
+    }
+    if let Some(sf) = &header.active_sort_field {
+        push_json_field(&mut out, &mut first, "active_sort_field", sf)?;
+    }
+    if let Some(sd) = &header.active_sort_direction {
+        push_json_field(&mut out, &mut first, "active_sort_direction", sd)?;
+    }
+    push_json_field(&mut out, &mut first, "sections", &header.sections)?;
+    if !header.rendered_groups.is_empty() {
+        push_json_field(
+            &mut out,
+            &mut first,
+            "rendered_groups",
+            &header.rendered_groups,
+        )?;
+    }
+    if !first {
+        out.push(b',');
+    }
+    first = false;
+    out.extend_from_slice(b"\"rows\":");
+    let root_spans = write_rows_array_with_spans(&mut out, root_rows)?;
+    if let Some(sel) = &header.selection {
+        push_json_field(&mut out, &mut first, "selection", sel)?;
+    }
+    if let Some(anc) = &header.anchor {
+        push_json_field(&mut out, &mut first, "anchor", anc)?;
+    }
+    push_json_field(&mut out, &mut first, "has_previous", &header.has_previous)?;
+    push_json_field(&mut out, &mut first, "has_next", &header.has_next)?;
+    push_json_field(
+        &mut out,
+        &mut first,
+        "resident_page_count",
+        &header.resident_page_count,
+    )?;
+    push_json_field(&mut out, &mut first, "total_rows", &header.total_rows)?;
+    push_json_field(
+        &mut out,
+        &mut first,
+        "pending_actions",
+        &header.pending_actions,
+    )?;
+    if let Some(rn) = &header.refresh_notice {
+        push_json_field(&mut out, &mut first, "refresh_notice", rn)?;
+    }
+    push_json_field(&mut out, &mut first, "search", &header.search)?;
+    let mut col_spans_all = Vec::with_capacity(col_rows.len());
+    if let Some(nav) = &header.column_navigator {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.extend_from_slice(b"\"column_navigator\":{");
+        let mut nf = true;
+        push_json_field(
+            &mut out,
+            &mut nf,
+            "breadcrumb_collapsed_ancestors",
+            &nav.breadcrumb_collapsed_ancestors,
+        )?;
+        push_json_field(
+            &mut out,
+            &mut nf,
+            "visible_column_indices",
+            &nav.visible_column_indices,
+        )?;
+        if !nf {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"\"columns\":[");
+        for (idx, col) in nav.columns.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            let slice = col_rows.get(idx).copied().unwrap_or(&[]);
+            col_spans_all.push(write_column_header_json_streaming(&mut out, col, slice)?);
+        }
+        out.push(b']');
+        if let Some(insp) = &nav.inspector_file {
+            push_json_field(&mut out, &mut nf, "inspector_file", insp)?;
+        }
+        out.push(b'}');
+    }
+    if let Some(car) = &header.column_anchor_restore {
+        push_json_field(&mut out, &mut first, "column_anchor_restore", car)?;
+    }
+    push_json_field(&mut out, &mut first, "list_columns", &header.list_columns)?;
+    if let Some(rm) = &header.resolved_media {
+        push_json_field(&mut out, &mut first, "resolved_media", rm)?;
+    }
+    if let Some(me) = &header.media_error {
+        push_json_field(&mut out, &mut first, "media_error", me)?;
+    }
+    if let Some(lre) = &header.last_refresh_error {
+        push_json_field(&mut out, &mut first, "last_refresh_error", lre)?;
+    }
+    if let Some(bc) = &header.batch_context {
+        push_json_field(&mut out, &mut first, "batch_context", bc)?;
+    }
+    if !header.random_order_rules.is_empty() {
+        push_json_field(
+            &mut out,
+            &mut first,
+            "random_order_rules",
+            &header.random_order_rules,
+        )?;
+    }
+    out.push(b'}');
+    let full = Arc::new(String::from_utf8(out).map_err(|_| invalid())?);
+    Ok((full, root_spans, col_spans_all))
+}
+
+#[allow(clippy::type_complexity)]
+fn serialize_activity_full_and_spans(
+    header: &ActivityHeader,
+    jobs: &[JobRowState],
+    pending_work: &RawValue,
+    est_bytes: usize,
+) -> Result<(Arc<String>, Vec<(u32, Vec<u32>)>), UiFfiError> {
+    let mut out = Vec::with_capacity(
+        1024usize
+            .saturating_add(est_bytes)
+            .saturating_add(pending_work.get().len()),
+    );
+    out.push(b'{');
+    let mut first = true;
+    push_json_field(&mut out, &mut first, "node_id", &header.node_id)?;
+    push_json_field(&mut out, &mut first, "workspace_id", &header.workspace_id)?;
+    push_json_field(
+        &mut out,
+        &mut first,
+        "can_control_jobs",
+        &header.can_control_jobs,
+    )?;
+    if !first {
+        out.push(b',');
+    }
+    first = false;
+    out.extend_from_slice(b"\"jobs\":");
+    let spans = write_rows_array_with_spans(&mut out, jobs)?;
+    if let Some(nc) = &header.next_cursor {
+        push_json_field(&mut out, &mut first, "next_cursor", nc)?;
+    }
+    push_json_field(&mut out, &mut first, "has_more", &header.has_more)?;
+    if let Some(sf) = &header.status_filter {
+        push_json_field(&mut out, &mut first, "status_filter", sf)?;
+    }
+    if let Some(pf) = &header.provider_filter {
+        push_json_field(&mut out, &mut first, "provider_filter", pf)?;
+    }
+    if let Some(of) = &header.origin_filter {
+        push_json_field(&mut out, &mut first, "origin_filter", of)?;
+    }
+    push_json_field(&mut out, &mut first, "badge", &header.badge)?;
+    push_json_field(
+        &mut out,
+        &mut first,
+        "active_observation_counts",
+        &header.active_observation_counts,
+    )?;
+    if let Some(focused) = &header.focused_run_command_id {
+        push_json_field(&mut out, &mut first, "focused_run_command_id", focused)?;
+    }
+    if let Some(vtb) = &header.view_this_batch {
+        push_json_field(&mut out, &mut first, "view_this_batch", vtb)?;
+    }
+    push_json_field(&mut out, &mut first, "loading", &header.loading)?;
+    if let Some(err) = &header.last_error {
+        push_json_field(&mut out, &mut first, "last_error", err)?;
+    }
+    push_json_field(&mut out, &mut first, "closed", &header.closed)?;
+    push_raw_field(&mut out, &mut first, "pending_work", |buf| {
+        buf.extend_from_slice(pending_work.get().as_bytes());
+    });
+    out.push(b'}');
+    let full = Arc::new(String::from_utf8(out).map_err(|_| invalid())?);
+    Ok((full, spans))
 }
 
 #[allow(clippy::large_enum_variant)]
 enum TypedData {
     View {
-        header: ViewSnapshot,
+        header: ViewHeader,
         lists: Vec<TypedRowList<ViewRow>>,
     },
     Activity {
-        header: ActivitySnapshot,
+        header: ActivityHeader,
         pending_work: Box<RawValue>,
         jobs: TypedRowList<JobRowState>,
     },
@@ -926,16 +1674,19 @@ impl TypedData {
     fn serialize_full(&self) -> Result<String, UiFfiError> {
         match self {
             Self::View { header, lists } => {
-                let root_rows = lists.first().map_or(&[][..], TypedRowList::rows);
-                let col_rows: Vec<&[ViewRow]> =
-                    lists.iter().skip(1).map(TypedRowList::rows).collect();
-                serialize_view_wire(header, root_rows, &col_rows)
+                let root = lists.first();
+                let cols = if lists.len() > 1 {
+                    Some(&lists[1..])
+                } else {
+                    None
+                };
+                serialize_view_header_json(header, root, cols)
             }
             Self::Activity {
                 header,
                 pending_work,
                 jobs,
-            } => serialize_activity_wire(header, jobs.rows(), pending_work),
+            } => serialize_activity_header_json(header, Some(jobs), pending_work),
         }
     }
 }
@@ -947,6 +1698,7 @@ struct RawFrameState {
 
 struct TypedFrameState {
     data: TypedData,
+    initial_full: Option<Arc<String>>,
     full_cache: OnceLock<String>,
 }
 
@@ -969,6 +1721,9 @@ impl Frame {
             .typed
             .as_ref()
             .expect("frame has either raw or typed state");
+        if let Some(initial) = &typed.initial_full {
+            return self.meta.into_envelope((**initial).clone());
+        }
         let json = typed
             .full_cache
             .get_or_init(|| {
@@ -989,6 +1744,9 @@ impl Frame {
             .typed
             .as_ref()
             .expect("frame has either raw or typed state");
+        if let Some(initial) = &typed.initial_full {
+            return self.meta.into_envelope((**initial).clone());
+        }
         let json = match typed.full_cache.get() {
             Some(cached) => cached.clone(),
             None => typed
@@ -1123,18 +1881,18 @@ impl Frame {
         })
     }
 
-    /// Zero-double-parse R1 typed frame builder for `ViewSnapshot`.
+    /// Zero-clone, zero-double-parse R1 typed frame builder for borrowed `&ViewSnapshot` (P1-17).
     pub(super) fn from_typed_view(
         meta: FrameMeta,
-        mut view: ViewSnapshot,
+        view: &ViewSnapshot,
         session: &str,
         old: Option<&Self>,
     ) -> Result<Arc<Self>, UiFfiError> {
-        let root_rows = std::mem::take(&mut view.rows);
-        let mut extracted_cols: Vec<(Scope, Vec<ViewRow>)> = Vec::new();
-        if let Some(nav) = view.column_navigator.as_mut() {
+        let header = ViewHeader::from_borrowed(view);
+        let mut extracted_cols: Vec<(Scope, &[ViewRow])> = Vec::new();
+        if let Some(nav) = view.column_navigator.as_ref() {
             extracted_cols.reserve(nav.columns.len());
-            for col in &mut nav.columns {
+            for col in &nav.columns {
                 let dir_key = col
                     .directory_key
                     .as_ref()
@@ -1147,8 +1905,7 @@ impl Frame {
                     col.generation,
                     dir_key,
                 );
-                let rows = std::mem::take(&mut col.rows);
-                extracted_cols.push((scope, rows));
+                extracted_cols.push((scope, col.rows.as_slice()));
             }
         }
 
@@ -1170,16 +1927,17 @@ impl Frame {
                     .all(|(old_list, (scope, _))| old_list.scope == *scope)
         });
 
-        let (lists, patch) = if can_patch {
+        let mut scratch = Vec::with_capacity(512);
+        let (lists, patch, initial_full) = if can_patch {
             let (prior_rev, prior_lists) = prior_typed.expect("checked can_patch");
             let mut next_lists = Vec::with_capacity(expected_len);
             let mut batches = Vec::with_capacity(expected_len);
 
-            let (next_root, root_segs) = prior_lists[0].advance(root_rows)?;
+            let (next_root, root_segs) = prior_lists[0].advance(&view.rows, &mut scratch)?;
             batches.push(segments_to_batch(
                 None,
                 prior_lists[0].len(),
-                next_root.rows(),
+                &next_root,
                 &root_segs,
             )?);
             next_lists.push(next_root);
@@ -1189,57 +1947,83 @@ impl Frame {
                 .zip(&prior_lists[1..])
                 .enumerate()
             {
-                let (next_col, col_segs) = prior_col.advance(col_rows)?;
+                let (next_col, col_segs) = prior_col.advance(col_rows, &mut scratch)?;
                 batches.push(segments_to_batch(
                     Some(size(col_pos)?),
                     prior_col.len(),
-                    next_col.rows(),
+                    &next_col,
                     &col_segs,
                 )?);
                 next_lists.push(next_col);
             }
 
             // Header has empty `rows: []` and empty `columns[i].rows: []` -> tiny JSON!
-            let header_json = serialize_presized(&view, 2048)?;
+            let header_json = serialize_view_header_json(&header, None, None)?;
             let patch = UiRowFrame {
                 session_id: session.into(),
                 base: Some(prior_rev),
                 snapshot: meta.into_envelope(header_json),
                 lists: batches,
             };
-            (next_lists, Some(patch))
+            (next_lists, Some(patch), None)
         } else {
+            let mut est_bytes =
+                view.rows
+                    .len()
+                    .saturating_mul(TypedRowList::<ViewRow>::estimate_row_bytes(
+                        &view.rows,
+                        &mut scratch,
+                    ));
+            let col_slices: Vec<&[ViewRow]> = extracted_cols
+                .iter()
+                .map(|(_, rows)| {
+                    est_bytes = est_bytes.saturating_add(rows.len().saturating_mul(
+                        TypedRowList::<ViewRow>::estimate_row_bytes(rows, &mut scratch),
+                    ));
+                    *rows
+                })
+                .collect();
+            let (full_json, root_spans, col_spans_all) =
+                serialize_view_full_and_spans(&header, &view.rows, &col_slices, est_bytes)?;
             let mut next_lists = Vec::with_capacity(expected_len);
-            next_lists.push(TypedRowList::initial(Scope::View, root_rows)?);
-            for (scope, col_rows) in extracted_cols {
-                next_lists.push(TypedRowList::initial(scope, col_rows)?);
+            next_lists.push(TypedRowList::from_borrowed_spans(
+                Scope::View,
+                &view.rows,
+                Arc::clone(&full_json),
+                root_spans,
+            )?);
+            for ((scope, col_rows), col_spans) in extracted_cols.into_iter().zip(col_spans_all) {
+                next_lists.push(TypedRowList::from_borrowed_spans(
+                    scope,
+                    col_rows,
+                    Arc::clone(&full_json),
+                    col_spans,
+                )?);
             }
-            (next_lists, None)
+            (next_lists, None, Some(full_json))
         };
 
         Ok(Arc::new(Self {
             meta,
             raw: None,
             typed: Some(TypedFrameState {
-                data: TypedData::View {
-                    header: view,
-                    lists,
-                },
+                data: TypedData::View { header, lists },
+                initial_full,
                 full_cache: OnceLock::new(),
             }),
             patch,
         }))
     }
 
-    /// Zero-double-parse R1 typed frame builder for `ActivitySnapshot`.
+    /// Zero-clone, zero-double-parse R1 typed frame builder for borrowed `&ActivitySnapshot` (P1-17).
     pub(super) fn from_typed_activity(
         meta: FrameMeta,
-        mut view: ActivitySnapshot,
+        view: &ActivitySnapshot,
         pending_work_directives: &[super::receipts::PendingWorkDirective<&ActivityWork>],
         session: &str,
         old: Option<&Self>,
     ) -> Result<Arc<Self>, UiFfiError> {
-        let jobs_vec = std::mem::take(&mut view.jobs);
+        let header = ActivityHeader::from_borrowed(view);
         let scope = Scope::Activity(view.node_id.clone(), view.workspace_id.clone());
         let pending_json =
             serde_json::to_string(pending_work_directives).map_err(UiFfiError::serialization)?;
@@ -1256,21 +2040,36 @@ impl Frame {
             prior_rev.checked_add(1) == Some(meta.revision) && prior_jobs.scope == scope
         });
 
-        let (jobs_list, patch) = if can_patch {
+        let mut scratch = Vec::with_capacity(512);
+        let (jobs_list, patch, initial_full) = if can_patch {
             let (prior_rev, prior_jobs) = prior_typed.expect("checked can_patch");
-            let (next_jobs, segs) = prior_jobs.advance(jobs_vec)?;
-            let batch = segments_to_batch(None, prior_jobs.len(), next_jobs.rows(), &segs)?;
-            let header_json = serialize_activity_wire(&view, &[], &pending_raw)?;
+            let (next_jobs, segs) = prior_jobs.advance(&view.jobs, &mut scratch)?;
+            let batch = segments_to_batch(None, prior_jobs.len(), &next_jobs, &segs)?;
+            let header_json = serialize_activity_header_json(&header, None, &pending_raw)?;
             let patch = UiRowFrame {
                 session_id: session.into(),
                 base: Some(prior_rev),
                 snapshot: meta.into_envelope(header_json),
                 lists: vec![batch],
             };
-            (next_jobs, Some(patch))
+            (next_jobs, Some(patch), None)
         } else {
-            let jobs = TypedRowList::initial(scope, jobs_vec)?;
-            (jobs, None)
+            let est_bytes =
+                view.jobs
+                    .len()
+                    .saturating_mul(TypedRowList::<JobRowState>::estimate_row_bytes(
+                        &view.jobs,
+                        &mut scratch,
+                    ));
+            let (full_json, spans) =
+                serialize_activity_full_and_spans(&header, &view.jobs, &pending_raw, est_bytes)?;
+            let jobs = TypedRowList::from_borrowed_spans(
+                scope,
+                &view.jobs,
+                Arc::clone(&full_json),
+                spans,
+            )?;
+            (jobs, None, Some(full_json))
         };
 
         Ok(Arc::new(Self {
@@ -1278,17 +2077,18 @@ impl Frame {
             raw: None,
             typed: Some(TypedFrameState {
                 data: TypedData::Activity {
-                    header: view,
+                    header,
                     pending_work: pending_raw,
                     jobs: jobs_list,
                 },
+                initial_full,
                 full_cache: OnceLock::new(),
             }),
             patch,
         }))
     }
 
-    fn read(&self, session: &str, cursor: Option<u64>) -> UiRowFrame {
+    pub(super) fn read(&self, session: &str, cursor: Option<u64>) -> UiRowFrame {
         if let Some(patch) = &self.patch
             && patch.base == cursor
         {

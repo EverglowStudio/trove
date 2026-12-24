@@ -1096,10 +1096,6 @@ where
         self.engine.begin_close()
     }
 
-    pub(super) fn force_cancel_raw(&self) {
-        self.engine.cancel();
-    }
-
     async fn request(
         &self,
         cmd: Command<S::Intent, S::Reply>,

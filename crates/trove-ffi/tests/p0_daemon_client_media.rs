@@ -44,10 +44,10 @@ use trove_ui::{
     ConnectionIntent, ConnectionPhase, ConnectionSnapshot, FrozenActionTarget, InspectorIntent,
     InspectorPhase, InspectorSnapshot, InspectorTarget, MediaItemKind, MediaOpenTarget,
     MediaPaneBinding, MediaSequence, MediaStageIntent, MediaStageReply, OutputLease,
-    PageRequestDirection, Pane, PaneKind, PaneNode, PersistedPendingCommand,
-    ThumbnailDerivationKind, ThumbnailIntent, ThumbnailKey, ThumbnailPixelTier, ThumbnailReply,
-    ThumbnailRequest, ViewEditorIntent, ViewEditorPhase, ViewEditorSnapshot, ViewIntent, ViewPhase,
-    ViewSnapshot, WorkMediaGroup, WorkRatingInput, WorkspaceIntent,
+    PageRequestDirection, Pane, PaneKind, PaneNode, ThumbnailDerivationKind, ThumbnailIntent,
+    ThumbnailKey, ThumbnailPixelTier, ThumbnailReply, ThumbnailRequest, ViewEditorIntent,
+    ViewEditorPhase, ViewEditorSnapshot, ViewIntent, ViewPhase, ViewSnapshot, WorkMediaGroup,
+    WorkRatingInput, WorkspaceIntent,
 };
 use weft_core::{
     file_http::MAX_HTTP_READERS,
@@ -2960,8 +2960,9 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     let ac_fail_dir = dir.path().join("ac-persist-fail");
     std::fs::create_dir_all(&ac_fail_dir).expect("ac_fail_dir");
     let ac_fail_store = ac_fail_dir.join("commands.json");
-    let seeded_unresolved = vec![PersistedPendingCommand {
+    let seeded_unresolved = vec![trove_ui::OrdinaryJournalEntry {
         command_id: "cmd-unresolved-fail".into(),
+        workspace_id: WS_P0.into(),
         category: ActionCategory::WorkWrite,
         action_key: "rate_work".into(),
         target_entity_id: "work-test-1".into(),
@@ -2975,6 +2976,8 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
         },
         idempotent_reconcilable: true,
         created_at_ms: 1,
+        status: trove_ui::JournalCommandStatus::UnknownAwaitingReconcile,
+        replay_intent: None,
     }];
     std::fs::write(
         &ac_fail_store,

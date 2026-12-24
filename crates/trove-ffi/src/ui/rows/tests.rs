@@ -717,7 +717,7 @@ fn typed_view_wire_matches_view_snapshot_serde_and_never_materializes_full_on_pa
         event_cursor: 0,
         generation: 7,
     };
-    let frame0 = Frame::from_typed_view(meta0, snap0.clone(), SESSION, None).unwrap();
+    let frame0 = Frame::from_typed_view(meta0, &snap0, SESSION, None).unwrap();
     assert!(!frame0.is_full_json_materialized());
     let first = frame0.read(SESSION, None);
     assert_eq!(first.base, None);
@@ -740,7 +740,7 @@ fn typed_view_wire_matches_view_snapshot_serde_and_never_materializes_full_on_pa
         event_cursor: 0,
         generation: 7,
     };
-    let frame1 = Frame::from_typed_view(meta1, snap1.clone(), SESSION, Some(&frame0)).unwrap();
+    let frame1 = Frame::from_typed_view(meta1, &snap1, SESSION, Some(&frame0)).unwrap();
     assert!(
         !frame1.is_full_json_materialized(),
         "R1 typed patch frame must NEVER eagerly serialize full JSON"
@@ -781,7 +781,7 @@ fn typed_view_wire_matches_view_snapshot_serde_and_never_materializes_full_on_pa
         event_cursor: 0,
         generation: 7,
     };
-    let frame2 = Frame::from_typed_view(meta2, snap2, SESSION, Some(&frame1)).unwrap();
+    let frame2 = Frame::from_typed_view(meta2, &snap2, SESSION, Some(&frame1)).unwrap();
     let patch2 = frame2.read(SESSION, Some(2));
     assert_eq!(patch2.base, Some(2));
     // Pure reverse emits zero Insert JSON runs!
@@ -802,8 +802,8 @@ fn typed_view_wire_matches_view_snapshot_serde_and_never_materializes_full_on_pa
     // Duplicate row_id is rejected on initial and on patch.
     let mut dup = snap0.clone();
     dup.rows.push(sample_view_row(0, "duplicate"));
-    assert!(Frame::from_typed_view(meta0, dup.clone(), SESSION, None).is_err());
-    assert!(Frame::from_typed_view(meta1, dup, SESSION, Some(&frame0)).is_err());
+    assert!(Frame::from_typed_view(meta0, &dup, SESSION, None).is_err());
+    assert!(Frame::from_typed_view(meta1, &dup, SESSION, Some(&frame0)).is_err());
 }
 
 #[test]
@@ -834,7 +834,7 @@ fn typed_activity_and_management_frames_preserve_exact_wire_format_and_reject_du
         event_cursor: 0,
         generation: 0,
     };
-    let f0 = Frame::from_typed_activity(meta0, act0.clone(), &[], SESSION, None).unwrap();
+    let f0 = Frame::from_typed_activity(meta0, &act0, &[], SESSION, None).unwrap();
     let first = f0.read(SESSION, None);
     let mut display: Value = serde_json::from_str(&first.snapshot.json).unwrap();
     assert_eq!(display["jobs"].as_array().unwrap().len(), 2);
@@ -845,7 +845,7 @@ fn typed_activity_and_management_frames_preserve_exact_wire_format_and_reject_du
         revision: 2,
         ..meta0
     };
-    let f1 = Frame::from_typed_activity(meta1, act1.clone(), &[], SESSION, Some(&f0)).unwrap();
+    let f1 = Frame::from_typed_activity(meta1, &act1, &[], SESSION, Some(&f0)).unwrap();
     assert!(!f1.is_full_json_materialized());
     let patch = f1.read(SESSION, Some(1));
     assert_eq!(patch.base, Some(1));
@@ -856,5 +856,5 @@ fn typed_activity_and_management_frames_preserve_exact_wire_format_and_reject_du
     // Duplicate job key rejected.
     let mut dup = act1.clone();
     dup.jobs.push(sample_job_row(0, "dup"));
-    assert!(Frame::from_typed_activity(meta1, dup, &[], SESSION, Some(&f0)).is_err());
+    assert!(Frame::from_typed_activity(meta1, &dup, &[], SESSION, Some(&f0)).is_err());
 }

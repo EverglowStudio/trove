@@ -46,7 +46,10 @@ use std::{
 use tokio::sync::{Notify, watch};
 use trove_core::library::{
     ItemQueryScope, ItemReadVersion, ItemVersion, Library,
-    catalog::search::{ResolvedSearchHit, SearchField, SearchHit, SearchKind, SearchMatch},
+    catalog::{
+        projection::RatingPatch,
+        search::{ResolvedSearchHit, SearchField, SearchHit, SearchKind, SearchMatch},
+    },
     views::{
         AppViewQuery, ViewAnchor, ViewLayout, ViewRecord, ViewSource, ViewSpec,
         presets::{AppBuiltinMountRefs, AppBuiltinViewPreset, app_builtin_views_with_refs},
@@ -58,21 +61,22 @@ use trove_ui::{
     BatchViewOpenContext, BoundaryNotice, BuiltinViewAlias, Capabilities, CommandPersistenceStore,
     CommandReceipt, ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession,
     ConnectionSnapshot, ConnectionWork, DirectoryMountContext, EditorPermissions,
-    InMemoryCommandStore, InspectorIntent, InspectorReply, InspectorSession, InspectorSnapshot,
-    InspectorWork, LayoutChrome, ListColumnPreferences, MediaItemKind, MediaOpenTarget,
-    MediaPaneBinding, MediaSequenceSource, MediaSequenceWindow, MediaStageClosePhase,
-    MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageReply,
-    MediaStageSession, MediaStageSnapshot, MediaStageWork, OutputLease, PageRequestDirection,
-    PaidSyncApplyReceiptState, PaidSyncPreviewState, PendingSaveAsCommand, PendingSaveAsKey,
-    PlaybackIntent, PlaybackState, ProviderGroupState, ReconcileOutcome, Rect, ResourceBudget,
-    RouteCatalogSnapshot, RouteChoiceValue, RouteOps, RouteOpsIntent, RouteOpsReply,
-    RouteOpsSnapshot, RouteOpsWork, RoutePoolDisplay, SubscriptionOps, SubscriptionOpsIntent,
-    SubscriptionOpsReply, SubscriptionOpsSnapshot, SubscriptionOpsWork, SyncCommitRecord,
-    SyncCommitState, ThumbnailIntent, ThumbnailKey, ThumbnailReply, ThumbnailWindowSession,
-    ThumbnailWindowSnapshot, ThumbnailWork, UiError, UiErrorCode, VIEW_PAGE_SIZE, ViewEditorIntent,
-    ViewEditorPhase, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork,
-    ViewIntent, ViewReference, ViewReply, ViewSession, ViewSnapshot, ViewWork, WorkspaceIntent,
-    WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceWork, build_batch_view_context,
+    FrozenActionTarget, InspectorIntent, InspectorReply, InspectorSession, InspectorSnapshot,
+    InspectorWork, JournalCommandStatus, LayoutChrome, ListColumnPreferences, MediaItemKind,
+    MediaOpenTarget, MediaPaneBinding, MediaSequenceSource, MediaSequenceWindow,
+    MediaStageClosePhase, MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent,
+    MediaStageReply, MediaStageSession, MediaStageSnapshot, MediaStageWork, OrdinaryJournalEntry,
+    OutputLease, PageRequestDirection, PaidSyncApplyReceiptState, PaidSyncPreviewState,
+    PendingSaveAsCommand, PendingSaveAsKey, PlaybackIntent, PlaybackState, ProviderGroupState,
+    ReconcileOutcome, Rect, ResourceBudget, RouteCatalogSnapshot, RouteChoiceValue, RouteOps,
+    RouteOpsIntent, RouteOpsReply, RouteOpsSnapshot, RouteOpsWork, RoutePoolDisplay,
+    SubscriptionOps, SubscriptionOpsIntent, SubscriptionOpsReply, SubscriptionOpsSnapshot,
+    SubscriptionOpsWork, SyncCommitRecord, SyncCommitState, ThumbnailIntent, ThumbnailKey,
+    ThumbnailReply, ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork, UiError,
+    UiErrorCode, VIEW_PAGE_SIZE, ViewEditorIntent, ViewEditorPhase, ViewEditorReply,
+    ViewEditorSession, ViewEditorSnapshot, ViewEditorWork, ViewIntent, ViewReference, ViewReply,
+    ViewSession, ViewSnapshot, ViewWork, WorkspaceIntent, WorkspaceJournalStore, WorkspaceReply,
+    WorkspaceSession, WorkspaceSnapshot, WorkspaceWork, build_batch_view_context,
     build_batch_works_view_spec, canonical_category_for_action_key, compute_layout_with_stacks,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, CommitSettlementCheck, SyncWatermarkSnapshot,
@@ -87,6 +91,8 @@ use trove_ui::{
     is_uncertain_save_as_error,
     management_ops::{routes::RouteOpsExpected, subscriptions::SubscriptionOpsExpected},
     query_depends_on_rating, random_seed_fingerprint,
+    sanitize_route_reply as ui_sanitize_route_reply,
+    sanitize_subscription_reply as ui_sanitize_subscription_reply,
 };
 use weft_core::{ConnectError, ErrorCode, client::Client};
 
@@ -479,6 +485,8 @@ struct ChildEntry {
 
 trait RetainedDrain: ClosableSession {
     fn is_terminal(&self) -> bool;
+    fn acknowledge_cancelled_task(&self, domain: &str, task_id: u64) -> Result<bool, UiFfiError>;
+    fn unsettled_claimed_summary(&self) -> Vec<(String, u64)>;
 }
 
 #[derive(Default)]
@@ -496,6 +504,7 @@ struct RegistryState {
     subscriptions: Vec<Weak<TroveUiSubscriptions>>,
     routes: Vec<Weak<TroveUiRoutes>>,
     portable_managements: Vec<Weak<TroveUiPortableManagement>>,
+    coordinators: Vec<Weak<TroveUiCoordinatorHandle>>,
 }
 
 struct ChildRegistry {
@@ -604,11 +613,13 @@ impl ChildRegistry {
         for orphan in std::mem::take(&mut state.closing_orphans) {
             push_unique_session(&mut out, orphan);
         }
-        for drain in std::mem::take(&mut state.retained_drains) {
-            if !drain.is_terminal() {
-                let erased: Arc<dyn ClosableSession> = drain;
-                push_unique_session(&mut out, erased);
-            }
+        // Retain non-terminal drains in ChildRegistry so unsettled claimed host tasks remain
+        // acknowledgeable via `TroveUiApp::acknowledge_retained_management_cancellation` even
+        // after an unclean close timeout (P0-1).
+        state.retained_drains.retain(|d| !d.is_terminal());
+        for drain in &state.retained_drains {
+            let erased: Arc<dyn ClosableSession> = drain.clone();
+            push_unique_session(&mut out, erased);
         }
         out
     }
@@ -782,6 +793,7 @@ impl ChildRegistry {
         mgmt: &Arc<TroveUiPortableManagement>,
     ) -> Result<(), UiFfiError> {
         let erased: Arc<dyn ClosableSession> = mgmt.clone();
+        let drain: Arc<dyn RetainedDrain> = mgmt.drain.clone();
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if state.closing {
             state.closing_orphans.push(erased);
@@ -791,12 +803,73 @@ impl ChildRegistry {
             .children
             .retain(|entry| entry.session.strong_count() > 0);
         state.portable_managements.retain(|w| w.strong_count() > 0);
+        state.retained_drains.retain(|d| !d.is_terminal());
         state.children.push(ChildEntry {
             tag: ChildTag::PortableManagement,
             session: Arc::downgrade(&erased),
         });
         state.portable_managements.push(Arc::downgrade(mgmt));
+        state.retained_drains.push(drain);
         Ok(())
+    }
+
+    fn try_register_coordinator(
+        &self,
+        coord: &Arc<TroveUiCoordinatorHandle>,
+    ) -> Result<(), UiFfiError> {
+        let erased: Arc<dyn ClosableSession> = coord.clone();
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.closing {
+            state.closing_orphans.push(erased);
+            return Err(UiFfiError::Closed);
+        }
+        state
+            .children
+            .retain(|entry| entry.session.strong_count() > 0);
+        state.coordinators.retain(|w| w.strong_count() > 0);
+        state.children.push(ChildEntry {
+            tag: ChildTag::Coordinator,
+            session: Arc::downgrade(&erased),
+        });
+        state.coordinators.push(Arc::downgrade(coord));
+        Ok(())
+    }
+
+    fn live_coordinators(&self) -> Vec<Arc<TroveUiCoordinatorHandle>> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.coordinators.retain(|w| w.strong_count() > 0);
+        state
+            .coordinators
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    fn unsettled_retained_tasks(&self) -> Vec<(String, u64)> {
+        let drains: Vec<Arc<dyn RetainedDrain>> = {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.retained_drains.retain(|d| !d.is_terminal());
+            state.retained_drains.clone()
+        };
+        let mut out = Vec::new();
+        for drain in drains {
+            out.extend(drain.unsettled_claimed_summary());
+        }
+        out
+    }
+
+    fn acknowledge_retained_task(&self, domain: &str, task_id: u64) -> Result<bool, UiFfiError> {
+        let drains: Vec<Arc<dyn RetainedDrain>> = {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.retained_drains.retain(|d| !d.is_terminal());
+            state.retained_drains.clone()
+        };
+        for drain in drains {
+            if drain.acknowledge_cancelled_task(domain, task_id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn register_view_editor_async(
@@ -1070,9 +1143,9 @@ impl AppTargetState {
         let (local_management, remote_management, _) = self.effective_management(app_node_id);
         Capabilities {
             local_library: true,
-            local_management,
+            local_management: local_management && !self.read_only_ceiling,
             remote_media: library_is_remote || self.remote_sync.is_some(),
-            remote_management,
+            remote_management: remote_management && !self.read_only_ceiling,
             search_ready: false,
         }
     }
@@ -1703,6 +1776,9 @@ impl AppCoordinator {
         for routes in self.registry.live_routes() {
             routes.sync_live_capabilities().await;
         }
+        for mgmt in self.registry.live_portable_managements() {
+            mgmt.sync_live_capabilities().await;
+        }
     }
 
     async fn broadcast_capabilities_and_editors(&self) {
@@ -1711,6 +1787,9 @@ impl AppCoordinator {
             .await;
         for activity in self.registry.live_activities() {
             activity.sync_live_capabilities().await;
+        }
+        for coord in self.registry.live_coordinators() {
+            coord.sync_live_permissions().await;
         }
         self.broadcast_management_ops_capabilities().await;
         self.broadcast_editor_permissions().await;
@@ -1828,6 +1907,343 @@ fn push_unique_session(
     }
 }
 
+/// Unified workspace command persistence adapter bridging `TroveUiApp`'s live
+/// [`DualClassCommandJournal`] (including attached foreign [`UiStoragePort`]s) directly into
+/// both `TroveUiActionCenter` and `TroveUiCoordinatorHandle` (P0-8 & P0-9).
+struct AppJournalCommandStore {
+    journal: Arc<Mutex<trove_ui::DualClassCommandJournal>>,
+    workspace_id: String,
+    store: Mutex<WorkspaceJournalStore>,
+}
+
+impl AppJournalCommandStore {
+    fn new(journal: Arc<Mutex<trove_ui::DualClassCommandJournal>>, workspace_id: String) -> Self {
+        let initial_store = journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .workspace_command_store(&workspace_id);
+        Self {
+            journal,
+            workspace_id,
+            store: Mutex::new(initial_store),
+        }
+    }
+
+    fn replace_journal(&self, next: trove_ui::DualClassCommandJournal) {
+        let next_store = next.workspace_command_store(&self.workspace_id);
+        *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = next_store;
+    }
+
+    fn current_journal(&self) -> trove_ui::DualClassCommandJournal {
+        self.journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn checkpoint_ordinary_pending(&self, entry: OrdinaryJournalEntry) -> Result<(), UiError> {
+        self.current_journal().record_ordinary_pending(entry)
+    }
+
+    fn remove_ordinary_command(&self, command_id: &str) -> Result<usize, UiError> {
+        self.current_journal()
+            .remove_ordinary_commands(&self.workspace_id, &[command_id.to_owned()])
+    }
+}
+
+impl CommandPersistenceStore for AppJournalCommandStore {
+    fn load_unresolved(&self) -> Result<Vec<trove_ui::PersistedPendingCommand>, UiError> {
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        store.load_unresolved()
+    }
+
+    fn save_unresolved(
+        &self,
+        commands: &[trove_ui::PersistedPendingCommand],
+    ) -> Result<(), UiError> {
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        store.save_unresolved(commands)
+    }
+}
+
+/// Shared fail-closed permission guard for both `TroveUiActionCenter` and
+/// `TroveUiCoordinatorHandle` action dispatch (P0-3).
+fn enforce_action_intent_permissions(
+    intent: &mut ActionIntent,
+    coordinator: &AppCoordinator,
+) -> Result<(), UiFfiError> {
+    match intent {
+        ActionIntent::SetReadOnlyCeiling { read_only } => {
+            *read_only = *read_only || coordinator.read_only_ceiling();
+        }
+        ActionIntent::RateWork { .. } | ActionIntent::DispatchUndo { .. }
+            if coordinator.read_only_ceiling() =>
+        {
+            return Err(UiFfiError::PermissionDenied {
+                message: "cannot execute mutating action while app read-only ceiling is active"
+                    .into(),
+            });
+        }
+        ActionIntent::Dispatch {
+            category,
+            action_key,
+            ..
+        } => {
+            let canonical = canonical_category_for_action_key(action_key);
+            let is_write = category.is_write() || canonical != Some(ActionCategory::ReadNav);
+            if coordinator.read_only_ceiling() && is_write {
+                return Err(UiFfiError::PermissionDenied {
+                    message: format!(
+                        "cannot execute mutating action `{action_key}` while app read-only ceiling is active"
+                    ),
+                });
+            }
+            if matches!(
+                action_key.as_str(),
+                "view.save" | "view.write" | "view.delete" | "view.rerandomize"
+            ) && !coordinator.can_write_views()
+            {
+                return Err(UiFfiError::PermissionDenied {
+                    message: format!("app does not allow view write action `{action_key}`"),
+                });
+            }
+            if matches!(
+                category,
+                ActionCategory::ConfigManage | ActionCategory::TaskControl
+            ) {
+                let caps = coordinator.capabilities();
+                if !caps.local_management && !caps.remote_management {
+                    return Err(UiFfiError::PermissionDenied {
+                        message: format!(
+                            "management authorization is required for action `{action_key}`"
+                        ),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Execute one `ActionWork` with live pairing verification, execution-time write ceiling
+/// enforcement (protecting bridged actions too, P0-3), and durable pre-dispatch journal
+/// checkpointing BEFORE any mutation executes on `Library` (P0-9).
+async fn execute_action_work_with_journal_checkpoint(
+    lib: &Library,
+    store: &AppJournalCommandStore,
+    coord: &AppCoordinator,
+    work: ActionWork,
+) -> ActionReply {
+    if matches!(work, ActionWork::PersistUnresolved { .. }) {
+        return execute_action_work_with_store(lib, store, work).await;
+    }
+
+    let rating_work_id = match &work {
+        ActionWork::ExecuteWorkRating { work_id, .. } => Some(work_id.clone()),
+        ActionWork::ReconcileCommand {
+            action_key,
+            target_entity_id,
+            ..
+        } if matches!(
+            action_key.as_str(),
+            "work.rate"
+                | "work.clearRating"
+                | "work.clear_rating"
+                | "work.undoRating"
+                | "work.undo_rating"
+        ) =>
+        {
+            Some(target_entity_id.clone())
+        }
+        _ => None,
+    };
+
+    if let Err(error) = coord.verify_library_pairing_ui().await {
+        return match work {
+            ActionWork::ExecuteCommand { command_id, .. }
+            | ActionWork::ExecuteWorkRating { command_id, .. } => {
+                ActionReply::Failed { command_id, error }
+            }
+            ActionWork::ReconcileCommand { command_id, .. } => ActionReply::Reconciled {
+                command_id,
+                outcome: classify_reconcile_precheck_error(error),
+            },
+            ActionWork::PersistUnresolved { .. } => unreachable!(),
+        };
+    }
+
+    // Execution-time ceiling enforcement (P0-3: protects R2 Inspector -> ActionCenter bridge too!).
+    match &work {
+        ActionWork::ExecuteWorkRating { command_id, .. } if coord.read_only_ceiling() => {
+            return ActionReply::Failed {
+                command_id: command_id.clone(),
+                error: UiError::permission_denied(
+                    "work rating rejected at execution boundary: read-only ceiling is active",
+                ),
+            };
+        }
+        ActionWork::ExecuteCommand {
+            command_id,
+            category,
+            action_key,
+            ..
+        } => {
+            let canonical = canonical_category_for_action_key(action_key);
+            let is_write = category.is_write() || canonical != Some(ActionCategory::ReadNav);
+            if coord.read_only_ceiling() && is_write {
+                return ActionReply::Failed {
+                    command_id: command_id.clone(),
+                    error: UiError::permission_denied(format!(
+                        "action `{action_key}` rejected at execution boundary: read-only ceiling is active"
+                    )),
+                };
+            }
+            if matches!(
+                action_key.as_str(),
+                "view.save" | "view.write" | "view.delete" | "view.rerandomize"
+            ) && !coord.can_write_views()
+            {
+                return ActionReply::Failed {
+                    command_id: command_id.clone(),
+                    error: UiError::permission_denied(format!(
+                        "action `{action_key}` rejected at execution boundary: view writes disabled"
+                    )),
+                };
+            }
+            if matches!(
+                category,
+                ActionCategory::ConfigManage | ActionCategory::TaskControl
+            ) {
+                let caps = coord.capabilities();
+                if !caps.local_management && !caps.remote_management {
+                    return ActionReply::Failed {
+                        command_id: command_id.clone(),
+                        error: UiError::permission_denied(format!(
+                            "action `{action_key}` rejected at execution boundary: management authorization required"
+                        )),
+                    };
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // P0-9: Durable pre-dispatch checkpointing BEFORE executing any mutation on `Library`.
+    let checkpointed_command_id: Option<String> = match &work {
+        ActionWork::ExecuteWorkRating {
+            command_id,
+            work_id,
+            patch,
+            expected_version,
+        } => {
+            let (action_key, params) = match patch {
+                RatingPatch::Set { value } => {
+                    ("work.rate", serde_json::json!({ "rating100": value }))
+                }
+                RatingPatch::Clear => ("work.clearRating", serde_json::json!({ "clear": true })),
+                RatingPatch::Keep => ("work.rate", serde_json::json!({})),
+            };
+            let entry = OrdinaryJournalEntry {
+                command_id: command_id.clone(),
+                workspace_id: store.workspace_id.clone(),
+                category: ActionCategory::WorkWrite,
+                action_key: action_key.to_owned(),
+                target_entity_id: work_id.clone(),
+                frozen: FrozenActionTarget {
+                    target_entity_id: work_id.clone(),
+                    binding_id: None,
+                    expected_version: expected_version.clone(),
+                    params,
+                    previous_rating100: None,
+                    active_filter_may_exclude: false,
+                },
+                idempotent_reconcilable: true,
+                created_at_ms: portable_unix_ms().unwrap_or(0),
+                status: JournalCommandStatus::Pending,
+                replay_intent: None,
+            };
+            if let Err(error) = store.checkpoint_ordinary_pending(entry) {
+                return ActionReply::Failed {
+                    command_id: command_id.clone(),
+                    error,
+                };
+            }
+            Some(command_id.clone())
+        }
+        ActionWork::ExecuteCommand {
+            command_id,
+            category,
+            action_key,
+            frozen,
+        } if category.is_write() => {
+            let entry = OrdinaryJournalEntry {
+                command_id: command_id.clone(),
+                workspace_id: store.workspace_id.clone(),
+                category: *category,
+                action_key: action_key.clone(),
+                target_entity_id: frozen.target_entity_id.clone(),
+                frozen: frozen.clone(),
+                idempotent_reconcilable: true,
+                created_at_ms: portable_unix_ms().unwrap_or(0),
+                status: JournalCommandStatus::Pending,
+                replay_intent: None,
+            };
+            if let Err(error) = store.checkpoint_ordinary_pending(entry) {
+                return ActionReply::Failed {
+                    command_id: command_id.clone(),
+                    error,
+                };
+            }
+            Some(command_id.clone())
+        }
+        _ => None,
+    };
+
+    let reply = match execute_action_work_with_store(lib, store, work).await {
+        ActionReply::Reconciled {
+            command_id,
+            outcome: ReconcileOutcome::ConfirmedFailed { error },
+        } if is_transient_reconcile_error(&error) => ActionReply::Reconciled {
+            command_id,
+            outcome: ReconcileOutcome::Unknown {
+                reason: error.message,
+            },
+        },
+        other => other,
+    };
+
+    match &reply {
+        ActionReply::Succeeded {
+            command_id,
+            receipt,
+        } => {
+            let _ = store.remove_ordinary_command(command_id);
+            coord.on_action_receipt(receipt, rating_work_id).await;
+        }
+        ActionReply::Reconciled {
+            command_id,
+            outcome: ReconcileOutcome::ConfirmedSucceeded { receipt },
+        } => {
+            let _ = store.remove_ordinary_command(command_id);
+            coord.on_action_receipt(receipt, rating_work_id).await;
+        }
+        ActionReply::Failed { command_id, .. }
+        | ActionReply::Reconciled {
+            command_id,
+            outcome: ReconcileOutcome::ConfirmedFailed { .. },
+        } if checkpointed_command_id.as_deref() == Some(command_id.as_str())
+            || matches!(reply, ActionReply::Reconciled { .. }) =>
+        {
+            let _ = store.remove_ordinary_command(command_id);
+        }
+        _ => {}
+    }
+
+    reply
+}
+
 /// Top-level UI session coordinator borrowing an existing `TroveLibrary` connection.
 #[derive(uniffi::Object)]
 pub struct TroveUiApp {
@@ -1835,8 +2251,8 @@ pub struct TroveUiApp {
     core_library: Arc<Library>,
     ui_client: Arc<tokio::sync::Mutex<Option<Client>>>,
     node_id: String,
-    command_store: Arc<dyn CommandPersistenceStore>,
-    journal: Mutex<trove_ui::DualClassCommandJournal>,
+    command_store: Arc<AppJournalCommandStore>,
+    journal: Arc<Mutex<trove_ui::DualClassCommandJournal>>,
     workspace_files: workspace_store::WorkspaceFiles,
     closed: AtomicBool,
     registry: Arc<ChildRegistry>,
@@ -1884,7 +2300,7 @@ impl TroveUiApp {
         let library_identity = compute_library_identity(&library.backing_identity());
         let coordinator = Arc::new(AppCoordinator {
             node_id: normalized_node.clone(),
-            workspace_id,
+            workspace_id: workspace_id.clone(),
             library_identity,
             library_is_remote,
             library: library.clone(),
@@ -1909,39 +2325,26 @@ impl TroveUiApp {
         });
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (command_store, journal): (
-            Arc<dyn CommandPersistenceStore>,
-            trove_ui::DualClassCommandJournal,
-        ) = match command_store_path {
+        let initial_journal = match command_store_path {
             Some(path) => {
                 let journal_dir = std::path::Path::new(&path)
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .map(|p| p.join(".trove-journal"))
                     .unwrap_or_else(|| std::path::PathBuf::from(".trove-journal"));
-                (
-                    Arc::new(trove_ui::JsonFileCommandStore::new(path)),
-                    trove_ui::DualClassCommandJournal::new(Arc::new(
-                        trove_ui::JsonDirJournalStoragePort::new(journal_dir),
-                    )),
-                )
+                trove_ui::DualClassCommandJournal::new(Arc::new(
+                    trove_ui::JsonDirJournalStoragePort::with_ordinary_file(journal_dir, path),
+                ))
             }
-            None => (
-                Arc::new(InMemoryCommandStore::default()),
-                trove_ui::DualClassCommandJournal::in_memory(),
-            ),
+            None => trove_ui::DualClassCommandJournal::in_memory(),
         };
         #[cfg(target_arch = "wasm32")]
-        let (command_store, journal): (
-            Arc<dyn CommandPersistenceStore>,
-            trove_ui::DualClassCommandJournal,
-        ) = {
+        let initial_journal = {
             let _ = command_store_path;
-            (
-                Arc::new(InMemoryCommandStore::default()),
-                trove_ui::DualClassCommandJournal::in_memory(),
-            )
+            trove_ui::DualClassCommandJournal::in_memory()
         };
+        let journal = Arc::new(Mutex::new(initial_journal));
+        let command_store = Arc::new(AppJournalCommandStore::new(journal.clone(), workspace_id));
 
         Ok(Arc::new(Self {
             library,
@@ -1949,7 +2352,7 @@ impl TroveUiApp {
             ui_client: Arc::new(tokio::sync::Mutex::new(independent_client)),
             node_id: normalized_node,
             command_store,
-            journal: Mutex::new(journal),
+            journal,
             workspace_files: workspace_store::WorkspaceFiles::default(),
             closed: AtomicBool::new(false),
             registry,
@@ -2067,17 +2470,19 @@ impl TroveUiApp {
                             if let (Some(path), Some(revision)) = (store_path, revision)
                                 && let Some(message) =
                                     writer.persist(revision, &path, &snapshot).await
-                                && let Some(tx) = facts.get()
                             {
-                                let _ = tx.push(UiFactEvent {
-                                    cursor: 0,
-                                    kind: "workspace_persist_failed".into(),
-                                    json: serde_json::json!({
-                                        "kind": "workspace_persist_failed",
-                                        "error": message,
-                                    })
-                                    .to_string(),
-                                });
+                                if let Some(tx) = facts.get() {
+                                    let _ = tx.push(UiFactEvent {
+                                        cursor: 0,
+                                        kind: "workspace_persist_failed".into(),
+                                        json: serde_json::json!({
+                                            "kind": "workspace_persist_failed",
+                                            "error": message,
+                                        })
+                                        .to_string(),
+                                    });
+                                }
+                                return Ok(WorkspaceReply::PersistFailed { error: message });
                             }
                             Ok(WorkspaceReply::Persisted)
                         }
@@ -2400,68 +2805,8 @@ impl TroveUiApp {
                 let lib = driver_lib.clone();
                 let st = driver_store.clone();
                 let coord = coordinator.clone();
-                let rating_work_id = match &work {
-                    ActionWork::ExecuteWorkRating { work_id, .. } => Some(work_id.clone()),
-                    ActionWork::ReconcileCommand {
-                        action_key,
-                        target_entity_id,
-                        ..
-                    } if matches!(
-                        action_key.as_str(),
-                        "work.rate"
-                            | "work.clearRating"
-                            | "work.clear_rating"
-                            | "work.undoRating"
-                            | "work.undo_rating"
-                    ) =>
-                    {
-                        Some(target_entity_id.clone())
-                    }
-                    _ => None,
-                };
                 async move {
-                    if !matches!(work, ActionWork::PersistUnresolved { .. })
-                        && let Err(error) = coord.verify_library_pairing_ui().await
-                    {
-                        return Ok(match work {
-                            ActionWork::ExecuteCommand { command_id, .. }
-                            | ActionWork::ExecuteWorkRating { command_id, .. } => {
-                                ActionReply::Failed { command_id, error }
-                            }
-                            ActionWork::ReconcileCommand { command_id, .. } => {
-                                ActionReply::Reconciled {
-                                    command_id,
-                                    outcome: classify_reconcile_precheck_error(error),
-                                }
-                            }
-                            ActionWork::PersistUnresolved { .. } => unreachable!(),
-                        });
-                    }
-                    let reply = match execute_action_work_with_store(&lib, &*st, work).await {
-                        ActionReply::Reconciled {
-                            command_id,
-                            outcome: ReconcileOutcome::ConfirmedFailed { error },
-                        } if is_transient_reconcile_error(&error) => ActionReply::Reconciled {
-                            command_id,
-                            outcome: ReconcileOutcome::Unknown {
-                                reason: error.message,
-                            },
-                        },
-                        other => other,
-                    };
-                    match &reply {
-                        ActionReply::Succeeded { receipt, .. } => {
-                            coord.on_action_receipt(receipt, rating_work_id).await;
-                        }
-                        ActionReply::Reconciled {
-                            outcome: ReconcileOutcome::ConfirmedSucceeded { receipt },
-                            ..
-                        } => {
-                            coord.on_action_receipt(receipt, rating_work_id).await;
-                        }
-                        _ => {}
-                    }
-                    Ok(reply)
+                    Ok(execute_action_work_with_journal_checkpoint(&lib, &st, &coord, work).await)
                 }
             },
         )?;
@@ -3192,6 +3537,7 @@ impl TroveUiApp {
         let handle = TroveUiCoordinatorHandle::start(
             self.node_id.clone(),
             self.library.workspace_id().to_owned(),
+            self.library.clone(),
             self.core_library.clone(),
             self.coordinator.clone(),
             self.command_store.clone(),
@@ -3199,8 +3545,7 @@ impl TroveUiApp {
             workspace_store_path,
             initial_workspace,
         )?;
-        self.registry
-            .try_register_sync(ChildTag::Coordinator, &handle)?;
+        self.registry.try_register_coordinator(&handle)?;
         Ok(handle)
     }
 
@@ -3217,7 +3562,7 @@ impl TroveUiApp {
                 "management_node_id must not contain NUL",
             ));
         }
-        let (bound_node, caps) = {
+        let (bound_node, initial_auth, caps) = {
             let state = self
                 .coordinator
                 .target_state
@@ -3230,19 +3575,33 @@ impl TroveUiApp {
                     (!trimmed.is_empty()).then(|| trimmed.to_owned())
                 })
                 .unwrap_or_else(|| mgmt_node.unwrap_or_else(|| self.node_id.clone()));
+            let initial_auth = state.authorize_target(&self.node_id, &node);
             let mut caps = state.capabilities(&self.node_id, self.coordinator.library_is_remote);
-            if state.authorize_target(&self.node_id, &node).is_none() {
-                caps.local_management = false;
-                caps.remote_management = false;
+            match initial_auth {
+                None => {
+                    caps.local_management = false;
+                    caps.remote_management = false;
+                }
+                Some((ManagementScope::Local, _)) => {
+                    caps.remote_management = false;
+                }
+                Some((ManagementScope::Remote, _)) => {
+                    caps.local_management = false;
+                }
             }
-            (node, caps)
+            (node, initial_auth, caps)
         };
         let core = trove_ui::PortableManagementCore::start_host_claim(
-            bound_node,
+            bound_node.clone(),
             self.library.workspace_id().to_owned(),
             caps,
         )?;
-        let handle = TroveUiPortableManagement::from_core(core);
+        let handle = TroveUiPortableManagement::from_core(
+            core,
+            self.coordinator.clone(),
+            bound_node,
+            initial_auth,
+        );
         self.registry.try_register_portable_management(&handle)?;
         Ok(handle)
     }
@@ -3268,7 +3627,7 @@ impl TroveUiApp {
                 "management_node_id must not contain NUL",
             ));
         }
-        let (bound_node, caps) = {
+        let (bound_node, initial_auth, caps) = {
             let state = self
                 .coordinator
                 .target_state
@@ -3281,22 +3640,36 @@ impl TroveUiApp {
                     (!trimmed.is_empty()).then(|| trimmed.to_owned())
                 })
                 .unwrap_or_else(|| mgmt_node.unwrap_or_else(|| self.node_id.clone()));
+            let initial_auth = state.authorize_target(&self.node_id, &node);
             let mut caps = state.capabilities(&self.node_id, self.coordinator.library_is_remote);
-            if state.authorize_target(&self.node_id, &node).is_none() {
-                caps.local_management = false;
-                caps.remote_management = false;
+            match initial_auth {
+                None => {
+                    caps.local_management = false;
+                    caps.remote_management = false;
+                }
+                Some((ManagementScope::Local, _)) => {
+                    caps.remote_management = false;
+                }
+                Some((ManagementScope::Remote, _)) => {
+                    caps.local_management = false;
+                }
             }
-            (node, caps)
+            (node, initial_auth, caps)
         };
         let executor =
             Arc::new(portable_management::ForeignManagementTransportExecutor::new(transport));
         let core = trove_ui::PortableManagementCore::start_with_transport(
-            bound_node,
+            bound_node.clone(),
             self.library.workspace_id().to_owned(),
             caps,
             executor,
         )?;
-        let handle = TroveUiPortableManagement::from_core(core);
+        let handle = TroveUiPortableManagement::from_core(
+            core,
+            self.coordinator.clone(),
+            bound_node,
+            initial_auth,
+        );
         self.registry.try_register_portable_management(&handle)?;
         Ok(handle)
     }
@@ -3349,8 +3722,8 @@ impl TroveUiApp {
     pub fn attach_storage_port(&self, port: Arc<dyn UiStoragePort>) -> Result<(), UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
         let adapter = Arc::new(storage::ForeignStoragePortAdapter::new(port));
-        *self.journal.lock().unwrap_or_else(|e| e.into_inner()) =
-            trove_ui::DualClassCommandJournal::new(adapter);
+        self.command_store
+            .replace_journal(trove_ui::DualClassCommandJournal::new(adapter));
         Ok(())
     }
 
@@ -3540,7 +3913,7 @@ impl TroveUiApp {
             |_: &ActivitySnapshot| 0,
             |meta, view, directives, session_id, old| {
                 let items = directives.items();
-                rows::Frame::from_typed_activity(meta, view.clone(), &items, session_id, old)
+                rows::Frame::from_typed_activity(meta, view, &items, session_id, old)
             },
             Delivery::HostClassified {
                 generation: activity_host_generation,
@@ -4142,6 +4515,9 @@ impl TroveUiApp {
                 .store(can_write_views, Ordering::Release);
             let _ = view.sync_live_permissions().await;
         }
+        for coord in self.registry.live_coordinators() {
+            coord.sync_live_permissions().await;
+        }
         self.coordinator.broadcast_editor_permissions().await;
         Ok(status_json)
     }
@@ -4290,6 +4666,35 @@ impl TroveUiApp {
         self.library.open_media_target(target).await
     }
 
+    /// Return any unsettled claimed management tasks retained by `TroveUiApp` after a
+    /// `TroveUiSubscriptions`, `TroveUiRoutes`, or `TroveUiPortableManagement` handle was dropped
+    /// (`[{"domain": "subscriptions"|"routes"|"activity", "task_id": u64}]`, P0-1).
+    pub fn unsettled_management_tasks_json(&self) -> Result<String, UiFfiError> {
+        #[derive(Serialize)]
+        struct UnsettledTaskWire {
+            domain: String,
+            task_id: u64,
+        }
+        let items: Vec<UnsettledTaskWire> = self
+            .registry
+            .unsettled_retained_tasks()
+            .into_iter()
+            .map(|(domain, task_id)| UnsettledTaskWire { domain, task_id })
+            .collect();
+        serde_json::to_string(&items).map_err(UiFfiError::serialization)
+    }
+
+    /// Acknowledge host-side cancellation of a claimed management task retained in `ChildRegistry`
+    /// even after its public session handle was dropped, unblocking graceful drain without
+    /// ever force-cancelling claimed host work (P0-1).
+    pub fn acknowledge_retained_management_cancellation(
+        &self,
+        domain: String,
+        task_id: u64,
+    ) -> Result<bool, UiFfiError> {
+        self.registry.acknowledge_retained_task(&domain, task_id)
+    }
+
     /// Gracefully and idempotently drain all active child UI sessions (including watch tasks
     /// and durable command persistence flushes) before closing the UI client domain.
     ///
@@ -4400,7 +4805,7 @@ impl TroveUiApp {
                 ),
             });
         }
-        let mut caps = {
+        let (mut caps, read_only) = {
             let state = self
                 .coordinator
                 .target_state
@@ -4411,9 +4816,13 @@ impl TroveUiApp {
                     message: "local management authorization is explicitly disabled".into(),
                 });
             }
-            state.capabilities(&self.node_id, self.coordinator.library_is_remote)
+            (
+                state.capabilities(&self.node_id, self.coordinator.library_is_remote),
+                state.read_only_ceiling,
+            )
         };
-        caps.local_management = true;
+        caps.local_management = !read_only;
+        caps.remote_management = false;
         let (client_handle, backend) =
             crate::library::daemon::unix_management_client(&management_sock)?;
         let handle_id = self.coordinator.next_management_handle_id();
@@ -4456,19 +4865,22 @@ impl TroveUiApp {
         )?;
         let handle = TroveUiPortableManagement::from_core_unix(
             core,
+            self.coordinator.clone(),
+            self.node_id.clone(),
+            None,
             None,
             Some(client_handle),
             Some(on_close),
         );
         self.registry.try_register_portable_management(&handle)?;
-        let denied_after_connect = {
+        let (denied_after_connect, live_auth) = {
             let mut state = self
                 .coordinator
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             if state.explicit_local_mgmt == Some(false) {
-                true
+                (true, None)
             } else {
                 state.live_managements.insert(
                     handle_id,
@@ -4479,7 +4891,8 @@ impl TroveUiApp {
                     },
                 );
                 state.bump_management_authority_epoch();
-                false
+                let auth = state.authorize_target(&self.node_id, &self.node_id);
+                (false, auth)
             }
         };
         if denied_after_connect {
@@ -4493,6 +4906,8 @@ impl TroveUiApp {
                 message: "local management authorization is explicitly disabled".into(),
             });
         }
+        handle.refresh_bound_authority(live_auth);
+        let _ = handle.sync_live_capabilities_sync();
         if tokio::runtime::Handle::try_current().is_ok() {
             let broadcast_coord = self.coordinator.clone();
             let _ = rust_runtime::spawn(async move {
@@ -4577,7 +4992,7 @@ impl TroveUiApp {
                 "invalid workspace_id or management_token",
             ));
         }
-        let mut caps = {
+        let (mut caps, read_only) = {
             let state = self
                 .coordinator
                 .target_state
@@ -4588,9 +5003,13 @@ impl TroveUiApp {
                     message: "remote management authorization is explicitly disabled".into(),
                 });
             }
-            state.capabilities(&self.node_id, self.coordinator.library_is_remote)
+            (
+                state.capabilities(&self.node_id, self.coordinator.library_is_remote),
+                state.read_only_ceiling,
+            )
         };
-        caps.remote_management = true;
+        caps.local_management = false;
+        caps.remote_management = !read_only;
         if workspace_id != self.library.workspace_id()
             || workspace_id != paired_library.workspace_id()
         {
@@ -4648,30 +5067,34 @@ impl TroveUiApp {
         )?;
         let handle = TroveUiPortableManagement::from_core_unix(
             core,
+            self.coordinator.clone(),
+            management_node_id.clone(),
+            None,
             Some(paired_library),
             None,
             Some(on_close),
         );
         self.registry.try_register_portable_management(&handle)?;
-        let denied_after_connect = {
+        let (denied_after_connect, live_auth) = {
             let mut state = self
                 .coordinator
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             if state.explicit_remote_mgmt == Some(false) {
-                true
+                (true, None)
             } else {
                 state.live_managements.insert(
                     handle_id,
                     LiveManagementRecord {
                         is_remote: true,
-                        node_id: management_node_id,
+                        node_id: management_node_id.clone(),
                         handle: Arc::downgrade(&handle),
                     },
                 );
                 state.bump_management_authority_epoch();
-                false
+                let auth = state.authorize_target(&self.node_id, &management_node_id);
+                (false, auth)
             }
         };
         if denied_after_connect {
@@ -4685,6 +5108,8 @@ impl TroveUiApp {
                 message: "remote management authorization is explicitly disabled".into(),
             });
         }
+        handle.refresh_bound_authority(live_auth);
+        let _ = handle.sync_live_capabilities_sync();
         if tokio::runtime::Handle::try_current().is_ok() {
             let broadcast_coord = self.coordinator.clone();
             let _ = rust_runtime::spawn(async move {
@@ -4750,7 +5175,7 @@ impl TroveUiApp {
             view_clock,
             |v: &ViewSnapshot| v.generation,
             |meta, view, _directives, session_id, old| {
-                rows::Frame::from_typed_view(meta, view.clone(), session_id, old)
+                rows::Frame::from_typed_view(meta, view, session_id, old)
             },
             Delivery::Internal,
             move |_id, work, cancel| {
@@ -5804,55 +6229,7 @@ impl TroveUiActionCenter {
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let mut intent: ActionIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
-        match &mut intent {
-            ActionIntent::SetReadOnlyCeiling { read_only } => {
-                *read_only = *read_only || self.coordinator.read_only_ceiling();
-            }
-            ActionIntent::RateWork { .. } | ActionIntent::DispatchUndo { .. }
-                if self.coordinator.read_only_ceiling() =>
-            {
-                return Err(UiFfiError::PermissionDenied {
-                    message: "cannot execute mutating action while app read-only ceiling is active"
-                        .into(),
-                });
-            }
-            ActionIntent::Dispatch {
-                category,
-                action_key,
-                ..
-            } => {
-                if self.coordinator.read_only_ceiling() && category.is_write() {
-                    return Err(UiFfiError::PermissionDenied {
-                        message: format!(
-                            "cannot execute mutating action `{action_key}` while app read-only ceiling is active"
-                        ),
-                    });
-                }
-                if matches!(
-                    action_key.as_str(),
-                    "view.save" | "view.write" | "view.delete" | "view.rerandomize"
-                ) && !self.coordinator.can_write_views()
-                {
-                    return Err(UiFfiError::PermissionDenied {
-                        message: format!("app does not allow view write action `{action_key}`"),
-                    });
-                }
-                if matches!(
-                    category,
-                    ActionCategory::ConfigManage | ActionCategory::TaskControl
-                ) {
-                    let caps = self.coordinator.capabilities();
-                    if !caps.local_management && !caps.remote_management {
-                        return Err(UiFfiError::PermissionDenied {
-                            message: format!(
-                                "management authorization is required for action `{action_key}`"
-                            ),
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
+        enforce_action_intent_permissions(&mut intent, &self.coordinator)?;
         self.session.dispatch(intent).await
     }
 
@@ -7673,74 +8050,14 @@ fn portable_unix_ms() -> Option<u64> {
         .and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
-/// Sanitize host-supplied error diagnostics so arbitrary host failure strings carrying
-/// raw URLs, credentials, headers, or import payloads NEVER enter observable snapshots.
-fn sanitize_management_diagnostic(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "management host error".into();
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    let contains_sensitive = trimmed.len() > 240
-        || trimmed.contains('\n')
-        || trimmed.contains('\r')
-        || lowered.contains("://")
-        || lowered.contains("token=")
-        || lowered.contains("auth=")
-        || lowered.contains("apikey=")
-        || lowered.contains("api_key=")
-        || lowered.contains("key=")
-        || lowered.contains("secret")
-        || lowered.contains("password")
-        || lowered.contains("bearer ")
-        || lowered.contains("x-trove-management")
-        || lowered.contains("authorization:")
-        || lowered.contains("-----begin ")
-        || lowered.contains("proxies:");
-    if contains_sensitive {
-        "management host request failed (details redacted)".into()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn sanitize_ui_error(error: &mut UiError) {
-    error.message = sanitize_management_diagnostic(&error.message);
-}
-
+/// Sanitize host-supplied error diagnostics via strict allowlisted static diagnostics so
+/// raw URLs, credentials, headers, serde dumps, or import payloads NEVER enter snapshots (P0-4).
 fn sanitize_subscription_reply(reply: &mut SubscriptionOpsReply) {
-    match reply {
-        SubscriptionOpsReply::Failed { error, .. }
-        | SubscriptionOpsReply::RunNowFailed { error, .. }
-        | SubscriptionOpsReply::PaidSyncApplyFailed { error, .. } => sanitize_ui_error(error),
-        SubscriptionOpsReply::RunNowReceipt {
-            state:
-                trove_ui::RunNowState::Deferred { reason, .. }
-                | trove_ui::RunNowState::Rejected { reason, .. },
-            ..
-        } => {
-            *reason = sanitize_management_diagnostic(reason);
-        }
-        _ => {}
-    }
+    ui_sanitize_subscription_reply(reply);
 }
 
 fn sanitize_route_reply(reply: &mut RouteOpsReply) {
-    match reply {
-        RouteOpsReply::Failed { error, .. } => sanitize_ui_error(error),
-        RouteOpsReply::RoutesLoaded { catalog, .. } => {
-            if let Some(failure) = catalog.failure.as_mut() {
-                *failure = sanitize_management_diagnostic(failure);
-            }
-            for sub in &mut catalog.subscriptions {
-                sub.masked_label = trove_ui::mask_route_subscription_label(&sub.subscription_id);
-                if let Some(err) = sub.last_error.as_mut() {
-                    *err = sanitize_management_diagnostic(err);
-                }
-            }
-        }
-        _ => {}
-    }
+    ui_sanitize_route_reply(reply);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -7960,11 +8277,8 @@ impl<M: Clone, E: Clone> R3PrivateMeta<M, E> {
         self.settled_notify.notify_waiters();
     }
 
-    async fn wait_settled_or_handle_dropped<F: rust_state::RuntimeFeature + 'static>(
-        &self,
-        session: &UiSession<F>,
-        handle_dropped: &AtomicBool,
-    ) where
+    async fn wait_settled<F: rust_state::RuntimeFeature + 'static>(&self, session: &UiSession<F>)
+    where
         F::Fact: Serialize,
         F::Work: Clone + Serialize + SyncOutsideWasm,
         F::Reply: Clone + PartialEq + SyncOutsideWasm,
@@ -7975,7 +8289,7 @@ impl<M: Clone, E: Clone> R3PrivateMeta<M, E> {
             notified.as_mut().enable();
             let in_flight = self.in_flight_settlements.load(Ordering::Acquire);
             let remaining = session.unacknowledged_cancellations_raw();
-            if in_flight == 0 && (remaining.is_empty() || handle_dropped.load(Ordering::Acquire)) {
+            if in_flight == 0 && remaining.is_empty() {
                 return;
             }
             notified.await;
@@ -7985,7 +8299,8 @@ impl<M: Clone, E: Clone> R3PrivateMeta<M, E> {
 
 /// Independently owned R3 drain handle retained in `ChildRegistry` until terminal settlement
 /// so dropping a `TroveUiSubscriptions` or `TroveUiRoutes` handle with claimed work
-/// CANNOT bypass application close drain or abandon unsettled host tasks.
+/// CANNOT bypass application close drain, abandon unsettled host tasks, or force-cancel
+/// claimed work (P0-1).
 struct R3PrivateHostDrain<F, M, E>
 where
     F: rust_state::RuntimeFeature + 'static,
@@ -8039,99 +8354,100 @@ where
         let _ = self.session.republish_snapshot().await;
     }
 
+    fn acknowledge_retained_task(&self, expected_domain: &str, domain: &str, task_id: u64) -> bool {
+        if domain != expected_domain {
+            return false;
+        }
+        let task = TaskRef {
+            session: self.session.owner_id(),
+            generation: 1,
+            id: task_id,
+        };
+        if self.session.acknowledge_cancelled_raw(task) {
+            self.r3_meta.clear_task(task_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unsettled_tasks(&self) -> Vec<(String, u64)> {
+        self.session
+            .unacknowledged_cancellations_raw()
+            .into_iter()
+            .map(|t| (self.label.to_owned(), t.id))
+            .collect()
+    }
+
     async fn close_with(&self, is_view_closed: fn(&F::View) -> bool) -> UiCloseReport {
         self.closed_flag.store(true, Ordering::Release);
-        let label = self.label;
+        self.emit_close_cancellations(is_view_closed).await;
+
+        // P0-1: NEVER call `force_cancel_raw()`! Wait up to `MANAGEMENT_OPS_CLOSE_TIMEOUT`
+        // for every claimed host task to settle via `complete_work_json`,
+        // `acknowledge_task_cancelled`, or `TroveUiApp::acknowledge_retained_management_cancellation`.
+        // If claimed tasks remain unsettled after timeout, leave `terminal == false` so
+        // `ChildRegistry` keeps the acknowledgement endpoint alive and return a non-clean report!
+        if !self.session.unacknowledged_cancellations_raw().is_empty()
+            || self.r3_meta.in_flight_settlements.load(Ordering::Acquire) > 0
+        {
+            let _ = weft_core::timeout(
+                MANAGEMENT_OPS_CLOSE_TIMEOUT,
+                self.r3_meta.wait_settled(&self.session),
+            )
+            .await;
+            let remaining: Vec<TaskId> = self
+                .session
+                .unacknowledged_cancellations_raw()
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            if !remaining.is_empty()
+                || self.r3_meta.in_flight_settlements.load(Ordering::Acquire) > 0
+            {
+                let label = self.label;
+                let reason = if self.handle_dropped.load(Ordering::Acquire) {
+                    format!(
+                        "{label} handle dropped with {} unsettled claimed host task(s): {:?}",
+                        remaining.len(),
+                        remaining
+                    )
+                } else {
+                    format!(
+                        "{label} close timed out with {} unsettled claimed host task(s): {:?}",
+                        remaining.len(),
+                        remaining
+                    )
+                };
+                return UiCloseReport {
+                    clean: false,
+                    errors: vec![reason],
+                };
+            }
+        }
+
         let session = self.session.clone();
-        let r3_meta = self.r3_meta.clone();
         let closed_flag = self.closed_flag.clone();
-        let handle_dropped = self.handle_dropped.clone();
-        let close_intent = self.close_intent;
         let report = self
             .session
             .close_once(async move {
                 closed_flag.store(true, Ordering::Release);
                 let mut errors = Vec::new();
-                let pending_before = session.pending_meta_raw().entries;
                 let close_handle = session.begin_close_raw();
-                let facts = session.fact_sender();
-                for meta in &pending_before {
-                    if r3_meta.mark_cancel_notified(meta.task.id) {
-                        facts.push(UiFactEvent {
-                            cursor: 0,
-                            kind: "work.cancel_task".into(),
-                            json: serde_json::json!({
-                                "task_id": meta.task.id,
-                                "reason": "session_closing",
-                            })
-                            .to_string(),
-                        });
-                    }
-                }
-                let already_closed = session.current_view().is_ok_and(|v| is_view_closed(&v));
-                if !already_closed {
-                    let _ = session.cleanup(close_intent()).await;
-                }
-                let _ = session.republish_snapshot().await;
-
-                // Retain the session and acknowledgement channel until ALL claimed tasks
-                // settle via complete_work_json or acknowledge_task_cancelled (backed by
-                // R3 Engine::DrainGate). Only if the last public handle was dropped while
-                // claimed tasks remained do we surface an explicit non-clean error and
-                // force-cancel the R3 DrainGate.
-                let mut forced_due_to_drop = false;
-                loop {
-                    if session.unacknowledged_cancellations_raw().is_empty()
-                        && r3_meta.in_flight_settlements.load(Ordering::Acquire) == 0
-                    {
-                        break;
-                    }
-                    let _ = weft_core::timeout(
-                        MANAGEMENT_OPS_CLOSE_TIMEOUT,
-                        r3_meta.wait_settled_or_handle_dropped(&session, &handle_dropped),
-                    )
-                    .await;
-                    if session.unacknowledged_cancellations_raw().is_empty()
-                        && r3_meta.in_flight_settlements.load(Ordering::Acquire) == 0
-                    {
-                        break;
-                    }
-                    if handle_dropped.load(Ordering::Acquire)
-                        && r3_meta.in_flight_settlements.load(Ordering::Acquire) == 0
-                    {
-                        let remaining: Vec<TaskId> = session
-                            .unacknowledged_cancellations_raw()
-                            .into_iter()
-                            .map(|t| t.id)
-                            .collect();
-                        if !remaining.is_empty() {
-                            errors.push(format!(
-                                "{label} handle dropped with {} unsettled claimed host task(s): {:?}",
-                                remaining.len(),
-                                remaining
-                            ));
-                            forced_due_to_drop = true;
-                            session.force_cancel_raw();
-                        }
-                        break;
-                    }
-                }
                 let report = close_handle.wait().await;
-                if !forced_due_to_drop {
-                    if let Some(fault) = report.first_failure {
-                        errors.push(format!("executor input failed: {:?}", fault.failure));
-                    }
-                    if let Err(e) = report.outcome {
-                        errors.push(e.to_string());
-                    }
-                    for (n, kind) in [
-                        (report.outstanding, "outstanding work"),
-                        (report.draining, "draining work"),
-                        (report.unacknowledged, "unacknowledged receipts"),
-                    ] {
-                        if n != 0 {
-                            errors.push(format!("{n} {kind}"));
-                        }
+                if let Some(fault) = report.first_failure {
+                    errors.push(format!("executor input failed: {:?}", fault.failure));
+                }
+                if let Err(e) = report.outcome {
+                    errors.push(e.to_string());
+                }
+                for (n, kind) in [
+                    (report.outstanding, "outstanding work"),
+                    (report.draining, "draining work"),
+                    (report.unacknowledged, "unacknowledged receipts"),
+                ] {
+                    if n != 0 {
+                        errors.push(format!("{n} {kind}"));
                     }
                 }
                 UiCloseReport {
@@ -8181,6 +8497,14 @@ impl RetainedDrain
     fn is_terminal(&self) -> bool {
         self.terminal.load(Ordering::Acquire)
     }
+
+    fn acknowledge_cancelled_task(&self, domain: &str, task_id: u64) -> Result<bool, UiFfiError> {
+        Ok(self.acknowledge_retained_task("subscriptions", domain, task_id))
+    }
+
+    fn unsettled_claimed_summary(&self) -> Vec<(String, u64)> {
+        self.unsettled_tasks()
+    }
 }
 
 impl ClosableSession for R3PrivateHostDrain<RouteOps, RouteCancelMeta, RouteOpsExpected> {
@@ -8192,6 +8516,14 @@ impl ClosableSession for R3PrivateHostDrain<RouteOps, RouteCancelMeta, RouteOpsE
 impl RetainedDrain for R3PrivateHostDrain<RouteOps, RouteCancelMeta, RouteOpsExpected> {
     fn is_terminal(&self) -> bool {
         self.terminal.load(Ordering::Acquire)
+    }
+
+    fn acknowledge_cancelled_task(&self, domain: &str, task_id: u64) -> Result<bool, UiFfiError> {
+        Ok(self.acknowledge_retained_task("routes", domain, task_id))
+    }
+
+    fn unsettled_claimed_summary(&self) -> Vec<(String, u64)> {
+        self.unsettled_tasks()
     }
 }
 
@@ -8826,16 +9158,28 @@ impl TroveUiSubscriptions {
         if self.is_closed() {
             return;
         }
-        let live_auth = self.coordinator.authorize_target(&self.bound_node_id);
-        let retargeted_away = self
-            .coordinator
-            .target_retargeted_away_from(&self.bound_node_id);
-        let (next, newly_retarget_revoked) = {
+        // P0-5: Serialize live authorization check and ClaimAuthority mutation under `bound_authority`
+        // so concurrent revocation and `take_pending_work_json` can NEVER race!
+        let (prev, next, newly_retarget_revoked) = {
             let mut bound = self
                 .bound_authority
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if self.revoked_by_retarget.load(Ordering::Acquire) {
+            let (live_auth, retargeted_away) = {
+                let state = self
+                    .coordinator
+                    .target_state
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                let live_auth =
+                    state.authorize_target(&self.coordinator.node_id, &self.bound_node_id);
+                let targets = state.configured_management_targets(&self.coordinator.node_id);
+                let retargeted_away =
+                    !targets.is_empty() && !targets.iter().any(|t| t.node_id == self.bound_node_id);
+                (live_auth, retargeted_away)
+            };
+            let (next, newly_retarget_revoked) = if self.revoked_by_retarget.load(Ordering::Acquire)
+            {
                 (false, false)
             } else {
                 let scope_changed = match (*bound, live_auth) {
@@ -8856,10 +9200,11 @@ impl TroveUiSubscriptions {
                     }
                     (allowed, false)
                 }
-            }
+            };
+            self.r3_meta.authority.set_privileged(next);
+            let prev = self.can_manage.swap(next, Ordering::AcqRel);
+            (prev, next, newly_retarget_revoked)
         };
-        self.r3_meta.authority.set_privileged(next);
-        let prev = self.can_manage.swap(next, Ordering::AcqRel);
         let mut revoked_any = false;
         if !next {
             let reason =
@@ -9049,17 +9394,43 @@ impl TroveUiSubscriptions {
         if self.is_closed() {
             return Ok("[]".into());
         }
-        let allow_writes = self.can_manage_now();
-        self.r3_meta.authority.set_privileged(allow_writes);
-        let token = if allow_writes {
-            self.r3_meta.authority.privileged_token()
-        } else {
-            self.r3_meta.authority.token()
-        };
-        let claimed = match self.session.claim_ready(&token) {
-            Ok(list) => list,
-            Err(ClaimError::Closed | ClaimError::Unauthorized) => return Ok("[]".into()),
-            Err(_) => return Ok("[]".into()),
+        // P0-5: Atomically validate bound target, epoch, and live coordinator state AND claim
+        // under `bound_authority`. NEVER restore privileged status from a stale observation!
+        let claimed = {
+            let bound = self
+                .bound_authority
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let allow_writes = !self.is_closed()
+                && !self.revoked_by_retarget.load(Ordering::Acquire)
+                && self.can_manage.load(Ordering::Acquire)
+                && match *bound {
+                    Some((bound_scope, bound_epoch)) => {
+                        let state = self
+                            .coordinator
+                            .target_state
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner());
+                        !state.read_only_ceiling
+                            && state
+                                .authorize_target(&self.coordinator.node_id, &self.bound_node_id)
+                                == Some((bound_scope, bound_epoch))
+                    }
+                    None => false,
+                };
+            if !allow_writes {
+                self.r3_meta.authority.set_privileged(false);
+            }
+            let token = if allow_writes {
+                self.r3_meta.authority.privileged_token()
+            } else {
+                self.r3_meta.authority.token()
+            };
+            match self.session.claim_ready(&token) {
+                Ok(list) => list,
+                Err(ClaimError::Closed | ClaimError::Unauthorized) => return Ok("[]".into()),
+                Err(_) => return Ok("[]".into()),
+            }
         };
         if claimed.is_empty() {
             return Ok("[]".into());
@@ -9635,16 +10006,28 @@ impl TroveUiRoutes {
         if self.is_closed() {
             return;
         }
-        let live_auth = self.coordinator.authorize_target(&self.bound_node_id);
-        let retargeted_away = self
-            .coordinator
-            .target_retargeted_away_from(&self.bound_node_id);
-        let (next, newly_retarget_revoked) = {
+        // P0-5: Serialize live authorization check and ClaimAuthority mutation under `bound_authority`
+        // so concurrent revocation and `take_pending_work_json` can NEVER race!
+        let (prev, next, newly_retarget_revoked) = {
             let mut bound = self
                 .bound_authority
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if self.revoked_by_retarget.load(Ordering::Acquire) {
+            let (live_auth, retargeted_away) = {
+                let state = self
+                    .coordinator
+                    .target_state
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                let live_auth =
+                    state.authorize_target(&self.coordinator.node_id, &self.bound_node_id);
+                let targets = state.configured_management_targets(&self.coordinator.node_id);
+                let retargeted_away =
+                    !targets.is_empty() && !targets.iter().any(|t| t.node_id == self.bound_node_id);
+                (live_auth, retargeted_away)
+            };
+            let (next, newly_retarget_revoked) = if self.revoked_by_retarget.load(Ordering::Acquire)
+            {
                 (false, false)
             } else {
                 let scope_changed = match (*bound, live_auth) {
@@ -9665,10 +10048,11 @@ impl TroveUiRoutes {
                     }
                     (allowed, false)
                 }
-            }
+            };
+            self.r3_meta.authority.set_privileged(next);
+            let prev = self.can_manage.swap(next, Ordering::AcqRel);
+            (prev, next, newly_retarget_revoked)
         };
-        self.r3_meta.authority.set_privileged(next);
-        let prev = self.can_manage.swap(next, Ordering::AcqRel);
         let mut revoked_any = false;
         if !next {
             let reason =
@@ -9833,17 +10217,43 @@ impl TroveUiRoutes {
         if self.is_closed() {
             return Ok("[]".into());
         }
-        let allow_writes = self.can_manage_now();
-        self.r3_meta.authority.set_privileged(allow_writes);
-        let token = if allow_writes {
-            self.r3_meta.authority.privileged_token()
-        } else {
-            self.r3_meta.authority.token()
-        };
-        let claimed = match self.session.claim_ready(&token) {
-            Ok(list) => list,
-            Err(ClaimError::Closed | ClaimError::Unauthorized) => return Ok("[]".into()),
-            Err(_) => return Ok("[]".into()),
+        // P0-5: Atomically validate bound target, epoch, and live coordinator state AND claim
+        // under `bound_authority`. NEVER restore privileged status from a stale observation!
+        let claimed = {
+            let bound = self
+                .bound_authority
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let allow_writes = !self.is_closed()
+                && !self.revoked_by_retarget.load(Ordering::Acquire)
+                && self.can_manage.load(Ordering::Acquire)
+                && match *bound {
+                    Some((bound_scope, bound_epoch)) => {
+                        let state = self
+                            .coordinator
+                            .target_state
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner());
+                        !state.read_only_ceiling
+                            && state
+                                .authorize_target(&self.coordinator.node_id, &self.bound_node_id)
+                                == Some((bound_scope, bound_epoch))
+                    }
+                    None => false,
+                };
+            if !allow_writes {
+                self.r3_meta.authority.set_privileged(false);
+            }
+            let token = if allow_writes {
+                self.r3_meta.authority.privileged_token()
+            } else {
+                self.r3_meta.authority.token()
+            };
+            match self.session.claim_ready(&token) {
+                Ok(list) => list,
+                Err(ClaimError::Closed | ClaimError::Unauthorized) => return Ok("[]".into()),
+                Err(_) => return Ok("[]".into()),
+            }
         };
         if claimed.is_empty() {
             return Ok("[]".into());
@@ -12760,6 +13170,7 @@ mod unit_tests {
 
         // 1. First double-click spawns a split tab & emits WorkspaceWork::OpenMediaInPane.
         //    Workspace engine MUST stay alive (DirectiveCompleted, NOT Persisted!).
+        let mut ws_stream = coord.workspace_states_json();
         let spawned_media_pane = coord
             .open_media_from_view_json(
                 tab_id.clone(),
@@ -12770,18 +13181,22 @@ mod unit_tests {
             .expect("first open_media_from_view_json must succeed")
             .expect("must return spawned media pane id");
 
-        // Yield briefly so workspace engine processes the worker's DirectiveCompleted reply.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let ws_after_first: WorkspaceSnapshot = serde_json::from_str(
-            &coord
-                .workspace_snapshot_json()
-                .expect("workspace engine MUST stay alive after OpenMediaInPane"),
-        )
-        .unwrap();
+        // Wait deterministically (NO sleep!) for workspace stream to publish the split tab.
+        let ws_after_first = loop {
+            let json = ws_stream
+                .next()
+                .await
+                .expect("workspace stream open")
+                .expect("workspace snapshot json");
+            let snap: WorkspaceSnapshot = serde_json::from_str(&json).unwrap();
+            if snap.active_tab_id != tab_id {
+                break snap;
+            }
+        };
         assert!(!ws_after_first.closed);
         let split_tab_id = ws_after_first.active_tab_id.clone();
 
-        // Reconcile spawns the live MediaStageSession for `spawned_media_pane`.
+        // Reconcile spawns the live MediaStageSession for `spawned_media_pane` AND delivers `target1` (P1-12)!
         let rec_json = coord
             .reconcile_panes_json()
             .await
@@ -12795,6 +13210,18 @@ mod unit_tests {
                 .any(|v| v.as_str() == Some(spawned_media_pane.as_str())),
             "reconcile must spawn MediaStageSession for {spawned_media_pane}: {rec_val}"
         );
+        let stage_after_first: serde_json::Value = serde_json::from_str(
+            &coord
+                .media_stage_snapshot_json(spawned_media_pane.clone())
+                .expect("media_stage_snapshot_json after first open"),
+        )
+        .unwrap();
+        assert_eq!(
+            stage_after_first["current_target"]["file_id"].as_str(),
+            Some("file-clip-1"),
+            "P1-12: first media open MUST deliver target1 immediately after reconcile spawn!"
+        );
+        assert!(stage_after_first.get("pending_work").is_some());
 
         // 2. Second double-click from the split tab's view pane reuses the media pane
         //    AND routes the new target directly into `MediaStageSession`!
@@ -12806,6 +13233,18 @@ mod unit_tests {
                     split_view_pane_id = pane.pane_id.clone();
                 }
             });
+        // Verify R1 zero-clone view_row_updates stream works directly on coordinator view panes.
+        let mut view_rows = coord
+            .view_row_updates(split_view_pane_id.clone())
+            .expect("view_row_updates");
+        let initial_row_frame = view_rows
+            .next()
+            .await
+            .expect("initial row frame")
+            .expect("row frame ok");
+        assert_eq!(initial_row_frame.session_id, split_view_pane_id);
+        drop(view_rows);
+
         let target2 = MediaOpenTarget {
             session_id: "sess-coord-1".into(),
             query_generation: 1,
@@ -12820,6 +13259,9 @@ mod unit_tests {
             alias_occurrence: None,
             media_kind: MediaItemKind::Video,
         };
+        let mut stage_stream = coord
+            .media_stage_states_json(spawned_media_pane.clone())
+            .expect("media_stage_states_json");
         let reused_pane = coord
             .open_media_from_view_json(
                 split_tab_id,
@@ -12831,7 +13273,22 @@ mod unit_tests {
             .expect("must return reused media pane id");
         assert_eq!(reused_pane, spawned_media_pane);
 
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Wait deterministically on the media stage stream for `target2` (NO sleep!).
+        let stage_val = loop {
+            let json = stage_stream
+                .next()
+                .await
+                .expect("media stage stream open")
+                .expect("media stage snapshot json");
+            let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+            if val["current_target"]["file_id"].as_str() == Some("file-clip-2") {
+                break val;
+            }
+        };
+        assert_eq!(
+            stage_val["current_target"]["file_id"].as_str(),
+            Some("file-clip-2")
+        );
         // Workspace engine STILL alive!
         let ws_after_second: WorkspaceSnapshot = serde_json::from_str(
             &coord
@@ -12840,25 +13297,450 @@ mod unit_tests {
         )
         .unwrap();
         assert!(!ws_after_second.closed);
+        drop(ws_stream);
 
-        // MediaStageSession received `target2`!
-        let stage_snap: MediaStageSnapshot = serde_json::from_str(
+        // P1-12: Coordinator media panes do NOT fabricate backend close acks! Drive real
+        // host acknowledgements over `media_stage_states_json` + `complete_media_stage_work_json`!
+        let coord_for_ack = coord.clone();
+        let pane_for_ack = spawned_media_pane.clone();
+        let ack_task = tokio::spawn(async move {
+            let mut handled = BTreeSet::new();
+            while let Some(Ok(json)) = stage_stream.next().await {
+                let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+                if let Some(arr) = val["pending_work"].as_array() {
+                    for item in arr {
+                        let task_id = item["task_id"].as_u64().unwrap();
+                        if !handled.insert(task_id) {
+                            continue;
+                        }
+                        let task = UiTaskRef {
+                            session_id: item["session_id"].as_str().unwrap().into(),
+                            generation: item["generation"].as_u64().unwrap(),
+                            task_id,
+                        };
+                        let reply = match item["work"]["kind"].as_str() {
+                            Some("stop_audio") => {
+                                Some(MediaStageReply::AudioStopped { error: None })
+                            }
+                            Some("release_surfaces") => {
+                                Some(MediaStageReply::SurfacesReleased { error: None })
+                            }
+                            Some("await_backend_close") => Some(MediaStageReply::BackendClosed {
+                                acknowledged: true,
+                                error: None,
+                            }),
+                            _ => None,
+                        };
+                        if let Some(r) = reply {
+                            let _ = coord_for_ack
+                                .complete_media_stage_work_json(
+                                    pane_for_ack.clone(),
+                                    task,
+                                    serde_json::to_string(&r).unwrap(),
+                                )
+                                .await;
+                        }
+                    }
+                }
+                if val["close_phase"] == "closed"
+                    || val["close_phase"].get("phase").and_then(|v| v.as_str()) == Some("closed")
+                {
+                    break;
+                }
+            }
+        });
+
+        let coord_close = coord.close().await;
+        ack_task.await.unwrap();
+        assert!(coord_close.clean, "coord close: {coord_close:?}");
+        assert!(app.close().await.clean);
+        assert_eq!(lib.close().await.first_error, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave3_review_p0_p1_ffi_security_persistence_drain_and_coordinator_contracts() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::AtomicBool as StdAtomicBool;
+
+        // 1. Failing / controllable foreign UiStoragePort for P0-8 & P0-9 tests.
+        struct ControllablePort {
+            slots: StdMutex<BTreeMap<(String, String), String>>,
+            fail_load: StdAtomicBool,
+            fail_cas: StdAtomicBool,
+        }
+        impl UiStoragePort for ControllablePort {
+            fn load(&self, namespace: String, key: String) -> Result<Option<String>, UiFfiError> {
+                if self.fail_load.load(Ordering::Acquire) {
+                    return Err(UiFfiError::Internal {
+                        message: "simulated storage load failure".into(),
+                    });
+                }
+                Ok(self.slots.lock().unwrap().get(&(namespace, key)).cloned())
+            }
+            fn save(
+                &self,
+                namespace: String,
+                key: String,
+                payload: Option<String>,
+            ) -> Result<(), UiFfiError> {
+                if self.fail_cas.load(Ordering::Acquire) {
+                    return Err(UiFfiError::Internal {
+                        message: "simulated storage save failure".into(),
+                    });
+                }
+                let mut guard = self.slots.lock().unwrap();
+                match payload.filter(|s| !s.is_empty()) {
+                    Some(v) => {
+                        guard.insert((namespace, key), v);
+                    }
+                    None => {
+                        guard.remove(&(namespace, key));
+                    }
+                }
+                Ok(())
+            }
+            fn compare_and_swap(
+                &self,
+                namespace: String,
+                key: String,
+                expected: Option<String>,
+                next: Option<String>,
+            ) -> Result<bool, UiFfiError> {
+                if self.fail_cas.load(Ordering::Acquire) {
+                    return Err(UiFfiError::Internal {
+                        message: "simulated storage CAS failure".into(),
+                    });
+                }
+                let mut guard = self.slots.lock().unwrap();
+                let cur = guard.get(&(namespace.clone(), key.clone())).cloned();
+                let exp = expected.filter(|s| !s.is_empty());
+                if cur != exp {
+                    return Ok(false);
+                }
+                match next.filter(|s| !s.is_empty()) {
+                    Some(v) => {
+                        guard.insert((namespace, key), v);
+                    }
+                    None => {
+                        guard.remove(&(namespace, key));
+                    }
+                }
+                Ok(true)
+            }
+        }
+
+        // 2. Secret-leaking foreign transport callback for P0-4 sanitization tests.
+        struct LeakyTransport;
+        impl UiManagementTransportCallback for LeakyTransport {
+            fn transport_kind(&self) -> String {
+                "web_worker_bridge".into()
+            }
+            fn execute_json(
+                &self,
+                _request_json: String,
+                _cancellation: Arc<crate::MediaReadCancellation>,
+            ) -> BoxFuture<'_, Result<String, UiFfiError>> {
+                Box::pin(async move {
+                    Err(UiFfiError::PermissionDenied {
+                        message:
+                            "Bearer TOP_SECRET_TOKEN_999 failed at https://secret.example/auth=xyz"
+                                .into(),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("lib-review-p0");
+        let lib =
+            TroveLibrary::initialize_local(root.to_string_lossy().into_owned(), "ws-review".into())
+                .await
+                .expect("init local lib");
+        let app = TroveUiApp::from_library(lib.clone(), "node-review".into(), None)
+            .expect("from_library");
+        app.set_management_authorization(true, false, Some("node-review".into()))
+            .await
+            .expect("auth node-review");
+
+        // P0-9: Failing storage port load MUST fail closed in `open_coordinator`!
+        let port = Arc::new(ControllablePort {
+            slots: StdMutex::new(BTreeMap::new()),
+            fail_load: StdAtomicBool::new(true),
+            fail_cas: StdAtomicBool::new(false),
+        });
+        app.attach_storage_port(port.clone())
+            .expect("attach_storage_port");
+        assert!(
+            app.open_coordinator(None, None).is_err(),
+            "P0-9: open_coordinator MUST fail closed when command journal load fails!"
+        );
+
+        // P0-8 & P0-9: Record an ordinary entry in the attached journal -> hydrates into coordinator!
+        port.fail_load.store(false, Ordering::Release);
+        let journal = app
+            .open_command_journal(None)
+            .expect("open_command_journal");
+        let seeded = OrdinaryJournalEntry {
+            command_id: "cmd-hydrate-1".into(),
+            workspace_id: "ws-review".into(),
+            category: ActionCategory::WorkWrite,
+            action_key: "work.rate".into(),
+            target_entity_id: "work-h1".into(),
+            frozen: FrozenActionTarget {
+                target_entity_id: "work-h1".into(),
+                binding_id: None,
+                expected_version: None,
+                params: serde_json::json!({ "rating100": 80 }),
+                previous_rating100: None,
+                active_filter_may_exclude: false,
+            },
+            idempotent_reconcilable: true,
+            created_at_ms: 100,
+            status: JournalCommandStatus::Pending,
+            replay_intent: None,
+        };
+        journal
+            .record_ordinary_pending_json(serde_json::to_string(&seeded).unwrap())
+            .expect("record ordinary pending");
+
+        let ws_store_path = dir.path().join("coord-ws.json");
+        let coord = app
+            .open_coordinator(None, Some(ws_store_path.to_string_lossy().into_owned()))
+            .expect("open_coordinator with attached journal");
+        let ac_snap: serde_json::Value =
+            serde_json::from_str(&coord.action_center_snapshot_json().unwrap()).unwrap();
+        assert!(
+            ac_snap["commands"].get("cmd-hydrate-1").is_some(),
+            "P0-8/P0-9: ordinary command in attached journal MUST hydrate into coordinator ActionCenter: {ac_snap}"
+        );
+        let _ = coord.reconcile_panes_json().await.expect("reconcile");
+        let coord_snap: serde_json::Value =
+            serde_json::from_str(&coord.snapshot_json().unwrap()).unwrap();
+        let active_view_pane = coord_snap["active_view_pane_ids"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // P0-9: Failing CAS checkpoint BEFORE mutation MUST fail closed and block execution!
+        port.fail_cas.store(true, Ordering::Release);
+        let mut ac_stream = coord.action_center_states_json();
+        let _ = coord
+            .dispatch_action_json(
+                serde_json::to_string(&ActionIntent::RateWork {
+                    command_id: "cmd-checkpoint-fail".into(),
+                    work_id: "work-no-exec".into(),
+                    binding_id: None,
+                    expected_version: None,
+                    previous_rating100: None,
+                    input: trove_ui::WorkRatingInput::Stars { stars: 4 },
+                    active_filter_may_exclude: false,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("dispatch accepted into reducer");
+        let failed_snap = loop {
+            let json = ac_stream.next().await.unwrap().unwrap();
+            let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+            if val["commands"]["cmd-checkpoint-fail"]["status"]["status"].as_str() == Some("failed")
+            {
+                break val;
+            }
+        };
+        assert!(
+            failed_snap["commands"]["cmd-checkpoint-fail"]["status"]["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("simulated storage CAS failure"),
+            "P0-9: pre-dispatch checkpoint failure must fail closed with storage error: {failed_snap}"
+        );
+        port.fail_cas.store(false, Ordering::Release);
+        drop(ac_stream);
+
+        // P0-3: Read-only ceiling & write restrictions propagate to coordinator & block ALL write intents!
+        app.set_read_only_ceiling(true)
+            .await
+            .expect("set_read_only_ceiling(true)");
+        assert!(matches!(
+            coord
+                .dispatch_action_json(
+                    serde_json::to_string(&ActionIntent::RateWork {
+                        command_id: "cmd-ro-blocked".into(),
+                        work_id: "work-ro".into(),
+                        binding_id: None,
+                        expected_version: None,
+                        previous_rating100: None,
+                        input: trove_ui::WorkRatingInput::Stars { stars: 5 },
+                        active_filter_may_exclude: false,
+                    })
+                    .unwrap(),
+                )
+                .await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            coord
+                .dispatch_view_json(
+                    active_view_pane.clone(),
+                    serde_json::to_string(&ViewIntent::ReRandomizeRule {
+                        command_id: "cmd-rerand-ro".into(),
+                        rule_key: None,
+                        scope: None,
+                        order_index: Some(0),
+                        new_seed: None,
+                        expected_version: None,
+                    })
+                    .unwrap(),
+                )
+                .await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        let conn_after_widen: serde_json::Value = serde_json::from_str(
             &coord
-                .media_stage_snapshot_json(spawned_media_pane)
-                .expect("media_stage_snapshot_json"),
+                .dispatch_connection_json(
+                    serde_json::to_string(&ConnectionIntent::UpdateCapabilities {
+                        capabilities: Capabilities {
+                            local_library: true,
+                            local_management: true,
+                            remote_media: true,
+                            remote_management: true,
+                            search_ready: true,
+                        },
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(
-            stage_snap
-                .current_target
-                .as_ref()
-                .map(|t| t.file_id.as_str()),
-            Some("file-clip-2")
+            conn_after_widen["capabilities"]["local_management"], false,
+            "P0-3: coordinator connection UpdateCapabilities must clamp against app ceiling!"
+        );
+        assert_eq!(
+            conn_after_widen["capabilities"]["remote_management"], false,
+            "P0-3: coordinator connection UpdateCapabilities must clamp remote_management!"
         );
 
+        // P0-2: Portable management enforces authoritative ceilings & live revocation!
+        let pm_ro = app
+            .open_portable_management(Some("node-review".into()))
+            .expect("open_portable_management under read-only");
+        pm_ro
+            .update_capabilities_json(
+                serde_json::to_string(&Capabilities {
+                    local_library: true,
+                    local_management: true,
+                    remote_media: true,
+                    remote_management: true,
+                    search_ready: true,
+                })
+                .unwrap(),
+            )
+            .expect("update_capabilities_json");
+        let pm_ro_snap: serde_json::Value =
+            serde_json::from_str(&pm_ro.snapshot_json().unwrap()).unwrap();
+        assert_eq!(
+            pm_ro_snap["capabilities"]["local_management"], false,
+            "P0-2: update_capabilities_json MUST NOT bypass read-only ceiling!"
+        );
+        assert!(pm_ro.close().await.clean);
+
+        app.set_read_only_ceiling(false)
+            .await
+            .expect("lift read_only_ceiling");
+
+        // P0-4: Foreign transport callback secret error is sanitized to static diagnostic!
+        let pm_leaky = app
+            .open_portable_management_with_transport(
+                Some("node-review".into()),
+                Arc::new(LeakyTransport),
+            )
+            .expect("open_portable_management_with_transport");
+        let mut pm_stream = pm_leaky.states_json();
+        let _ = pm_leaky
+            .dispatch_subscriptions_json(
+                serde_json::to_string(&SubscriptionOpsIntent::LoadProviderGroups).unwrap(),
+            )
+            .await
+            .expect("dispatch LoadProviderGroups");
+        let sanitized_snap = loop {
+            let json = pm_stream.next().await.unwrap().unwrap();
+            let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+            if val["subscriptions"]["last_error"].is_object() {
+                break json;
+            }
+        };
+        assert!(
+            !sanitized_snap.contains("TOP_SECRET_TOKEN_999")
+                && !sanitized_snap.contains("secret.example"),
+            "P0-4: foreign transport callback error leaked into snapshot: {sanitized_snap}"
+        );
+        drop(pm_stream);
+        assert!(pm_leaky.close().await.clean);
+
+        // P0-1: Dropping TroveUiPortableManagement with claimed work retains drain & ack endpoint
+        // in ChildRegistry so host can acknowledge via TroveUiApp even AFTER dropping handle!
+        let pm_drop_ack = app
+            .open_portable_management(Some("node-review".into()))
+            .expect("open_portable_management drop-ack");
+        let _ = pm_drop_ack
+            .dispatch_routes_json(
+                serde_json::to_string(&RouteOpsIntent::EnableRouteNode {
+                    node_id: "edge-1".into(),
+                    enabled: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("EnableRouteNode");
+        let claimed: Vec<serde_json::Value> =
+            serde_json::from_str(&pm_drop_ack.claim_ready_json("routes".into()).unwrap()).unwrap();
+        assert_eq!(claimed.len(), 1);
+        let claimed_tid = claimed[0]["task_id"].as_u64().unwrap();
+        drop(pm_drop_ack);
+        let unsettled: Vec<serde_json::Value> =
+            serde_json::from_str(&app.unsettled_management_tasks_json().unwrap()).unwrap();
+        assert!(
+            unsettled.iter().any(|item| {
+                item["domain"].as_str() == Some("routes")
+                    && item["task_id"].as_u64() == Some(claimed_tid)
+            }),
+            "P0-1: ChildRegistry must retain unsettled claimed portable task after drop: {unsettled:?}"
+        );
+        assert!(
+            app.acknowledge_retained_management_cancellation("routes".into(), claimed_tid)
+                .unwrap(),
+            "P0-1: TroveUiApp retained endpoint must acknowledge dropped portable management task!"
+        );
+        let unsettled_after: Vec<serde_json::Value> =
+            serde_json::from_str(&app.unsettled_management_tasks_json().unwrap()).unwrap();
+        assert!(
+            !unsettled_after
+                .iter()
+                .any(|item| item["task_id"].as_u64() == Some(claimed_tid)),
+            "task must clear after retained acknowledgement: {unsettled_after:?}"
+        );
+
+        // P0-10: Workspace disk persist error during coordinator close MUST make close report non-clean!
+        std::fs::create_dir_all(&ws_store_path)
+            .expect("create directory at workspace_store_path to trigger disk persist error");
         let coord_close = coord.close().await;
-        assert!(coord_close.clean, "coord close: {coord_close:?}");
-        assert!(app.close().await.clean);
+        assert!(
+            !coord_close.clean
+                && coord_close
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("workspace write failed")),
+            "P0-10: coordinator workspace persist error MUST produce clean=false with real error: {coord_close:?}"
+        );
+        drop(coord);
+
+        // Clean app close now that the intentionally failing coordinator was dropped and
+        // the dropped portable management task was acknowledged via ChildRegistry!
+        let app_close = app.close().await;
+        assert!(app_close.clean, "app close must be clean: {app_close:?}");
         assert_eq!(lib.close().await.first_error, None);
     }
 }

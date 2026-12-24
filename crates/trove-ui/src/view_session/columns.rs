@@ -9,6 +9,9 @@ pub struct ColumnState {
     pub path: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_key: Option<DirectoryKey>,
+    /// Canonical Rust directory identity key matching `column_directory_identity_key` (P1-16).
+    #[serde(default)]
+    pub directory_identity_key: String,
     pub generation: u64,
     pub rows: Vec<ViewRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,11 +62,12 @@ impl ColumnState {
         generation: u64,
         loading: bool,
     ) -> Self {
-        Self {
+        let mut col = Self {
             column_index,
             title,
             path,
             directory_key,
+            directory_identity_key: String::new(),
             generation,
             rows: Vec::new(),
             selection: None,
@@ -82,7 +86,13 @@ impl ColumnState {
             pages: VecDeque::new(),
             page_checkpoints: VecDeque::new(),
             checkpoint_base_index: 0,
-        }
+        };
+        col.refresh_directory_identity_key();
+        col
+    }
+
+    pub(super) fn refresh_directory_identity_key(&mut self) {
+        self.directory_identity_key = column_directory_identity_key(self);
     }
 
     pub(super) fn clear_pending_tasks(&mut self) {
@@ -550,10 +560,14 @@ impl ColumnNavigator {
             .collect();
         let visible_column_indices = (collapsed_count..total).collect();
 
+        let mut columns = self.columns.clone();
+        for col in &mut columns {
+            col.refresh_directory_identity_key();
+        }
         ColumnNavigatorSnapshot {
             breadcrumb_collapsed_ancestors,
             visible_column_indices,
-            columns: self.columns.clone(),
+            columns,
             inspector_file: self.inspector_file.clone(),
         }
     }

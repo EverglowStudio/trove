@@ -42,7 +42,10 @@ const FIXTURE_EPOCH_MS: i64 = 1_735_000_000_000;
 
 pub fn now_ms() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let elapsed = START.get_or_init(std::time::Instant::now).elapsed().as_millis();
+    let elapsed = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis();
     FIXTURE_EPOCH_MS + i64::try_from(elapsed).unwrap_or(i64::MAX - FIXTURE_EPOCH_MS)
 }
 

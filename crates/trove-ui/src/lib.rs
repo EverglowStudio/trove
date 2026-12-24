@@ -195,7 +195,7 @@ pub use management_ops::{
     ManagementTransportRequest, ManagementTransportResponse, OBSERVATION_STALE_AFTER_MS,
     ObservationLifecycleStatus, ObservationWatermark, ObservedJobState, PaidSyncApplyReceiptState,
     PaidSyncItemStatus, PaidSyncPreviewItemState, PaidSyncPreviewState, PaidSyncReconcileItemState,
-    PaidSyncReconcileOutcome, PortableManagementCore, PortableManagementSnapshot,
+    PaidSyncReconcileOutcome, PortableClockFn, PortableManagementCore, PortableManagementSnapshot,
     ProviderAccountOption, ProviderGroupState, ResultsCoverage, RouteCatalogSnapshot,
     RouteChoiceValue, RouteNodeDisplay, RouteOps, RouteOpsFact, RouteOpsIntent, RouteOpsMetric,
     RouteOpsReply, RouteOpsSnapshot, RouteOpsWork, RoutePoolDisplay, RouteSubscriptionDisplay,
@@ -203,8 +203,10 @@ pub use management_ops::{
     SubscriptionOpsFact, SubscriptionOpsIntent, SubscriptionOpsMetric, SubscriptionOpsReply,
     SubscriptionOpsSnapshot, SubscriptionOpsWork, SubscriptionRowState, TotalKind,
     ViewThisBatchState, WaitingReason, classify_activity_work, classify_route_work,
-    classify_subscription_work, mask_route_subscription_label, resolve_effective_route,
-    validate_subscription_draft,
+    classify_subscription_work, default_portable_unix_ms, mask_route_subscription_label,
+    resolve_effective_route, sanitize_activity_reply, sanitize_management_error,
+    sanitize_management_error_id, sanitize_route_reply, sanitize_subscription_reply,
+    static_management_error_message, validate_subscription_draft,
 };
 pub use media_stage::{
     BoundaryNotice, EXPLICIT_SEEK_TOLERANCE_MS, MediaNavigationStep, MediaOpenTarget,

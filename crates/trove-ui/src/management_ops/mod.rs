@@ -7,8 +7,11 @@ pub mod subscriptions;
 
 pub use portable::{
     ManagementTransportExecutor, ManagementTransportKind, ManagementTransportRequest,
-    ManagementTransportResponse, PortableManagementCore, PortableManagementSnapshot,
-    classify_activity_work, classify_route_work, classify_subscription_work,
+    ManagementTransportResponse, PortableClockFn, PortableManagementCore,
+    PortableManagementSnapshot, classify_activity_work, classify_route_work,
+    classify_subscription_work, default_portable_unix_ms, sanitize_activity_reply,
+    sanitize_management_error, sanitize_management_error_id, sanitize_route_reply,
+    sanitize_subscription_reply, static_management_error_message,
 };
 
 pub use activity::{

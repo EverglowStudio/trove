@@ -4,12 +4,20 @@
 //! directly to Apple, Electron, and Web hosts.
 
 use super::{
-    AppCoordinator, ClosableSession, UiCloseReport, UiFfiError, UiTaskRef,
+    ActiveStageMedia, AppCoordinator, AppJournalCommandStore, ClosableSession,
+    MEDIA_READ_DRAIN_TIMEOUT, UiCloseReport, UiFfiError, UiRowFrame, UiTaskRef, adjacent,
+    enforce_action_intent_permissions, execute_action_work_with_journal_checkpoint,
+    map_library_error_to_stage_error, map_media_error_to_stage_error, media_host_generation,
     receipts::Directives,
+    rows, serialize_media_stage_snapshot,
     session::{PendingWorkSnapshotWire, format_pending_update_event},
     workspace_store::WorkspaceStore,
 };
-use futures::StreamExt;
+use crate::{
+    MediaCommand,
+    library::{TroveLibrary, TroveLibraryMedia},
+};
+use futures::{StreamExt, stream};
 use rust_runtime::{BoxFuture, BoxStream};
 use rust_state::{
     ActorError, BarrierReport, Engine, MonotonicClock, Store, WorkClassification, drive_debounce,
@@ -17,7 +25,7 @@ use rust_state::{
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 use trove_core::{
     library::{
@@ -30,15 +38,17 @@ use trove_core::{
     scoped_calls::scoped_source_id,
 };
 use trove_ui::{
-    ActionCenter, ActionIntent, CommandPersistenceStore, ConnectionIntent, ConnectionReply,
-    ConnectionSession, InspectorIntent, InspectorSession, MediaOpenTarget, MediaStageIntent,
+    ActionCategory, ActionCenter, ActionIntent, Capabilities, CommandPersistenceStore,
+    ConnectionIntent, ConnectionReply, ConnectionSession, InspectorIntent, InspectorSession,
+    MediaOpenTarget, MediaStageClosePhase, MediaStageError, MediaStageErrorKind, MediaStageIntent,
     MediaStageReply, MediaStageSession, MediaStageWork, PaneId, PaneKind, ResourceBudget,
     ThumbnailDerivationKind, ThumbnailIntent, ThumbnailPixelTier, ThumbnailReply,
-    ThumbnailWindowSession, ThumbnailWork, TroveUiCoordinator, ViewIntent, ViewReply, ViewSession,
-    ViewWork, WorkspaceIntent, WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceWork,
+    ThumbnailWindowSession, ThumbnailWork, TroveUiCoordinator, UiError, UiErrorCode, ViewIntent,
+    ViewReply, ViewSession, ViewWork, WorkspaceIntent, WorkspaceReply, WorkspaceSession,
+    WorkspaceSnapshot, WorkspaceWork, canonical_category_for_action_key,
     driver::{
-        CANONICAL_BUILTIN_SIMILAR_SEED, execute_action_work_with_store, execute_connection_work,
-        execute_inspector_work, execute_view_work, resolve_view_reference,
+        CANONICAL_BUILTIN_SIMILAR_SEED, execute_connection_work, execute_inspector_work,
+        execute_view_work, resolve_view_reference,
     },
 };
 
@@ -103,18 +113,39 @@ pub(super) fn barrier_report_to_ui_close(report: BarrierReport) -> UiCloseReport
     }
 }
 
+fn clamp_capabilities(requested: Capabilities, ceiling: Capabilities) -> Capabilities {
+    Capabilities {
+        local_library: requested.local_library && ceiling.local_library,
+        local_management: requested.local_management && ceiling.local_management,
+        remote_media: requested.remote_media && ceiling.remote_media,
+        remote_management: requested.remote_management && ceiling.remote_management,
+        search_ready: requested.search_ready && ceiling.search_ready,
+    }
+}
+
+struct CoordMediaPaneMeta {
+    session_id: Arc<str>,
+    owner_id: u64,
+    active_media: ActiveStageMedia,
+}
+
 /// UniFFI handle over Rust's unified [`TroveUiCoordinator`] (Sinks 1–5, 8, 9a).
 ///
 /// Hosts subscribe to coordinator snapshots, mount/unmount only the published active
-/// pane IDs, report per-pane visible thumbnail index ranges, and await one ordered
-/// `close()` barrier without maintaining parallel pane lifecycles or routing glue.
+/// pane IDs, report per-pane visible thumbnail index ranges, settle real host media-stage
+/// directives, and await one ordered `close()` barrier without maintaining parallel pane
+/// lifecycles or routing glue.
 #[derive(uniffi::Object)]
 pub struct TroveUiCoordinatorHandle {
     inner: Arc<TroveUiCoordinator>,
+    library: Arc<TroveLibrary>,
     core_library: Arc<Library>,
     app_coordinator: Arc<AppCoordinator>,
+    workspace_store: Arc<WorkspaceStore>,
+    workspace_persist_errors: Arc<Mutex<Vec<String>>>,
     thumb_session_id: Arc<str>,
     thumb_owner: u64,
+    media_meta: Arc<Mutex<BTreeMap<PaneId, CoordMediaPaneMeta>>>,
     close_once: Arc<OnceLock<rust_runtime::SharedTask<UiCloseReport>>>,
 }
 
@@ -123,9 +154,10 @@ impl TroveUiCoordinatorHandle {
     pub(super) fn start(
         node_id: String,
         workspace_id: String,
+        library: Arc<TroveLibrary>,
         core_library: Arc<Library>,
         app_coordinator: Arc<AppCoordinator>,
-        command_store: Arc<dyn CommandPersistenceStore>,
+        command_store: Arc<AppJournalCommandStore>,
         workspace_store: Arc<WorkspaceStore>,
         store_path: Option<String>,
         initial_workspace: WorkspaceSession,
@@ -193,7 +225,9 @@ impl TroveUiCoordinatorHandle {
         let ws_clock = MonotonicClock::default();
         let drv_clock = ws_clock.clone();
         let drv_store_path = store_path;
-        let drv_writer = workspace_store;
+        let drv_writer = workspace_store.clone();
+        let workspace_persist_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let drv_persist_errors = workspace_persist_errors.clone();
         let workspace = Arc::new(
             Engine::builder(initial_workspace)
                 .clock(ws_clock)
@@ -202,6 +236,7 @@ impl TroveUiCoordinatorHandle {
                     let clock = drv_clock.clone();
                     let path = drv_store_path.clone();
                     let writer = drv_writer.clone();
+                    let persist_errors = drv_persist_errors.clone();
                     let revision = matches!(work, WorkspaceWork::PersistWorkspace { .. })
                         .then(|| writer.issue());
                     async move {
@@ -216,8 +251,16 @@ impl TroveUiCoordinatorHandle {
                                 }
                             }
                             WorkspaceWork::PersistWorkspace { snapshot } => {
-                                if let (Some(path), Some(revision)) = (path, revision) {
-                                    let _ = writer.persist(revision, &path, &snapshot).await;
+                                if let (Some(path), Some(revision)) = (path, revision)
+                                    && let Some(message) =
+                                        writer.persist(revision, &path, &snapshot).await
+                                {
+                                    // P0-10: NEVER report Persisted after a workspace disk failure!
+                                    persist_errors
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push(message.clone());
+                                    return Ok(WorkspaceReply::PersistFailed { error: message });
                                 }
                                 Ok(WorkspaceReply::Persisted)
                             }
@@ -248,38 +291,28 @@ impl TroveUiCoordinatorHandle {
                 })?,
         );
 
-        // 3. ActionCenter engine with live Library mutation + persistence store.
+        // 3. ActionCenter engine with FAIL-CLOSED journal restore, authoritative write ceilings,
+        //    and durable pre-dispatch checkpointing before every mutation (P0-3, P0-8, P0-9).
+        let persisted = command_store.load_unresolved()?;
+        let mut ac_store = Store::new(ActionCenter::from_persisted(persisted));
+        if app_coordinator.read_only_ceiling() {
+            let _ = ac_store.dispatch(rust_state::Input::Send(ActionIntent::SetReadOnlyCeiling {
+                read_only: true,
+            }));
+        }
         let act_lib = core_library.clone();
-        let act_store = command_store.clone();
+        let act_store = command_store;
         let act_app = app_coordinator.clone();
-        let initial_ac = match command_store.load_unresolved() {
-            Ok(persisted) => ActionCenter::from_persisted(persisted),
-            Err(_) => ActionCenter::new(),
-        };
-        let action_center = Arc::new(Engine::builder(initial_ac).events(events).start(
+        let action_center = Arc::new(Engine::from_store(ac_store)?.events(events).start(
             move |_id, work, _cancel| {
                 let lib = act_lib.clone();
                 let store = act_store.clone();
                 let coord = act_app.clone();
                 async move {
-                    if !matches!(work, trove_ui::ActionWork::PersistUnresolved { .. })
-                        && let Err(error) = coord.verify_library_pairing_ui().await
-                    {
-                        return Ok(match work {
-                            trove_ui::ActionWork::ExecuteCommand { command_id, .. }
-                            | trove_ui::ActionWork::ExecuteWorkRating { command_id, .. } => {
-                                trove_ui::ActionReply::Failed { command_id, error }
-                            }
-                            trove_ui::ActionWork::ReconcileCommand { command_id, .. } => {
-                                trove_ui::ActionReply::Reconciled {
-                                    command_id,
-                                    outcome: super::classify_reconcile_precheck_error(error),
-                                }
-                            }
-                            trove_ui::ActionWork::PersistUnresolved { .. } => unreachable!(),
-                        });
-                    }
-                    Ok(execute_action_work_with_store(&lib, store.as_ref(), work).await)
+                    Ok(
+                        execute_action_work_with_journal_checkpoint(&lib, &store, &coord, work)
+                            .await,
+                    )
                 }
             },
         )?);
@@ -316,12 +349,41 @@ impl TroveUiCoordinatorHandle {
 
         Ok(Arc::new(Self {
             inner,
+            library,
             core_library,
             app_coordinator,
+            workspace_store,
+            workspace_persist_errors,
             thumb_session_id,
             thumb_owner,
+            media_meta: Arc::new(Mutex::new(BTreeMap::new())),
             close_once: Arc::default(),
         }))
+    }
+
+    pub(super) async fn sync_live_permissions(&self) {
+        let read_only = self.app_coordinator.read_only_ceiling();
+        let can_write_views = self.app_coordinator.can_write_views() && !read_only;
+        let capabilities = self.app_coordinator.capabilities();
+
+        let _ = self
+            .inner
+            .action_center()
+            .dispatch(ActionIntent::SetReadOnlyCeiling { read_only })
+            .await;
+        let _ = self
+            .inner
+            .connection()
+            .dispatch(ConnectionIntent::UpdateCapabilities { capabilities })
+            .await;
+        for (_, view_engine) in self.inner.view_panes().entries() {
+            let _ = view_engine
+                .dispatch(ViewIntent::SetReadOnlyCeiling { read_only })
+                .await;
+            let _ = view_engine
+                .dispatch(ViewIntent::SetWriteAuthorization { can_write_views })
+                .await;
+        }
     }
 
     fn default_fallback_view_spec() -> ViewSpec {
@@ -355,10 +417,11 @@ impl TroveUiCoordinatorHandle {
         let drv_clock = clock.clone();
         let lib = self.core_library.clone();
         let app_coord = self.app_coordinator.clone();
+        let read_only = self.app_coordinator.read_only_ceiling();
         let initial = ViewSession::new(session_id.to_owned(), view_id, spec)
             .with_definition_version(definition_version)
-            .with_read_only_ceiling(self.app_coordinator.read_only_ceiling())
-            .with_write_views(self.app_coordinator.can_write_views());
+            .with_read_only_ceiling(read_only)
+            .with_write_views(self.app_coordinator.can_write_views() && !read_only);
         let engine = Engine::builder(initial)
             .clock(clock)
             .events(events)
@@ -380,6 +443,21 @@ impl TroveUiCoordinatorHandle {
                         } else {
                             Err(ActorError::Cancelled)
                         };
+                    }
+                    if let ViewWork::ReRandomizeView {
+                        generation,
+                        ref command_id,
+                        ..
+                    } = work
+                        && (coord.read_only_ceiling() || !coord.can_write_views())
+                    {
+                        return Ok(ViewReply::ReRandomizeFailed {
+                            generation,
+                            command_id: command_id.clone(),
+                            error: UiError::permission_denied(
+                                "re-randomize rejected: app read-only ceiling or view write restriction active",
+                            ),
+                        });
                     }
                     if let Err(error) = coord.verify_library_pairing_ui().await {
                         return Ok(match work {
@@ -448,56 +526,240 @@ impl TroveUiCoordinatorHandle {
         pane_id: &str,
     ) -> Result<Arc<Engine<MediaStageSession>>, trove_ui::UiError> {
         let events = NonZeroUsize::new(COORD_EVENT_CAPACITY).unwrap();
+        let session_uuid = uuid::Uuid::now_v7();
+        let session_id: Arc<str> = session_uuid.to_string().into();
+        let owner_id = session_uuid.as_u128() as u64;
+        let active_media: ActiveStageMedia = Arc::new(Mutex::new(None));
+        let pending_playback: Arc<Mutex<Option<(u64, bool)>>> = Arc::new(Mutex::new(None));
+
+        let drv_library = self.library.clone();
+        let drv_media = active_media.clone();
+        let drv_pending_playback = pending_playback.clone();
+
         let engine = Engine::builder(MediaStageSession::new(pane_id.to_owned()))
             .events(events)
-            .start(|_id, work, _cancel| async move {
-                Ok(match work {
-                    MediaStageWork::OpenMedia {
-                        media_generation, ..
-                    } => MediaStageReply::MediaOpened {
-                        media_generation,
-                        duration_ms: None,
-                    },
-                    MediaStageWork::SeekMedia {
-                        media_generation,
-                        target_ms,
-                        ..
-                    } => MediaStageReply::SeekCompleted {
-                        media_generation,
-                        position_ms: target_ms,
-                    },
-                    MediaStageWork::SetPlayback {
-                        media_generation, ..
-                    } => MediaStageReply::SeekCompleted {
-                        media_generation,
-                        position_ms: 0,
-                    },
-                    MediaStageWork::ApplyAudio { .. } => {
-                        MediaStageReply::AudioStopped { error: None }
-                    }
-                    MediaStageWork::RetireNativeMedia { generation, .. } => {
-                        MediaStageReply::NativeMediaRetired {
-                            generation,
-                            error: None,
+            .external(owner_id, media_host_generation, events)
+            .reserve_host(|_, _| 3)
+            .reserve_followups(
+                |_, reply| {
+                    usize::from(matches!(
+                        reply,
+                        MediaStageReply::AudioStopped { .. }
+                            | MediaStageReply::SurfacesReleased { .. }
+                    ))
+                },
+                |work| usize::from(matches!(work, MediaStageWork::DrainReads { .. })),
+            )
+            .start(move |_id, work, cancel| {
+                let library = drv_library.clone();
+                let active_media = drv_media.clone();
+                let pending_playback = drv_pending_playback.clone();
+                async move {
+                    match work {
+                        MediaStageWork::OpenMedia {
+                            media_generation,
+                            target,
+                            auto_play,
+                            ..
+                        } => {
+                            let previous = {
+                                let mut slot =
+                                    active_media.lock().unwrap_or_else(|err| err.into_inner());
+                                match slot.as_ref() {
+                                    Some((held_gen, _)) if *held_gen < media_generation => {
+                                        slot.take()
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some((_, prev_media)) = previous {
+                                let _ = prev_media.close().await;
+                            }
+                            if cancel.is_cancelled() {
+                                return Err(ActorError::Closed);
+                            }
+                            let open_target = adjacent::open_target(&target);
+                            match library.open_media_target(open_target).await {
+                                Ok(media) => {
+                                    if cancel.is_cancelled() {
+                                        let _ = media.close().await;
+                                        return Err(ActorError::Closed);
+                                    }
+                                    if auto_play {
+                                        let _ = media.media().command(MediaCommand::Play);
+                                    }
+                                    let (replaced, apply_playback) = {
+                                        let mut slot = active_media
+                                            .lock()
+                                            .unwrap_or_else(|err| err.into_inner());
+                                        let deferred = {
+                                            let mut pending = pending_playback
+                                                .lock()
+                                                .unwrap_or_else(|err| err.into_inner());
+                                            match *pending {
+                                                Some((gen_id, playing))
+                                                    if gen_id == media_generation =>
+                                                {
+                                                    *pending = None;
+                                                    Some(playing)
+                                                }
+                                                Some((gen_id, _)) if gen_id < media_generation => {
+                                                    *pending = None;
+                                                    None
+                                                }
+                                                _ => None,
+                                            }
+                                        };
+                                        match slot.as_ref() {
+                                            Some((held_gen, _)) if *held_gen > media_generation => {
+                                                (Some(media), None)
+                                            }
+                                            _ => {
+                                                let current = media.clone();
+                                                let old = slot
+                                                    .replace((media_generation, media))
+                                                    .map(|(_, old)| old);
+                                                (old, deferred.map(|p| (current, p)))
+                                            }
+                                        }
+                                    };
+                                    if let Some((current, playing)) = apply_playback {
+                                        let command = if playing {
+                                            MediaCommand::Play
+                                        } else {
+                                            MediaCommand::Pause
+                                        };
+                                        let _ = current.media().command(command);
+                                    }
+                                    if let Some(old) = replaced {
+                                        let _ = old.close().await;
+                                    }
+                                    Ok(MediaStageReply::MediaOpened {
+                                        media_generation,
+                                        duration_ms: None,
+                                    })
+                                }
+                                Err(err) => Ok(MediaStageReply::MediaOpenFailed {
+                                    media_generation,
+                                    error: map_library_error_to_stage_error(err),
+                                }),
+                            }
+                        }
+                        MediaStageWork::SeekMedia {
+                            media_generation,
+                            target_ms,
+                            ..
+                        } => {
+                            let held = {
+                                let slot =
+                                    active_media.lock().unwrap_or_else(|err| err.into_inner());
+                                slot.as_ref()
+                                    .filter(|(held_gen, _)| *held_gen == media_generation)
+                                    .map(|(_, m)| m.clone())
+                            };
+                            let Some(media) = held else {
+                                return Ok(MediaStageReply::SeekFailed {
+                                    media_generation,
+                                    error: MediaStageError {
+                                        kind: MediaStageErrorKind::Unavailable,
+                                        message: "no active media session for generation".into(),
+                                        error_id: None,
+                                        can_retry_in_place: true,
+                                    },
+                                });
+                            };
+                            let position_us = target_ms.saturating_mul(1_000);
+                            match media.media().command(MediaCommand::Seek { position_us }) {
+                                Ok(_) => Ok(MediaStageReply::SeekCompleted {
+                                    media_generation,
+                                    position_ms: target_ms,
+                                }),
+                                Err(err) => Ok(MediaStageReply::SeekFailed {
+                                    media_generation,
+                                    error: map_media_error_to_stage_error(err),
+                                }),
+                            }
+                        }
+                        MediaStageWork::DrainReads { .. } => {
+                            let held = {
+                                active_media
+                                    .lock()
+                                    .unwrap_or_else(|err| err.into_inner())
+                                    .as_ref()
+                                    .map(|(_, m)| m.clone())
+                            };
+                            let error = match held {
+                                Some(media) => {
+                                    media.begin_close();
+                                    let session = media.media();
+                                    if session.snapshot().budget.in_flight == 0 {
+                                        None
+                                    } else {
+                                        let mut states = session.states();
+                                        let drain = async {
+                                            while let Some(item) = states.next().await {
+                                                match item {
+                                                    Ok(state) if state.budget.in_flight == 0 => {
+                                                        return Ok(());
+                                                    }
+                                                    Ok(_) => {}
+                                                    Err(err) => return Err(err.to_string()),
+                                                }
+                                            }
+                                            if session.snapshot().budget.in_flight == 0 {
+                                                Ok(())
+                                            } else {
+                                                Err("media state stream ended with reads in flight"
+                                                    .into())
+                                            }
+                                        };
+                                        match weft_core::timeout(MEDIA_READ_DRAIN_TIMEOUT, drain)
+                                            .await
+                                        {
+                                            Ok(Ok(())) => None,
+                                            Ok(Err(msg)) => {
+                                                Some(UiError::new(UiErrorCode::Internal, msg))
+                                            }
+                                            Err(_) => Some(UiError::new(
+                                                UiErrorCode::DeadlineExceeded,
+                                                "timed out draining in-flight media reads",
+                                            )),
+                                        }
+                                    }
+                                }
+                                None => None,
+                            };
+                            Ok(MediaStageReply::ReadsDrained { error })
+                        }
+                        MediaStageWork::CloseRustReader { .. } => {
+                            let held = active_media
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner())
+                                .take();
+                            let error = match held {
+                                Some((_, media)) => match media.close().await {
+                                    Ok(()) => None,
+                                    Err(err) => {
+                                        Some(UiError::new(UiErrorCode::Internal, err.to_string()))
+                                    }
+                                },
+                                None => None,
+                            };
+                            Ok(MediaStageReply::RustReaderClosed { error })
+                        }
+                        // P1-12: Platform-owned directives are NEVER fabricated! Hosts observe
+                        // them in `media_stage_snapshot_json` / `media_stage_pending_work_json`
+                        // and settle them via `complete_media_stage_work_json`.
+                        MediaStageWork::SetPlayback { .. }
+                        | MediaStageWork::ApplyAudio { .. }
+                        | MediaStageWork::RetireNativeMedia { .. }
+                        | MediaStageWork::StopAudio { .. }
+                        | MediaStageWork::ReleaseSurfaces { .. }
+                        | MediaStageWork::AwaitBackendClose { .. } => {
+                            Err(ActorError::ExecutorStopped)
                         }
                     }
-                    MediaStageWork::DrainReads { .. } => {
-                        MediaStageReply::ReadsDrained { error: None }
-                    }
-                    MediaStageWork::CloseRustReader { .. } => {
-                        MediaStageReply::RustReaderClosed { error: None }
-                    }
-                    MediaStageWork::StopAudio { .. } => {
-                        MediaStageReply::AudioStopped { error: None }
-                    }
-                    MediaStageWork::ReleaseSurfaces { .. } => {
-                        MediaStageReply::SurfacesReleased { error: None }
-                    }
-                    MediaStageWork::AwaitBackendClose { .. } => MediaStageReply::BackendClosed {
-                        acknowledged: true,
-                        error: None,
-                    },
-                })
+                }
             })
             .map_err(|err| {
                 trove_ui::UiError::new(
@@ -505,6 +767,18 @@ impl TroveUiCoordinatorHandle {
                     format!("spawn media stage engine: {err:?}"),
                 )
             })?;
+
+        self.media_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                pane_id.to_owned(),
+                CoordMediaPaneMeta {
+                    session_id,
+                    owner_id,
+                    active_media,
+                },
+            );
         Ok(Arc::new(engine))
     }
 
@@ -533,6 +807,17 @@ impl TroveUiCoordinatorHandle {
             })?;
         Ok(Arc::new(engine))
     }
+
+    fn media_pane_meta(&self, pane_id: &str) -> Result<(Arc<str>, u64), UiFfiError> {
+        self.media_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pane_id)
+            .map(|meta| (Arc::clone(&meta.session_id), meta.owner_id))
+            .ok_or_else(|| UiFfiError::NotFound {
+                message: format!("media pane `{pane_id}` is not active"),
+            })
+    }
 }
 
 #[uniffi::export]
@@ -541,6 +826,25 @@ impl TroveUiCoordinatorHandle {
     pub fn snapshot_json(&self) -> Result<String, UiFfiError> {
         let snap = self.inner.snapshot()?;
         serde_json::to_string(&snap).map_err(UiFfiError::serialization)
+    }
+
+    /// Stream coordinator topology snapshots (`CoordinatorSnapshot` JSON) starting with
+    /// the current snapshot and updating on every workspace topology transition.
+    pub fn states_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
+        let inner = Arc::clone(&self.inner);
+        let initial = self.snapshot_json();
+        let updates = self
+            .inner
+            .workspace()
+            .updates()
+            .map(move |item| match item {
+                Ok(_) => {
+                    let snap = inner.snapshot().map_err(UiFfiError::from)?;
+                    serde_json::to_string(&snap).map_err(UiFfiError::serialization)
+                }
+                Err(_) => Err(UiFfiError::Closed),
+            });
+        Box::pin(stream::once(async move { initial }).chain(updates))
     }
 
     pub fn workspace_snapshot_json(&self) -> Result<String, UiFfiError> {
@@ -553,6 +857,17 @@ impl TroveUiCoordinatorHandle {
         serde_json::to_string(&view).map_err(UiFfiError::serialization)
     }
 
+    pub fn workspace_states_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
+        let initial = self.workspace_snapshot_json();
+        let updates = self.inner.workspace().updates().map(|item| match item {
+            Ok(pub_snap) => {
+                serde_json::to_string(&pub_snap.view).map_err(UiFfiError::serialization)
+            }
+            Err(_) => Err(UiFfiError::Closed),
+        });
+        Box::pin(stream::once(async move { initial }).chain(updates))
+    }
+
     pub fn connection_snapshot_json(&self) -> Result<String, UiFfiError> {
         let view = self
             .inner
@@ -563,6 +878,17 @@ impl TroveUiCoordinatorHandle {
         serde_json::to_string(&view).map_err(UiFfiError::serialization)
     }
 
+    pub fn connection_states_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
+        let initial = self.connection_snapshot_json();
+        let updates = self.inner.connection().updates().map(|item| match item {
+            Ok(pub_snap) => {
+                serde_json::to_string(&pub_snap.view).map_err(UiFfiError::serialization)
+            }
+            Err(_) => Err(UiFfiError::Closed),
+        });
+        Box::pin(stream::once(async move { initial }).chain(updates))
+    }
+
     pub fn action_center_snapshot_json(&self) -> Result<String, UiFfiError> {
         let view = self
             .inner
@@ -571,6 +897,17 @@ impl TroveUiCoordinatorHandle {
             .ok_or(UiFfiError::Closed)?
             .view;
         serde_json::to_string(&view).map_err(UiFfiError::serialization)
+    }
+
+    pub fn action_center_states_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
+        let initial = self.action_center_snapshot_json();
+        let updates = self.inner.action_center().updates().map(|item| match item {
+            Ok(pub_snap) => {
+                serde_json::to_string(&pub_snap.view).map_err(UiFfiError::serialization)
+            }
+            Err(_) => Err(UiFfiError::Closed),
+        });
+        Box::pin(stream::once(async move { initial }).chain(updates))
     }
 
     pub fn thumbnails_snapshot_json(&self) -> Result<String, UiFfiError> {
@@ -591,6 +928,31 @@ impl TroveUiCoordinatorHandle {
         .map_err(UiFfiError::serialization)
     }
 
+    pub fn thumbnails_states_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
+        let engine = self.inner.thumbnails().clone();
+        let thumb_session_id = Arc::clone(&self.thumb_session_id);
+        let initial = self.thumbnails_snapshot_json();
+        let updates = self
+            .inner
+            .thumbnails()
+            .updates()
+            .map(move |item| match item {
+                Ok(pub_snap) => {
+                    let pending = engine.pending();
+                    super::serialize_thumbnail_window_snapshot(
+                        &pub_snap.view,
+                        Directives {
+                            session: &thumb_session_id,
+                            pending: &pending,
+                        },
+                    )
+                    .map_err(UiFfiError::serialization)
+                }
+                Err(_) => Err(UiFfiError::Closed),
+            });
+        Box::pin(stream::once(async move { initial }).chain(updates))
+    }
+
     pub fn view_snapshot_json(&self, pane_id: String) -> Result<String, UiFfiError> {
         let engine = self
             .inner
@@ -603,6 +965,102 @@ impl TroveUiCoordinatorHandle {
         serde_json::to_string(&view).map_err(UiFfiError::serialization)
     }
 
+    pub fn view_states_json(
+        &self,
+        pane_id: String,
+    ) -> Result<BoxStream<'static, Result<String, UiFfiError>>, UiFfiError> {
+        let engine = self
+            .inner
+            .view_panes()
+            .get(&pane_id)
+            .ok_or_else(|| UiFfiError::NotFound {
+                message: format!("view pane `{pane_id}` is not active"),
+            })?;
+        let initial = engine
+            .snapshot()
+            .ok_or(UiFfiError::Closed)
+            .and_then(|p| serde_json::to_string(&p.view).map_err(UiFfiError::serialization));
+        let updates = engine.updates().map(|item| match item {
+            Ok(pub_snap) => {
+                serde_json::to_string(&pub_snap.view).map_err(UiFfiError::serialization)
+            }
+            Err(_) => Err(UiFfiError::Closed),
+        });
+        Ok(Box::pin(
+            stream::once(async move { initial }).chain(updates),
+        ))
+    }
+
+    /// Stream R1 zero-clone typed incremental `UiRowFrame` patches for an active coordinator
+    /// view pane (enabling thin Swift/Electron/Web hosts to consume coordinator views directly).
+    pub fn view_row_updates(
+        &self,
+        pane_id: String,
+    ) -> Result<BoxStream<'static, Result<UiRowFrame, UiFfiError>>, UiFfiError> {
+        let engine = self
+            .inner
+            .view_panes()
+            .get(&pane_id)
+            .ok_or_else(|| UiFfiError::NotFound {
+                message: format!("view pane `{pane_id}` is not active"),
+            })?;
+        let first_snap = engine.snapshot().ok_or(UiFfiError::Closed)?;
+        let first_meta = rows::FrameMeta {
+            sequence: first_snap.revision,
+            revision: first_snap.revision,
+            view_revision: first_snap.revision,
+            pending_revision: 0,
+            event_cursor: 0,
+            generation: first_snap.view.generation,
+        };
+        let first_frame =
+            rows::Frame::from_typed_view(first_meta, &first_snap.view, &pane_id, None)?;
+        let first_wire = first_frame.read(&pane_id, None);
+        let first_rev = first_snap.revision;
+        let updates = engine.updates();
+        let pane_arc: Arc<str> = Arc::from(pane_id.as_str());
+        let tail = stream::unfold(
+            (updates, pane_arc, Some(first_frame), Some(first_rev)),
+            |(mut updates, session, prev_frame, cursor)| async move {
+                let item = updates.next().await?;
+                match item {
+                    Ok(pub_snap) => {
+                        let meta = rows::FrameMeta {
+                            sequence: pub_snap.revision,
+                            revision: pub_snap.revision,
+                            view_revision: pub_snap.revision,
+                            pending_revision: 0,
+                            event_cursor: 0,
+                            generation: pub_snap.view.generation,
+                        };
+                        match rows::Frame::from_typed_view(
+                            meta,
+                            &pub_snap.view,
+                            &session,
+                            prev_frame.as_deref(),
+                        ) {
+                            Ok(frame) => {
+                                let wire = frame.read(&session, cursor);
+                                let next_cursor = Some(pub_snap.revision);
+                                Some((Ok(wire), (updates, session, Some(frame), next_cursor)))
+                            }
+                            Err(err) => Some((Err(err), (updates, session, prev_frame, cursor))),
+                        }
+                    }
+                    Err(_) => Some((
+                        Err(UiFfiError::Closed),
+                        (updates, session, prev_frame, cursor),
+                    )),
+                }
+            },
+        );
+        Ok(Box::pin(
+            stream::once(async move { Ok(first_wire) }).chain(tail),
+        ))
+    }
+
+    /// Return `MediaStageSnapshot` JSON for an active coordinator media pane, including all
+    /// Sink 8 fields and real unacknowledged host-owned `pending_work` directives (P1-12).
     pub fn media_stage_snapshot_json(&self, pane_id: String) -> Result<String, UiFfiError> {
         let engine =
             self.inner
@@ -611,8 +1069,128 @@ impl TroveUiCoordinatorHandle {
                 .ok_or_else(|| UiFfiError::NotFound {
                     message: format!("media pane `{pane_id}` is not active"),
                 })?;
+        let (session_id, _) = self.media_pane_meta(&pane_id)?;
         let view = engine.snapshot().ok_or(UiFfiError::Closed)?.view;
-        serde_json::to_string(&view).map_err(UiFfiError::serialization)
+        let pending = engine.pending();
+        serialize_media_stage_snapshot(
+            &view,
+            Directives {
+                session: &session_id,
+                pending: &pending,
+            },
+        )
+        .map_err(UiFfiError::serialization)
+    }
+
+    pub fn media_stage_states_json(
+        &self,
+        pane_id: String,
+    ) -> Result<BoxStream<'static, Result<String, UiFfiError>>, UiFfiError> {
+        let engine =
+            self.inner
+                .media_panes()
+                .get(&pane_id)
+                .ok_or_else(|| UiFfiError::NotFound {
+                    message: format!("media pane `{pane_id}` is not active"),
+                })?;
+        let (session_id, _) = self.media_pane_meta(&pane_id)?;
+        let initial = self.media_stage_snapshot_json(pane_id);
+        let engine_for_pending = engine.clone();
+        let updates = engine.updates().map(move |item| match item {
+            Ok(pub_snap) => {
+                let pending = engine_for_pending.pending();
+                serialize_media_stage_snapshot(
+                    &pub_snap.view,
+                    Directives {
+                        session: &session_id,
+                        pending: &pending,
+                    },
+                )
+                .map_err(UiFfiError::serialization)
+            }
+            Err(_) => Err(UiFfiError::Closed),
+        });
+        Ok(Box::pin(
+            stream::once(async move { initial }).chain(updates),
+        ))
+    }
+
+    /// Return the currently open Rust-backed `TroveLibraryMedia` handle for an active
+    /// coordinator media pane so native/Web players can stream bytes through Rust.
+    pub fn active_media_for_pane(&self, pane_id: String) -> Option<Arc<TroveLibraryMedia>> {
+        let meta = self.media_meta.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = meta.get(&pane_id)?;
+        entry
+            .active_media
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, media)| Arc::clone(media))
+    }
+
+    /// Return all unacknowledged host-owned work directives (`SetPlayback`, `ApplyAudio`,
+    /// `RetireNativeMedia`, `StopAudio`, `ReleaseSurfaces`, `AwaitBackendClose`) for an active
+    /// coordinator media pane (P1-12).
+    pub fn media_stage_pending_work_json(&self, pane_id: String) -> Result<String, UiFfiError> {
+        let engine =
+            self.inner
+                .media_panes()
+                .get(&pane_id)
+                .ok_or_else(|| UiFfiError::NotFound {
+                    message: format!("media pane `{pane_id}` is not active"),
+                })?;
+        let (session_id, _) = self.media_pane_meta(&pane_id)?;
+        let pending = engine.pending();
+        serde_json::to_string(
+            &Directives {
+                session: &session_id,
+                pending: &pending,
+            }
+            .items(),
+        )
+        .map_err(UiFfiError::serialization)
+    }
+
+    /// Complete and acknowledge a host-owned media-stage work task on a coordinator media pane
+    /// (`AudioStopped`, `SurfacesReleased`, `BackendClosed`, etc., P1-12).
+    pub async fn complete_media_stage_work_json(
+        &self,
+        pane_id: String,
+        task: UiTaskRef,
+        reply_json: String,
+    ) -> Result<String, UiFfiError> {
+        let engine =
+            self.inner
+                .media_panes()
+                .get(&pane_id)
+                .ok_or_else(|| UiFfiError::NotFound {
+                    message: format!("media pane `{pane_id}` is not active"),
+                })?;
+        let (session_id, owner_id) = self.media_pane_meta(&pane_id)?;
+        let task_ref = task.resolve(&session_id, owner_id)?;
+        let reply: MediaStageReply =
+            serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
+        let _ = engine.complete_and_acknowledge(task_ref, reply).await?;
+        self.media_stage_snapshot_json(pane_id)
+    }
+
+    /// Explicitly acknowledge a host-owned media-stage work task on a coordinator media pane
+    /// (idempotent if already settled via `complete_media_stage_work_json`).
+    pub fn acknowledge_media_stage_work(
+        &self,
+        pane_id: String,
+        task: UiTaskRef,
+    ) -> Result<bool, UiFfiError> {
+        let engine =
+            self.inner
+                .media_panes()
+                .get(&pane_id)
+                .ok_or_else(|| UiFfiError::NotFound {
+                    message: format!("media pane `{pane_id}` is not active"),
+                })?;
+        let (session_id, owner_id) = self.media_pane_meta(&pane_id)?;
+        let task_ref = task.resolve(&session_id, owner_id)?;
+        Ok(engine.acknowledge(task_ref))
     }
 
     pub fn inspector_snapshot_json(&self, pane_id: String) -> Result<String, UiFfiError> {
@@ -625,6 +1203,32 @@ impl TroveUiCoordinatorHandle {
                 })?;
         let view = engine.snapshot().ok_or(UiFfiError::Closed)?.view;
         serde_json::to_string(&view).map_err(UiFfiError::serialization)
+    }
+
+    pub fn inspector_states_json(
+        &self,
+        pane_id: String,
+    ) -> Result<BoxStream<'static, Result<String, UiFfiError>>, UiFfiError> {
+        let engine =
+            self.inner
+                .inspector_panes()
+                .get(&pane_id)
+                .ok_or_else(|| UiFfiError::NotFound {
+                    message: format!("inspector pane `{pane_id}` is not active"),
+                })?;
+        let initial = engine
+            .snapshot()
+            .ok_or(UiFfiError::Closed)
+            .and_then(|p| serde_json::to_string(&p.view).map_err(UiFfiError::serialization));
+        let updates = engine.updates().map(|item| match item {
+            Ok(pub_snap) => {
+                serde_json::to_string(&pub_snap.view).map_err(UiFfiError::serialization)
+            }
+            Err(_) => Err(UiFfiError::Closed),
+        });
+        Ok(Box::pin(
+            stream::once(async move { initial }).chain(updates),
+        ))
     }
 
     /// Reconcile child pane `SessionGroup`s against `WorkspaceSnapshot`, spawning live
@@ -681,6 +1285,23 @@ impl TroveUiCoordinatorHandle {
                 |_pane_id| self.spawn_inspector_engine(),
             )
             .await?;
+
+        // Clean up host metadata for retired media panes without blocking on unacknowledged readers.
+        if !summary.retired_media_panes.is_empty() {
+            let mut meta = self.media_meta.lock().unwrap_or_else(|e| e.into_inner());
+            for pane_id in &summary.retired_media_panes {
+                if let Some(entry) = meta.remove(pane_id)
+                    && let Some((_, media)) = entry
+                        .active_media
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                {
+                    media.begin_close();
+                }
+            }
+        }
+
         serde_json::to_string(&summary).map_err(UiFfiError::serialization)
     }
 
@@ -695,15 +1316,21 @@ impl TroveUiCoordinatorHandle {
         &self,
         intent_json: String,
     ) -> Result<String, UiFfiError> {
-        let intent: ConnectionIntent =
+        let mut intent: ConnectionIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        // P0-3: Clamp caller-supplied capabilities against authoritative AppCoordinator ceiling.
+        if let ConnectionIntent::UpdateCapabilities { capabilities } = &mut intent {
+            *capabilities = clamp_capabilities(*capabilities, self.app_coordinator.capabilities());
+        }
         let _ = self.inner.connection().dispatch(intent).await?;
         self.connection_snapshot_json()
     }
 
     pub async fn dispatch_action_json(&self, intent_json: String) -> Result<String, UiFfiError> {
-        let intent: ActionIntent =
+        let mut intent: ActionIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        // P0-3: Enforce authoritative AppCoordinator read-only, view-write, and management ceilings.
+        enforce_action_intent_permissions(&mut intent, &self.app_coordinator)?;
         let _ = self.inner.action_center().dispatch(intent).await?;
         self.action_center_snapshot_json()
     }
@@ -720,8 +1347,30 @@ impl TroveUiCoordinatorHandle {
             .ok_or_else(|| UiFfiError::NotFound {
                 message: format!("view pane `{pane_id}` is not active"),
             })?;
-        let intent: ViewIntent =
+        let mut intent: ViewIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        // P0-3: Enforce authoritative AppCoordinator read-only and view-write restrictions.
+        match &mut intent {
+            ViewIntent::SetReadOnlyCeiling { read_only } => {
+                *read_only = *read_only || self.app_coordinator.read_only_ceiling();
+            }
+            ViewIntent::SetWriteAuthorization { can_write_views } => {
+                *can_write_views = *can_write_views
+                    && self.app_coordinator.can_write_views()
+                    && !self.app_coordinator.read_only_ceiling();
+            }
+            ViewIntent::ReRandomizeRule { .. }
+                if self.app_coordinator.read_only_ceiling()
+                    || !self.app_coordinator.can_write_views() =>
+            {
+                return Err(UiFfiError::PermissionDenied {
+                    message:
+                        "cannot re-randomize view while read-only ceiling or view write restriction is active"
+                            .into(),
+                });
+            }
+            _ => {}
+        }
         let _ = engine.dispatch(intent).await?;
         self.view_snapshot_json(pane_id)
     }
@@ -758,6 +1407,40 @@ impl TroveUiCoordinatorHandle {
                 })?;
         let intent: InspectorIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        // P0-3: Block unauthorized write intents before they reach the Inspector -> ActionCenter bridge.
+        if let InspectorIntent::PrepareWriteAction { ref action_key, .. } = intent {
+            let category = canonical_category_for_action_key(action_key);
+            let is_write = category.is_none_or(|c| c.is_write());
+            if self.app_coordinator.read_only_ceiling() && is_write {
+                return Err(UiFfiError::PermissionDenied {
+                    message: format!(
+                        "cannot execute inspector write `{action_key}` while app read-only ceiling is active"
+                    ),
+                });
+            }
+            if matches!(
+                action_key.as_str(),
+                "view.save" | "view.write" | "view.delete" | "view.rerandomize"
+            ) && !self.app_coordinator.can_write_views()
+            {
+                return Err(UiFfiError::PermissionDenied {
+                    message: format!("app does not allow view write action `{action_key}`"),
+                });
+            }
+            if matches!(
+                category,
+                Some(ActionCategory::ConfigManage | ActionCategory::TaskControl)
+            ) {
+                let caps = self.app_coordinator.capabilities();
+                if !caps.local_management && !caps.remote_management {
+                    return Err(UiFfiError::PermissionDenied {
+                        message: format!(
+                            "management authorization is required for action `{action_key}`"
+                        ),
+                    });
+                }
+            }
+        }
         let _ = engine.dispatch(intent).await?;
         self.inspector_snapshot_json(pane_id)
     }
@@ -898,13 +1581,70 @@ impl TroveUiCoordinatorHandle {
         Ok(u32::try_from(total).unwrap_or(u32::MAX))
     }
 
-    /// Sink 1: Ordered topological close via R2 `CloseBarrier` (Stage 0 bridges ->
-    /// Stage 1 pane groups -> Stage 2 thumbnails/action_center -> Stage 3 workspace/connection).
+    /// Sink 1 + P0-10 + P1-11: Ordered topological close via R2 `CloseBarrier` with full
+    /// domain cleanup intents, surfacing EVERY pane-retirement, media-ack, action-journal,
+    /// and workspace disk persistence failure.
     pub async fn close(&self) -> UiCloseReport {
         let inner = self.inner.clone();
+        let workspace_store = self.workspace_store.clone();
+        let workspace_persist_errors = self.workspace_persist_errors.clone();
+        let media_meta = self.media_meta.clone();
         let task = self.close_once.get_or_init(|| {
-            rust_runtime::spawn(async move { barrier_report_to_ui_close(inner.close().await) })
-                .shared()
+            rust_runtime::spawn(async move {
+                let mut report = barrier_report_to_ui_close(inner.close().await);
+                for err in inner.retained_close_errors() {
+                    if !report.errors.contains(&err) {
+                        report.errors.push(err);
+                    }
+                }
+                for err in workspace_persist_errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain(..)
+                {
+                    if !report.errors.contains(&err) {
+                        report.errors.push(err);
+                    }
+                }
+                if let Some(err) = workspace_store.last_error()
+                    && !report.errors.contains(&err)
+                {
+                    report.errors.push(err);
+                }
+                // Clean up any leftover media handles safely without blocking on unacknowledged backends.
+                let leftover_entries: Vec<(PaneId, CoordMediaPaneMeta)> = {
+                    let mut map = media_meta.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *map).into_iter().collect()
+                };
+                for (pane_id, entry) in leftover_entries {
+                    let skipped = inner
+                        .media_panes()
+                        .get(&pane_id)
+                        .and_then(|e| e.snapshot())
+                        .map(|p| match p.view.close_phase {
+                            MediaStageClosePhase::Closed { report } => {
+                                report.skipped_rust_reader_close
+                            }
+                            _ => true,
+                        })
+                        .unwrap_or(true);
+                    let held = entry
+                        .active_media
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some((_, media)) = held {
+                        if skipped {
+                            media.begin_close();
+                        } else if let Err(err) = media.close().await {
+                            report.errors.push(format!("media pane `{pane_id}`: {err}"));
+                        }
+                    }
+                }
+                report.clean = report.errors.is_empty();
+                report
+            })
+            .shared()
         });
         match task.wait().await.business {
             Ok(report) => report,

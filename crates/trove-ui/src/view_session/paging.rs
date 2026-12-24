@@ -799,6 +799,7 @@ impl ViewSession {
                                 if let Some(mount) = &self.directory_mount {
                                     nav.columns[0].directory_key =
                                         Some(mount.effective_root.clone());
+                                    nav.columns[0].refresh_directory_identity_key();
                                 }
                                 nav.columns[0]
                                     .apply_loaded_page(PageRequestDirection::Initial, page.clone());

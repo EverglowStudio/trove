@@ -1430,6 +1430,9 @@ pub enum WorkspaceReply {
         error: Option<UiError>,
     },
     Persisted,
+    PersistFailed {
+        error: String,
+    },
     TabDrained {
         tab_id: TabId,
     },
@@ -1476,6 +1479,10 @@ pub enum WorkspaceFact {
     PaneTreeReorganized {
         tab_id: TabId,
         preserved_pane_ids: Vec<PaneId>,
+    },
+    WorkspacePersisted,
+    WorkspacePersistFailed {
+        error: String,
     },
     WorkspaceClosed,
 }
@@ -2174,7 +2181,8 @@ impl Feature for WorkspaceSession {
         use WorkspaceExpected as E;
         use WorkspaceReply as R;
         match (expected, reply) {
-            (E::Persist, R::Persisted) | (E::All, R::AllSessionsDrained) => true,
+            (E::Persist, R::Persisted | R::PersistFailed { .. })
+            | (E::All, R::AllSessionsDrained) => true,
             (E::Tab(expected), R::TabDrained { tab_id }) => expected == tab_id,
             (E::Debounce(expected_slot), R::DebounceTimerFired { slot }) => {
                 expected_slot == slot
@@ -3357,9 +3365,15 @@ impl Feature for WorkspaceSession {
                         }
                     }
                 },
-                WorkspaceReply::Persisted
-                | WorkspaceReply::TabDrained { .. }
-                | WorkspaceReply::AllSessionsDrained => {}
+                WorkspaceReply::Persisted => {
+                    cx.fact(WorkspaceFact::WorkspacePersisted);
+                }
+                WorkspaceReply::PersistFailed { error } => {
+                    cx.fact(WorkspaceFact::WorkspacePersistFailed {
+                        error: error.clone(),
+                    });
+                }
+                WorkspaceReply::TabDrained { .. } | WorkspaceReply::AllSessionsDrained => {}
             },
         }
     }

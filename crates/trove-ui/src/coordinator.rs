@@ -16,10 +16,10 @@ use crate::{
         ActionCenter, ActionFact, ActionIntent, FrozenActionTarget, WorkRatingInput,
         canonical_category_for_action_key,
     },
-    connection::{Capabilities, ConnectionFact, ConnectionSession},
+    connection::{Capabilities, ConnectionFact, ConnectionIntent, ConnectionSession},
     error::{PaneId, TabId, UiError, UiErrorCode, ViewSessionId},
     inspector::{FrozenWriteTarget, InspectorFact, InspectorIntent, InspectorSession},
-    media_stage::{MediaOpenTarget, MediaStageIntent, MediaStageSession},
+    media_stage::{MediaOpenTarget, MediaStageClosePhase, MediaStageIntent, MediaStageSession},
     thumbnails::{
         ThumbnailDerivationKind, ThumbnailIntent, ThumbnailKey, ThumbnailPixelTier,
         ThumbnailRequest, ThumbnailWindowSession,
@@ -27,8 +27,10 @@ use crate::{
     view_session::{ViewFact, ViewIntent, ViewRow, ViewSession, ViewSnapshot},
     workspace::{MediaPaneBinding, PaneKind, WorkspaceFact, WorkspaceIntent, WorkspaceSession},
 };
+use futures::StreamExt;
 use rust_state::{
-    BarrierReport, Bridge, BridgeHandle, CloseBarrier, Engine, RouteTable, SessionGroup,
+    ActorError, BarrierReport, Bridge, BridgeHandle, CloseBarrier, CloseReport, Engine, RouteTable,
+    SessionCloseOutcome, SessionGroup,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -93,6 +95,8 @@ pub struct PaneReconcileSummary {
     pub retired_view_panes: Vec<PaneId>,
     pub retired_media_panes: Vec<PaneId>,
     pub retired_inspector_panes: Vec<PaneId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retirement_errors: Vec<String>,
 }
 
 // ============================================================================
@@ -414,6 +418,8 @@ pub struct TroveUiCoordinator {
     scoped_calls: ScopedCallHub<(), ()>,
     next_command_seq: Arc<AtomicU64>,
     pane_viewport_generations: Mutex<BTreeMap<PaneId, u64>>,
+    pending_media_opens: Mutex<BTreeMap<PaneId, MediaOpenTarget>>,
+    retained_close_errors: Mutex<Vec<String>>,
     closed: AtomicBool,
 }
 
@@ -574,6 +580,8 @@ impl TroveUiCoordinator {
             scoped_calls,
             next_command_seq: Arc::new(AtomicU64::new(1)),
             pane_viewport_generations: Mutex::new(BTreeMap::new()),
+            pending_media_opens: Mutex::new(BTreeMap::new()),
+            retained_close_errors: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         }))
     }
@@ -685,6 +693,30 @@ impl TroveUiCoordinator {
             })
             .map_err(|_| UiError::new(UiErrorCode::Closed, "inspector group closed"))?;
 
+        // Deliver any queued initial MediaOpenTarget (P1-12) and active audio ownership to
+        // newly spawned MediaStage panes immediately after spawning!
+        for pane_id in &media_change.spawned {
+            if let Some(media_engine) = self.media_panes.get(pane_id) {
+                let is_owner = ws.active_audio_pane_id.as_deref() == Some(pane_id.as_str());
+                let _ = media_engine
+                    .dispatch(MediaStageIntent::SetAudioOwnership {
+                        is_owner,
+                        muted_by_coordinator: !is_owner,
+                    })
+                    .await;
+                let queued = self
+                    .pending_media_opens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(pane_id);
+                if let Some(target) = queued {
+                    let _ = media_engine
+                        .dispatch(MediaStageIntent::OpenTarget { target })
+                        .await;
+                }
+            }
+        }
+
         // Attach per-pane declarative R2 bridges for newly spawned views and inspectors.
         for pane_id in &view_change.spawned {
             if let Some(view_engine) = self.view_panes.get(pane_id)
@@ -760,8 +792,30 @@ impl TroveUiCoordinator {
                 }
             }
         }
-        for b in retired_bridges {
-            let _ = b.close().await;
+        let mut retirement_errors = Vec::new();
+        for (pid, err) in &view_change.errors {
+            retirement_errors.push(format!("spawn view pane `{pid}`: {err}"));
+        }
+        for (pid, err) in &media_change.errors {
+            retirement_errors.push(format!("spawn media pane `{pid}`: {err}"));
+        }
+        for (pid, err) in &inspector_change.errors {
+            retirement_errors.push(format!("spawn inspector pane `{pid}`: {err}"));
+        }
+        for (idx, b) in retired_bridges.into_iter().enumerate() {
+            let report = b.close().await;
+            if !report.is_clean() {
+                retirement_errors.push(format!(
+                    "retired bridge #{idx} failed close: total_errors={}, errors={:?}",
+                    report.total_errors, report.errors
+                ));
+            }
+        }
+        for pid in &retired_media_panes {
+            self.pending_media_opens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(pid);
         }
         for pid in &retired_view_panes {
             let _ = self
@@ -776,23 +830,60 @@ impl TroveUiCoordinator {
                 .remove(pid);
         }
 
+        let spawned_view_panes = view_change.spawned.clone();
+        let spawned_media_panes = media_change.spawned.clone();
+        let spawned_inspector_panes = inspector_change.spawned.clone();
+
+        let view_close_report = view_change.wait_closed().await;
+        for entry in view_close_report.failures() {
+            retirement_errors.push(format!(
+                "retired view pane `{}`: {}",
+                entry.label,
+                format_close_report(&entry.report)
+            ));
+        }
+        let media_close_report = media_change.wait_closed().await;
+        for entry in media_close_report.failures() {
+            retirement_errors.push(format!(
+                "retired media pane `{}`: {}",
+                entry.label,
+                format_close_report(&entry.report)
+            ));
+        }
+        let inspector_close_report = inspector_change.wait_closed().await;
+        for entry in inspector_close_report.failures() {
+            retirement_errors.push(format!(
+                "retired inspector pane `{}`: {}",
+                entry.label,
+                format_close_report(&entry.report)
+            ));
+        }
+
+        if !retirement_errors.is_empty() {
+            self.retained_close_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(retirement_errors.iter().cloned());
+        }
+
         let summary = PaneReconcileSummary {
-            spawned_view_panes: view_change.spawned.clone(),
-            spawned_media_panes: media_change.spawned.clone(),
-            spawned_inspector_panes: inspector_change.spawned.clone(),
+            spawned_view_panes,
+            spawned_media_panes,
+            spawned_inspector_panes,
             retired_view_panes,
             retired_media_panes,
             retired_inspector_panes,
+            retirement_errors,
         };
-
-        let _ = view_change.wait_closed().await;
-        let _ = media_change.wait_closed().await;
-        let _ = inspector_change.wait_closed().await;
         Ok(summary)
     }
 
     /// Directly open a resolved [`MediaOpenTarget`] into a target media pane, routing
     /// through `WorkspaceSession` (reuse or split-tab spawn) and `MediaStageSession` (Sink 2).
+    ///
+    /// When `DoubleClickMedia` spawns a brand-new media pane not yet created by `reconcile_panes`,
+    /// retains `target` so `reconcile_panes` delivers `MediaStageIntent::OpenTarget` right after
+    /// spawning the pane (P1-12).
     pub async fn open_media_from_view(
         &self,
         tab_id: TabId,
@@ -814,12 +905,21 @@ impl TroveUiCoordinator {
             | WorkspaceFact::PlayerReused { media_pane_id, .. } => Some(media_pane_id.clone()),
             _ => None,
         });
-        if let Some(media_pane_id) = &target_media_pane
-            && let Some(media_engine) = self.media_panes.get(media_pane_id)
-        {
-            let _ = media_engine
-                .dispatch(MediaStageIntent::OpenTarget { target })
-                .await;
+        if let Some(media_pane_id) = &target_media_pane {
+            if let Some(media_engine) = self.media_panes.get(media_pane_id) {
+                self.pending_media_opens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(media_pane_id);
+                let _ = media_engine
+                    .dispatch(MediaStageIntent::OpenTarget { target })
+                    .await;
+            } else {
+                self.pending_media_opens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(media_pane_id.clone(), target);
+            }
         }
         Ok(target_media_pane)
     }
@@ -916,13 +1016,39 @@ impl TroveUiCoordinator {
             .map_err(|fault| UiError::new(UiErrorCode::Internal, format!("calls fault: {fault:?}")))
     }
 
-    /// Ordered topological shutdown via R2 `CloseBarrier` (Sink 1):
+    /// Drain and return any retained domain cleanup, persistence, or pane-retirement errors
+    /// observed during this coordinator's lifecycle (P0-10 & P1-11).
+    pub fn retained_close_errors(&self) -> Vec<String> {
+        self.retained_close_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Record an external persistence or close failure (e.g. workspace disk persist failure)
+    /// so [`Self::close`] and [`Self::retained_close_errors`] never report a false clean close.
+    pub fn record_close_error(&self, error: String) {
+        self.retained_close_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(error);
+    }
+
+    /// Ordered topological shutdown via R2 `CloseBarrier` with domain-specific cleanup
+    /// intents in every stage (Sink 1 + P0-10 + P1-11):
     /// - Stage 0: all declarative cross-session `Bridge`s
-    /// - Stage 1: dynamic child `SessionGroup`s (`media_panes`, `view_panes`, `inspector_panes`)
-    /// - Stage 2: shared `thumbnails` & `action_center`
-    /// - Stage 3: `workspace` & `connection` (+ out-of-lock R4 `ScopedCallHub` retirement)
+    /// - Stage 1: dynamic child `SessionGroup`s (`media_panes` with `MediaStageIntent::Close`,
+    ///   `view_panes` with `ViewIntent::Close`, `inspector_panes` with `InspectorIntent::Close`)
+    /// - Stage 2: shared `thumbnails` (`ThumbnailIntent::Close`) & `action_center`
+    ///   (`ActionIntent::Close` + awaiting durable unresolved persistence flush)
+    /// - Stage 3: `workspace` (`WorkspaceIntent::CloseWorkspace` + snapshot persistence flush)
+    ///   & `connection` (`ConnectionIntent::Close`) + out-of-lock R4 `ScopedCallHub` retirement
     pub async fn close(&self) -> BarrierReport {
         self.closed.store(true, Ordering::Release);
+        self.pending_media_opens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut barrier = CloseBarrier::new();
 
         // Stage 0: stop all bridges before closing target sessions.
@@ -939,22 +1065,319 @@ impl TroveUiCoordinator {
             }
         }
 
-        // Stage 1: drain all child pane SessionGroups in parallel.
-        barrier.add_group(1, "media_panes", self.media_panes.clone());
-        barrier.add_group(1, "view_panes", self.view_panes.clone());
-        barrier.add_group(1, "inspector_panes", self.inspector_panes.clone());
+        // Stage 1: run domain cleanup intents on active child panes, then drain pane SessionGroups.
+        let media_group = self.media_panes.clone();
+        let media_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let media_errors_stage = Arc::clone(&media_errors);
+        barrier.add_deferred(1, "media_panes_cleanup", move || {
+            Box::pin(async move {
+                let entries = media_group.entries();
+                let mut had_failure = false;
+                for (pane_id, engine) in entries {
+                    let phase = engine.snapshot().map(|p| p.view.close_phase);
+                    if matches!(phase, Some(MediaStageClosePhase::Idle)) {
+                        let _ = engine.cleanup(MediaStageIntent::Close).await;
+                    }
+                    if !matches!(phase, Some(MediaStageClosePhase::Closed { .. })) {
+                        let mut updates = engine.updates();
+                        let reached = weft_core::timeout(
+                            std::time::Duration::from_secs(2),
+                            async {
+                                if engine.snapshot().is_some_and(|p| {
+                                    matches!(p.view.close_phase, MediaStageClosePhase::Closed { .. })
+                                }) {
+                                    return true;
+                                }
+                                while let Some(Ok(pub_snap)) = updates.next().await {
+                                    if matches!(
+                                        pub_snap.view.close_phase,
+                                        MediaStageClosePhase::Closed { .. }
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                                false
+                            },
+                        )
+                        .await
+                        .unwrap_or(false);
+                        if !reached {
+                            had_failure = true;
+                            let stuck = engine
+                                .snapshot()
+                                .map(|p| format!("{:?}", p.view.close_phase))
+                                .unwrap_or_else(|| "unknown".into());
+                            media_errors_stage
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(format!(
+                                    "media pane `{pane_id}` close timed out awaiting host acknowledgements in phase {stuck}"
+                                ));
+                        } else if let Some(MediaStageClosePhase::Closed { report }) =
+                            engine.snapshot().map(|p| p.view.close_phase)
+                            && !report.is_clean()
+                        {
+                            had_failure = true;
+                            let mut errs = media_errors_stage
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            for err in report
+                                .read_errors
+                                .into_iter()
+                                .chain(report.backend_errors)
+                                .chain(report.cleanup_errors)
+                            {
+                                errs.push(format!("media pane `{pane_id}`: {}", err.message));
+                            }
+                            if report.skipped_rust_reader_close {
+                                errs.push(format!(
+                                    "media pane `{pane_id}`: backend close unacknowledged; skipped blocking reader close"
+                                ));
+                            }
+                        }
+                    }
+                }
+                CloseReport {
+                    first_failure: None,
+                    outcome: if had_failure {
+                        Err(ActorError::ExecutorStopped)
+                    } else {
+                        Ok(())
+                    },
+                    cancelled: 0,
+                    draining: 0,
+                    outstanding: 0,
+                    unacknowledged: 0,
+                }
+            })
+        });
+        let view_group_cleanup = self.view_panes.clone();
+        barrier.add_deferred(1, "view_panes_cleanup", move || {
+            Box::pin(async move {
+                for (_, engine) in view_group_cleanup.entries() {
+                    let _ = engine.cleanup(ViewIntent::Close).await;
+                }
+                CloseReport {
+                    first_failure: None,
+                    outcome: Ok(()),
+                    cancelled: 0,
+                    draining: 0,
+                    outstanding: 0,
+                    unacknowledged: 0,
+                }
+            })
+        });
+        let inspector_group_cleanup = self.inspector_panes.clone();
+        barrier.add_deferred(1, "inspector_panes_cleanup", move || {
+            Box::pin(async move {
+                for (_, engine) in inspector_group_cleanup.entries() {
+                    let _ = engine.cleanup(InspectorIntent::Close).await;
+                }
+                CloseReport {
+                    first_failure: None,
+                    outcome: Ok(()),
+                    cancelled: 0,
+                    draining: 0,
+                    outstanding: 0,
+                    unacknowledged: 0,
+                }
+            })
+        });
+        barrier.add_group(2, "media_panes", self.media_panes.clone());
+        barrier.add_group(2, "view_panes", self.view_panes.clone());
+        barrier.add_group(2, "inspector_panes", self.inspector_panes.clone());
 
-        // Stage 2: drain shared thumbnails and action center.
-        barrier.add_session(2, "thumbnails", Arc::clone(&self.thumbnails));
-        barrier.add_session(2, "action_center", Arc::clone(&self.action_center));
+        // Stage 3: domain cleanup + drain for shared thumbnails and action center.
+        let thumbnails = Arc::clone(&self.thumbnails);
+        barrier.add_deferred(3, "thumbnails", move || {
+            Box::pin(async move {
+                if thumbnails.snapshot().is_some_and(|p| !p.view.closed) {
+                    let _ = thumbnails.cleanup(ThumbnailIntent::Close).await;
+                }
+                let handle = thumbnails.begin_close();
+                let report = handle.wait().await;
+                drop(thumbnails);
+                report
+            })
+        });
 
-        // Stage 3: drain workspace and connection last.
-        barrier.add_session(3, "workspace", Arc::clone(&self.workspace));
-        barrier.add_session(3, "connection", Arc::clone(&self.connection));
+        let action_center = Arc::clone(&self.action_center);
+        let action_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let action_errors_stage = Arc::clone(&action_errors);
+        barrier.add_deferred(3, "action_center", move || {
+            Box::pin(async move {
+                let mut updates = action_center.updates();
+                if action_center.snapshot().is_some_and(|p| !p.view.closed) {
+                    let _ = action_center.cleanup(ActionIntent::Close).await;
+                    let _ = weft_core::timeout(std::time::Duration::from_secs(5), async {
+                        if action_center.snapshot().is_some_and(|p| p.view.closed) {
+                            return;
+                        }
+                        while let Some(Ok(pub_snap)) = updates.next().await {
+                            if pub_snap.view.closed {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                }
+                let persist_err = action_center
+                    .snapshot()
+                    .and_then(|p| p.view.last_persist_error);
+                let handle = action_center.begin_close();
+                let mut report = handle.wait().await;
+                if let Some(err) = persist_err {
+                    action_errors_stage
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(format!("action_center persist failed: {}", err.message));
+                    if report.outcome.is_ok() {
+                        report.outcome = Err(ActorError::ExecutorStopped);
+                    }
+                }
+                drop(action_center);
+                report
+            })
+        });
 
-        let report = barrier.drain().await;
+        // Stage 4: domain cleanup + drain for workspace and connection last.
+        let workspace = Arc::clone(&self.workspace);
+        let workspace_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let workspace_errors_stage = Arc::clone(&workspace_errors);
+        barrier.add_deferred(4, "workspace", move || {
+            Box::pin(async move {
+                let mut persist_error: Option<String> = None;
+                if workspace.snapshot().is_some_and(|p| !p.view.closed) {
+                    let mut ws_facts = workspace.facts(0);
+                    let _ = workspace.cleanup(WorkspaceIntent::CloseWorkspace).await;
+                    if let Some(ref mut stream) = ws_facts {
+                        let outcome =
+                            weft_core::timeout(std::time::Duration::from_secs(5), async {
+                                let mut seen_closed = false;
+                                while let Some(ev) = stream.next().await {
+                                    if let rust_state::Event::Item { value, .. } = ev {
+                                        match value {
+                                            WorkspaceFact::WorkspaceClosed => {
+                                                seen_closed = true;
+                                            }
+                                            WorkspaceFact::WorkspacePersisted if seen_closed => {
+                                                return Ok(());
+                                            }
+                                            WorkspaceFact::WorkspacePersistFailed { error }
+                                                if seen_closed =>
+                                            {
+                                                return Err(error);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .await;
+                        match outcome {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                persist_error = Some(err);
+                            }
+                            Err(_) => {
+                                persist_error = Some(
+                                    "workspace close timed out awaiting final persistence flush"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                }
+                let handle = workspace.begin_close();
+                let mut report = handle.wait().await;
+                if let Some(err) = persist_error {
+                    workspace_errors_stage
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(format!("workspace persist failed: {err}"));
+                    if report.outcome.is_ok() {
+                        report.outcome = Err(ActorError::ExecutorStopped);
+                    }
+                }
+                drop(workspace);
+                report
+            })
+        });
+        let connection = Arc::clone(&self.connection);
+        barrier.add_deferred(4, "connection", move || {
+            Box::pin(async move {
+                if connection.snapshot().is_some_and(|p| !p.view.closed) {
+                    let _ = connection.cleanup(ConnectionIntent::Close).await;
+                }
+                let handle = connection.begin_close();
+                let report = handle.wait().await;
+                drop(connection);
+                report
+            })
+        });
+
+        let mut report = barrier.drain().await;
         self.scoped_calls.retire();
+
+        // Merge stage cleanup errors & any retained pane-retirement / persistence errors into
+        // both `retained_close_errors` and `BarrierReport` so `report.is_clean()` NEVER lies!
+        let mut extra_errors = Vec::new();
+        extra_errors.extend(std::mem::take(
+            &mut *media_errors.lock().unwrap_or_else(|e| e.into_inner()),
+        ));
+        extra_errors.extend(std::mem::take(
+            &mut *action_errors.lock().unwrap_or_else(|e| e.into_inner()),
+        ));
+        extra_errors.extend(std::mem::take(
+            &mut *workspace_errors.lock().unwrap_or_else(|e| e.into_inner()),
+        ));
+        if !extra_errors.is_empty() {
+            self.retained_close_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(extra_errors);
+        }
+        let retained = self.retained_close_errors();
+        if !retained.is_empty() && report.is_clean() {
+            report.outcomes.push(SessionCloseOutcome {
+                stage: 4,
+                label: "retained_errors".into(),
+                report: CloseReport {
+                    first_failure: None,
+                    outcome: Err(ActorError::ExecutorStopped),
+                    cancelled: 0,
+                    draining: 0,
+                    outstanding: 0,
+                    unacknowledged: 0,
+                },
+            });
+        }
         report
+    }
+}
+
+fn format_close_report(report: &CloseReport) -> String {
+    let mut parts = Vec::new();
+    if let Some(fault) = report.first_failure {
+        parts.push(format!("fault={:?}", fault.failure));
+    }
+    if let Err(err) = report.outcome {
+        parts.push(format!("outcome={err}"));
+    }
+    if report.draining != 0 {
+        parts.push(format!("draining={}", report.draining));
+    }
+    if report.outstanding != 0 {
+        parts.push(format!("outstanding={}", report.outstanding));
+    }
+    if report.unacknowledged != 0 {
+        parts.push(format!("unacknowledged={}", report.unacknowledged));
+    }
+    if parts.is_empty() {
+        "unclean close".into()
+    } else {
+        parts.join(", ")
     }
 }
 
@@ -1591,6 +2014,28 @@ mod tests {
         assert!(!summary.spawned_view_panes.is_empty());
         let first_pane = summary.spawned_view_panes[0].clone();
 
+        let wait_engine_view =
+            |mut updates: rust_runtime::BoxStream<
+                'static,
+                Result<rust_state::Published<crate::InspectorSnapshot>, ActorError>,
+            >,
+             engine: Arc<Engine<InspectorSession>>,
+             pred: fn(&crate::InspectorSnapshot) -> bool| async move {
+                weft_core::timeout(std::time::Duration::from_secs(2), async {
+                    if engine.snapshot().is_some_and(|p| pred(&p.view)) {
+                        return;
+                    }
+                    while let Some(Ok(p)) = updates.next().await {
+                        if pred(&p.view) {
+                            return;
+                        }
+                    }
+                    panic!("inspector updates stream ended before predicate matched");
+                })
+                .await
+                .expect("inspector predicate timeout");
+            };
+
         // 2. Load View & Inspector, then verify Sink 3 `resolve_work_rating_context`!
         let view_eng = coord.view_panes().get(&first_pane).unwrap();
         view_eng
@@ -1600,6 +2045,7 @@ mod tests {
             .await
             .unwrap();
         let insp_eng = coord.inspector_panes().get(&first_pane).unwrap();
+        let insp_updates = insp_eng.updates();
         insp_eng
             .dispatch(InspectorIntent::Select {
                 target: InspectorTarget {
@@ -1615,7 +2061,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        wait_engine_view(insp_updates, insp_eng.clone(), |v| v.detail.is_some()).await;
         let ctx = coord
             .resolve_work_rating_context("w1")
             .expect("resolved work context");
@@ -1623,6 +2069,7 @@ mod tests {
         assert_eq!(ctx.previous_rating100, Some(40));
 
         // 3. Sink 3 + 9a closed loop: PrepareWriteAction -> Bridge -> ActionCenter -> Inspector + View!
+        let insp_updates_rate = insp_eng.updates();
         insp_eng
             .dispatch(InspectorIntent::PrepareWriteAction {
                 action_key: "work.rate".into(),
@@ -1630,13 +2077,18 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_engine_view(insp_updates_rate, insp_eng.clone(), |v| {
+            v.detail.as_ref().and_then(|d| d.rating100) == Some(100)
+                && v.active_undo_token.is_some()
+        })
+        .await;
         let updated_insp = insp_eng.snapshot().unwrap().view;
         assert_eq!(updated_insp.detail.as_ref().unwrap().rating100, Some(100));
         let offered_undo = updated_insp
             .active_undo_token
             .expect("undo token offered to inspector");
         // Dispatch Undo -> ActionFact::UndoConsumed routes back to Inspector and clears active_undo_token!
+        let insp_updates_undo = insp_eng.updates();
         coord
             .action_center()
             .dispatch(ActionIntent::DispatchUndo {
@@ -1645,7 +2097,10 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_engine_view(insp_updates_undo, insp_eng.clone(), |v| {
+            v.active_undo_token.is_none() && !v.consumed_undo_command_ids.is_empty()
+        })
+        .await;
         let post_undo_insp = insp_eng.snapshot().unwrap().view;
         assert!(post_undo_insp.active_undo_token.is_none());
         assert!(
@@ -1672,12 +2127,28 @@ mod tests {
         assert_eq!(thumb_snap.visible_keys[0].file_hash, "h1");
 
         // 5. Sink 4: capability ceiling clamping in ConnectionSession!
+        let mut conn_updates = coord.connection().updates();
         coord
             .connection()
             .dispatch(ConnectionIntent::Connect)
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        weft_core::timeout(std::time::Duration::from_secs(2), async {
+            if coord
+                .connection()
+                .snapshot()
+                .is_some_and(|p| p.view.phase == crate::ConnectionPhase::Connected)
+            {
+                return;
+            }
+            while let Some(Ok(p)) = conn_updates.next().await {
+                if p.view.phase == crate::ConnectionPhase::Connected {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("connection connected");
         coord
             .connection()
             .dispatch(ConnectionIntent::SetCapabilityCeiling {
@@ -1695,8 +2166,274 @@ mod tests {
         assert!(snap.capabilities.local_library);
         assert!(!snap.capabilities.remote_management);
 
-        // 6. Sink 1: ordered topological CloseBarrier shutdown!
+        // 6. Sink 1 + P0-10: ordered topological CloseBarrier shutdown runs domain cleanup intents!
         let report = coord.close().await;
         assert!(report.is_clean(), "coordinator close: {report:?}");
+    }
+
+    #[tokio::test]
+    async fn p0_10_p1_11_p1_12_coordinator_cleanup_errors_and_first_media_open_delivery() {
+        let events = NonZeroUsize::new(64).unwrap();
+        let thumb_closed = Arc::new(AtomicBool::new(false));
+        let action_persist_called = Arc::new(AtomicBool::new(false));
+        let ws_persist_called = Arc::new(AtomicBool::new(false));
+
+        let connection = Arc::new(
+            Engine::builder(ConnectionSession::new("n", "ws"))
+                .events(events)
+                .start(|_, work, _| async move {
+                    Ok(match work {
+                        crate::ConnectionWork::VerifyRoute {
+                            route_generation,
+                            node_id,
+                            workspace_id,
+                        } => ConnectionReply::RouteVerified {
+                            route_generation,
+                            node_id,
+                            workspace_id,
+                            capabilities: Capabilities::all(),
+                        },
+                        crate::ConnectionWork::RunScopedRead {
+                            route_generation,
+                            read_key,
+                        } => ConnectionReply::ScopedReadCompleted {
+                            route_generation,
+                            read_key,
+                        },
+                        crate::ConnectionWork::ReconcileCommand { command_id, .. } => {
+                            ConnectionReply::CommandReconciled {
+                                command_id,
+                                settled: true,
+                            }
+                        }
+                    })
+                })
+                .unwrap(),
+        );
+        let ws_persist_flag = Arc::clone(&ws_persist_called);
+        let workspace = Arc::new(
+            Engine::builder(WorkspaceSession::new("ws"))
+                .events(events)
+                .start(move |_, work, _| {
+                    let flag = Arc::clone(&ws_persist_flag);
+                    async move {
+                        Ok(match work {
+                            crate::WorkspaceWork::PersistWorkspace { .. } => {
+                                flag.store(true, Ordering::Release);
+                                WorkspaceReply::Persisted
+                            }
+                            crate::WorkspaceWork::DrainTabResources { tab_id, .. } => {
+                                WorkspaceReply::TabDrained { tab_id }
+                            }
+                            crate::WorkspaceWork::DrainAllSessions { .. } => {
+                                WorkspaceReply::AllSessionsDrained
+                            }
+                            crate::WorkspaceWork::DebounceTimer { slot, .. } => {
+                                WorkspaceReply::DebounceTimerFired { slot }
+                            }
+                            other => {
+                                let (kind, target) = other.directive().unwrap();
+                                WorkspaceReply::DirectiveCompleted {
+                                    kind,
+                                    target: target.to_owned(),
+                                    error: None,
+                                }
+                            }
+                        })
+                    }
+                })
+                .unwrap(),
+        );
+        let act_flag = Arc::clone(&action_persist_called);
+        let action_center = Arc::new(
+            Engine::builder(ActionCenter::new())
+                .events(events)
+                .start(move |_, work, _| {
+                    let flag = Arc::clone(&act_flag);
+                    async move {
+                        Ok(match work {
+                            crate::ActionWork::PersistUnresolved { .. } => {
+                                flag.store(true, Ordering::Release);
+                                ActionReply::PersistFailed {
+                                    error: UiError::new(
+                                        UiErrorCode::Internal,
+                                        "simulated disk full",
+                                    ),
+                                }
+                            }
+                            crate::ActionWork::ExecuteCommand { command_id, .. }
+                            | crate::ActionWork::ExecuteWorkRating { command_id, .. } => {
+                                ActionReply::Failed {
+                                    command_id,
+                                    error: UiError::unsupported("unused"),
+                                }
+                            }
+                            crate::ActionWork::ReconcileCommand { command_id, .. } => {
+                                ActionReply::Reconciled {
+                                    command_id,
+                                    outcome: crate::ReconcileOutcome::ConfirmedNotApplied,
+                                }
+                            }
+                        })
+                    }
+                })
+                .unwrap(),
+        );
+        let thumbnails = Arc::new(
+            Engine::builder(ThumbnailWindowSession::new("c", ResourceBudget::default()))
+                .events(events)
+                .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
+                .unwrap(),
+        );
+
+        let coord =
+            TroveUiCoordinator::start(connection, workspace, action_center, thumbnails).unwrap();
+        let ws0 = coord.workspace().snapshot().unwrap().view;
+        let tab_id = ws0.active_tab_id.clone();
+        let mut view_pane_id = String::new();
+        ws0.tabs[&tab_id].root.for_each_pane(&mut |p| {
+            if p.is_view() {
+                view_pane_id = p.pane_id.clone();
+            }
+        });
+
+        // P1-12: First open_media_from_view BEFORE reconcile_panes retains target and delivers
+        // it immediately when reconcile_panes spawns the MediaStageSession!
+        let target1 = MediaOpenTarget {
+            session_id: "vs-1".into(),
+            query_generation: 1,
+            row_id: "r-first".into(),
+            title: "First Target".into(),
+            work_id: None,
+            artifact_id: None,
+            binding_id: None,
+            file_id: "file-first".into(),
+            expected_hash: "h-first".into(),
+            expected_size: 123,
+            alias_occurrence: None,
+            media_kind: crate::MediaItemKind::Video,
+        };
+        let spawned_media_pane = coord
+            .open_media_from_view(tab_id, view_pane_id, target1)
+            .await
+            .expect("open_media_from_view")
+            .expect("media pane id");
+        assert!(coord.media_panes().get(&spawned_media_pane).is_none());
+
+        let summary = coord
+            .reconcile_panes(
+                |_, sid| {
+                    let spec = app_builtin_views().into_iter().next().unwrap().spec;
+                    Ok(Arc::new(
+                        Engine::builder(ViewSession::new(sid, "recent_imports", spec))
+                            .events(events)
+                            .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
+                            .unwrap(),
+                    ))
+                },
+                |pid| {
+                    Ok(Arc::new(
+                        Engine::builder(MediaStageSession::new(pid.clone()))
+                            .events(events)
+                            .start(|_, work, _| async move {
+                                Ok(match work {
+                                    crate::MediaStageWork::OpenMedia {
+                                        media_generation, ..
+                                    } => MediaStageReply::MediaOpened {
+                                        media_generation,
+                                        duration_ms: None,
+                                    },
+                                    crate::MediaStageWork::DrainReads { .. } => {
+                                        MediaStageReply::ReadsDrained { error: None }
+                                    }
+                                    crate::MediaStageWork::StopAudio { .. } => {
+                                        MediaStageReply::AudioStopped { error: None }
+                                    }
+                                    crate::MediaStageWork::ReleaseSurfaces { .. } => {
+                                        MediaStageReply::SurfacesReleased { error: None }
+                                    }
+                                    crate::MediaStageWork::AwaitBackendClose { .. } => {
+                                        MediaStageReply::BackendClosed {
+                                            acknowledged: true,
+                                            error: None,
+                                        }
+                                    }
+                                    crate::MediaStageWork::CloseRustReader { .. } => {
+                                        MediaStageReply::RustReaderClosed { error: None }
+                                    }
+                                    _ => MediaStageReply::AudioStopped { error: None },
+                                })
+                            })
+                            .unwrap(),
+                    ))
+                },
+                |_| {
+                    Ok(Arc::new(
+                        Engine::builder(InspectorSession::new())
+                            .events(events)
+                            .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
+                            .unwrap(),
+                    ))
+                },
+            )
+            .await
+            .expect("reconcile");
+        assert!(summary.spawned_media_panes.contains(&spawned_media_pane));
+        let stage_snap = coord
+            .media_panes()
+            .get(&spawned_media_pane)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .view;
+        assert_eq!(
+            stage_snap
+                .current_target
+                .as_ref()
+                .map(|t| t.file_id.as_str()),
+            Some("file-first"),
+            "first media open target MUST be delivered upon reconcile spawn!"
+        );
+
+        // P0-10: Coordinator close runs domain cleanup intents (ThumbnailIntent::Close,
+        // ActionIntent::Close, WorkspaceIntent::CloseWorkspace) AND surfaces ActionCenter persist failure!
+        let mut thumb_events = coord.thumbnails().facts(0).expect("events enabled");
+        let report = coord.close().await;
+        while let Some(ev) = thumb_events.next().await {
+            if matches!(
+                ev,
+                rust_state::Event::Item {
+                    value: crate::ThumbnailFact::Closed,
+                    ..
+                }
+            ) {
+                thumb_closed.store(true, Ordering::Release);
+                break;
+            }
+        }
+        assert!(
+            thumb_closed.load(Ordering::Acquire),
+            "ThumbnailIntent::Close must run"
+        );
+        assert!(
+            action_persist_called.load(Ordering::Acquire),
+            "ActionIntent::Close must run"
+        );
+        assert!(
+            ws_persist_called.load(Ordering::Acquire),
+            "WorkspaceIntent::CloseWorkspace must run"
+        );
+        assert!(
+            !report.is_clean(),
+            "ActionCenter PersistFailed during close MUST make BarrierReport non-clean: {report:?}"
+        );
+        assert!(
+            coord
+                .retained_close_errors()
+                .iter()
+                .any(|e| e.contains("simulated disk full")),
+            "expected retained persist error: {:?}",
+            coord.retained_close_errors()
+        );
     }
 }

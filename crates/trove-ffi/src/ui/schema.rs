@@ -92,6 +92,20 @@ impl TypeRef {
         }
     }
 
+    fn swift_default_expr(&self) -> Option<&'static str> {
+        match self {
+            Self::Bool => Some("false"),
+            Self::I32 | Self::I64 | Self::U8 | Self::U32 | Self::U64 => Some("0"),
+            Self::F32 | Self::F64 => Some("0.0"),
+            Self::String | Self::PeerIdString => Some("\"\""),
+            Self::Option(_) => Some("nil"),
+            Self::Vec(_) => Some("[]"),
+            Self::Map(_) => Some("[:]"),
+            Self::JsonValue => Some(".null"),
+            Self::Named(_) => None,
+        }
+    }
+
     fn ts(&self) -> String {
         match self {
             Self::Bool => "boolean".into(),
@@ -114,6 +128,7 @@ pub struct FieldDef {
     pub json_name: &'static str,
     pub ty: TypeRef,
     pub optional_in_json: bool,
+    pub swift_default: Option<&'static str>,
 }
 
 impl FieldDef {
@@ -122,6 +137,7 @@ impl FieldDef {
             json_name,
             ty,
             optional_in_json: false,
+            swift_default: None,
         }
     }
 
@@ -130,14 +146,26 @@ impl FieldDef {
             json_name,
             ty: TypeRef::opt(ty),
             optional_in_json: true,
+            swift_default: Some("nil"),
         }
     }
 
     fn opt_default(json_name: &'static str, ty: TypeRef) -> Self {
+        let default = ty.swift_default_expr();
         Self {
             json_name,
             ty,
             optional_in_json: true,
+            swift_default: default,
+        }
+    }
+
+    fn opt_default_expr(json_name: &'static str, ty: TypeRef, expr: &'static str) -> Self {
+        Self {
+            json_name,
+            ty,
+            optional_in_json: true,
+            swift_default: Some(expr),
         }
     }
 }
@@ -388,7 +416,7 @@ pub fn canonical_schema() -> SchemaDocument {
         StringEnum(StringEnumDef {
             name: "DropEdge",
             doc: "Pane drag-drop docking edge.",
-            values: &["left", "right", "top", "bottom", "center"],
+            values: &["left", "right", "top", "bottom"],
         }),
         StringEnum(StringEnumDef {
             name: "WorkspaceDebounceSlot",
@@ -409,15 +437,16 @@ pub fn canonical_schema() -> SchemaDocument {
             name: "MediaPaneBinding",
             doc: "Immutable media pane binding serialized into `WorkspaceSnapshot`.",
             fields: vec![
+                FieldDef::req("title", T::String),
+                FieldDef::req("row_id", T::String),
                 FieldDef::opt("work_id", T::String),
                 FieldDef::opt("artifact_id", T::String),
                 FieldDef::opt("binding_id", T::String),
                 FieldDef::req("file_id", T::String),
                 FieldDef::req("expected_hash", T::String),
                 FieldDef::req("expected_size", T::U64),
-                FieldDef::opt("alias_occurrence", T::U32),
+                FieldDef::opt("alias_occurrence", T::String),
                 FieldDef::req("media_kind", T::Named("MediaItemKind")),
-                FieldDef::req("title", T::String),
             ],
         }),
         // ---- View Session, Multi-Level Group Headers & Bounded Column Restore (Sinks 6, 7, 9b, R4) ----
@@ -450,15 +479,42 @@ pub fn canonical_schema() -> SchemaDocument {
             doc: "Full-text search index readiness state.",
             values: &["ready", "preparing", "catching_up"],
         }),
-        StringEnum(StringEnumDef {
+        Struct(StructDef {
+            name: "ViewAnchor",
+            doc: "Stable anchor used to relocate the viewport after cursor invalidation.",
+            fields: vec![
+                FieldDef::req("row_id", T::String),
+                FieldDef::opt("last_known_keys", T::vec(T::JsonValue)),
+            ],
+        }),
+        TaggedEnum(TaggedEnumDef {
             name: "PageRequestDirection",
-            doc: "Pagination load direction.",
-            values: &["initial", "next", "previous", "reload_from_start"],
+            doc: "Pagination load direction matching `trove_ui::PageRequestDirection`.",
+            tag_field: "direction",
+            variants: vec![
+                TaggedVariantDef {
+                    tag_value: "initial",
+                    fields: vec![],
+                },
+                TaggedVariantDef {
+                    tag_value: "next",
+                    fields: vec![],
+                },
+                TaggedVariantDef {
+                    tag_value: "prev",
+                    fields: vec![],
+                },
+                TaggedVariantDef {
+                    tag_value: "relocate",
+                    fields: vec![FieldDef::req("anchor", T::Named("ViewAnchor"))],
+                },
+            ],
         }),
         Struct(StructDef {
             name: "Badge",
             doc: "Badge pill attached to a `ViewRow`.",
             fields: vec![
+                FieldDef::req("key", T::String),
                 FieldDef::req("label", T::String),
                 FieldDef::req("tone", T::Named("BadgeTone")),
             ],
@@ -470,9 +526,11 @@ pub fn canonical_schema() -> SchemaDocument {
                 FieldDef::req("file_id", T::String),
                 FieldDef::req("expected_hash", T::String),
                 FieldDef::req("expected_size", T::U64),
+                FieldDef::req("media_type", T::String),
                 FieldDef::req("media_kind", T::Named("MediaItemKind")),
-                FieldDef::opt("duration_ms", T::U64),
-                FieldDef::opt("page_count", T::U32),
+                FieldDef::opt("width", T::I64),
+                FieldDef::opt("height", T::I64),
+                FieldDef::opt("duration_ms", T::I64),
             ],
         }),
         Struct(StructDef {
@@ -536,14 +594,12 @@ pub fn canonical_schema() -> SchemaDocument {
             name: "ListColumnSpec",
             doc: "Single list column layout specification (Sink 9b).",
             fields: vec![
-                FieldDef::req("key", T::String),
+                FieldDef::req("field_key", T::String),
                 FieldDef::req("label", T::String),
-                FieldDef::req("visible", T::Bool),
-                FieldDef::req("pinned", T::Bool),
-                FieldDef::req("resizable", T::Bool),
                 FieldDef::req("width", T::F64),
                 FieldDef::req("min_width", T::F64),
-                FieldDef::req("max_width", T::F64),
+                FieldDef::req("sortable", T::Bool),
+                FieldDef::req("compact_priority", T::U8),
             ],
         }),
         Struct(StructDef {
@@ -555,11 +611,12 @@ pub fn canonical_schema() -> SchemaDocument {
             name: "ListColumnsLayoutSnapshot",
             doc: "Computed list columns layout for a viewport width.",
             fields: vec![
-                FieldDef::req("columns", T::vec(T::Named("ListColumnSpec"))),
+                FieldDef::req("is_compact", T::Bool),
+                FieldDef::req("show_sticky_header", T::Bool),
+                FieldDef::req("available_width", T::F64),
+                FieldDef::req("min_wide_width", T::F64),
                 FieldDef::req("visible_columns", T::vec(T::Named("ListColumnSpec"))),
-                FieldDef::req("total_width", T::F64),
-                FieldDef::req("viewport_width", T::F64),
-                FieldDef::req("horizontal_scroll_required", T::Bool),
+                FieldDef::req("overflow_to_inspector", T::vec(T::String)),
             ],
         }),
         // ---- Inspector & ActionCenter Rating/Undo Closed Loop (Sinks 3 & 9a) ----
@@ -752,7 +809,7 @@ pub fn canonical_schema() -> SchemaDocument {
                 FieldDef::req("file_id", T::String),
                 FieldDef::req("expected_hash", T::String),
                 FieldDef::req("expected_size", T::U64),
-                FieldDef::opt("alias_occurrence", T::U32),
+                FieldDef::opt("alias_occurrence", T::String),
                 FieldDef::req("media_kind", T::Named("MediaItemKind")),
             ],
         }),
@@ -769,21 +826,21 @@ pub fn canonical_schema() -> SchemaDocument {
                 FieldDef::req("playback_state", T::Named("PlaybackState")),
                 FieldDef::req("playback_intent", T::Named("PlaybackIntent")),
                 FieldDef::req("position_ms", T::U64),
-                FieldDef::req("target_position_ms", T::U64),
+                FieldDef::opt_default("target_position_ms", T::U64),
                 FieldDef::opt("restore_pending_position_ms", T::U64),
                 FieldDef::opt_default("position_is_explicit", T::Bool),
-                FieldDef::req("explicit_seek_epoch", T::U64),
+                FieldDef::opt_default("explicit_seek_epoch", T::U64),
                 FieldDef::opt_default("first_frame_rendered", T::Bool),
                 FieldDef::opt("duration_ms", T::U64),
                 FieldDef::req("volume", T::F32),
                 FieldDef::req("user_muted", T::Bool),
-                FieldDef::req("audio_owner", T::Bool),
+                FieldDef::opt_default_expr("audio_owner", T::Bool, "true"),
                 FieldDef::opt_default("effective_muted", T::Bool),
                 FieldDef::opt("last_rendered_frame_generation", T::U64),
                 FieldDef::opt("boundary_notice", T::Named("BoundaryNotice")),
-                FieldDef::req("has_prev_page", T::Bool),
-                FieldDef::req("has_next_page", T::Bool),
-                FieldDef::req("loading_boundary", T::Bool),
+                FieldDef::opt_default("has_prev_page", T::Bool),
+                FieldDef::opt_default("has_next_page", T::Bool),
+                FieldDef::opt_default("loading_boundary", T::Bool),
                 FieldDef::opt("boundary_request", T::JsonValue),
                 FieldDef::req("close_phase", T::Named("MediaStageClosePhase")),
             ],
@@ -864,6 +921,7 @@ pub fn canonical_schema() -> SchemaDocument {
                 FieldDef::req("retired_view_panes", T::vec(T::String)),
                 FieldDef::req("retired_media_panes", T::vec(T::String)),
                 FieldDef::req("retired_inspector_panes", T::vec(T::String)),
+                FieldDef::opt_default("retirement_errors", T::vec(T::String)),
             ],
         }),
         // ---- Dual-Class Command Journal (Sink 10a) ----
@@ -910,14 +968,12 @@ pub fn canonical_schema() -> SchemaDocument {
         }),
         Struct(StructDef {
             name: "SaveAsCheckpointTicket",
-            doc: "Atomic CAS checkpoint ticket guarding one in-flight Save-As commit (Sink 10a).",
+            doc: "Opaque single-use CAS checkpoint ticket handle guarding one in-flight Save-As commit (Sink 10a).",
             fields: vec![
                 FieldDef::req("token", T::String),
                 FieldDef::req("library_identity", T::String),
                 FieldDef::req("key", T::Named("PendingSaveAsKey")),
                 FieldDef::req("command", T::Named("PendingSaveAsCommand")),
-                FieldDef::opt("expected_prior_json", T::String),
-                FieldDef::req("next_envelope_json", T::String),
             ],
         }),
         // ---- Portable Management Core & R3 Pending-Work Updates (Sink 10b + R3) ----
@@ -1265,6 +1321,10 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                     let prop = swift_escape_ident(&snake_to_camel(f.json_name));
                     writeln!(out, "        let {prop}: {}", f.ty.swift()).unwrap();
                 }
+                let has_defaulted_non_optional = s
+                    .fields
+                    .iter()
+                    .any(|f| f.optional_in_json && !matches!(f.ty, TypeRef::Option(_)));
                 if !s.fields.is_empty() {
                     writeln!(out).unwrap();
                     writeln!(out, "        enum CodingKeys: String, CodingKey {{").unwrap();
@@ -1274,6 +1334,70 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                             writeln!(out, "            case {prop}").unwrap();
                         } else {
                             writeln!(out, "            case {prop} = \"{}\"", f.json_name).unwrap();
+                        }
+                    }
+                    writeln!(out, "        }}").unwrap();
+                }
+                if has_defaulted_non_optional {
+                    writeln!(out).unwrap();
+                    let params: Vec<String> = s
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            let prop = swift_escape_ident(&snake_to_camel(f.json_name));
+                            if let Some(def) = f.swift_default {
+                                format!("{prop}: {} = {def}", f.ty.swift())
+                            } else {
+                                format!("{prop}: {}", f.ty.swift())
+                            }
+                        })
+                        .collect();
+                    writeln!(out, "        init({}) {{", params.join(", ")).unwrap();
+                    for f in &s.fields {
+                        let prop = swift_escape_ident(&snake_to_camel(f.json_name));
+                        writeln!(out, "            self.{prop} = {prop}").unwrap();
+                    }
+                    writeln!(out, "        }}").unwrap();
+                    writeln!(out).unwrap();
+                    writeln!(out, "        init(from decoder: Decoder) throws {{").unwrap();
+                    writeln!(
+                        out,
+                        "            let c = try decoder.container(keyedBy: CodingKeys.self)"
+                    )
+                    .unwrap();
+                    for f in &s.fields {
+                        let prop = swift_escape_ident(&snake_to_camel(f.json_name));
+                        match &f.ty {
+                            TypeRef::Option(inner) => {
+                                writeln!(
+                                    out,
+                                    "            self.{prop} = try c.decodeIfPresent({}.self, forKey: .{prop})",
+                                    inner.swift()
+                                )
+                                .unwrap();
+                            }
+                            _ if f.optional_in_json => {
+                                let def = f.swift_default.unwrap_or_else(|| {
+                                    panic!(
+                                        "missing swift default expression for `{}.{}`",
+                                        s.name, f.json_name
+                                    )
+                                });
+                                writeln!(
+                                    out,
+                                    "            self.{prop} = try c.decodeIfPresent({}.self, forKey: .{prop}) ?? {def}",
+                                    f.ty.swift()
+                                )
+                                .unwrap();
+                            }
+                            _ => {
+                                writeln!(
+                                    out,
+                                    "            self.{prop} = try c.decode({}.self, forKey: .{prop})",
+                                    f.ty.swift()
+                                )
+                                .unwrap();
+                            }
                         }
                     }
                     writeln!(out, "        }}").unwrap();
@@ -1541,17 +1665,19 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use trove_core::ItemPeerVersion;
+    use trove_core::library::views::ViewAnchor;
     use trove_ui::{
-        ActionCategory, Capabilities, ColumnAnchorRestoreSnapshot, ColumnAnchorRestoreTarget,
-        ConnectionPhase, ConnectionSnapshot, CoordinatorSnapshot, FrozenActionTarget,
-        FrozenWriteTarget, JournalCommandStatus, ListColumnPreferences, ManagementTransportKind,
-        MediaItemKind, MediaOpenTarget, MediaStageClosePhase, MediaStageSnapshot,
-        OrdinaryJournalEntry, PaneReconcileSummary, PendingSaveAsCommand, PendingSaveAsKey,
-        PlaybackIntent, PlaybackState, ReadyColumnAnchor, RenderedRowGroup, ResourceBudget,
-        SaveAsCheckpointTicket, SectionSnapshot, SyncCommitRecord, SyncCommitState,
-        ThumbnailDerivationKind, ThumbnailKey, ThumbnailPixelTier, ThumbnailRequest,
-        UiDebounceDeadline, UiError, UndoToken, WorkRatingContext, WorkRatingInput,
-        WorkspaceDebounceSlot,
+        ActionCategory, Badge, BadgeTone, Capabilities, ColumnAnchorRestoreSnapshot,
+        ColumnAnchorRestoreTarget, ConnectionPhase, ConnectionSnapshot, CoordinatorSnapshot,
+        DropEdge, FrozenActionTarget, FrozenWriteTarget, JournalCommandStatus,
+        ListColumnPreferences, ListColumnSpec, ListColumnsLayoutSnapshot, ManagementTransportKind,
+        MediaItemKind, MediaOpenTarget, MediaPaneBinding, MediaRef, MediaStageClosePhase,
+        MediaStageCloseReport, MediaStageSnapshot, OrdinaryJournalEntry, PageRequestDirection,
+        PaneReconcileSummary, PendingSaveAsCommand, PendingSaveAsKey, PlaybackIntent,
+        PlaybackState, ReadyColumnAnchor, RenderedRowGroup, ResourceBudget, SaveAsCheckpointTicket,
+        SectionSnapshot, SyncCommitRecord, SyncCommitState, ThumbnailDerivationKind, ThumbnailKey,
+        ThumbnailPixelTier, ThumbnailRequest, UiDebounceDeadline, UiError, UndoToken,
+        WorkRatingContext, WorkRatingInput, WorkspaceDebounceSlot,
     };
 
     fn assert_struct_fields_match_json(
@@ -1900,11 +2026,193 @@ mod tests {
                     awaiting_reconcile: false,
                     reason: None,
                 },
-                expected_prior_json: None,
-                next_envelope_json: "{}".into(),
             })
             .unwrap(),
         );
+        // P1-16 parity checks for ALL fixed structs & omitted-default serialization cases!
+        let prefs = ListColumnPreferences::default();
+        assert_struct_fields_match_json(
+            &doc,
+            "ListColumnSpec",
+            &serde_json::to_value(&prefs.columns[0]).unwrap(),
+        );
+        assert_struct_fields_match_json(
+            &doc,
+            "ListColumnsLayoutSnapshot",
+            &serde_json::to_value(prefs.layout_for_width(480.0)).unwrap(),
+        );
+        assert_struct_fields_match_json(
+            &doc,
+            "Badge",
+            &serde_json::to_value(Badge {
+                key: "rating".into(),
+                label: "5★".into(),
+                tone: BadgeTone::Accent,
+            })
+            .unwrap(),
+        );
+        assert_struct_fields_match_json(
+            &doc,
+            "MediaRef",
+            &serde_json::to_value(MediaRef {
+                file_id: "f1".into(),
+                expected_hash: "h1".into(),
+                expected_size: 4096,
+                media_type: "video/mp4".into(),
+                media_kind: MediaItemKind::Video,
+                width: Some(1920),
+                height: Some(1080),
+                duration_ms: Some(12_000),
+            })
+            .unwrap(),
+        );
+        assert_struct_fields_match_json(
+            &doc,
+            "MediaPaneBinding",
+            &serde_json::to_value(MediaPaneBinding {
+                title: "Clip".into(),
+                row_id: "row-1".into(),
+                work_id: Some("w1".into()),
+                artifact_id: Some("a1".into()),
+                binding_id: Some("b1".into()),
+                file_id: "f1".into(),
+                expected_hash: "h1".into(),
+                expected_size: 1024,
+                alias_occurrence: Some("occ-1".into()),
+                media_kind: MediaItemKind::Video,
+            })
+            .unwrap(),
+        );
+        assert_struct_fields_match_json(
+            &doc,
+            "MediaOpenTarget",
+            &serde_json::to_value(MediaOpenTarget {
+                session_id: "vs-1".into(),
+                query_generation: 1,
+                row_id: "r1".into(),
+                title: "Video".into(),
+                work_id: None,
+                artifact_id: None,
+                binding_id: None,
+                file_id: "f1".into(),
+                expected_hash: "h1".into(),
+                expected_size: 42,
+                alias_occurrence: Some("occ-2".into()),
+                media_kind: MediaItemKind::Video,
+            })
+            .unwrap(),
+        );
+        // Omitted default fields parity (skip_serializing_if = "Vec::is_empty" / "is_false")
+        assert_struct_fields_match_json(
+            &doc,
+            "RenderedRowGroup",
+            &serde_json::to_value(RenderedRowGroup {
+                id: "flat".into(),
+                group_path: Vec::new(),
+                ancestor_headers: Vec::new(),
+                header: None,
+                flat_row_offset: 0,
+                row_count: 1,
+            })
+            .unwrap(),
+        );
+        assert_struct_fields_match_json(
+            &doc,
+            "ColumnAnchorRestoreSnapshot",
+            &serde_json::to_value(ColumnAnchorRestoreSnapshot {
+                pending_count: 0,
+                rounds_used: 0,
+                max_rounds: 16,
+                ready_anchors: Vec::new(),
+            })
+            .unwrap(),
+        );
+        assert_struct_fields_match_json(
+            &doc,
+            "MediaStageCloseReport",
+            &serde_json::to_value(MediaStageCloseReport {
+                pane_id: "mp-1".into(),
+                read_errors: Vec::new(),
+                backend_errors: Vec::new(),
+                cleanup_errors: Vec::new(),
+                coalesced_close_requests: 0,
+                skipped_rust_reader_close: false,
+            })
+            .unwrap(),
+        );
+        assert_struct_fields_match_json(
+            &doc,
+            "PaneReconcileSummary",
+            &serde_json::to_value(PaneReconcileSummary {
+                retirement_errors: vec!["err-1".into()],
+                ..PaneReconcileSummary::default()
+            })
+            .unwrap(),
+        );
+        // Tagged enum PageRequestDirection exact parity across ALL 4 variants!
+        assert_eq!(
+            serde_json::to_value(PageRequestDirection::Initial).unwrap(),
+            serde_json::json!({ "direction": "initial" })
+        );
+        assert_eq!(
+            serde_json::to_value(PageRequestDirection::Next).unwrap(),
+            serde_json::json!({ "direction": "next" })
+        );
+        assert_eq!(
+            serde_json::to_value(PageRequestDirection::Prev).unwrap(),
+            serde_json::json!({ "direction": "prev" })
+        );
+        let relocate = serde_json::to_value(PageRequestDirection::Relocate {
+            anchor: ViewAnchor {
+                row_id: "row-9".into(),
+                last_known_keys: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(relocate["direction"], serde_json::json!("relocate"));
+        assert_struct_fields_match_json(&doc, "ViewAnchor", &relocate["anchor"]);
+        // DropEdge has ONLY left | right | top | bottom (no center)!
+        for (edge, wire) in [
+            (DropEdge::Left, "left"),
+            (DropEdge::Right, "right"),
+            (DropEdge::Top, "top"),
+            (DropEdge::Bottom, "bottom"),
+        ] {
+            assert_eq!(serde_json::to_value(edge).unwrap(), serde_json::json!(wire));
+        }
+        // Verify Swift generator emits `init(from decoder: Decoder)` + `decodeIfPresent` for
+        // structs with defaulted non-optional fields!
+        let rendered_swift = render_swift(&doc);
+        assert!(rendered_swift.contains(
+            "self.groupPath = try c.decodeIfPresent([String].self, forKey: .groupPath) ?? []"
+        ));
+        assert!(rendered_swift.contains("self.readyAnchors = try c.decodeIfPresent([ReadyColumnAnchor].self, forKey: .readyAnchors) ?? []"));
+        assert!(rendered_swift.contains("self.skippedRustReaderClose = try c.decodeIfPresent(Bool.self, forKey: .skippedRustReaderClose) ?? false"));
+        assert!(rendered_swift.contains(
+            "self.audioOwner = try c.decodeIfPresent(Bool.self, forKey: .audioOwner) ?? true"
+        ));
+        assert!(rendered_swift.contains("self.effectiveMuted = try c.decodeIfPresent(Bool.self, forKey: .effectiveMuted) ?? false"));
+        assert!(rendered_swift.contains("self.retirementErrors = try c.decodeIfPresent([String].self, forKey: .retirementErrors) ?? []"));
+        assert!(!rendered_swift.contains("case center"));
+        assert!(rendered_swift.contains("let fieldKey: String"));
+        assert!(rendered_swift.contains("let compactPriority: UInt8"));
+        assert!(rendered_swift.contains("let aliasOccurrence: String?"));
+        let _ = ListColumnSpec {
+            field_key: "work.title".into(),
+            label: "Title".into(),
+            width: 240.0,
+            min_width: 160.0,
+            sortable: true,
+            compact_priority: 0,
+        };
+        let _ = ListColumnsLayoutSnapshot {
+            is_compact: false,
+            show_sticky_header: true,
+            available_width: 800.0,
+            min_wide_width: 500.0,
+            visible_columns: Vec::new(),
+            overflow_to_inspector: Vec::new(),
+        };
         assert_struct_fields_match_json(
             &doc,
             "PendingWorkSnapshot",

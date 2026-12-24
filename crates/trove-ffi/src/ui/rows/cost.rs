@@ -284,12 +284,11 @@ fn measure_view_case(
             event_cursor: LARGE,
             generation: 1,
         };
-        Frame::from_typed_view(pmeta, snapshots[case - 1].clone(), SESSION, None).unwrap()
+        Frame::from_typed_view(pmeta, &snapshots[case - 1], SESSION, None).unwrap()
     });
     let mut display = cursor.map_or(Value::Null, |r| expected_values[r as usize].clone());
-    // Prepare owned input snapshot BEFORE the timed measurement region (just as Engine
-    // already owns `batch.view` before passing it into the boundary projector).
-    let input_view = snapshots[case].clone();
+    // Measure the ACTUAL production borrowed `&ViewSnapshot` path (zero hidden pre-cloning, P1-17)!
+    let input_view: &ViewSnapshot = &snapshots[case];
 
     let (result, total_stats) = test_alloc::measure_alloc(|| {
         let t0 = Instant::now();
@@ -304,7 +303,7 @@ fn measure_view_case(
                         pending_revision: 0,
                         event_cursor: LARGE,
                         decision_json: None,
-                        json: serde_json::to_string(&input_view).unwrap(),
+                        json: serde_json::to_string(input_view).unwrap(),
                     };
                     let d = Delivery::Full(env.revision, env.generation, env.json.clone());
                     (d, None, None, Some(env))
@@ -318,7 +317,7 @@ fn measure_view_case(
                         pending_revision: 0,
                         event_cursor: LARGE,
                         decision_json: None,
-                        json: serde_json::to_string(&input_view).unwrap(),
+                        json: serde_json::to_string(input_view).unwrap(),
                     };
                     let frame =
                         Frame::new(env, Layout::View, SESSION, prior_stage2.as_deref()).unwrap();
@@ -382,9 +381,9 @@ fn measure_view_case(
     let _ = total_stats;
     assert_eq!(result.0, expected_values[case]);
 
-    // Second clean pass for exact non-nested total frame allocation!
+    // Second clean pass for exact non-nested total frame allocation on borrowed `&ViewSnapshot`!
     let mut display2 = cursor.map_or(Value::Null, |r| expected_values[r as usize].clone());
-    let input_view2 = snapshots[case].clone();
+    let input_view2: &ViewSnapshot = &snapshots[case];
     let ((wire_bytes, total_ns), full_alloc) = test_alloc::measure_alloc(|| {
         let t0 = Instant::now();
         let (delivery, keep_r1, keep_s2, keep_full) = match mode {
@@ -397,7 +396,7 @@ fn measure_view_case(
                     pending_revision: 0,
                     event_cursor: LARGE,
                     decision_json: None,
-                    json: serde_json::to_string(&input_view2).unwrap(),
+                    json: serde_json::to_string(input_view2).unwrap(),
                 };
                 let d = Delivery::Full(env.revision, env.generation, env.json.clone());
                 (d, None, None, Some(env))
@@ -411,7 +410,7 @@ fn measure_view_case(
                     pending_revision: 0,
                     event_cursor: LARGE,
                     decision_json: None,
-                    json: serde_json::to_string(&input_view2).unwrap(),
+                    json: serde_json::to_string(input_view2).unwrap(),
                 };
                 let frame =
                     Frame::new(env, Layout::View, SESSION, prior_stage2.as_deref()).unwrap();
@@ -526,12 +525,12 @@ fn r1_typed_projection_beats_baselines_and_keeps_single_row_kb() {
         event_cursor: 0,
         generation: 0,
     };
-    let f0 = Frame::from_typed_activity(meta0, act[0].clone(), &[], SESSION, None).unwrap();
+    let f0 = Frame::from_typed_activity(meta0, &act[0], &[], SESSION, None).unwrap();
     let meta1 = FrameMeta {
         revision: 1,
         ..meta0
     };
-    let next_act = act[1].clone();
+    let next_act = &act[1];
     let (patch_wire, single_stats) = test_alloc::measure_alloc(|| {
         let f1 = Frame::from_typed_activity(meta1, next_act, &[], SESSION, Some(&f0)).unwrap();
         let frame = f1.read(SESSION, Some(0));

@@ -104,7 +104,7 @@ export type SidebarPinState = "icon_only" | "normal" | "unpinned";
 export type SplitAxis = "horizontal" | "vertical";
 
 /** Pane drag-drop docking edge. */
-export type DropEdge = "left" | "right" | "top" | "bottom" | "center";
+export type DropEdge = "left" | "right" | "top" | "bottom";
 
 /** R4 logical-clock debounce slot owned by `WorkspaceSession`. */
 export type WorkspaceDebounceSlot = "divider" | "zoom";
@@ -119,15 +119,16 @@ export interface LayoutRect {
 
 /** Immutable media pane binding serialized into `WorkspaceSnapshot`. */
 export interface MediaPaneBinding {
+  readonly title: string;
+  readonly row_id: string;
   readonly work_id?: string | null;
   readonly artifact_id?: string | null;
   readonly binding_id?: string | null;
   readonly file_id: string;
   readonly expected_hash: string;
   readonly expected_size: number;
-  readonly alias_occurrence?: number | null;
+  readonly alias_occurrence?: string | null;
   readonly media_kind: MediaItemKind;
-  readonly title: string;
 }
 
 /** View layout presentation mode. */
@@ -142,11 +143,22 @@ export type BadgeTone = "neutral" | "accent" | "success" | "warning" | "error";
 /** Full-text search index readiness state. */
 export type SearchReadinessPhase = "ready" | "preparing" | "catching_up";
 
-/** Pagination load direction. */
-export type PageRequestDirection = "initial" | "next" | "previous" | "reload_from_start";
+/** Stable anchor used to relocate the viewport after cursor invalidation. */
+export interface ViewAnchor {
+  readonly row_id: string;
+  readonly last_known_keys?: readonly (unknown)[] | null;
+}
+
+/** Pagination load direction matching `trove_ui::PageRequestDirection`. */
+export type PageRequestDirection =
+  | { readonly direction: "initial" }
+  | { readonly direction: "next" }
+  | { readonly direction: "prev" }
+  | { readonly direction: "relocate"; readonly anchor: ViewAnchor };
 
 /** Badge pill attached to a `ViewRow`. */
 export interface Badge {
+  readonly key: string;
   readonly label: string;
   readonly tone: BadgeTone;
 }
@@ -156,9 +168,11 @@ export interface MediaRef {
   readonly file_id: string;
   readonly expected_hash: string;
   readonly expected_size: number;
+  readonly media_type: string;
   readonly media_kind: MediaItemKind;
+  readonly width?: number | null;
+  readonly height?: number | null;
   readonly duration_ms?: number | null;
-  readonly page_count?: number | null;
 }
 
 /** Section metadata emitted by Rust view queries. */
@@ -210,14 +224,12 @@ export interface ColumnAnchorRestoreSnapshot {
 
 /** Single list column layout specification (Sink 9b). */
 export interface ListColumnSpec {
-  readonly key: string;
+  readonly field_key: string;
   readonly label: string;
-  readonly visible: boolean;
-  readonly pinned: boolean;
-  readonly resizable: boolean;
   readonly width: number;
   readonly min_width: number;
-  readonly max_width: number;
+  readonly sortable: boolean;
+  readonly compact_priority: number;
 }
 
 /** Device-local list column preferences persisted via Rust `UiStoragePort` (Sink 9b). */
@@ -227,11 +239,12 @@ export interface ListColumnPreferences {
 
 /** Computed list columns layout for a viewport width. */
 export interface ListColumnsLayoutSnapshot {
-  readonly columns: readonly (ListColumnSpec)[];
+  readonly is_compact: boolean;
+  readonly show_sticky_header: boolean;
+  readonly available_width: number;
+  readonly min_wide_width: number;
   readonly visible_columns: readonly (ListColumnSpec)[];
-  readonly total_width: number;
-  readonly viewport_width: number;
-  readonly horizontal_scroll_required: boolean;
+  readonly overflow_to_inspector: readonly (string)[];
 }
 
 /** Canonical command category. */
@@ -337,7 +350,7 @@ export interface MediaOpenTarget {
   readonly file_id: string;
   readonly expected_hash: string;
   readonly expected_size: number;
-  readonly alias_occurrence?: number | null;
+  readonly alias_occurrence?: string | null;
   readonly media_kind: MediaItemKind;
 }
 
@@ -352,21 +365,21 @@ export interface MediaStageSnapshot {
   readonly playback_state: PlaybackState;
   readonly playback_intent: PlaybackIntent;
   readonly position_ms: number;
-  readonly target_position_ms: number;
+  readonly target_position_ms?: number;
   readonly restore_pending_position_ms?: number | null;
   readonly position_is_explicit?: boolean;
-  readonly explicit_seek_epoch: number;
+  readonly explicit_seek_epoch?: number;
   readonly first_frame_rendered?: boolean;
   readonly duration_ms?: number | null;
   readonly volume: number;
   readonly user_muted: boolean;
-  readonly audio_owner: boolean;
+  readonly audio_owner?: boolean;
   readonly effective_muted?: boolean;
   readonly last_rendered_frame_generation?: number | null;
   readonly boundary_notice?: BoundaryNotice | null;
-  readonly has_prev_page: boolean;
-  readonly has_next_page: boolean;
-  readonly loading_boundary: boolean;
+  readonly has_prev_page?: boolean;
+  readonly has_next_page?: boolean;
+  readonly loading_boundary?: boolean;
   readonly boundary_request?: unknown | null;
   readonly close_phase: MediaStageClosePhase;
 }
@@ -429,6 +442,7 @@ export interface PaneReconcileSummary {
   readonly retired_view_panes: readonly (string)[];
   readonly retired_media_panes: readonly (string)[];
   readonly retired_inspector_panes: readonly (string)[];
+  readonly retirement_errors?: readonly (string)[];
 }
 
 /** Durably persisted ordinary command lifecycle status. */
@@ -464,14 +478,12 @@ export interface PendingSaveAsCommand {
   readonly reason?: string | null;
 }
 
-/** Atomic CAS checkpoint ticket guarding one in-flight Save-As commit (Sink 10a). */
+/** Opaque single-use CAS checkpoint ticket handle guarding one in-flight Save-As commit (Sink 10a). */
 export interface SaveAsCheckpointTicket {
   readonly token: string;
   readonly library_identity: string;
   readonly key: PendingSaveAsKey;
   readonly command: PendingSaveAsCommand;
-  readonly expected_prior_json?: string | null;
-  readonly next_envelope_json: string;
 }
 
 /** Platform transport attached to `PortableManagementCore` (Sink 10b). */

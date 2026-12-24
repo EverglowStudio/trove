@@ -257,11 +257,19 @@ impl TroveUiCommandJournal {
         serde_json::to_string(&ticket).map_err(UiFfiError::serialization)
     }
 
-    /// Atomically commit a previously prepared `SaveAsCheckpointTicket` JSON via CAS.
+    /// Atomically commit a previously prepared single-use `SaveAsCheckpointTicket` JSON via CAS.
+    /// Rejects forged, tampered, reused, or stale tickets fail-closed.
     pub fn commit_save_as_checkpoint_json(&self, ticket_json: String) -> Result<(), UiFfiError> {
         let ticket: SaveAsCheckpointTicket =
             serde_json::from_str(&ticket_json).map_err(UiFfiError::invalid_json)?;
         self.inner.commit_save_as_checkpoint(&ticket)?;
+        Ok(())
+    }
+
+    /// Atomically commit a previously prepared single-use Save-As checkpoint strictly by
+    /// its opaque Rust-issued `token`.
+    pub fn commit_save_as_checkpoint_token(&self, token: String) -> Result<(), UiFfiError> {
+        self.inner.commit_save_as_checkpoint_by_token(&token)?;
         Ok(())
     }
 

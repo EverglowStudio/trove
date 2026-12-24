@@ -4,7 +4,8 @@
 //! from platform transport executors (`UnixUds` / `HttpsConnect` / `WebWorkerBridge` / `HostClaim`).
 
 use super::{
-    ClosableSession, UiCloseReport, UiDiagnostics, UiFfiError,
+    AppCoordinator, ClosableSession, MANAGEMENT_OPS_CLOSE_TIMEOUT, ManagementScope, RetainedDrain,
+    UiCloseReport, UiDiagnostics, UiFfiError,
     coordinator::barrier_report_to_ui_close,
     session::{PendingWorkSnapshotWire, format_pending_update_event},
 };
@@ -24,7 +25,8 @@ use trove_ui::{
     ActivityIntent, ActivityReply, Capabilities, ManagementTransportExecutor,
     ManagementTransportKind, ManagementTransportRequest, ManagementTransportResponse,
     PortableManagementCore, RouteOpsIntent, RouteOpsReply, SubscriptionOpsIntent,
-    SubscriptionOpsReply, UiError, UiErrorCode,
+    SubscriptionOpsReply, UiError, UiErrorCode, sanitize_activity_reply, sanitize_route_reply,
+    sanitize_subscription_reply, static_management_error_message,
 };
 #[cfg(unix)]
 use weft_core::{ConnectError, client::Client, transport::Transport};
@@ -71,7 +73,8 @@ fn ffi_to_ui_error(err: UiFfiError) -> UiError {
         UiFfiError::Closed => UiErrorCode::Closed,
         UiFfiError::Internal { .. } => UiErrorCode::Internal,
     };
-    UiError::new(code, err.to_string())
+    // P0-4: NEVER leak arbitrary callback error strings into management snapshots!
+    UiError::new(code, static_management_error_message(code))
 }
 
 fn claim_error_to_ffi(err: ClaimError) -> UiFfiError {
@@ -114,10 +117,11 @@ impl ManagementTransportExecutor for ForeignManagementTransportExecutor {
     ) -> BoxFuture<'static, Result<ManagementTransportResponse, UiError>> {
         let callback = Arc::clone(&self.callback);
         Box::pin(async move {
-            let request_json = serde_json::to_string(&request).map_err(|err| {
+            let request_json = serde_json::to_string(&request).map_err(|_| {
+                // P0-4: never leak serde diagnostics carrying secret URLs/tokens.
                 UiError::new(
                     UiErrorCode::Internal,
-                    format!("serialize transport request: {err}"),
+                    static_management_error_message(UiErrorCode::Internal),
                 )
             })?;
             let token = Arc::new(MediaReadCancellation { inner: cancel });
@@ -125,8 +129,10 @@ impl ManagementTransportExecutor for ForeignManagementTransportExecutor {
                 .execute_json(request_json, token)
                 .await
                 .map_err(ffi_to_ui_error)?;
-            serde_json::from_str(&response_json).map_err(|err| {
-                UiError::invalid_argument(format!("invalid transport response JSON: {err}"))
+            serde_json::from_str(&response_json).map_err(|_| {
+                UiError::invalid_argument(static_management_error_message(
+                    UiErrorCode::InvalidArgument,
+                ))
             })
         })
     }
@@ -158,6 +164,167 @@ fn domain_session_owner(domain: Domain) -> (u64, &'static str) {
     }
 }
 
+/// Independently owned drain & acknowledgement endpoint retained in `ChildRegistry`
+/// until every claimed host task settles so dropping `TroveUiPortableManagement` can
+/// NEVER abandon claimed work or bypass `TroveUiApp::close()` drain (P0-1).
+pub(super) struct PortableManagementDrain {
+    inner: Arc<PortableManagementCore>,
+    #[cfg(unix)]
+    client_handle: Mutex<Option<Client>>,
+    on_close: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+    closed_flag: Arc<AtomicBool>,
+    handle_dropped: Arc<AtomicBool>,
+    terminal: AtomicBool,
+    close_once: Arc<OnceLock<rust_runtime::SharedTask<UiCloseReport>>>,
+}
+
+impl PortableManagementDrain {
+    fn unsettled_summary(&self) -> Vec<(String, u64)> {
+        let (subs, routes, act) = self.inner.unsettled_claimed_tasks();
+        let mut out = Vec::with_capacity(subs.len() + routes.len() + act.len());
+        for t in subs {
+            out.push(("subscriptions".into(), t.id));
+        }
+        for t in routes {
+            out.push(("routes".into(), t.id));
+        }
+        for t in act {
+            out.push(("activity".into(), t.id));
+        }
+        out
+    }
+
+    async fn close_retained(&self) -> UiCloseReport {
+        self.closed_flag.store(true, Ordering::Release);
+        let inner = Arc::clone(&self.inner);
+        let notify = Arc::clone(self.inner.settled_notify());
+
+        // Wait up to MANAGEMENT_OPS_CLOSE_TIMEOUT for all claimed host tasks to settle
+        // via handle or retained ChildRegistry acknowledgement endpoints. NEVER force-cancel!
+        if inner.has_unsettled_claimed_tasks() {
+            inner.begin_close_engines();
+            let _ = weft_core::timeout(MANAGEMENT_OPS_CLOSE_TIMEOUT, async {
+                loop {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !inner.has_unsettled_claimed_tasks() {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
+            if inner.has_unsettled_claimed_tasks() {
+                let remaining = self.unsettled_summary();
+                let ids: Vec<u64> = remaining.iter().map(|(_, id)| *id).collect();
+                let reason = if self.handle_dropped.load(Ordering::Acquire) {
+                    format!(
+                        "portable_management handle dropped with {} unsettled claimed host task(s): {:?}",
+                        ids.len(),
+                        ids
+                    )
+                } else {
+                    format!(
+                        "portable_management close timed out with {} unsettled claimed host task(s): {:?}",
+                        ids.len(),
+                        ids
+                    )
+                };
+                // Keep `terminal == false` so ChildRegistry retains the ack endpoint!
+                return UiCloseReport {
+                    clean: false,
+                    errors: vec![reason],
+                };
+            }
+        }
+
+        #[cfg(unix)]
+        let client = self
+            .client_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let on_close = self
+            .on_close
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let task = self.close_once.get_or_init(|| {
+            rust_runtime::spawn(async move {
+                let report = barrier_report_to_ui_close(inner.close().await);
+                #[cfg(unix)]
+                if let Some(client) = client {
+                    client.close().await;
+                }
+                if let Some(cb) = on_close {
+                    cb();
+                }
+                report
+            })
+            .shared()
+        });
+        let report = match task.wait().await.business {
+            Ok(report) => report,
+            Err(err) => UiCloseReport {
+                clean: false,
+                errors: vec![err.to_string()],
+            },
+        };
+        self.terminal.store(true, Ordering::Release);
+        report
+    }
+
+    fn on_handle_drop(&self) {
+        self.closed_flag.store(true, Ordering::Release);
+        self.handle_dropped.store(true, Ordering::Release);
+        self.inner.begin_close_engines();
+        if let Some(cb) = self
+            .on_close
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            cb();
+        }
+        self.inner.settled_notify().notify_waiters();
+    }
+}
+
+impl ClosableSession for PortableManagementDrain {
+    fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
+        Box::pin(self.close_retained())
+    }
+}
+
+impl RetainedDrain for PortableManagementDrain {
+    fn is_terminal(&self) -> bool {
+        self.terminal.load(Ordering::Acquire)
+    }
+
+    fn acknowledge_cancelled_task(&self, domain: &str, task_id: u64) -> Result<bool, UiFfiError> {
+        let Ok(domain) = parse_domain(domain) else {
+            return Ok(false);
+        };
+        let (owner, _) = domain_session_owner(domain);
+        let task = TaskRef {
+            session: owner,
+            generation: 1,
+            id: task_id,
+        };
+        let acked = match domain {
+            Domain::Subscriptions => self.inner.acknowledge_cancelled_subscriptions(&[task]),
+            Domain::Routes => self.inner.acknowledge_cancelled_routes(&[task]),
+            Domain::Activity => self.inner.acknowledge_cancelled_activity(&[task]),
+        };
+        Ok(acked > 0)
+    }
+
+    fn unsettled_claimed_summary(&self) -> Vec<(String, u64)> {
+        self.unsettled_summary()
+    }
+}
+
 /// Portable UniFFI handle over Rust's [`PortableManagementCore`] (Native + WASM).
 ///
 /// Works across ALL modes with a single unified handle (ZERO Unix dual-track):
@@ -168,60 +335,157 @@ fn domain_session_owner(domain: Domain) -> (u64, &'static str) {
 #[derive(uniffi::Object)]
 pub struct TroveUiPortableManagement {
     inner: Arc<PortableManagementCore>,
+    coordinator: Arc<AppCoordinator>,
+    bound_node_id: String,
+    bound_authority: Mutex<Option<(ManagementScope, u64)>>,
+    revoked_by_retarget: AtomicBool,
     #[cfg(unix)]
     paired_library: Option<Arc<TroveLibrary>>,
-    #[cfg(unix)]
-    client_handle: Mutex<Option<Client>>,
-    closed_flag: AtomicBool,
-    on_close: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
-    close_once: Arc<OnceLock<rust_runtime::SharedTask<UiCloseReport>>>,
+    closed_flag: Arc<AtomicBool>,
+    pub(super) drain: Arc<PortableManagementDrain>,
 }
 
 impl TroveUiPortableManagement {
-    pub(super) fn from_core(inner: Arc<PortableManagementCore>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            #[cfg(unix)]
-            paired_library: None,
+    pub(super) fn from_core(
+        inner: Arc<PortableManagementCore>,
+        coordinator: Arc<AppCoordinator>,
+        bound_node_id: String,
+        initial_authority: Option<(ManagementScope, u64)>,
+    ) -> Arc<Self> {
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(PortableManagementDrain {
+            inner: Arc::clone(&inner),
             #[cfg(unix)]
             client_handle: Mutex::new(None),
-            closed_flag: AtomicBool::new(false),
             on_close: Mutex::new(None),
+            closed_flag: Arc::clone(&closed_flag),
+            handle_dropped: Arc::new(AtomicBool::new(false)),
+            terminal: AtomicBool::new(false),
             close_once: Arc::default(),
+        });
+        Arc::new(Self {
+            inner,
+            coordinator,
+            bound_node_id,
+            bound_authority: Mutex::new(initial_authority),
+            revoked_by_retarget: AtomicBool::new(false),
+            #[cfg(unix)]
+            paired_library: None,
+            closed_flag,
+            drain,
         })
     }
 
     #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_core_unix(
         inner: Arc<PortableManagementCore>,
+        coordinator: Arc<AppCoordinator>,
+        bound_node_id: String,
+        initial_authority: Option<(ManagementScope, u64)>,
         paired_library: Option<Arc<TroveLibrary>>,
         client_handle: Option<Client>,
         on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
     ) -> Arc<Self> {
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(PortableManagementDrain {
+            inner: Arc::clone(&inner),
+            client_handle: Mutex::new(client_handle),
+            on_close: Mutex::new(on_close),
+            closed_flag: Arc::clone(&closed_flag),
+            handle_dropped: Arc::new(AtomicBool::new(false)),
+            terminal: AtomicBool::new(false),
+            close_once: Arc::default(),
+        });
         Arc::new(Self {
             inner,
+            coordinator,
+            bound_node_id,
+            bound_authority: Mutex::new(initial_authority),
+            revoked_by_retarget: AtomicBool::new(false),
             paired_library,
-            client_handle: Mutex::new(client_handle),
-            closed_flag: AtomicBool::new(false),
-            on_close: Mutex::new(on_close),
-            close_once: Arc::default(),
+            closed_flag,
+            drain,
         })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn refresh_bound_authority(&self, authority: Option<(ManagementScope, u64)>) {
+        let mut bound = self
+            .bound_authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.revoked_by_retarget.load(Ordering::Acquire) {
+            *bound = authority;
+        }
     }
 
     pub(super) fn is_closed(&self) -> bool {
         self.closed_flag.load(Ordering::Acquire) || self.inner.is_closed()
     }
 
-    fn fire_on_close(&self) {
-        self.closed_flag.store(true, Ordering::Release);
-        let callback = self
-            .on_close
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take();
-        if let Some(callback) = callback {
-            callback();
+    /// Atomically recompute and enforce the authoritative capability ceiling from
+    /// `AppCoordinator` (bound target, epoch, scope, and read-only ceiling), propagating
+    /// permanent revocation on target retarget or scope change (P0-2 & P0-5).
+    pub(super) fn sync_live_capabilities_sync(&self) -> Capabilities {
+        if self.is_closed() {
+            return Capabilities::none();
         }
+        let mut bound = self
+            .bound_authority
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let (live_auth, retargeted_away, mut ceiling, read_only) = {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let live_auth = state.authorize_target(&self.coordinator.node_id, &self.bound_node_id);
+            let targets = state.configured_management_targets(&self.coordinator.node_id);
+            let retargeted_away =
+                !targets.is_empty() && !targets.iter().any(|t| t.node_id == self.bound_node_id);
+            let caps = state.capabilities(
+                &self.coordinator.node_id,
+                self.coordinator.library_is_remote,
+            );
+            (live_auth, retargeted_away, caps, state.read_only_ceiling)
+        };
+
+        if self.revoked_by_retarget.load(Ordering::Acquire) || self.inner.is_revoked() {
+            *bound = None;
+            return Capabilities::none();
+        }
+        let scope_changed = match (*bound, live_auth) {
+            (Some((prev_scope, _)), Some((next_scope, _))) => prev_scope != next_scope,
+            _ => false,
+        };
+        if bound.is_some() && (retargeted_away || scope_changed) {
+            self.revoked_by_retarget.store(true, Ordering::Release);
+            *bound = None;
+            self.inner.revoke_authorization();
+            return Capabilities::none();
+        }
+        if read_only || live_auth.is_none() {
+            ceiling.local_management = false;
+            ceiling.remote_management = false;
+        } else if let Some(auth) = live_auth {
+            match auth.0 {
+                ManagementScope::Local => {
+                    ceiling.remote_management = false;
+                }
+                ManagementScope::Remote => {
+                    ceiling.local_management = false;
+                }
+            }
+            *bound = Some(auth);
+        }
+        self.inner.set_capability_ceiling(ceiling);
+        self.inner.capabilities()
+    }
+
+    pub(super) async fn sync_live_capabilities(&self) {
+        let _ = self.sync_live_capabilities_sync();
     }
 
     async fn ensure_pairing_active(&self) -> Result<(), UiFfiError> {
@@ -275,6 +539,7 @@ impl TroveUiPortableManagement {
         if self.is_closed() {
             return Err(UiFfiError::Closed);
         }
+        let _ = self.sync_live_capabilities_sync();
         let _ = self.inner.dispatch_subscriptions(intent).await?;
         self.snapshot_json()
     }
@@ -284,6 +549,7 @@ impl TroveUiPortableManagement {
         if self.is_closed() {
             return Err(UiFfiError::Closed);
         }
+        let _ = self.sync_live_capabilities_sync();
         let _ = self.inner.refresh_subscription_clock().await?;
         self.snapshot_json()
     }
@@ -297,6 +563,7 @@ impl TroveUiPortableManagement {
         if self.is_closed() {
             return Err(UiFfiError::Closed);
         }
+        let _ = self.sync_live_capabilities_sync();
         let _ = self.inner.dispatch_routes(intent).await?;
         self.snapshot_json()
     }
@@ -310,6 +577,7 @@ impl TroveUiPortableManagement {
         if self.is_closed() {
             return Err(UiFfiError::Closed);
         }
+        let _ = self.sync_live_capabilities_sync();
         let _ = self.inner.dispatch_activity(intent).await?;
         self.snapshot_json()
     }
@@ -340,16 +608,23 @@ impl TroveUiPortableManagement {
         snapshot
     }
 
-    /// Update clamped capabilities and revoke affected R3 claim privileges and R4 `Calls` scopes.
+    /// Update requested capabilities — ALWAYS intersected with the authoritative bound
+    /// target, epoch, and read-only ceiling from `TroveUiApp` (P0-2).
     pub fn update_capabilities_json(&self, capabilities_json: String) -> Result<(), UiFfiError> {
         let caps: Capabilities =
             serde_json::from_str(&capabilities_json).map_err(UiFfiError::invalid_json)?;
+        let _ = self.sync_live_capabilities_sync();
         self.inner.update_capabilities(caps);
         Ok(())
     }
 
     /// Permanently revoke management authorization (target retarget / de-auth).
     pub fn revoke_authorization(&self) {
+        self.revoked_by_retarget.store(true, Ordering::Release);
+        *self
+            .bound_authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.inner.revoke_authorization();
     }
 
@@ -396,6 +671,9 @@ impl TroveUiPortableManagement {
             work: W,
         }
         let domain = parse_domain(&domain)?;
+        // P0-2 & P0-5: revalidate authoritative bound target, epoch, and read-only ceiling
+        // before claiming queued work!
+        let _ = self.sync_live_capabilities_sync();
         match domain {
             Domain::Subscriptions => {
                 let claimed = self
@@ -455,18 +733,21 @@ impl TroveUiPortableManagement {
         };
         match domain {
             Domain::Subscriptions => {
-                let reply: SubscriptionOpsReply = serde_json::from_str(&reply_json)
+                let mut reply: SubscriptionOpsReply = serde_json::from_str(&reply_json)
                     .map_err(|err| UiFfiError::redacted_invalid_json("subscription reply", &err))?;
+                sanitize_subscription_reply(&mut reply);
                 let _ = self.inner.complete_subscription_work(task, reply).await?;
             }
             Domain::Routes => {
-                let reply: RouteOpsReply = serde_json::from_str(&reply_json)
+                let mut reply: RouteOpsReply = serde_json::from_str(&reply_json)
                     .map_err(|err| UiFfiError::redacted_invalid_json("route reply", &err))?;
+                sanitize_route_reply(&mut reply);
                 let _ = self.inner.complete_route_work(task, reply).await?;
             }
             Domain::Activity => {
-                let reply: ActivityReply =
-                    serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
+                let mut reply: ActivityReply = serde_json::from_str(&reply_json)
+                    .map_err(|err| UiFfiError::redacted_invalid_json("activity reply", &err))?;
+                sanitize_activity_reply(&mut reply);
                 let _ = self.inner.complete_activity_work(task, reply).await?;
             }
         }
@@ -512,40 +793,7 @@ impl TroveUiPortableManagement {
 
     /// Gracefully close all three management engines via R2 `CloseBarrier` and retire R4 `Calls`.
     pub async fn close(&self) -> UiCloseReport {
-        self.closed_flag.store(true, Ordering::Release);
-        let inner = self.inner.clone();
-        #[cfg(unix)]
-        let client = self
-            .client_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let on_close = self
-            .on_close
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let task = self.close_once.get_or_init(|| {
-            rust_runtime::spawn(async move {
-                let report = barrier_report_to_ui_close(inner.close().await);
-                #[cfg(unix)]
-                if let Some(client) = client {
-                    client.close().await;
-                }
-                if let Some(cb) = on_close {
-                    cb();
-                }
-                report
-            })
-            .shared()
-        });
-        match task.wait().await.business {
-            Ok(report) => report,
-            Err(err) => UiCloseReport {
-                clean: false,
-                errors: vec![err.to_string()],
-            },
-        }
+        self.drain.close_retained().await
     }
 }
 
@@ -557,7 +805,13 @@ impl ClosableSession for TroveUiPortableManagement {
 
 impl Drop for TroveUiPortableManagement {
     fn drop(&mut self) {
-        self.fire_on_close();
+        self.drain.on_handle_drop();
+        if !self.inner.has_unsettled_claimed_tasks() {
+            let drain = Arc::clone(&self.drain);
+            let _ = rust_runtime::spawn(async move {
+                let _ = drain.close_retained().await;
+            });
+        }
     }
 }
 

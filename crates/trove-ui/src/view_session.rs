@@ -2223,6 +2223,20 @@ impl ViewSession {
                                 .insert(col.column_index, fingerprint);
                             pending.rounds_used = pending.rounds_used.saturating_add(1);
                             columns_to_page_forward.push(col.column_index);
+                        } else {
+                            // No-progress page load (identical fingerprint): terminate explicitly
+                            // with deterministic fallback so recovery never hangs indefinitely!
+                            pending.targets.remove(&target_key);
+                            pending.last_requested_by_column.remove(&col.column_index);
+                            let anchor = ReadyColumnAnchor {
+                                column_index: col.column_index,
+                                directory_identity_key: key,
+                                row_id: Some(target_row_id.to_owned()),
+                                pixel_offset_px: saved.pixel_offset_px,
+                                fallback: true,
+                            };
+                            pending.ready.insert(col.column_index, anchor.clone());
+                            newly_ready.push(anchor);
                         }
                     } else {
                         pending.targets.remove(&target_key);
@@ -2237,6 +2251,29 @@ impl ViewSession {
                         pending.ready.insert(col.column_index, anchor.clone());
                         newly_ready.push(anchor);
                     }
+                }
+            }
+        }
+
+        // Terminate exhausted or unmatched targets explicitly when no paging or shallower
+        // progress occurred, preventing `pending_column_restore` from remaining pending forever.
+        if columns_to_page_forward.is_empty() && !pending.targets.is_empty() {
+            let exhausted = pending.rounds_used >= MAX_COLUMN_ANCHOR_RESTORE_ROUNDS;
+            let no_active_progress = newly_ready.is_empty();
+            if exhausted || no_active_progress {
+                let remaining = std::mem::take(&mut pending.targets);
+                pending.last_requested_by_column.clear();
+                for (target_key, saved) in remaining {
+                    let col_index = saved.column_index.unwrap_or(0);
+                    let anchor = ReadyColumnAnchor {
+                        column_index: col_index,
+                        directory_identity_key: target_key,
+                        row_id: saved.row_id,
+                        pixel_offset_px: saved.pixel_offset_px,
+                        fallback: true,
+                    };
+                    pending.ready.insert(col_index, anchor.clone());
+                    newly_ready.push(anchor);
                 }
             }
         }
@@ -4479,5 +4516,163 @@ mod test_store_tests {
             )
             .expect_err("view without can_rate must deny work.rate");
         assert_eq!(err2.code, UiErrorCode::PermissionDenied);
+    }
+
+    #[test]
+    fn p1_18_column_anchor_recovery_terminates_on_no_progress_and_unmatched_targets() {
+        use rust_state::{Effect, Store};
+        use trove_core::library::views::presets::app_builtin_views;
+
+        let dir_spec = app_builtin_views()
+            .into_iter()
+            .find(|p| p.spec.source.kind() == ViewSourceKind::Directory)
+            .expect("builtin directory view")
+            .spec;
+
+        let make_row = |id: &str| ViewRow {
+            row_id: id.into(),
+            item_id: None,
+            work_id: None,
+            binding: None,
+            group_path: Vec::new(),
+            sort_keys: Vec::new(),
+            title: id.into(),
+            subtitle: None,
+            fields: Vec::new(),
+            badges: Vec::new(),
+            media_ref: None,
+            available_actions: Vec::new(),
+            highlighted_member_ids: Vec::new(),
+            current_rating100: None,
+            work_version: None,
+        };
+
+        // 1. No-progress page load (identical page fingerprint) terminates cleanly with fallback!
+        let mut store = Store::new(ViewSession::new(
+            "vs-col-noprog",
+            "native",
+            dir_spec.clone(),
+        ));
+        let tx_init = store.send(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        });
+        let init_task = tx_init
+            .step
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("initial load task");
+        let tx_loaded = store.receive(
+            init_task,
+            ViewReply::PageLoaded {
+                generation: tx_init.view.generation,
+                direction: PageRequestDirection::Initial,
+                read_version: ItemReadVersion {
+                    epoch: "ep-1".into(),
+                    change_head: 1,
+                },
+                page: ResidentPage {
+                    sections: Vec::new(),
+                    rows: vec![make_row("row-1")],
+                    next_cursor: Some("cur-1".into()),
+                    prev_cursor: None,
+                    has_more: true,
+                    has_previous: false,
+                    verified_definition_version: None,
+                },
+                total_rows: 2,
+                anchor_row_id: None,
+                directory_mount: None,
+            },
+        );
+        let col0 = &tx_loaded.view.column_navigator.as_ref().unwrap().columns[0];
+        let dir_key = col0.directory_identity_key.clone();
+        assert!(!dir_key.is_empty());
+        assert_eq!(dir_key, column_directory_identity_key(col0));
+
+        // Submit target for row-missing: round 1 issues LoadColumnPage!
+        let tx_restore = store.send(ViewIntent::BeginColumnAnchorRestore {
+            targets: vec![ColumnAnchorRestoreTarget {
+                directory_identity_key: dir_key.clone(),
+                column_index: Some(0),
+                row_id: Some("row-never-appears".into()),
+                pixel_offset_px: 48,
+            }],
+        });
+        let col_task = tx_restore
+            .step
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run {
+                    id,
+                    work: ViewWork::LoadColumnPage { .. },
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("column page forward task");
+        assert_eq!(
+            tx_restore
+                .view
+                .column_anchor_restore
+                .as_ref()
+                .unwrap()
+                .pending_count,
+            1
+        );
+
+        // Return an empty page with has_more=true (no progress: column fingerprint identical!).
+        let tx_noprog = store.receive(
+            col_task,
+            ViewReply::ColumnPageLoaded {
+                column_index: 0,
+                column_generation: col0.generation,
+                direction: Some(PageRequestDirection::Next),
+                rows: Vec::new(),
+                next_cursor: Some("cur-1".into()),
+                has_more: true,
+                append: true,
+            },
+        );
+        let restore_snap = tx_noprog
+            .view
+            .column_anchor_restore
+            .as_ref()
+            .expect("ready fallback anchor emitted");
+        assert_eq!(
+            restore_snap.pending_count, 0,
+            "no-progress column load MUST terminate pending recovery cleanly"
+        );
+        assert_eq!(restore_snap.ready_anchors.len(), 1);
+        assert!(restore_snap.ready_anchors[0].fallback);
+        assert_eq!(
+            restore_snap.ready_anchors[0].directory_identity_key,
+            dir_key
+        );
+
+        // 2. Unmatched target (no column matches key or column_index) terminates immediately with fallback!
+        let tx_unmatched = store.send(ViewIntent::BeginColumnAnchorRestore {
+            targets: vec![ColumnAnchorRestoreTarget {
+                directory_identity_key: "dir:ghost-deleted-folder".into(),
+                column_index: Some(5),
+                row_id: Some("row-ghost".into()),
+                pixel_offset_px: 12,
+            }],
+        });
+        let unmatched_snap = tx_unmatched
+            .view
+            .column_anchor_restore
+            .as_ref()
+            .expect("fallback emitted for unmatched target");
+        assert_eq!(
+            unmatched_snap.pending_count, 0,
+            "unmatched target MUST NOT remain pending indefinitely"
+        );
+        assert_eq!(unmatched_snap.ready_anchors.len(), 1);
+        assert!(unmatched_snap.ready_anchors[0].fallback);
+        assert_eq!(unmatched_snap.ready_anchors[0].column_index, 5);
     }
 }

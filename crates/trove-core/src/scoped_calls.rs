@@ -240,9 +240,10 @@ impl<T, P> ScopedCallHub<T, P> {
             // Drop any detached private handle strictly outside the mutex.
             drop(settlement);
         });
-        let (ticket, rejected_attachment) = {
+        let mut unused_attachment = attachment;
+        let result = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let ticket = guard.call_scoped(
+            match guard.call_scoped(
                 scope,
                 ScopedCallIntent::Invoke { key },
                 CallChoice::Join,
@@ -251,19 +252,22 @@ impl<T, P> ScopedCallHub<T, P> {
                     f(work)
                 },
                 &mut report,
-            )?;
-            let mut unused = None;
-            if let Some(att) = attachment
-                && let Some(id) = ticket.id()
-                && matches!(ticket.kind, rust_state::CallKind::Run(_))
-                && let Err(returned) = guard.attach(id, att)
-            {
-                unused = Some(returned);
+            ) {
+                Ok(ticket) => {
+                    if let Some(id) = ticket.id()
+                        && matches!(ticket.kind, rust_state::CallKind::Run(_))
+                        && let Some(att) = unused_attachment.take()
+                        && let Err(returned) = guard.attach(id, att)
+                    {
+                        unused_attachment = Some(returned);
+                    }
+                    Ok(ticket)
+                }
+                Err(err) => Err(err),
             }
-            (ticket, unused)
         };
-        drop(rejected_attachment);
-        Ok(ticket)
+        drop(unused_attachment);
+        result
     }
 
     /// Revoke all in-flight calls & cached subscriptions matching `predicate`,
@@ -415,5 +419,72 @@ mod tests {
         // Final retire drops remaining sub 2 outside lock.
         assert_eq!(hub.retire(), 1);
         assert_eq!(dropped.load(Ordering::Acquire), 4);
+    }
+
+    #[tokio::test]
+    async fn call_scoped_drops_unused_attachment_outside_lock_on_join_and_error() {
+        let hub: ScopedCallHub<u32, ReentrantGuard> = ScopedCallHub::new();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let src = scoped_source_id("node-reentrant-join");
+        let scope = CallScope::with_capability(src, 1, CAP_LOCAL_LIBRARY);
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        let first = hub
+            .call_scoped(
+                scope,
+                "rpc:joinable",
+                move |_| async move { rx.await.unwrap_or(0) },
+                Some(ReentrantGuard {
+                    hub: hub.clone(),
+                    dropped: Arc::clone(&dropped),
+                }),
+            )
+            .expect("admit first call");
+
+        // Second caller joins the in-flight call (`CallKind::Join`): its unused attachment
+        // MUST be dropped strictly AFTER releasing the hub mutex so a reentrant `Drop` never deadlocks.
+        let joined = hub
+            .call_scoped(
+                scope,
+                "rpc:joinable",
+                |_| async { 99 },
+                Some(ReentrantGuard {
+                    hub: hub.clone(),
+                    dropped: Arc::clone(&dropped),
+                }),
+            )
+            .expect("join in-flight call");
+        assert!(matches!(joined.kind, rust_state::CallKind::Join(_)));
+        assert_eq!(
+            dropped.load(Ordering::Acquire),
+            1,
+            "unused Join attachment must drop outside lock"
+        );
+
+        // Capability mismatch returns Err: its unused attachment MUST also drop strictly outside lock!
+        let bad_scope = CallScope::with_capability(src, 1, CAP_REMOTE_MANAGEMENT);
+        let err = hub
+            .call_scoped(
+                bad_scope,
+                "rpc:joinable",
+                |_| async { 0 },
+                Some(ReentrantGuard {
+                    hub: hub.clone(),
+                    dropped: Arc::clone(&dropped),
+                }),
+            )
+            .err()
+            .expect("scope mismatch rejected");
+        assert!(matches!(err, CallError::Protocol(CallFault::ScopeMismatch)));
+        assert_eq!(
+            dropped.load(Ordering::Acquire),
+            2,
+            "unused Err attachment must drop outside lock"
+        );
+
+        tx.send(7).unwrap();
+        assert_eq!(first.wait.await, Ok(7));
+        assert_eq!(joined.wait.await, Ok(7));
+        assert_eq!(dropped.load(Ordering::Acquire), 3);
     }
 }
