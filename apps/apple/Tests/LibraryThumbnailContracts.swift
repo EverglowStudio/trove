@@ -317,7 +317,13 @@ final class LibraryThumbnailContracts: XCTestCase {
         let surfaces = try entries.map { try surface($0, in: presentation) }
         for surface in surfaces { XCTAssertGreaterThan(surface.media.snapshot().budget.decodedBytes, 0) }
         let file = try XCTUnwrap(entries[0].file)
-        // Four aliases share one item. Select the precise entry as the product does.
+        // The four live aliases share one file. Only the exact directory row
+        // can select the intended original without guessing its identity.
+        do {
+            _ = try await presentation.library.openItem(itemId: entries[0].itemId,
+                expectedHash: file.hash, expectedSize: file.size)
+            XCTFail("An ambiguous file must not select a directory row")
+        } catch { XCTAssertEqual(error as? LibraryError, .InvalidInput) }
         let original = try await presentation.library.openEntry(entry: entries[0])
         XCTAssertEqual(original.info().file, file)
         XCTAssertEqual(original.info().representation, .original)

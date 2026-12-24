@@ -416,8 +416,16 @@ final class DualPlaybackSoak: XCTestCase {
             let json = try await app.listViewsJson()
             return try UiJson.decode(ViewListEnvelope.self, from: json).persisted.filter { $0.spec.name == name }
         }
+        func confirmCheckpoint(_ editor: TroveUiViewEditor) throws {
+            let checkpoint = try XCTUnwrap(editor.saveAsCheckpoint(), "Save-As waits for durable checkpoint")
+            try require(checkpoint.libraryIdentity == app.saveAsLibraryIdentity(), "Mismatched Save-As library identity")
+            let ledger = try app.exportPendingSaveAsLedgerJson()
+            let confirmed = try editor.confirmSaveAsCheckpoint(token: checkpoint.token, committedLedgerJson: ledger)
+            try require(confirmed, "Failed to confirm prepared Save-As checkpoint")
+        }
         let editor = try await app.openViewEditor(existingViewId: nil, canPublishMounts: false)
         let accepted = try await editor.dispatchJson(intentJson: UiJson.encode(ViewEditorIntent.saveAs(newName: name)))
+        try confirmCheckpoint(editor)
         let pending = try XCTUnwrap(UiJson.decode(ViewEditorSnapshot.self, from: accepted.json).pendingSaveAs)
         try require(!pending.commandId.isEmpty && pending.newName == name, "Missing accepted Save-As identity")
         // Keep only the submitted identity. Never consume the first SavedAs fact.
@@ -435,6 +443,7 @@ final class DualPlaybackSoak: XCTestCase {
         let facts = reopened.facts()
         let replay = try UiJson.encode(["kind": "save_as", "new_name": name, "command_id": pending.commandId])
         let retry = try await reopened.dispatchJson(intentJson: replay)
+        try confirmCheckpoint(reopened)
         let snapshot = try UiJson.decode(ViewEditorSnapshot.self, from: retry.json)
         try require(snapshot.pendingSaveAs?.commandId == pending.commandId
                     && snapshot.pendingSaveAs?.spec == pending.spec, "Retry changed the accepted command")
@@ -449,8 +458,8 @@ final class DualPlaybackSoak: XCTestCase {
         var replies = 0
         for try await fact in facts {
             let event = try UiJson.decode(ViewEditorFactEvent.self, from: fact.json)
-            if case let .savedAsNewView(itemId, record, _) = event {
-                try require(itemId == first[0].itemId && record.itemId == itemId,
+            if case let .savedAsNewView(commandId, itemId, record, _) = event {
+                try require(commandId == pending.commandId && itemId == first[0].itemId && record.itemId == itemId,
                             "Retry returned a different view")
                 replies += 1
             }

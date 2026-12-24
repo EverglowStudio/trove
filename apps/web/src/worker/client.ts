@@ -6,6 +6,7 @@
  * `@trove/components`'s `useSnapshotStore` and `@trove/panels`.
  */
 
+import { applyDisplayPatch } from "./row-frames.ts";
 import { createMemoryStoreAdapter } from "@trove/components";
 import type { StarRating, StoreAdapter, WritableStoreAdapter } from "@trove/components";
 import { normalizeItemVersion, normalizeUndoToken } from "@trove/panels";
@@ -93,8 +94,12 @@ export class WorkerRpcError extends Error {
   }
 }
 
+/** The exact Rust decision JSON belongs only to its initiating RPC.
+ * Keep u64 revisions lossless and leave domain-specific facts to the caller. */
+export type DecisionReceiver = (decisionJson: string | null) => void;
+
 interface PendingRpc {
-  readonly resolve: (value: unknown) => void;
+  readonly resolve: (value: unknown, decisionJson: string | null) => void;
   readonly reject: (error: unknown) => void;
 }
 
@@ -181,7 +186,10 @@ export function createInMemoryWorkerTransport(
         }
       });
     },
-    options,
+    {
+      ledgerStorage: { load: async () => null, commit: async () => { throw new Error("No test ledger configured"); } },
+      ...options,
+    },
   );
 
   const failWorker = (error: Error) => {
@@ -234,6 +242,10 @@ export class TroveUiWorkerClient {
   private readonly unsubscribeMessage: () => void;
   private readonly unsubscribeError: (() => void) | null;
   private readonly pending = new Map<number, PendingRpc>();
+  private readonly recoveringRows = new Map<"view" | "activity", {
+    handleId: number;
+    ready: Promise<void>;
+  }>();
   private nextRequestId = 1;
   private closed = false;
   private fatalError: UiError | null = null;
@@ -455,7 +467,7 @@ export class TroveUiWorkerClient {
       if (!entry) return;
       this.pending.delete(message.id);
       if (message.ok) {
-        entry.resolve(message.result);
+        entry.resolve(message.result, message.decisionJson ?? null);
       } else {
         this.updateStatus({ lastError: message.error });
         entry.reject(new WorkerRpcError(message.error));
@@ -463,6 +475,10 @@ export class TroveUiWorkerClient {
       return;
     }
 
+    if (message.type === "fact" && message.kind === "ledger_unavailable") {
+      this.updateStatus({ lastError: message.payload as UiError });
+      return;
+    }
     if (message.type === "meta") {
       this.updateStatus({ meta: message.meta });
       return;
@@ -498,7 +514,6 @@ export class TroveUiWorkerClient {
           return;
         }
       }
-      prev.handleId = message.handleId;
     } else {
       if (msgGen < prev.generation) return;
       if (msgGen === prev.generation && msgRev < prev.revision) return;
@@ -507,36 +522,76 @@ export class TroveUiWorkerClient {
       }
     }
 
+    let snapshot = message.snapshot;
+    if (message.edits) {
+      const { domain, handleId, edits } = message;
+      if ((domain !== "view" && domain !== "activity") || handleId === undefined) return;
+      const current = domain === "view" ? this.viewAdapter.getSnapshot() : this.activityAdapter.getSnapshot();
+      const next = handleId === prev.handleId && msgGen === prev.generation &&
+          edits.base === prev.revision && msgRev === edits.base + 1n
+        ? applyDisplayPatch(current, snapshot as WorkerSnapshotMap["view" | "activity"], edits)
+        : null;
+      if (!next) {
+        this.recoverRows(domain, handleId);
+        return;
+      }
+      snapshot = next;
+    }
+
+    if (message.handleId !== undefined) prev.handleId = message.handleId;
     prev.generation = msgGen;
     prev.revision = msgRev;
     prev.overlaySeq = msgOverlay;
 
     switch (message.domain) {
       case "connection":
-        this.connectionAdapter.setSnapshot(message.snapshot as WorkerSnapshotMap["connection"]);
+        this.connectionAdapter.setSnapshot(snapshot as WorkerSnapshotMap["connection"]);
         this.updateStatus({});
         break;
       case "view":
-        this.viewAdapter.setSnapshot(message.snapshot as WorkerSnapshotMap["view"]);
+        this.viewAdapter.setSnapshot(snapshot as WorkerSnapshotMap["view"]);
         break;
       case "inspector":
-        this.inspectorAdapter.setSnapshot(message.snapshot as WorkerSnapshotMap["inspector"]);
+        this.inspectorAdapter.setSnapshot(snapshot as WorkerSnapshotMap["inspector"]);
         break;
       case "actions":
-        this.actionCenterAdapter.setSnapshot(message.snapshot as WorkerSnapshotMap["actions"]);
+        this.actionCenterAdapter.setSnapshot(snapshot as WorkerSnapshotMap["actions"]);
         break;
       case "editor":
-        this.viewEditorAdapter.setSnapshot(message.snapshot as WorkerSnapshotMap["editor"]);
+        this.viewEditorAdapter.setSnapshot(snapshot as WorkerSnapshotMap["editor"]);
         break;
       case "activity":
-        this.activityAdapter.setSnapshot(message.snapshot as WorkerSnapshotMap["activity"]);
+        this.activityAdapter.setSnapshot(snapshot as WorkerSnapshotMap["activity"]);
         break;
     }
+  }
+
+  private recoverRows(domain: "view" | "activity", handleId: number): void {
+    if (this.recoveringRows.get(domain)?.handleId === handleId) return;
+    const ready = this.sendRequest<void>((id) => ({
+      type: "request", id, method: "reset_rows", domain, handleId,
+    })).finally(() => {
+      if (this.recoveringRows.get(domain)?.ready === ready) this.recoveringRows.delete(domain);
+    });
+    this.recoveringRows.set(domain, { handleId, ready });
+    void ready.catch(() => {});
+  }
+
+  private async readRows<K extends "view" | "activity">(domain: K): Promise<WorkerSnapshotMap[K]> {
+    const recovery = this.recoveringRows.get(domain);
+    if (recovery && recovery.handleId >= this.cursors[domain].handleId) {
+      await recovery.ready;
+      if (this.cursors[domain].handleId !== recovery.handleId) {
+        throw new WorkerRpcError({ code: "cancelled", message: "Row owner changed during recovery" });
+      }
+    }
+    return (domain === "view" ? this.viewAdapter.getSnapshot() : this.activityAdapter.getSnapshot()) as WorkerSnapshotMap[K];
   }
 
   private sendRequest<T>(
     build: (id: number) => WorkerRequest,
     allowWhenClosing = false,
+    onDecision?: DecisionReceiver,
   ): Promise<T> {
     if (this.fatalError !== null) {
       return Promise.reject(new WorkerRpcError(this.fatalError));
@@ -555,7 +610,14 @@ export class TroveUiWorkerClient {
 
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, {
-        resolve: (value) => resolve(value as T),
+        resolve: (value, decisionJson) => {
+          try {
+            onDecision?.(decisionJson);
+            resolve(value as T);
+          } catch (error) {
+            reject(error);
+          }
+        },
         reject,
       });
       try {
@@ -609,13 +671,13 @@ export class TroveUiWorkerClient {
   }
 
   openView(viewId: string, spec?: ViewSpec | null): Promise<ViewSessionSnapshot> {
-    return this.sendRequest<ViewSessionSnapshot>((id) => ({
+    return this.sendRequest<null>((id) => ({
       type: "request",
       id,
       method: "open_view",
       viewId,
       ...(spec !== undefined ? { spec } : {}),
-    }));
+    })).then(() => this.readRows("view"));
   }
 
   listViews(): Promise<ListedViewsResult> {
@@ -643,62 +705,62 @@ export class TroveUiWorkerClient {
     }));
   }
 
-  dispatchView(intent: WebViewIntent): Promise<ViewSessionSnapshot> {
-    return this.sendRequest<ViewSessionSnapshot>((id) => ({
+  dispatchView(intent: WebViewIntent, onDecision?: DecisionReceiver): Promise<ViewSessionSnapshot> {
+    return this.sendRequest<null>((id) => ({
       type: "request",
       id,
       method: "dispatch_view",
       intent,
-    }));
+    }), false, onDecision).then(() => this.readRows("view"));
   }
 
-  dispatchInspector(intent: InspectorIntent): Promise<InspectorSnapshot> {
+  dispatchInspector(intent: InspectorIntent, onDecision?: DecisionReceiver): Promise<InspectorSnapshot> {
     return this.sendRequest<InspectorSnapshot>((id) => ({
       type: "request",
       id,
       method: "dispatch_inspector",
       intent,
-    }));
+    }), false, onDecision);
   }
 
-  dispatchAction(intent: ActionIntent): Promise<ActionCenterSnapshot> {
+  dispatchAction(intent: ActionIntent, onDecision?: DecisionReceiver): Promise<ActionCenterSnapshot> {
     return this.sendRequest<ActionCenterSnapshot>((id) => ({
       type: "request",
       id,
       method: "dispatch_action",
       intent,
-    }));
+    }), false, onDecision);
   }
 
   reconcilePending(): Promise<ActionCenterSnapshot> {
     return this.dispatchAction({ kind: "reconcile_pending" });
   }
 
-  dispatchEditor(intent: ViewEditorIntent): Promise<ViewEditorSnapshot | null> {
+  dispatchEditor(intent: ViewEditorIntent, onDecision?: DecisionReceiver): Promise<ViewEditorSnapshot | null> {
     return this.sendRequest<ViewEditorSnapshot | null>((id) => ({
       type: "request",
       id,
       method: "dispatch_editor",
       intent,
-    }));
+    }), false, onDecision);
   }
 
-  dispatchActivity(intent: ActivityIntent): Promise<ActivitySnapshot> {
-    return this.sendRequest<ActivitySnapshot>((id) => ({
+  dispatchActivity(intent: ActivityIntent, onDecision?: DecisionReceiver): Promise<ActivitySnapshot> {
+    return this.sendRequest<null>((id) => ({
       type: "request",
       id,
       method: "dispatch_activity",
       intent,
-    }));
+    }), false, onDecision).then(() => this.readRows("activity"));
   }
 
-  dispatchConnection(intent: ConnectionIntent): Promise<ConnectionSnapshot> {
+  dispatchConnection(intent: ConnectionIntent, onDecision?: DecisionReceiver): Promise<ConnectionSnapshot> {
     return this.sendRequest<ConnectionSnapshot>((id) => ({
       type: "request",
       id,
       method: "dispatch_connection",
       intent,
-    }));
+    }), false, onDecision);
   }
 
   openMediaTarget(target: MediaOpenTargetInput): Promise<MediaOpenTargetResult> {

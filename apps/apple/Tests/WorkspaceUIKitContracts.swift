@@ -55,9 +55,13 @@ private final class StreamChannel<Element: Sendable>: @unchecked Sendable {
 }
 
 /// Deterministic `UiWorkspaceDriver` reproducing Rust `trove_ui::workspace` layout solver math,
-/// split/merge pane preservation, and ordered audio ownership work facts (`mute_audio_pane` strictly before `apply_audio_state`).
-private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Sendable {
-    struct State {
+/// split/merge pane preservation, and ordered audio ownership requests (`mute_audio_pane` strictly before `apply_audio_state`).
+private final class ContractWorkspaceDriver: UiWorkspaceDriver, ReceiptContractDriver, @unchecked Sendable {
+    struct State: ContractOwnerState {
+        var receipts = ContractReceipts()
+        var queue: [PendingHostWork<JSONValue>] = []
+        var outstanding: [HostTask] { queue.map(\.identity) }
+        var completed: [String] = []
         var revision: UInt64 = 1
         var snapshot: WorkspaceSnapshot
         var resizeCommits: [Bool] = []
@@ -76,10 +80,36 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
         self.box = LockedBox(State(revision: 1, snapshot: initial))
     }
 
+    func withOwner<Result>(_ operation: (inout State) throws -> Result) rethrows -> Result {
+        try box.withLock(operation)
+    }
+
+    func publish(_ envelope: UiSnapshotEnvelope) {
+        stateChannel.yield(envelope)
+    }
+
+    func makeSnapshot(s: State) throws -> UiSnapshotEnvelope {
+        contractEnvelope(revision: s.revision, generation: 0,
+                         json: try workspaceContractJson(s.snapshot, pending: s.queue),
+                         viewRevision: s.revision - UInt64(s.completed.count),
+                         pendingRevision: s.receipts.pendingRevision)
+    }
+
     func snapshot() throws -> UiSnapshotEnvelope {
-        try box.withLock { s in
-            UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
-        }
+        try box.withLock { try makeSnapshot(s: $0) }
+    }
+
+    func consume(_ task: HostTask, reply: [String: Any], state s: inout State) throws -> Bool {
+        guard let first = s.queue.first, first.identity == task,
+              reply["kind"] as? String == "directive_completed",
+              case let .object(work) = first.work,
+              case let .string(kind) = work["kind"],
+              reply["directive_kind"] as? String == kind,
+              case let .string(target) = work[kind == "clone_view_session" ? "to_session_id" : "pane_id"],
+              reply["target"] as? String == target else { return false }
+        s.queue.removeFirst()
+        s.completed.append(kind)
+        return true
     }
 
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
@@ -89,7 +119,7 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
         let kind = obj["kind"] as? String ?? ""
 
-        var emittedFacts: [UiFactEvent] = []
+        var directives: [String] = []
         let envelope: UiSnapshotEnvelope = try box.withLock { s in
             var ws = s.snapshot
             var tabs = ws.tabs
@@ -130,17 +160,11 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                     let previous = activeAudioPaneId
                     if let prev = previous, prev != paneId {
                         // STRICT ordering: mute old audio owner BEFORE unmuting/applying new owner!
-                        emittedFacts.append(UiFactEvent(
-                            kind: "work.mute_audio_pane",
-                            json: #"{"kind":"mute_audio_pane","pane_id":"\#(prev)"}"#
-                        ))
+                        directives.append(#"{"kind":"mute_audio_pane","pane_id":"\#(prev)"}"#)
                     }
                     activeAudioPaneId = paneId
                     let effectiveMuted = media.userMuted
-                    emittedFacts.append(UiFactEvent(
-                        kind: "work.apply_audio_state",
-                        json: #"{"kind":"apply_audio_state","pane_id":"\#(paneId)","volume":\#(media.volume),"effective_muted":\#(effectiveMuted ? "true" : "false")}"#
-                    ))
+                    directives.append(#"{"kind":"apply_audio_state","pane_id":"\#(paneId)","volume":\#(media.volume),"effective_muted":\#(effectiveMuted ? "true" : "false")}"#)
                 }
 
             case "set_media_user_muted":
@@ -166,10 +190,7 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                     )
                     if activeAudioPaneId == paneId {
                         let vol = updatedRoot.findPane(paneId)?.mediaState?.volume ?? 1.0
-                        emittedFacts.append(UiFactEvent(
-                            kind: "work.apply_audio_state",
-                            json: #"{"kind":"apply_audio_state","pane_id":"\#(paneId)","volume":\#(vol),"effective_muted":\#(muted ? "true" : "false")}"#
-                        ))
+                        directives.append(#"{"kind":"apply_audio_state","pane_id":"\#(paneId)","volume":\#(vol),"effective_muted":\#(muted ? "true" : "false")}"#)
                     }
                 }
 
@@ -398,15 +419,9 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                         activeAudioPaneId = mediaPaneId
                     }
                     let ctxJson = try UiJson.encode(viewState.context)
-                    emittedFacts.append(UiFactEvent(
-                        kind: "work.clone_view_session",
-                        json: #"{"kind":"clone_view_session","from_session_id":"\#(viewState.sessionId)","to_session_id":"\#(clonedSessionId)","context":\#(ctxJson)}"#
-                    ))
+                    directives.append(#"{"kind":"clone_view_session","from_session_id":"\#(viewState.sessionId)","to_session_id":"\#(clonedSessionId)","context":\#(ctxJson)}"#)
                     let bindingJson = try UiJson.encode(binding)
-                    emittedFacts.append(UiFactEvent(
-                        kind: "work.open_media_in_pane",
-                        json: #"{"kind":"open_media_in_pane","tab_id":"\#(newTabId)","pane_id":"\#(mediaPaneId)","media":\#(bindingJson)}"#
-                    ))
+                    directives.append(#"{"kind":"open_media_in_pane","tab_id":"\#(newTabId)","pane_id":"\#(mediaPaneId)","media":\#(bindingJson)}"#)
                 }
 
             case "update_media_stage_state":
@@ -457,16 +472,10 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                     )
                     if activateAudio && mediaKind.supportsAudio {
                         if let prev = activeAudioPaneId, prev != paneId {
-                            emittedFacts.append(UiFactEvent(
-                                kind: "work.mute_audio_pane",
-                                json: #"{"kind":"mute_audio_pane","pane_id":"\#(prev)"}"#
-                            ))
+                            directives.append(#"{"kind":"mute_audio_pane","pane_id":"\#(prev)"}"#)
                         }
                         activeAudioPaneId = paneId
-                        emittedFacts.append(UiFactEvent(
-                            kind: "work.apply_audio_state",
-                            json: #"{"kind":"apply_audio_state","pane_id":"\#(paneId)","volume":\#(updatedVolume),"effective_muted":\#(updatedUserMuted ? "true" : "false")}"#
-                        ))
+                        directives.append(#"{"kind":"apply_audio_state","pane_id":"\#(paneId)","volume":\#(updatedVolume),"effective_muted":\#(updatedUserMuted ? "true" : "false")}"#)
                     }
                 }
 
@@ -514,11 +523,25 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
             )
             s.revision += 1
             s.snapshot = ws
-            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(ws))
-        }
-
-        for fact in emittedFacts {
-            factChannel.yield(fact)
+            let oldQueue = s.queue
+            let panes = tabs.values.flatMap { $0.root.collectPanes() }
+            let alive = Set(panes.map(\.paneId))
+            let sessions = Set(panes.compactMap { pane -> String? in
+                if case let .view(view) = pane.kind { return view.sessionId }
+                return nil
+            })
+            s.queue.removeAll { pending in
+                guard !closed, case let .object(work) = pending.work else { return true }
+                if case let .string(pane) = work["pane_id"] { return !alive.contains(pane) }
+                if case let .string(view) = work["to_session_id"] { return !sessions.contains(view) }
+                return false
+            }
+            for json in directives {
+                let work = try UiJson.decode(JSONValue.self, from: json)
+                s.queue.append(s.receipts.issue(work))
+            }
+            if oldQueue != s.queue { s.receipts.pendingRevision += 1 }
+            return try makeSnapshot(s: s)
         }
         stateChannel.yield(envelope)
         return envelope
@@ -759,6 +782,7 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
 /// Deterministic `UiViewDriver` implementing list columns, narrow compact auto-collapse preserving wide prefs,
 /// column drilldown + ancestor collapse, and inline search + Esc restore.
 private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
+    private let events = ContractEventCursor()
     struct State {
         var revision: UInt64 = 1
         var snapshot: ViewSnapshot
@@ -793,7 +817,8 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
     }
 
     private let box: LockedBox<State>
-    private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
+    private let streamId = UUID().uuidString
+    private let stateChannel = StreamChannel<UiRowFrame>()
     private let factChannel = StreamChannel<UiFactEvent>()
 
     init(
@@ -859,9 +884,9 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                 s.latestViewportAnchor = ViewportAnchorState(firstVisibleRowId: first, pixelOffset: px)
             }
             s.revision += 1
-            return UiSnapshotEnvelope(revision: s.revision, generation: s.snapshot.generation, json: try UiJson.encode(s.snapshot))
+            return contractEnvelope(revision: s.revision, generation: s.snapshot.generation, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
         }
-        stateChannel.yield(env)
+        emitRows(env)
         if let gate = viewportReplyGate.withLock({ $0 }), gate.row == firstVisibleRowId {
             for await _ in gate.stream { break }
         }
@@ -907,19 +932,23 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             s.revision += 1
             s.unpublishedSnapshot = nil
             s.snapshot = transform(s.snapshot)
-            return UiSnapshotEnvelope(revision: s.revision, generation: s.snapshot.generation, json: try UiJson.encode(s.snapshot))
+            return contractEnvelope(revision: s.revision, generation: s.snapshot.generation, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
         }
-        stateChannel.yield(env)
+        emitRows(env)
     }
 
     func snapshot() throws -> UiSnapshotEnvelope {
         try box.withLock { s in
             let current = s.unpublishedSnapshot ?? s.snapshot
-            return UiSnapshotEnvelope(revision: s.revision, generation: current.generation, json: try UiJson.encode(current))
+            return contractEnvelope(revision: s.revision, generation: current.generation, json: try UiJson.encode(current), eventCursor: events.current)
         }
     }
 
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
+    func emitRows(_ snapshot: UiSnapshotEnvelope, base: UInt64? = nil, lists: [UiRowBatch] = []) {
+        stateChannel.yield(UiRowFrame(sessionId: streamId, base: base, snapshot: snapshot, lists: lists))
+    }
+
+    func rowUpdates() -> UniFfiStream<UiRowFrame> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
 
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
@@ -933,7 +962,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                 s.revision += 1
                 s.snapshot = next
                 s.unpublishedSnapshot = nil
-                return UiSnapshotEnvelope(revision: s.revision, generation: next.generation, json: try UiJson.encode(next))
+                return contractEnvelope(revision: s.revision, generation: next.generation, json: try UiJson.encode(next), eventCursor: events.current)
             }
             var snap = s.snapshot
             var cols = snap.listColumns
@@ -1063,7 +1092,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                         mediaKind: row.mediaRef?.mediaKind ?? .image
                     )
                     let targetJson = try UiJson.encode(target)
-                    emittedFacts.append(UiFactEvent(
+                    emittedFacts.append(events.next(
                         kind: "media_open_ready",
                         json: #"{"kind":"media_open_ready","target":\#(targetJson)}"#
                     ))
@@ -1390,20 +1419,20 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                 if let conflictMsg = s.nextReRandomizeConflictMessage {
                     s.nextReRandomizeConflictMessage = nil
                     let errJson = try UiJson.encode(UiError(code: .conflict, message: conflictMsg))
-                    emittedFacts.append(UiFactEvent(
+                    emittedFacts.append(events.next(
                         kind: "action_failed",
                         json: #"{"session_id":"\#(snap.sessionId)","command_id":"\#(commandId)","action_key":"view.rerandomize","error":\#(errJson)}"#
                     ))
                 } else if snap.readOnlyCeiling {
                     let errJson = try UiJson.encode(UiError(code: .permissionDenied, message: "Read-only ceiling blocks re-randomize"))
-                    emittedFacts.append(UiFactEvent(
+                    emittedFacts.append(events.next(
                         kind: "action_failed",
                         json: #"{"session_id":"\#(snap.sessionId)","command_id":"\#(commandId)","action_key":"view.rerandomize","error":\#(errJson)}"#
                     ))
                 } else {
                     s.rerandomizeCount += 1
                     rows = Array(rows.reversed())
-                    emittedFacts.append(UiFactEvent(
+                    emittedFacts.append(events.next(
                         kind: "view_re_randomized",
                         json: #"{"session_id":"\#(snap.sessionId)","view_id":"\#(snap.viewId)","command_id":"\#(commandId)","scope":\#(try UiJson.encode(scope ?? [])),"new_seed":"seed-\#(s.rerandomizeCount)","new_version":[]}"#
                     ))
@@ -1467,9 +1496,9 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             )
             s.revision += 1
             s.snapshot = snap
-            return UiSnapshotEnvelope(revision: s.revision, generation: snap.generation, json: try UiJson.encode(snap))
+            return contractEnvelope(revision: s.revision, generation: snap.generation, json: try UiJson.encode(snap), eventCursor: events.current)
         }
-        stateChannel.yield(env)
+        emitRows(env)
         for f in emittedFacts { factChannel.yield(f) }
         return env
     }
@@ -1487,13 +1516,13 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             s.receivedIntents.append("run_action:\(actionKey)")
             var snap = s.snapshot
             if actionKey == "view.rerandomize" || actionKey == "rerandomize" {
-                emittedFacts.append(UiFactEvent(
+                emittedFacts.append(events.next(
                     kind: "action_requested",
                     json: #"{"session_id":"\#(snap.sessionId)","action_key":"view.rerandomize","command_id":"\#(commandId)"}"#
                 ))
                 if snap.readOnlyCeiling {
                     let errJson = try UiJson.encode(UiError(code: .permissionDenied, message: "Read-only ceiling blocks re-randomize"))
-                    emittedFacts.append(UiFactEvent(
+                    emittedFacts.append(events.next(
                         kind: "action_failed",
                         json: #"{"session_id":"\#(snap.sessionId)","action_key":"view.rerandomize","command_id":"\#(commandId)","error":\#(errJson)}"#
                     ))
@@ -1517,7 +1546,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                         lastRefreshError: nil,
                         batchContext: snap.batchContext
                     )
-                    emittedFacts.append(UiFactEvent(
+                    emittedFacts.append(events.next(
                         kind: "view_re_randomized",
                         json: #"{"session_id":"\#(snap.sessionId)","view_id":"\#(snap.viewId)","command_id":"\#(commandId)","scope":[],"new_seed":"seed-\#(nextRerandCount)","new_version":[]}"#
                     ))
@@ -1525,9 +1554,9 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             }
             s.revision += 1
             s.snapshot = snap
-            return UiSnapshotEnvelope(revision: s.revision, generation: snap.generation, json: try UiJson.encode(snap))
+            return contractEnvelope(revision: s.revision, generation: snap.generation, json: try UiJson.encode(snap), eventCursor: events.current)
         }
-        stateChannel.yield(env)
+        emitRows(env)
         for f in emittedFacts { factChannel.yield(f) }
         rerandCallback?(nextRerandCount)
         return env
@@ -1553,9 +1582,9 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             )
             s.revision += 1
             s.snapshot = updated
-            return UiSnapshotEnvelope(revision: s.revision, generation: updated.generation, json: try UiJson.encode(updated))
+            return contractEnvelope(revision: s.revision, generation: updated.generation, json: try UiJson.encode(updated), eventCursor: events.current)
         }
-        stateChannel.yield(env)
+        emitRows(env)
         return env
     }
 
@@ -1567,6 +1596,8 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
 }
 
 private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Sendable {
+    private let events = ContractEventCursor()
+    let beforeWriteDecision = LockedBox<(@Sendable () async -> Void)?>(nil)
     private let box: LockedBox<(UInt64, InspectorSnapshot)>
     let selectedTargets = LockedBox<[InspectorTarget]>([])
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
@@ -1580,7 +1611,7 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
         let env: UiSnapshotEnvelope = try box.withLock { pair in
             pair.0 += 1
             pair.1 = next
-            return UiSnapshotEnvelope(revision: pair.0, generation: next.generation, json: try UiJson.encode(next))
+            return contractEnvelope(revision: pair.0, generation: next.generation, json: try UiJson.encode(next), eventCursor: events.current)
         }
         stateChannel.yield(env)
     }
@@ -1588,14 +1619,14 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
     /// Replay a delayed stream update without rolling back the authoritative writer.
     func replay(_ snapshot: InspectorSnapshot) throws {
         let revision = box.withLock { $0.0 }
-        stateChannel.yield(UiSnapshotEnvelope(
-            revision: revision + 1, generation: snapshot.generation, json: try UiJson.encode(snapshot)
+        stateChannel.yield(contractEnvelope(
+            revision: revision + 1, generation: snapshot.generation, json: try UiJson.encode(snapshot), eventCursor: events.current
         ))
     }
 
     func snapshot() throws -> UiSnapshotEnvelope {
         try box.withLock { pair in
-            UiSnapshotEnvelope(revision: pair.0, generation: pair.1.generation, json: try UiJson.encode(pair.1))
+            contractEnvelope(revision: pair.0, generation: pair.1.generation, json: try UiJson.encode(pair.1), eventCursor: events.current)
         }
     }
 
@@ -1658,6 +1689,7 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
                 }
                 if cur.canRate, let workId = cur.resolvedWorkId ?? cur.detail?.disambiguation.resolvedWorkId ?? cur.target?.workId {
                     let frozen = FrozenWriteTarget(
+                        previousRating100: cur.detail?.rating100,
                         targetId: workId,
                         bindingId: cur.resolvedBindingId ?? cur.detail?.disambiguation.resolvedBindingId ?? cur.target?.bindingId,
                         expectedVersion: cur.detail?.expectedVersion,
@@ -1668,7 +1700,7 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
                         "kind": .string("write_prepared"),
                         "frozen": try UiJson.decode(JSONValue.self, from: try UiJson.encode(frozen)),
                     ]
-                    emittedFacts.append(UiFactEvent(kind: "write_prepared", json: try UiJson.encode(payload)))
+                    emittedFacts.append(events.next(kind: "write_prepared", json: try UiJson.encode(payload)))
                 } else {
                     let reason = cur.ratingDisabledReason ?? "rating_blocked"
                     let payload: [String: JSONValue] = [
@@ -1676,7 +1708,7 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
                         "action_key": .string(actionKey),
                         "reason": .string(reason),
                     ]
-                    emittedFacts.append(UiFactEvent(kind: "write_rejected", json: try UiJson.encode(payload)))
+                    emittedFacts.append(events.next(kind: "write_rejected", json: try UiJson.encode(payload)))
                 }
 
             case "work_rating_updated":
@@ -1708,11 +1740,16 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
             }
             pair.0 += 1
             pair.1 = cur
-            return UiSnapshotEnvelope(revision: pair.0, generation: cur.generation, json: try UiJson.encode(cur))
+            return contractEnvelope(revision: pair.0, generation: cur.generation, json: try UiJson.encode(cur), eventCursor: events.current)
         }
         stateChannel.yield(env)
         for f in emittedFacts { factChannel.yield(f) }
-        return env
+        guard kind == "prepare_write_action" else { return env }
+        if let pause = beforeWriteDecision.withLock({ $0 }) { await pause() }
+        let facts = emittedFacts.map(\.json).joined(separator: ",")
+        let decision = #"{"admission":"applied","facts":[\#(facts)],"view_revision":\#(env.viewRevision),"pending_revision":0}"#
+        return contractEnvelope(revision: env.revision, generation: env.generation, json: env.json,
+                                eventCursor: env.eventCursor, decisionJson: decision)
     }
 
     func close() async throws -> UiCloseReport {
@@ -1723,6 +1760,7 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
 }
 
 private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked Sendable {
+    private let events = ContractEventCursor()
     struct CommittedReceipt: Sendable, Equatable {
         let commandId: String
         let workId: String
@@ -1735,6 +1773,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
         var revision: UInt64 = 1
         var snapshot: ActionCenterSnapshot = .init()
         var dispatchedRateCount: Int = 0
+        var lastRatingIntent: String?
         var lastUndoVersion: ItemVersion?
         var consumedUndoOriginalCommandIds: Set<String> = []
         var rejectedUndoCount: Int = 0
@@ -1753,6 +1792,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
     private let factChannel = StreamChannel<UiFactEvent>()
 
     var dispatchedRateCount: Int { box.withLock { $0.dispatchedRateCount } }
+    var lastRatingIntent: String? { box.withLock { $0.lastRatingIntent } }
     var lastUndoVersion: ItemVersion? { box.withLock { $0.lastUndoVersion } }
     var rejectedUndoCount: Int { box.withLock { $0.rejectedUndoCount } }
     var committedReceipts: [CommittedReceipt] { box.withLock { $0.committedReceipts } }
@@ -1833,12 +1873,12 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
             )
             s.snapshot = ActionCenterSnapshot(commands: cmds, latestUndo: nil)
             let prevJson = prevRating.map { "\($0)" } ?? "null"
-            factsToEmit.append(UiFactEvent(
+            factsToEmit.append(events.next(
                 kind: "work_rating_committed",
                 json: #"{"command_id":"\#(cmdId)","work_id":"\#(token.workId)","previous_rating100":\#(prevJson),"new_rating100":\#(restoreJson),"confirmed_version":\#(verJson),"retain_playback":true}"#
             ))
             s.revision += 1
-            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+            return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
         }
         if let ev = ratingCommitEvent { ratingCallback?(ev.0, ev.1) }
         if let env { stateChannel.yield(env) }
@@ -1847,7 +1887,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
 
     func snapshot() throws -> UiSnapshotEnvelope {
         try box.withLock { s in
-            UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+            contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
         }
     }
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
@@ -1952,15 +1992,16 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                    let liveCounter = s.workVersionCounters[workId],
                    expectedCounter != liveCounter
                 {
-                    factsToEmit.append(UiFactEvent(
+                    factsToEmit.append(events.next(
                         kind: "conflict_requires_reload",
                         json: #"{"command_id":"\#(cmdId)","target_entity_id":"\#(workId)","reason":"Concurrent update changed Work version (expected \#(expectedCounter), live \#(liveCounter)); reload required"}"#
                     ))
                     s.revision += 1
-                    return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+                    return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
                 }
 
                 s.dispatchedRateCount += 1
+                s.lastRatingIntent = intentJson
                 let inputObj = obj["input"] as? [String: Any] ?? [:]
                 let newRating: Int64?
                 if (inputObj["kind"] as? String) == "stars", let stars = inputObj["stars"] as? Int {
@@ -1993,7 +2034,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                 let verJson = try UiJson.encode(confirmedVer)
                 let newRatingJson = newRating.map { "\($0)" } ?? "null"
                 let prevJson = prevRating.map { "\($0)" } ?? "null"
-                factsToEmit.append(UiFactEvent(
+                factsToEmit.append(events.next(
                     kind: "work_rating_committed",
                     json: #"{"command_id":"\#(cmdId)","work_id":"\#(workId)","previous_rating100":\#(prevJson),"new_rating100":\#(newRatingJson),"confirmed_version":\#(verJson),"retain_playback":true}"#
                 ))
@@ -2010,12 +2051,12 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                             code: .conflict,
                             message: "Undo token for \(token.originalCommandId) was already consumed"
                         ))
-                        factsToEmit.append(UiFactEvent(
+                        factsToEmit.append(events.next(
                             kind: "command_rejected",
                             json: #"{"command_id":"\#(cmdId)","action_key":"work.undoRating","error":\#(errJson)}"#
                         ))
                         s.revision += 1
-                        return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+                        return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
                     }
                     if s.enforceOccVersions,
                        let tokenCounter = token.confirmedVersion.first?.counter,
@@ -2023,12 +2064,12 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                        tokenCounter != liveCounter
                     {
                         s.snapshot = ActionCenterSnapshot(latestUndo: nil)
-                        factsToEmit.append(UiFactEvent(
+                        factsToEmit.append(events.next(
                             kind: "conflict_requires_reload",
                             json: #"{"command_id":"\#(cmdId)","target_entity_id":"\#(token.workId)","reason":"Work version changed before Undo (expected \#(tokenCounter), live \#(liveCounter)); reload required"}"#
                         ))
                         s.revision += 1
-                        return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+                        return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
                     }
                     if s.deferNextUndoCompletion {
                         // P1-7: Simulate real Rust async Undo enqueue — command is `.pending` and `latestUndo`
@@ -2048,7 +2089,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                             latestUndo: s.snapshot.latestUndo
                         )
                         s.revision += 1
-                        return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+                        return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
                     }
                     s.consumedUndoOriginalCommandIds.insert(token.originalCommandId)
                     s.lastUndoVersion = token.confirmedVersion
@@ -2063,7 +2104,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                     let restoreJson = token.restoreRating100.map { "\($0)" } ?? "null"
                     let prevJson = prevRating.map { "\($0)" } ?? "null"
                     let verJson = try UiJson.encode(confirmedVer)
-                    factsToEmit.append(UiFactEvent(
+                    factsToEmit.append(events.next(
                         kind: "work_rating_committed",
                         json: #"{"command_id":"\#(cmdId)","work_id":"\#(token.workId)","previous_rating100":\#(prevJson),"new_rating100":\#(restoreJson),"confirmed_version":\#(verJson),"retain_playback":true}"#
                     ))
@@ -2073,7 +2114,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                 break
             }
             s.revision += 1
-            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+            return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
         }
 
         if let ev = ratingCommitEvent {
@@ -2091,16 +2132,30 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
     }
 }
 
-/// Deterministic `UiMediaStageDriver` executing the exact 3-phase close drain protocol:
-/// `stop_audio` (task 1) -> `release_surfaces` (task 2) -> `await_backend_close` (task 3) -> `closed`.
-private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sendable {
-    struct State {
+// Exercise the same ordered native close requests in tests that attach
+// actual playback backends without exposing the fixture's mutable state.
+func makeContractMediaStageDriver(paneId: String) -> any UiMediaStageDriver {
+    ContractMediaStageDriver(paneId: paneId)
+}
+
+/// Acknowledge stop, surface release and backend closure in order. The
+/// concrete host owns the underlying playback and native resource cleanup.
+private final class ContractMediaStageDriver: UiMediaStageDriver, ReceiptContractDriver, @unchecked Sendable {
+    struct State: ContractOwnerState {
+        var receipts = ContractReceipts()
+        var outstanding: [HostTask] { snapshot.pendingWork.map(\.identity) }
         var revision: UInt64 = 1
         var snapshot: MediaStageSnapshot
         var completedReplies: [String] = []
         var deferReadDrain = false
         var coalesceTerminalState = false
-        var phasesAtDriverClose: [MediaStageClosePhase] = []
+        var terminalReport: MediaStageCloseReport?
+        var closeCalls = 0
+        var nativeHostAttached = false
+        var finishAfterAudio: (@Sendable () async -> Void)?
+        var endStateStreamAfterAudio = false
+        var endStreamWithoutTerminalSnapshot = false
+        var closeWatchdogSeconds: Int? = 30
         var lastBackendClosedAcknowledged: Bool?
         var skippedRustReaderClose: Bool = false
         var sequence: MediaSequence?
@@ -2134,8 +2189,6 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
     var restoreTargetPositions: [UInt64] { box.withLock { $0.restoreTargetPositions } }
     var restoreSettledCalls: [(generation: UInt64, positionMs: UInt64)] { box.withLock { $0.restoreSettledCalls } }
 
-    var phasesAtDriverClose: [MediaStageClosePhase] { box.withLock { $0.phasesAtDriverClose } }
-
     func coalesceTerminalState() {
         box.withLock { $0.coalesceTerminalState = true }
     }
@@ -2149,14 +2202,15 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
             let cur = s.snapshot
             XCTAssertEqual(cur.closePhase, .drainingReads)
             // A late audio command must not run alongside the teardown work.
-            let stale = PendingMediaStageWork(taskId: 100, work: .applyAudio(paneId: paneId, volume: 0.13, userMuted: false))
-            let stop = PendingMediaStageWork(taskId: 101, work: .stopAudio(paneId: paneId, mediaGeneration: cur.mediaGeneration))
+            let stale = s.receipts.issue(MediaStageWork.applyAudio(paneId: paneId, volume: 0.13, userMuted: false), generation: cur.mediaGeneration)
+            let stop = s.receipts.issue(MediaStageWork.stopAudio(paneId: paneId, mediaGeneration: nil), generation: 0)
             s.snapshot = MediaStageSnapshot(
                 paneId: paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                 closePhase: .stoppingAudio, pendingWork: [stale, stop]
             )
             s.revision += 1
-            return UiSnapshotEnvelope(revision: s.revision, generation: cur.mediaGeneration, json: try UiJson.encode(s.snapshot))
+            s.receipts.pendingRevision += 1
+            return try makeSnapshot(s: s)
         }
         stateChannel.yield(env)
     }
@@ -2194,7 +2248,7 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
             )
             s.revision += 1
             s.snapshot = ready
-            return UiSnapshotEnvelope(revision: s.revision, generation: ready.mediaGeneration, json: try UiJson.encode(ready))
+            return contractEnvelope(revision: s.revision, generation: ready.mediaGeneration, json: try UiJson.encode(ready))
         }
         stateChannel.yield(env)
     }
@@ -2223,7 +2277,7 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
             )
             s.revision += 1
             s.snapshot = failed
-            return UiSnapshotEnvelope(revision: s.revision, generation: failed.mediaGeneration, json: try UiJson.encode(failed))
+            return contractEnvelope(revision: s.revision, generation: failed.mediaGeneration, json: try UiJson.encode(failed))
         }
         stateChannel.yield(env)
     }
@@ -2262,9 +2316,9 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
         }
     }
 
-    func emitRetireNativeMedia(generation: UInt64, taskId: UInt64 = 500) throws {
+    func emitRetireNativeMedia(generation: UInt64) throws {
         let env: UiSnapshotEnvelope = try box.withLock { s in
-            let work = PendingMediaStageWork(taskId: taskId, work: .retireNativeMedia(paneId: paneId, generation: generation))
+            let work = s.receipts.issue(MediaStageWork.retireNativeMedia(paneId: paneId, generation: generation), generation: generation)
             var cur = s.snapshot
             cur = MediaStageSnapshot(
                 paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
@@ -2274,24 +2328,45 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                 closePhase: cur.closePhase, pendingWork: [work]
             )
             s.revision += 1
+            if cur.pendingWork != s.snapshot.pendingWork { s.receipts.pendingRevision += 1 }
             s.snapshot = cur
-            return UiSnapshotEnvelope(revision: s.revision, generation: cur.mediaGeneration, json: try UiJson.encode(cur))
+            return try makeSnapshot(s: s)
         }
         stateChannel.yield(env)
     }
 
-    func snapshot() throws -> UiSnapshotEnvelope {
-        try box.withLock { s in
-            UiSnapshotEnvelope(revision: s.revision, generation: s.snapshot.mediaGeneration, json: try UiJson.encode(s.snapshot))
-        }
+    func withOwner<Result>(_ operation: (inout State) throws -> Result) rethrows -> Result {
+        try box.withLock(operation)
     }
+
+    func publish(_ envelope: UiSnapshotEnvelope) {
+        if withOwner({ $0.endStreamWithoutTerminalSnapshot && $0.terminalReport != nil }) {
+            stateChannel.finish()
+            return
+        }
+        stateChannel.yield(envelope)
+    }
+
+    func finishStateStreamCleanly() {
+        stateChannel.finish()
+    }
+
+    func makeSnapshot(s: State) throws -> UiSnapshotEnvelope {
+        contractEnvelope(revision: s.revision, generation: s.snapshot.mediaGeneration,
+                         json: try UiJson.encode(s.snapshot), pendingRevision: s.receipts.pendingRevision)
+    }
+
+    func snapshot() throws -> UiSnapshotEnvelope {
+        try box.withLock { try makeSnapshot(s: $0) }
+    }
+
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
-    func activeMedia() -> TroveLibraryMedia? { nil }
-
-    func pendingWorkJson() throws -> String {
-        try box.withLock { try UiJson.encode($0.snapshot.pendingWork) }
+    func bindWorkspaceDriver(workspace: any UiWorkspaceDriver, tabId: String, activateAudioOnTransition: Bool) throws {
+        withOwner { $0.nativeHostAttached = true }
     }
+
+    func activeMedia() -> TroveLibraryMedia? { nil }
 
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
@@ -2549,123 +2624,190 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                 )
             case "close":
                 if case .idle = cur.closePhase {
-                    let work = PendingMediaStageWork(taskId: 101, work: .stopAudio(paneId: paneId, mediaGeneration: cur.mediaGeneration))
+                    let pending = s.deferReadDrain ? [] : [s.receipts.issue(MediaStageWork.stopAudio(paneId: paneId, mediaGeneration: nil), generation: 0)]
                     cur = MediaStageSnapshot(
                         paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                         playbackState: .paused, playbackIntent: .paused,
                         positionMs: cur.positionMs, durationMs: cur.durationMs,
                         volume: cur.volume, userMuted: cur.userMuted,
                         closePhase: s.deferReadDrain ? .drainingReads : .stoppingAudio,
-                        pendingWork: s.deferReadDrain ? [] : [work]
+                        pendingWork: pending
                     )
                 }
             default:
                 break
             }
             s.revision += 1
+            if cur.pendingWork != s.snapshot.pendingWork { s.receipts.pendingRevision += 1 }
             s.snapshot = cur
-            return UiSnapshotEnvelope(revision: s.revision, generation: cur.mediaGeneration, json: try UiJson.encode(cur))
+            return try makeSnapshot(s: s)
         }
         stateChannel.yield(env)
         return env
     }
 
-    func completeWorkJson(taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope {
-        let obj = try JSONSerialization.jsonObject(with: Data(replyJson.utf8)) as? [String: Any] ?? [:]
-        let kind = obj["kind"] as? String ?? ""
-
-        let env: UiSnapshotEnvelope = try box.withLock { s in
-            s.completedReplies.append(kind)
-            var cur = s.snapshot
-            switch kind {
-            case "native_media_retired":
-                cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: cur.currentTarget,
-                    playbackState: .paused, playbackIntent: .paused,
-                    closePhase: cur.closePhase, pendingWork: []
-                )
-            case "audio_stopped":
-                let nextWork = PendingMediaStageWork(taskId: 102, work: .releaseSurfaces(paneId: paneId))
-                cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
-                    playbackState: .paused, playbackIntent: .paused,
-                    closePhase: .releasingSurfaces, pendingWork: [nextWork]
-                )
-            case "surfaces_released":
-                let nextWork = PendingMediaStageWork(taskId: 103, work: .awaitBackendClose(paneId: paneId))
-                cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
-                    playbackState: .paused, playbackIntent: .paused,
-                    closePhase: .awaitingBackendAck, pendingWork: [nextWork]
-                )
-            case "backend_closed":
-                let ack = (obj["acknowledged"] as? Bool) ?? true
-                let backendErrs: [UiError]
-                if let errObj = obj["error"], !(errObj is NSNull),
-                   let data = try? JSONSerialization.data(withJSONObject: errObj),
-                   let decodedErr = try? UiJson.decode(UiError.self, from: String(decoding: data, as: UTF8.self))
-                {
-                    backendErrs = [decodedErr]
-                } else if !ack {
-                    backendErrs = [UiError(code: .unavailable, message: "backend close unacknowledged")]
-                } else {
-                    backendErrs = []
-                }
-                s.lastBackendClosedAcknowledged = ack
-                s.skippedRustReaderClose = !ack
-                let report = MediaStageCloseReport(
-                    paneId: paneId,
-                    readErrors: [],
-                    backendErrors: backendErrs,
-                    cleanupErrors: [],
-                    coalescedCloseRequests: 0,
-                    skippedRustReaderClose: !ack
-                )
-                cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
-                    playbackState: .paused, playbackIntent: .paused,
-                    closePhase: .closed(report: report), pendingWork: []
-                )
-            default:
-                break
-            }
-            s.revision += 1
-            s.snapshot = cur
-            return UiSnapshotEnvelope(revision: s.revision, generation: cur.mediaGeneration, json: try UiJson.encode(cur))
+    func consume(_ task: HostTask, reply obj: [String: Any], state s: inout State) throws -> Bool {
+        guard let request = s.snapshot.pendingWork.first(where: { $0.identity == task }),
+              let kind = obj["kind"] as? String else { return false }
+        switch (request.work, kind) {
+        case let (.retireNativeMedia(_, generation), "native_media_retired"):
+            guard obj["generation"] as? UInt64 == generation else { return false }
+        case (.stopAudio, "audio_stopped"), (.releaseSurfaces, "surfaces_released"):
+            break
+        case (.awaitBackendClose, "backend_closed"):
+            guard obj["acknowledged"] is Bool else { return false }
+        default:
+            return false
         }
-        if kind == "backend_closed", box.withLock({ $0.coalesceTerminalState }) {
-            // Workspace shutdown can finish the watch before Swift observes the closed snapshot.
-            let last = MediaStageSnapshot(
-                paneId: paneId, mediaGeneration: env.generation, closePhase: .awaitingRustClose
+        s.completedReplies.append(kind)
+        var cur = s.snapshot
+        switch kind {
+        case "native_media_retired":
+            cur = MediaStageSnapshot(
+                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: cur.currentTarget,
+                playbackState: .paused, playbackIntent: .paused,
+                closePhase: cur.closePhase, pendingWork: []
             )
-            stateChannel.finish()
-            return UiSnapshotEnvelope(revision: env.revision, generation: env.generation, json: try UiJson.encode(last))
+        case "audio_stopped":
+            let nextWork = s.receipts.issue(MediaStageWork.releaseSurfaces(paneId: paneId), generation: 0)
+            cur = MediaStageSnapshot(
+                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                playbackState: .paused, playbackIntent: .paused,
+                closePhase: .releasingSurfaces, pendingWork: [nextWork]
+            )
+        case "surfaces_released":
+            let nextWork = s.receipts.issue(MediaStageWork.awaitBackendClose(paneId: paneId), generation: 0)
+            cur = MediaStageSnapshot(
+                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                playbackState: .paused, playbackIntent: .paused,
+                closePhase: .awaitingBackendAck, pendingWork: [nextWork]
+            )
+        case "backend_closed":
+            let ack = (obj["acknowledged"] as? Bool) ?? true
+            let backendErrs: [UiError]
+            if let errObj = obj["error"], !(errObj is NSNull),
+               let data = try? JSONSerialization.data(withJSONObject: errObj),
+               let decodedErr = try? UiJson.decode(UiError.self, from: String(decoding: data, as: UTF8.self))
+            {
+                backendErrs = [decodedErr]
+            } else if !ack {
+                backendErrs = [UiError(code: .unavailable, message: "backend close unacknowledged")]
+            } else {
+                backendErrs = []
+            }
+            s.lastBackendClosedAcknowledged = ack
+            s.skippedRustReaderClose = !ack
+            let report = MediaStageCloseReport(
+                paneId: paneId,
+                readErrors: [],
+                backendErrors: backendErrs,
+                cleanupErrors: [],
+                coalescedCloseRequests: 0,
+                skippedRustReaderClose: !ack
+            )
+            cur = MediaStageSnapshot(
+                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                playbackState: .paused, playbackIntent: .paused,
+                closePhase: .closed(report: report), pendingWork: []
+            )
+        default:
+            break
         }
-        stateChannel.yield(env)
-        return env
+        if kind == "backend_closed", s.coalesceTerminalState, case let .closed(report) = cur.closePhase {
+            // Workspace shutdown can finish the watch before Swift observes the closed snapshot.
+            s.terminalReport = report
+            s.snapshot = MediaStageSnapshot(
+                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                playbackState: .paused, playbackIntent: .paused,
+                closePhase: .awaitingRustClose, pendingWork: []
+            )
+            return true
+        }
+        s.snapshot = cur
+        return true
     }
 
     func close() async throws -> UiCloseReport {
-        let report: UiCloseReport = box.withLock { s in
-            s.phasesAtDriverClose.append(s.snapshot.closePhase)
-            if case let .closed(r) = s.snapshot.closePhase {
-                let errs = (r.readErrors + r.backendErrors + r.cleanupErrors).map(\.message)
-                return UiCloseReport(clean: r.isClean, errors: errs)
-            }
-            return UiCloseReport(clean: true, errors: [])
+        // Subscribe BEFORE inspecting state so no transition after reading `original` can be missed.
+        let states = stateChannel.stream()
+        let original = withOwner { state in
+            state.closeCalls += 1
+            return state.snapshot.closePhase
         }
-        stateChannel.finish()
-        factChannel.finish()
-        return report
+        defer {
+            stateChannel.finish()
+            factChannel.finish()
+        }
+        if case let .closed(report) = original { return closeReport(report) }
+        if let report = withOwner({ $0.terminalReport }) { return closeReport(report) }
+        // Rust initiates Close if necessary, then owns the deadline for all
+        // native acknowledgements. Tests can inject an explicit deadline event.
+        if case .idle = original {
+            guard withOwner({ $0.nativeHostAttached }) else {
+                return UiCloseReport(clean: false, errors: ["No native stage to acknowledge close"])
+            }
+            _ = try await dispatchJson(intentJson: UiJson.encode(MediaStageIntent.close))
+        }
+        // Re-check after dispatch in case close completed synchronously before stream iteration.
+        let postDispatch = withOwner { ($0.snapshot.closePhase, $0.terminalReport) }
+        if case let .closed(report) = postDispatch.0 { return closeReport(report) }
+        if case .awaitingRustClose = postDispatch.0, let report = postDispatch.1 {
+            return closeReport(report)
+        }
+        let hasInjectedTimeout = withOwner { $0.finishAfterAudio != nil }
+        let watchdogSeconds = withOwner { $0.closeWatchdogSeconds }
+        return try await withThrowingTaskGroup(of: UiCloseReport.self) { group in
+            group.addTask {
+                for try await frame in states {
+                    let view = try UiJson.decode(MediaStageSnapshot.self, from: frame.json)
+                    if case let .closed(report) = view.closePhase { return self.closeReport(report) }
+                    if case .awaitingRustClose = view.closePhase, let report = self.withOwner({ $0.terminalReport }) {
+                        self.stateChannel.finish()
+                        return self.closeReport(report)
+                    }
+                    if case .releasingSurfaces = view.closePhase, let timeout = self.withOwner({ $0.finishAfterAudio }) {
+                        if self.withOwner({ $0.endStateStreamAfterAudio }) { self.stateChannel.finish() }
+                        await timeout()
+                        return UiCloseReport(clean: false, errors: ["Deadline reached awaiting surface release"])
+                    }
+                }
+                if let report = self.withOwner({ $0.terminalReport }) { return self.closeReport(report) }
+                return UiCloseReport(clean: false, errors: ["Media stream ended"])
+            }
+            if !hasInjectedTimeout, let watchdogSeconds {
+                group.addTask {
+                    try await Task.sleep(for: .seconds(watchdogSeconds))
+                    return UiCloseReport(clean: false, errors: ["Deadline reached awaiting host acknowledgements"])
+                }
+            }
+            let result = try await group.next() ?? UiCloseReport(clean: false, errors: ["Media stream ended"])
+            group.cancelAll()
+            return result
+        }
+    }
+
+    private func closeReport(_ report: MediaStageCloseReport) -> UiCloseReport {
+        let errors = (report.readErrors + report.backendErrors + report.cleanupErrors).map(\.message)
+        return UiCloseReport(clean: report.isClean, errors: errors)
     }
 }
 
-private final class ContractThumbnailsDriver: UiThumbnailsDriver, @unchecked Sendable {
-    struct State {
+private final class ContractThumbnailsDriver: UiThumbnailsDriver, ReceiptContractDriver, @unchecked Sendable {
+    struct State: ContractOwnerState {
+        var receipts = ContractReceipts()
         var revision: UInt64 = 1
-        var nextTaskId: UInt64 = 1
+        var generation: UInt64 = 0
+        var viewport = ""
         var decodedKeys: [ThumbnailKey] = []
+        var visible: [ThumbnailKey] = []
+        var prefetch: [ThumbnailKey] = []
+        var ready: [OutputLease] = []
+        var released: [String] = []
+        var evictedKeys: [ThumbnailKey] = []
+        var requireAllLeasesReleasedOnClose = false
+        var closed = false
         var pendingWork: [PendingThumbnailWork] = []
+        var outstanding: [HostTask] { pendingWork.map(\.identity) }
     }
 
     private let box = LockedBox(State())
@@ -2674,17 +2816,49 @@ private final class ContractThumbnailsDriver: UiThumbnailsDriver, @unchecked Sen
 
     var decodedKeys: [ThumbnailKey] { box.withLock { $0.decodedKeys } }
 
-    private func makeSnapshot(s: State) throws -> UiSnapshotEnvelope {
+    func withOwner<Result>(_ operation: (inout State) throws -> Result) rethrows -> Result {
+        try box.withLock(operation)
+    }
+
+    func enqueueEvictCacheEntry(_ key: ThumbnailKey) throws {
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            s.pendingWork.append(s.receipts.issue(ThumbnailWork.evictCacheEntry(key: key), generation: s.generation))
+            s.receipts.pendingRevision += 1
+            s.revision += 1
+            return try makeSnapshot(s: s)
+        }
+        stateChannel.yield(env)
+    }
+
+    func signalDeliveryGap() {
+        factChannel.yield(UiFactEvent(cursor: 1, kind: "delivery_gap", json: "{}"))
+    }
+
+    func publish(_ envelope: UiSnapshotEnvelope) {
+        stateChannel.yield(envelope)
+    }
+
+    func makeSnapshot(s: State) throws -> UiSnapshotEnvelope {
         let pendingJson = try UiJson.encode(s.pendingWork)
+        let visibleCount = s.pendingWork.filter { if case .decodeThumbnail(_, _, .visible, _) = $0.work { return true }; return false }.count
+        let prefetchCount = s.pendingWork.filter { if case .decodeThumbnail(_, _, .prefetch, _) = $0.work { return true }; return false }.count
+        let bytes = s.ready.reduce(UInt64.zero) { $0 + $1.decodedBytes }
         let json = """
-        {"viewport_id":"v","generation":\(s.revision),"budget":{"max_active_players":2,"max_concurrent_decodes":4,"max_visible_output_leases":32,"max_decoded_pixel_bytes":67108864,"max_cache_bytes":268435456,"cache_low_watermark_bytes":134217728},"active_players":0,"visible_keys":[],"prefetch_keys":[],"ready_leases":[],"in_flight_visible":0,"in_flight_prefetch":0,"decoded_pixel_bytes":0,"cache_bytes":0,"cancelled_obsolete_count":0,"late_discarded_count":0,"closed":false,"pending_work":\(pendingJson)}
+        {"viewport_id":\(try UiJson.encode(s.viewport)),"generation":\(s.generation),
+         "budget":{"max_active_players":2,"max_concurrent_decodes":4,"max_visible_output_leases":32,"max_decoded_pixel_bytes":67108864,"max_cache_bytes":268435456,"cache_low_watermark_bytes":134217728},
+         "active_players":0,"visible_keys":\(try UiJson.encode(s.visible)),"prefetch_keys":\(try UiJson.encode(s.prefetch)),
+         "ready_leases":\(try UiJson.encode(s.ready)),"in_flight_visible":\(visibleCount),"in_flight_prefetch":\(prefetchCount),
+         "decoded_pixel_bytes":\(bytes),"cache_bytes":0,"cancelled_obsolete_count":0,"late_discarded_count":0,
+         "closed":\(s.closed),"pending_work":\(pendingJson)}
         """
-        return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: json)
+        return contractEnvelope(revision: s.revision, generation: s.generation, json: json,
+                                pendingRevision: s.receipts.pendingRevision)
     }
 
     func snapshot() throws -> UiSnapshotEnvelope {
         try box.withLock { try makeSnapshot(s: $0) }
     }
+
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
 
@@ -2692,49 +2866,43 @@ private final class ContractThumbnailsDriver: UiThumbnailsDriver, @unchecked Sen
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
         let kind = obj["kind"] as? String ?? ""
         let env: UiSnapshotEnvelope = try box.withLock { s in
-            if kind == "set_viewport",
-               let visibleArr = obj["visible"] as? [[String: Any]],
-               let viewportId = obj["viewport_id"] as? String
-            {
-                let gen = (obj["generation"] as? UInt64) ?? 1
-                var newWork: [PendingThumbnailWork] = []
-                for raw in visibleArr {
-                    let data = try JSONSerialization.data(withJSONObject: raw)
-                    let req = try UiJson.decode(ThumbnailRequest.self, from: String(decoding: data, as: UTF8.self))
-                    if !s.decodedKeys.contains(req.key) {
-                        let taskId = s.nextTaskId
-                        s.nextTaskId += 1
-                        newWork.append(PendingThumbnailWork(
-                            taskId: taskId,
-                            work: .decodeThumbnail(viewportId: viewportId, generation: gen, priority: .visible, request: req)
-                        ))
-                    }
-                }
-                s.pendingWork = newWork
-                s.revision += 1
+            guard !s.closed, kind == "set_viewport" || kind == "close" else { return try makeSnapshot(s: s) }
+            let viewport = obj["viewport_id"] as? String ?? s.viewport
+            let generation = obj["generation"] as? UInt64 ?? s.generation
+            if viewport == s.viewport, generation < s.generation { return try makeSnapshot(s: s) }
+            func requests(_ name: String) throws -> [ThumbnailRequest] {
+                let data = try JSONSerialization.data(withJSONObject: obj[name] ?? [])
+                return try JSONDecoder().decode([ThumbnailRequest].self, from: data)
             }
-            return try makeSnapshot(s: s)
-        }
-        stateChannel.yield(env)
-        return env
-    }
-
-    func pendingWorkJson() throws -> String {
-        try box.withLock { try UiJson.encode($0.pendingWork) }
-    }
-
-    func completeWorkJson(taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope {
-        let obj = try JSONSerialization.jsonObject(with: Data(replyJson.utf8)) as? [String: Any] ?? [:]
-        let kind = obj["kind"] as? String ?? ""
-        let env: UiSnapshotEnvelope = try box.withLock { s in
-            s.pendingWork.removeAll { $0.taskId == taskId }
-            if kind == "decoded",
-               let rawKey = obj["key"],
-               let data = try? JSONSerialization.data(withJSONObject: rawKey),
-               let key = try? UiJson.decode(ThumbnailKey.self, from: String(decoding: data, as: UTF8.self))
-            {
-                s.decodedKeys.append(key)
+            let visible = try requests("visible")
+            let prefetch = visible.isEmpty ? [] : try requests("prefetch")
+            let old = s.pendingWork
+            s.closed = kind == "close"
+            s.generation = generation
+            s.viewport = viewport
+            s.visible = visible.map(\.key)
+            s.prefetch = prefetch.map(\.key)
+            let wanted = Set(s.visible + s.prefetch)
+            var next = old.filter {
+                if case let .decodeThumbnail(_, _, _, request) = $0.work { return wanted.contains(request.key) }
+                return true
             }
+            for lease in s.ready where !wanted.contains(lease.key) {
+                next.append(s.receipts.issue(ThumbnailWork.releaseLease(leaseId: lease.leaseId, key: lease.key)))
+            }
+            s.ready.removeAll { !wanted.contains($0.key) }
+            var scheduled = Set(s.ready.map(\.key))
+            for task in next {
+                if case let .decodeThumbnail(_, _, _, request) = task.work { scheduled.insert(request.key) }
+            }
+            for request in visible + prefetch where scheduled.insert(request.key).inserted {
+                next.append(s.receipts.issue(ThumbnailWork.decodeThumbnail(
+                    viewportId: viewport, generation: generation,
+                    priority: s.visible.contains(request.key) ? .visible : .prefetch, request: request
+                ), generation: generation))
+            }
+            s.pendingWork = next
+            if old != next { s.receipts.pendingRevision += 1 }
             s.revision += 1
             return try makeSnapshot(s: s)
         }
@@ -2742,7 +2910,51 @@ private final class ContractThumbnailsDriver: UiThumbnailsDriver, @unchecked Sen
         return env
     }
 
-    func close() async throws -> UiCloseReport { stateChannel.finish(); factChannel.finish(); return UiCloseReport(clean: true, errors: []) }
+    func consume(_ task: HostTask, reply: [String: Any], state s: inout State) throws -> Bool {
+        guard let index = s.pendingWork.firstIndex(where: { $0.identity == task }),
+              let kind = reply["kind"] as? String else { return false }
+        func suppliedKey() throws -> ThumbnailKey? {
+            guard let key = reply["key"] else { return nil }
+            return try JSONDecoder().decode(ThumbnailKey.self, from: JSONSerialization.data(withJSONObject: key))
+        }
+        switch s.pendingWork[index].work {
+        case let .decodeThumbnail(_, generation, _, request):
+            guard try suppliedKey() == request.key, reply["generation"] as? UInt64 == generation else { return false }
+            if kind == "decoded" {
+                guard let lease = reply["lease_id"] as? String, !lease.isEmpty,
+                      let bytes = reply["decoded_bytes"] as? UInt64,
+                      !s.ready.contains(where: { $0.leaseId == lease }) else { return false }
+                s.decodedKeys.append(request.key)
+                s.ready.append(OutputLease(leaseId: lease, key: request.key, decodedBytes: bytes, generation: generation))
+            } else if kind != "decode_failed" || reply["error"] == nil { return false }
+        case let .releaseLease(id, _):
+            guard kind == "lease_released", reply["lease_id"] as? String == id else { return false }
+            s.released.append(id)
+        case let .evictCacheEntry(key):
+            guard kind == "cache_evicted", try suppliedKey() == key else { return false }
+            s.evictedKeys.append(key)
+        }
+        s.pendingWork.remove(at: index)
+        return true
+    }
+
+    func close() async throws -> UiCloseReport {
+        let errors: [String] = withOwner { s in
+            s.closed = true
+            guard s.requireAllLeasesReleasedOnClose else { return [] }
+            var errs: [String] = []
+            if !s.pendingWork.isEmpty {
+                errs.append("Thumbnail pending work remained undrained on close: \(s.pendingWork.count)")
+            }
+            if !s.receipts.accepted.isEmpty {
+                errs.append("Thumbnail work receipts remained unacknowledged on close: \(s.receipts.accepted.count)")
+            }
+            return errs
+        }
+        stateChannel.finish()
+        factChannel.finish()
+        return UiCloseReport(clean: errors.isEmpty, errors: errors)
+    }
 }
 
 private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sendable {
@@ -2766,7 +2978,7 @@ private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sen
         let env: UiSnapshotEnvelope? = box.withLock { s in
             s.revision += 1
             s.snapshot = snapshot
-            return try? UiSnapshotEnvelope(revision: s.revision, generation: 1, json: UiJson.encode(snapshot))
+            return try? contractEnvelope(revision: s.revision, generation: 1, json: UiJson.encode(snapshot))
         }
         if let env { stateChannel.yield(env) }
     }
@@ -2776,7 +2988,7 @@ private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sen
     }
 
     func snapshot() throws -> UiSnapshotEnvelope {
-        try box.withLock { UiSnapshotEnvelope(revision: $0.revision, generation: 1, json: try UiJson.encode($0.snapshot)) }
+        try box.withLock { contractEnvelope(revision: $0.revision, generation: 1, json: try UiJson.encode($0.snapshot)) }
     }
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
@@ -2818,7 +3030,7 @@ private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sen
                 break
             }
             s.revision += 1
-            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+            return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
         }
         stateChannel.yield(env)
         return env
@@ -2843,7 +3055,7 @@ private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sen
                 lastError: cur.lastError, closed: false
             )
             s.revision += 1
-            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+            return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
         }
         stateChannel.yield(env)
         return env
@@ -2854,7 +3066,7 @@ private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sen
         let env: UiSnapshotEnvelope = try box.withLock { s in
             let cur = s.snapshot
             guard cur.phase == .connected else {
-                return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(cur))
+                return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(cur))
             }
             var commits = cur.syncCommits
             for (cid, rec) in commits {
@@ -2875,7 +3087,7 @@ private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sen
                 lastError: nil, closed: false
             )
             s.revision += 1
-            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+            return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
         }
         if !promoted.isEmpty { stateChannel.yield(env) }
         return promoted
@@ -2886,7 +3098,7 @@ private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sen
 
 private final class SpyManagementDriver: UiManagementDriver, @unchecked Sendable {
     let label: String
-    private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
+    private let stateChannel = StreamChannel<UiRowFrame>()
     private let factChannel = StreamChannel<UiFactEvent>()
     private let closedBox = LockedBox(false)
 
@@ -2897,12 +3109,13 @@ private final class SpyManagementDriver: UiManagementDriver, @unchecked Sendable
     var isClosed: Bool { closedBox.withLock { $0 } }
 
     func snapshot() throws -> UiSnapshotEnvelope {
-        UiSnapshotEnvelope(revision: 1, generation: 1, json: try UiJson.encode(ManagementSnapshot()))
+        contractEnvelope(revision: 1, generation: 1, json: try UiJson.encode(ManagementSnapshot()))
     }
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
+    func rowUpdates() -> UniFfiStream<UiRowFrame> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
     func dispatchSubscriptionJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func refreshSubscriptionClock() async throws -> UiSnapshotEnvelope { try snapshot() }
     func dispatchRouteJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
     func dispatchActivityJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
     func close() async throws -> UiCloseReport {
@@ -2958,6 +3171,9 @@ private final class ContractSaveAsLedgerStore: @unchecked Sendable {
         var simulateTimeoutOnce: Bool = false
         var simulateSaveFailedOnceMessage: String?
         var simulateLateCommitOnTimeoutOnce: Bool = false
+        var simulateForeignReceipt = false
+        var requiredCheckpointPath: String?
+        var rejectedCheckpoints = 0
         var useBuiltinKeyPrefix: Bool = false
         var reconcileCallCount: Int = 0
         var saveAsCallCount: Int = 0
@@ -3014,12 +3230,15 @@ private final class ContractSaveAsLedgerStore: @unchecked Sendable {
 }
 
 private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked Sendable {
+    private let events = ContractEventCursor()
     private let sourceViewId: String
     private let ledger: ContractSaveAsLedgerStore
     private let factChannel = StreamChannel<UiFactEvent>()
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
     private let localPending = LockedBox<PendingSaveAsCommand?>(nil)
     private let currentPhase = LockedBox<ViewEditorPhase>(.editing)
+    private let checkpoint = LockedBox<UiSaveAsCheckpoint?>(nil)
+    private let receipt = LockedBox<SavedAsReceipt?>(nil)
 
     init(sourceViewId: String, ledger: ContractSaveAsLedgerStore = ContractSaveAsLedgerStore()) {
         self.sourceViewId = sourceViewId
@@ -3036,9 +3255,10 @@ private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked S
             phase: phase,
             draft: ViewSpec(name: pending?.newName ?? "Editor Draft", source: .works, presentation: ViewPresentation(layout: .list)),
             permissions: EditorPermissions(canWriteViews: true, canPublishMounts: false),
-            pendingSaveAs: pending
+            pendingSaveAs: pending,
+            savedAsReceipt: receipt.withLock { $0 }
         )
-        return UiSnapshotEnvelope(revision: 2, generation: 1, json: try UiJson.encode(snap))
+        return contractEnvelope(revision: 2, generation: 1, json: try UiJson.encode(snap), eventCursor: events.current)
     }
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
@@ -3049,131 +3269,97 @@ private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked S
         return try UiJson.encode(pending)
     }
 
-    func reconcilePendingSaveAs() async throws -> UiSnapshotEnvelope {
-        let pendingOpt = localPending.withLock { $0 } ?? ledger.box.withLock { $0.entriesBySource[sourceViewId] }
-        guard let pending = pendingOpt else {
-            return try snapshot()
+    private func prepare(_ command: PendingSaveAsCommand) throws -> UiSnapshotEnvelope {
+        localPending.withLock { $0 = command }
+        let identity = ledger.box.withLock { $0.libraryIdentity }
+        checkpoint.withLock {
+            $0 = UiSaveAsCheckpoint(token: UUID().uuidString, commandId: command.commandId, libraryIdentity: identity)
         }
-        let record: ViewRecord = ledger.box.withLock { s in
-            s.reconcileCallCount += 1
-            s.recordedCommandIds.append(pending.commandId)
-            let rec: ViewRecord
-            if let existing = s.createdByCommandId[pending.commandId] {
-                rec = existing
-            } else {
-                rec = ViewRecord(
-                    itemId: "view-new-\(sourceViewId)-\(pending.commandId.prefix(8))",
-                    spec: pending.spec,
-                    enabled: true
-                )
-                s.createdByCommandId[pending.commandId] = rec
-            }
-            s.entriesBySource.removeValue(forKey: sourceViewId)
-            return rec
-        }
-        localPending.withLock { $0 = nil }
-        let recordJson = try UiJson.encode(record)
-        let factJson = #"{"kind":"saved_as_new_view","item_id":"\#(record.itemId)","record":\#(recordJson),"open_unpinned_tab":true}"#
-        factChannel.yield(UiFactEvent(kind: "saved_as_new_view", json: factJson))
+        currentPhase.withLock { $0 = .saving }
         return try snapshot()
+    }
+
+    func reconcilePendingSaveAs() async throws -> UiSnapshotEnvelope {
+        guard let command = ledger.box.withLock({ state in
+            state.reconcileCallCount += 1
+            return state.entriesBySource[sourceViewId]
+        }) else { return try snapshot() }
+        return try prepare(command)
     }
 
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
         let kind = obj["kind"] as? String ?? ""
-        if kind == "reconcile_pending_save_as" {
-            return try await reconcilePendingSaveAs()
+        if kind == "reconcile_pending_save_as" { return try await reconcilePendingSaveAs() }
+        guard kind == "save_as" else { return try snapshot() }
+        let name = (obj["new_name"] as? String) ?? "Copy"
+        let command = ledger.box.withLock { state in
+            state.saveAsCallCount += 1
+            let pending = state.entriesBySource[sourceViewId] ?? PendingSaveAsCommand(
+                commandId: "saveas-cmd-\(UUIDv7.generate())",
+                sourceItemId: state.useBuiltinKeyPrefix ? nil : sourceViewId,
+                newName: name,
+                spec: ViewSpec(name: name, source: .works, presentation: ViewPresentation(layout: .list)),
+                awaitingReconcile: true, reason: "in_flight_save_as"
+            )
+            state.entriesBySource[sourceViewId] = pending
+            return pending
         }
-        if kind == "save_as" {
-            let newName = (obj["new_name"] as? String) ?? "Copy"
-            let spec = ViewSpec(name: newName, source: .works, presentation: ViewPresentation(layout: .list))
-            let (shouldTimeout, saveFailedMsg, lateCommit, cmd) = ledger.box.withLock { s -> (Bool, String?, Bool, PendingSaveAsCommand) in
-                s.saveAsCallCount += 1
-                let existingOrNew = s.entriesBySource[sourceViewId] ?? PendingSaveAsCommand(
-                    commandId: "saveas-cmd-\(UUIDv7.generate())",
-                    sourceItemId: s.useBuiltinKeyPrefix ? nil : sourceViewId,
-                    newName: newName,
-                    spec: spec,
-                    awaitingReconcile: true,
-                    reason: "in_flight_save_as"
-                )
-                s.entriesBySource[sourceViewId] = existingOrNew
-                s.recordedCommandIds.append(existingOrNew.commandId)
-                if let failMsg = s.simulateSaveFailedOnceMessage {
-                    s.simulateSaveFailedOnceMessage = nil
-                    s.entriesBySource.removeValue(forKey: sourceViewId)
-                    return (false, failMsg, false, existingOrNew)
-                }
-                if s.simulateLateCommitOnTimeoutOnce {
-                    s.simulateLateCommitOnTimeoutOnce = false
-                    return (false, nil, true, existingOrNew)
-                }
-                if s.simulateTimeoutOnce {
-                    s.simulateTimeoutOnce = false
-                    return (true, nil, false, existingOrNew)
-                }
-                return (false, nil, false, existingOrNew)
+        return try prepare(command)
+    }
+
+    func saveAsCheckpoint() throws -> UiSaveAsCheckpoint? { checkpoint.withLock { $0 } }
+
+    func confirmSaveAsCheckpoint(token: String, committedLedgerJson: String?) throws -> Bool {
+        guard let grant = try saveAsCheckpoint(), grant.token == token,
+              let command = localPending.withLock({ $0 }), command.commandId == grant.commandId else { return false }
+        guard let json = committedLedgerJson else {
+            checkpoint.withLock { $0 = nil }
+            ledger.box.withLock { $0.rejectedCheckpoints += 1 }
+            return true
+        }
+        let wire = try UiJson.decode(ContractSaveAsLedgerStore.ExportedLedgerWire.self, from: json)
+        guard wire.library_identity == grant.libraryIdentity,
+              wire.entries.filter({ $0.command == command }).count == 1 else { return false }
+        if let path = ledger.box.withLock({ $0.requiredCheckpointPath }) {
+            let durable = try String(contentsOfFile: path, encoding: .utf8)
+            guard durable.utf8.elementsEqual(json.utf8) else { return false }
+        }
+        checkpoint.withLock { $0 = nil }
+        let (keepPending, failure, skipEvent, foreign) = ledger.box.withLock { state in
+            state.recordedCommandIds.append(command.commandId)
+            defer {
+                state.simulateTimeoutOnce = false
+                state.simulateSaveFailedOnceMessage = nil
+                state.simulateLateCommitOnTimeoutOnce = false
             }
-            if let failMsg = saveFailedMsg {
-                // P1-4: Simulate async `SaveFailed` updating `phase == .error` via states stream (no fact emitted)!
-                localPending.withLock { $0 = nil }
-                currentPhase.withLock { $0 = .saving }
-                let initialEnv = try snapshot()
-                let errPhase = ViewEditorPhase.error(error: UiError(code: .permissionDenied, message: failMsg))
-                Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(15))
-                    guard let self else { return }
-                    self.currentPhase.withLock { $0 = errPhase }
-                    if let errEnv = try? self.snapshot() {
-                        self.stateChannel.yield(errEnv)
-                    }
-                }
-                return initialEnv
-            }
-            if lateCommit {
-                // P1-4: Simulate `SavedAs` committing on Rust right before timeout fires (settling ledger &
-                // moving phase to `.saved`, WITHOUT delivering the fact before timeout expires)!
-                localPending.withLock { $0 = cmd }
-                currentPhase.withLock { $0 = .saving }
-                let initialEnv = try snapshot()
-                Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(20))
-                    guard let self else { return }
-                    self.ledger.box.withLock { s in
-                        let rec = ViewRecord(
-                            itemId: "view-late-\(self.sourceViewId)-\(cmd.commandId.prefix(8))",
-                            spec: spec,
-                            enabled: true
-                        )
-                        s.createdByCommandId[cmd.commandId] = rec
-                        s.entriesBySource.removeValue(forKey: self.sourceViewId)
-                    }
-                    self.localPending.withLock { $0 = nil }
-                    self.currentPhase.withLock { $0 = .saved }
-                }
-                return initialEnv
-            }
-            localPending.withLock { $0 = cmd }
-            if shouldTimeout {
-                // Simulate dropped/delayed response: leave pending command in ledger without emitting fact!
-                return try snapshot()
-            }
-            let record: ViewRecord = ledger.box.withLock { s in
-                let rec = s.createdByCommandId[cmd.commandId] ?? ViewRecord(
-                    itemId: "view-new-\(sourceViewId)-\(s.createdByCommandId.count + 1)",
-                    spec: spec,
-                    enabled: true
-                )
-                s.createdByCommandId[cmd.commandId] = rec
-                s.entriesBySource.removeValue(forKey: sourceViewId)
-                return rec
-            }
-            localPending.withLock { $0 = nil }
+            return (state.simulateTimeoutOnce, state.simulateSaveFailedOnceMessage,
+                    state.simulateLateCommitOnTimeoutOnce, state.simulateForeignReceipt)
+        }
+        if keepPending { return true }
+        localPending.withLock { $0 = nil }
+        _ = ledger.box.withLock { $0.entriesBySource.removeValue(forKey: sourceViewId) }
+        if let failure {
+            currentPhase.withLock { $0 = .error(error: UiError(code: .permissionDenied, message: failure)) }
+            stateChannel.yield(try snapshot())
+            return true
+        }
+        let id = foreign ? "another-command" : command.commandId
+        let record = ledger.box.withLock { state in
+            let record = state.createdByCommandId[id] ?? ViewRecord(
+                itemId: "view-new-\(sourceViewId)-\(state.createdByCommandId.count + 1)", spec: command.spec, enabled: true
+            )
+            state.createdByCommandId[id] = record
+            return record
+        }
+        receipt.withLock { $0 = SavedAsReceipt(commandId: id, record: record) }
+        currentPhase.withLock { $0 = .saved }
+        if !skipEvent {
             let recordJson = try UiJson.encode(record)
-            let factJson = #"{"kind":"saved_as_new_view","item_id":"\#(record.itemId)","record":\#(recordJson),"open_unpinned_tab":true}"#
-            factChannel.yield(UiFactEvent(kind: "saved_as_new_view", json: factJson))
+            let factJson = #"{"kind":"saved_as_new_view","command_id":"\#(id)","item_id":"\#(record.itemId)","record":\#(recordJson),"open_unpinned_tab":true}"#
+            factChannel.yield(events.next(kind: "saved_as_new_view", json: factJson))
         }
-        return try snapshot()
+        return true
     }
 
     func close() async throws -> UiCloseReport {
@@ -3200,6 +3386,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let actionCenter = ContractActionCenterDriver()
     let connection: ContractConnectionDriver
     let thumbnails = ContractThumbnailsDriver()
+    private let thumbnailOverride: (any UiThumbnailsDriver)?
     let saveAsLedger: ContractSaveAsLedgerStore
     let viewDrivers: LockedBox<[String: ContractViewDriver]>
     let inspectorDrivers = LockedBox<[ContractInspectorDriver]>([])
@@ -3222,6 +3409,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
 
     init(
         workspace: ContractWorkspaceDriver,
+        thumbnailOverride: (any UiThumbnailsDriver)? = nil,
         views: [String: ContractViewDriver] = [:],
         connection: ContractConnectionDriver = ContractConnectionDriver(),
         saveAsLedger: ContractSaveAsLedgerStore = ContractSaveAsLedgerStore(),
@@ -3244,6 +3432,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
         )
     ) {
         self.workspace = workspace
+        self.thumbnailOverride = thumbnailOverride
         self.connection = connection
         self.saveAsLedger = saveAsLedger
         self.viewDrivers = LockedBox(views)
@@ -3253,7 +3442,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     func openWorkspaceDriver(persistedJson: String?, storePath: String?) throws -> any UiWorkspaceDriver { workspace }
     func openActionCenterDriver() throws -> any UiActionCenterDriver { actionCenter }
     func openConnectionDriver() throws -> any UiConnectionDriver { connection }
-    func openThumbnailsDriver() throws -> any UiThumbnailsDriver { thumbnails }
+    func openThumbnailsDriver() throws -> any UiThumbnailsDriver { thumbnailOverride ?? thumbnails }
 
     func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver {
         try await openViewWithContextDriver(sessionId: sessionId, viewId: viewId, specJson: specJson, contextJson: nil)
@@ -3482,6 +3671,111 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     }
     func searchReadinessJson() async throws -> String { #"{"phase":"ready"}"# }
     func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
+}
+
+/// Pause only the first staged result. All decisions and acknowledgements come from Rust.
+private final class ThumbnailDeliveryGate: UiThumbnailsDriver {
+    private struct Reply: Decodable {
+        let kind: String
+        let leaseId: String?
+
+        enum CodingKeys: String, CodingKey {
+            case kind
+            case leaseId = "lease_id"
+        }
+    }
+
+    private let owner: any UiThumbnailsDriver
+    private let accepted = LockedBox<[HostTask: Reply]>([:])
+    let first = LockedBox<(task: UiTaskRef, lease: String)?>(nil)
+    let barrier = ContractReturnBarrier()
+    let staged = XCTestExpectation(description: "First decode passed the host cancellation check")
+    let adopted = XCTestExpectation(description: "Rust acknowledged the replacement decode")
+    let released = XCTestExpectation(description: "Rust acknowledged lease release")
+    let evicted = XCTestExpectation(description: "Rust acknowledged cache eviction")
+    let releasedLease = LockedBox<String?>(nil)
+
+    init(_ owner: any UiThumbnailsDriver) { self.owner = owner }
+
+    private func identity(_ task: UiTaskRef) -> HostTask {
+        HostTask(sessionId: task.sessionId, generation: task.generation, taskId: task.taskId)
+    }
+
+    func completeWorkJson(task: UiTaskRef, replyJson: String) async throws -> UiWorkResult {
+        let reply = try UiJson.decode(Reply.self, from: replyJson)
+        let pause = first.withLock { first in
+            guard first == nil, reply.kind == "decoded", let lease = reply.leaseId else { return false }
+            first = (task, lease)
+            return true
+        }
+        if pause {
+            staged.fulfill()
+            await barrier.hold()
+        }
+        let result = try await owner.completeWorkJson(task: task, replyJson: replyJson)
+        XCTAssertEqual(result.disposition, pause ? .retired : .accepted)
+        if result.disposition == .accepted {
+            accepted.withLock { $0[identity(task)] = reply }
+        }
+        return result
+    }
+
+    func acknowledgeWork(task: UiTaskRef) throws -> Bool {
+        let acknowledged = try owner.acknowledgeWork(task: task)
+        XCTAssertTrue(acknowledged)
+        let reply = accepted.withLock { $0.removeValue(forKey: identity(task)) }
+        switch reply?.kind {
+        case "decoded": adopted.fulfill()
+        case "lease_released":
+            releasedLease.withLock { $0 = reply?.leaseId }
+            released.fulfill()
+        case "cache_evicted": evicted.fulfill()
+        default: XCTFail("Unexpected acknowledgement for \(task)")
+        }
+        return acknowledged
+    }
+
+    func snapshot() throws -> UiSnapshotEnvelope { try owner.snapshot() }
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { owner.states() }
+    func facts() -> UniFfiStream<UiFactEvent> { owner.facts() }
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        try await owner.dispatchJson(intentJson: intentJson)
+    }
+    func pendingWorkJson() throws -> String { try owner.pendingWorkJson() }
+    func workDisposition(task: UiTaskRef) throws -> UiWorkDisposition { try owner.workDisposition(task: task) }
+    func reconcileWork() async throws -> UiWorkState { try await owner.reconcileWork() }
+    func close() async throws -> UiCloseReport { try await owner.close() }
+}
+
+/// Observe the lifetime of the actual pixel storage without retaining the CGImage in the test.
+private final class ThumbnailPixels: Sendable {
+    let released = XCTestExpectation(description: "Core Graphics released the thumbnail pixels")
+    let identity = LockedBox<ObjectIdentifier?>(nil)
+
+    func decode() throws -> (CGImage, UInt64) {
+        let pixels = UnsafeMutableRawPointer.allocate(byteCount: 16, alignment: 4)
+        pixels.initializeMemory(as: UInt8.self, repeating: 255, count: 16)
+        let storage = Unmanaged.passRetained(self)
+        guard let provider = CGDataProvider(dataInfo: storage.toOpaque(), data: pixels, size: 16, releaseData: {
+            info, data, _ in
+            UnsafeMutableRawPointer(mutating: data).deallocate()
+            let pixels = Unmanaged<ThumbnailPixels>.fromOpaque(info!).takeRetainedValue()
+            pixels.identity.withLock { $0 = nil }
+            pixels.released.fulfill()
+        }) else {
+            storage.release()
+            pixels.deallocate()
+            throw UiError(code: .internal, message: "Cannot allocate pixel provider")
+        }
+        let image = try XCTUnwrap(CGImage(
+            width: 2, height: 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 8,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+        identity.withLock { $0 = ObjectIdentifier(image) }
+        return (image, 16)
+    }
 }
 
 // MARK: - Pure UIKit Workspace & Media Stage Contract Tests
@@ -3766,6 +4060,357 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let result = await XCTWaiter.fulfillment(of: [synced], timeout: 5)
         XCTAssertEqual(result, .completed)
         XCTAssertEqual(workspace.contextUpdates, [saved])
+    }
+
+    func testDelayedInspectorDecisionUsesTheOriginalUnratedWorkAndIgnoresBroadcasts() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = "inspector-race"
+        try host.ensureInspectorSession(paneId: pane)
+        let driver = try XCTUnwrap(app.inspectorDrivers.withLock { $0.first })
+        let action = app.actionCenter
+        let barrier = ContractReturnBarrier()
+        defer { Task { await barrier.release() } }
+        let prepared = LockedBox(false)
+        driver.beforeWriteDecision.withLock {
+            $0 = {
+                prepared.withLock { $0 = true }
+                await barrier.hold()
+            }
+        }
+        func select(_ id: String, rating: Int64?, generation: UInt64) throws {
+            action.setWorkState(workId: id, rating100: rating, versionCounter: 10)
+            try driver.setSnapshot(InspectorSnapshot(
+                generation: generation, phase: .ready,
+                detail: InspectorDetail(title: id, rating100: rating,
+                    disambiguation: .singleWork(workId: id, workTitle: id, rating100: rating),
+                    expectedVersion: action.currentVersion(for: id)),
+                canRate: true, resolvedWorkId: id
+            ))
+        }
+        try select("A", rating: nil, generation: 1)
+        try await eventually { host.inspectorSnapshot(for: pane)?.resolvedWorkId == "A" }
+        let write = Task { @MainActor in await host.requestInspectorRating(paneId: pane, stars: 5) }
+        try await eventually { prepared.withLock { $0 } }
+        try select("B", rating: 80, generation: 2)
+        try await eventually { host.inspectorSnapshot(for: pane)?.detail?.rating100 == 80 }
+        XCTAssertEqual(action.dispatchedRateCount, 0, "A broadcast cannot authorize the mutation")
+        await barrier.release()
+        await write.value
+        XCTAssertEqual(action.dispatchedRateCount, 1)
+        let intent = try XCTUnwrap(action.lastRatingIntent)
+        guard case let .object(fields) = try UiJson.decode(JSONValue.self, from: intent) else {
+            return XCTFail("Missing rate_work input")
+        }
+        XCTAssertEqual(fields["previous_rating100"], .null)
+        XCTAssertEqual(fields["work_id"], .string("A"))
+        XCTAssertEqual(fields["expected_version"], .array([.object([
+            "peer_id": .string("18446744073709551615"), "counter": .int(10),
+        ])]))
+        let undo = try XCTUnwrap(host.actionCenterSnapshot?.latestUndo)
+        XCTAssertEqual(undo.workId, "A")
+        XCTAssertNil(undo.restoreRating100)
+        _ = await host.dispatchAction(.dispatchUndo(newCommandId: UUIDv7.generate(), undoToken: undo))
+        XCTAssertNil(action.currentRating(for: "A"))
+        XCTAssertEqual(action.currentRating(for: "B"), 80)
+    }
+
+    func testInspectorDecisionRequiresExplicitRatingAndPreservesUnsignedPeerIdentity() throws {
+        let json = #"{"admission":"applied","facts":[{"kind":"write_prepared","frozen":{"previous_rating100":null,"target_id":"A","expected_version":[{"peer_id":18446744073709551615,"counter":23}],"action_key":"work.rate","params":{"stars":5}}}]}"#
+        let decision = try UiJson.decode(InspectorWriteDecision.self, from: json)
+        guard case let .writePrepared(frozen) = decision.facts[0] else { return XCTFail("Expected write") }
+        XCTAssertNil(frozen.previousRating100)
+        XCTAssertEqual(frozen.expectedVersion, [ItemPeerVersion(peerId: "18446744073709551615", counter: 23)])
+        let missing = json.replacingOccurrences(of: #""previous_rating100":null,"#, with: "")
+        XCTAssertThrowsError(try UiJson.decode(InspectorWriteDecision.self, from: missing))
+    }
+
+    func testWorkspacePendingDirectivesSurviveLostDeliveryAndRetainAudioOrder() async throws {
+        let owner = ContractWorkspaceDriver(initial: makeSplitWorkspace(mediaPaneCount: 2))
+        let intent = WorkspaceIntent.activateAudioPane(tabId: "tab-main", paneId: "pane-media-2")
+        let envelope = try await owner.dispatchJson(intentJson: UiJson.encode(intent))
+        let first = try UiJson.decode(WorkspaceDirectives.self, from: envelope.json).pendingWork
+        XCTAssertEqual(first.map(\.work), [
+            .muteAudioPane(paneId: "pane-media-1"),
+            .applyAudioState(paneId: "pane-media-2", volume: 0.75, effectiveMuted: false),
+        ])
+        XCTAssertEqual(try UiJson.decode([PendingWorkspaceWork].self, from: owner.pendingWorkJson()), first)
+        let mute = try XCTUnwrap(first.first)
+        let apply = try XCTUnwrap(first.last)
+        let wrong = try await owner.completeWorkJson(
+            task: mute.identity.native, replyJson: UiJson.encode(WorkspaceCompletion(apply.work, error: nil))
+        )
+        XCTAssertEqual(wrong.disposition, .invalidReply)
+        XCTAssertEqual(wrong.state.snapshot.pendingRevision, envelope.pendingRevision)
+        XCTAssertEqual(try owner.workDisposition(task: mute.identity.native), .outstanding)
+
+        owner.withOwner { $0.receipts.loseNextResponse = true }
+        let result = try await owner.submit(mute.identity, json: UiJson.encode(WorkspaceCompletion(mute.work, error: nil)))
+        XCTAssertEqual(result.disposition, .accepted)
+        XCTAssertEqual(result.state.unacknowledged.map(\.taskId), [mute.taskId])
+        XCTAssertEqual(result.state.snapshot.viewRevision, envelope.viewRevision)
+        XCTAssertGreaterThan(result.state.snapshot.pendingRevision, envelope.pendingRevision)
+        XCTAssertEqual(try UiJson.decode(WorkspaceDirectives.self, from: result.state.snapshot.json).pendingWork, [apply])
+        XCTAssertTrue(try owner.acknowledgeWork(task: mute.identity.native))
+        XCTAssertFalse(try owner.acknowledgeWork(task: mute.identity.native))
+        let complete = try await owner.submit(apply.identity, json: UiJson.encode(WorkspaceCompletion(apply.work, error: nil)))
+        XCTAssertTrue(try UiJson.decode(WorkspaceDirectives.self, from: complete.state.snapshot.json).pendingWork.isEmpty)
+        XCTAssertTrue(try owner.acknowledgeWork(task: apply.identity.native))
+        let settled = try await owner.reconcileWork()
+        XCTAssertTrue(settled.unacknowledged.isEmpty)
+        XCTAssertEqual(owner.withOwner { $0.completed }, ["mute_audio_pane", "apply_audio_state"])
+        XCTAssertEqual(owner.withOwner { $0.receipts.lostResponses }, 1)
+    }
+
+    func testRealRustStageRejectsEveryCrossPhaseReceiptBeforeAcceptingTheRightOne() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("trove-phase-\(UUID().uuidString)")
+        tempURLs.append(root)
+        let library = try await TroveLibrary.initializeLocal(root: root.path, workspaceId: "default")
+        let app = try TroveUiApp.fromLibrary(library: library, nodeId: "test-stage", commandStorePath: nil)
+        let stage: any UiMediaStageDriver = try app.openMediaStage(paneId: "test-pane")
+        _ = try await stage.dispatchJson(intentJson: UiJson.encode(MediaStageIntent.close))
+        let phases: [MediaStageClosePhase] = [.stoppingAudio, .releasingSurfaces, .awaitingBackendAck]
+        let replies: [MediaStageReply] = [.audioStopped(), .surfacesReleased(), .backendClosed()]
+        var priorRevision: UInt64 = 0
+        var previous: HostTask?
+        for (index, phase) in phases.enumerated() {
+            try await eventually {
+                guard let envelope = try? stage.snapshot(),
+                      let snapshot = try? UiJson.decode(MediaStageSnapshot.self, from: envelope.json) else { return false }
+                return snapshot.closePhase == phase && snapshot.pendingWork.count == 1
+            }
+            let envelope = try stage.snapshot()
+            let snapshot = try UiJson.decode(MediaStageSnapshot.self, from: envelope.json)
+            XCTAssertGreaterThan(envelope.pendingRevision, priorRevision)
+            priorRevision = envelope.pendingRevision
+            XCTAssertEqual(try UiJson.decode([PendingMediaStageWork].self, from: stage.pendingWorkJson()), snapshot.pendingWork)
+            let task = try XCTUnwrap(snapshot.pendingWork.first).identity
+            XCTAssertNotEqual(previous, task)
+            previous = task
+            let correct = try UiJson.encode(replies[index])
+            let old = UiTaskRef(sessionId: task.sessionId, generation: task.generation + 1, taskId: task.taskId)
+            let stale = try await stage.completeWorkJson(task: old, replyJson: correct)
+            XCTAssertEqual(stale.disposition, .wrongSource)
+            for (other, reply) in replies.enumerated() where other != index {
+                let invalid = try await stage.completeWorkJson(task: task.native, replyJson: UiJson.encode(reply))
+                XCTAssertEqual(invalid.disposition, .invalidReply)
+                XCTAssertEqual(invalid.state.snapshot.pendingRevision, priorRevision)
+                XCTAssertEqual(try stage.workDisposition(task: task.native), .outstanding)
+            }
+            let accepted = try await stage.completeWorkJson(task: task.native, replyJson: correct)
+            XCTAssertEqual(accepted.disposition, .accepted)
+            let duplicate = try await stage.completeWorkJson(task: task.native, replyJson: correct)
+            XCTAssertEqual(duplicate.disposition, .duplicate)
+            let outstanding = try await stage.reconcileWork()
+            XCTAssertEqual(outstanding.unacknowledged.map(\.taskId), [task.taskId])
+            XCTAssertTrue(try stage.acknowledgeWork(task: task.native))
+            XCTAssertFalse(try stage.acknowledgeWork(task: task.native))
+        }
+        let report = try await stage.close()
+        XCTAssertTrue(report.clean, "\(report.errors)")
+        _ = try await app.close()
+        _ = try await library.close()
+    }
+
+    func testRealThumbnailOwnerRetiresStagedPixelsWithoutReplacingTheAdoptedImage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("trove-pixels-\(UUID().uuidString)")
+        tempURLs.append(root)
+        let library = try await TroveLibrary.initializeLocal(root: root.path, workspaceId: "default")
+        let app = try TroveUiApp.fromLibrary(library: library, nodeId: "test-thumbnails", commandStorePath: nil)
+        let owner = try app.openThumbnailsDriver()
+        let gate = ThumbnailDeliveryGate(owner)
+        let host = try UiHostController(appDriver: ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()), thumbnailOverride: gate
+        ))
+        self.host = host
+        defer { Task { await gate.barrier.release() } }
+        let key = ThumbnailKey(fileHash: String(repeating: "a", count: 64), derivationKind: .imagePreview, pixelTier: .medium)
+        let request = ThumbnailRequest(key: key, fileId: "same-file", expectedSize: 16)
+        let old = ThumbnailPixels()
+        let replacement = ThumbnailPixels()
+        let inputs = LockedBox([old, replacement])
+        host.thumbnailDecoder = { request in
+            XCTAssertEqual(request.key, key)
+            let pixels = try XCTUnwrap(inputs.withLock { $0.isEmpty ? nil : $0.removeFirst() })
+            return try pixels.decode()
+        }
+        var published: [ObjectIdentifier?] = []
+        let token = host.observeThumbnailImage { observed, image in
+            XCTAssertEqual(observed, key)
+            published.append(image?.cgImage.map { ObjectIdentifier($0) })
+        }
+        defer { host.removeThumbnailImageObserver(token) }
+
+        func snapshot() throws -> ThumbnailWindowSnapshot {
+            try UiJson.decode(ThumbnailWindowSnapshot.self, from: owner.snapshot().json)
+        }
+        func waitFor(_ signal: XCTestExpectation) async throws {
+            let result = await XCTWaiter.fulfillment(of: [signal], timeout: 5)
+            guard result == .completed else {
+                throw UiError(code: .internal, message: "Missing ownership transition: \(signal.expectationDescription)")
+            }
+        }
+
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
+        try await waitFor(gate.staged)
+        let first = try XCTUnwrap(gate.first.withLock { $0 })
+        XCTAssertNil(host.decodedThumbnail(for: key))
+        XCTAssertEqual(try owner.workDisposition(task: first.task), .outstanding)
+        let invalid = try await owner.completeWorkJson(
+            task: first.task, replyJson: UiJson.encode(ThumbnailReply.leaseReleased(leaseId: first.lease))
+        )
+        XCTAssertEqual(invalid.disposition, .invalidReply)
+        XCTAssertEqual(try owner.workDisposition(task: first.task), .outstanding)
+        await host.clearGalleryThumbnailViewport(paneId: "gallery")
+        XCTAssertEqual(try owner.workDisposition(task: first.task), .retired)
+        let withdrawn = try snapshot()
+        XCTAssertEqual(withdrawn.cancelledObsoleteCount, 1)
+        XCTAssertTrue(withdrawn.pendingWork.isEmpty)
+        XCTAssertTrue(withdrawn.readyLeases.isEmpty)
+        XCTAssertTrue(published.isEmpty)
+
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
+        try await waitFor(gate.adopted)
+        let live = try snapshot()
+        let lease = try XCTUnwrap(live.readyLeases.first)
+        XCTAssertEqual(lease.key, key)
+        XCTAssertEqual(lease.generation, live.generation)
+        XCTAssertNotEqual(lease.leaseId, first.lease)
+        XCTAssertEqual(live.decodedPixelBytes, 16)
+        XCTAssertEqual(live.cacheBytes, 16)
+        let image = try XCTUnwrap(replacement.identity.withLock { $0 })
+        XCTAssertNotEqual(try XCTUnwrap(old.identity.withLock { $0 }), image)
+        XCTAssertEqual(published, [image])
+
+        await gate.barrier.release()
+        try await waitFor(old.released)
+        XCTAssertNil(old.identity.withLock { $0 })
+        XCTAssertEqual(replacement.identity.withLock { $0 }, image)
+        XCTAssertEqual(try snapshot().readyLeases, [lease])
+        XCTAssertEqual(host.decodedThumbnail(for: key)?.cgImage.map { ObjectIdentifier($0) }, image)
+        XCTAssertEqual(published, [image])
+
+        await host.clearGalleryThumbnailViewport(paneId: "gallery")
+        try await waitFor(gate.released)
+        try await waitFor(replacement.released)
+        XCTAssertNil(replacement.identity.withLock { $0 })
+        XCTAssertEqual(gate.releasedLease.withLock { $0 }, lease.leaseId)
+        XCTAssertNil(host.decodedThumbnail(for: key))
+        XCTAssertEqual(published, [image, nil])
+        _ = await host.dispatchThumbnails(.invalidateHashes(fileHashes: [key.fileHash]))
+        try await waitFor(gate.evicted)
+        let drained = try await owner.reconcileWork()
+        let final = try UiJson.decode(ThumbnailWindowSnapshot.self, from: drained.snapshot.json)
+        XCTAssertTrue(drained.unacknowledged.isEmpty)
+        XCTAssertTrue(final.pendingWork.isEmpty)
+        XCTAssertTrue(final.readyLeases.isEmpty)
+        XCTAssertEqual(final.inFlightVisible, 0)
+        XCTAssertEqual(final.inFlightPrefetch, 0)
+        XCTAssertEqual(final.decodedPixelBytes, 0)
+        XCTAssertEqual(final.cacheBytes, 0)
+        let report = await host.closeAll()
+        XCTAssertTrue(report.clean, "\(report.errors)")
+        let appReport = try await app.close()
+        XCTAssertTrue(appReport.clean, "\(appReport.errors)")
+        let libraryReport = try await library.close()
+        XCTAssertTrue(libraryReport.mediaDrained)
+        XCTAssertNil(libraryReport.firstError)
+    }
+
+    func testSameKeyViewportAdvanceDuringLostResponseRetainsOriginalLeaseUntilRelease() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let barrier = ContractReturnBarrier()
+        defer { Task { await barrier.release() } }
+        app.thumbnails.withOwner {
+            $0.receipts.loseNextResponse = true
+            $0.receipts.pauseAfterAcceptance = { await barrier.hold() }
+        }
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let image = try XCTUnwrap(context.makeImage())
+        host.thumbnailDecoder = { _ in (image, 16) }
+        let key = ThumbnailKey(fileHash: "reused", derivationKind: .imagePreview, pixelTier: .medium)
+        let request = ThumbnailRequest(key: key, fileId: "same-key", expectedSize: 9)
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
+        try await eventually { app.thumbnails.withOwner { $0.receipts.lostResponses == 1 } }
+        let lease = try XCTUnwrap(app.thumbnails.withOwner { $0.ready.first })
+        XCTAssertNil(host.decodedThumbnail(for: key))
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
+        XCTAssertGreaterThan(app.thumbnails.withOwner { $0.generation }, lease.generation)
+        XCTAssertEqual(app.thumbnails.withOwner { $0.ready }, [lease])
+        await barrier.release()
+        try await eventually { app.thumbnails.withOwner { $0.receipts.accepted.isEmpty } }
+        XCTAssertTrue(host.decodedThumbnail(for: key)?.cgImage === image)
+
+        // A matching key and ID cannot authorize a different issuing generation.
+        let wrong = OutputLease(leaseId: lease.leaseId, key: key, decodedBytes: 16, generation: lease.generation + 1)
+        for (visible, ready) in [([key], wrong), ([], lease), ([key], lease)] {
+            app.thumbnails.withOwner {
+                $0.visible = visible
+                $0.ready = [ready]
+                $0.revision += 1
+            }
+            app.thumbnails.publish(try app.thumbnails.snapshot())
+            try await eventually {
+                host.thumbnailSnapshot?.visibleKeys == visible && host.thumbnailSnapshot?.readyLeases == [ready]
+            }
+            if visible.isEmpty || ready != lease {
+                XCTAssertNil(host.decodedThumbnail(for: key))
+            } else {
+                XCTAssertTrue(host.decodedThumbnail(for: key)?.cgImage === image)
+            }
+        }
+        XCTAssertEqual(app.thumbnails.decodedKeys, [key])
+        await host.clearGalleryThumbnailViewport(paneId: "gallery")
+        try await eventually { app.thumbnails.withOwner { $0.released == [lease.leaseId] } }
+        XCTAssertNil(host.decodedThumbnail(for: key))
+    }
+
+    func testLostDecodeResponseCannotPublishOrRemoveANewerLeaseForTheSameKey() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let barrier = ContractReturnBarrier()
+        defer { Task { await barrier.release() } }
+        app.thumbnails.withOwner {
+            $0.receipts.loseNextResponse = true
+            $0.receipts.pauseAfterAcceptance = { await barrier.hold() }
+        }
+        let decodes = LockedBox(0)
+        host.thumbnailDecoder = { _ in
+            decodes.withLock { $0 += 1 }
+            let ctx = try XCTUnwrap(CGContext(
+                data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            return (try XCTUnwrap(ctx.makeImage()), 16)
+        }
+        let key = ThumbnailKey(fileHash: "lease-key", derivationKind: .imagePreview, pixelTier: .medium)
+        let request = ThumbnailRequest(key: key, fileId: "lease-file", expectedSize: 9)
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
+        try await eventually { app.thumbnails.withOwner { $0.receipts.lostResponses == 1 } }
+        XCTAssertNil(host.decodedThumbnail(for: key))
+        let old = try XCTUnwrap(app.thumbnails.withOwner { $0.ready.first?.leaseId })
+        await host.clearGalleryThumbnailViewport(paneId: "gallery")
+        try await eventually { app.thumbnails.withOwner { $0.released == [old] } }
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
+        try await eventually { host.decodedThumbnail(for: key) != nil }
+        let replacement = try XCTUnwrap(host.decodedThumbnail(for: key))
+        let current = try XCTUnwrap(app.thumbnails.withOwner { $0.ready.first?.leaseId })
+        XCTAssertNotEqual(current, old)
+        await barrier.release()
+        try await eventually { app.thumbnails.withOwner { $0.receipts.accepted.isEmpty } }
+        XCTAssertTrue(host.decodedThumbnail(for: key) === replacement)
+        XCTAssertEqual(decodes.withLock { $0 }, 2)
+        XCTAssertEqual(app.thumbnails.withOwner { $0.released }, [old])
+        await host.clearGalleryThumbnailViewport(paneId: "gallery")
+        try await eventually { app.thumbnails.withOwner { $0.released == [old, current] } }
+        XCTAssertNil(host.decodedThumbnail(for: key))
     }
 
     // MARK: A01 + A08: Compact List Density (>= 14 rows at 1024x600), Sticky Header Drag Never Sorts, Narrow Auto-Collapse
@@ -4478,6 +5123,64 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     // MARK: 3A-P0-3 & 3A-P0-5: RetireNativeMedia Before Replacement & Unacknowledged Backend Close Non-Clean Report
 
+    func testCloseReportEndsNativeWaitEvenWhenAnAcceptedAudioReceiptNeverReturns() async throws {
+        try await checkInterruptedMediaClose(streamEndsFirst: false)
+    }
+
+    func testStateStreamTerminationEndsNativeWaitWhileDriverStillOwnsCleanup() async throws {
+        try await checkInterruptedMediaClose(streamEndsFirst: true)
+    }
+
+    private func checkInterruptedMediaClose(streamEndsFirst: Bool) async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace(mediaPaneCount: 1)))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let paneId = "pane-media-1"
+        let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: paneId)
+        stage.loadViewIfNeeded()
+        let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[paneId] })
+        let receipt = ContractReturnBarrier()
+        let driverCleanup = ContractReturnBarrier()
+        defer {
+            Task {
+                await receipt.release()
+                await driverCleanup.release()
+            }
+        }
+        driver.withOwner {
+            $0.receipts.loseNextResponse = true
+            $0.receipts.pauseAfterAcceptance = { await receipt.hold() }
+            $0.endStateStreamAfterAudio = streamEndsFirst
+            $0.finishAfterAudio = {
+                if streamEndsFirst { await driverCleanup.hold() }
+            }
+        }
+        let result = LockedBox<UiCloseReport?>(nil)
+        let close = Task { @MainActor in
+            let report = await host.closeAll()
+            result.withLock { $0 = report }
+        }
+        try await eventually { result.withLock { $0 != nil } }
+        let report = try XCTUnwrap(result.withLock { $0 })
+        XCTAssertFalse(report.clean)
+        XCTAssertFalse(report.errors.isEmpty)
+        if streamEndsFirst {
+            XCTAssertTrue(report.errors.contains { $0.contains("stream ended") })
+        }
+        XCTAssertEqual(stage.acknowledgedClosePhases, ["stop_audio"])
+        XCTAssertEqual(driver.withOwner { $0.receipts.lostResponses }, 1)
+        XCTAssertEqual(driver.withOwner { $0.closeCalls }, 1)
+        let repeated = await host.closeAll()
+        XCTAssertEqual(repeated.errors, report.errors)
+        await close.value
+        await receipt.release()
+        await driverCleanup.release()
+        try await eventually { driver.withOwner { $0.receipts.accepted.isEmpty } }
+        XCTAssertNil(host.mediaStageSnapshot(for: paneId))
+        XCTAssertEqual(driver.completedReplies, ["audio_stopped"])
+        self.host = nil
+    }
+
     func testRetireNativeMediaAndUnacknowledgedBackendCloseProtocol() async throws {
         let ws = makeSplitWorkspace(ratio: 0.35, mediaPaneCount: 1)
         let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
@@ -4518,6 +5221,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
             let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
             stage.loadViewIfNeeded()
             let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+            driver.withOwner { $0.nativeHostAttached = true }
             driver.coalesceTerminalState()
             stage.simulateUnacknowledgedBackendCloseForTesting = !acknowledged
             host.retainMediaParticipantForRetirement(paneId: pane)
@@ -4526,7 +5230,6 @@ final class WorkspaceUIKitContracts: XCTestCase {
             try await eventually { report != nil }
             XCTAssertEqual(try XCTUnwrap(report).clean, acknowledged)
             XCTAssertEqual(driver.completedReplies, ["audio_stopped", "surfaces_released", "backend_closed"])
-            XCTAssertFalse(stage.isWaitingForTerminalClose)
         }
     }
 
@@ -4538,6 +5241,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         stage.loadViewIfNeeded()
         let title = try XCTUnwrap(findView(withAccessibilityId: "trove.media.title", in: stage.view) as? UILabel)
         let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+        driver.withOwner { $0.nativeHostAttached = true }
         let target = MediaOpenTarget(
             sessionId: "ws", queryGeneration: 1, rowId: "row", title: "Protected", workId: "work",
             artifactId: nil, bindingId: nil, fileId: "file", expectedHash: "hash", expectedSize: 2048,
@@ -4551,7 +5255,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         var report: UiCloseReport?
         Task { @MainActor in report = await host.closeAll() }
         try await eventually {
-            stage.currentSnapshot?.closePhase == .drainingReads && stage.isWaitingForTerminalClose
+            stage.currentSnapshot?.closePhase == .drainingReads
         }
         var revoked = false
         Task { @MainActor in
@@ -4560,9 +5264,8 @@ final class WorkspaceUIKitContracts: XCTestCase {
         }
         try await eventually { title.text == "Authorization Revoked" }
         XCTAssertNil(report)
-        XCTAssertTrue(stage.isWaitingForTerminalClose)
         XCTAssertFalse(revoked)
-        XCTAssertTrue(driver.phasesAtDriverClose.isEmpty)
+        XCTAssertEqual(driver.withOwner { $0.closeCalls }, 1)
         XCTAssertNil(host.mediaStageSnapshot(for: pane))
         let volume = stage.appliedVolume
         var published = 0
@@ -4571,18 +5274,13 @@ final class WorkspaceUIKitContracts: XCTestCase {
         try driver.finishReadDrain()
         try await eventually { report != nil && revoked }
         XCTAssertTrue(try XCTUnwrap(report).clean)
-        XCTAssertFalse(driver.phasesAtDriverClose.isEmpty)
-        for phase in driver.phasesAtDriverClose {
-            guard case .closed = phase else { return XCTFail("Driver closed before Rust reached closed") }
-        }
+        XCTAssertEqual(driver.withOwner { $0.closeCalls }, 1)
         XCTAssertEqual(driver.completedReplies, ["audio_stopped", "surfaces_released", "backend_closed"])
         XCTAssertEqual(published, 0)
         XCTAssertEqual(stage.appliedVolume, volume)
-        XCTAssertFalse(stage.isWaitingForTerminalClose)
         XCTAssertEqual(title.text, "Authorization Revoked")
         XCTAssertNil(stage.currentSnapshot)
         XCTAssertNil(host.mediaStageSnapshot(for: pane))
-        XCTAssertFalse(host.hasMediaStageDriver(paneId: pane))
     }
 
     func testAuthorizationRevocationInvalidatesViewsInspectorsThumbnailsAndMedia() async throws {
@@ -4735,6 +5433,78 @@ final class WorkspaceUIKitContracts: XCTestCase {
     }
 
     // MARK: 3A-P1-15: Gallery Thumbnail Decode, Acknowledge & Render in GalleryTileCell
+
+    func testViewRowsPublishOnlyCompleteFramesUntilClose() async throws {
+        let a = ViewRow(rowId: "a", workId: "a", title: "A")
+        let b = ViewRow(rowId: "b", workId: "b", title: "B")
+        let initial = ViewSnapshot(sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent", rows: [a, b])
+        let driver = ContractViewDriver(initial: initial)
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()),
+                                    views: [initial.sessionId: driver])
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        _ = try await host.ensureViewSession(sessionId: initial.sessionId, viewId: initial.viewId)
+        var observations: [[ViewRow]] = []
+        _ = host.observeView(sessionId: initial.sessionId) { observations.append($0.rows) }
+        driver.emitRows(try driver.snapshot())
+        let header = ViewSnapshot(sessionId: initial.sessionId, viewId: initial.viewId, title: "Recent", revision: 2)
+        let envelope = contractEnvelope(revision: 2, generation: 1, json: try UiJson.encode(header))
+        let batch = UiRowBatch(column: nil, beforeCount: 2, afterCount: 1, runs: [
+            UiRowRun(start: 1, count: 1, json: nil)
+        ])
+        driver.emitRows(envelope, base: 1, lists: [batch])
+        driver.emitRows(envelope, base: 1, lists: [batch])
+        try await eventually { host.viewSnapshot(for: initial.sessionId)?.rows == [b] }
+        _ = await host.closeAll()
+        driver.emitRows(contractEnvelope(revision: 3, generation: 1, json: try UiJson.encode(initial)))
+        XCTAssertEqual(observations, [[a, b], [b]])
+    }
+
+    func testThumbnailStartupFindsSilentWorkAndGapRecoversLostAcknowledgement() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let driver = app.thumbnails
+        let key = ThumbnailKey(fileHash: "thumb", derivationKind: .imagePreview, pixelTier: .medium)
+        // No state or fact event between the initial snapshot and the first stream read.
+        driver.withOwner { state in
+            let release = state.receipts.issue(ThumbnailWork.releaseLease(leaseId: "old", key: key))
+            state.pendingWork = [release]
+            state.receipts.pendingRevision += 1
+            state.receipts.rejectAcknowledgements = true
+            state.revision += 1
+        }
+        try await eventually { driver.withOwner { $0.receipts.rejectedAcknowledgements > 0 } }
+        XCTAssertEqual(driver.withOwner { $0.receipts.accepted.count }, 1)
+        driver.withOwner { state in
+            state.receipts.rejectAcknowledgements = false
+            let release = state.receipts.issue(ThumbnailWork.releaseLease(leaseId: "next", key: key))
+            state.pendingWork = [release]
+            state.receipts.pendingRevision += 1
+            state.revision += 1
+        }
+        driver.signalDeliveryGap()
+        try await eventually { driver.withOwner { $0.receipts.acknowledgements == 2 } }
+        XCTAssertEqual(driver.withOwner { $0.released }, ["old", "next"])
+        XCTAssertTrue(driver.withOwner { $0.receipts.accepted.isEmpty && $0.pendingWork.isEmpty })
+        XCTAssertGreaterThanOrEqual(driver.withOwner { $0.receipts.reconciliations }, 2)
+    }
+
+    func testThumbnailReconcileDoesNotAcknowledgeUnknownLocalOwnership() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let driver = app.thumbnails
+        let id = driver.withOwner { state in
+            let task = HostTask(sessionId: state.receipts.session, generation: 1, taskId: 54)
+            state.receipts.accepted[task] = .object(["kind": .string("decoded")])
+            return task
+        }
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        try await eventually { host.lastErrorMessage == "Thumbnail ownership requires reconciliation" }
+        XCTAssertGreaterThan(driver.withOwner { $0.receipts.reconciliations }, 0)
+        XCTAssertEqual(try driver.workDisposition(task: id.native), .accepted)
+        XCTAssertEqual(driver.withOwner { $0.receipts.acknowledgements }, 0)
+    }
 
     func testGalleryThumbnailDecodeAcknowledgeAndRender() async throws {
         let mediaRef = MediaRef(
@@ -5241,7 +6011,9 @@ final class WorkspaceUIKitContracts: XCTestCase {
             }
         }
         let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-rand-a": driverA, "sess-rand-b": driverB])
-        let host = try UiHostController(appDriver: appDriver)
+        let ledger = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        tempURLs.append(ledger)
+        let host = try UiHostController(appDriver: appDriver, pendingSaveAsLedgerPath: ledger.path)
         self.host = host
 
         let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
@@ -6471,6 +7243,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
         // 1. First controller: Save-As times out -> original `command_id` MUST be preserved atomically in `pending-save-as-ledger.json`!
         let ledger1 = ContractSaveAsLedgerStore()
+        ledger1.box.withLock { $0.requiredCheckpointPath = ledgerPath }
         ledger1.box.withLock { $0.simulateTimeoutOnce = true }
         let app1 = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: ledger1)
         let host1 = try UiHostController(appDriver: app1, pendingSaveAsLedgerPath: ledgerPath)
@@ -6499,6 +7272,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
         // 2. Simulate full controller restart (brand-new `ContractSaveAsLedgerStore` + `UiHostController` loading the persisted ledger)!
         let ledger2 = ContractSaveAsLedgerStore()
+        ledger2.box.withLock { $0.requiredCheckpointPath = ledgerPath }
         let app2 = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: ledger2)
         let host2 = try UiHostController(appDriver: app2, pendingSaveAsLedgerPath: ledgerPath)
         XCTAssertTrue(host2.pendingToolbarSaveAsSourceViewIds.contains("recent_imports"),
@@ -6601,13 +7375,20 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let blockingFile = tempBase.appendingPathComponent("not-a-directory", isDirectory: false)
         try Data("block".utf8).write(to: blockingFile)
         let unwritablePath = blockingFile.appendingPathComponent("cannot-write.json").path
+        let refusedLedger = ContractSaveAsLedgerStore()
         let failWriteHost = try UiHostController(
-            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws)),
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: refusedLedger),
             pendingSaveAsLedgerPath: unwritablePath
         )
         XCTAssertFalse(failWriteHost.persistPendingSaveAsLedger())
         XCTAssertTrue(failWriteHost.lastErrorMessage?.contains("Failed to persist pending Save-As ledger") == true,
                       "P1-2: Ledger persistence failure must surface an explicit error")
+        let refused = await failWriteHost.saveViewAsNew(sourceViewId: "recent_imports", newName: "Must not dispatch")
+        XCTAssertNil(refused)
+        XCTAssertEqual(refusedLedger.box.withLock { $0.rejectedCheckpoints }, 1)
+        XCTAssertTrue(refusedLedger.box.withLock { $0.recordedCommandIds.isEmpty })
+        XCTAssertNotNil(refusedLedger.box.withLock { $0.entriesBySource["recent_imports"] })
+        XCTAssertTrue(failWriteHost.lastErrorMessage?.contains("not dispatched") == true)
         let retryScene = TroveSceneDelegate()
         retryScene.attachHostController(failWriteHost)
         let blockedWrite = await retryScene.cooperativeCloseAll()
@@ -6621,11 +7402,12 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: unwritablePath))
 
         // 5. P1-4: Deterministic `SaveFailed` returns immediately with exact error (NO false timeout!), AND
-        //    timeout-vs-late-commit race recognizes the committed view from catalog without creating a duplicate!
+        //    a missing fact is recovered only through an exact command receipt.
         let failLedger = ContractSaveAsLedgerStore(libraryIdentity: "lib-p14-fail", workspaceId: "default")
         failLedger.box.withLock { $0.simulateSaveFailedOnceMessage = "Deterministic SaveFailed from view store" }
         let failHost = try UiHostController(
-            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: failLedger)
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: failLedger),
+            pendingSaveAsLedgerPath: tempBase.appendingPathComponent("fail.json").path
         )
         failHost.toolbarSaveAsTimeout = .seconds(5)
         let failStart = ContinuousClock.now
@@ -6640,7 +7422,8 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let raceLedger = ContractSaveAsLedgerStore(libraryIdentity: "lib-p14-race", workspaceId: "default")
         raceLedger.box.withLock { $0.simulateLateCommitOnTimeoutOnce = true }
         let raceHost = try UiHostController(
-            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: raceLedger)
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: raceLedger),
+            pendingSaveAsLedgerPath: tempBase.appendingPathComponent("race.json").path
         )
         raceHost.toolbarSaveAsTimeout = .milliseconds(60)
         let raceResult = await raceHost.saveViewAsNew(sourceViewId: "recent_imports", newName: "Late Commit Copy")
@@ -6648,6 +7431,21 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertFalse(raceHost.pendingToolbarSaveAsSourceViewIds.contains("recent_imports"))
         XCTAssertEqual(raceLedger.createdViews.count, 1)
         _ = await raceHost.closeAll()
+
+        let foreign = ContractSaveAsLedgerStore()
+        foreign.box.withLock { $0.simulateForeignReceipt = true }
+        let otherHost = try UiHostController(
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: foreign),
+            pendingSaveAsLedgerPath: tempBase.appendingPathComponent("foreign.json").path
+        )
+        otherHost.toolbarSaveAsTimeout = .milliseconds(60)
+        let tabs = otherHost.workspaceSnapshot?.unpinnedTabs
+        let unrelated = await otherHost.saveViewAsNew(sourceViewId: "recent_imports", newName: "Same Name")
+        XCTAssertNil(unrelated)
+        XCTAssertEqual(foreign.createdViews.first?.spec.name, "Same Name")
+        XCTAssertEqual(otherHost.workspaceSnapshot?.unpinnedTabs, tabs)
+        XCTAssertTrue(otherHost.lastErrorMessage?.contains("matching command receipt") == true)
+        _ = await otherHost.closeAll()
 
         // 6. P1-3: REAL non-empty Rust built-in view (`builtin:recent_imports`) Save-As ledger round-trip across restart!
         let realRoot = tempBase.appendingPathComponent("real-lib", isDirectory: true)
@@ -7176,6 +7974,8 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let beforePage = try visibleRows()
         XCTAssertNotNil(beforePage["trove.view.list.row.row-170"])
 
+        XCTAssertEqual(savedVisualDelta, -14, accuracy: 1, "The fixture must start inside the row")
+
         // Trigger Page 4 load -> Page 1 (`row-001..row-064`) evicts, window shifts to `row-065..row-256`!
         _ = await host.dispatchView(sessionId: "sess-evict", .requestPage(direction: .next))
         try await eventually { vp.currentSnapshot?.rows.first?.rowId == "row-065" && vp.currentSnapshot?.rows.last?.rowId == "row-256" }
@@ -7196,6 +7996,28 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(vp.staleCollectionRequestCount, 0)
         XCTAssertEqual(visualDeltaAfter, savedVisualDelta, accuracy: 1.0,
                        "A03/E02: Page-4 eviction MUST compensate contentOffset so visible row-170 stays at the exact same screen Y (zero jump)")
+
+        // A pending safe-area update may arrive immediately after a window
+        // shift. It may resize the pane but must not scroll its content again.
+        let originalInsets = vp.additionalSafeAreaInsets
+        let list = vp.compactListCollectionView
+        let originalTop = list.convert(list.bounds, to: vp.view).minY
+        var changedInsets = originalInsets
+        changedInsets.top += max(0, originalTop - vp.view.safeAreaInsets.top) + 14
+        vp.additionalSafeAreaInsets = changedInsets
+        vp.view.layoutIfNeeded()
+        list.layoutIfNeeded()
+        XCTAssertGreaterThanOrEqual(list.convert(list.bounds, to: vp.view).minY,
+                                    vp.view.safeAreaLayoutGuide.layoutFrame.minY,
+                                    "The pane must still keep the row clear of the safe area")
+        let topWithInsets = try XCTUnwrap(list.layoutAttributesForItem(at: IndexPath(item: newIdx, section: 0))?.frame.minY)
+        XCTAssertEqual(topWithInsets - list.contentOffset.y, savedVisualDelta, accuracy: 1,
+                       "A safe-area change must preserve the compensated row offset")
+        vp.additionalSafeAreaInsets = originalInsets
+        vp.view.layoutIfNeeded()
+        list.layoutIfNeeded()
+        XCTAssertEqual(try XCTUnwrap(list.layoutAttributesForItem(at: IndexPath(item: newIdx, section: 0))).frame.minY
+                       - list.contentOffset.y, savedVisualDelta, accuracy: 1)
 
         // Switch to Gallery mode -> scroll -> verify Gallery reports BOTH `firstVisibleRowId` AND finite `pixelOffset` to Rust!
         _ = await host.dispatchView(sessionId: "sess-evict", .setLayout(layout: .gallery))
@@ -8369,5 +9191,268 @@ extension WorkspaceUIKitContracts {
         try await eventually { host.viewSnapshot(for: "session-b")?.selection == "row-hit-1" }
         XCTAssertEqual(host.viewSnapshot(for: "session-a")?.selection, "row-hit-1")
         XCTAssertEqual(app.actionCenter.committedReceipts.map(\.workId), ["work-2"])
+    }
+
+    // MARK: - Independent Review Regression Tests (Findings 6, 7, 8, 9, 11)
+
+    func testAuthRevocationDrainsThumbnailReleaseLeaseAndEvictWithoutRepublishing() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        app.thumbnails.withOwner { $0.requireAllLeasesReleasedOnClose = true }
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cgImage = try XCTUnwrap(context.makeImage())
+        let decodeCount = LockedBox(0)
+        host.thumbnailDecoder = { _ in
+            decodeCount.withLock { $0 += 1 }
+            return (cgImage, 16)
+        }
+
+        let key = ThumbnailKey(fileHash: String(repeating: "c", count: 64), derivationKind: .imagePreview, pixelTier: .medium)
+        let evictKey = ThumbnailKey(fileHash: String(repeating: "d", count: 64), derivationKind: .imagePreview, pixelTier: .medium)
+        let request = ThumbnailRequest(key: key, fileId: "file-revoke-thumb", expectedSize: 16)
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
+        try await eventually { host.decodedThumbnails[key] != nil }
+        let leaseId = try XCTUnwrap(app.thumbnails.withOwner { $0.ready.first?.leaseId })
+        XCTAssertEqual(decodeCount.withLock { $0 }, 1)
+
+        var revokedSnapshotNotifications = 0
+        _ = host.observeThumbnails { _ in revokedSnapshotNotifications += 1 }
+        // Ignore the initial current-snapshot replay on observer registration; count only updates during/after revocation.
+        revokedSnapshotNotifications = 0
+        var revokedImagePublishes = 0
+        _ = host.observeThumbnailImage { _, img in
+            if img != nil { revokedImagePublishes += 1 }
+        }
+
+        await host.handleAuthorizationRevoked(reason: "Contract thumbnail revocation drain")
+
+        try await eventually {
+            app.thumbnails.withOwner {
+                $0.released.contains(leaseId) && $0.pendingWork.isEmpty && $0.receipts.accepted.isEmpty
+            }
+        }
+        XCTAssertNil(host.thumbnailSnapshot)
+        XCTAssertNil(host.decodedThumbnails[key])
+        XCTAssertEqual(revokedSnapshotNotifications, 0)
+        XCTAssertEqual(revokedImagePublishes, 0)
+        XCTAssertEqual(decodeCount.withLock { $0 }, 1)
+
+        // EvictCacheEntry arriving after revocation MUST still drain and acknowledge cleanly without republishing.
+        try app.thumbnails.enqueueEvictCacheEntry(evictKey)
+        try await eventually {
+            app.thumbnails.withOwner {
+                $0.evictedKeys.contains(evictKey) && $0.pendingWork.isEmpty && $0.receipts.accepted.isEmpty
+            }
+        }
+        XCTAssertEqual(revokedSnapshotNotifications, 0)
+        XCTAssertNil(host.thumbnailSnapshot)
+
+        let report = await host.closeAll()
+        self.host = nil
+        XCTAssertTrue(report.clean, "Revocation thumbnail close must be clean: \(report.errors)")
+        XCTAssertTrue(report.errors.isEmpty)
+    }
+
+    func testRevocationCloseAndCoalescedWatchEOFJoinCleanMediaReport() async throws {
+        // 1. Revocation close with coalesced terminal state (no mediaStageSnapshots cached during revocation).
+        do {
+            let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+            let host = try UiHostController(appDriver: app)
+            let pane = "pane-media-1"
+            let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
+            stage.loadViewIfNeeded()
+            let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+            driver.withOwner {
+                $0.nativeHostAttached = true
+                $0.endStreamWithoutTerminalSnapshot = true
+            }
+            driver.coalesceTerminalState()
+            await host.handleAuthorizationRevoked(reason: "Revocation coalesced EOF")
+            let report = await host.closeAll()
+            XCTAssertTrue(report.clean, "Revocation close with coalesced EOF must be clean: \(report.errors)")
+            XCTAssertEqual(driver.completedReplies, ["audio_stopped", "surfaces_released", "backend_closed"])
+        }
+
+        // 2. Normal close where watch finishes immediately after backend_closed without delivering a terminal snapshot.
+        do {
+            let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+            let host = try UiHostController(appDriver: app)
+            let pane = "pane-media-1"
+            let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
+            stage.loadViewIfNeeded()
+            let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+            driver.withOwner {
+                $0.nativeHostAttached = true
+                $0.endStreamWithoutTerminalSnapshot = true
+            }
+            driver.coalesceTerminalState()
+            let report = await host.closeAll()
+            XCTAssertTrue(report.clean, "Coalesced watch EOF after backend_closed must join clean report: \(report.errors)")
+            XCTAssertEqual(driver.completedReplies, ["audio_stopped", "surfaces_released", "backend_closed"])
+        }
+
+        // 3. Workspace-initiated close reaches terminal state & ends stream BEFORE host.closeAll() creates mediaStageCloses[pane].
+        do {
+            let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+            let host = try UiHostController(appDriver: app)
+            let pane = "pane-media-1"
+            let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
+            stage.loadViewIfNeeded()
+            let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+            driver.withOwner { $0.nativeHostAttached = true }
+            _ = try await driver.dispatchJson(intentJson: UiJson.encode(MediaStageIntent.close))
+            try await eventually {
+                if case .closed = driver.withOwner({ $0.snapshot.closePhase }) { return true }
+                return false
+            }
+            driver.finishStateStreamCleanly()
+            // Yield so mediaStreamEnded runs BEFORE host.closeAll().
+            try await Task.sleep(for: .milliseconds(30))
+            let report = await host.closeAll()
+            XCTAssertTrue(report.clean, "Workspace-initiated terminal EOF before closeAll must remain clean: \(report.errors)")
+        }
+    }
+
+    func testMediaCloseCancelsAndAwaitsInFlightAttachTaskBeforeAwaitBackendClose() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = "pane-media-1"
+        let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
+        stage.loadViewIfNeeded()
+        let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+        driver.withOwner { $0.nativeHostAttached = true }
+
+        let attachCancelled = LockedBox(false)
+        let attachCompleted = LockedBox(false)
+        let releaseAttach = ContractReturnBarrier()
+        let attachTask = Task<Void, Never> {
+            await withTaskCancellationHandler {
+                await releaseAttach.hold()
+            } onCancel: {
+                attachCancelled.withLock { $0 = true }
+            }
+            attachCompleted.withLock { $0 = true }
+        }
+        stage.installInFlightAttachTaskForTesting(attachTask)
+
+        var report: UiCloseReport?
+        let closeTask = Task { @MainActor in
+            report = await host.closeAll()
+        }
+
+        // Wait until awaitBackendClose cancels attachTask; backend_closed MUST NOT be sent while attachTask is still running!
+        try await eventually { attachCancelled.withLock { $0 } }
+        XCTAssertFalse(driver.completedReplies.contains("backend_closed"),
+                       "backend_closed must wait until in-flight attachTask finishes")
+        XCTAssertNil(report)
+
+        await releaseAttach.release()
+        await closeTask.value
+        self.host = nil
+
+        XCTAssertTrue(attachCompleted.withLock { $0 })
+        let finalReport = try XCTUnwrap(report)
+        XCTAssertTrue(finalReport.clean, "Close after awaiting attachTask must be clean: \(finalReport.errors)")
+        XCTAssertEqual(driver.completedReplies, ["audio_stopped", "surfaces_released", "backend_closed"])
+    }
+
+    func testRetiredMediaAndWorkspaceTasksDuringShutdownDoNotLeakUnacknowledgedReceipts() async throws {
+        @MainActor
+        final class RetiringAudioParticipant: MediaStageDrainParticipant {
+            let mediaPaneId: String
+            let onMute: @MainActor () -> Void
+            init(mediaPaneId: String, onMute: @escaping @MainActor () -> Void) {
+                self.mediaPaneId = mediaPaneId
+                self.onMute = onMute
+            }
+            func applyMuteAudioImmediately() async { onMute() }
+            func applyAudioState(volume: Float, effectiveMuted: Bool) async {}
+            func stopAudioTrackImmediately() async {}
+            func pauseMediaFromWorkspace() {}
+            func resumeMediaFromWorkspace(positionMs: UInt64) {}
+            func openMediaBindingFromWorkspace(_ binding: MediaPaneBinding, tabId: String) {}
+            func detachProtectedMediaForAuthRevocation() {}
+            func beginMediaClose() {}
+            func finishMediaClose() -> [String] { [] }
+        }
+
+        let workspace = ContractWorkspaceDriver(initial: makeSplitWorkspace())
+        let app = ContractAppDriver(workspace: workspace)
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = "pane-media-1"
+        let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
+        stage.loadViewIfNeeded()
+        let mediaDriver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+        mediaDriver.withOwner { $0.nativeHostAttached = true }
+
+        // 1. Exercise `startWorkspaceWork` hitting `.retired` while `completeWorkJson` and `reconcileWork` throw Closed!
+        let wsMuteExecuted = LockedBox(false)
+        let retiringParticipant = RetiringAudioParticipant(mediaPaneId: "pane-retiring-ws") {
+            workspace.withOwner { s in
+                s.queue.removeAll()
+                s.receipts.closeOnCompleteAndReconcile = true
+            }
+            wsMuteExecuted.withLock { $0 = true }
+        }
+        host.registerMediaParticipant(retiringParticipant)
+        let wsEnv: UiSnapshotEnvelope = try workspace.withOwner { s in
+            let work = s.receipts.issue(JSONValue.object([
+                "kind": .string("mute_audio_pane"),
+                "pane_id": .string("pane-retiring-ws"),
+            ]))
+            s.queue.append(work)
+            s.receipts.pendingRevision += 1
+            s.revision += 1
+            return try workspace.makeSnapshot(s: s)
+        }
+        workspace.publish(wsEnv)
+        try await eventually { wsMuteExecuted.withLock { $0 } }
+        // Yield a tick for `startWorkspaceWork`'s catch branch to observe `.retired` and prune `submittedWorkspaceReplies`.
+        try await Task.sleep(for: .milliseconds(30))
+        host.unregisterMediaParticipant(paneId: "pane-retiring-ws")
+
+        // 2. Exercise `completeMediaStageWork` hitting `.retired` while `completeWorkJson` and `reconcileWork` throw Closed!
+        let mediaTask = mediaDriver.withOwner { s in
+            s.receipts.issue(MediaStageWork.applyAudio(paneId: pane, volume: 0.5, userMuted: false), generation: 1)
+        }
+        mediaDriver.withOwner { $0.receipts.closeOnCompleteAndReconcile = true }
+        await host.completeMediaStageWork(paneId: pane, task: mediaTask.identity, reply: .audioStopped(error: nil))
+
+        // Restore normal close flow and verify zero unacknowledged receipt errors!
+        workspace.withOwner { $0.receipts.closeOnCompleteAndReconcile = false }
+        mediaDriver.withOwner { $0.receipts.closeOnCompleteAndReconcile = false }
+        let wsReport = await host.closeAll()
+        self.host = nil
+        XCTAssertTrue(wsReport.clean, "Retired task errors during shutdown must not leak receipts: \(wsReport.errors)")
+        XCTAssertFalse(wsReport.errors.contains { $0.contains("Native work receipts remain unacknowledged") })
+    }
+
+    func testContractMediaStageDriverCloseEliminatesLostWakeup() async throws {
+        let driver = ContractMediaStageDriver(paneId: "pane-lost-wakeup")
+        driver.withOwner {
+            $0.nativeHostAttached = true
+            $0.closeWatchdogSeconds = nil
+            $0.snapshot = MediaStageSnapshot(
+                paneId: "pane-lost-wakeup",
+                closePhase: .closed(report: MediaStageCloseReport(
+                    paneId: "pane-lost-wakeup",
+                    readErrors: [],
+                    backendErrors: [],
+                    cleanupErrors: [],
+                    coalescedCloseRequests: 0,
+                    skippedRustReaderClose: false
+                ))
+            )
+        }
+        let report = try await driver.close()
+        XCTAssertTrue(report.clean)
+        XCTAssertTrue(report.errors.isEmpty)
     }
 }

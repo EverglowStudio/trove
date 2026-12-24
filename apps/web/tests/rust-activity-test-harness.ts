@@ -7,12 +7,13 @@
  * (`ActivitySession`), INCLUDING:
  * - `#[serde(deny_unknown_fields)]` validation on every `ActivityIntent` & `ActivityReply`
  * - `ConnectionSession` starting with `remote_management: false` until `setManagementAuthorization`
- * - `pending_work_json()` / `complete_work_json(taskId, replyJson)` work-directive protocol
+ * - `pending_work_json()` / `complete_work_json(task, replyJson)` work-directive protocol
  * - Direct local execution of `CheckLocalFileVisibility` inside Rust (never remote `ListJobResults`)
  * - `ObservationGuard`, `cx.run_latest`, `TickStaleness`, `StreamCompleted`, `StreamDisconnected`,
  *   departed-target `awaiting_durable_reconcile`, and `ViewThisBatchState` folding.
  */
 
+import { resetStream } from "./row-fixtures.ts";
 import type {
   ActivitySnapshot,
   BatchViewStatus,
@@ -28,6 +29,7 @@ import type {
   WaitingReason,
 } from "@trove/panels";
 import type {
+  ActivityTask,
   ActivityWorkDirective,
   PendingActivityWorkDirective,
   RustActivityReply,
@@ -43,6 +45,12 @@ import type {
   WorkerSessionHandle,
   WorkerSnapshotEnvelope,
 } from "../src/worker/runtime.ts";
+
+// The Rust wire view includes aggregate counts beyond the panel's display subset.
+interface RustViewThisBatch extends ViewThisBatchState {
+  readonly distinct_file_count: number;
+  readonly distinct_work_count: number;
+}
 
 const OBSERVATION_STALE_AFTER_MS = 1_000;
 const MAX_WATCH_RECONNECT_ATTEMPTS = 5;
@@ -219,7 +227,7 @@ function validateActivityIntentStrict(intent: Record<string, unknown>): void {
     case "receive_progress_frame":
       assertAllowedKeys(
         intent,
-        new Set(["kind", "key", "progress", "active_targets"]),
+        new Set(["kind", "key", "watch_generation", "progress", "active_targets"]),
         "ActivityIntent::ReceiveProgressFrame",
       );
       assertAllowedKeys(intent.key, ALLOWED_OBS_KEY_FIELDS, "JobObservationKey");
@@ -229,13 +237,13 @@ function validateActivityIntentStrict(intent: Record<string, unknown>): void {
       }
       return;
     case "stream_disconnected":
-      assertAllowedKeys(intent, new Set(["kind", "key"]), "ActivityIntent::StreamDisconnected");
+      assertAllowedKeys(intent, new Set(["kind", "key", "watch_generation"]), "ActivityIntent::StreamDisconnected");
       assertAllowedKeys(intent.key, ALLOWED_OBS_KEY_FIELDS, "JobObservationKey");
       return;
     case "stream_completed":
       assertAllowedKeys(
         intent,
-        new Set(["kind", "key", "status"]),
+        new Set(["kind", "key", "watch_generation", "status"]),
         "ActivityIntent::StreamCompleted",
       );
       assertAllowedKeys(intent.key, ALLOWED_OBS_KEY_FIELDS, "JobObservationKey");
@@ -513,7 +521,7 @@ export function createTestRustActivitySession(
   let nextCursor: string | null = null;
   let hasMore = false;
   let lastError: UiError | null = null;
-  let viewThisBatch: ViewThisBatchState | null = null;
+  let viewThisBatch: RustViewThisBatch | null = null;
   let statusFilter: string | null = null;
   let providerFilter: string | null = null;
   let originFilter: string | null = null;
@@ -535,6 +543,7 @@ export function createTestRustActivitySession(
   interface ObsEntry {
     key: JobObservationKey;
     observers: Set<string>;
+    generation: number;
     watchTask: number | null;
     disconnectedAtMs: number | null;
     lastFrameReceivedAtMs: number | null;
@@ -543,6 +552,10 @@ export function createTestRustActivitySession(
     lastCompletedStatus: ObservationLifecycleStatus | null;
   }
   const observations = new Map<string, ObsEntry>();
+  let nextGeneration = 1;
+  const sessionId = crypto.randomUUID();
+  const accepted = new Map<bigint, { task: ActivityTask; json: string }>();
+  const generationOf = (work: ActivityWorkDirective) => "watch_generation" in work ? work.watch_generation : 1;
 
   const pendingWork = new Map<number, ActivityWorkDirective>();
   const streams = new Set<TestPushStream<WorkerSnapshotEnvelope>>();
@@ -592,7 +605,9 @@ export function createTestRustActivitySession(
   };
 
   const serializePendingWork = (): PendingActivityWorkDirective[] =>
-    Array.from(pendingWork.entries()).map(([task_id, work]) => ({ task_id, work }));
+    Array.from(pendingWork.entries()).map(([task_id, work]) => ({
+      task_id, work, session_id: sessionId, generation: generationOf(work),
+    }));
 
   const serializeSnapshot = (): string => {
     const list: RustJobRowState[] = [];
@@ -960,7 +975,7 @@ export function createTestRustActivitySession(
       workTotal = importedWorkIds.length;
       totalTargets = processed;
     }
-    const nextBatch: ViewThisBatchState = {
+    const nextBatch: RustViewThisBatch = {
       run_command_id: runCommandId,
       coverage: effectiveCoverage,
       status: "ready",
@@ -1008,7 +1023,7 @@ export function createTestRustActivitySession(
       }
     }
     const importedWorkIds = Array.from(works);
-    const next: ViewThisBatchState = {
+    const next: RustViewThisBatch = {
       ...viewThisBatch,
       imported_work_ids: importedWorkIds,
       imported_work_total: Math.max(viewThisBatch.imported_work_total, importedWorkIds.length),
@@ -1021,6 +1036,10 @@ export function createTestRustActivitySession(
 
   const reduceIntent = (intent: Record<string, unknown>): void => {
     validateActivityIntentStrict(intent);
+    if (["receive_progress_frame", "stream_disconnected", "stream_completed"].includes(String(intent.kind))) {
+      const obs = observations.get(keyStr(intent.key as JobObservationKey));
+      if (!obs || intent.watch_generation !== obs.generation) return;
+    }
     if (closed) return;
     switch (intent.kind) {
       case "set_node_id":
@@ -1063,6 +1082,7 @@ export function createTestRustActivitySession(
           entry = {
             key,
             observers: new Set(),
+            generation: 0,
             watchTask: null,
             disconnectedAtMs: null,
             lastFrameReceivedAtMs: null,
@@ -1078,7 +1098,7 @@ export function createTestRustActivitySession(
           entry.disconnectedAtMs = null;
           entry.reconnectAttempts = 0;
           entry.lastCompletedStatus = null;
-          entry.watchTask = enqueueWork({ kind: "start_watch_job_progress", key });
+          entry.watchTask = enqueueWork({ kind: "start_watch_job_progress", key, watch_generation: entry.generation = nextGeneration++ });
         }
         break;
       }
@@ -1092,7 +1112,7 @@ export function createTestRustActivitySession(
         if (entry.observers.size === 0) {
           observations.delete(ks);
           cancelTask(entry.watchTask);
-          enqueueWork({ kind: "stop_watch_job_progress", key });
+          enqueueWork({ kind: "stop_watch_job_progress", key, watch_generation: entry.generation });
         }
         break;
       }
@@ -1486,7 +1506,7 @@ export function createTestRustActivitySession(
         targetSlots.clear();
         for (const entry of observations.values()) {
           cancelTask(entry.watchTask);
-          enqueueWork({ kind: "stop_watch_job_progress", key: entry.key });
+          enqueueWork({ kind: "stop_watch_job_progress", key: entry.key, watch_generation: entry.generation });
         }
         observations.clear();
         break;
@@ -1528,7 +1548,7 @@ export function createTestRustActivitySession(
           obs.reconnectAttempts <= MAX_WATCH_RECONNECT_ATTEMPTS
         ) {
           obs.disconnectedAtMs = null;
-          obs.watchTask = enqueueWork({ kind: "start_watch_job_progress", key: reply.key });
+          obs.watchTask = enqueueWork({ kind: "start_watch_job_progress", key: reply.key, watch_generation: obs.generation = nextGeneration++ });
         }
         break;
       }
@@ -1628,6 +1648,7 @@ export function createTestRustActivitySession(
               obs.reconnectAttempts = 0;
               obs.watchTask = enqueueWork({
                 kind: "start_watch_job_progress",
+                watch_generation: obs.generation = nextGeneration++,
                 key: obs.key,
               });
             }
@@ -1657,7 +1678,21 @@ export function createTestRustActivitySession(
     }
   };
 
+  const receiptState = () => ({
+    snapshot: makeEnvelope(),
+    unacknowledged: Array.from(accepted.values(), entry => entry.task),
+  });
+  const disposition = (task: ActivityTask) => {
+    if (task.sessionId !== sessionId) return "WrongSource" as const;
+    const done = accepted.get(task.taskId);
+    if (done) return done.task.generation === task.generation ? "Accepted" as const : "WrongSource" as const;
+    const work = pendingWork.get(Number(task.taskId));
+    if (!work) return "Retired" as const;
+    return BigInt(generationOf(work)) === task.generation ? "Outstanding" as const : "WrongSource" as const;
+  };
+
   const handle: WorkerActivitySessionHandle = {
+    rowUpdates: () => resetStream(sessionId, handle.states(), makeEnvelope()),
     snapshot: () => makeEnvelope(),
     states: () => {
       const s = new TestPushStream<WorkerSnapshotEnvelope>();
@@ -1670,9 +1705,34 @@ export function createTestRustActivitySession(
       reduceIntent(parsed);
       return publish();
     },
-    completeWorkJson: async (taskId: bigint, replyJson: string) => {
+    completeWorkJson: async (task, replyJson) => {
+      const current = disposition(task);
+      if (current === "Accepted") {
+        return { disposition: accepted.get(task.taskId)?.json === replyJson ? "Duplicate" : "Conflict", state: receiptState() };
+      }
+      if (current !== "Outstanding") return { disposition: current, state: receiptState() };
       const parsed = JSON.parse(replyJson) as RustActivityReply;
-      reduceReply(Number(taskId), parsed);
+      const work = pendingWork.get(Number(task.taskId))!;
+      const replies: Record<ActivityWorkDirective["kind"], RustActivityReply["kind"]> = {
+        list_jobs: "jobs_loaded", start_watch_job_progress: "watch_acknowledged",
+        stop_watch_job_progress: "watch_acknowledged", read_durable_job_state: "durable_job_loaded",
+        list_job_targets: "targets_loaded", pause_job: "job_control_applied",
+        resume_job: "job_control_applied", cancel_job: "job_control_applied", list_job_results: "job_results_loaded",
+        check_local_file_visibility: "failed",
+      };
+      if (parsed.kind !== "failed" && replies[work.kind] !== parsed.kind) {
+        return { disposition: "InvalidReply", state: receiptState() };
+      }
+      reduceReply(Number(task.taskId), parsed);
+      accepted.set(task.taskId, { task, json: replyJson });
+      publish();
+      return { disposition: "Accepted", state: receiptState() };
+    },
+    workDisposition: disposition,
+    acknowledgeWork: task => disposition(task) === "Accepted" && accepted.delete(task.taskId),
+    reconcileWork: async () => receiptState(),
+    beginClose: async () => {
+      if (!closed) reduceIntent({ kind: "close" });
       return publish();
     },
     setManagementCapabilities: async (allowed: boolean) => {

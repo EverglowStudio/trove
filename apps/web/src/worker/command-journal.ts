@@ -29,6 +29,11 @@ export interface PersistedCommandEntry {
   readonly replay_intent?: ActionIntent;
 }
 
+export function matchesCommand(entry: PersistedCommandEntry, record: ActionRecord): boolean {
+  return entry.command_id === record.command_id && entry.target_entity_id === record.target_entity_id &&
+    entry.category === record.category && entry.action_key === record.action_key;
+}
+
 export interface WebCommandJournalStorage {
   readonly load: (workspaceId: string) => Promise<readonly PersistedCommandEntry[]>;
   readonly save: (workspaceId: string, entries: readonly PersistedCommandEntry[]) => Promise<void>;
@@ -219,7 +224,7 @@ async function saveToOpfs(
   }
 }
 
-function openJournalIndexedDb(): Promise<IDBDatabase | null> {
+export function openJournalIndexedDb(): Promise<IDBDatabase | null> {
   const idb = (globalThis as { indexedDB?: IDBFactory }).indexedDB;
   if (!idb || typeof idb.open !== "function") {
     return Promise.resolve(null);
@@ -388,8 +393,10 @@ export class WebCommandJournal {
     const normalized = normalizePersistedEntry(entry);
     return this.runSerialized(normalized.workspace_id, async () => {
       const current = await this.storage.load(normalized.workspace_id);
-      const filtered = current.filter((item) => item.command_id !== normalized.command_id);
-      await this.storage.save(normalized.workspace_id, [...filtered, normalized]);
+      if (current.some((item) => item.command_id === normalized.command_id)) {
+        throw { code: "conflict", message: "Command is awaiting its original receipt" };
+      }
+      await this.storage.save(normalized.workspace_id, [...current, normalized]);
     });
   }
 
@@ -436,6 +443,8 @@ export class WebCommandJournal {
 
       let changed = false;
       for (const rec of Object.values(snapshot.commands)) {
+        const existing = byId.get(rec.command_id);
+        if (existing && !matchesCommand(existing, rec)) continue;
         const statusKind = rec.status.status;
         if (statusKind === "succeeded" || statusKind === "failed") {
           if (byId.delete(rec.command_id)) {
@@ -443,7 +452,6 @@ export class WebCommandJournal {
           }
           continue;
         }
-        const existing = byId.get(rec.command_id);
         const updated: PersistedCommandEntry = {
           command_id: rec.command_id,
           workspace_id: workspaceId,

@@ -28,6 +28,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var launchTask: Task<Void, Never>?
+    private var foregroundTask: Task<Void, Never>?
     private var closeAllTask: Task<UiCloseReport, Never>?
     private var isShuttingDown = false
     private var unmountedHost: UiHostController?
@@ -199,6 +200,8 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     // MARK: - Scene Background & Foreground Lifecycle
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        foregroundTask?.cancel()
+        foregroundTask = nil
         endBackgroundTaskIfNeeded()
         backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "trove-scene-background-drain") { [weak self] in
             Task { @MainActor [weak self] in
@@ -243,6 +246,8 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         let task = Task<UiCloseReport, Never> { @MainActor in
             self.isShuttingDown = true
+            self.foregroundTask?.cancel()
+            self.foregroundTask = nil
             let pendingLaunch = self.launchTask
             pendingLaunch?.cancel()
             if let pendingLaunch {
@@ -294,11 +299,12 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     private func restorePaused() {
-        // Restore strictly PAUSED — never auto-play media on foreground!
-        if let host = hostController {
-            Task { @MainActor in
-                await host.restoreFromBackgroundPaused()
-            }
+        // Both scene signals can overlap. Share one in-flight refresh of
+        // subscription deadlines and keep playback paused throughout.
+        guard !isShuttingDown, foregroundTask == nil, let host = hostController else { return }
+        foregroundTask = Task { @MainActor [weak self] in
+            await host.restoreFromBackgroundPaused()
+            if !Task.isCancelled { self?.foregroundTask = nil }
         }
     }
 

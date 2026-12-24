@@ -54,13 +54,16 @@ for (const screen of ["1440x1000", "800x600"]) {
         const rect = (selector) => el(selector).getBoundingClientRect();
         return {
           width: popup.innerWidth, height: popup.innerHeight,
+          requested: rect("html").width, rootHeight: rect("html").height,
           last: rect(".media-tile:last-child").bottom, footer: rect("footer").top,
           bodyHeight: rect("body").height, bodyWidth: rect("body").width
         };
       });
-      assert.equal(actual.width, 580);
+      assert.equal(actual.requested, 580);
+      assert.equal(actual.width, actual.requested);
       if (screen === "1440x1000") assert.equal(actual.height, 600);
       else assert.ok(actual.height > 460 && actual.height < 600);
+      assert.equal(actual.rootHeight, actual.height);
       assert.equal(actual.bodyHeight, actual.height);
       assert.equal(actual.bodyWidth, actual.width);
       assert.ok(actual.last <= actual.footer && actual.last > 0);
@@ -68,7 +71,7 @@ for (const screen of ["1440x1000", "800x600"]) {
         const popup = chrome.extension.getViews({ type: "popup" })[0];
         popup.document.documentElement.style.cssText = "width:1400px;height:1000px";
       });
-      await driver.waitForFunction(() => chrome.extension.getViews({ type: "popup" })[0].innerWidth > 580);
+      await driver.waitForFunction(width => chrome.extension.getViews({ type: "popup" })[0].innerWidth > width, actual.width);
       const cap = await driver.evaluate(() => {
         const popup = chrome.extension.getViews({ type: "popup" })[0];
         return [popup.innerWidth, popup.innerHeight];

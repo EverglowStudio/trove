@@ -91,8 +91,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private var backendRequestTask: Task<Void, Never>?
 
     // Single task-ID-deduplicated serialized work executor (3A-P0-4).
-    private var processedWorkTaskIds: Set<UInt64> = []
-    private var activeTasksById: [UInt64: Task<Void, Never>] = [:]
+    private var activeTasksById: [HostTask: Task<Void, Never>] = [:]
     private var workChainTask: Task<Void, Never>?
 
     // Generation-safe serialized native attachment (3A-P1-6).
@@ -100,12 +99,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private var expectedAttachGeneration: UInt64 = 0
     private var mountedMediaGeneration: UInt64 = 0
 
-    // Idempotent shared close drain (3A-P0-6).
-    private var drainTask: Task<[String], Never>?
+    private var retiring = false
     private var accumulatedDrainErrors: [String] = []
-    private var finishedObservingClose = false
-    private var closePhaseContinuations: [CheckedContinuation<Void, Never>] = []
-    var isWaitingForTerminalClose: Bool { !closePhaseContinuations.isEmpty }
+    private var backendCleanup: Task<(acknowledged: Bool, error: String?), Never>?
 
     // Persisted media restore, media-kind workspace sync, + player-focused inspector sync (3A-P1-8, 3A-P1-9, B04/B05, P1-6/P1-7).
     private var hasRestoredPersistedBinding = false
@@ -214,7 +210,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             self?.enqueuePendingWork(pending)
         }
         cancelToken = host.observeMediaTaskCancelled(paneId: paneId) { [weak self] taskId in
-            self?.activeTasksById.removeValue(forKey: taskId)?.cancel()
+            guard let self else { return }
+            for (key, task) in activeTasksById where key.taskId == taskId { task.cancel() }
         }
         workspaceToken = host.observeWorkspace { [weak self] ws in
             self?.syncPaneWorkspaceFlags(ws)
@@ -267,6 +264,21 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             let requests = try opened.attachBackend()
 
             guard expectedAttachGeneration == gen, !Task.isCancelled else {
+                if let closeReq = try? opened.command(command: .close),
+                   let mapped = try? bridge.request(closeReq)
+                {
+                    backend.apply(mapped)
+                } else {
+                    backend.apply(VideoRequest(
+                        sequence: .max,
+                        generation: opened.snapshot().generation,
+                        intent: .closed,
+                        seekMicroseconds: nil,
+                        rate: 1.0,
+                        audioTrack: nil,
+                        subtitleTrack: nil
+                    ))
+                }
                 try? await requests.close()
                 _ = await backend.waitUntilClosed()
                 return
@@ -280,6 +292,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
             // Apply current effective audio state directly to libmpv immediately (3A-P1-3).
             _ = await backend.setAudio(muted: effectiveMuted, volume: Double(appliedVolume))
+            guard expectedAttachGeneration == gen, !Task.isCancelled else {
+                try? await requests.close()
+                return
+            }
 
             backendRequestStream = requests
             backendRequestTask = Task { @MainActor [weak self] in
@@ -468,11 +484,16 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
     }
 
+    func installInFlightAttachTaskForTesting(_ task: Task<Void, Never>) {
+        attachTask = task
+    }
+
     /// Invalidate every surface synchronously before the host awaits audio shutdown.
     func detachProtectedMediaForAuthRevocation() {
         attachTask?.cancel()
         expectedAttachGeneration &+= 1
         currentSnapshot = nil
+        pauseMediaFromWorkspace()
         releaseAllNativeSurfaces()
         titleLabel.text = "Authorization Revoked"
         errorOverlay.isHidden = false
@@ -480,102 +501,34 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         retryButton.isHidden = true
     }
 
-    /// Executes real multi-phase cooperative close drain via ONE single task-ID-deduplicated executor (3A-P0-4, P0-5, P0-6).
-    /// Concurrent/repeated callers join the exact same retained `drainTask` and receive real accumulated errors.
-    func drainForClose() async -> [String] {
-        if let existing = drainTask {
-            return await existing.value
-        }
-        let task = Task<[String], Never> { @MainActor in
-            await self.performDrainForClose()
-        }
-        drainTask = task
-        return await task.value
-    }
-
-    private func performDrainForClose() async -> [String] {
+    /// Rust starts its close deadline independently of the native work queue.
+    /// Keep processing stage directives while the driver owns that deadline.
+    func beginMediaClose() {
+        retiring = true
         host.unbindMediaStageFromWorkspace(paneId: paneId)
         attachTask?.cancel()
-        if let pendingAttach = attachTask {
-            await pendingAttach.value
-        }
         expectedAttachGeneration &+= 1
-
-        let hasDriver = host.hasMediaStageDriver(paneId: paneId)
-        if hasDriver {
-            let closeSnap = await host.dispatchMediaStage(paneId: paneId, .close)
-            // The automatic binding has already been detached. Flush the final
-            // resume point before the workspace is saved, even on immediate quit.
-            if closeSnap?.positionIsExplicit == true, closeSnap?.positionMs == 0 {
-                _ = await host.syncMediaStageToWorkspace(paneId: paneId, tabId: resolvedTabId, activateAudio: false)
-            }
-            // Enqueue any pending work emitted synchronously by `.close`.
-            if let closeSnap {
-                for item in closeSnap.pendingWork {
-                    enqueuePendingWork(item)
-                }
-            }
-            for item in host.pendingMediaStageWork(paneId: paneId) {
-                enqueuePendingWork(item)
-            }
-
-            // An empty pendingWork during DrainingReads is not terminal. Keep servicing native work
-            // until the closed snapshot arrives or Rust ends this driver's state stream.
-            await waitForTerminalClosePhaseIfNeeded()
+        for item in host.pendingMediaStageWork(paneId: paneId) {
+            enqueuePendingWork(item)
         }
+    }
 
-        // Wait for any serialized work task to complete.
-        if let chain = workChainTask {
-            await chain.value
-        }
-
-        // Final safety cleanup only if native surfaces or local backend are still mounted.
+    /// A lost receipt or a stopped stream must not make shutdown join a
+    /// suspended command chain. The cleanup task retains the native resources
+    /// until the backend actually answers, even after this pane is removed.
+    func finishMediaClose() -> [String] {
         releaseAllNativeSurfaces()
-        if videoBackend != nil || imagePresentation != nil || comicPresentation != nil || mediaSession != nil {
-            let (ack, err) = await teardownLocalBackend(closeRustMediaIfOwned: libraryMedia == nil)
-            if !ack, err == nil {
-                accumulatedDrainErrors.append("mpv backend close unacknowledged")
-            } else if let err {
-                accumulatedDrainErrors.append(err)
-            }
+        if videoBackend != nil || imagePresentation != nil || comicPresentation != nil ||
+            mediaSession != nil || libraryMedia != nil || backendCleanup != nil {
+            accumulatedDrainErrors.append("Native media cleanup still pending after driver close")
+            _ = startBackendCleanup(closeRustMediaIfOwned: libraryMedia == nil)
         }
         return accumulatedDrainErrors
     }
 
-    func receiveMediaDrainProgress(phase: MediaStageClosePhase, pendingWork: [PendingMediaStageWork]) {
+    func receiveMediaDrainProgress(pendingWork: [PendingMediaStageWork]) {
         for pending in pendingWork {
             enqueuePendingWork(pending)
-        }
-        if case .closed = phase {
-            finishCloseObservation()
-        }
-    }
-
-    func mediaStageStatesEnded() {
-        finishCloseObservation()
-    }
-
-    private func finishCloseObservation() {
-        // Both signals can precede waiter registration, even after the UI snapshot was cleared.
-        finishedObservingClose = true
-        resumeClosePhaseWaiters()
-    }
-
-    private func waitForTerminalClosePhaseIfNeeded() async {
-        guard host.hasMediaStageDriver(paneId: paneId), !finishedObservingClose else { return }
-        // An idle driver did not start a drain. A revoked UI snapshot cannot establish that.
-        if !host.isAuthorizationRevoked, currentSnapshot?.closePhase == .idle { return }
-        await withCheckedContinuation { continuation in
-            closePhaseContinuations.append(continuation)
-        }
-    }
-
-    private func resumeClosePhaseWaiters() {
-        guard !closePhaseContinuations.isEmpty else { return }
-        let waiters = closePhaseContinuations
-        closePhaseContinuations.removeAll()
-        for cont in waiters {
-            cont.resume()
         }
     }
 
@@ -834,8 +787,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     // MARK: - Snapshot & Work Execution
 
     private func applyStageSnapshot(_ snapshot: MediaStageSnapshot) {
-        if snapshot.mediaGeneration != currentSnapshot?.mediaGeneration ||
-            snapshot.currentTarget?.fileId != currentSnapshot?.currentTarget?.fileId {
+        let previous = currentSnapshot
+        if snapshot.mediaGeneration != previous?.mediaGeneration ||
+            snapshot.currentTarget?.fileId != previous?.currentTarget?.fileId {
             volumeSlider.cancelTracking(with: nil)
             seekSlider.resetTarget()
         }
@@ -847,6 +801,15 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         if leadingTransportSpace.isHidden != timed {
             leadingTransportSpace.isHidden = timed
             trailingTransportSpace.isHidden = timed
+        }
+        if previous?.playbackIntent != snapshot.playbackIntent, libraryMedia == nil {
+            _ = try? mediaSession?.command(command: snapshot.playbackIntent == .playing ? .play : .pause)
+        }
+        if previous?.volume != snapshot.volume || previous?.userMuted != snapshot.userMuted {
+            Task { @MainActor [weak self] in
+                guard let self, currentSnapshot?.mediaGeneration == snapshot.mediaGeneration else { return }
+                await applyAudioState(volume: snapshot.volume, effectiveMuted: snapshot.userMuted || effectiveMuted)
+            }
         }
 
         titleLabel.text = snapshot.currentTarget?.title ?? "Media Stage"
@@ -901,10 +864,11 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         syncPlayerInspectorTarget(snapshot.currentTarget)
 
         // Feed snapshot.pendingWork into the single deduplicated host-work executor (3A-P0-4).
-        receiveMediaDrainProgress(phase: snapshot.closePhase, pendingWork: snapshot.pendingWork)
-
+        for pending in snapshot.pendingWork {
+            enqueuePendingWork(pending)
+        }
         // 3A-P1-6: Generation-safe serialized attachment when Rust attaches a new live `TroveLibraryMedia`.
-        if let activeGen = snapshot.activeMediaGeneration,
+        if !retiring, let activeGen = snapshot.activeMediaGeneration,
            activeGen != mountedMediaGeneration,
            case .idle = snapshot.closePhase,
            !host.isAuthorizationRevoked,
@@ -1056,15 +1020,16 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     /// Single task-ID-deduplicated serialized work executor fed by both `facts()` and `snapshot.pendingWork` (3A-P0-3, P0-4, P0-5).
     private func enqueuePendingWork(_ pending: PendingMediaStageWork) {
-        guard processedWorkTaskIds.insert(pending.taskId).inserted else { return }
+        guard activeTasksById[pending.identity] == nil else { return }
         let prior = workChainTask
         let task = Task { @MainActor [weak self] in
             if let prior { await prior.value }
-            guard let self, !Task.isCancelled else { return }
-            defer { self.activeTasksById.removeValue(forKey: pending.taskId) }
+            guard let self else { return }
+            defer { self.activeTasksById.removeValue(forKey: pending.identity) }
+            guard !Task.isCancelled, await host.shouldExecuteMediaWork(paneId: paneId, task: pending.identity) else { return }
             await self.executePendingWork(pending)
         }
-        activeTasksById[pending.taskId] = task
+        activeTasksById[pending.identity] = task
         workChainTask = task
     }
 
@@ -1074,8 +1039,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         switch pending.work {
         case let .retireNativeMedia(_, generation):
             // 3A-P0-3: Release ALL native image/comic/video leases & subviews BEFORE Rust closes `prev_media`!
-            attachTask?.cancel()
-            if let priorAttach = attachTask {
+            let priorAttach = attachTask
+            attachTask = nil
+            priorAttach?.cancel()
+            if let priorAttach {
                 await priorAttach.value
             }
             if expectedAttachGeneration <= generation {
@@ -1092,7 +1059,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             }
             _ = await host.completeMediaStageWork(
                 paneId: paneId,
-                taskId: pending.taskId,
+                task: pending.identity,
                 reply: .nativeMediaRetired(generation: generation, error: retireErr)
             )
 
@@ -1101,7 +1068,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             acknowledgedClosePhases.append("stop_audio")
             _ = await host.completeMediaStageWork(
                 paneId: paneId,
-                taskId: pending.taskId,
+                task: pending.identity,
                 reply: .audioStopped(error: nil)
             )
 
@@ -1110,11 +1077,18 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             acknowledgedClosePhases.append("release_surfaces")
             _ = await host.completeMediaStageWork(
                 paneId: paneId,
-                taskId: pending.taskId,
+                task: pending.identity,
                 reply: .surfacesReleased(error: nil)
             )
 
         case .awaitBackendClose:
+            // Cancel and drain any in-flight attachTask BEFORE tearing down local backend or acknowledging close.
+            let inFlightAttach = attachTask
+            attachTask = nil
+            inFlightAttach?.cancel()
+            if let inFlightAttach {
+                await inFlightAttach.value
+            }
             // 3A-P0-5: Report exact `acknowledged` status so Rust skips blocking CloseRustReader if MPV didn't ack!
             let (acknowledged, errMsg) = await teardownLocalBackend(closeRustMediaIfOwned: libraryMedia == nil)
             if let errMsg {
@@ -1134,7 +1108,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             }
             _ = await host.completeMediaStageWork(
                 paneId: paneId,
-                taskId: pending.taskId,
+                task: pending.identity,
                 reply: .backendClosed(acknowledged: acknowledged, error: uiErr)
             )
 
@@ -1494,13 +1468,28 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         comicReaderView = nil
     }
 
+    @discardableResult
+    private func teardownLocalBackend(closeRustMediaIfOwned: Bool) async -> (acknowledged: Bool, error: String?) {
+        await startBackendCleanup(closeRustMediaIfOwned: closeRustMediaIfOwned).value
+    }
+
+    private func startBackendCleanup(closeRustMediaIfOwned: Bool) -> Task<(acknowledged: Bool, error: String?), Never> {
+        if let backendCleanup { return backendCleanup }
+        let owner = Task { @MainActor [self] in
+            defer { backendCleanup = nil }
+            return await performBackendCleanup(closeRustMediaIfOwned: closeRustMediaIfOwned)
+        }
+        backendCleanup = owner
+        return owner
+    }
+
     /// Tears down native renderers & video backend.
     /// - Parameter closeRustMediaIfOwned: `true` for local files owned directly by Swift (`libraryMedia == nil`);
     ///   `false` during `RetireNativeMedia` or Rust-owned `TroveLibraryMedia` where Rust closes `prev_media`/`CloseRustReader`.
     /// - Returns: `(acknowledged, errorMessage)`. If `acknowledged == false`, unacknowledged resources are retained
     ///   and Rust reader close is NEVER invoked (3A-P0-5).
     @discardableResult
-    private func teardownLocalBackend(closeRustMediaIfOwned: Bool) async -> (acknowledged: Bool, error: String?) {
+    private func performBackendCleanup(closeRustMediaIfOwned: Bool) async -> (acknowledged: Bool, error: String?) {
         var firstError: String?
 
         // 1. Follow the exact Rust + libmpv close drain contract:

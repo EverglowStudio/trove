@@ -67,6 +67,12 @@ html {
   height: 600px;
   overflow: hidden;
 }
+/* The initial action viewport is smaller than the requested width. Once
+   Chrome grants that width, fit its available height so the root cannot
+   request an extra native scrollbar beside the capture list. */
+@media (min-width: 580px) {
+  html { height: min(600px, 100vh); }
+}
 html:has(body.is-sidepanel) { width: 100%; height: 100%; }
 
 body {

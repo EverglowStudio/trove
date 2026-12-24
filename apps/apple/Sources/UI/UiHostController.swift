@@ -1,6 +1,7 @@
 import Combine
 import CoreGraphics
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 import TroveFfiApple
@@ -589,12 +590,14 @@ protocol MediaStageDrainParticipant: AnyObject {
     func openMediaBindingFromWorkspace(_ binding: MediaPaneBinding, tabId: String)
     func openMediaSequenceFromWorkspace(_ sequence: MediaSequence, groupIndex: Int, memberIndex: Int, tabId: String)
     func detachProtectedMediaForAuthRevocation()
-    func receiveMediaDrainProgress(phase: MediaStageClosePhase, pendingWork: [PendingMediaStageWork])
-    func mediaStageStatesEnded()
-    func drainForClose() async -> [String]
+    func receiveMediaDrainProgress(pendingWork: [PendingMediaStageWork])
+    func beginMediaClose()
+    func finishMediaClose() -> [String]
 }
 
 extension MediaStageDrainParticipant {
+    func receiveMediaDrainProgress(pendingWork: [PendingMediaStageWork]) {}
+
     func openMediaSequenceFromWorkspace(_ sequence: MediaSequence, groupIndex: Int, memberIndex: Int, tabId: String) {
         // Default fallback when a participant only implements single-binding open.
         switch sequence {
@@ -651,11 +654,66 @@ private extension ViewSnapshot {
     }
 }
 
+/// One owner per stage. The Rust driver starts its own deadline and issues
+/// native directives. An interrupted stream can end the UI wait independently
+/// while the retained driver task continues the real shutdown.
+@MainActor
+private final class MediaStageClose {
+    private let signal: AsyncStream<UiCloseReport>.Continuation
+    let outcome: Task<[String], Never>
+
+    init(
+        driver: (any UiMediaStageDriver)?,
+        participant: (any MediaStageDrainParticipant)?,
+        flushBeforeClose: (@MainActor () async -> Void)? = nil
+    ) {
+        let (reports, signal) = AsyncStream<UiCloseReport>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        self.signal = signal
+        participant?.beginMediaClose()
+        Task { @MainActor in
+            defer { signal.finish() }
+            await flushBeforeClose?()
+            do {
+                if let driver {
+                    let report = try await driver.close()
+                    signal.yield(report)
+                } else {
+                    signal.yield(UiCloseReport(clean: false, errors: ["Missing media stage driver"]))
+                }
+            } catch {
+                signal.yield(UiCloseReport(clean: false, errors: [error.localizedDescription]))
+            }
+        }
+        outcome = Task { @MainActor in
+            var iterator = reports.makeAsyncIterator()
+            let report = await iterator.next()
+            var errors = participant?.finishMediaClose() ?? []
+            if let report {
+                if !report.clean && report.errors.isEmpty { errors.append("Media close was not acknowledged") }
+                errors.append(contentsOf: report.errors)
+            } else {
+                errors.append("Media close report was lost")
+            }
+            return errors
+        }
+    }
+
+    func interrupted(_ reason: String) {
+        signal.yield(UiCloseReport(clean: false, errors: [reason]))
+        signal.finish()
+    }
+}
+
 /// Monotonic `(generation, revision)` watermark rejecting out-of-order or stale snapshot envelopes.
 struct EnvelopeWatermark: Sendable, Equatable {
     private(set) var generation: UInt64 = 0
     private(set) var revision: UInt64 = 0
     private(set) var hasReceived: Bool = false
+
+    mutating func shouldAcceptRows(_ envelope: UiSnapshotEnvelope) -> Bool {
+        if hasReceived && generation == envelope.generation && revision == envelope.revision { return false }
+        return shouldAccept(revision: envelope.revision, generation: envelope.generation)
+    }
 
     mutating func shouldAccept(revision newRevision: UInt64, generation newGeneration: UInt64) -> Bool {
         if !hasReceived {
@@ -837,25 +895,6 @@ final class UiHostController {
     private var viewSnapshots: [String: ViewSnapshot] = [:]
     private var pendingSearchExits: Set<String> = []
     private var viewWatermarks: [String: EnvelopeWatermark] = [:]
-    // One serialized stream/viewport decode per attached driver. Keep only the last applied payload.
-    @MainActor
-    private final class ViewDecoder {
-        let lock = MainActorAsyncLock()
-        var last: DecodedView?
-        // Synchronous replies bypass the lock and can overtake queued or active decodes.
-        final class SynchronousApply {
-            let watermark: EnvelopeWatermark
-            init(_ watermark: EnvelopeWatermark) { self.watermark = watermark }
-        }
-        var lastSynchronousApply: SynchronousApply?
-    }
-
-    private struct DecodedView: Sendable {
-        let json: String
-        let snapshot: ViewSnapshot
-    }
-
-    private var viewDecoders: [String: ViewDecoder] = [:]
     private var viewTasks: [String: [Task<Void, Never>]] = [:]
     /// Coalesces concurrent `ensureViewSession(sessionId:)` calls so split-pane clone & ViewPane load share ONE open (P1-8).
     private var inFlightViewOpens: [String: Task<ViewSnapshot?, Error>] = [:]
@@ -863,14 +902,22 @@ final class UiHostController {
     private var inspectorDrivers: [String: any UiInspectorDriver] = [:]
     private var inspectorSnapshots: [String: InspectorSnapshot] = [:]
     private var inspectorWatermarks: [String: EnvelopeWatermark] = [:]
-    private var inspectorTasks: [String: [Task<Void, Never>]] = [:]
+    private var inspectorTasks: [String: Task<Void, Never>] = [:]
 
     private var memoryWarning: AnyCancellable?
     var disableImagePrefetchForTesting = false
+    private struct MediaDrainState {
+        var closePhase: MediaStageClosePhase = .idle
+        var hasPendingDrainWork: Bool = false
+        var backendCloseSubmitted: Bool = false
+    }
+
     private var mediaStageDrivers: [String: any UiMediaStageDriver] = [:]
     private var mediaStageSnapshots: [String: MediaStageSnapshot] = [:]
+    private var mediaDrainStates: [String: MediaDrainState] = [:]
     private var mediaStageWatermarks: [String: EnvelopeWatermark] = [:]
     private var mediaStageTasks: [String: [Task<Void, Never>]] = [:]
+    private var mediaStageCloses: [String: MediaStageClose] = [:]
 
     private var mediaParticipants: [String: WeakMediaParticipant] = [:]
     /// Strongly retains retiring media stage controllers until both native drain and Rust `UiCloseReport` settle (3A-P0-2).
@@ -894,9 +941,26 @@ final class UiHostController {
     /// Per-pane gallery thumbnail viewports aggregated into the shared Rust `ThumbnailWindowSession` (3A-P1-15).
     private var galleryViewportsByPane: [String: (visible: [ThumbnailRequest], prefetch: [ThumbnailRequest])] = [:]
     private var aggregatedThumbnailGeneration: UInt64 = 0
-    private var handledThumbnailTaskIds: Set<UInt64> = []
-    private var activeThumbnailTasks: [UInt64: Task<Void, Never>] = [:]
-    private var leaseKeyByLeaseId: [String: ThumbnailKey] = [:]
+    private struct StagedThumbnail {
+        let leaseId: String
+        let key: ThumbnailKey
+        let generation: UInt64
+        let image: UIImage
+    }
+
+    private var pendingWorkspaceWork: [PendingWorkspaceWork] = []
+    private var submittedWorkspaceReplies: [HostTask: String] = [:]
+    private var workspaceWorkTask: Task<Void, Never>?
+    private var workspaceCleanup: Task<Void, Never>?
+    private var activeThumbnailTasks: [HostTask: Task<Void, Never>] = [:]
+    private var revokedThumbnailPendingWork: Set<HostTask> = []
+    private var stagedThumbnails: [HostTask: StagedThumbnail] = [:]
+    private var visibleLeaseByKey: [ThumbnailKey: String] = [:]
+    private var deliveredThumbnailReplies: [HostTask: ThumbnailReply] = [:]
+    private var submittedMediaReplies: [HostTask: String] = [:]
+    // Rust can retain a lease across viewport generations. Hold the image
+    // until its exact release, independently of whether it is on screen.
+    private var adoptedThumbnails: [String: StagedThumbnail] = [:]
     private(set) var decodedThumbnails: [ThumbnailKey: UIImage] = [:]
 
     /// Active view editors registered so auth revocation can immediately close & clear them (3A-P0-1).
@@ -907,6 +971,7 @@ final class UiHostController {
     private var connectionWatermark = EnvelopeWatermark()
     private var thumbnailWatermark = EnvelopeWatermark()
 
+    private var thumbnailStreams: [Task<Void, Never>] = []
     private var coreTasks: [Task<Void, Never>] = []
     private var isBackgrounded = false
 
@@ -1393,6 +1458,13 @@ final class UiHostController {
 
     private func restorePendingSaveAsLedger() throws {
         guard let path = pendingSaveAsLedgerPath else { return }
+        var st = Darwin.stat()
+        if Darwin.lstat(path, &st) != 0, errno == ENOENT || errno == ENOTDIR {
+            // A missing checkpoint (or non-directory ancestor) needs no recovery.
+            // Never treat an existing unreadable file or directory as absent.
+            pendingSaveAsLedgerRestoreFailed = false
+            return
+        }
         do {
             let json: String
             do {
@@ -1415,8 +1487,37 @@ final class UiHostController {
         }
     }
 
-    /// Exports unresolved Save-As command entries from Rust's shared ledger and persists them atomically (F03 / P1-2).
-    /// Never overwrites a file whose restore failed (mismatch/corruption), and surfaces write errors explicitly!
+    /// Export, replace, sync and confirm in one MainActor turn. Every editor
+    /// shares this app ledger, so no older export may overtake another write.
+    private func writeSaveAsLedger(path: String) throws -> String {
+        if pendingSaveAsLedgerRestoreFailed {
+            try restorePendingSaveAsLedger()
+        }
+        let json = try appDriver.exportPendingSaveAsLedgerJson()
+        let file = URL(fileURLWithPath: path)
+        let directory = file.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data(json.utf8).write(to: file, options: .atomic)
+        // The atomic rename protects readers. Sync both the new contents and
+        // the containing directory before permitting a network side effect.
+        for (url, flags) in [(file, O_WRONLY), (directory, O_RDONLY | O_DIRECTORY)] {
+            let descriptor = Darwin.open(url.path, flags)
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { _ = Darwin.close(descriptor) }
+            guard Darwin.fsync(descriptor) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        return json
+    }
+
+    private func writePendingSaveAsLedger() throws {
+        guard let path = pendingSaveAsLedgerPath else { return }
+        do {
+            _ = try writeSaveAsLedger(path: path)
+        } catch {
+            throw UiError(code: .internal, message: "Failed to persist pending Save-As ledger: \(error.localizedDescription)")
+        }
+    }
+
     @discardableResult
     func persistPendingSaveAsLedger() -> Bool {
         do {
@@ -1428,18 +1529,26 @@ final class UiHostController {
         }
     }
 
-    private func writePendingSaveAsLedger() throws {
-        guard let path = pendingSaveAsLedgerPath else { return }
+    /// Only a prepared command has a token. A write refusal consumes that
+    /// attempt without granting permission to send or minting another ID.
+    func confirmPreparedSaveAs(_ driver: any UiViewEditorDriver) throws -> String? {
+        guard let checkpoint = try driver.saveAsCheckpoint() else { return nil }
         do {
-            if pendingSaveAsLedgerRestoreFailed {
-                try restorePendingSaveAsLedger()
+            guard !isClosed, closeTask == nil, !isAuthorizationRevoked, permissionsInitialized, !isReadOnlyEnforced else {
+                throw UiError(code: .permissionDenied, message: "Save As permission is unavailable")
             }
-            let json = try appDriver.exportPendingSaveAsLedgerJson()
-            let fileURL = URL(fileURLWithPath: path, isDirectory: false)
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(json.utf8).write(to: fileURL, options: .atomic)
+            guard let path = pendingSaveAsLedgerPath else {
+                throw UiError(code: .failedPrecondition, message: "Save As needs a durable ledger location")
+            }
+            let json = try writeSaveAsLedger(path: path)
+            guard try driver.confirmSaveAsCheckpoint(token: checkpoint.token, committedLedgerJson: json) else {
+                throw UiError(code: .failedPrecondition, message: "Save As checkpoint expired")
+            }
+            return checkpoint.commandId
         } catch {
-            throw UiError(code: .internal, message: "Failed to persist pending Save-As ledger: \(error.localizedDescription)")
+            _ = try? driver.confirmSaveAsCheckpoint(token: checkpoint.token, committedLedgerJson: nil)
+            throw UiError(code: .failedPrecondition,
+                          message: "Save As was not dispatched. Could not confirm its ledger: \(error.localizedDescription)")
         }
     }
 
@@ -1522,25 +1631,34 @@ final class UiHostController {
             } catch {}
         })
 
-        let thumbStates = thumbnailsDriver.states()
-        coreTasks.append(Task { @MainActor [weak self] in
+        startThumbnailStreams()
+    }
+
+    private func startThumbnailStreams() {
+        thumbnailStreams.forEach { $0.cancel() }
+        // Subscribe before reading ownership so work issued during the read
+        // remains visible, even when the fact stream has no initial event.
+        let states = thumbnailsDriver.states()
+        let facts = thumbnailsDriver.facts()
+        let stateTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            await self?.reconcileThumbnails()
             do {
-                for try await envelope in thumbStates {
+                for try await envelope in states {
                     guard let self, !Task.isCancelled else { break }
                     self.applyThumbnailEnvelope(envelope)
                 }
             } catch {}
-        })
-
-        let thumbFacts = thumbnailsDriver.facts()
-        coreTasks.append(Task { @MainActor [weak self] in
+        }
+        let factTask = Task { @MainActor [weak self] in
             do {
-                for try await fact in thumbFacts {
+                for try await fact in facts {
                     guard let self, !Task.isCancelled else { break }
                     self.handleThumbnailFact(fact)
                 }
             } catch {}
-        })
+        }
+        thumbnailStreams = [stateTask, factTask]
     }
 
     // MARK: - Envelope Application (Stale Revision/Generation Guard)
@@ -1552,7 +1670,13 @@ final class UiHostController {
         guard let decoded = try? UiJson.decode(WorkspaceSnapshot.self, from: envelope.json) else {
             return
         }
+        let previous = workspaceSnapshot
         workspaceSnapshot = decoded
+        do {
+            pendingWorkspaceWork = try UiJson.decode(WorkspaceDirectives.self, from: envelope.json).pendingWork
+            startWorkspaceWork()
+        } catch { recordError(error) }
+        retireRemovedPanes(from: previous, to: decoded)
         for observer in workspaceObservers.values {
             observer(decoded)
         }
@@ -1604,15 +1728,37 @@ final class UiHostController {
     }
 
     private func applyThumbnailEnvelope(_ envelope: UiSnapshotEnvelope) {
-        // In-flight dispatch replies can outlive their cancelled stream and its watermark.
-        guard !isAuthorizationRevoked else { return }
         guard thumbnailWatermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
             return
         }
         guard let decoded = try? UiJson.decode(ThumbnailWindowSnapshot.self, from: envelope.json) else {
             return
         }
+        if isAuthorizationRevoked {
+            // Drain ReleaseLease / EvictCacheEntry directives without caching or publishing protected thumbnails.
+            thumbnailSnapshot = nil
+            let drainWork = decoded.pendingWork.filter { pending in
+                switch pending.work {
+                case .releaseLease, .evictCacheEntry: return true
+                case .decodeThumbnail: return false
+                }
+            }
+            let drainIds = Set(drainWork.map(\.identity))
+            revokedThumbnailPendingWork = drainIds
+            for (identity, task) in activeThumbnailTasks where !drainIds.contains(identity) && deliveredThumbnailReplies[identity] == nil {
+                task.cancel()
+            }
+            for pending in drainWork {
+                enqueueThumbnailWork(pending)
+            }
+            return
+        }
         thumbnailSnapshot = decoded
+        let outstanding = Set(decoded.pendingWork.map(\.identity))
+        for (identity, task) in activeThumbnailTasks where !outstanding.contains(identity) && deliveredThumbnailReplies[identity] == nil {
+            task.cancel()
+        }
+        reconcileThumbnailImages(decoded)
         for pending in decoded.pendingWork {
             enqueueThumbnailWork(pending)
         }
@@ -1905,10 +2051,6 @@ final class UiHostController {
         }
     }
 
-    func hasMediaStageDriver(paneId: String) -> Bool {
-        mediaStageDrivers[paneId] != nil
-    }
-
     /// Resolves the live owning tab ID for a pane across reparenting/reorganization (3A-P1-7).
     func currentTabId(forPaneId paneId: String) -> String? {
         workspaceSnapshot?.tabs.values.first(where: { $0.root.findPane(paneId) != nil })?.tabId
@@ -2155,7 +2297,6 @@ final class UiHostController {
             viewTasks.removeValue(forKey: sessionId)?.forEach { $0.cancel() }
             viewSnapshots.removeValue(forKey: sessionId)
             viewWatermarks.removeValue(forKey: sessionId)
-            viewDecoders.removeValue(forKey: sessionId)
             _ = try? await existingDriver.close()
         }
         let driver = try await appDriver.openBatchViewWithContextDriver(
@@ -2180,27 +2321,34 @@ final class UiHostController {
         // P1-8: If an older driver somehow occupied `sessionId`, cancel its stream tasks and close it cleanly!
         if let oldDriver = viewDrivers.removeValue(forKey: sessionId) {
             viewTasks.removeValue(forKey: sessionId)?.forEach { $0.cancel() }
+            viewWatermarks.removeValue(forKey: sessionId)
+            viewSnapshots.removeValue(forKey: sessionId)
             Task { @MainActor in
                 _ = try? await oldDriver.close()
             }
         }
         viewDrivers[sessionId] = driver
-        let decoder = ViewDecoder()
-        viewDecoders[sessionId] = decoder
         if let initial = try? driver.snapshot() {
             applyViewEnvelope(sessionId: sessionId, envelope: initial)
         }
-        let states = driver.states()
+        let frames = driver.rowUpdates()
         let stateTask = Task { @MainActor [weak self] in
+            var cursor = UiRowCursor<ViewSnapshot>()
             do {
-                for try await envelope in states {
+                for try await frame in frames {
                     guard let self, !Task.isCancelled, !self.isClosed, !self.isAuthorizationRevoked,
                           self.viewDrivers[sessionId] === driver else { break }
-                    await self.applyAsyncViewEnvelope(
-                        sessionId: sessionId, driver: driver, decoder: decoder, envelope: envelope, fromStream: true
-                    )
+                    do {
+                        if let update = try cursor.receive(frame, reload: { try driver.snapshot() }) {
+                            self.applyViewEnvelope(sessionId: sessionId, envelope: update.envelope, decoded: update.model)
+                        }
+                    } catch {
+                        self.recordError(error)
+                    }
                 }
-            } catch {}
+            } catch {
+                if !Task.isCancelled { self?.recordError(error) }
+            }
         }
         let facts = driver.facts()
         let factTask = Task { @MainActor [weak self] in
@@ -2245,17 +2393,7 @@ final class UiHostController {
                     }
                 } catch {}
             }
-            // 3A-P0-7: Subscribe to Inspector facts (`write_prepared` / `write_rejected`) so Rust owns write target freezing.
-            let facts = driver.facts()
-            let factTask = Task { @MainActor [weak self] in
-                do {
-                    for try await fact in facts {
-                        guard let self, !Task.isCancelled else { break }
-                        await self.handleInspectorFact(paneId: paneId, fact: fact)
-                    }
-                } catch {}
-            }
-            inspectorTasks[paneId] = [stateTask, factTask]
+            inspectorTasks[paneId] = stateTask
         }
         return inspectorSnapshots[paneId]
     }
@@ -2306,9 +2444,6 @@ final class UiHostController {
         if let stars {
             paramsObj["stars"] = .uint(UInt64(stars))
         }
-        if let prevRating = snap.detail?.rating100 {
-            paramsObj["previous_rating100"] = .int(prevRating)
-        }
         _ = await dispatchInspector(
             paneId: paneId,
             .prepareWriteAction(actionKey: actionKey, params: .object(paramsObj))
@@ -2330,26 +2465,28 @@ final class UiHostController {
             let stateTask = Task { @MainActor [weak self] in
                 do {
                     for try await envelope in states {
-                        guard let self, !Task.isCancelled else { break }
+                        guard let self, !Task.isCancelled, self.mediaStageDrivers[paneId] === driver else { return }
                         self.applyMediaStageEnvelope(paneId: paneId, envelope: envelope)
                     }
+                    self?.mediaStreamEnded(paneId, driver: driver, error: nil)
                 } catch {
-                    if !Task.isCancelled { self?.recordError(error) }
+                    self?.mediaStreamEnded(paneId, driver: driver, error: error)
                 }
-                guard let self, !Task.isCancelled, self.mediaStageDrivers[paneId] === driver else { return }
-                // Workspace retirement can end the watch before it delivers the final snapshot.
-                // Only release the snapshot wait. Every drain owner still joins driver.close().
-                let participant = self.retiringMediaParticipants[paneId] ?? self.mediaParticipants[paneId]?.value
-                participant?.mediaStageStatesEnded()
             }
             let facts = driver.facts()
             let factTask = Task { @MainActor [weak self] in
                 do {
                     for try await fact in facts {
-                        guard let self, !Task.isCancelled else { break }
+                        guard let self, !Task.isCancelled, self.mediaStageDrivers[paneId] === driver else { return }
                         self.handleMediaStageFact(paneId: paneId, fact: fact)
                     }
-                } catch {}
+                } catch {
+                    // Facts are hints. The authoritative pending list remains
+                    // available from the state stream even if hints stop.
+                    if let self, !Task.isCancelled, self.mediaStageDrivers[paneId] === driver {
+                        self.recordError(error)
+                    }
+                }
             }
             mediaStageTasks[paneId] = [stateTask, factTask]
         }
@@ -2371,6 +2508,10 @@ final class UiHostController {
         mediaStageDrivers[paneId]?.activeMedia()
     }
 
+    func hasMediaStageDriver(paneId: String) -> Bool {
+        mediaStageDrivers[paneId] != nil
+    }
+
     func viewSnapshot(for sessionId: String) -> ViewSnapshot? {
         viewSnapshots[sessionId]
     }
@@ -2383,61 +2524,16 @@ final class UiHostController {
         mediaStageSnapshots[paneId]
     }
 
-    private nonisolated static func decodeView(_ json: String, previous: DecodedView?) async -> ViewSnapshot? {
-        // Equal revisions can carry different payloads. Compare the original bytes off the main actor.
-        if let previous, previous.json.utf8.elementsEqual(json.utf8) { return previous.snapshot }
-        return try? UiJson.decode(ViewSnapshot.self, from: json)
-    }
-
-    private func applyAsyncViewEnvelope(
-        sessionId: String, driver: any UiViewDriver, decoder: ViewDecoder,
-        envelope: UiSnapshotEnvelope, fromStream: Bool
-    ) async {
-        let synchronousApply = decoder.lastSynchronousApply
-        await decoder.lock.withLock {
-            guard !isClosed, !isAuthorizationRevoked, !fromStream || !Task.isCancelled,
-                  viewDrivers[sessionId] === driver, viewDecoders[sessionId] === decoder,
-                  let next = nextViewWatermark(sessionId: sessionId, envelope: envelope) else { return }
-
-            let decoded = await Self.decodeView(envelope.json, previous: decoder.last)
-            guard !isClosed, !isAuthorizationRevoked, !fromStream || !Task.isCancelled,
-                  viewDrivers[sessionId] === driver, viewDecoders[sessionId] === decoder else { return }
-            // A synchronous dispatch may have applied a later payload at the same watermark.
-            if let latest = decoder.lastSynchronousApply, latest !== synchronousApply, latest.watermark == next {
-                return
-            }
-            guard acceptViewEnvelope(sessionId: sessionId, envelope: envelope), let decoded else { return }
-            applyViewSnapshot(sessionId: sessionId, decoded: decoded, json: envelope.json)
-        }
-    }
-
-    private func nextViewWatermark(sessionId: String, envelope: UiSnapshotEnvelope) -> EnvelopeWatermark? {
-        var watermark = viewWatermarks[sessionId] ?? EnvelopeWatermark()
-        guard watermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
-            return nil
-        }
-        return watermark
-    }
-
-    private func acceptViewEnvelope(sessionId: String, envelope: UiSnapshotEnvelope) -> Bool {
+    private func applyViewEnvelope(
+        sessionId: String, envelope: UiSnapshotEnvelope, decoded supplied: ViewSnapshot? = nil
+    ) {
         // In-flight dispatch replies can outlive their cancelled stream and its watermark.
-        guard !isAuthorizationRevoked,
-              let watermark = nextViewWatermark(sessionId: sessionId, envelope: envelope) else { return false }
+        guard !isAuthorizationRevoked else { return }
+        var watermark = viewWatermarks[sessionId] ?? EnvelopeWatermark()
+        guard watermark.shouldAcceptRows(envelope),
+              let decoded = supplied ?? (try? UiJson.decode(ViewSnapshot.self, from: envelope.json))
+        else { return }
         viewWatermarks[sessionId] = watermark
-        return true
-    }
-
-    private func applyViewEnvelope(sessionId: String, envelope: UiSnapshotEnvelope) {
-        guard acceptViewEnvelope(sessionId: sessionId, envelope: envelope),
-              let decoded = try? UiJson.decode(ViewSnapshot.self, from: envelope.json) else { return }
-        if let watermark = viewWatermarks[sessionId] {
-            viewDecoders[sessionId]?.lastSynchronousApply = ViewDecoder.SynchronousApply(watermark)
-        }
-        applyViewSnapshot(sessionId: sessionId, decoded: decoded, json: envelope.json)
-    }
-
-    private func applyViewSnapshot(sessionId: String, decoded: ViewSnapshot, json: String) {
-        viewDecoders[sessionId]?.last = DecodedView(json: json, snapshot: decoded)
         let previous = viewSnapshots.updateValue(decoded, forKey: sessionId)
         if pendingSearchExits.contains(sessionId), !decoded.search.isActive, !decoded.search.inputExpanded {
             if decoded.phase != .loading {
@@ -2527,12 +2623,14 @@ final class UiHostController {
         guard let decoded = try? UiJson.decode(MediaStageSnapshot.self, from: envelope.json) else {
             return
         }
+        var drain = mediaDrainStates[paneId] ?? MediaDrainState()
+        drain.closePhase = decoded.closePhase
+        drain.hasPendingDrainWork = decoded.pendingWork.contains { $0.isNativeDrainWork }
+        mediaDrainStates[paneId] = drain
         if isAuthorizationRevoked {
             // Rust can still be draining reads. Deliver cleanup without caching or publishing protected state.
             let participant = retiringMediaParticipants[paneId] ?? mediaParticipants[paneId]?.value
-            participant?.receiveMediaDrainProgress(
-                phase: decoded.closePhase, pendingWork: decoded.pendingWork.filter(\.isNativeDrainWork)
-            )
+            participant?.receiveMediaDrainProgress(pendingWork: decoded.pendingWork.filter(\.isNativeDrainWork))
             return
         }
         mediaStageSnapshots[paneId] = decoded
@@ -2614,7 +2712,7 @@ final class UiHostController {
         pixelOffset: Double?
     ) async -> ViewSnapshot? {
         guard !isClosed, !isAuthorizationRevoked else { return viewSnapshots[sessionId] }
-        guard let driver = viewDrivers[sessionId], let decoder = viewDecoders[sessionId] else { return viewSnapshots[sessionId] }
+        guard let driver = viewDrivers[sessionId] else { return viewSnapshots[sessionId] }
         let safeOffset = pixelOffset.flatMap { $0.isFinite ? $0 : nil }
         do {
             let envelope = try await driver.setViewportAnchor(
@@ -2622,9 +2720,7 @@ final class UiHostController {
                 visibleRowIds: visibleRowIds,
                 pixelOffset: safeOffset
             )
-            await applyAsyncViewEnvelope(
-                sessionId: sessionId, driver: driver, decoder: decoder, envelope: envelope, fromStream: false
-            )
+            applyViewEnvelope(sessionId: sessionId, envelope: envelope)
             return viewSnapshots[sessionId]
         } catch {
             recordError(error)
@@ -2845,21 +2941,6 @@ final class UiHostController {
         return false
     }
 
-    private static func decodedPendingSaveAs(_ driver: any UiViewEditorDriver) -> PendingSaveAsCommand? {
-        if let pendingJson = try? driver.pendingSaveAsJson(),
-           !pendingJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let decoded = try? UiJson.decode(PendingSaveAsCommand.self, from: pendingJson)
-        {
-            return decoded
-        }
-        if let env = try? driver.snapshot(),
-           let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: env.json)
-        {
-            return snap.pendingSaveAs
-        }
-        return nil
-    }
-
     private enum SaveAsWaitOutcome: Sendable {
         case saved(ViewRecord)
         case blocked(String)
@@ -2910,9 +2991,30 @@ final class UiHostController {
         reconcileExisting: Bool,
         preferredLayout: ViewLayout?
     ) async -> ViewRecord? {
-        let knownViewIdsBefore = Set(viewsCatalog.persisted.map(\.itemId))
+        // Subscribe before preparation. Buffered outcomes are consumed only
+        // after the issuing command ID is known and its ledger is durable.
         let factsStream = driver.facts()
         let statesStream = driver.states()
+        let commandId: String?
+        do {
+            let env: UiSnapshotEnvelope
+            if reconcileExisting {
+                env = try await driver.reconcilePendingSaveAs()
+            } else {
+                let json = try UiJson.encode(ViewEditorIntent.saveAs(newName: newName ?? "View Copy"))
+                env = try await driver.dispatchJson(intentJson: json)
+            }
+            commandId = try confirmPreparedSaveAs(driver)
+            if let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: env.json),
+               case let .error(err) = snap.phase {
+                throw err
+            }
+        } catch {
+            if Self.editorHasPendingSaveAs(driver) { markPendingSaveAsSource(sourceViewId) }
+            _ = try? await driver.close()
+            recordError(error)
+            return nil
+        }
 
         let factTask = Task<SaveAsWaitOutcome, Never> {
             do {
@@ -2921,7 +3023,7 @@ final class UiHostController {
                         continue
                     }
                     switch decoded {
-                    case let .savedAsNewView(_, record, _):
+                    case let .savedAsNewView(id, itemId, record, _) where id == commandId && itemId == record.itemId:
                         return .saved(record)
                     case let .validationBlocked(errors):
                         return .blocked(errors.joined(separator: "; "))
@@ -2940,62 +3042,13 @@ final class UiHostController {
         let stateErrorTask = Task<SaveAsWaitOutcome?, Never> {
             do {
                 for try await envelope in statesStream {
-                    if let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: envelope.json),
-                       case let .error(err) = snap.phase
-                    {
-                        return .failed(err)
+                    guard let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: envelope.json) else { continue }
+                    if let receipt = snap.savedAsReceipt, receipt.commandId == commandId {
+                        return .saved(receipt.record)
                     }
+                    if case let .error(err) = snap.phase { return .failed(err) }
                 }
             } catch {}
-            return nil
-        }
-
-        var expectedSavedName = newName
-        do {
-            let env: UiSnapshotEnvelope
-            if reconcileExisting {
-                if let pendingCmd = Self.decodedPendingSaveAs(driver) {
-                    expectedSavedName = pendingCmd.newName
-                }
-                env = try await driver.reconcilePendingSaveAs()
-            } else {
-                let targetName = newName ?? "View Copy"
-                expectedSavedName = targetName
-                let saveAsJson = try UiJson.encode(ViewEditorIntent.saveAs(newName: targetName))
-                env = try await driver.dispatchJson(intentJson: saveAsJson)
-            }
-            if expectedSavedName == nil, let pendingCmd = Self.decodedPendingSaveAs(driver) {
-                expectedSavedName = pendingCmd.newName
-            }
-            // Persist immediately after dispatch so an abrupt termination never drops the in-flight command_id!
-            _ = persistPendingSaveAsLedger()
-
-            if let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: env.json),
-               case let .error(err) = snap.phase
-            {
-                factTask.cancel()
-                stateErrorTask.cancel()
-                let stillPending = Self.editorHasPendingSaveAs(driver)
-                _ = try? await driver.close()
-                if stillPending {
-                    markPendingSaveAsSource(sourceViewId)
-                } else {
-                    clearPendingSaveAsSource(sourceViewId)
-                }
-                _ = persistPendingSaveAsLedger()
-                recordError(err)
-                return nil
-            }
-        } catch {
-            factTask.cancel()
-            stateErrorTask.cancel()
-            let stillPending = Self.editorHasPendingSaveAs(driver)
-            _ = try? await driver.close()
-            if stillPending {
-                markPendingSaveAsSource(sourceViewId)
-            }
-            _ = persistPendingSaveAsLedger()
-            recordError(error)
             return nil
         }
 
@@ -3029,6 +3082,12 @@ final class UiHostController {
         // Explicitly close the editor BEFORE exporting the ledger so Rust's `retain_on_close`
         // atomically commits any unresolved Save-As `command_id` into `SaveAsLedgerStore`!
         _ = try? await driver.close()
+
+        if let receipt = snapshotBeforeClose?.savedAsReceipt, receipt.commandId == commandId {
+            return await finalizeSavedAsViewRecord(
+                receipt.record, sourceViewId: sourceViewId, preferredLayout: preferredLayout
+            )
+        }
 
         switch outcome {
         case let .saved(record):
@@ -3067,37 +3126,10 @@ final class UiHostController {
                 return nil
             }
             if !pendingBeforeClose {
-                // Pending command already settled in Rust (e.g. `SavedAs` committed right as timeout fired!).
-                // Reload catalog and recognize the newly committed ViewRecord so the user never creates a duplicate!
                 clearPendingSaveAsSource(sourceViewId)
                 _ = persistPendingSaveAsLedger()
-                await reloadViewsCatalog()
-                let persistedNow = viewsCatalog.persisted
-                let newlyAdded = persistedNow.filter { !knownViewIdsBefore.contains($0.itemId) }
-                let matchedByName: ViewRecord? = newlyAdded.first { record in
-                    guard let expectedSavedName else { return true }
-                    return record.spec.name == expectedSavedName
-                }
-                let matchedFallback: ViewRecord?
-                if let matchedByName {
-                    matchedFallback = matchedByName
-                } else if let lastAdded = newlyAdded.last {
-                    matchedFallback = lastAdded
-                } else if snapshotBeforeClose?.phase == .saved, let expectedSavedName {
-                    matchedFallback = persistedNow.last { $0.spec.name == expectedSavedName }
-                } else {
-                    matchedFallback = nil
-                }
-                if let matched = matchedFallback {
-                    return await finalizeSavedAsViewRecord(
-                        matched,
-                        sourceViewId: sourceViewId,
-                        preferredLayout: preferredLayout
-                    )
-                }
-                if snapshotBeforeClose?.phase == .saved {
-                    return nil
-                }
+                recordError(UiError(code: .outcomeUnknown, message: "Save As ended without a matching command receipt."))
+                return nil
             }
             // Preserve the exact pending `command_id` in the ledger for reconnect/retry reconciliation (F03)!
             markPendingSaveAsSource(sourceViewId)
@@ -3151,7 +3183,11 @@ final class UiHostController {
         do {
             let json = try UiJson.encode(intent)
             let envelope = try await driver.dispatchJson(intentJson: json)
+            guard inspectorDrivers[paneId] === driver else { return inspectorSnapshots[paneId] }
             applyInspectorEnvelope(paneId: paneId, envelope: envelope)
+            if case let .prepareWriteAction(actionKey, _) = intent {
+                try await handleInspectorDecision(paneId: paneId, actionKey: actionKey, json: envelope.decisionJson)
+            }
             return inspectorSnapshots[paneId]
         } catch {
             recordError(error)
@@ -3252,16 +3288,53 @@ final class UiHostController {
     }
 
     @discardableResult
-    func completeMediaStageWork(paneId: String, taskId: UInt64, reply: MediaStageReply) async -> MediaStageSnapshot? {
+    func completeMediaStageWork(paneId: String, task: HostTask, reply: MediaStageReply) async -> MediaStageSnapshot? {
         guard let driver = mediaStageDrivers[paneId] else { return mediaStageSnapshots[paneId] }
+        if case .backendClosed = reply {
+            mediaDrainStates[paneId, default: MediaDrainState()].backendCloseSubmitted = true
+        }
         do {
-            let json = try UiJson.encode(reply)
-            let envelope = try await driver.completeWorkJson(taskId: taskId, replyJson: json)
-            applyMediaStageEnvelope(paneId: paneId, envelope: envelope)
+            let json = try submittedMediaReplies[task] ?? UiJson.encode(reply)
+            submittedMediaReplies[task] = json
+            let result = try await driver.submit(task, json: json)
+            if mediaStageDrivers[paneId] === driver {
+                applyMediaStageEnvelope(paneId: paneId, envelope: result.state.snapshot)
+            }
+            if result.disposition != .retired {
+                _ = try driver.acknowledgeWork(task: task.native)
+            }
+            submittedMediaReplies.removeValue(forKey: task)
             return mediaStageSnapshots[paneId]
         } catch {
+            if (try? driver.workDisposition(task: task.native)) == .retired {
+                submittedMediaReplies.removeValue(forKey: task)
+                return mediaStageSnapshots[paneId]
+            }
             recordError(error)
             return mediaStageSnapshots[paneId]
+        }
+    }
+
+    func shouldExecuteMediaWork(paneId: String, task: HostTask) async -> Bool {
+        guard let driver = mediaStageDrivers[paneId] else { return false }
+        do {
+            if let json = submittedMediaReplies[task] {
+                let result = try await driver.submit(task, json: json)
+                if mediaStageDrivers[paneId] === driver {
+                    applyMediaStageEnvelope(paneId: paneId, envelope: result.state.snapshot)
+                }
+                if result.disposition != .retired { _ = try driver.acknowledgeWork(task: task.native) }
+                submittedMediaReplies.removeValue(forKey: task)
+                return false
+            }
+            return try driver.workDisposition(task: task.native) == .outstanding
+        } catch {
+            if (try? driver.workDisposition(task: task.native)) == .retired {
+                submittedMediaReplies.removeValue(forKey: task)
+                return false
+            }
+            recordError(error)
+            return false
         }
     }
 
@@ -3444,62 +3517,129 @@ final class UiHostController {
     }
 
     private func handleThumbnailFact(_ fact: UiFactEvent) {
-        if fact.kind == "work.cancel_task" {
-            struct CancelPayload: Decodable { let task_id: UInt64 }
-            if let payload = try? UiJson.decode(CancelPayload.self, from: fact.json) {
-                activeThumbnailTasks.removeValue(forKey: payload.task_id)?.cancel()
-            }
-            return
+        guard fact.kind == "delivery_gap" || fact.kind.hasPrefix("work.") else { return }
+        // A delayed work event can outlive its task. The live projection is authoritative.
+        do {
+            applyThumbnailEnvelope(try thumbnailsDriver.snapshot())
+        } catch {
+            if !isClosed { recordError(error) }
         }
-        if fact.kind.hasPrefix("work."),
-           let pending = try? UiJson.decode(PendingThumbnailWork.self, from: fact.json)
-        {
-            enqueueThumbnailWork(pending)
+        if fact.kind == "delivery_gap", closeTask == nil {
+            if isAuthorizationRevoked {
+                Task { @MainActor [weak self] in await self?.reconcileThumbnails() }
+            } else {
+                startThumbnailStreams()
+            }
+        }
+    }
+
+    private func reconcileThumbnails() async {
+        do {
+            let state = try await thumbnailsDriver.reconcileWork()
+            guard !Task.isCancelled else { return }
+            applyThumbnailEnvelope(state.snapshot)
+            var undelivered = Set(deliveredThumbnailReplies.keys)
+            for task in state.unacknowledged {
+                let identity = HostTask(sessionId: task.sessionId, generation: task.generation, taskId: task.taskId)
+                undelivered.remove(identity)
+                guard activeThumbnailTasks[identity] == nil else { continue }
+                do {
+                    // A local task may have acknowledged this receipt during the read.
+                    guard try thumbnailsDriver.workDisposition(task: task) == .accepted else { continue }
+                    guard deliveredThumbnailReplies[identity] != nil else {
+                        throw UiError(code: .outcomeUnknown, message: "Thumbnail ownership requires reconciliation")
+                    }
+                    if let staged = stagedThumbnails.removeValue(forKey: identity) {
+                        adoptThumbnail(staged)
+                    }
+                    _ = try thumbnailsDriver.acknowledgeWork(task: task)
+                    deliveredThumbnailReplies.removeValue(forKey: identity)
+                } catch {
+                    // Preserve this receipt without blocking unrelated release acknowledgements.
+                    if !isClosed { recordError(error) }
+                }
+            }
+            for identity in undelivered where activeThumbnailTasks[identity] == nil {
+                guard !Task.isCancelled else { return }
+                await submitThumbnailResult(identity)
+            }
+        } catch {
+            if !isClosed { recordError(error) }
         }
     }
 
     private func enqueueThumbnailWork(_ pending: PendingThumbnailWork) {
-        guard !isClosed else { return }
-        guard handledThumbnailTaskIds.insert(pending.taskId).inserted else { return }
+        let identity = pending.identity
+        guard activeThumbnailTasks[identity] == nil else { return }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.activeThumbnailTasks.removeValue(forKey: pending.taskId) }
+            defer { activeThumbnailTasks.removeValue(forKey: identity) }
+            if deliveredThumbnailReplies[identity] != nil {
+                await submitThumbnailResult(identity)
+                return
+            }
+            let stillPending = isAuthorizationRevoked
+                ? revokedThumbnailPendingWork.contains(identity)
+                : (thumbnailSnapshot?.pendingWork.contains(where: { $0.identity == identity }) == true)
+            guard stillPending else { return }
             switch pending.work {
             case let .decodeThumbnail(_, generation, _, request):
-                await self.executeDecodeThumbnail(taskId: pending.taskId, generation: generation, request: request)
+                guard !isAuthorizationRevoked else { return }
+                await executeDecodeThumbnail(identity, generation: generation, request: request)
             case let .releaseLease(leaseId, key):
-                self.leaseKeyByLeaseId.removeValue(forKey: leaseId)
-                if !self.leaseKeyByLeaseId.values.contains(key) {
-                    self.decodedThumbnails.removeValue(forKey: key)
-                    for observer in self.thumbnailImageObservers.values {
-                        observer(key, nil)
-                    }
+                // A release may overtake the response to Decoded. Retire the exact lease
+                // in both maps before confirming. A replacement at the same key survives.
+                stagedThumbnails = stagedThumbnails.filter { $0.value.leaseId != leaseId }
+                adoptedThumbnails.removeValue(forKey: leaseId)
+                if visibleLeaseByKey[key] == leaseId {
+                    removeVisibleThumbnail(key)
                 }
-                await self.completeThumbnailWork(taskId: pending.taskId, reply: .leaseReleased(leaseId: leaseId))
+                await completeThumbnailWork(identity, reply: .leaseReleased(leaseId: leaseId))
             case let .evictCacheEntry(key):
-                self.decodedThumbnails.removeValue(forKey: key)
-                for observer in self.thumbnailImageObservers.values {
-                    observer(key, nil)
+                if thumbnailSnapshot?.readyLeases.contains(where: { $0.key == key }) != true {
+                    removeVisibleThumbnail(key)
                 }
-                await self.completeThumbnailWork(taskId: pending.taskId, reply: .cacheEvicted(key: key))
+                await completeThumbnailWork(identity, reply: .cacheEvicted(key: key))
             }
         }
-        activeThumbnailTasks[pending.taskId] = task
+        activeThumbnailTasks[identity] = task
     }
 
-    private func executeDecodeThumbnail(taskId: UInt64, generation: UInt64, request: ThumbnailRequest) async {
-        guard !isClosed, !isAuthorizationRevoked else {
-            await completeThumbnailWork(
-                taskId: taskId,
-                reply: .decodeFailed(
-                    key: request.key,
-                    generation: generation,
-                    error: UiError(code: .unauthenticated, message: "Authorization revoked")
-                )
-            )
-            return
+    private func removeVisibleThumbnail(_ key: ThumbnailKey) {
+        visibleLeaseByKey.removeValue(forKey: key)
+        guard decodedThumbnails.removeValue(forKey: key) != nil else { return }
+        for observer in thumbnailImageObservers.values { observer(key, nil) }
+    }
+
+    private func adoptThumbnail(_ staged: StagedThumbnail) {
+        guard !isClosed, !isAuthorizationRevoked else { return }
+        adoptedThumbnails[staged.leaseId] = staged
+        if let live = thumbnailSnapshot { reconcileThumbnailImages(live) }
+    }
+
+    private func reconcileThumbnailImages(_ live: ThumbnailWindowSnapshot) {
+        let wanted = Set(live.visibleKeys + live.prefetchKeys)
+        var ready: [ThumbnailKey: StagedThumbnail] = [:]
+        for lease in live.readyLeases where wanted.contains(lease.key) {
+            guard let image = adoptedThumbnails[lease.leaseId],
+                  image.key == lease.key, image.generation == lease.generation else { continue }
+            ready[lease.key] = image
         }
+        for (key, leaseId) in Array(visibleLeaseByKey) where ready[key]?.leaseId != leaseId {
+            removeVisibleThumbnail(key)
+        }
+        for (key, image) in ready where visibleLeaseByKey[key] != image.leaseId {
+            visibleLeaseByKey[key] = image.leaseId
+            decodedThumbnails[key] = image.image
+            for observer in thumbnailImageObservers.values { observer(key, image.image) }
+        }
+    }
+
+    private func executeDecodeThumbnail(_ identity: HostTask, generation: UInt64, request: ThumbnailRequest) async {
         do {
+            guard !isClosed, !isAuthorizationRevoked else {
+                throw UiError(code: .unauthenticated, message: "Authorization revoked")
+            }
             let cgImage: CGImage
             let decodedBytes: UInt64
             if let customDecoder = thumbnailDecoder {
@@ -3509,31 +3649,51 @@ final class UiHostController {
             } else {
                 throw UiError(code: .unavailable, message: "No library attached for thumbnail decode")
             }
-            guard !Task.isCancelled, !isClosed, !isAuthorizationRevoked else { return }
-            let uiImage = UIImage(cgImage: cgImage, scale: 1, orientation: .up)
-            let leaseId = "lease-\(taskId)-\(generation)"
-            decodedThumbnails[request.key] = uiImage
-            leaseKeyByLeaseId[leaseId] = request.key
-            await completeThumbnailWork(
-                taskId: taskId,
-                reply: .decoded(
-                    key: request.key,
-                    generation: generation,
-                    leaseId: leaseId,
-                    decodedBytes: decodedBytes,
-                    cacheBytes: decodedBytes
-                )
-            )
-            for observer in thumbnailImageObservers.values {
-                observer(request.key, uiImage)
+            guard !Task.isCancelled, !isClosed, !isAuthorizationRevoked else {
+                throw UiError(code: .cancelled, message: "Thumbnail request withdrawn")
             }
-        } catch {
-            guard !Task.isCancelled else { return }
-            let uiErr = (error as? UiError) ?? UiError(code: .internal, message: error.localizedDescription)
-            await completeThumbnailWork(
-                taskId: taskId,
-                reply: .decodeFailed(key: request.key, generation: generation, error: uiErr)
+            let leaseId = UUID().uuidString
+            stagedThumbnails[identity] = StagedThumbnail(
+                leaseId: leaseId, key: request.key, generation: generation,
+                image: UIImage(cgImage: cgImage, scale: 1, orientation: .up)
             )
+            await completeThumbnailWork(
+                identity,
+                reply: .decoded(key: request.key, generation: generation, leaseId: leaseId,
+                                decodedBytes: decodedBytes, cacheBytes: decodedBytes)
+            )
+        } catch {
+            let failure = (error as? UiError) ?? UiError(code: .internal, message: error.localizedDescription)
+            await completeThumbnailWork(identity, reply: .decodeFailed(key: request.key, generation: generation, error: failure))
+        }
+    }
+
+    private func completeThumbnailWork(_ identity: HostTask, reply: ThumbnailReply) async {
+        deliveredThumbnailReplies[identity] = reply
+        await submitThumbnailResult(identity)
+    }
+
+    private func submitThumbnailResult(_ identity: HostTask) async {
+        guard let reply = deliveredThumbnailReplies[identity] else { return }
+        do {
+            let result = try await thumbnailsDriver.submit(identity, json: UiJson.encode(reply))
+            applyThumbnailEnvelope(result.state.snapshot)
+            let staged = stagedThumbnails.removeValue(forKey: identity)
+            if result.disposition != .retired {
+                // A newer revision may have already removed the accepted lease.
+                if let latest = try? thumbnailsDriver.snapshot() { applyThumbnailEnvelope(latest) }
+                if let staged { adoptThumbnail(staged) }
+                _ = try thumbnailsDriver.acknowledgeWork(task: identity.native)
+            }
+            deliveredThumbnailReplies.removeValue(forKey: identity)
+        } catch {
+            // Keep the exact result until the owner resolves the handoff. Never decode twice.
+            if let status = try? thumbnailsDriver.workDisposition(task: identity.native), status == .retired {
+                stagedThumbnails.removeValue(forKey: identity)
+                deliveredThumbnailReplies.removeValue(forKey: identity)
+            } else {
+                recordError(error)
+            }
         }
     }
 
@@ -3576,14 +3736,6 @@ final class UiHostController {
         } catch {
             try? await libMedia.close()
             throw error
-        }
-    }
-
-    private func completeThumbnailWork(taskId: UInt64, reply: ThumbnailReply) async {
-        guard !isClosed else { return }
-        guard let json = try? UiJson.encode(reply) else { return }
-        if let envelope = try? await thumbnailsDriver.completeWorkJson(taskId: taskId, replyJson: json) {
-            applyThumbnailEnvelope(envelope)
         }
     }
 
@@ -4107,20 +4259,31 @@ final class UiHostController {
             applyManagementEnvelope(initial, generation: generation)
         }
 
-        let states = driver.states()
+        let frames = driver.rowUpdates()
         let stateTask = Task { @MainActor [weak self] in
+            var cursor = UiRowCursor<ManagementSnapshot>()
             do {
-                for try await envelope in states {
-                    guard let self, !Task.isCancelled, self.managementAttachmentGeneration == generation else { break }
-                    self.applyManagementEnvelope(envelope, generation: generation)
+                for try await frame in frames {
+                    guard let self, !Task.isCancelled, !self.isClosed, !self.isAuthorizationRevoked,
+                          self.managementAttachmentGeneration == generation else { break }
+                    do {
+                        if let update = try cursor.receive(frame, reload: { try driver.snapshot() }) {
+                            self.applyManagementEnvelope(update.envelope, generation: generation, decoded: update.model)
+                        }
+                    } catch {
+                        self.recordError(error)
+                    }
                 }
-            } catch {}
+            } catch {
+                if !Task.isCancelled { self?.recordError(error) }
+            }
         }
         let facts = driver.facts()
         let factTask = Task { @MainActor [weak self] in
             do {
-                for try await _ in facts {
-                    guard let self, !Task.isCancelled, self.managementAttachmentGeneration == generation else { break }
+                for try await fact in facts where fact.kind == "delivery_gap" {
+                    guard let self, !Task.isCancelled, !self.isClosed, !self.isAuthorizationRevoked,
+                          self.managementAttachmentGeneration == generation else { break }
                     if let current = try? driver.snapshot() {
                         self.applyManagementEnvelope(current, generation: generation)
                     }
@@ -4184,16 +4347,15 @@ final class UiHostController {
         throw UiHostError.managementUnavailable
     }
 
-    private func applyManagementEnvelope(_ envelope: UiSnapshotEnvelope, generation: UInt64) {
-        guard generation == managementAttachmentGeneration, !isAuthorizationRevoked else {
-            return
-        }
-        guard managementWatermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
-            return
-        }
-        guard let decoded = try? UiJson.decode(ManagementSnapshot.self, from: envelope.json) else {
-            return
-        }
+    private func applyManagementEnvelope(
+        _ envelope: UiSnapshotEnvelope, generation: UInt64, decoded supplied: ManagementSnapshot? = nil
+    ) {
+        var watermark = managementWatermark
+        guard generation == managementAttachmentGeneration, !isAuthorizationRevoked,
+              watermark.shouldAcceptRows(envelope),
+              let decoded = supplied ?? (try? UiJson.decode(ManagementSnapshot.self, from: envelope.json))
+        else { return }
+        managementWatermark = watermark
         managementSnapshot = decoded
         for observer in managementObservers.values {
             observer(decoded)
@@ -4424,17 +4586,90 @@ final class UiHostController {
     // MARK: - Cross-Session Fact Handling (Ordered Audio, Rating Propagation, Media Open, Auth)
 
     private func handleWorkspaceFact(_ fact: UiFactEvent) async {
-        // Ordered workspace work facts arrive as `work.<tag>` with JSON payload matching WorkspaceWorkDirective.
-        if fact.kind.hasPrefix("work.") {
-            guard let directive = try? UiJson.decode(WorkspaceWorkDirective.self, from: fact.json) else {
-                return
+        guard fact.kind.hasPrefix("work.") || fact.kind == "delivery_gap" else { return }
+        do {
+            let state = try await workspaceDriver.reconcileWork()
+            applyWorkspaceEnvelope(state.snapshot)
+            for task in state.unacknowledged {
+                let identity = HostTask(sessionId: task.sessionId, generation: task.generation, taskId: task.taskId)
+                guard submittedWorkspaceReplies[identity] != nil else { continue }
+                _ = try workspaceDriver.acknowledgeWork(task: task)
+                submittedWorkspaceReplies.removeValue(forKey: identity)
             }
-            await executeWorkspaceWorkDirective(directive)
-            return
+            startWorkspaceWork()
+        } catch {
+            if !isClosed { recordError(error) }
         }
     }
 
-    private func executeWorkspaceWorkDirective(_ directive: WorkspaceWorkDirective) async {
+    private func startWorkspaceWork() {
+        guard workspaceWorkTask == nil, !pendingWorkspaceWork.isEmpty else { return }
+        workspaceWorkTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { workspaceWorkTask = nil }
+            while let pending = pendingWorkspaceWork.first {
+                let identity = pending.identity
+                do {
+                    if submittedWorkspaceReplies[identity] == nil {
+                        // Coalesced state may already have withdrawn this pane.
+                        guard try workspaceDriver.workDisposition(task: identity.native) == .outstanding else {
+                            pendingWorkspaceWork.removeFirst()
+                            continue
+                        }
+                        var failure: UiError?
+                        do { try await executeWorkspaceWorkDirective(pending.work) }
+                        catch {
+                            recordError(error)
+                            failure = (error as? UiError) ?? UiError(code: .internal, message: error.localizedDescription)
+                        }
+                        let reply = try WorkspaceCompletion(pending.work, error: failure)
+                        submittedWorkspaceReplies[identity] = try UiJson.encode(reply)
+                    }
+                    guard let json = submittedWorkspaceReplies[identity] else { return }
+                    let result = try await workspaceDriver.submit(identity, json: json)
+                    applyWorkspaceEnvelope(result.state.snapshot)
+                    if result.disposition != .retired {
+                        _ = try workspaceDriver.acknowledgeWork(task: identity.native)
+                    }
+                    submittedWorkspaceReplies.removeValue(forKey: identity)
+                    pendingWorkspaceWork.removeAll { $0.identity == identity }
+                } catch {
+                    if (try? workspaceDriver.workDisposition(task: identity.native)) == .retired {
+                        submittedWorkspaceReplies.removeValue(forKey: identity)
+                        pendingWorkspaceWork.removeAll { $0.identity == identity }
+                        continue
+                    }
+                    recordError(error)
+                    return
+                }
+            }
+        }
+    }
+
+    /// Compare identities across *all* tabs. Moving an existing pane keeps it alive.
+    private func retireRemovedPanes(from old: WorkspaceSnapshot?, to next: WorkspaceSnapshot) {
+        guard let old, !isClosed else { return }
+        let before = old.tabs.values.flatMap { $0.root.collectPanes() }
+        let after = next.closed ? [] : next.tabs.values.flatMap { $0.root.collectPanes() }
+        let panes = Set(before.map(\.paneId)).subtracting(after.map(\.paneId))
+        let views = Set(before.compactMap { $0.viewState?.sessionId }).subtracting(after.compactMap { $0.viewState?.sessionId })
+        let media = Set(before.filter { $0.mediaState != nil }.map(\.paneId))
+            .subtracting(after.filter { $0.mediaState != nil }.map(\.paneId))
+        guard !panes.isEmpty || !views.isEmpty || !media.isEmpty else { return }
+        let previous = workspaceCleanup
+        workspaceCleanup = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            let live = workspaceSnapshot?.closed == false ? workspaceSnapshot?.tabs.values.flatMap { $0.root.collectPanes() } ?? [] : []
+            await drainSubtreeResources(
+                paneIds: Array(panes.subtracting(live.map(\.paneId))),
+                viewSessionIds: Array(views.subtracting(live.compactMap { $0.viewState?.sessionId })),
+                mediaPaneIds: Array(media.subtracting(live.filter { $0.mediaState != nil }.map(\.paneId)))
+            )
+        }
+    }
+
+    private func executeWorkspaceWorkDirective(_ directive: WorkspaceWorkDirective) async throws {
         switch directive {
         case let .muteAudioPane(paneId):
             // 3A-P1-3: Strictly await native libmpv mute completion BEFORE any subsequent apply_audio_state directive!
@@ -4461,12 +4696,12 @@ final class UiHostController {
 
         case let .resumeMediaPane(paneId, positionMs):
             // Never auto-resume while app scene is backgrounded or auth revoked.
-            guard !isBackgrounded, !isAuthorizationRevoked else { return }
+            guard !isBackgrounded, !isAuthorizationRevoked else { throw UiError(code: .failedPrecondition, message: "Audio resume is not permitted") }
             audioEventLog.append(.resumeMediaPane(paneId: paneId, positionMs: positionMs))
             mediaParticipants[paneId]?.value?.resumeMediaFromWorkspace(positionMs: positionMs)
 
         case let .openMediaInPane(tabId, paneId, media):
-            guard !isAuthorizationRevoked else { return }
+            guard !isAuthorizationRevoked, !isClosed else { throw UiError(code: .unauthenticated, message: "Media access revoked") }
             if let pending = consumePendingMediaOpenSource(for: media),
                viewDrivers[pending.sessionId] != nil
             {
@@ -4474,7 +4709,7 @@ final class UiHostController {
                 if let stageVC = mediaParticipants[paneId]?.value as? MediaStageViewController {
                     stageVC.tabId = tabId
                 }
-                _ = await openMediaSequenceFromView(
+                let opened = await openMediaSequenceFromView(
                     paneId: paneId,
                     tabId: tabId,
                     sourceSessionId: pending.sessionId,
@@ -4482,6 +4717,7 @@ final class UiHostController {
                     anchorMemberIndex: pending.memberIndex,
                     anchorFileId: pending.target.fileId
                 )
+                guard opened != nil else { throw UiError(code: .unavailable, message: "Unable to open media sequence") }
             } else {
                 bindMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudioOnTransition: true)
                 mediaParticipants[paneId]?.value?.openMediaBindingFromWorkspace(media, tabId: tabId)
@@ -4499,8 +4735,8 @@ final class UiHostController {
                 searchQuery: context.searchQuery,
                 listColumnPrefs: loadListColumnPreferences(forViewId: context.viewId)
             )
-            let contextJson = try? UiJson.encode(payload)
-            guard let opened = try? await ensureViewSession(
+            let contextJson = try UiJson.encode(payload)
+            guard let opened = try await ensureViewSession(
                 sessionId: toSessionId,
                 viewId: context.viewId,
                 contextJson: contextJson
@@ -4639,10 +4875,18 @@ final class UiHostController {
         }
     }
 
-    private func handleInspectorFact(paneId: String, fact: UiFactEvent) async {
-        guard let event = try? UiJson.decode(InspectorFactEvent.self, from: fact.json) else { return }
+    /// Only the response to this dispatch can authorize its mutation.
+    /// A delayed broadcast or a newer selection cannot supply any fields.
+    private func handleInspectorDecision(paneId: String, actionKey: String, json: String?) async throws {
+        guard !isClosed, !isAuthorizationRevoked else { return }
+        guard let json,
+              let decision = try? UiJson.decode(InspectorWriteDecision.self, from: json),
+              decision.admission == "applied", decision.facts.count == 1,
+              let event = decision.facts.first else {
+            throw UiError(code: .failedPrecondition, message: "Missing inspector write decision")
+        }
         switch event {
-        case let .writePrepared(frozen):
+        case let .writePrepared(frozen) where frozen.actionKey == actionKey:
             if case let .object(params) = frozen.params, let work = params["keyboard_work_id"] {
                 guard work == .string(frozen.targetId),
                       params["keyboard_binding_id"] == (frozen.bindingId.map(JSONValue.string) ?? .null),
@@ -4664,8 +4908,8 @@ final class UiHostController {
                         ratingInput = .stars(UInt8(stars))
                     } else if case let .int(exact) = dict["rating100"] {
                         ratingInput = .exact(exact)
-                    } else if case let .uint(exact) = dict["rating100"] {
-                        ratingInput = .exact(Int64(exact))
+                    } else if case let .uint(raw) = dict["rating100"], let exact = Int64(exactly: raw) {
+                        ratingInput = .exact(exact)
                     } else {
                         ratingInput = nil
                     }
@@ -4677,17 +4921,10 @@ final class UiHostController {
             }
             guard let ratingInput else { return }
 
-            var previousRating100 = inspectorSnapshots[paneId]?.detail?.rating100
             var activeFilterMayExclude = false
-            if case let .object(dict) = frozen.params {
-                if case let .int(prev) = dict["previous_rating100"] {
-                    previousRating100 = prev
-                } else if case let .uint(prev) = dict["previous_rating100"] {
-                    previousRating100 = Int64(prev)
-                }
-                if case let .bool(mayExclude) = dict["active_filter_may_exclude"] {
-                    activeFilterMayExclude = mayExclude
-                }
+            if case let .object(dict) = frozen.params,
+               case let .bool(mayExclude) = dict["active_filter_may_exclude"] {
+                activeFilterMayExclude = mayExclude
             }
 
             _ = await dispatchAction(.rateWork(
@@ -4695,19 +4932,19 @@ final class UiHostController {
                 workId: frozen.targetId,
                 bindingId: frozen.bindingId,
                 expectedVersion: frozen.expectedVersion,
-                previousRating100: previousRating100,
+                previousRating100: frozen.previousRating100,
                 input: ratingInput,
                 activeFilterMayExclude: activeFilterMayExclude
             ))
 
-        case let .writeRejected(actionKey, reason):
+        case let .writeRejected(rejectedKey, reason) where rejectedKey == actionKey:
             lastErrorMessage = reason
             for observer in inspectorWriteRejectedObservers[paneId, default: [:]].values {
                 observer(actionKey, reason)
             }
 
-        case .closed, .unknown:
-            break
+        default:
+            throw UiError(code: .failedPrecondition, message: "Inspector decision did not match the requested action")
         }
     }
 
@@ -4803,7 +5040,6 @@ final class UiHostController {
         }
         let oldViewDrivers = viewDrivers
         viewDrivers.removeAll()
-        viewDecoders.removeAll()
         viewTasks.values.flatMap { $0 }.forEach { $0.cancel() }
         viewTasks.removeAll()
         viewWatermarks.removeAll()
@@ -4832,7 +5068,7 @@ final class UiHostController {
         }
         let oldInspectorDrivers = inspectorDrivers
         inspectorDrivers.removeAll()
-        inspectorTasks.values.flatMap { $0 }.forEach { $0.cancel() }
+        inspectorTasks.values.forEach { $0.cancel() }
         inspectorTasks.removeAll()
         inspectorWatermarks.removeAll()
         for (_, driver) in oldInspectorDrivers {
@@ -4850,37 +5086,38 @@ final class UiHostController {
         await detachManagementSession()
 
         // 6. Withdraw all gallery thumbnails and evict all cached decoded UIImages.
+        let revokedViewportId = thumbnailSnapshot?.viewportId ?? "revoked"
+        let revokedGeneration = max(thumbnailSnapshot?.generation ?? 0, thumbnailWatermark.generation) + 1
+        thumbnailSnapshot = nil
+        revokedThumbnailPendingWork.removeAll()
         galleryViewportsByPane.removeAll()
-        activeThumbnailTasks.values.forEach { $0.cancel() }
-        activeThumbnailTasks.removeAll()
+        for (id, task) in activeThumbnailTasks where deliveredThumbnailReplies[id] == nil { task.cancel() }
+        stagedThumbnails.removeAll()
+        visibleLeaseByKey.removeAll()
         let evictedKeys = Array(decodedThumbnails.keys)
         decodedThumbnails.removeAll()
-        leaseKeyByLeaseId.removeAll()
+        adoptedThumbnails.removeAll()
         for key in evictedKeys {
             for observer in thumbnailImageObservers.values {
                 observer(key, nil)
             }
         }
         _ = await dispatchThumbnails(.setViewport(
-            viewportId: thumbnailSnapshot?.viewportId ?? "revoked",
-            generation: (thumbnailSnapshot?.generation ?? 0) + 1,
+            viewportId: revokedViewportId,
+            generation: revokedGeneration,
             visible: [],
             prefetch: []
         ))
+        await reconcileThumbnails()
+        for task in Array(activeThumbnailTasks.values) {
+            await task.value
+        }
 
         // 7. Join any close already in progress before releasing the driver.
         for (paneId, participant) in participantsToDetach {
             retiringMediaParticipants[paneId] = participant
-            _ = await participant.drainForClose()
-            if let driver = mediaStageDrivers[paneId] {
-                _ = try? await driver.close()
-            }
-            mediaStageDrivers.removeValue(forKey: paneId)
-            mediaStageTasks.removeValue(forKey: paneId)?.forEach { $0.cancel() }
-            mediaStageSnapshots.removeValue(forKey: paneId)
-            mediaStageWatermarks.removeValue(forKey: paneId)
-            retiringMediaParticipants.removeValue(forKey: paneId)
         }
+        _ = await closeMediaStages(Set(participantsToDetach.keys).union(mediaStageDrivers.keys))
 
         for observer in authRevokedObservers.values {
             observer(reason)
@@ -4888,6 +5125,25 @@ final class UiHostController {
     }
 
     private func handleMediaStageFact(paneId: String, fact: UiFactEvent) {
+        if fact.kind == "delivery_gap" {
+            guard let driver = mediaStageDrivers[paneId] else { return }
+            Task { @MainActor [weak self] in
+                do {
+                    let state = try await driver.reconcileWork()
+                    if let self, mediaStageDrivers[paneId] === driver {
+                        applyMediaStageEnvelope(paneId: paneId, envelope: state.snapshot)
+                    }
+                    for task in state.unacknowledged {
+                        let id = HostTask(sessionId: task.sessionId, generation: task.generation, taskId: task.taskId)
+                        if self?.submittedMediaReplies[id] != nil {
+                            _ = try driver.acknowledgeWork(task: task)
+                            self?.submittedMediaReplies.removeValue(forKey: id)
+                        }
+                    }
+                } catch { self?.recordError(error) }
+            }
+            return
+        }
         if fact.kind == "work.cancel_task" {
             struct CancelPayload: Decodable { let task_id: UInt64 }
             if let payload = try? UiJson.decode(CancelPayload.self, from: fact.json) {
@@ -4926,10 +5182,28 @@ final class UiHostController {
     /// Called on `sceneWillEnterForeground` / `sceneDidBecomeActive`:
     /// restores workspace paused (never auto-playing!) and reconciles connection state.
     func restoreFromBackgroundPaused() async {
+        guard !Task.isCancelled, !isClosed, closeTask == nil, !isAuthorizationRevoked else { return }
         isBackgrounded = false
         for participant in mediaParticipants.values {
             participant.value?.pauseMediaFromWorkspace()
         }
+        // Rust owns both the wall-clock sample and the preview identity.
+        // Foregrounding never establishes a new management connection.
+        if let driver = managementDriver {
+            let generation = managementAttachmentGeneration
+            do {
+                let envelope = try await driver.refreshSubscriptionClock()
+                if !Task.isCancelled, !isBackgrounded, closeTask == nil, managementDriver === driver {
+                    applyManagementEnvelope(envelope, generation: generation)
+                }
+            } catch {
+                if !Task.isCancelled, !isBackgrounded, closeTask == nil,
+                   managementAttachmentGeneration == generation, managementDriver === driver {
+                    recordError(error)
+                }
+            }
+        }
+        guard !Task.isCancelled, !isBackgrounded, closeTask == nil, !isAuthorizationRevoked else { return }
         _ = await dispatchAction(.reconcilePending)
         if permissionsInitialized && !isReadOnlyEnforced {
             await reconcileAllPendingSaveAs()
@@ -4938,30 +5212,89 @@ final class UiHostController {
 
     // MARK: - Cooperative Resource Drain & Close
 
+    private func startMediaClose(_ paneId: String) -> MediaStageClose {
+        if let existing = mediaStageCloses[paneId] { return existing }
+        let participant = retiringMediaParticipants[paneId] ?? mediaParticipants[paneId]?.value
+        let flushBeforeClose: (@MainActor () async -> Void)?
+        if !isAuthorizationRevoked,
+           let snapshot = mediaStageSnapshots[paneId],
+           snapshot.playbackState == .ended || (snapshot.positionIsExplicit && snapshot.positionMs == 0),
+           let tabId = currentTabId(forPaneId: paneId) ?? workspaceSnapshot?.activeTabId
+        {
+            flushBeforeClose = { [weak self] in
+                _ = await self?.syncMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudio: false)
+            }
+        } else {
+            flushBeforeClose = nil
+        }
+        let owner = MediaStageClose(
+            driver: mediaStageDrivers[paneId],
+            participant: participant,
+            flushBeforeClose: flushBeforeClose
+        )
+        mediaStageCloses[paneId] = owner
+        return owner
+    }
+
+    private static func isTerminalMediaClosePhase(_ phase: MediaStageClosePhase?) -> Bool {
+        switch phase {
+        case .closed, .awaitingRustClose: return true
+        default: return false
+        }
+    }
+
+    private func mediaStreamEnded(_ paneId: String, driver: any UiMediaStageDriver, error: Error?) {
+        guard !Task.isCancelled, mediaStageDrivers[paneId] === driver else { return }
+        // Normal shutdown (including revocation close, workspace-initiated drain, or a
+        // coalesced watch EOF after backend_closed) must await driver.close()'s authoritative
+        // report rather than racing an interruption error onto MediaStageClose.
+        if error == nil {
+            let drain = mediaDrainStates[paneId]
+            let livePhase: MediaStageClosePhase? = (try? driver.snapshot()).flatMap {
+                try? UiJson.decode(MediaStageSnapshot.self, from: $0.json).closePhase
+            }
+            if (Self.isTerminalMediaClosePhase(drain?.closePhase) && drain?.hasPendingDrainWork != true)
+                || drain?.backendCloseSubmitted == true
+                || Self.isTerminalMediaClosePhase(livePhase)
+            {
+                return
+            }
+        }
+        let message = error?.localizedDescription ?? "Media state stream ended before close was acknowledged"
+        startMediaClose(paneId).interrupted(message)
+    }
+
+    private func closeMediaStages(_ paneIds: Set<String>) async -> [String] {
+        // Start every timer before awaiting any one pane. Keep drivers and
+        // observers registered while their host handoffs are still admissible.
+        let owners = paneIds.sorted().filter {
+            mediaStageDrivers[$0] != nil || retiringMediaParticipants[$0] != nil || mediaParticipants[$0]?.value != nil
+        }.map { ($0, startMediaClose($0)) }
+        var errors: [String] = []
+        for (paneId, owner) in owners {
+            let stageErrors = await owner.outcome.value
+            errors.append(contentsOf: stageErrors.map { "media[\(paneId)]: \($0)" })
+            guard mediaStageCloses[paneId] === owner else { continue }
+            mediaStageCloses.removeValue(forKey: paneId)
+            mediaStageDrivers.removeValue(forKey: paneId)
+            mediaStageTasks.removeValue(forKey: paneId)?.forEach { $0.cancel() }
+            mediaStageSnapshots.removeValue(forKey: paneId)
+            mediaDrainStates.removeValue(forKey: paneId)
+            mediaStageWatermarks.removeValue(forKey: paneId)
+            sequenceOpenedPaneIds.remove(paneId)
+            mediaParticipants.removeValue(forKey: paneId)
+            retiringMediaParticipants.removeValue(forKey: paneId)
+        }
+        return errors
+    }
+
     private func drainSubtreeResources(
         paneIds: [String],
         viewSessionIds: [String],
         mediaPaneIds: [String]
     ) async {
-        for mediaPaneId in mediaPaneIds {
-            // 3A-P0-2: Hold strong reference until BOTH native drain AND Rust close settle.
-            let participant = retiringMediaParticipants[mediaPaneId] ?? mediaParticipants[mediaPaneId]?.value
-            if let participant {
-                retiringMediaParticipants[mediaPaneId] = participant
-                _ = await participant.drainForClose()
-            }
-            // 3A-P0-4: Retain mediaStageDrivers[mediaPaneId] throughout drainForClose AND driver.close()!
-            if let driver = mediaStageDrivers[mediaPaneId] {
-                _ = try? await driver.close()
-            }
-            mediaStageDrivers.removeValue(forKey: mediaPaneId)
-            mediaStageTasks.removeValue(forKey: mediaPaneId)?.forEach { $0.cancel() }
-            mediaStageSnapshots.removeValue(forKey: mediaPaneId)
-            mediaStageWatermarks.removeValue(forKey: mediaPaneId)
-            sequenceOpenedPaneIds.remove(mediaPaneId)
-            mediaParticipants.removeValue(forKey: mediaPaneId)
-            retiringMediaParticipants.removeValue(forKey: mediaPaneId)
-        }
+        let errors = await closeMediaStages(Set(mediaPaneIds))
+        for error in errors { recordError(UiError(code: .internal, message: error)) }
 
         for sessionId in viewSessionIds {
             pendingSearchExits.remove(sessionId)
@@ -4972,7 +5305,6 @@ final class UiHostController {
             viewTasks.removeValue(forKey: sessionId)?.forEach { $0.cancel() }
             viewSnapshots.removeValue(forKey: sessionId)
             viewWatermarks.removeValue(forKey: sessionId)
-            viewDecoders.removeValue(forKey: sessionId)
         }
 
         for paneId in paneIds {
@@ -4980,7 +5312,7 @@ final class UiHostController {
             if let driver = inspectorDrivers.removeValue(forKey: paneId) {
                 _ = try? await driver.close()
             }
-            inspectorTasks.removeValue(forKey: paneId)?.forEach { $0.cancel() }
+            inspectorTasks.removeValue(forKey: paneId)?.cancel()
             inspectorSnapshots.removeValue(forKey: paneId)
             inspectorWatermarks.removeValue(forKey: paneId)
         }
@@ -5029,47 +5361,24 @@ final class UiHostController {
             return UiCloseReport(clean: false, errors: errors + [error.localizedDescription])
         }
 
-        // 0. Cancel active thumbnail decode tasks cleanly.
-        activeThumbnailTasks.values.forEach { $0.cancel() }
-        activeThumbnailTasks.removeAll()
+        // Stop new decodes but keep release and result-handshake tasks alive through close.
+        await workspaceCleanup?.value
+        await workspaceWorkTask?.value
+        for (id, task) in activeThumbnailTasks where deliveredThumbnailReplies[id] == nil { task.cancel() }
+        await reconcileThumbnails()
 
-        // 1. Strongly capture ALL active + retiring media stages BEFORE draining (3A-P0-2),
-        //    keeping `mediaStageDrivers` registered and `isClosed == false` while they complete
-        //    `StopAudio -> ReleaseSurfaces -> AwaitBackendClose` (3A-P0-4).
-        var allParticipants: [String: any MediaStageDrainParticipant] = retiringMediaParticipants
-        for (paneId, weakRef) in mediaParticipants {
-            if let participant = weakRef.value {
-                allParticipants[paneId] = participant
-                retiringMediaParticipants[paneId] = participant
-            }
-        }
-        for (paneId, participant) in allParticipants {
-            let stageErrors = await participant.drainForClose()
-            errors.append(contentsOf: stageErrors.map { "media[\(paneId)]: \($0)" })
-        }
-
-        // 2. Close every per-pane media stage driver BEFORE releasing strong participant refs or setting isClosed.
-        let stageDriversSnapshot = mediaStageDrivers
-        for (paneId, driver) in stageDriversSnapshot {
-            do {
-                let report = try await driver.close()
-                if !report.clean {
-                    errors.append(contentsOf: report.errors.map { "mediaDriver[\(paneId)]: \($0)" })
-                }
-            } catch {
-                errors.append("mediaDriver[\(paneId)]: \(error.localizedDescription)")
-            }
-        }
-        mediaStageDrivers.removeAll()
-        mediaStageTasks.values.flatMap { $0 }.forEach { $0.cancel() }
-        mediaStageTasks.removeAll()
-        mediaParticipants.removeAll()
-        retiringMediaParticipants.removeAll()
+        let stageIds = Set(mediaStageDrivers.keys).union(retiringMediaParticipants.keys)
+            .union(mediaParticipants.compactMap { $0.value.value == nil ? nil : $0.key })
+        errors.append(contentsOf: await closeMediaStages(stageIds))
         isClosed = true
 
         // 3. Close workspace, view, inspector, thumbnail, action center, connection drivers.
         do {
-            // TroveUiWorkspace.close dispatches CloseWorkspace and joins persistence itself.
+            let closeJson = try UiJson.encode(WorkspaceIntent.closeWorkspace)
+            if let closing = try? await workspaceDriver.dispatchJson(intentJson: closeJson) {
+                applyWorkspaceEnvelope(closing)
+            }
+            await workspaceWorkTask?.value
             let wsReport = try await workspaceDriver.close()
             if !wsReport.clean { errors.append(contentsOf: wsReport.errors) }
         } catch {
@@ -5090,7 +5399,6 @@ final class UiHostController {
             }
         }
         viewDrivers.removeAll()
-        viewDecoders.removeAll()
         viewTasks.values.flatMap { $0 }.forEach { $0.cancel() }
         viewTasks.removeAll()
 
@@ -5103,12 +5411,20 @@ final class UiHostController {
             }
         }
         inspectorDrivers.removeAll()
-        inspectorTasks.values.flatMap { $0 }.forEach { $0.cancel() }
+        inspectorTasks.values.forEach { $0.cancel() }
         inspectorTasks.removeAll()
 
         do {
+            for task in Array(activeThumbnailTasks.values) { await task.value }
             let report = try await thumbnailsDriver.close()
+            for task in Array(activeThumbnailTasks.values) { await task.value }
             if !report.clean { errors.append(contentsOf: report.errors) }
+            if !stagedThumbnails.isEmpty || !adoptedThumbnails.isEmpty || !deliveredThumbnailReplies.isEmpty {
+                errors.append("Thumbnail ownership is unresolved at close")
+            }
+            stagedThumbnails.removeAll()
+            adoptedThumbnails.removeAll()
+            for key in Array(visibleLeaseByKey.keys) { removeVisibleThumbnail(key) }
         } catch {
             errors.append("thumbnails: \(error.localizedDescription)")
         }
@@ -5138,6 +5454,16 @@ final class UiHostController {
             }
         }
 
+        for task in Array(submittedWorkspaceReplies.keys) {
+            if (try? workspaceDriver.workDisposition(task: task.native)) == .retired {
+                submittedWorkspaceReplies.removeValue(forKey: task)
+            }
+        }
+        if !submittedMediaReplies.isEmpty || !submittedWorkspaceReplies.isEmpty {
+            errors.append("Native work receipts remain unacknowledged")
+        }
+        thumbnailStreams.forEach { $0.cancel() }
+        thumbnailStreams.removeAll()
         coreTasks.forEach { $0.cancel() }
         coreTasks.removeAll()
 

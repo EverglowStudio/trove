@@ -359,29 +359,29 @@ final class LibraryImageContracts: XCTestCase {
         let old = try XCTUnwrap(image.detail)
         let controller = try XCTUnwrap(window?.rootViewController as? LibraryImageContractSurfaceViewController)
         let reader = try XCTUnwrap(controller.imageReader)
-        // Exercise UIKit layout synchronously at each status change, even if
-        // Combine would otherwise coalesce the changes within one run loop.
-        func layoutReader() {
+        func flushReadout(file: StaticString = #filePath, line: UInt = #line) {
+            let before = image.selection.snapshot()
             reader.refresh()
             reader.layoutIfNeeded()
+            reader.stageView.layoutIfNeeded()
+            let after = image.selection.snapshot()
+            XCTAssertTrue(after.viewEpoch == before.viewEpoch, "Output labels changed the input epoch", file: file, line: line)
+            XCTAssertEqual(after.viewport, before.viewport, "Output labels resized the stage", file: file, line: line)
         }
         let before = image.selection.snapshot()
-        layoutReader()
-        XCTAssertTrue(image.selection.snapshot().viewEpoch == before.viewEpoch, "Detail changed the viewport")
+        flushReadout()
         image.zoom(2)
         let zoomed = image.selection.snapshot()
         XCTAssertGreaterThan(zoomed.viewEpoch, before.viewEpoch)
         XCTAssertTrue(old.image.pipeline.imageView.isHidden)
-        layoutReader()
-        XCTAssertTrue(image.selection.snapshot().viewEpoch == zoomed.viewEpoch, "Retiring detail changed the viewport")
+        flushReadout()
         image.requestDetail()
         try await eventually(.currentDetailVisible, expectedEpoch: zoomed.viewEpoch) {
             image.detail?.info.detailEpoch == zoomed.viewEpoch
                 && image.detail?.prepared == true && image.detail?.image.pipeline.imageView.isHidden == false
                 && !image.selection.snapshot().sourceValidationPending
         }
-        layoutReader()
-        XCTAssertTrue(image.selection.snapshot().viewEpoch == zoomed.viewEpoch, "Zoomed detail changed the viewport")
+        flushReadout()
         do {
             _ = try old.output.ensureCurrent(viewEpoch: zoomed.viewEpoch)
             XCTFail("The old Detail must not become current after decode")
@@ -441,15 +441,14 @@ final class LibraryImageContracts: XCTestCase {
         let fixture = try LibraryImageFixture.read("TROVE_M13_ROI_PAIR_MANIFEST")
         let (entry, firstOriginal) = try await openOriginal(fixture, paired: true)
         let library = try XCTUnwrap(library)
-        let file = try XCTUnwrap(entry.file)
+        XCTAssertNotNil(entry.file)
         // Both real outputs are decoded without a mounted stage. The second
         // one closes without ever receiving a viewport or becoming visible.
         for attach in [true, false] {
             let original: TroveLibraryMedia
             if attach { original = firstOriginal }
             else {
-                original = try await library.openItem(itemId: entry.itemId,
-                    expectedHash: file.hash, expectedSize: file.size)
+                original = try await library.openEntry(entry: entry)
                 self.original = original
             }
             let image = LibraryImagePresentation(selection: try library.selectImage(original: original))
@@ -505,8 +504,8 @@ final class LibraryImageContracts: XCTestCase {
         self.library = library
         try await library.showDirectory(parentItemId: fixture.mediaFolderId)
         let entry = try XCTUnwrap(library.snapshot().entries.first { $0.itemId == fixture.imageItemId })
-        let file = try XCTUnwrap(entry.file)
-        let original = try await library.openItem(itemId: entry.itemId, expectedHash: file.hash, expectedSize: file.size)
+        XCTAssertNotNil(entry.file)
+        let original = try await library.openEntry(entry: entry)
         self.original = original
         return (entry, original)
     }
@@ -586,8 +585,11 @@ final class LibraryImageContracts: XCTestCase {
                     + "originalMetadata=\(state?.metadata != nil) originalError=\(state?.error != nil) "
                     + "originalDerivative=\(state?.derivative != nil) originalPixels=\(original?.pipeline.imageView.image != nil) "
                     + "originalMounted=\(original?.pipeline.imageView.window != nil) roiViewport=\(view?.viewport != nil) "
-                    + "roiValidating=\(view?.sourceValidationPending == true) roiEpochChanged=\(epochChanged) "
-                    + "roiLoading=\(view?.phase == .loadingDetail) roiError=\(view?.error != nil || roi?.operationError != nil) "
+                    + "roiValidating=\(view?.sourceValidationPending == true) roiPending=\(view?.pendingEpoch != nil) "
+                    + "roiEpochChanged=\(epochChanged) roiLoading=\(view?.phase == .loadingDetail) "
+                    + "roiBusy=\(roi?.operationError == String(describing: LibraryError.Busy)) "
+                    + "roiNotReady=\(roi?.operationError == String(describing: LibraryError.NotReady)) "
+                    + "roiError=\(view?.error != nil || roi?.operationError != nil) "
                     + "detailPrepared=\(detail?.prepared == true) detailRetiring=\(detail?.retiring == true) "
                     + "detailMounted=\(detail?.image.pipeline.imageView.window != nil) "
                     + "detailVisible=\(detail?.image.pipeline.imageView.isHidden == false)", file: file, line: line)
