@@ -571,6 +571,13 @@ export const trove_ffi = {
                 remote_management: false,
                 search_ready: true,
               },
+              capability_ceiling: {
+                local_library: true,
+                local_management: false,
+                remote_media: false,
+                remote_management: false,
+                search_ready: true,
+              },
               sync_commits: {},
               reconciling_commands: [],
               closed: false,
@@ -578,48 +585,6 @@ export const trove_ffi = {
           },
           openThumbnails() {
             return makeSession("thumbnails", { cache_bytes: 0, closed: false });
-          },
-          openActivity() {
-            return makeSession("activity", {
-              node_id: nodeId,
-              workspace_id: "ws-smoke",
-              jobs: [],
-              has_more: false,
-              badge: { active_count: 0, has_error: false },
-              active_observation_counts: {},
-              loading: false,
-              closed: false,
-            });
-          },
-          openSubscriptions() {
-            return makeSession("subscriptions", {
-              node_id: nodeId,
-              workspace_id: "ws-smoke",
-              groups: [],
-              loading_groups: false,
-              closed: false,
-            });
-          },
-          openRoutes() {
-            return makeSession("routes", {
-              node_id: nodeId,
-              catalog: {
-                generation: 1,
-                direct_enabled: true,
-                active_leases: 0,
-                queued_leases: 0,
-                closed: false,
-                candidate_pending: false,
-                subscriptions: [],
-                nodes: [],
-                pools: [],
-              },
-              provider_overrides: {},
-              frozen_run_routes: {},
-              refreshing_subscriptions: [],
-              loading: false,
-              closed: false,
-            });
           },
           async openView(paneId) {
             return makeSession("view:" + paneId, { ...initialView, session_id: paneId });

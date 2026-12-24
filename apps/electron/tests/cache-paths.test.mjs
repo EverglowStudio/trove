@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   CACHE_ROLES,
   PendingSaveAsLedger,
+  createAtomicFileUiStoragePort,
   createPendingSaveAsLedger,
   ensureIsolatedCacheDir,
   isStrictlyInside,
@@ -284,5 +285,42 @@ describe("PendingSaveAsLedger atomic persistence, canonical Rust wire format, an
     await ledgerA.recordPending({ token: "tok-A" });
     expect((await ledgerA.read()).entries).toHaveLength(1);
     expect((await ledgerB.read()).entries).toHaveLength(0);
+  });
+});
+
+describe("createAtomicFileUiStoragePort durable atomic CAS storage for Rust UiStoragePort", () => {
+  test("supports atomic load, save, compareAndSwap, delete, and restart persistence with zero tmp leftovers", async () => {
+    const libraryKey = "openExisting:ws-journal:node-1:/data/lib";
+    const port1 = createAtomicFileUiStoragePort({ rootDir: tempRoot, libraryKey });
+
+    expect(port1.load("ordinary_commands", "ws-journal")).toBeNull();
+    expect(port1.compareAndSwap("save_as", "lib-1", null, '{"v":1}')).toBe(true);
+    expect(port1.load("save_as", "lib-1")).toBe('{"v":1}');
+
+    // CAS mismatch MUST fail atomically without overwriting!
+    expect(port1.compareAndSwap("save_as", "lib-1", '{"v":999}', '{"v":2}')).toBe(false);
+    expect(port1.load("save_as", "lib-1")).toBe('{"v":1}');
+
+    // Matching expected succeeds and survives a fresh port instance (restart durability)!
+    expect(port1.compareAndSwap("save_as", "lib-1", '{"v":1}', '{"v":2}')).toBe(true);
+    port1.save("column_prefs", "recent_imports", '{"widths":{"title":300}}');
+
+    const port2 = createAtomicFileUiStoragePort({ rootDir: tempRoot, libraryKey });
+    expect(port2.load("save_as", "lib-1")).toBe('{"v":2}');
+    expect(port2.load("column_prefs", "recent_imports")).toBe('{"widths":{"title":300}}');
+
+    // Delete via save(ns, key, null) and CAS(..., null)
+    expect(port2.compareAndSwap("save_as", "lib-1", '{"v":2}', null)).toBe(true);
+    expect(port2.load("save_as", "lib-1")).toBeNull();
+    port2.save("column_prefs", "recent_imports", null);
+    expect(port2.load("column_prefs", "recent_imports")).toBeNull();
+
+    // Verify path containment & zero leftover .tmp files
+    const paths = resolveLibraryPersistencePaths({ rootDir: tempRoot, libraryKey });
+    expect(isStrictlyInside(path.join(tempRoot, "library-state"), paths.journalDir)).toBe(true);
+    const files = await fs.readdir(paths.journalDir);
+    expect(files.some((f) => f.endsWith(".tmp"))).toBe(false);
+    expect(() => port2.load("", "k")).toThrow();
+    expect(() => port2.load("ns\0bad", "k")).toThrow();
   });
 });

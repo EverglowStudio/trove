@@ -342,6 +342,9 @@ function registerIpcHandlers() {
   handleTrusted(IPC_CHANNELS.DISPATCH_VIEW_ROW_ACTION, (_event, request) =>
     rustHost.dispatchViewRowAction(request),
   );
+  handleTrusted(IPC_CHANNELS.OPEN_MEDIA_FROM_VIEW, (_event, request) =>
+    rustHost.openMediaFromView(request),
+  );
   handleTrusted(IPC_CHANNELS.OPEN_MEDIA_SEQUENCE_FROM_VIEW, (_event, request) =>
     rustHost.openMediaSequenceFromView(request),
   );
@@ -350,8 +353,18 @@ function registerIpcHandlers() {
   );
   handleTrusted(IPC_CHANNELS.CLOSE_VIEW_EDITOR, () => rustHost.closeViewEditor());
   handleTrusted(IPC_CHANNELS.RECONCILE_PENDING_SAVE_AS, () => rustHost.reconcilePendingSaveAs());
-  handleTrusted(IPC_CHANNELS.RESOLVE_WORK_RATING_CONTEXT, (_event, request) =>
-    rustHost.resolveWorkRatingContext(request),
+  handleTrusted(IPC_CHANNELS.LOOKUP_WORK_RATING_CONTEXT, (_event, request) =>
+    rustHost.lookupWorkRatingContext(request),
+  );
+  handleTrusted(IPC_CHANNELS.RECONCILE_PANES, () => rustHost.reconcilePanes());
+  handleTrusted(IPC_CHANNELS.REPORT_PANE_THUMBNAIL_RANGE, (_event, request) =>
+    rustHost.reportPaneThumbnailRange(request),
+  );
+  handleTrusted(IPC_CHANNELS.LOAD_LIST_COLUMN_PREFERENCES, (_event, request) =>
+    rustHost.loadListColumnPreferences(request),
+  );
+  handleTrusted(IPC_CHANNELS.SAVE_LIST_COLUMN_PREFERENCES, (_event, request) =>
+    rustHost.saveListColumnPreferences(request),
   );
   handleTrusted(IPC_CHANNELS.REQUEST_THUMBNAIL, (_event, request) =>
     rustHost.requestThumbnail(request),

@@ -15,6 +15,7 @@ import type { WorkerOutboundMessage, WorkerRequest } from "./protocol.ts";
 import {
   createBrowserCommandJournalStorage,
   createBrowserOpaqueLedgerStorage,
+  createStrictIndexedDbUiStoragePort,
   WebCommandJournal,
 } from "./command-journal.ts";
 import { TroveWorkerRuntime } from "./runtime.ts";
@@ -42,14 +43,15 @@ const backend = createWasmWorkerBackend({
 });
 
 const commandJournal = new WebCommandJournal(createBrowserCommandJournalStorage());
+const storagePort = createStrictIndexedDbUiStoragePort();
 const workspaceStateStorage = createBrowserOpaqueLedgerStorage({
   namespace: "workspace",
   dirName: "trove-workspace-state",
 });
 
-// Production Web uses Stage 2's strict single-transaction IndexedDB CAS
-// `browserLedgerStorage` inside `SaveAsJournal` (never bypassing it with
-// `opaqueLedgerStorage` or falling back to volatile memory).
+// Production Web strictly uses `{ durability: "strict" }` single-transaction
+// IndexedDB CAS (`storagePort` + `browserLedgerStorage`) with ZERO volatile
+// memory fallback.
 const runtime = new TroveWorkerRuntime(
   backend,
   (message) => {
@@ -57,6 +59,7 @@ const runtime = new TroveWorkerRuntime(
   },
   {
     commandJournal,
+    storagePort,
     workspaceStateStorage,
     snapshotCoalesceMs: 16,
   },

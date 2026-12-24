@@ -28,6 +28,8 @@ import type {
   ItemVersion,
   LayoutChrome,
   LayoutRect,
+  ListColumnPreferences,
+  MediaOpenTarget,
   MediaStageIntent,
   MediaStageSnapshot,
   Pane,
@@ -36,6 +38,8 @@ import type {
   RowActionTarget,
   SubscriptionOpsIntent,
   SubscriptionOpsSnapshot,
+  ThumbnailDerivationKind,
+  ThumbnailPixelTier,
   TroveHostCapabilities,
   TroveHostCapabilityReasons,
   TroveHostClient,
@@ -81,7 +85,7 @@ export interface ElectronHostStatus {
   readonly workspaceId: string | null;
   readonly nodeId: string | null;
   readonly readOnlyCeiling: boolean;
-  readonly nativeManagementAttached: boolean;
+  readonly portableManagementAttached: boolean;
   readonly saveAsLedgerRestoreFailed: boolean;
   readonly lastError: DesktopHostError | null;
 }
@@ -129,228 +133,93 @@ interface CursorState {
 
 function createInitialWorkspaceSnapshot(): WorkspaceSnapshot {
   return {
-    workspace_id: "",
-    active_tab_id: "",
-    active_fixed_entry: null,
-    focused_pane_id: null,
-    active_audio_pane_id: null,
-    icon_only_tabs: [],
-    normal_tabs: [],
-    unpinned_tabs: [],
-    fixed_bottom: [],
-    tabs: {},
-    closed: false,
+    workspace_id: "", active_tab_id: "", active_fixed_entry: null, focused_pane_id: null,
+    active_audio_pane_id: null, icon_only_tabs: [], normal_tabs: [], unpinned_tabs: [],
+    fixed_bottom: [], tabs: {}, closed: false,
   };
 }
 
+const EMPTY_CAPABILITIES = {
+  local_library: false, local_management: false, remote_media: false, remote_management: false, search_ready: false,
+} as const;
+
 function createInitialConnectionSnapshot(): ConnectionSnapshot {
   return {
-    node_id: "",
-    workspace_id: "",
-    route_generation: 0,
-    phase: "offline",
-    capabilities: {
-      local_library: false,
-      local_management: false,
-      remote_media: false,
-      remote_management: false,
-      search_ready: false,
-    },
-    remote_confirmed_watermark: null,
-    sync_commits: {},
-    reconciling_commands: [],
-    last_error: null,
-    closed: false,
+    node_id: "", workspace_id: "", route_generation: 0, phase: "offline",
+    capabilities: { ...EMPTY_CAPABILITIES }, capability_ceiling: { ...EMPTY_CAPABILITIES },
+    remote_confirmed_watermark: null, sync_commits: {}, reconciling_commands: [], last_error: null, closed: false,
   };
 }
 
 function createInitialActionCenterSnapshot(): ActionCenterSnapshot {
   return {
-    commands: {},
-    active_by_entity: {},
-    unresolved_count: 0,
-    latest_undo: null,
-    last_persist_error: null,
-    read_only_ceiling: false,
-    closed: false,
+    commands: {}, active_by_entity: {}, unresolved_count: 0, latest_undo: null,
+    last_persist_error: null, read_only_ceiling: false, closed: false,
   };
 }
 
 function createInitialActivitySnapshot(): ActivitySnapshot {
   return {
-    node_id: "",
-    workspace_id: "",
-    jobs: [],
-    next_cursor: null,
-    has_more: false,
-    badge: {
-      active_count: 0,
-      has_error: false,
-    },
-    active_observation_counts: {},
-    focused_run_command_id: null,
-    view_this_batch: null,
-    loading: false,
-    last_error: null,
-    availability: {
-      available: false,
-      reason_code: "disconnected",
-      message: "Connect to a Trove library to view job activity.",
-    },
+    node_id: "", workspace_id: "", jobs: [], next_cursor: null, has_more: false,
+    badge: { active_count: 0, has_error: false }, active_observation_counts: {},
+    focused_run_command_id: null, view_this_batch: null, loading: false, last_error: null,
+    availability: { available: false, reason_code: "disconnected", message: "Connect to a Trove library to view job activity." },
     closed: false,
   };
 }
 
 function createInitialSubscriptionsSnapshot(): SubscriptionOpsSnapshot {
   return {
-    node_id: "",
-    workspace_id: "",
-    groups: [],
-    paid_sync_preview: null,
-    last_paid_sync_receipt: null,
-    in_flight_paid_sync_applies: [],
-    loading_groups: false,
-    last_error: null,
-    closed: false,
+    node_id: "", workspace_id: "", groups: [], paid_sync_preview: null,
+    last_paid_sync_receipt: null, in_flight_paid_sync_applies: [], loading_groups: false, last_error: null, closed: false,
   };
 }
 
 function createInitialRoutesSnapshot(): RouteOpsSnapshot {
   return {
     node_id: "",
-    catalog: {
-      generation: 0,
-      direct_enabled: true,
-      active_leases: 0,
-      queued_leases: 0,
-      closed: false,
-      candidate_pending: false,
-      failure: null,
-      subscriptions: [],
-      nodes: [],
-      pools: [],
-    },
-    provider_overrides: {},
-    frozen_run_routes: {},
-    refreshing_subscriptions: [],
-    loading: false,
-    last_error: null,
-    closed: false,
+    catalog: { generation: 0, direct_enabled: true, active_leases: 0, queued_leases: 0, closed: false, candidate_pending: false, failure: null, subscriptions: [], nodes: [], pools: [] },
+    provider_overrides: {}, frozen_run_routes: {}, refreshing_subscriptions: [], loading: false, last_error: null, closed: false,
   };
 }
 
 function createInitialViewSnapshot(sessionId: string): ViewSessionSnapshot {
   return {
-    session_id: sessionId,
-    view_id: "",
-    title: "Loading…",
-    source_kind: "works",
-    generation: 0,
-    revision: 0,
-    phase: { phase: "idle" },
-    capabilities: {
-      can_search: false,
-      can_rate: false,
-      can_edit_view: false,
-      can_rerandomize: false,
-      supported_layouts: ["list", "gallery", "column"],
-    },
-    layout: "list",
-    sections: [],
-    rows: [],
-    selection: null,
-    anchor: null,
-    viewport_anchor: null,
-    has_previous: false,
-    has_next: false,
-    resident_page_count: 0,
-    total_rows: 0,
-    pending_actions: [],
-    refresh_notice: null,
-    search: {
-      is_active: false,
-      input_expanded: false,
-      query_text: "",
-      readiness: "ready",
-    },
+    session_id: sessionId, view_id: "", title: "Loading…", source_kind: "works",
+    generation: 0, revision: 0, phase: { phase: "idle" },
+    capabilities: { can_search: false, can_rate: false, can_edit_view: false, can_rerandomize: false, supported_layouts: ["list", "gallery", "column"] },
+    layout: "list", sections: [], rows: [], selection: null, anchor: null, viewport_anchor: null,
+    has_previous: false, has_next: false, resident_page_count: 0, total_rows: 0, pending_actions: [], refresh_notice: null,
+    search: { is_active: false, input_expanded: false, query_text: "", readiness: "ready" },
     column_navigator: null,
-    list_columns: {
-      is_compact: false,
-      show_sticky_header: true,
-      available_width: 800,
-      min_wide_width: 520,
-      visible_columns: [],
-      overflow_to_inspector: [],
-    },
+    list_columns: { is_compact: false, show_sticky_header: true, available_width: 800, min_wide_width: 520, visible_columns: [], overflow_to_inspector: [] },
   };
 }
 
 function createInitialMediaStageSnapshot(paneId: string): MediaStageSnapshot {
   return {
-    pane_id: paneId,
-    media_generation: 0,
-    current_target: null,
-    group_index: null,
-    member_index: null,
-    playback_state: { state: "paused" },
-    playback_intent: "paused",
-    position_ms: 0,
-    restore_pending_position_ms: null,
-    position_is_explicit: false,
-    duration_ms: null,
-    volume: 1,
-    user_muted: false,
-    last_rendered_frame_generation: null,
-    boundary_notice: null,
-    has_prev_page: false,
-    has_next_page: false,
-    loading_boundary: false,
-    close_phase: { phase: "idle" },
+    pane_id: paneId, media_generation: 0, current_target: null, group_index: null, member_index: null,
+    playback_state: { state: "paused" }, playback_intent: "paused", position_ms: 0, restore_pending_position_ms: null,
+    position_is_explicit: false, duration_ms: null, volume: 1, user_muted: false,
+    last_rendered_frame_generation: null, boundary_notice: null, has_prev_page: false, has_next_page: false,
+    loading_boundary: false, close_phase: { phase: "idle" },
   };
 }
 
 function createInitialInspectorSnapshot(): InspectorSnapshot {
   return {
-    generation: 0,
-    phase: { phase: "empty" },
-    target: null,
-    detail: null,
-    can_preview: false,
-    can_rate: false,
-    rating_disabled_reason: null,
-    resolved_work_id: null,
-    resolved_artifact_id: null,
-    resolved_binding_id: null,
-    highlighted_member_ids: [],
+    generation: 0, phase: { phase: "empty" }, target: null, detail: null, can_preview: false, can_rate: false,
+    rating_disabled_reason: null, resolved_work_id: null, resolved_artifact_id: null, resolved_binding_id: null, highlighted_member_ids: [],
   };
 }
 
 function createDisconnectedCapabilities(): TroveHostCapabilities {
-  const reason = "Connect to a Trove library first.";
+  const r = "Connect to a Trove library first.";
   return {
-    canReadLibrary: false,
-    canWriteLibrary: false,
-    canWriteViews: false,
-    canPublishMounts: false,
-    canLocalManagement: false,
-    canRemoteManagement: false,
-    canManageSubscriptions: false,
-    canManageRoutes: false,
-    canControlJobs: false,
-    canViewActivity: false,
-    canPlayMedia: false,
-    readOnlyCeiling: false,
-    disabledReasons: {
-      libraryWrite: reason,
-      viewWrite: reason,
-      mountPublish: reason,
-      management: reason,
-      subscriptions: reason,
-      routes: reason,
-      activity: reason,
-      jobControl: reason,
-      playback: reason,
-    },
+    canReadLibrary: false, canWriteLibrary: false, canWriteViews: false, canPublishMounts: false,
+    canLocalManagement: false, canRemoteManagement: false, canManageSubscriptions: false,
+    canManageRoutes: false, canControlJobs: false, canViewActivity: false, canPlayMedia: false, readOnlyCeiling: false,
+    disabledReasons: { libraryWrite: r, viewWrite: r, mountPublish: r, management: r, subscriptions: r, routes: r, activity: r, jobControl: r, playback: r },
   };
 }
 
@@ -359,7 +228,7 @@ function deriveCapabilities(params: {
   readonly hostPolicy: DesktopHostPolicySummary | null;
   readonly targetStatus: DesktopTargetStatusWire | null;
   readonly connection: ConnectionSnapshot;
-  readonly nativeManagementAttached: boolean;
+  readonly portableManagementAttached: boolean;
   readonly portableManagementUnbacked: boolean;
 }): TroveHostCapabilities {
   if (!params.connected) {
@@ -372,14 +241,14 @@ function deriveCapabilities(params: {
   const canLocalManagement = Boolean(
     params.targetStatus?.capabilities?.local_management ??
       params.connection.capabilities.local_management ??
-      params.nativeManagementAttached,
+      params.portableManagementAttached,
   );
   const canRemoteManagement = Boolean(
     params.targetStatus?.capabilities?.remote_management ??
       params.connection.capabilities.remote_management,
   );
   const managementBacked =
-    params.nativeManagementAttached ||
+    params.portableManagementAttached ||
     canLocalManagement ||
     canRemoteManagement ||
     !params.portableManagementUnbacked;
@@ -396,21 +265,21 @@ function deriveCapabilities(params: {
   const canManageSubscriptions =
     !readOnlyCeiling &&
     managementBacked &&
-    (params.nativeManagementAttached
+    (params.portableManagementAttached
       ? true
       : params.hostPolicy?.canManageSubscriptions !== false &&
         (canLocalManagement || canRemoteManagement));
   const canManageRoutes =
     !readOnlyCeiling &&
     managementBacked &&
-    (params.nativeManagementAttached
+    (params.portableManagementAttached
       ? true
       : params.hostPolicy?.canManageRoutes !== false &&
         (canLocalManagement || canRemoteManagement));
   const canControlJobs =
     !readOnlyCeiling &&
     managementBacked &&
-    (params.nativeManagementAttached
+    (params.portableManagementAttached
       ? true
       : params.hostPolicy?.canControlJobs !== false &&
         (canLocalManagement || canRemoteManagement));
@@ -499,7 +368,7 @@ function hostStatusEqual(a: ElectronHostStatus, b: ElectronHostStatus): boolean 
     a.workspaceId === b.workspaceId &&
     a.nodeId === b.nodeId &&
     a.readOnlyCeiling === b.readOnlyCeiling &&
-    a.nativeManagementAttached === b.nativeManagementAttached &&
+    a.portableManagementAttached === b.portableManagementAttached &&
     a.saveAsLedgerRestoreFailed === b.saveAsLedgerRestoreFailed &&
     a.lastError?.code === b.lastError?.code &&
     a.lastError?.message === b.lastError?.message &&
@@ -571,65 +440,35 @@ function findRowInViewSnapshot(
   return null;
 }
 
-function extractInspectorWorkId(inspector: InspectorSnapshot): string | null {
-  if (inspector.resolved_work_id) return inspector.resolved_work_id;
-  const disambig = inspector.detail?.disambiguation;
-  if (!disambig) return null;
-  if (disambig.kind === "single_work") return disambig.work_id;
-  if (disambig.kind === "ambiguous_multi_work") return disambig.chosen_work_id ?? null;
-  return null;
-}
-
 function buildFallbackComputedLayout(
   workspace: WorkspaceSnapshot,
   bounds: LayoutRect,
   chrome?: Partial<LayoutChrome>,
 ): ComputedLayout {
-  const mergedChrome: LayoutChrome = { ...DEFAULT_LAYOUT_CHROME, ...chrome };
+  const merged = { ...DEFAULT_LAYOUT_CHROME, ...chrome };
   const activeTab: WorkspaceTab | undefined =
     workspace.tabs[workspace.active_tab_id] ?? Object.values(workspace.tabs)[0];
-  if (!activeTab) {
-    return {
-      content_bounds: bounds,
-      panes: {},
-      dividers: [],
-      degradation: {
-        any_search_collapsed: false,
-        any_list_columns_collapsed: false,
-        any_ancestor_columns_collapsed: false,
-        stacked_subtrees: [],
-      },
-    };
-  }
-  const panes = collectPanesFromTree(activeTab.root);
+  const panes = activeTab ? collectPanesFromTree(activeTab.root) : [];
   const paneMap: Record<string, ComputedLayout["panes"][string]> = {};
-  const count = Math.max(1, panes.length);
-  const widthEach = Math.max(1, bounds.width / count);
+  const widthEach = Math.max(1, bounds.width / Math.max(1, panes.length));
   panes.forEach((pane, idx) => {
-    const isMax = Boolean(activeTab.maximized_pane_id);
-    const hidden = isMax && activeTab.maximized_pane_id !== pane.pane_id;
+    const isMax = Boolean(activeTab?.maximized_pane_id);
     const frame: LayoutRect = isMax
-      ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
+      ? { ...bounds }
       : { x: bounds.x + idx * widthEach, y: bounds.y, width: widthEach, height: bounds.height };
     const contentFrame: LayoutRect =
       pane.kind.kind === "view"
-        ? {
-            x: frame.x,
-            y: frame.y + mergedChrome.toolbar_height,
-            width: frame.width,
-            height: Math.max(0, frame.height - mergedChrome.toolbar_height),
-          }
+        ? { x: frame.x, y: frame.y + merged.toolbar_height, width: frame.width, height: Math.max(0, frame.height - merged.toolbar_height) }
         : frame;
     paneMap[pane.pane_id] = {
       pane_id: pane.pane_id,
       frame,
       content_frame: contentFrame,
       degradation: {
-        collapsed_search_and_secondary_tools: frame.width < mergedChrome.search_collapse_width,
+        collapsed_search_and_secondary_tools: frame.width < merged.search_collapse_width,
         collapsed_secondary_list_columns: frame.width < 520,
-        collapsed_distant_ancestor_columns:
-          frame.width < mergedChrome.column_ancestor_collapse_width,
-        stacked_hidden: hidden,
+        collapsed_distant_ancestor_columns: frame.width < merged.column_ancestor_collapse_width,
+        stacked_hidden: isMax && activeTab?.maximized_pane_id !== pane.pane_id,
       },
     };
   });
@@ -696,7 +535,8 @@ export function createElectronTroveHostClient(
   let workspaceHydrated = false;
   let hostPolicy: DesktopHostPolicySummary | null = null;
   let targetStatus: DesktopTargetStatusWire | null = null;
-  let nativeManagementAttached = false;
+  let portableManagementAttached = false;
+  let coordinatorAttached = false;
   let portableManagementUnbacked = false;
   let thumbnailViewportGen = 0;
 
@@ -748,7 +588,7 @@ export function createElectronTroveHostClient(
     workspaceId: null,
     nodeId: null,
     readOnlyCeiling: false,
-    nativeManagementAttached: false,
+    portableManagementAttached: false,
     saveAsLedgerRestoreFailed: false,
     lastError: null,
   });
@@ -823,7 +663,7 @@ export function createElectronTroveHostClient(
       hostPolicy,
       targetStatus,
       connection: connectionAdapter.getSnapshot(),
-      nativeManagementAttached,
+      portableManagementAttached,
       portableManagementUnbacked,
     });
     const current = capabilitiesAdapter.getSnapshot();
@@ -968,31 +808,17 @@ export function createElectronTroveHostClient(
     return null;
   }
 
-  function ensureViewSessionOpen(
+  function runTrackedViewOpen(
     sessionId: string,
-    viewId: string,
-    contextJson: string | null,
+    opener: () => Promise<DesktopSnapshotCursor | null>,
+    rethrow = false,
   ): Promise<void> {
     desiredViews.add(sessionId);
-    if (openedViewSessions.has(sessionId)) {
-      return Promise.resolve();
-    }
-    const existing = pendingViewOpens.get(sessionId);
-    if (existing) {
-      return existing;
-    }
     const openEpoch = connectionEpoch;
-    const op = bridge
-      .openPaneSession({
-        domain: "view",
-        paneId: sessionId,
-        viewId,
-        contextJson,
-      })
+    const op = opener()
       .then((cursor) => {
         // P1-3: Close orphaned session immediately if pane was removed, library switched, or disposed!
-        const stillWanted =
-          !disposed && openEpoch === connectionEpoch && desiredViews.has(sessionId);
+        const stillWanted = !disposed && openEpoch === connectionEpoch && desiredViews.has(sessionId);
         if (!stillWanted) {
           openedViewSessions.delete(sessionId);
           cursors.delete(makeCursorKey("view", sessionId));
@@ -1006,14 +832,27 @@ export function createElectronTroveHostClient(
         if (!disposed && openEpoch === connectionEpoch) {
           setHostStatusPatch({ lastError: toHostError(error, "OPEN_VIEW_ERROR") });
         }
+        if (rethrow) throw error;
       })
       .finally(() => {
-        if (pendingViewOpens.get(sessionId) === op) {
-          pendingViewOpens.delete(sessionId);
-        }
+        if (pendingViewOpens.get(sessionId) === op) pendingViewOpens.delete(sessionId);
       });
     pendingViewOpens.set(sessionId, op);
     return op;
+  }
+
+  function ensureViewSessionOpen(
+    sessionId: string,
+    viewId: string,
+    contextJson: string | null,
+  ): Promise<void> {
+    desiredViews.add(sessionId);
+    if (openedViewSessions.has(sessionId)) return Promise.resolve();
+    const existing = pendingViewOpens.get(sessionId);
+    if (existing) return existing;
+    return runTrackedViewOpen(sessionId, () =>
+      bridge.openPaneSession({ domain: "view", paneId: sessionId, viewId, contextJson }),
+    );
   }
 
   function ensureMediaStageSessionOpen(
@@ -1068,6 +907,12 @@ export function createElectronTroveHostClient(
   function reconcileWorkspacePaneSessions(ws: WorkspaceSnapshot): void {
     // P1-2: NEVER reconcile against an unloaded/initial workspace before real workspace hydrates!
     if (!connected || disposed || ws.closed || !workspaceHydrated) return;
+
+    // Sink 1: When Rust TroveUiCoordinatorHandle owns pane reconciliation, trigger Rust directly!
+    if (coordinatorAttached && typeof bridge.reconcilePanes === "function") {
+      void bridge.reconcilePanes().catch(() => {});
+      return;
+    }
 
     const nextDesiredViews = new Map<
       string,
@@ -1363,27 +1208,7 @@ export function createElectronTroveHostClient(
     }
   }
 
-  function resetConnectionState(
-    opts: { readonly keepConnected?: boolean; readonly preserveAppCursorKey?: string } = {},
-  ): void {
-    connectionEpoch += 1;
-    layoutRequestSeq += 1;
-    lastAppliedLayoutSeq = 0;
-    lastResolvedLayout = null;
-    workspaceHydrated = false;
-    lastSubmittedThumbSig = "";
-    thumbEvictionRetries.clear();
-    previousLoadedThumbKeys.clear();
-
-    const preservedAppCursor = opts.preserveAppCursorKey
-      ? cursors.get(opts.preserveAppCursorKey)
-      : undefined;
-    cursors.clear();
-    recoveringRowKeys.clear();
-    if (opts.preserveAppCursorKey && preservedAppCursor) {
-      cursors.set(opts.preserveAppCursorKey, preservedAppCursor);
-    }
-
+  function clearPaneTrackingSets(): void {
     openedViewSessions.clear();
     openedMediaStages.clear();
     openedInspectors.clear();
@@ -1396,11 +1221,31 @@ export function createElectronTroveHostClient(
     pendingViewOpens.clear();
     pendingMediaStageOpens.clear();
     pendingInspectorOpens.clear();
+  }
+
+  function resetConnectionState(
+    opts: { readonly keepConnected?: boolean; readonly preserveAppCursorKey?: string } = {},
+  ): void {
+    connectionEpoch += 1;
+    layoutRequestSeq += 1;
+    lastAppliedLayoutSeq = 0;
+    lastResolvedLayout = null;
+    workspaceHydrated = false;
+    lastSubmittedThumbSig = "";
+    thumbEvictionRetries.clear();
+    previousLoadedThumbKeys.clear();
+
+    const preservedAppCursor = opts.preserveAppCursorKey ? cursors.get(opts.preserveAppCursorKey) : undefined;
+    cursors.clear();
+    recoveringRowKeys.clear();
+    if (opts.preserveAppCursorKey && preservedAppCursor) cursors.set(opts.preserveAppCursorKey, preservedAppCursor);
+    clearPaneTrackingSets();
 
     if (!opts.keepConnected) {
       connected = false;
       targetStatus = null;
-      nativeManagementAttached = false;
+      portableManagementAttached = false;
+      coordinatorAttached = false;
       portableManagementUnbacked = false;
     }
 
@@ -1429,7 +1274,7 @@ export function createElectronTroveHostClient(
         mode: null,
         workspaceId: null,
         nodeId: null,
-        nativeManagementAttached: false,
+        portableManagementAttached: false,
         saveAsLedgerRestoreFailed: false,
       });
       recomputeCapabilities();
@@ -1454,7 +1299,8 @@ export function createElectronTroveHostClient(
     connected = Boolean(caps.connected);
     hostPolicy = caps.hostPolicy;
     targetStatus = caps.capabilities;
-    nativeManagementAttached = Boolean(caps.nativeManagementAttached);
+    portableManagementAttached = Boolean(caps.portableManagementAttached);
+    coordinatorAttached = Boolean(caps.coordinatorAttached);
     portableManagementUnbacked = Boolean(caps.portableManagementUnbacked);
 
     for (const sid of caps.openPanes?.views ?? []) {
@@ -1473,7 +1319,7 @@ export function createElectronTroveHostClient(
       workspaceId: caps.connection?.workspaceId ?? null,
       nodeId: caps.connection?.nodeId ?? null,
       readOnlyCeiling: Boolean(caps.hostPolicy?.readOnlyCeiling || caps.connection?.readOnlyCeiling),
-      nativeManagementAttached,
+      portableManagementAttached,
       saveAsLedgerRestoreFailed: Boolean(caps.saveAsLedgerRestoreFailed),
     });
     recomputeCapabilities();
@@ -1659,36 +1505,17 @@ export function createElectronTroveHostClient(
     context?: ViewOpenContext,
   ): Promise<void> {
     if (disposed) return;
-    desiredViews.add(sessionId);
-    const openEpoch = connectionEpoch;
-    const op = (async () => {
-      const cursor = await bridge.openPaneSession({
-        domain: "view",
-        paneId: sessionId,
-        viewId,
-        contextJson: context !== undefined ? JSON.stringify(context) : null,
-      });
-      const stillWanted =
-        !disposed && openEpoch === connectionEpoch && desiredViews.has(sessionId);
-      if (!stillWanted) {
-        openedViewSessions.delete(sessionId);
-        cursors.delete(makeCursorKey("view", sessionId));
-        void bridge.closePaneSession({ domain: "view", paneId: sessionId }).catch(() => {});
-        return;
-      }
-      openedViewSessions.add(sessionId);
-      if (cursor) {
-        applySnapshotCursor(cursor);
-      }
-    })();
-    pendingViewOpens.set(sessionId, op);
-    try {
-      await op;
-    } finally {
-      if (pendingViewOpens.get(sessionId) === op) {
-        pendingViewOpens.delete(sessionId);
-      }
-    }
+    await runTrackedViewOpen(
+      sessionId,
+      () =>
+        bridge.openPaneSession({
+          domain: "view",
+          paneId: sessionId,
+          viewId,
+          contextJson: context !== undefined ? JSON.stringify(context) : null,
+        }),
+      true,
+    );
   }
 
   async function openBatchView(
@@ -1696,34 +1523,11 @@ export function createElectronTroveHostClient(
     batchContext: BatchViewOpenContext,
   ): Promise<void> {
     if (disposed) return;
-    desiredViews.add(sessionId);
-    const openEpoch = connectionEpoch;
-    const op = (async () => {
-      const cursor = await bridge.openBatchView({
-        paneId: sessionId,
-        batchContext,
-      });
-      const stillWanted =
-        !disposed && openEpoch === connectionEpoch && desiredViews.has(sessionId);
-      if (!stillWanted) {
-        openedViewSessions.delete(sessionId);
-        cursors.delete(makeCursorKey("view", sessionId));
-        void bridge.closePaneSession({ domain: "view", paneId: sessionId }).catch(() => {});
-        return;
-      }
-      openedViewSessions.add(sessionId);
-      if (cursor) {
-        applySnapshotCursor(cursor);
-      }
-    })();
-    pendingViewOpens.set(sessionId, op);
-    try {
-      await op;
-    } finally {
-      if (pendingViewOpens.get(sessionId) === op) {
-        pendingViewOpens.delete(sessionId);
-      }
-    }
+    await runTrackedViewOpen(
+      sessionId,
+      () => bridge.openBatchView({ paneId: sessionId, batchContext }),
+      true,
+    );
   }
 
   async function dispatchView(sessionId: string, intent: ViewIntent): Promise<void> {
@@ -1832,45 +1636,13 @@ export function createElectronTroveHostClient(
     await dispatchDomain("actionCenter", intent);
   }
 
-  async function resolveWorkRatingContext(workId: string): Promise<WorkRatingContext | null> {
-    // 1. Authoritative hydrated pane-local & default Inspector stores
-    for (const adapter of inspectorAdapters.values()) {
-      const snap = adapter.getSnapshot();
-      if (
-        snap.phase.phase === "ready" &&
-        snap.detail &&
-        extractInspectorWorkId(snap) === workId &&
-        hasNonEmptyVersion(snap.detail.expected_version)
-      ) {
-        return {
-          work_id: workId,
-          expected_version: normalizeItemVersion(snap.detail.expected_version),
-          previous_rating100: snap.detail.rating100 ?? null,
-          binding_id: snap.resolved_binding_id ?? snap.target?.binding_id ?? null,
-        };
-      }
-    }
-
-    // 2. Authoritative hydrated View stores (List, Gallery, Column navigator)
-    for (const adapter of viewAdapters.values()) {
-      const snap = adapter.getSnapshot();
-      const row = findRowInViewSnapshot(
-        snap,
-        (r) => r.work_id === workId && hasNonEmptyVersion(r.work_version),
-      );
-      if (row && hasNonEmptyVersion(row.work_version)) {
-        return {
-          work_id: workId,
-          expected_version: normalizeItemVersion(row.work_version),
-          previous_rating100: row.current_rating100 ?? null,
-          binding_id: row.binding?.binding_id ?? null,
-        };
-      }
-    }
-
-    // 3. Authoritative Main-Process Rust host lookup (still never fabricates empty versions!)
+  /**
+   * Sink 3: Delegate authoritative Work rating OCC lookup directly to Rust
+   * `TroveUiCoordinatorHandle.resolve_work_rating_context_json` via Main Process IPC.
+   */
+  async function lookupWorkRatingContext(workId: string): Promise<WorkRatingContext | null> {
     if (!connected || disposed) return null;
-    const remote = await bridge.resolveWorkRatingContext({ workId });
+    const remote = await bridge.lookupWorkRatingContext({ workId });
     if (remote && hasNonEmptyVersion(remote.expected_version)) {
       return {
         ...remote,
@@ -1879,6 +1651,51 @@ export function createElectronTroveHostClient(
       };
     }
     return null;
+  }
+
+  async function openMediaFromView(
+    tabId: string,
+    viewPaneId: string,
+    target: MediaOpenTarget,
+  ): Promise<string | null> {
+    if (!connected || disposed || typeof bridge.openMediaFromView !== "function") return null;
+    return bridge.openMediaFromView({ tabId, viewPaneId, target });
+  }
+
+  async function reportPaneThumbnailRange(
+    paneId: string,
+    visibleStart: number,
+    visibleEnd: number,
+    prefetchPad = 8,
+    derivationKind: ThumbnailDerivationKind = "image_preview",
+    pixelTier: ThumbnailPixelTier = "small",
+  ): Promise<void> {
+    if (!connected || disposed || typeof bridge.reportPaneThumbnailRange !== "function") return;
+    await bridge.reportPaneThumbnailRange({
+      paneId,
+      visibleStart,
+      visibleEnd,
+      prefetchPad,
+      derivationKind,
+      pixelTier,
+    });
+  }
+
+  async function loadListColumnPreferences(
+    viewKey: string,
+  ): Promise<ListColumnPreferences | null> {
+    if (!connected || disposed || typeof bridge.loadListColumnPreferences !== "function") {
+      return null;
+    }
+    return bridge.loadListColumnPreferences({ viewKey });
+  }
+
+  async function saveListColumnPreferences(
+    viewKey: string,
+    prefs: ListColumnPreferences,
+  ): Promise<void> {
+    if (!connected || disposed || typeof bridge.saveListColumnPreferences !== "function") return;
+    await bridge.saveListColumnPreferences({ viewKey, prefs });
   }
 
   async function dispatchMediaStage(paneId: string, intent: MediaStageIntent): Promise<void> {
@@ -2016,21 +1833,10 @@ export function createElectronTroveHostClient(
     unsubscribeBatch();
     unsubscribeHostError();
     cursors.clear();
-    openedViewSessions.clear();
-    openedMediaStages.clear();
-    openedInspectors.clear();
-    desiredViews.clear();
-    desiredMediaStages.clear();
-    desiredInspectors.clear();
-    previouslyObservedWorkspaceViews.clear();
-    previouslyObservedWorkspaceMediaStages.clear();
-    previouslyObservedWorkspaceInspectors.clear();
+    clearPaneTrackingSets();
     visibleThumbnailRegistry.clear();
     thumbEvictionRetries.clear();
     previousLoadedThumbKeys.clear();
-    pendingViewOpens.clear();
-    pendingMediaStageOpens.clear();
-    pendingInspectorOpens.clear();
     setHostStatusPatch({ disposed: true, busy: false });
   }
 
@@ -2076,9 +1882,13 @@ export function createElectronTroveHostClient(
     dispatchViewRowAction,
     dispatchInspector,
     dispatchActionCenter,
-    resolveWorkRatingContext,
+    lookupWorkRatingContext,
     dispatchMediaStage,
+    openMediaFromView,
     openMediaSequenceFromView,
+    reportPaneThumbnailRange,
+    loadListColumnPreferences,
+    saveListColumnPreferences,
     openViewEditor,
     dispatchViewEditor,
     reconcilePendingSaveAs,

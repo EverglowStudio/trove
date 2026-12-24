@@ -111,13 +111,14 @@ function createMockUniFfiStream() {
  * Faithful mock N-API `trove_ffi` harness supporting:
  * - Strict handle acquisition & releaseReference leak checking,
  * - Read-only ceiling bootstrap ordering verification,
- * - Native `TroveUiManagement` (`attachManagementUnix` / `attachManagementPairedLibrary`),
+ * - Unified `TroveUiPortableManagement` (`openPortableManagementWithTransport` & R3 host-claim `openPortableManagement`),
+ * - Unified `TroveUiCoordinatorHandle` (`openCoordinator`) & `TroveUiCommandJournal` (`attachStoragePort` / `openCommandJournalWithPort`),
  * - Real `TroveUiMediaStage` host work directives (`retire_native_media`, `stop_audio`,
  *   `release_surfaces`, `await_backend_close`) including multi-phase close barrier,
  * - Real `TroveUiThumbnails` host work (`decode_thumbnail`, `release_lease`, `evict_cache_entry`),
  * - Canonical Rust `ExportedSaveAsLedgerWire` (`{ version, library_identity, workspace_id, entries }`),
  * - Configurable `LibraryCloseReport` dirty scenarios,
- * - Configurable `bindWorkspace` failures and slow async `takePendingWorkJson()` claim gates.
+ * - Configurable `bindWorkspace` failures and slow async R3 `claimReadyJson()` claim gates.
  */
 function createMockFfiHarness(options = {}) {
   const {
@@ -144,10 +145,12 @@ function createMockFfiHarness(options = {}) {
     },
     rejectRestoreLedger = false,
     bindWorkspaceError = null,
-    holdTakePendingWork = null,
-    holdAcknowledgeTaskCancelled = null,
-    onBeginClose = null,
+    holdClaimReady = null,
+    holdAcknowledgeCancelled = null,
+    onRevokeAuthorization = null,
     requireMediaStageCloseWork = true,
+    enableCoordinator = false,
+    workRatingContexts = {},
   } = options;
 
   const liveHandles = new Set();
@@ -331,75 +334,271 @@ function createMockFfiHarness(options = {}) {
     return session;
   }
 
-  function makeNativeManagementSession(label, nodeId, workspaceId) {
-    let rev = 1n;
-    const statesStream = createMockUniFfiStream();
-    const factsStream = createMockUniFfiStream();
+  function makePortableManagementSession(label, nodeId, workspaceId, transportCallback = null) {
+    const kind = transportCallback ? transportCallback.transportKind() : "host_claim";
     const dispatched = { subscriptions: [], routes: [], activity: [] };
+    const queues = { subscriptions: [], routes: [], activity: [] };
+    const streams = {
+      subscriptions: createMockUniFfiStream(),
+      routes: createMockUniFfiStream(),
+      activity: createMockUniFfiStream(),
+    };
+    const completed = { subscriptions: [], routes: [], activity: [] };
+    const cancelled = { subscriptions: [], routes: [], activity: [] };
+    const activityAcked = [];
+    let revoked = false;
     const state = {
       node_id: nodeId,
       workspace_id: workspaceId,
+      route_generation: 1,
       subscriptions: { groups: [], loading_groups: false, can_manage: true },
       routes: { pools: [], nodes: [], can_manage: true },
       activity: { jobs: [], can_control_jobs: true },
       closed: false,
     };
+    const snapshotJson = () => JSON.stringify(state);
 
-    const envelope = () => ({ revision: rev, generation: 0n, json: JSON.stringify(state) });
+    const queueWork = (domain, work) => {
+      const id = nextTaskId++;
+      queues[domain].push({ task_id: id, work });
+      streams[domain].push(
+        JSON.stringify({
+          kind: "update",
+          events: [{ event: "added", meta: { status: "queued", task: { task_id: id } } }],
+        }),
+      );
+      return id;
+    };
 
     const mgmt = acquire(
       {
-        snapshot: () => envelope(),
-        states: () => statesStream,
-        facts: () => factsStream,
-        async dispatchSubscriptionJson(intentJson) {
-          dispatched.subscriptions.push(JSON.parse(intentJson));
-          rev += 1n;
-          state.subscriptions = {
-            ...state.subscriptions,
-            groups: [{ provider_id: "native.provider" }],
-            last_dispatched: JSON.parse(intentJson),
-          };
-          const env = envelope();
-          statesStream.push(env);
-          return env;
+        snapshotJson,
+        transportKind: () => kind,
+        pendingUpdatesJson: (domain) => streams[domain],
+        pendingMetaJson: (domain) => JSON.stringify({ domain, queued: queues[domain].length }),
+        revokeAuthorization() {
+          revoked = true;
+          eventsLog.push(`revokeAuthorization:portableManagement(${label})`);
+          if (typeof onRevokeAuthorization === "function") onRevokeAuthorization(label);
         },
-        async dispatchRouteJson(intentJson) {
-          dispatched.routes.push(JSON.parse(intentJson));
-          rev += 1n;
-          state.routes = {
-            ...state.routes,
-            pools: [{ id: "native-pool-1" }],
-            last_dispatched: JSON.parse(intentJson),
-          };
-          const env = envelope();
-          statesStream.push(env);
-          return env;
+        async dispatchSubscriptionsJson(intentJson) {
+          const intent = JSON.parse(intentJson);
+          dispatched.subscriptions.push(intent);
+          if (transportCallback) {
+            const respRaw = await transportCallback.executeJson(
+              JSON.stringify({ domain: "subscription", work: intent }),
+              null,
+            );
+            const resp = JSON.parse(respRaw);
+            state.subscriptions = {
+              ...state.subscriptions,
+              groups: [{ provider_id: "portable.provider" }],
+              last_reply: resp,
+            };
+          } else {
+            queueWork("subscriptions", { kind: "list_provider_groups" });
+          }
+          return snapshotJson();
+        },
+        async dispatchRoutesJson(intentJson) {
+          const intent = JSON.parse(intentJson);
+          dispatched.routes.push(intent);
+          if (transportCallback) {
+            const respRaw = await transportCallback.executeJson(
+              JSON.stringify({ domain: "route", work: intent }),
+              null,
+            );
+            const resp = JSON.parse(respRaw);
+            state.routes = {
+              ...state.routes,
+              pools: [{ id: "portable-pool-1" }],
+              last_reply: resp,
+            };
+          } else if (intent.kind === "subscribe_route_feed" || intent.type === "SubscribeFeed") {
+            queueWork("routes", { kind: "subscribe_route_feed", secret_feed_url: intent.url });
+          } else if (intent.kind === "import_route_feed" || intent.type === "ImportFeed") {
+            queueWork("routes", { kind: "import_route_feed", secret_import_payload: intent.payload });
+          } else {
+            queueWork("routes", { kind: intent.kind ?? "load_routes" });
+          }
+          return snapshotJson();
         },
         async dispatchActivityJson(intentJson) {
-          dispatched.activity.push(JSON.parse(intentJson));
-          rev += 1n;
-          state.activity = {
-            ...state.activity,
-            jobs: [{ run_command_id: "job-1", phase: "Running" }],
-          };
-          const env = envelope();
-          statesStream.push(env);
-          return env;
+          const intent = JSON.parse(intentJson);
+          dispatched.activity.push(intent);
+          if (transportCallback) {
+            const respRaw = await transportCallback.executeJson(
+              JSON.stringify({ domain: "activity", work: intent }),
+              null,
+            );
+            const resp = JSON.parse(respRaw);
+            state.activity = {
+              ...state.activity,
+              jobs: [{ run_command_id: "job-1", phase: "Running" }],
+              last_reply: resp,
+            };
+          } else if (intent.kind === "watch_job_progress") {
+            queueWork("activity", { kind: "start_watch_job_progress", run_command_id: intent.run_command_id ?? "run-1" });
+          } else {
+            queueWork("activity", { kind: intent.kind ?? "list_jobs" });
+          }
+          return snapshotJson();
+        },
+        async claimReadyJson(domain) {
+          if (typeof holdClaimReady === "function") {
+            await holdClaimReady(domain);
+          }
+          const claimed = queues[domain].splice(0, queues[domain].length);
+          return JSON.stringify(claimed);
+        },
+        async completeWorkJson(domain, taskId, replyJson) {
+          completed[domain].push({ taskId: Number(taskId), reply: JSON.parse(replyJson) });
+          return snapshotJson();
+        },
+        async acknowledgeCancelledBatch(domain, taskIds) {
+          const nums = taskIds.map((id) => Number(id));
+          if (typeof holdAcknowledgeCancelled === "function") {
+            await holdAcknowledgeCancelled(domain, nums);
+          }
+          cancelled[domain].push(...nums);
+          return nums.length;
+        },
+        acknowledgeActivityBatch(taskIds) {
+          const nums = taskIds.map((id) => Number(id));
+          activityAcked.push(...nums);
+          return nums.length;
         },
         async close() {
           state.closed = true;
-          statesStream.close();
-          factsStream.close();
-          eventsLog.push(`close:TroveUiManagement(${label})`);
+          for (const s of Object.values(streams)) s.close();
+          eventsLog.push(`close:TroveUiPortableManagement(${label})`);
           return { clean: true, errors: [] };
         },
         __dispatched: dispatched,
+        __getState: () => ({ completed, cancelled, activityAcked, revoked, kind }),
       },
-      `TroveUiManagement(${label})`,
+      `TroveUiPortableManagement(${label})`,
     );
-    sessions.management = mgmt;
+    sessions.portableManagement = mgmt;
     return mgmt;
+  }
+
+  function makeStorageBackedCommandJournal(port) {
+    return acquire(
+      {
+        loadOrdinaryJson(wsId) {
+          const raw = port.load("ordinary_commands", wsId);
+          return raw ?? "[]";
+        },
+        recordOrdinaryPendingJson(entryJson) {
+          const entry = JSON.parse(entryJson);
+          const list = JSON.parse(port.load("ordinary_commands", entry.workspace_id) ?? "[]");
+          if (list.some((e) => e.command_id === entry.command_id)) {
+            throw new Error(`Conflict: duplicate command_id ${entry.command_id}`);
+          }
+          list.push(entry);
+          port.save("ordinary_commands", entry.workspace_id, JSON.stringify(list));
+        },
+        markAllOrdinaryUnknownJson(wsId) {
+          const list = JSON.parse(port.load("ordinary_commands", wsId) ?? "[]");
+          const updated = list.map((e) => ({ ...e, status: "unknown_awaiting_reconcile" }));
+          port.save("ordinary_commands", wsId, updated.length > 0 ? JSON.stringify(updated) : null);
+          return JSON.stringify(updated);
+        },
+        removeOrdinaryCommands(wsId, commandIds) {
+          const set = new Set(commandIds);
+          const list = JSON.parse(port.load("ordinary_commands", wsId) ?? "[]");
+          const kept = list.filter((e) => !set.has(e.command_id));
+          port.save("ordinary_commands", wsId, kept.length > 0 ? JSON.stringify(kept) : null);
+          return list.length - kept.length;
+        },
+        syncFromActionSnapshotJson(wsId, snapJson) {
+          const snap = JSON.parse(snapJson);
+          const list = JSON.parse(port.load("ordinary_commands", wsId) ?? "[]");
+          const kept = list.filter((e) => {
+            const rec = snap.commands?.[e.command_id];
+            if (!rec) return true;
+            const st = rec.status?.status;
+            return st !== "succeeded" && st !== "failed" && st !== "reconciled";
+          });
+          port.save("ordinary_commands", wsId, kept.length > 0 ? JSON.stringify(kept) : null);
+          return JSON.stringify(kept);
+        },
+        prepareSaveAsCheckpointJson(libId, token, keyJson, cmdJson) {
+          const expected = port.load("save_as_ledger", libId);
+          const current = expected ? JSON.parse(expected) : { version: 1, library_identity: libId, entries: [] };
+          const key = JSON.parse(keyJson);
+          const command = JSON.parse(cmdJson);
+          const filtered = current.entries.filter((e) => e.command?.command_id !== command.command_id);
+          filtered.push({ key, command, token });
+          const next = JSON.stringify({ ...current, entries: filtered });
+          return JSON.stringify({ library_identity: libId, expected, next, command_id: command.command_id });
+        },
+        commitSaveAsCheckpointJson(ticketJson) {
+          const ticket = JSON.parse(ticketJson);
+          const ok = port.compareAndSwap("save_as_ledger", ticket.library_identity, ticket.expected, ticket.next);
+          if (!ok) throw new Error("Conflict: Save-As CAS mismatch");
+        },
+        findSaveAsByCommandIdJson(libId, commandId) {
+          const raw = port.load("save_as_ledger", libId);
+          if (!raw) return null;
+          const env = JSON.parse(raw);
+          const found = env.entries.find((e) => e.command?.command_id === commandId);
+          return found ? JSON.stringify({ key: found.key, command: found.command }) : null;
+        },
+        loadColumnPreferencesJson(scopeKey) {
+          return port.load("column_prefs", scopeKey);
+        },
+        saveColumnPreferencesJson(scopeKey, prefsJson) {
+          port.save("column_prefs", scopeKey, prefsJson);
+        },
+      },
+      "TroveUiCommandJournal",
+    );
+  }
+
+  function makeCoordinatorHandle() {
+    const coordCalls = [];
+    const coord = acquire(
+      {
+        async reconcilePanesJson() {
+          coordCalls.push({ op: "reconcile_panes" });
+          return JSON.stringify({ opened_views: ["pane-1"], opened_media: [], opened_inspectors: [], closed_panes: [] });
+        },
+        async openMediaFromViewJson(tabId, viewPaneId, targetJson) {
+          coordCalls.push({ op: "open_media_from_view", tabId, viewPaneId, target: JSON.parse(targetJson) });
+          return `media-${viewPaneId}`;
+        },
+        ["resolve_work_rating_context_json"](workId) {
+          coordCalls.push({ op: "rating_context", workId });
+          const hit = workRatingContexts[workId];
+          return hit ? JSON.stringify(hit) : null;
+        },
+        async reportPaneThumbnailRange(paneId, start, end, pad, derivJson, tierJson) {
+          coordCalls.push({
+            op: "report_pane_thumbnail_range",
+            paneId,
+            start,
+            end,
+            pad,
+            derivationKind: JSON.parse(derivJson),
+            pixelTier: JSON.parse(tierJson),
+          });
+        },
+        acknowledgeThumbnailBatch(tasks) {
+          coordCalls.push({ op: "acknowledge_thumbnail_batch", count: tasks.length });
+          return tasks.length;
+        },
+        async close() {
+          eventsLog.push("close:TroveUiCoordinatorHandle");
+          return { clean: true, errors: [] };
+        },
+        __calls: coordCalls,
+      },
+      "TroveUiCoordinatorHandle",
+    );
+    sessions.coordinator = coord;
+    return coord;
   }
 
   class TroveMediaBuffer {
@@ -468,12 +667,40 @@ function createMockFfiHarness(options = {}) {
       let canWriteViews = true;
       let workspaceId = connectCalls.at(-1)?.workspaceId ?? "ws-main";
       let ledgerEntries = [];
+      let attachedPort = null;
       fromLibraryCalls.push({ nodeId, commandStorePath });
       eventsLog.push(`TroveUiApp.fromLibrary:${nodeId}`);
 
       return acquire(
         {
           commandStorePath,
+          saveAsLibraryIdentity() {
+            return libraryIdentity;
+          },
+          attachStoragePort(port) {
+            attachedPort = port;
+            eventsLog.push("attachStoragePort");
+          },
+          openCommandJournalWithPort(port) {
+            attachedPort = port;
+            eventsLog.push("openCommandJournalWithPort");
+            return makeStorageBackedCommandJournal(port);
+          },
+          loadListColumnPreferencesJson(scopeKey) {
+            return attachedPort ? attachedPort.load("column_prefs", scopeKey) : null;
+          },
+          saveListColumnPreferencesJson(scopeKey, prefsJson) {
+            if (!attachedPort) throw new Error("storage port not attached");
+            attachedPort.save("column_prefs", scopeKey, prefsJson);
+          },
+          ...(enableCoordinator
+            ? {
+                openCoordinator(_persistedJson, _storePath) {
+                  eventsLog.push("open:coordinator");
+                  return makeCoordinatorHandle();
+                },
+              }
+            : {}),
           async setReadOnlyCeiling(flag) {
             readOnlyCeiling = Boolean(flag);
             eventsLog.push(`setReadOnlyCeiling:${readOnlyCeiling}`);
@@ -636,188 +863,14 @@ function createMockFfiHarness(options = {}) {
               },
             );
           },
-          openActivity(mgmtNodeId, canControlJobs) {
-            eventsLog.push(`open:activity:${canControlJobs}`);
-            return makeGenericSession(
-              "activity",
-              JSON.stringify({ node_id: mgmtNodeId ?? nodeId, can_control_jobs: Boolean(canControlJobs), jobs: [] }),
-              {
-                extraMethods: {
-                  beginClose() {
-                    eventsLog.push("beginClose:activity");
-                    if (typeof onBeginClose === "function") onBeginClose("activity");
-                  },
-                  pendingWorkJson: () => "[]",
-                  completeWorkJson: async () => ({ revision: 2n, generation: 1n, json: JSON.stringify({ jobs: [] }) }),
-                },
-              },
-            );
+          openPortableManagement(mgmtNodeId) {
+            eventsLog.push(`openPortableManagement:${mgmtNodeId ?? nodeId}`);
+            return makePortableManagementSession(`host_claim:${workspaceId}`, mgmtNodeId ?? nodeId, workspaceId, null);
           },
-          openSubscriptions(mgmtNodeId, canManage) {
-            eventsLog.push(`open:subscriptions:${canManage}`);
-            const queued = [];
-            const active = new Map();
-            const completed = [];
-            const cancelled = [];
-
-            return makeGenericSession(
-              "subscriptions",
-              JSON.stringify({ node_id: mgmtNodeId ?? nodeId, can_manage: Boolean(canManage), groups: [], pending_work: [] }),
-              {
-                onDispatch(intent) {
-                  if (intent.type === "RefreshSubscriptions" || intent.kind === "load_provider_groups") {
-                    const id = nextTaskId++;
-                    queued.push({ task_id: id, work: { kind: "list_provider_groups" } });
-                  }
-                  return JSON.stringify({
-                    groups: [],
-                    completed_count: completed.length,
-                    cancelled_count: cancelled.length,
-                  });
-                },
-                extraMethods: {
-                  beginClose() {
-                    eventsLog.push("beginClose:subscriptions");
-                    if (typeof onBeginClose === "function") onBeginClose("subscriptions");
-                  },
-                  async takePendingWorkJson() {
-                    if (typeof holdTakePendingWork === "function") {
-                      await holdTakePendingWork("subscriptions");
-                    }
-                    const claimed = queued.splice(0, queued.length);
-                    for (const item of claimed) active.set(item.task_id, item);
-                    return JSON.stringify(claimed);
-                  },
-                  async completeWorkJson(taskId, replyJson) {
-                    active.delete(Number(taskId));
-                    completed.push({ taskId: Number(taskId), reply: JSON.parse(replyJson) });
-                    return {
-                      revision: 99n,
-                      generation: 1n,
-                      json: JSON.stringify({
-                        groups: [],
-                        completed_count: completed.length,
-                        cancelled_count: cancelled.length,
-                      }),
-                    };
-                  },
-                  async acknowledgeTaskCancelled(taskId) {
-                    if (typeof holdAcknowledgeTaskCancelled === "function") {
-                      await holdAcknowledgeTaskCancelled("subscriptions", Number(taskId));
-                    }
-                    active.delete(Number(taskId));
-                    cancelled.push(Number(taskId));
-                    return {
-                      revision: 100n,
-                      generation: 1n,
-                      json: JSON.stringify({
-                        groups: [],
-                        completed_count: completed.length,
-                        cancelled_count: cancelled.length,
-                      }),
-                    };
-                  },
-                  __getState: () => ({ completed, cancelled, activeCount: active.size }),
-                },
-              },
-            );
-          },
-          openRoutes(mgmtNodeId, canManage) {
-            eventsLog.push(`open:routes:${canManage}`);
-            const queued = [];
-            const active = new Map();
-            const completed = [];
-            const cancelled = [];
-
-            return makeGenericSession(
-              "routes",
-              JSON.stringify({ node_id: mgmtNodeId ?? nodeId, can_manage: Boolean(canManage), pools: [], pending_work: [] }),
-              {
-                onDispatch(intent) {
-                  if (intent.type === "SubscribeFeed" || intent.kind === "subscribe_route_feed") {
-                    const id = nextTaskId++;
-                    queued.push({
-                      task_id: id,
-                      work: {
-                        kind: "subscribe_route_feed",
-                        secret_feed_url: intent.url,
-                      },
-                    });
-                    return JSON.stringify({
-                      pools: [],
-                      pending_work: [{ task_id: id, kind: "subscribe_route_feed", redacted: true }],
-                    });
-                  }
-                  if (intent.type === "ImportFeed" || intent.kind === "import_route_feed") {
-                    const id = nextTaskId++;
-                    queued.push({
-                      task_id: id,
-                      work: {
-                        kind: "import_route_feed",
-                        secret_import_payload: intent.payload,
-                      },
-                    });
-                    return JSON.stringify({
-                      pools: [],
-                      pending_work: [{ task_id: id, kind: "import_route_feed", redacted: true }],
-                    });
-                  }
-                  return JSON.stringify({ pools: [], pending_work: [] });
-                },
-                extraMethods: {
-                  beginClose() {
-                    eventsLog.push("beginClose:routes");
-                    if (typeof onBeginClose === "function") onBeginClose("routes");
-                  },
-                  async takePendingWorkJson() {
-                    if (typeof holdTakePendingWork === "function") {
-                      await holdTakePendingWork("routes");
-                    }
-                    const claimed = queued.splice(0, queued.length);
-                    for (const item of claimed) active.set(item.task_id, item);
-                    return JSON.stringify(claimed);
-                  },
-                  async completeWorkJson(taskId, replyJson) {
-                    active.delete(Number(taskId));
-                    completed.push({ taskId: Number(taskId), reply: JSON.parse(replyJson) });
-                    return {
-                      revision: 150n,
-                      generation: 1n,
-                      json: JSON.stringify({
-                        pools: ["pool-alpha"],
-                        completed_count: completed.length,
-                        cancelled_count: cancelled.length,
-                      }),
-                    };
-                  },
-                  async acknowledgeTaskCancelled(taskId) {
-                    if (typeof holdAcknowledgeTaskCancelled === "function") {
-                      await holdAcknowledgeTaskCancelled("routes", Number(taskId));
-                    }
-                    active.delete(Number(taskId));
-                    cancelled.push(Number(taskId));
-                    return {
-                      revision: 151n,
-                      generation: 1n,
-                      json: JSON.stringify({
-                        pools: [],
-                        completed_count: completed.length,
-                        cancelled_count: cancelled.length,
-                      }),
-                    };
-                  },
-                  __getState: () => ({ completed, cancelled, activeCount: active.size }),
-                },
-              },
-            );
-          },
-          attachManagementUnix(managementSock, wsId) {
-            eventsLog.push(`attachManagementUnix:${managementSock}:${wsId}`);
-            return makeNativeManagementSession(`unix:${wsId}`, nodeId, wsId);
-          },
-          async attachManagementPairedLibrary(mgmtNodeId, _pairedLib, _token, wsId) {
-            eventsLog.push(`attachManagementPairedLibrary:${mgmtNodeId}`);
-            return makeNativeManagementSession(`paired:${mgmtNodeId}`, mgmtNodeId, wsId);
+          openPortableManagementWithTransport(mgmtNodeId, callback) {
+            const kind = callback.transportKind();
+            eventsLog.push(`openPortableManagementWithTransport:${kind}:${mgmtNodeId ?? nodeId}`);
+            return makePortableManagementSession(`${kind}:${workspaceId}`, mgmtNodeId ?? nodeId, workspaceId, callback);
           },
           async openViewEditor(existingViewId, canPublishMounts) {
             eventsLog.push(`open:viewEditor:${existingViewId ?? "new"}:${canPublishMounts}`);
@@ -1237,18 +1290,23 @@ describe("bindings-loader & preload sandbox verification", () => {
       "getCapabilities",
       "getSnapshot",
       "listPendingSaveAs",
+      "loadListColumnPreferences",
+      "lookupWorkRatingContext",
       "onHostError",
       "onPrepareClose",
       "onSnapshotBatch",
       "openBatchView",
+      "openMediaFromView",
       "openMediaSequenceFromView",
       "openPaneSession",
       "openViewEditor",
+      "reconcilePanes",
       "reconcilePendingSaveAs",
       "recordPendingSaveAs",
       "reloadViewDefinition",
+      "reportPaneThumbnailRange",
       "requestThumbnail",
-      "resolveWorkRatingContext",
+      "saveListColumnPreferences",
       "setViewportAnchor",
     ]);
 
@@ -1265,11 +1323,16 @@ describe("bindings-loader & preload sandbox verification", () => {
     await exposedApi.setViewportAnchor({ paneId: "p1", firstVisibleRowId: "r1" });
     await exposedApi.reloadViewDefinition({ paneId: "p1", viewId: "v1" });
     await exposedApi.dispatchViewRowAction({ paneId: "p1", rowId: "r1", actionKey: "k", commandId: "c1" });
+    await exposedApi.openMediaFromView({ tabId: "t1", viewPaneId: "p1", target: { file_id: "f1" } });
     await exposedApi.openMediaSequenceFromView({ paneId: "m1", viewPaneId: "p1", anchorRowId: "r1" });
     await exposedApi.openViewEditor({ existingViewId: "v1" });
     await exposedApi.closeViewEditor();
     await exposedApi.reconcilePendingSaveAs();
-    await exposedApi.resolveWorkRatingContext({ workId: "w1" });
+    await exposedApi.lookupWorkRatingContext({ workId: "w1" });
+    await exposedApi.reconcilePanes();
+    await exposedApi.reportPaneThumbnailRange({ paneId: "p1", visibleStart: 0, visibleEnd: 10 });
+    await exposedApi.loadListColumnPreferences({ viewKey: "recent_imports" });
+    await exposedApi.saveListColumnPreferences({ viewKey: "recent_imports", prefs: { widths: {}, hidden: [] } });
     await exposedApi.requestThumbnail({ viewportId: "vp", generation: 1, visible: [] });
     await exposedApi.listPendingSaveAs();
     await exposedApi.recordPendingSaveAs({ id: "sa-1" });
@@ -1589,57 +1652,68 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     expect(harnessForeign.handleStats().liveCount).toBe(0);
   });
 
-  test("P1-6: wires native Rust TroveUiManagement on daemon/paired connections and fails closed in standalone local mode", async () => {
-    // 1. Daemon mode with managementSock attaches native TroveUiManagement directly!
+  test("P1-6: wires unified Rust TroveUiPortableManagement via UDS/HTTPS transport callbacks and fails closed in standalone local mode", async () => {
+    // 1. Daemon mode with managementSock attaches TroveUiPortableManagement with unix_uds transport!
     const harnessDaemon = createMockFfiHarness();
     const mpDaemon = createMediaProtocolController({
       releaseReference: harnessDaemon.bindings.releaseReference,
     });
+    const observedTransports = [];
     const hostDaemon = createElectronRustHost({
       bindings: harnessDaemon.bindings,
       mediaProtocol: mpDaemon,
       cacheRoot: tempRoot,
+      managementWorkExecutor: async ({ domain, transportKind }) => {
+        observedTransports.push({ domain, transportKind });
+        return { ok: true };
+      },
     });
 
     const connRes = await hostDaemon.connect({
       mode: "daemon",
       platformSock: "/tmp/platform.sock",
       managementSock: "/tmp/management.sock",
-      workspaceId: "ws-native",
+      workspaceId: "ws-portable",
       nodeId: "node-local",
     });
-    expect(connRes.nativeManagementAttached).toBe(true);
-    expect(harnessDaemon.eventsLog).toContain("attachManagementUnix:/tmp/management.sock:ws-native");
+    expect(connRes.portableManagementAttached).toBe(true);
+    expect(harnessDaemon.eventsLog).toContain(
+      "openPortableManagementWithTransport:unix_uds:node-local",
+    );
 
-    // Dispatches on subscriptions, routes, and activity route directly to TroveUiManagement!
+    // Dispatches on subscriptions, routes, and activity route directly through TroveUiPortableManagement!
     const subCursor = await hostDaemon.dispatch({
       domain: "subscriptions",
       intent: { kind: "load_provider_groups" },
     });
-    expect(JSON.parse(subCursor.payloadJson).groups[0].provider_id).toBe("native.provider");
+    expect(JSON.parse(subCursor.payloadJson).groups[0].provider_id).toBe("portable.provider");
 
     const routeCursor = await hostDaemon.dispatch({
       domain: "routes",
       intent: { kind: "load_routes" },
     });
-    expect(JSON.parse(routeCursor.payloadJson).pools[0].id).toBe("native-pool-1");
+    expect(JSON.parse(routeCursor.payloadJson).pools[0].id).toBe("portable-pool-1");
 
     const actCursor = await hostDaemon.dispatch({
       domain: "activity",
       intent: { kind: "load_jobs", status_filter: null, provider_filter: null, reset: true },
     });
     expect(JSON.parse(actCursor.payloadJson).jobs[0].run_command_id).toBe("job-1");
+    expect(observedTransports.every((t) => t.transportKind === "unix_uds")).toBe(true);
 
-    // Paired management reattaches TroveUiManagement with isolated cache dir!
+    // Paired management reattaches TroveUiPortableManagement with https_connect transport & isolated cache dir!
     const paired = await hostDaemon.attachPairedManagement({
       nodeId: "nas-peer-1",
       platformSock: "/tmp/platform.sock",
-      workspaceId: "ws-native",
+      workspaceId: "ws-portable",
       pairingId: "pair-1",
       managementToken: "secret-token",
     });
-    expect(paired.nativeManagementAttached).toBe(true);
+    expect(paired.portableManagementAttached).toBe(true);
     expect(paired.cacheDir).toContain(path.join("weft-file-cache", "paired-management"));
+    expect(harnessDaemon.eventsLog).toContain(
+      "openPortableManagementWithTransport:https_connect:nas-peer-1",
+    );
 
     const daemonReport = await hostDaemon.close();
     expect(daemonReport.clean).toBe(true);
@@ -1751,17 +1825,15 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     expect(harness.handleStats().liveCount).toBe(0);
   });
 
-  test("P1-8: deterministic takePendingWorkJson() race across close() never spawns tasks and acknowledges cancelled", async () => {
+  test("P1-8: deterministic R3 claimReadyJson() race across close() never spawns tasks and acknowledges cancelled batch", async () => {
     let releaseClaimGate = null;
     const claimStarted = createSignal();
-    const routesBeginClose = createSignal();
+    const mgmtRevoked = createSignal();
 
     const harness = createMockFfiHarness({
-      onBeginClose: (domain) => {
-        if (domain === "routes") routesBeginClose.resolve();
-      },
-      holdTakePendingWork: async (domain) => {
-        if (domain === "routes") {
+      onRevokeAuthorization: () => mgmtRevoked.resolve(),
+      holdClaimReady: async (domain) => {
+        if (domain === "routes" && releaseClaimGate === null) {
           claimStarted.resolve();
           await new Promise((resolve) => {
             releaseClaimGate = resolve;
@@ -1790,16 +1862,16 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
       intent: { kind: "subscribe_route_feed", url: "https://private.invalid/race" },
     });
 
-    // Wait until takePendingWorkJson() is actively in flight!
+    // Wait until R3 claimReadyJson() is actively in flight!
     await claimStarted.promise;
 
-    // Begin close() WHILE takePendingWorkJson() is blocked; deterministically wait for beginClose()!
+    // Begin close() WHILE claimReadyJson() is blocked; deterministically wait for revokeAuthorization()!
     let closeSettled = false;
     const closePromise = host.close().then((r) => {
       closeSettled = true;
       return r;
     });
-    await routesBeginClose.promise;
+    await mgmtRevoked.promise;
     await Promise.resolve();
     expect(closeSettled).toBe(false);
 
@@ -1807,9 +1879,9 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     releaseClaimGate();
     const report = await closePromise;
 
-    // ZERO tasks may spawn after close began, and claimed work MUST be acknowledged cancelled!
+    // ZERO tasks may spawn after close began, and claimed work MUST be acknowledged cancelled in batch!
     expect(executorInvocations).toBe(0);
-    expect(harness.sessions.routes.__getState().cancelled).toHaveLength(1);
+    expect(harness.sessions.portableManagement.__getState().cancelled.routes).toHaveLength(1);
     expect(report.clean).toBe(true);
     expect(report.unsettledTasks).toBe(0);
     expect(harness.handleStats().liveCount).toBe(0);
@@ -2879,25 +2951,25 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
     expect(harness.handleStats().liveCount).toBe(0);
   });
 
-  test("Review #13: inFlightClaims awaits post-claim acknowledgeTaskCancelled AND portable Activity drains beginClose + stop_watch_job_progress + errors", async () => {
-    // Part A: close() MUST wait until post-claim acknowledgeTaskCancelled finishes!
+  test("Review #13: inFlightClaims awaits post-claim acknowledgeCancelledBatch AND portable Activity acknowledges two-phase watch batch & errors", async () => {
+    // Part A: close() MUST wait until post-claim acknowledgeCancelledBatch finishes!
     const claimStarted = createSignal();
     const claimRelease = createSignal();
-    const routesBeginClose = createSignal();
+    const mgmtRevoked = createSignal();
     const ackStarted = createSignal();
     const ackRelease = createSignal();
+    let heldRoutesOnce = false;
 
     const harnessA = createMockFfiHarness({
-      onBeginClose: (domain) => {
-        if (domain === "routes") routesBeginClose.resolve();
-      },
-      holdTakePendingWork: async (domain) => {
-        if (domain === "routes") {
+      onRevokeAuthorization: () => mgmtRevoked.resolve(),
+      holdClaimReady: async (domain) => {
+        if (domain === "routes" && !heldRoutesOnce) {
+          heldRoutesOnce = true;
           claimStarted.resolve();
           await claimRelease.promise;
         }
       },
-      holdAcknowledgeTaskCancelled: async (domain) => {
+      holdAcknowledgeCancelled: async (domain) => {
         if (domain === "routes") {
           ackStarted.resolve();
           await ackRelease.promise;
@@ -2926,10 +2998,10 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
       closeFinished = true;
       return r;
     });
-    await routesBeginClose.promise;
+    await mgmtRevoked.promise;
     claimRelease.resolve();
 
-    // Post-claim acknowledgeTaskCancelled is now blocked -> close() MUST NOT resolve early!
+    // Post-claim acknowledgeCancelledBatch is now blocked -> close() MUST NOT resolve early!
     await ackStarted.promise;
     for (let i = 0; i < 8; i += 1) await Promise.resolve();
     expect(closeFinished).toBe(false);
@@ -2937,96 +3009,14 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
     ackRelease.resolve();
     const reportA = await closePromiseA;
     expect(reportA.clean).toBe(true);
-    expect(harnessA.sessions.routes.__getState().cancelled).toHaveLength(1);
-    expect(harnessA.eventsLog).toContain("beginClose:routes");
+    expect(harnessA.sessions.portableManagement.__getState().cancelled.routes).toHaveLength(1);
+    expect(harnessA.sessions.portableManagement.__getState().revoked).toBe(true);
     expect(harnessA.handleStats().liveCount).toBe(0);
 
-    // Part B: Portable TroveUiActivity beginClose + error settlement + close-phase stop_watch_job_progress drain
+    // Part B: Unified TroveUiPortableManagement Activity two-phase watch batch ack & error cancellation
     const harnessB = createMockFfiHarness();
-    const activityReplies = [];
-    const activityAcks = [];
-    const publishedDuringClose = [];
-    let activityClosing = false;
-    let activityPending = [];
-    const activityCloseWaiters = new Set();
-    const notifyActivityClose = () => {
-      for (const fn of Array.from(activityCloseWaiters)) fn();
-    };
-    const errorReplySettled = createSignal();
-
-    const origFromLibrary = harnessB.bindings.trove_ffi.TroveUiApp.fromLibrary;
-    harnessB.bindings.trove_ffi.TroveUiApp.fromLibrary = (lib, nodeId, cmdPath) => {
-      const app = origFromLibrary(lib, nodeId, cmdPath);
-      const origOpenActivity = app.openActivity.bind(app);
-      app.openActivity = (mgmtNodeId, canControlJobs) => {
-        const act = origOpenActivity(mgmtNodeId, canControlJobs);
-        let rev = 1n;
-        act.dispatchJson = async () => {
-          activityPending.push({
-            session_id: "act-sess-1",
-            generation: 1,
-            task_id: 501,
-            work: { kind: "list_jobs", status_filter: null },
-          });
-          rev += 1n;
-          return { revision: rev, generation: 1n, json: JSON.stringify({ jobs: [] }) };
-        };
-        act.pendingWorkJson = () => JSON.stringify(activityPending);
-        act.completeWorkJson = async (taskRef, replyJson) => {
-          const tid = Number(typeof taskRef === "object" ? taskRef.taskId : taskRef);
-          activityPending = activityPending.filter((w) => w.task_id !== tid);
-          const reply = JSON.parse(replyJson);
-          activityReplies.push({ taskRef, reply });
-          if (reply.kind === "failed") errorReplySettled.resolve();
-          notifyActivityClose();
-          rev += 1n;
-          return {
-            disposition: "Accepted",
-            state: {
-              snapshot: { revision: rev, generation: 1n, json: JSON.stringify({ jobs: [], rev: Number(rev) }) },
-              unacknowledged: [taskRef],
-            },
-          };
-        };
-        act.acknowledgeWork = (taskRef) => {
-          activityAcks.push(taskRef);
-          notifyActivityClose();
-          return true;
-        };
-        const origClose = act.close.bind(act);
-        act.close = async () => {
-          activityClosing = true;
-          activityPending.push({
-            session_id: "act-sess-1",
-            generation: 1,
-            task_id: 502,
-            work: { kind: "stop_watch_job_progress", key: "watch-key-9" },
-          });
-          act.__pushFact({ kind: "work.stop_watch_job_progress", json: "{}" });
-          while (
-            activityPending.length > 0 ||
-            !activityAcks.some((r) => Number(r.taskId) === 502)
-          ) {
-            await new Promise((resolve) => {
-              const check = () => {
-                if (
-                  activityPending.length === 0 &&
-                  activityAcks.some((r) => Number(r.taskId) === 502)
-                ) {
-                  activityCloseWaiters.delete(check);
-                  resolve();
-                }
-              };
-              activityCloseWaiters.add(check);
-            });
-          }
-          return origClose();
-        };
-        return act;
-      };
-      return app;
-    };
-
+    const watchCompleted = createSignal();
+    const errorHandled = createSignal();
     const mpB = createMediaProtocolController({
       releaseReference: harnessB.bindings.releaseReference,
     });
@@ -3035,14 +3025,12 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
       mediaProtocol: mpB,
       cacheRoot: tempRoot,
       coalesceMs: 0,
-      onSnapshotBatch: (batch) => {
-        if (activityClosing) {
-          for (const u of batch.updates) {
-            if (u.domain === "activity") publishedDuringClose.push(u);
-          }
+      onHostError: () => errorHandled.resolve(),
+      managementWorkExecutor: async ({ domain, work }) => {
+        if (domain === "activity" && work.kind === "start_watch_job_progress") {
+          watchCompleted.resolve();
+          return { kind: "watch_acknowledged", key: work.run_command_id };
         }
-      },
-      managementWorkExecutor: async ({ domain }) => {
         if (domain === "activity") {
           throw new Error("simulated transport outage");
         }
@@ -3051,22 +3039,16 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
     });
 
     await hostB.connect({ mode: "openExisting", root: "/tmp/lib-13b", workspaceId: "ws-13b" });
+    await hostB.dispatch({ domain: "activity", intent: { kind: "watch_job_progress", run_command_id: "run-watch-9" } });
+    await watchCompleted.promise;
     await hostB.dispatch({ domain: "activity", intent: { kind: "load_jobs" } });
-    await errorReplySettled.promise;
-
-    expect(activityReplies.some((r) => r.reply.kind === "failed")).toBe(true);
-    expect(activityAcks.some((r) => Number(r.taskId) === 501)).toBe(true);
+    await errorHandled.promise;
 
     const reportB = await hostB.close();
     expect(reportB.clean).toBe(true);
-    expect(harnessB.eventsLog).toContain("beginClose:activity");
-    expect(
-      activityReplies.some(
-        (r) => r.reply.kind === "watch_acknowledged" && r.reply.key === "watch-key-9",
-      ),
-    ).toBe(true);
-    expect(activityAcks.some((r) => Number(r.taskId) === 502)).toBe(true);
-    expect(publishedDuringClose).toEqual([]);
+    const mgmtState = harnessB.sessions.portableManagement.__getState();
+    expect(mgmtState.activityAcked).toHaveLength(1);
+    expect(mgmtState.cancelled.activity).toHaveLength(1);
     expect(harnessB.handleStats().liveCount).toBe(0);
   });
 
@@ -3538,5 +3520,293 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
     const report = await host.close();
     expect(report.clean).toBe(true);
     expect(harness.handleStats().liveCount).toBe(0);
+  });
+});
+
+describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal restart & lost-receipt recovery", () => {
+  test("wires TroveUiCoordinatorHandle (reconcilePanes, openMediaFromView, lookupWorkRatingContext, reportPaneThumbnailRange, column prefs, R2 close)", async () => {
+    const harness = createMockFfiHarness({
+      enableCoordinator: true,
+      workRatingContexts: {
+        "work-42": {
+          work_id: "work-42",
+          expected_version: [{ peer_id: "9007199254740993", counter: 12 }],
+          previous_rating100: 80,
+          binding_id: "bind-42",
+        },
+      },
+    });
+    const mp = createMediaProtocolController({ releaseReference: harness.bindings.releaseReference });
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol: mp,
+      cacheRoot: tempRoot,
+    });
+
+    const conn = await host.connect({
+      mode: "openExisting",
+      root: "/tmp/lib-coord",
+      workspaceId: "ws-coord",
+      nodeId: "node-coord",
+    });
+    expect(conn.coordinatorAttached).toBe(true);
+    expect(host.getStats().coordinatorAttached).toBe(true);
+    expect(host.getStats().commandJournalAttached).toBe(true);
+
+    // 1. Work rating context lookup delegates strictly to Rust coordinator
+    expect(host.lookupWorkRatingContext({ workId: "work-42" })).toEqual({
+      work_id: "work-42",
+      expected_version: [{ peer_id: "9007199254740993", counter: 12 }],
+      previous_rating100: 80,
+      binding_id: "bind-42",
+    });
+    expect(host.lookupWorkRatingContext({ workId: "work-missing" })).toBeNull();
+
+    // 2. View -> Workspace -> MediaStage opening & pane reconciliation
+    const mediaPaneId = await host.openMediaFromView({
+      tabId: "tab-1",
+      viewPaneId: "pane-view-1",
+      target: {
+        session_id: "vs-1",
+        query_generation: 1,
+        row_id: "r-1",
+        title: "Clip.mp4",
+        file_id: "f-1",
+        expected_hash: "h-1",
+        expected_size: 1024,
+        media_kind: "video",
+      },
+    });
+    expect(mediaPaneId).toBe("media-pane-view-1");
+    const rec = await host.reconcilePanes();
+    expect(rec.opened_views).toEqual(["pane-1"]);
+
+    // 3. Multi-pane thumbnail range report
+    await host.reportPaneThumbnailRange({
+      paneId: "pane-view-1",
+      visibleStart: 10,
+      visibleEnd: 30,
+      prefetchPad: 6,
+      derivationKind: "image_preview",
+      pixelTier: "small",
+    });
+
+    // 4. List column preferences persist through atomic file-backed UiStoragePort across restart!
+    host.saveListColumnPreferences({
+      viewKey: "recent_imports",
+      prefs: { widths: { "work.title": 340 }, hidden: ["work.size"] },
+    });
+    expect(host.loadListColumnPreferences({ viewKey: "recent_imports" })).toEqual({
+      widths: { "work.title": 340 },
+      hidden: ["work.size"],
+    });
+
+    const report1 = await host.close();
+    expect(report1.clean).toBe(true);
+    expect(harness.eventsLog).toContain("close:TroveUiCoordinatorHandle");
+    expect(harness.handleStats().liveCount).toBe(0);
+
+    // Restart fresh host instance -> persisted column prefs survive on disk!
+    const harness2 = createMockFfiHarness({ enableCoordinator: true });
+    const mp2 = createMediaProtocolController({ releaseReference: harness2.bindings.releaseReference });
+    const host2 = createElectronRustHost({
+      bindings: harness2.bindings,
+      mediaProtocol: mp2,
+      cacheRoot: tempRoot,
+    });
+    await host2.connect({
+      mode: "openExisting",
+      root: "/tmp/lib-coord",
+      workspaceId: "ws-coord",
+      nodeId: "node-coord",
+    });
+    expect(host2.loadListColumnPreferences({ viewKey: "recent_imports" })).toEqual({
+      widths: { "work.title": 340 },
+      hidden: ["work.size"],
+    });
+    const report2 = await host2.close();
+    expect(report2.clean).toBe(true);
+    expect(harness2.handleStats().liveCount).toBe(0);
+  });
+
+  test("recovers BOTH Save-As and ordinary commands (rating, undo, frozen target) by original command_id across lost-receipt AND host restart", async () => {
+    const libraryIdentity = "lib:v1:dual-recovery";
+    const connectCfg = {
+      mode: "openExisting",
+      root: "/tmp/lib-dual",
+      workspaceId: "ws-dual",
+      nodeId: "node-dual",
+    };
+
+    // Session 1: dispatch ordinary rating + undo + frozen target (simulating lost-receipt error on rating)
+    // AND Save-As checkpoint commit -> crash/restart!
+    const harness1 = createMockFfiHarness({ libraryIdentity });
+    const origFromLib = harness1.bindings.trove_ffi.TroveUiApp.fromLibrary;
+    harness1.bindings.trove_ffi.TroveUiApp.fromLibrary = (lib, nodeId, cmdPath) => {
+      const app = origFromLib(lib, nodeId, cmdPath);
+      let exportedLedger = JSON.stringify({
+        version: 1,
+        library_identity: libraryIdentity,
+        workspace_id: "ws-dual",
+        entries: [],
+      });
+      app.exportPendingSaveAsLedgerJson = () => exportedLedger;
+
+      const origOpenAc = app.openActionCenter.bind(app);
+      app.openActionCenter = () => {
+        const ac = origOpenAc();
+        ac.dispatchJson = async (intentJson) => {
+          const parsed = JSON.parse(intentJson);
+          if (parsed.command_id === "cmd-rate-lost-receipt") {
+            throw new Error("simulated transport dropped receipt after write");
+          }
+          // Return pending snapshot so undo & frozen-target remain unresolved until restart!
+          const cid = parsed.command_id ?? parsed.new_command_id;
+          return {
+            revision: 3n,
+            generation: 0n,
+            json: JSON.stringify({
+              commands: { [cid]: { command_id: cid, status: { status: "pending" } } },
+            }),
+          };
+        };
+        return ac;
+      };
+
+      const origOpenEd = app.openViewEditor.bind(app);
+      app.openViewEditor = async (existingViewId, canPublish) => {
+        const ed = await origOpenEd(existingViewId, canPublish);
+        let activeCp = null;
+        ed.dispatchJson = async (intentJson) => {
+          const parsed = JSON.parse(intentJson);
+          if (parsed.kind === "save_as") {
+            exportedLedger = JSON.stringify({
+              version: 1,
+              library_identity: libraryIdentity,
+              workspace_id: "ws-dual",
+              entries: [
+                {
+                  key: { workspace_id: "ws-dual", source_item_id: existingViewId },
+                  command: {
+                    command_id: parsed.command_id,
+                    source_item_id: existingViewId,
+                    new_name: parsed.new_name,
+                    spec: { version: 1, name: parsed.new_name, source: { kind: "Works" }, presentation: { layout: "list" } },
+                    awaiting_reconcile: true,
+                    reason: null,
+                  },
+                },
+              ],
+            });
+            activeCp = {
+              token: "tok-dual-1",
+              commandId: parsed.command_id,
+              libraryIdentity,
+            };
+          }
+          return { revision: 2n, generation: 0n, json: JSON.stringify({ phase: "saving" }) };
+        };
+        ed.saveAsCheckpoint = () => activeCp;
+        ed.confirmSaveAsCheckpoint = (tok, raw) => {
+          if (!activeCp || tok !== activeCp.token || !raw) return false;
+          activeCp = null;
+          return true;
+        };
+        return ed;
+      };
+      return app;
+    };
+
+    const mp1 = createMediaProtocolController({ releaseReference: harness1.bindings.releaseReference });
+    const host1 = createElectronRustHost({
+      bindings: harness1.bindings,
+      mediaProtocol: mp1,
+      cacheRoot: tempRoot,
+    });
+    await host1.connect(connectCfg);
+
+    // 1. Ordinary rating command hits lost-receipt error -> journal retains it as unknown_awaiting_reconcile!
+    await expect(
+      host1.dispatch({
+        domain: "actionCenter",
+        intent: {
+          kind: "rate_work",
+          command_id: "cmd-rate-lost-receipt",
+          work_id: "work-9",
+          expected_version: [{ peer_id: "1", counter: 5 }],
+          input: { stars: 5 },
+          previous_rating100: 60,
+        },
+      }),
+    ).rejects.toThrow("dropped receipt");
+
+    // 2. Ordinary undo command stays pending across host close/restart
+    await host1.dispatch({
+      domain: "actionCenter",
+      intent: {
+        kind: "dispatch_undo",
+        new_command_id: "cmd-undo-pending-1",
+        undo_token: {
+          original_command_id: "cmd-rate-prev",
+          work_id: "work-9",
+          restore_rating100: 60,
+          confirmed_version: [{ peer_id: "1", counter: 6 }],
+        },
+      },
+    });
+
+    // 3. Ordinary frozen-target command stays pending across host close/restart
+    await host1.dispatch({
+      domain: "actionCenter",
+      intent: {
+        kind: "dispatch",
+        command_id: "cmd-frozen-pending-1",
+        category: "work_write",
+        action_key: "work.tag",
+        frozen: { target_entity_id: "work-9", binding_id: "bind-9", params: { tag: "fav" } },
+        idempotent_reconcilable: true,
+      },
+    });
+
+    // 4. Class A Save-As checkpoint commits durably into Rust command journal + ledger
+    await host1.openViewEditor({ existingViewId: "recent_imports" });
+    await host1.dispatch({
+      domain: "viewEditor",
+      intent: { kind: "save_as", command_id: "cmd-save-as-dual-1", new_name: "Pinned Favorites" },
+    });
+
+    const close1 = await host1.close();
+    expect(close1.clean).toBe(true);
+    expect(harness1.handleStats().liveCount).toBe(0);
+
+    // Session 2 (fresh Electron Rust host restart): recover ALL commands strictly by original command_id!
+    const harness2 = createMockFfiHarness({ libraryIdentity });
+    const mp2 = createMediaProtocolController({ releaseReference: harness2.bindings.releaseReference });
+    const host2 = createElectronRustHost({
+      bindings: harness2.bindings,
+      mediaProtocol: mp2,
+      cacheRoot: tempRoot,
+    });
+    await host2.connect(connectCfg);
+
+    const recoveredOrdinary = host2.listPendingOrdinaryCommands();
+    expect(recoveredOrdinary.map((e) => e.command_id).sort()).toEqual([
+      "cmd-frozen-pending-1",
+      "cmd-rate-lost-receipt",
+      "cmd-undo-pending-1",
+    ]);
+    // Every unresolved ordinary command is deterministically marked unknown_awaiting_reconcile on restart!
+    expect(recoveredOrdinary.every((e) => e.status === "unknown_awaiting_reconcile")).toBe(true);
+    expect(recoveredOrdinary.find((e) => e.command_id === "cmd-frozen-pending-1")?.frozen.binding_id).toBe("bind-9");
+
+    // Save-As entry is recoverable strictly by original command_id!
+    const recoveredSaveAs = host2.findPendingSaveAsByCommandId("cmd-save-as-dual-1");
+    expect(recoveredSaveAs).not.toBeNull();
+    expect(recoveredSaveAs.command.command_id).toBe("cmd-save-as-dual-1");
+    expect(recoveredSaveAs.command.new_name).toBe("Pinned Favorites");
+
+    const close2 = await host2.close();
+    expect(close2.clean).toBe(true);
+    expect(harness2.handleStats().liveCount).toBe(0);
   });
 });

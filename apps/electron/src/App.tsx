@@ -262,7 +262,7 @@ export function App({ client: externalClient, bridge, autoHydrate = true }: Elec
           {hostStatus.connected && hostStatus.workspaceId && (
             <span className="electron-header-meta" data-testid="electron-connection-summary">
               {hostStatus.mode ?? "library"} · {hostStatus.workspaceId}
-              {hostStatus.nativeManagementAttached ? " · daemon management" : ""}
+              {hostStatus.portableManagementAttached ? " · portable management" : ""}
             </span>
           )}
           {capabilities.readOnlyCeiling && (

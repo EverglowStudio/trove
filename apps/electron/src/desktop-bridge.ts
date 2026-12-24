@@ -13,6 +13,13 @@ import type {
   ComputedLayout,
   LayoutChrome,
   LayoutRect,
+  ListColumnPreferences,
+  MediaOpenTarget,
+  PaneReconcileSummary,
+  ThumbnailDerivationKind,
+  ThumbnailKey,
+  ThumbnailPixelTier,
+  ThumbnailRequest,
   WorkRatingContext,
 } from "@trove/panels";
 
@@ -152,14 +159,15 @@ export interface DesktopCapabilitiesResponse {
   readonly connectionInstanceId?: number;
   readonly hostPolicy: DesktopHostPolicySummary;
   readonly saveAsLedgerRestoreFailed: boolean;
-  readonly nativeManagementAttached: boolean;
+  readonly portableManagementAttached: boolean;
+  readonly coordinatorAttached?: boolean;
   readonly portableManagementUnbacked?: boolean;
   readonly connection: {
     readonly mode: DesktopConnectMode;
     readonly workspaceId: string;
     readonly nodeId: string;
     readonly readOnlyCeiling: boolean;
-    readonly nativeManagementAttached: boolean;
+    readonly portableManagementAttached: boolean;
   } | null;
   readonly capabilities: DesktopTargetStatusWire | null;
   readonly openPanes: {
@@ -176,7 +184,8 @@ export interface DesktopConnectResult {
   readonly nodeId: string;
   readonly primaryCacheDir: string;
   readonly readOnlyCeiling: boolean;
-  readonly nativeManagementAttached: boolean;
+  readonly portableManagementAttached: boolean;
+  readonly coordinatorAttached?: boolean;
   readonly saveAsLedgerRestoreFailed: boolean;
   readonly capabilities: DesktopTargetStatusWire | null;
   readonly domains: readonly string[];
@@ -275,24 +284,40 @@ export interface DesktopOpenViewEditorRequest {
   readonly existingViewId?: string | null;
 }
 
-export interface DesktopResolveWorkRatingContextRequest {
+export interface DesktopOpenMediaFromViewRequest {
+  readonly tabId: string;
+  readonly viewPaneId: string;
+  readonly target?: MediaOpenTarget;
+  readonly targetJson?: string;
+}
+
+export interface DesktopLookupWorkRatingContextRequest {
   readonly workId: string;
 }
 
-export type DesktopThumbnailDerivationKind = "image_preview" | "video_poster" | "comic_cover";
-export type DesktopThumbnailPixelTier = "small" | "medium" | "large";
-
-export interface DesktopThumbnailKey {
-  readonly file_hash: string;
-  readonly derivation_kind: DesktopThumbnailDerivationKind;
-  readonly pixel_tier: DesktopThumbnailPixelTier;
+export interface DesktopReportPaneThumbnailRangeRequest {
+  readonly paneId: string;
+  readonly visibleStart: number;
+  readonly visibleEnd: number;
+  readonly prefetchPad?: number;
+  readonly derivationKind?: ThumbnailDerivationKind;
+  readonly pixelTier?: ThumbnailPixelTier;
 }
 
-export interface DesktopThumbnailRequestItem {
-  readonly key: DesktopThumbnailKey;
-  readonly file_id: string;
-  readonly expected_size: number;
+export interface DesktopLoadListColumnPreferencesRequest {
+  readonly viewKey: string;
 }
+
+export interface DesktopSaveListColumnPreferencesRequest {
+  readonly viewKey: string;
+  readonly prefs?: ListColumnPreferences;
+  readonly prefsJson?: string;
+}
+
+export type DesktopThumbnailDerivationKind = ThumbnailDerivationKind;
+export type DesktopThumbnailPixelTier = ThumbnailPixelTier;
+export type DesktopThumbnailKey = ThumbnailKey;
+export type DesktopThumbnailRequestItem = ThumbnailRequest;
 
 export interface DesktopRequestThumbnailRequest {
   readonly viewportId: string;
@@ -328,15 +353,22 @@ export interface TroveDesktopBridge {
   dispatchViewRowAction(
     request: DesktopDispatchViewRowActionRequest,
   ): Promise<DesktopSnapshotCursor | null>;
+  openMediaFromView?(request: DesktopOpenMediaFromViewRequest): Promise<string | null>;
   openMediaSequenceFromView(
     request: DesktopOpenMediaSequenceFromViewRequest,
   ): Promise<DesktopSnapshotCursor | null>;
   openViewEditor(request?: DesktopOpenViewEditorRequest): Promise<DesktopSnapshotCursor | null>;
   closeViewEditor(): Promise<{ readonly closed: boolean }>;
   reconcilePendingSaveAs(): Promise<DesktopSnapshotCursor | null>;
-  resolveWorkRatingContext(
-    request: DesktopResolveWorkRatingContextRequest,
+  lookupWorkRatingContext(
+    request: DesktopLookupWorkRatingContextRequest,
   ): Promise<WorkRatingContext | null>;
+  reconcilePanes?(): Promise<PaneReconcileSummary | null>;
+  reportPaneThumbnailRange?(request: DesktopReportPaneThumbnailRangeRequest): Promise<void>;
+  loadListColumnPreferences?(
+    request: DesktopLoadListColumnPreferencesRequest,
+  ): Promise<ListColumnPreferences | null>;
+  saveListColumnPreferences?(request: DesktopSaveListColumnPreferencesRequest): Promise<void>;
   requestThumbnail(request: DesktopRequestThumbnailRequest): Promise<DesktopSnapshotCursor | null>;
   listPendingSaveAs(): Promise<readonly unknown[]>;
   recordPendingSaveAs(entry: DesktopPendingSaveAsEntry): Promise<readonly unknown[]>;
@@ -370,7 +402,7 @@ const REQUIRED_BRIDGE_METHODS: readonly (keyof TroveDesktopBridge)[] = [
   "openViewEditor",
   "closeViewEditor",
   "reconcilePendingSaveAs",
-  "resolveWorkRatingContext",
+  "lookupWorkRatingContext",
   "requestThumbnail",
   "listPendingSaveAs",
   "recordPendingSaveAs",

@@ -605,22 +605,27 @@ export function WebMediaSurface({
     snapshot.position_ms,
   ]);
 
-  // 3. Synchronize dual-playback audio ownership (always mute outgoing BEFORE unmuting incoming).
-  //    P1-8: Include `mediaGeneration`, target identity & `elementVersion` so remounted elements immediately re-sync audio!
+  // 3. Synchronize dual-playback audio ownership strictly following Rust's authoritative
+  //    `effective_muted` & `audio_owner` (`active_audio_pane_id`), muting outgoing panes first.
   useEffect(() => {
     if (!isTimeBasedMedia) return;
+    const rustMuted = snapshot.effective_muted ?? effectiveMuted;
+    const rustAudioOwner = snapshot.audio_owner ?? isActiveAudio;
     audioRegistry.syncAudio(paneId, {
-      isActiveAudio,
-      userMuted: snapshot.user_muted,
+      isActiveAudio: rustAudioOwner && !rustMuted,
+      userMuted: rustMuted,
       volume: snapshot.volume,
     });
   }, [
     audioRegistry,
+    effectiveMuted,
     elementVersion,
     isActiveAudio,
     isTimeBasedMedia,
     mediaGeneration,
     paneId,
+    snapshot.audio_owner,
+    snapshot.effective_muted,
     snapshot.user_muted,
     snapshot.volume,
     target.expected_hash,

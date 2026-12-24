@@ -466,6 +466,13 @@ export function createRevokedConnectionSnapshot(
       remote_management: false,
       search_ready: false,
     },
+    capability_ceiling: {
+      local_library: false,
+      local_management: false,
+      remote_media: false,
+      remote_management: false,
+      search_ready: false,
+    },
     remote_confirmed_watermark: null,
     sync_commits: {},
     reconciling_commands: [],

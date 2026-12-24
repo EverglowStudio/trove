@@ -1407,6 +1407,13 @@ function createInMemoryHostClient() {
       remote_management: true,
       search_ready: true,
     },
+    capability_ceiling: {
+      local_library: true,
+      local_management: true,
+      remote_media: true,
+      remote_management: true,
+      search_ready: true,
+    },
     sync_commits: {},
     reconciling_commands: [],
     closed: false,

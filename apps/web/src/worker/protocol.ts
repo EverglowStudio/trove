@@ -16,12 +16,18 @@ import type {
   InspectorSnapshot,
   LayoutChrome,
   LayoutRect,
+  ListColumnPreferences,
+  MediaOpenTarget,
   MediaStageIntent,
   MediaStageSnapshot,
   RouteOpsIntent,
   RouteOpsSnapshot,
   SubscriptionOpsIntent,
   SubscriptionOpsSnapshot,
+  ThumbnailDerivationKind,
+  ThumbnailKey,
+  ThumbnailPixelTier,
+  ThumbnailRequest,
   UiError,
   ViewEditorIntent,
   ViewEditorSnapshot,
@@ -50,17 +56,8 @@ export type SnapshotDomain =
   | "routes"
   | "thumbnails";
 
-export interface ThumbnailKeyLike {
-  readonly file_hash: string;
-  readonly derivation_kind: "image_preview" | "video_poster" | "comic_cover";
-  readonly pixel_tier: "small" | "medium" | "large";
-}
-
-export interface ThumbnailRequestLike {
-  readonly key: ThumbnailKeyLike;
-  readonly file_id: string;
-  readonly expected_size: number;
-}
+export type ThumbnailKeyLike = ThumbnailKey;
+export type ThumbnailRequestLike = ThumbnailRequest;
 
 export interface ThumbnailWindowSnapshotLike {
   readonly viewport_id: string;
@@ -416,8 +413,48 @@ export type WorkerRequest =
   | {
       readonly type: "request";
       readonly id: number;
-      readonly method: "resolve_work_rating_context";
+      readonly method: "lookup_work_rating_context";
       readonly workId: string;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "open_media_from_view";
+      readonly tabId: string;
+      readonly viewPaneId: string;
+      readonly target: MediaOpenTarget;
+    }
+  | { readonly type: "request"; readonly id: number; readonly method: "reconcile_panes" }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "report_pane_thumbnail_range";
+      readonly paneId: string;
+      readonly visibleStart: number;
+      readonly visibleEnd: number;
+      readonly prefetchPad?: number;
+      readonly derivationKind?: ThumbnailDerivationKind;
+      readonly pixelTier?: ThumbnailPixelTier;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "load_list_column_preferences";
+      readonly viewKey: string;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "save_list_column_preferences";
+      readonly viewKey: string;
+      readonly prefs: ListColumnPreferences;
+    }
+  | { readonly type: "request"; readonly id: number; readonly method: "list_pending_ordinary_commands" }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "find_pending_save_as_by_command_id";
+      readonly commandId: string;
     }
   | {
       readonly type: "request";
@@ -567,6 +604,13 @@ export function createInitialConnectionSnapshot(
     route_generation: 0,
     phase: "offline",
     capabilities: {
+      local_library: false,
+      local_management: false,
+      remote_media: false,
+      remote_management: false,
+      search_ready: false,
+    },
+    capability_ceiling: {
       local_library: false,
       local_management: false,
       remote_media: false,

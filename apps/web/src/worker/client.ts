@@ -26,6 +26,8 @@ import type {
   ItemVersionInput,
   LayoutChrome,
   LayoutRect,
+  ListColumnPreferences,
+  MediaOpenTarget,
   MediaStageIntent,
   MediaStageSnapshot,
   RouteOpsIntent,
@@ -33,6 +35,8 @@ import type {
   RowActionTarget,
   SubscriptionOpsIntent,
   SubscriptionOpsSnapshot,
+  ThumbnailDerivationKind,
+  ThumbnailPixelTier,
   TroveHostCapabilities,
   TroveHostClient,
   UiError,
@@ -107,12 +111,16 @@ export {
   createBrowserOpaqueLedgerStorage,
   createMemoryCommandJournalStorage,
   createMemoryOpaqueLedgerStorage,
+  createMemoryUiStoragePort,
+  createStrictIndexedDbUiStoragePort,
   WebCommandJournal,
 } from "./command-journal.ts";
 export type {
   PersistedCommandEntry,
+  RustCommandJournalHandle,
   WebCommandJournalStorage,
   WebOpaqueLedgerStorage,
+  WebUiStoragePort,
 } from "./command-journal.ts";
 
 export interface WebWorkerClientStatus {
@@ -1141,78 +1149,41 @@ export class TroveUiWorkerClient {
   }
 
   connect(config: WorkerConnectConfig): Promise<ConnectionSnapshot> {
-    if (this.fatalError === null) {
-      this.updateStatus({ lastError: null });
-    }
-    return this.sendRequest<ConnectionSnapshot>((id) => ({
-      type: "request",
-      id,
-      method: "connect",
-      config,
-    }));
+    if (this.fatalError === null) this.updateStatus({ lastError: null });
+    return this.sendRequest<ConnectionSnapshot>((id) => ({ type: "request", id, method: "connect", config }));
   }
 
-  connectOpfsLocal(
-    config: Omit<OpfsLocalConnectConfig, "mode">,
-  ): Promise<ConnectionSnapshot> {
+  connectOpfsLocal(config: Omit<OpfsLocalConnectConfig, "mode">): Promise<ConnectionSnapshot> {
     return this.connect({ mode: "opfs_local", ...config });
   }
 
-  connectHttpsRemote(
-    config: Omit<HttpsRemoteConnectConfig, "mode">,
-  ): Promise<ConnectionSnapshot> {
+  connectHttpsRemote(config: Omit<HttpsRemoteConnectConfig, "mode">): Promise<ConnectionSnapshot> {
     return this.connect({ mode: "https_remote", ...config });
   }
 
-  disconnect(
-    reason: "offline" | "unauthorized" = "offline",
-    message?: string,
-  ): Promise<ConnectionSnapshot> {
+  disconnect(reason: "offline" | "unauthorized" = "offline", message?: string): Promise<ConnectionSnapshot> {
     return this.sendRequest<ConnectionSnapshot>((id) => ({
-      type: "request",
-      id,
-      method: "disconnect",
-      reason,
-      ...(message !== undefined ? { message } : {}),
+      type: "request", id, method: "disconnect", reason, ...(message !== undefined ? { message } : {}),
     }));
   }
 
-  dispatchWorkspace(
-    intent: WorkspaceIntent,
-    onDecision?: DecisionReceiver,
-  ): Promise<WorkspaceSnapshot> {
+  dispatchWorkspace(intent: WorkspaceIntent, onDecision?: DecisionReceiver): Promise<WorkspaceSnapshot> {
     return this.sendRequest<WorkspaceSnapshot>(
-      (id) => ({
-        type: "request",
-        id,
-        method: "dispatch_workspace",
-        intent,
-      }),
+      (id) => ({ type: "request", id, method: "dispatch_workspace", intent }),
       false,
       onDecision,
     );
   }
 
-  computeWorkspaceLayout(
-    bounds: LayoutRect,
-    chrome?: Partial<LayoutChrome> | null,
-  ): Promise<ComputedLayout> {
+  computeWorkspaceLayout(bounds: LayoutRect, chrome?: Partial<LayoutChrome> | null): Promise<ComputedLayout> {
     return this.sendRequest<ComputedLayout>((id) => ({
-      type: "request",
-      id,
-      method: "compute_workspace_layout",
-      bounds,
-      ...(chrome !== undefined ? { chrome } : {}),
+      type: "request", id, method: "compute_workspace_layout", bounds, ...(chrome !== undefined ? { chrome } : {}),
     }));
   }
 
   openView(viewId: string, spec?: ViewSpec | null): Promise<ViewSessionSnapshot> {
     return this.sendRequest<null>((id) => ({
-      type: "request",
-      id,
-      method: "open_view",
-      viewId,
-      ...(spec !== undefined ? { spec } : {}),
+      type: "request", id, method: "open_view", viewId, ...(spec !== undefined ? { spec } : {}),
     })).then(() => this.readRows("view"));
   }
 
@@ -1223,69 +1194,36 @@ export class TroveUiWorkerClient {
     spec?: ViewSpec | null,
   ): Promise<ViewSessionSnapshot> {
     return this.sendRequest<null>((id) => ({
-      type: "request",
-      id,
-      method: "open_view",
-      sessionId,
-      viewId,
+      type: "request", id, method: "open_view", sessionId, viewId,
       ...(context !== undefined ? { context } : {}),
       ...(spec !== undefined ? { spec } : {}),
     })).then(() => this.readRows("view", sessionId));
   }
 
-  openBatchView(
-    sessionId: string,
-    batchContext: BatchViewOpenContext,
-  ): Promise<ViewSessionSnapshot> {
+  openBatchView(sessionId: string, batchContext: BatchViewOpenContext): Promise<ViewSessionSnapshot> {
     return this.sendRequest<null>((id) => ({
-      type: "request",
-      id,
-      method: "open_batch_view",
-      sessionId,
-      batchContext,
+      type: "request", id, method: "open_batch_view", sessionId, batchContext,
     })).then(() => this.readRows("view", sessionId));
   }
 
   closeViewSession(sessionId: string): Promise<null> {
-    return this.sendRequest<null>((id) => ({
-      type: "request",
-      id,
-      method: "close_view",
-      sessionId,
-    }));
+    return this.sendRequest<null>((id) => ({ type: "request", id, method: "close_view", sessionId }));
   }
 
   listViews(): Promise<ListedViewsResult> {
-    return this.sendRequest<ListedViewsResult>((id) => ({
-      type: "request",
-      id,
-      method: "list_views",
-    }));
+    return this.sendRequest<ListedViewsResult>((id) => ({ type: "request", id, method: "list_views" }));
   }
 
   openViewEditor(existingViewId: string | null = null): Promise<ViewEditorSnapshot> {
-    return this.sendRequest<ViewEditorSnapshot>((id) => ({
-      type: "request",
-      id,
-      method: "open_view_editor",
-      existingViewId,
-    }));
+    return this.sendRequest<ViewEditorSnapshot>((id) => ({ type: "request", id, method: "open_view_editor", existingViewId }));
   }
 
   reconcilePendingSaveAs(): Promise<ViewEditorSnapshot | null> {
-    return this.sendRequest<ViewEditorSnapshot | null>((id) => ({
-      type: "request",
-      id,
-      method: "reconcile_pending_save_as",
-    }));
+    return this.sendRequest<ViewEditorSnapshot | null>((id) => ({ type: "request", id, method: "reconcile_pending_save_as" }));
   }
 
   closeViewEditor(): Promise<null> {
-    return this.sendRequest<null>((id) => ({
-      type: "request",
-      id,
-      method: "close_view_editor",
-    }));
+    return this.sendRequest<null>((id) => ({ type: "request", id, method: "close_view_editor" }));
   }
 
   dispatchView(
@@ -1293,46 +1231,24 @@ export class TroveUiWorkerClient {
     sessionIdOrDecision?: string | DecisionReceiver,
     onDecision?: DecisionReceiver,
   ): Promise<ViewSessionSnapshot> {
-    const sessionId =
-      typeof sessionIdOrDecision === "string" ? sessionIdOrDecision : undefined;
-    const decision =
-      typeof sessionIdOrDecision === "function" ? sessionIdOrDecision : onDecision;
+    const sessionId = typeof sessionIdOrDecision === "string" ? sessionIdOrDecision : undefined;
+    const decision = typeof sessionIdOrDecision === "function" ? sessionIdOrDecision : onDecision;
     return this.sendRequest<null>(
-      (id) => ({
-        type: "request",
-        id,
-        method: "dispatch_view",
-        ...(sessionId !== undefined ? { sessionId } : {}),
-        intent,
-      }),
+      (id) => ({ type: "request", id, method: "dispatch_view", ...(sessionId !== undefined ? { sessionId } : {}), intent }),
       false,
       decision,
     ).then(() => this.readRows("view", sessionId));
   }
 
-  setViewportAnchor(
-    anchor: ViewportAnchorState,
-    sessionId?: string,
-  ): Promise<ViewSessionSnapshot> {
+  setViewportAnchor(anchor: ViewportAnchorState, sessionId?: string): Promise<ViewSessionSnapshot> {
     return this.sendRequest<null>((id) => ({
-      type: "request",
-      id,
-      method: "set_viewport_anchor",
-      ...(sessionId !== undefined ? { sessionId } : {}),
-      anchor,
+      type: "request", id, method: "set_viewport_anchor", ...(sessionId !== undefined ? { sessionId } : {}), anchor,
     })).then(() => this.readRows("view", sessionId));
   }
 
-  reloadViewDefinition(
-    viewId: string,
-    sessionId?: string,
-  ): Promise<ViewSessionSnapshot> {
+  reloadViewDefinition(viewId: string, sessionId?: string): Promise<ViewSessionSnapshot> {
     return this.sendRequest<null>((id) => ({
-      type: "request",
-      id,
-      method: "reload_view_definition",
-      ...(sessionId !== undefined ? { sessionId } : {}),
-      viewId,
+      type: "request", id, method: "reload_view_definition", ...(sessionId !== undefined ? { sessionId } : {}), viewId,
     })).then(() => this.readRows("view", sessionId));
   }
 
@@ -1394,25 +1310,12 @@ export class TroveUiWorkerClient {
 
   openMediaStage(paneId: string, tabId?: string | null): Promise<MediaStageSnapshot> {
     return this.sendRequest<MediaStageSnapshot>((id) => ({
-      type: "request",
-      id,
-      method: "open_media_stage",
-      paneId,
-      ...(tabId !== undefined ? { tabId } : {}),
+      type: "request", id, method: "open_media_stage", paneId, ...(tabId !== undefined ? { tabId } : {}),
     }));
   }
 
-  dispatchMediaStage(
-    paneId: string,
-    intent: MediaStageIntent,
-  ): Promise<MediaStageSnapshot> {
-    return this.sendRequest<MediaStageSnapshot>((id) => ({
-      type: "request",
-      id,
-      method: "dispatch_media_stage",
-      paneId,
-      intent,
-    }));
+  dispatchMediaStage(paneId: string, intent: MediaStageIntent): Promise<MediaStageSnapshot> {
+    return this.sendRequest<MediaStageSnapshot>((id) => ({ type: "request", id, method: "dispatch_media_stage", paneId, intent }));
   }
 
   openMediaSequenceFromView(
@@ -1422,23 +1325,13 @@ export class TroveUiWorkerClient {
     memberIndex?: number | null,
   ): Promise<MediaStageSnapshot> {
     return this.sendRequest<MediaStageSnapshot>((id) => ({
-      type: "request",
-      id,
-      method: "open_media_sequence_from_view",
-      paneId,
-      sessionId,
-      rowId,
+      type: "request", id, method: "open_media_sequence_from_view", paneId, sessionId, rowId,
       ...(memberIndex !== undefined ? { memberIndex } : {}),
     }));
   }
 
   closeMediaStage(paneId: string): Promise<null> {
-    return this.sendRequest<null>((id) => ({
-      type: "request",
-      id,
-      method: "close_media_stage",
-      paneId,
-    }));
+    return this.sendRequest<null>((id) => ({ type: "request", id, method: "close_media_stage", paneId }));
   }
 
   settleMediaStageWork(
@@ -1447,49 +1340,20 @@ export class TroveUiWorkerClient {
     reply: Readonly<Record<string, unknown>>,
   ): Promise<MediaStageSnapshot | null> {
     return this.sendRequest<MediaStageSnapshot | null>(
-      (id) => ({
-        type: "request",
-        id,
-        method: "settle_media_stage_work",
-        paneId,
-        taskId,
-        reply,
-      }),
-      // P1-6: Allow main-thread media drain acks while `close()` is actively draining
-      // BEFORE the worker terminates (never resurrecting after termination!).
+      (id) => ({ type: "request", id, method: "settle_media_stage_work", paneId, taskId, reply }),
       !this.terminated,
     );
   }
 
-  readMediaStageChunk(
-    paneId: string,
-    mediaGeneration: number,
-    offset: number,
-    length: number,
-  ): Promise<MediaStageChunkResult> {
+  readMediaStageChunk(paneId: string, mediaGeneration: number, offset: number, length: number): Promise<MediaStageChunkResult> {
     return this.sendRequest<MediaStageChunkResult>((id) => ({
-      type: "request",
-      id,
-      method: "read_media_stage_chunk",
-      paneId,
-      mediaGeneration,
-      offset,
-      length,
+      type: "request", id, method: "read_media_stage_chunk", paneId, mediaGeneration, offset, length,
     }));
   }
 
-  loadMediaStageAsset(
-    paneId: string,
-    mediaGeneration: number,
-    maxBytes?: number,
-  ): Promise<MediaStageAssetResult> {
+  loadMediaStageAsset(paneId: string, mediaGeneration: number, maxBytes?: number): Promise<MediaStageAssetResult> {
     return this.sendRequest<MediaStageAssetResult>((id) => ({
-      type: "request",
-      id,
-      method: "load_media_stage_asset",
-      paneId,
-      mediaGeneration,
-      ...(maxBytes !== undefined ? { maxBytes } : {}),
+      type: "request", id, method: "load_media_stage_asset", paneId, mediaGeneration, ...(maxBytes !== undefined ? { maxBytes } : {}),
     }));
   }
 
@@ -1501,145 +1365,89 @@ export class TroveUiWorkerClient {
     const paneId = typeof paneIdOrDecision === "string" ? paneIdOrDecision : undefined;
     const decision = typeof paneIdOrDecision === "function" ? paneIdOrDecision : onDecision;
     return this.sendRequest<InspectorSnapshot>(
-      (id) => ({
-        type: "request",
-        id,
-        method: "dispatch_inspector",
-        ...(paneId !== undefined ? { paneId } : {}),
-        intent,
-      }),
+      (id) => ({ type: "request", id, method: "dispatch_inspector", ...(paneId !== undefined ? { paneId } : {}), intent }),
       false,
       decision,
     );
   }
 
   closeInspectorPane(paneId: string): Promise<null> {
+    return this.sendRequest<null>((id) => ({ type: "request", id, method: "close_inspector", paneId }));
+  }
+
+  dispatchAction(intent: ActionIntent, onDecision?: DecisionReceiver): Promise<ActionCenterSnapshot> {
+    return this.sendRequest<ActionCenterSnapshot>((id) => ({ type: "request", id, method: "dispatch_action", intent }), false, onDecision);
+  }
+
+  lookupWorkRatingContext(workId: string): Promise<WorkRatingContext | null> {
+    return this.sendRequest<WorkRatingContext | null>((id) => ({ type: "request", id, method: "lookup_work_rating_context", workId }));
+  }
+
+  openMediaFromView(tabId: string, viewPaneId: string, target: MediaOpenTarget): Promise<string | null> {
+    return this.sendRequest<string | null>((id) => ({ type: "request", id, method: "open_media_from_view", tabId, viewPaneId, target }));
+  }
+
+  reconcilePanes(): Promise<unknown | null> {
+    return this.sendRequest<unknown | null>((id) => ({ type: "request", id, method: "reconcile_panes" }));
+  }
+
+  reportPaneThumbnailRange(
+    paneId: string,
+    visibleStart: number,
+    visibleEnd: number,
+    prefetchPad = 8,
+    derivationKind: ThumbnailDerivationKind = "image_preview",
+    pixelTier: ThumbnailPixelTier = "small",
+  ): Promise<null> {
     return this.sendRequest<null>((id) => ({
-      type: "request",
-      id,
-      method: "close_inspector",
-      paneId,
+      type: "request", id, method: "report_pane_thumbnail_range", paneId, visibleStart, visibleEnd, prefetchPad, derivationKind, pixelTier,
     }));
   }
 
-  dispatchAction(
-    intent: ActionIntent,
-    onDecision?: DecisionReceiver,
-  ): Promise<ActionCenterSnapshot> {
-    return this.sendRequest<ActionCenterSnapshot>(
-      (id) => ({
-        type: "request",
-        id,
-        method: "dispatch_action",
-        intent,
-      }),
-      false,
-      onDecision,
-    );
+  loadListColumnPreferences(viewKey: string): Promise<ListColumnPreferences | null> {
+    return this.sendRequest<ListColumnPreferences | null>((id) => ({ type: "request", id, method: "load_list_column_preferences", viewKey }));
   }
 
-  resolveWorkRatingContext(workId: string): Promise<WorkRatingContext | null> {
-    return this.sendRequest<WorkRatingContext | null>((id) => ({
-      type: "request",
-      id,
-      method: "resolve_work_rating_context",
-      workId,
-    }));
+  saveListColumnPreferences(viewKey: string, prefs: ListColumnPreferences): Promise<null> {
+    return this.sendRequest<null>((id) => ({ type: "request", id, method: "save_list_column_preferences", viewKey, prefs }));
+  }
+
+  listPendingOrdinaryCommands(): Promise<readonly import("./command-journal.ts").PersistedCommandEntry[]> {
+    return this.sendRequest((id) => ({ type: "request", id, method: "list_pending_ordinary_commands" }));
+  }
+
+  findPendingSaveAsByCommandId(commandId: string): Promise<unknown | null> {
+    return this.sendRequest((id) => ({ type: "request", id, method: "find_pending_save_as_by_command_id", commandId }));
   }
 
   reconcilePending(): Promise<ActionCenterSnapshot> {
     return this.dispatchAction({ kind: "reconcile_pending" });
   }
 
-  dispatchEditor(
-    intent: ViewEditorIntent,
-    onDecision?: DecisionReceiver,
-  ): Promise<ViewEditorSnapshot | null> {
-    return this.sendRequest<ViewEditorSnapshot | null>(
-      (id) => ({
-        type: "request",
-        id,
-        method: "dispatch_editor",
-        intent,
-      }),
-      false,
-      onDecision,
+  dispatchEditor(intent: ViewEditorIntent, onDecision?: DecisionReceiver): Promise<ViewEditorSnapshot | null> {
+    return this.sendRequest<ViewEditorSnapshot | null>((id) => ({ type: "request", id, method: "dispatch_editor", intent }), false, onDecision);
+  }
+
+  dispatchActivity(intent: ActivityIntent, onDecision?: DecisionReceiver): Promise<ActivitySnapshot> {
+    return this.sendRequest<null>((id) => ({ type: "request", id, method: "dispatch_activity", intent }), false, onDecision).then(() =>
+      this.readRows("activity"),
     );
   }
 
-  dispatchActivity(
-    intent: ActivityIntent,
-    onDecision?: DecisionReceiver,
-  ): Promise<ActivitySnapshot> {
-    return this.sendRequest<null>(
-      (id) => ({
-        type: "request",
-        id,
-        method: "dispatch_activity",
-        intent,
-      }),
-      false,
-      onDecision,
-    ).then(() => this.readRows("activity"));
+  dispatchSubscriptions(intent: SubscriptionOpsIntent, onDecision?: DecisionReceiver): Promise<SubscriptionOpsSnapshot> {
+    return this.sendRequest<SubscriptionOpsSnapshot>((id) => ({ type: "request", id, method: "dispatch_subscriptions", intent }), false, onDecision);
   }
 
-  dispatchSubscriptions(
-    intent: SubscriptionOpsIntent,
-    onDecision?: DecisionReceiver,
-  ): Promise<SubscriptionOpsSnapshot> {
-    return this.sendRequest<SubscriptionOpsSnapshot>(
-      (id) => ({
-        type: "request",
-        id,
-        method: "dispatch_subscriptions",
-        intent,
-      }),
-      false,
-      onDecision,
-    );
+  dispatchRoutes(intent: RouteOpsIntent, onDecision?: DecisionReceiver): Promise<RouteOpsSnapshot> {
+    return this.sendRequest<RouteOpsSnapshot>((id) => ({ type: "request", id, method: "dispatch_routes", intent }), false, onDecision);
   }
 
-  dispatchRoutes(
-    intent: RouteOpsIntent,
-    onDecision?: DecisionReceiver,
-  ): Promise<RouteOpsSnapshot> {
-    return this.sendRequest<RouteOpsSnapshot>(
-      (id) => ({
-        type: "request",
-        id,
-        method: "dispatch_routes",
-        intent,
-      }),
-      false,
-      onDecision,
-    );
+  dispatchThumbnails(intent: Readonly<Record<string, unknown>>): Promise<ThumbnailWindowSnapshotLike | null> {
+    return this.sendRequest<ThumbnailWindowSnapshotLike | null>((id) => ({ type: "request", id, method: "dispatch_thumbnails", intent }));
   }
 
-  dispatchThumbnails(
-    intent: Readonly<Record<string, unknown>>,
-  ): Promise<ThumbnailWindowSnapshotLike | null> {
-    return this.sendRequest<ThumbnailWindowSnapshotLike | null>((id) => ({
-      type: "request",
-      id,
-      method: "dispatch_thumbnails",
-      intent,
-    }));
-  }
-
-  dispatchConnection(
-    intent: ConnectionIntent,
-    onDecision?: DecisionReceiver,
-  ): Promise<ConnectionSnapshot> {
-    return this.sendRequest<ConnectionSnapshot>(
-      (id) => ({
-        type: "request",
-        id,
-        method: "dispatch_connection",
-        intent,
-      }),
-      false,
-      onDecision,
-    );
+  dispatchConnection(intent: ConnectionIntent, onDecision?: DecisionReceiver): Promise<ConnectionSnapshot> {
+    return this.sendRequest<ConnectionSnapshot>((id) => ({ type: "request", id, method: "dispatch_connection", intent }), false, onDecision);
   }
 
   openMediaTarget(target: MediaOpenTargetInput): Promise<MediaOpenTargetResult> {
@@ -1985,13 +1793,33 @@ export function createWebTroveHostClient(
       await track(workerClient.dispatchAction(intent));
     },
 
-    resolveWorkRatingContext: async (workId) => {
+    lookupWorkRatingContext: async (workId) => {
       if (workerClient.isClosed || workerClient.isFailed) return null;
       try {
-        return await workerClient.resolveWorkRatingContext(workId);
+        return await workerClient.lookupWorkRatingContext(workId);
       } catch {
         return null;
       }
+    },
+
+    openMediaFromView: async (tabId, viewPaneId, target) => {
+      if (workerClient.isClosed || workerClient.isFailed) return null;
+      return track(workerClient.openMediaFromView(tabId, viewPaneId, target));
+    },
+
+    reportPaneThumbnailRange: async (paneId, visibleStart, visibleEnd, prefetchPad, derivationKind, pixelTier) => {
+      if (workerClient.isClosed || workerClient.isFailed) return;
+      await track(workerClient.reportPaneThumbnailRange(paneId, visibleStart, visibleEnd, prefetchPad, derivationKind, pixelTier));
+    },
+
+    loadListColumnPreferences: async (viewKey) => {
+      if (workerClient.isClosed || workerClient.isFailed) return null;
+      return workerClient.loadListColumnPreferences(viewKey);
+    },
+
+    saveListColumnPreferences: async (viewKey, prefs) => {
+      if (workerClient.isClosed || workerClient.isFailed) return;
+      await track(workerClient.saveListColumnPreferences(viewKey, prefs));
     },
 
     dispatchMediaStage: async (paneId, intent) => {

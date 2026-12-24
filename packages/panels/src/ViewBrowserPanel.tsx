@@ -24,6 +24,7 @@ import type {
   FieldDisplayValue,
   ItemVersion,
   RandomOrderRuleDescriptor,
+  RenderedRowGroup,
   RowFieldValue,
   SectionSnapshot,
   ViewFieldDisplay,
@@ -53,6 +54,8 @@ export interface ViewBrowserPanelBaseProps {
   readonly onReRandomize?: () => void;
   readonly onReRandomizeRule?: (ruleKey: string, definitionVersion: ItemVersion | null) => void;
   readonly onViewportAnchorChange?: (anchor: ViewportAnchorState) => void;
+  /** Sink 5: Reports only this pane's visible row index range `[visibleStart, visibleEnd)` to Rust coordinator. */
+  readonly onVisibleRangeChange?: (visibleStart: number, visibleEnd: number) => void;
   readonly restoreAnchor?: VirtualRestoreAnchor | null;
   readonly conflictMessage?: string | null;
   readonly onReloadDefinition?: () => void;
@@ -142,64 +145,56 @@ const LAYOUT_LABELS: Readonly<Record<ViewLayout, string>> = {
   column: "Column",
 };
 
-function pathStartsWith(
-  rowPath: readonly string[] | undefined,
-  prefix: readonly string[],
-): boolean {
-  if (!rowPath || rowPath.length < prefix.length) return false;
-  for (let i = 0; i < prefix.length; i += 1) {
-    if (rowPath[i] !== prefix[i]) return false;
-  }
-  return true;
-}
-
 /**
- * Project Rust `SectionSnapshot[]` onto `VirtualizedList`'s `VirtualListSection[]`
- * supporting both single-level date sections and 2-level similarity band + cluster headers.
+ * Sink 6: Project Rust `ViewSnapshot.rendered_groups` verbatim into `VirtualListSection[]`
+ * without client-side `group_path` splitting or ancestor deduplication.
+ *
+ * Falls back to flat `sections` only when a test fixture omits `rendered_groups`.
  */
 function buildVirtualSections(
+  renderedGroups: readonly RenderedRowGroup[] | undefined,
   sections: readonly SectionSnapshot[],
   rows: readonly ViewRow[],
 ): readonly VirtualListSection[] {
-  if (sections.length === 0) return [];
-  const anyRowHasGroupPath = rows.some((r) => (r.group_path?.length ?? 0) > 0);
-  const result: VirtualListSection[] = [];
-
-  for (const section of sections) {
-    const path = section.path ?? [];
-    let startIndex = 0;
-    let count = section.total_items;
-
-    if (anyRowHasGroupPath && path.length > 0) {
-      let firstMatch = -1;
-      let matchCount = 0;
-      for (let i = 0; i < rows.length; i += 1) {
-        if (pathStartsWith(rows[i]?.group_path, path)) {
-          if (firstMatch < 0) firstMatch = i;
-          matchCount += 1;
-        }
+  if (renderedGroups && renderedGroups.length > 0) {
+    const result: VirtualListSection[] = [];
+    for (const group of renderedGroups) {
+      for (const ancestor of group.ancestor_headers ?? []) {
+        result.push({
+          id: ancestor.section_id,
+          title: ancestor.label,
+          startIndex: group.flat_row_offset,
+          count: 0,
+          level: ancestor.level,
+          continuedFromPrevious: ancestor.continued_from_previous,
+          totalItems: ancestor.total_items,
+        });
       }
-      if (firstMatch >= 0) {
-        startIndex = firstMatch;
-        count = matchCount;
-      } else {
-        startIndex = rows.length;
-        count = 0;
+      if (group.header) {
+        result.push({
+          id: group.header.section_id,
+          title: group.header.label,
+          startIndex: group.flat_row_offset,
+          count: group.row_count,
+          level: group.header.level,
+          continuedFromPrevious: group.header.continued_from_previous,
+          totalItems: group.header.total_items,
+        });
       }
     }
-
-    result.push({
-      id: section.section_id,
-      title: section.label,
-      startIndex,
-      count,
-      level: section.level,
-      continuedFromPrevious: section.continued_from_previous,
-      totalItems: section.total_items,
-    });
+    return result;
   }
 
-  return result;
+  if (sections.length === 0) return [];
+  return sections.map((section) => ({
+    id: section.section_id,
+    title: section.label,
+    startIndex: 0,
+    count: Math.min(section.total_items, rows.length),
+    level: section.level,
+    continuedFromPrevious: section.continued_from_previous,
+    totalItems: section.total_items,
+  }));
 }
 
 function formatRandomRuleLabel(rule: RandomOrderRuleDescriptor): string {
@@ -226,6 +221,7 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
     onReRandomize,
     onReRandomizeRule,
     onViewportAnchorChange,
+    onVisibleRangeChange,
     restoreAnchor,
     conflictMessage,
     onReloadDefinition,
@@ -399,17 +395,21 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
     return snapshot.source_kind !== "works";
   }, [presentationFieldKeys, snapshot.source_kind]);
 
-  const rowsById = useMemo(() => {
-    const map = new Map<string, ViewRow>();
-    for (const row of snapshotRows) {
-      map.set(row.row_id, row);
+  const { rowsById, rowIndexById } = useMemo(() => {
+    const byId = new Map<string, ViewRow>();
+    const indexById = new Map<string, number>();
+    for (let i = 0; i < snapshotRows.length; i += 1) {
+      const row = snapshotRows[i];
+      if (!row) continue;
+      byId.set(row.row_id, row);
+      indexById.set(row.row_id, i);
     }
-    return map;
+    return { rowsById: byId, rowIndexById: indexById };
   }, [snapshotRows]);
 
   const virtualSections = useMemo(
-    () => buildVirtualSections(snapshotSections, snapshotRows),
-    [snapshotRows, snapshotSections],
+    () => buildVirtualSections(snapshot.rendered_groups, snapshotSections, snapshotRows),
+    [snapshot.rendered_groups, snapshotRows, snapshotSections],
   );
 
   const headerColumns = useMemo<ListHeaderColumn[]>(
@@ -478,6 +478,20 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
 
   const handleViewportChange = useCallback(
     (change: VirtualViewportChange) => {
+      if (onVisibleRangeChange && change.visibleKeys.length > 0) {
+        let minIdx = Number.POSITIVE_INFINITY;
+        let maxIdx = -1;
+        for (const key of change.visibleKeys) {
+          const idx = rowIndexById.get(key);
+          if (idx !== undefined) {
+            if (idx < minIdx) minIdx = idx;
+            if (idx > maxIdx) maxIdx = idx;
+          }
+        }
+        if (maxIdx >= minIdx && Number.isFinite(minIdx)) {
+          onVisibleRangeChange(minIdx, maxIdx + 1);
+        }
+      }
       if (!onViewportAnchorChange || !change.firstVisibleKey) return;
       onViewportAnchorChange({
         first_visible_row_id: change.firstVisibleKey,
@@ -485,7 +499,7 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
         visible_row_ids: change.visibleKeys,
       });
     },
-    [onViewportAnchorChange],
+    [onViewportAnchorChange, onVisibleRangeChange, rowIndexById],
   );
 
   const activateRow = useCallback(
@@ -1137,7 +1151,9 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
             loading={phase.phase === "loading"}
             onReachEnd={handleReachEnd}
             onReachStart={handleReachStart}
-            {...(onViewportAnchorChange ? { onViewportChange: handleViewportChange } : {})}
+            {...(onViewportAnchorChange || onVisibleRangeChange
+              ? { onViewportChange: handleViewportChange }
+              : {})}
             restoreAnchor={effectiveRestoreAnchor}
             selectedKey={snapshot.selection ?? null}
             onSelectKey={(rowId) => onIntent({ kind: "select", row_id: rowId })}

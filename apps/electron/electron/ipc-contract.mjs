@@ -25,11 +25,16 @@ export const IPC_CHANNELS = Object.freeze({
   SET_VIEWPORT_ANCHOR: "trove:set-viewport-anchor",
   RELOAD_VIEW_DEFINITION: "trove:reload-view-definition",
   DISPATCH_VIEW_ROW_ACTION: "trove:dispatch-view-row-action",
+  OPEN_MEDIA_FROM_VIEW: "trove:open-media-from-view",
   OPEN_MEDIA_SEQUENCE_FROM_VIEW: "trove:open-media-sequence-from-view",
   OPEN_VIEW_EDITOR: "trove:open-view-editor",
   CLOSE_VIEW_EDITOR: "trove:close-view-editor",
   RECONCILE_PENDING_SAVE_AS: "trove:reconcile-pending-save-as",
-  RESOLVE_WORK_RATING_CONTEXT: "trove:resolve-work-rating-context",
+  LOOKUP_WORK_RATING_CONTEXT: "trove:lookup-work-rating-context",
+  RECONCILE_PANES: "trove:reconcile-panes",
+  REPORT_PANE_THUMBNAIL_RANGE: "trove:report-pane-thumbnail-range",
+  LOAD_LIST_COLUMN_PREFERENCES: "trove:load-list-column-preferences",
+  SAVE_LIST_COLUMN_PREFERENCES: "trove:save-list-column-preferences",
   REQUEST_THUMBNAIL: "trove:request-thumbnail",
   LIST_PENDING_SAVE_AS: "trove:list-pending-save-as",
   RECORD_PENDING_SAVE_AS: "trove:record-pending-save-as",
@@ -815,13 +820,85 @@ export function validateOpenViewEditorRequest(request = {}) {
   };
 }
 
-export function validateResolveWorkRatingContextRequest(request) {
+export function validateLookupWorkRatingContextRequest(request) {
   if (!request || typeof request !== "object") {
-    throw new TypeError("resolveWorkRatingContext request must be an object");
+    throw new TypeError("lookupWorkRatingContext request must be an object");
   }
   return {
     workId: assertNonEmptyString(request.workId, "workId"),
   };
+}
+
+export function validateOpenMediaFromViewRequest(request) {
+  if (!request || typeof request !== "object") {
+    throw new TypeError("openMediaFromView request must be an object");
+  }
+  const tabId = assertNonEmptyString(request.tabId, "tabId");
+  const viewPaneId = normalizeHandleId("view", request.viewPaneId);
+  let targetJson = assertOptionalString(request.targetJson, "targetJson");
+  if (targetJson == null) {
+    if (!request.target || typeof request.target !== "object") {
+      throw new TypeError("openMediaFromView requires target or targetJson");
+    }
+    targetJson = JSON.stringify(request.target);
+  } else {
+    JSON.parse(targetJson);
+  }
+  return { tabId, viewPaneId, targetJson };
+}
+
+export function validateReportPaneThumbnailRangeRequest(request) {
+  if (!request || typeof request !== "object") {
+    throw new TypeError("reportPaneThumbnailRange request must be an object");
+  }
+  const paneId = normalizeHandleId("view", request.paneId);
+  const visibleStart = request.visibleStart;
+  const visibleEnd = request.visibleEnd;
+  const prefetchPad = request.prefetchPad ?? 8;
+  if (!Number.isSafeInteger(visibleStart) || visibleStart < 0) {
+    throw new TypeError("visibleStart must be a non-negative safe integer");
+  }
+  if (!Number.isSafeInteger(visibleEnd) || visibleEnd < visibleStart) {
+    throw new TypeError("visibleEnd must be an integer >= visibleStart");
+  }
+  if (!Number.isSafeInteger(prefetchPad) || prefetchPad < 0 || prefetchPad > 256) {
+    throw new TypeError("prefetchPad must be an integer between 0 and 256");
+  }
+  const derivationKind = request.derivationKind ?? "image_preview";
+  if (!THUMBNAIL_DERIVATION_KINDS.has(derivationKind)) {
+    throw new TypeError(`Unsupported thumbnail derivationKind: ${String(derivationKind)}`);
+  }
+  const pixelTier = request.pixelTier ?? "small";
+  if (!THUMBNAIL_PIXEL_TIERS.has(pixelTier)) {
+    throw new TypeError(`Unsupported thumbnail pixelTier: ${String(pixelTier)}`);
+  }
+  return { paneId, visibleStart, visibleEnd, prefetchPad, derivationKind, pixelTier };
+}
+
+export function validateLoadListColumnPreferencesRequest(request) {
+  if (!request || typeof request !== "object") {
+    throw new TypeError("loadListColumnPreferences request must be an object");
+  }
+  return {
+    viewKey: assertNonEmptyString(request.viewKey, "viewKey"),
+  };
+}
+
+export function validateSaveListColumnPreferencesRequest(request) {
+  if (!request || typeof request !== "object") {
+    throw new TypeError("saveListColumnPreferences request must be an object");
+  }
+  const viewKey = assertNonEmptyString(request.viewKey, "viewKey");
+  let prefsJson = assertOptionalString(request.prefsJson, "prefsJson");
+  if (prefsJson == null) {
+    if (!request.prefs || typeof request.prefs !== "object") {
+      throw new TypeError("saveListColumnPreferences requires prefs or prefsJson");
+    }
+    prefsJson = JSON.stringify(request.prefs);
+  } else {
+    JSON.parse(prefsJson);
+  }
+  return { viewKey, prefsJson };
 }
 
 function validateThumbnailRequestItem(item, label) {

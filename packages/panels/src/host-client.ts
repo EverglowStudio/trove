@@ -14,12 +14,15 @@ import type {
   LayoutChrome,
   LayoutRect,
   ListColumnPreferences,
+  MediaOpenTarget,
   MediaStageIntent,
   MediaStageSnapshot,
   RouteOpsIntent,
   RouteOpsSnapshot,
   SubscriptionOpsIntent,
   SubscriptionOpsSnapshot,
+  ThumbnailDerivationKind,
+  ThumbnailPixelTier,
   ViewAnchor,
   ViewEditorIntent,
   ViewEditorSnapshot,
@@ -27,6 +30,7 @@ import type {
   ViewLayout,
   ViewSessionSnapshot,
   ViewportAnchorState,
+  WorkRatingContext as GeneratedWorkRatingContext,
   WorkspaceIntent,
   WorkspaceSnapshot,
 } from "./types.ts";
@@ -61,11 +65,8 @@ export interface TroveHostCapabilities {
   readonly disabledReasons?: TroveHostCapabilityReasons;
 }
 
-export interface WorkRatingContext {
-  readonly work_id: string;
-  readonly expected_version: ItemVersion;
+export interface WorkRatingContext extends Omit<GeneratedWorkRatingContext, "previous_rating100"> {
   readonly previous_rating100: number | null;
-  readonly binding_id?: string | null;
   readonly active_filter_may_exclude?: boolean;
 }
 
@@ -140,21 +141,48 @@ export interface TroveHostClient {
   dispatchInspector(paneId: string, intent: InspectorIntent): Promise<void>;
   dispatchActionCenter(intent: ActionIntent): Promise<void>;
   /**
-   * Optional host lookup returning authoritative OCC `expected_version` and
-   * `previous_rating100` for a Work (used by keyboard rating shortcuts when
-   * the focused media stage target is not present in the active view window).
+   * Authoritative host lookup backed by Rust `TroveUiCoordinatorHandle.resolve_work_rating_context_json`
+   * returning OCC `expected_version` and `previous_rating100` for a Work (used by keyboard rating
+   * shortcuts when the focused media stage target is not present in the active view window).
    */
-  resolveWorkRatingContext?(
+  lookupWorkRatingContext?(
     workId: string,
   ): Promise<WorkRatingContext | null> | WorkRatingContext | null;
 
   dispatchMediaStage(paneId: string, intent: MediaStageIntent): Promise<void>;
+  /**
+   * Sink 2: Route `View -> Workspace -> MediaStage` opening atomically through Rust
+   * `TroveUiCoordinatorHandle.open_media_from_view_json`.
+   */
+  openMediaFromView?(
+    tabId: string,
+    viewPaneId: string,
+    target: MediaOpenTarget,
+  ): Promise<string | null>;
   openMediaSequenceFromView(
     paneId: string,
     sessionId: string,
     rowId: string,
     memberIndex?: number | null,
   ): Promise<void>;
+
+  /**
+   * Sink 5: Report only this pane's visible index range `[visibleStart, visibleEnd)` to Rust
+   * `TroveUiCoordinatorHandle.report_pane_thumbnail_range` for multi-pane aggregation.
+   */
+  reportPaneThumbnailRange?(
+    paneId: string,
+    visibleStart: number,
+    visibleEnd: number,
+    prefetchPad?: number,
+    derivationKind?: ThumbnailDerivationKind,
+    pixelTier?: ThumbnailPixelTier,
+  ): Promise<void>;
+
+  /** Sink 9b: Load persisted list column preferences from Rust `UiStoragePort`. */
+  loadListColumnPreferences?(viewKey: string): Promise<ListColumnPreferences | null>;
+  /** Sink 9b: Save list column preferences to Rust `UiStoragePort`. */
+  saveListColumnPreferences?(viewKey: string, prefs: ListColumnPreferences): Promise<void>;
 
   openViewEditor(existingViewId?: string | null): Promise<void>;
   dispatchViewEditor(intent: ViewEditorIntent): Promise<void>;

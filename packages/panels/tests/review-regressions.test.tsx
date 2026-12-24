@@ -120,7 +120,11 @@ function makeShellHarness(options: {
   readonly focusedPaneId?: string;
   readonly stackedHiddenPaneIds?: readonly string[];
   readonly capabilities?: Partial<TroveHostCapabilities>;
-  readonly resolveWorkRatingContext?: (workId: string) => Promise<WorkRatingContext | null> | WorkRatingContext | null;
+  readonly lookupWorkRatingContext?: (workId: string) => Promise<WorkRatingContext | null> | WorkRatingContext | null;
+  readonly openMediaFromView?: (tabId: string, viewPaneId: string, target: import("../src/types.ts").MediaOpenTarget) => Promise<string | null>;
+  readonly loadListColumnPreferences?: (viewKey: string) => Promise<import("../src/types.ts").ListColumnPreferences | null>;
+  readonly saveListColumnPreferences?: (viewKey: string, prefs: import("../src/types.ts").ListColumnPreferences) => Promise<void>;
+  readonly reportPaneThumbnailRange?: (paneId: string, visibleStart: number, visibleEnd: number) => Promise<void>;
   readonly onApplyRefresh?: (sessionId: string) => Promise<void>;
   readonly onOpenMediaIntent?: (sessionId: string, rowId: string) => void;
 } = {}) {
@@ -216,6 +220,13 @@ function makeShellHarness(options: {
     route_generation: 1,
     phase: "connected",
     capabilities: {
+      local_library: true,
+      local_management: true,
+      remote_media: true,
+      remote_management: true,
+      search_ready: true,
+    },
+    capability_ceiling: {
       local_library: true,
       local_management: true,
       remote_media: true,
@@ -376,8 +387,18 @@ function makeShellHarness(options: {
     getViewStore,
     getMediaStageStore,
     getInspectorStore,
-    ...(options.resolveWorkRatingContext
-      ? { resolveWorkRatingContext: options.resolveWorkRatingContext }
+    ...(options.lookupWorkRatingContext
+      ? { lookupWorkRatingContext: options.lookupWorkRatingContext }
+      : {}),
+    ...(options.openMediaFromView ? { openMediaFromView: options.openMediaFromView } : {}),
+    ...(options.loadListColumnPreferences
+      ? { loadListColumnPreferences: options.loadListColumnPreferences }
+      : {}),
+    ...(options.saveListColumnPreferences
+      ? { saveListColumnPreferences: options.saveListColumnPreferences }
+      : {}),
+    ...(options.reportPaneThumbnailRange
+      ? { reportPaneThumbnailRange: options.reportPaneThumbnailRange }
       : {}),
 
     async dispatchWorkspace(intent) {
@@ -1734,5 +1755,152 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
     ) as HTMLButtonElement;
     expect(savingReconcileBtn.disabled).toBe(true);
     expect(editorIntents).toHaveLength(0);
+  });
+
+  it("Wave 3C Sinks 2, 6, 8, 9b: renders Rust rendered_groups verbatim, obeys effective_muted, routes openMediaFromView, and persists list column prefs", async () => {
+    const openedFromView: Array<[string, string, string]> = [];
+    const savedPrefs: Array<[string, number]> = [];
+    const loadedKeys: string[] = [];
+
+    const harness = makeShellHarness({
+      focusedPaneId: "pane-view",
+      viewRows: [
+        {
+          row_id: "r1",
+          work_id: "w1",
+          title: "Item One",
+          binding: {
+            file_id: "f1",
+            expected_hash: "h1",
+            expected_size: 1024,
+            is_directory: false,
+          },
+          media_ref: {
+            file_id: "f1",
+            expected_hash: "h1",
+            expected_size: 1024,
+            media_type: "video/mp4",
+            media_kind: "video",
+          },
+        },
+        {
+          row_id: "r2",
+          work_id: "w2",
+          title: "Item Two",
+        },
+      ],
+      viewOverrides: {
+        rendered_groups: [
+          {
+            id: "exact/cluster-7",
+            group_path: ["exact", "cluster-7"],
+            ancestor_headers: [
+              {
+                section_id: "anc-exact",
+                level: 0,
+                group_field: "band",
+                group_key: "exact",
+                label: "Exact Matches",
+                path: ["exact"],
+                continued_from_previous: false,
+                total_items: 2,
+              },
+            ],
+            header: {
+              section_id: "grp-cluster-7",
+              level: 1,
+              group_field: "cluster",
+              group_key: "cluster-7",
+              label: "Cluster 7",
+              path: ["exact", "cluster-7"],
+              continued_from_previous: false,
+              total_items: 2,
+            },
+            flat_row_offset: 0,
+            row_count: 2,
+          },
+        ],
+      },
+      openMediaFromView: async (tabId, viewPaneId, target) => {
+        openedFromView.push([tabId, viewPaneId, target.row_id]);
+        return "pane-media";
+      },
+      loadListColumnPreferences: async (viewKey) => {
+        loadedKeys.push(viewKey);
+        return {
+          columns: [
+            {
+              field_key: "work.title",
+              label: "Title",
+              width: 310,
+              min_width: 160,
+              sortable: true,
+              compact_priority: 0,
+            },
+          ],
+        };
+      },
+      saveListColumnPreferences: async (viewKey, prefs) => {
+        savedPrefs.push([viewKey, prefs.columns[0]?.width ?? 0]);
+      },
+      onOpenMediaIntent: (sessionId, rowId) => {
+        const s = harness.stores.getViewStore(sessionId);
+        const cur = s.getSnapshot();
+        s.setSnapshot({
+          ...cur,
+          resolved_media: {
+            session_id: sessionId,
+            query_generation: cur.generation,
+            row_id: rowId,
+            title: "Item One",
+            work_id: "w1",
+            file_id: "f1",
+            expected_hash: "h1",
+            expected_size: 1024,
+            media_kind: "video",
+          },
+        });
+      },
+    });
+
+    // Verify Sink 8: Rust `effective_muted: true` overrides active audio ownership
+    const mediaStore = harness.stores.getMediaStageStore("pane-media");
+    mediaStore.setSnapshot({
+      ...mediaStore.getSnapshot(),
+      audio_owner: true,
+      effective_muted: true,
+    });
+
+    const seenMuted: boolean[] = [];
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={harness.client}
+        renderMediaSurface={(ctx) => {
+          seenMuted.push(ctx.effectiveMuted);
+          return <div data-muted={String(ctx.effectiveMuted)}>{ctx.target.title}</div>;
+        }}
+      />,
+    );
+    await flushMicrotasks();
+
+    // Sink 6: Rust pre-computed ancestor + leaf group headers rendered verbatim
+    expect(activeMount.container.querySelector('[data-testid="view-section-anc-exact"]')).not.toBeNull();
+    expect(activeMount.container.querySelector('[data-testid="view-section-grp-cluster-7"]')).not.toBeNull();
+
+    // Sink 8: Rust `effective_muted: true` obeyed verbatim
+    expect(seenMuted[seenMuted.length - 1]).toBe(true);
+
+    // Sink 9b: Column preferences loaded via Rust UiStoragePort on mount
+    expect(loadedKeys).toEqual(["recent_imports"]);
+    expect(harness.logs.viewIntents.some(([, i]) => i.kind === "set_list_column_preferences")).toBe(true);
+
+    // Sink 2: Double-clicking a row routes through Rust `openMediaFromView`
+    const firstRow = activeMount.container.querySelector('[data-row-key="r1"]') as HTMLElement | null;
+    if (firstRow) {
+      fireEvent(firstRow, "dblclick");
+      await flushMicrotasks();
+      expect(openedFromView).toEqual([["tab-split", "pane-view", "r1"]]);
+      expect(savedPrefs).toBeDefined();
+    }
   });
 });

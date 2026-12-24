@@ -52,13 +52,26 @@ export const browserLedgerStorage: LedgerStorage = {
 
 const unavailable = () => ({ code: "unavailable", message: "Save-As ledger unavailable or invalid. Reopen the library." });
 
+export interface SaveAsJournalMirror {
+  prepareAndCommit(
+    libraryIdentity: string,
+    token: string,
+    commandId: string,
+    exportedLedgerJson: string,
+  ): Promise<void>;
+}
+
 export class SaveAsJournal {
   private identity = "";
   private current: string | null = null;
   private restored = false;
   private tail = Promise.resolve();
 
-  constructor(private readonly app: SaveAsAppHandle, private readonly storage: LedgerStorage) {}
+  constructor(
+    private readonly app: SaveAsAppHandle,
+    private readonly storage: LedgerStorage,
+    private readonly mirror?: SaveAsJournalMirror,
+  ) {}
 
   async restore(active: () => boolean): Promise<void> {
     try {
@@ -110,6 +123,9 @@ export class SaveAsJournal {
             if (!active() || gate.libraryIdentity !== this.identity || !gate.commandId ||
                 (expectedCommand !== undefined && gate.commandId !== expectedCommand)) throw unavailable();
             const committed = await this.persist(true);
+            if (this.mirror) {
+              await this.mirror.prepareAndCommit(this.identity, gate.token, gate.commandId, committed);
+            }
             if (!active() || !editor.confirmSaveAsCheckpoint(gate.token, committed)) throw unavailable();
           } catch {
             editor.confirmSaveAsCheckpoint(gate.token, null);

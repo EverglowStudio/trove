@@ -46,6 +46,8 @@ import type {
   ItemVersion,
   LayoutChrome,
   LayoutRect,
+  ListColumnPreferences,
+  MediaOpenTarget,
   MediaStageIntent,
   MediaStageSnapshot,
   Pane,
@@ -53,6 +55,8 @@ import type {
   RouteOpsSnapshot,
   SubscriptionOpsIntent,
   SubscriptionOpsSnapshot,
+  ThumbnailDerivationKind,
+  ThumbnailPixelTier,
   UiError,
   UiErrorCode,
   ViewEditorIntent,
@@ -95,18 +99,26 @@ import {
 import {
   createMemoryCommandJournalStorage,
   createMemoryOpaqueLedgerStorage,
+  createMemoryUiStoragePort,
   matchesCommand,
   persistedEntryToActionRecord,
   sha256Hex,
   WebCommandJournal,
 } from "./command-journal.ts";
-import type { PersistedCommandEntry, WebOpaqueLedgerStorage } from "./command-journal.ts";
+import type {
+  PersistedCommandEntry,
+  RustCommandJournalHandle,
+  WebOpaqueLedgerStorage,
+  WebUiStoragePort,
+} from "./command-journal.ts";
 import {
   parseAndSanitizeRoutesSnapshot,
   parseAndSanitizeSubscriptionsSnapshot,
   sanitizeManagementUiError,
   type WebManagementOpsExecutor,
+  type WebUiManagementTransportCallback,
   type WorkerManagementOpsSessionHandle,
+  type WorkerPortableManagementHandle,
 } from "./management-bridge.ts";
 import type {
   ListedViewsResult,
@@ -338,8 +350,43 @@ export interface WorkerUniFfiMediaOpenTarget {
   readonly mediaType: string;
 }
 
+export interface WorkerCoordinatorHandle {
+  readonly reconcilePanesJson?: () => Promise<string>;
+  readonly openMediaFromViewJson?: (
+    tabId: string,
+    viewPaneId: string,
+    targetJson: string,
+  ) => Promise<string | null>;
+  readonly reportPaneThumbnailRange?: (
+    paneId: string,
+    visibleStart: number,
+    visibleEnd: number,
+    prefetchPad: number,
+    derivationKindJson: string,
+    pixelTierJson: string,
+  ) => Promise<void>;
+  readonly acknowledgeThumbnailBatch?: (tasks: WorkerTaskRef[]) => number;
+  readonly close: () => Promise<WorkerSessionCloseReport>;
+  readonly [key: string]: unknown;
+}
+
 export interface WorkerUiAppHandle {
   readonly openWorkspace?: (persistedJson: string | null) => WorkerWorkspaceSessionHandle;
+  readonly openCoordinator?: (
+    persistedJson: string | null,
+    storePath: string | null,
+  ) => WorkerCoordinatorHandle;
+  readonly attachStoragePort?: (port: WebUiStoragePort) => void;
+  readonly openCommandJournalWithPort?: (port: WebUiStoragePort) => RustCommandJournalHandle;
+  readonly loadListColumnPreferencesJson?: (scopeKey: string) => string | null;
+  readonly saveListColumnPreferencesJson?: (scopeKey: string, prefsJson: string) => void;
+  readonly openPortableManagement?: (
+    managementNodeId: string | null,
+  ) => WorkerPortableManagementHandle;
+  readonly openPortableManagementWithTransport?: (
+    managementNodeId: string | null,
+    callback: WebUiManagementTransportCallback,
+  ) => WorkerPortableManagementHandle;
   readonly openConnection: () => WorkerSessionHandle;
   readonly openView: (
     sessionId: string,
@@ -456,6 +503,7 @@ export interface WorkerWasmBackend {
 export interface TroveWorkerRuntimeOptions {
   readonly ledgerStorage?: LedgerStorage;
   readonly commandJournal?: WebCommandJournal;
+  readonly storagePort?: WebUiStoragePort;
   readonly opaqueLedgerStorage?: WebOpaqueLedgerStorage;
   /** Atomic opaque persistence store for Rust `TroveUiWorkspace.persistJson()`. */
   readonly workspaceStateStorage?: WebOpaqueLedgerStorage;
@@ -556,11 +604,26 @@ interface DetachedResources {
   readonly activityPump: ActiveSessionPump | null;
   readonly subscriptionsPump: ActiveSessionPump<WorkerManagementOpsSessionHandle> | null;
   readonly routesPump: ActiveSessionPump<WorkerManagementOpsSessionHandle> | null;
+  readonly coordinator: WorkerCoordinatorHandle | null;
+  readonly commandJournalHandle: RustCommandJournalHandle | null;
+  readonly portableManagement: WorkerPortableManagementHandle | null;
   readonly activityExecutor: WebManagementActivityExecutor | null;
   readonly managementOpsExecutor: WebManagementOpsExecutor | null;
   readonly media: RetainedMediaHandle | null;
   readonly app: WorkerUiAppHandle | null;
   readonly library: WorkerLibraryHandle | null;
+}
+
+function getRustFfiMethod(
+  handle: unknown,
+  snakeName: string,
+): ((...args: unknown[]) => unknown) | null {
+  if (!handle || typeof handle !== "object") return null;
+  const obj = handle as Record<string, unknown>;
+  const camelName = snakeName.replace(/_([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
+  if (typeof obj[camelName] === "function") return (obj[camelName] as (...a: unknown[]) => unknown).bind(obj);
+  if (typeof obj[snakeName] === "function") return (obj[snakeName] as (...a: unknown[]) => unknown).bind(obj);
+  return null;
 }
 
 interface MediaStagePendingWorkDirective {
@@ -1220,11 +1283,15 @@ export class TroveWorkerRuntime {
 
   private library: WorkerLibraryHandle | null = null;
   private app: WorkerUiAppHandle | null = null;
+  private coordinatorHandle: WorkerCoordinatorHandle | null = null;
+  private commandJournalHandle: RustCommandJournalHandle | null = null;
+  private portableManagementHandle: WorkerPortableManagementHandle | null = null;
   private activityExecutor: WebManagementActivityExecutor | null = null;
   private managementOpsExecutor: WebManagementOpsExecutor | null = null;
   private activeMediaHandle: RetainedMediaHandle | null = null;
   private activeWorkspaceId: string | null = null;
   private activeLibraryIdentityKey: string | null = null;
+  private readonly storagePort: WebUiStoragePort;
 
   private connectionPump: ActiveSessionPump | null = null;
   private workspacePump: ActiveSessionPump<WorkerWorkspaceSessionHandle> | null = null;
@@ -1246,7 +1313,6 @@ export class TroveWorkerRuntime {
 
   private viewCounter = 0;
   private mediaHandleCounter = 0;
-  private fallbackPaneSeq = 10;
   private connectEpoch = 0;
   private nextHandleId = 0;
   private opfsSupported = true;
@@ -1311,6 +1377,7 @@ export class TroveWorkerRuntime {
     private readonly emit: (message: WorkerOutboundMessage) => void,
     options: TroveWorkerRuntimeOptions = {},
   ) {
+    this.storagePort = options.storagePort ?? createMemoryUiStoragePort();
     this.commandJournal =
       options.commandJournal ?? new WebCommandJournal(createMemoryCommandJournalStorage());
     this.opaqueLedgerStorage =
@@ -1636,8 +1703,29 @@ export class TroveWorkerRuntime {
         return this.closeInspectorPane(request.paneId);
       case "dispatch_action":
         return this.dispatchAction(request.intent, receipt);
-      case "resolve_work_rating_context":
-        return this.resolveWorkRatingContext(request.workId);
+      case "lookup_work_rating_context":
+        return this.lookupWorkRatingContext(request.workId);
+      case "open_media_from_view":
+        return this.openMediaFromView(request.tabId, request.viewPaneId, request.target);
+      case "reconcile_panes":
+        return this.reconcilePanes();
+      case "report_pane_thumbnail_range":
+        return this.reportPaneThumbnailRange(
+          request.paneId,
+          request.visibleStart,
+          request.visibleEnd,
+          request.prefetchPad ?? 8,
+          request.derivationKind ?? "image_preview",
+          request.pixelTier ?? "small",
+        );
+      case "load_list_column_preferences":
+        return this.loadListColumnPreferences(request.viewKey);
+      case "save_list_column_preferences":
+        return this.saveListColumnPreferences(request.viewKey, request.prefs);
+      case "list_pending_ordinary_commands":
+        return this.activeWorkspaceId ? this.commandJournal.loadWorkspace(this.activeWorkspaceId) : [];
+      case "find_pending_save_as_by_command_id":
+        return this.findPendingSaveAsByCommandId(request.commandId);
       case "dispatch_editor":
         return this.dispatchEditor(request.intent, receipt);
       case "dispatch_activity":
@@ -2003,6 +2091,11 @@ export class TroveWorkerRuntime {
               directive,
               JSON.stringify({ kind: "lease_released", lease_id: work.lease_id }),
             );
+            if (directive.session_id !== undefined) {
+              this.coordinatorHandle?.acknowledgeThumbnailBatch?.([
+                { sessionId: directive.session_id, generation: BigInt(directive.generation ?? 0), taskId: BigInt(directive.task_id) },
+              ]);
+            }
             if (env && !this.closed && this.isActivePump(pump)) {
               this.tryPublishRustEnvelope("thumbnails", env, pump);
             }
@@ -2020,6 +2113,11 @@ export class TroveWorkerRuntime {
               directive,
               JSON.stringify({ kind: "cache_evicted", key: work.key }),
             );
+            if (directive.session_id !== undefined) {
+              this.coordinatorHandle?.acknowledgeThumbnailBatch?.([
+                { sessionId: directive.session_id, generation: BigInt(directive.generation ?? 0), taskId: BigInt(directive.task_id) },
+              ]);
+            }
             if (env && !this.closed && this.isActivePump(pump)) {
               this.tryPublishRustEnvelope("thumbnails", env, pump);
             }
@@ -2686,6 +2784,24 @@ export class TroveWorkerRuntime {
     return entry;
   }
 
+  private async finalizeStoppedPump(pump: ActiveSessionPump, errors: string[]): Promise<void> {
+    try {
+      await pump.stream.cancel?.();
+    } catch (error) {
+      if (!this.backend.isCancelledError?.(error)) errors.push(`${pump.name} stream cancel failed: ${String(error)}`);
+    }
+    try {
+      await pump.pump;
+    } catch (error) {
+      if (!this.backend.isCancelledError?.(error)) errors.push(`${pump.name} pump drain failed: ${String(error)}`);
+    }
+    try {
+      this.backend.releaseReference?.(pump.handle);
+    } catch (error) {
+      errors.push(`${pump.name} release failed: ${String(error)}`);
+    }
+  }
+
   private async stopSessionPump(
     pump: ActiveSessionPump | null,
     errors: string[],
@@ -2695,40 +2811,16 @@ export class TroveWorkerRuntime {
     pump.cancelling = true;
     for (const wake of pump.waiting) wake();
     pump.waiting.clear();
-    if (pump.ledger) {
-      await pump.ledger.flush().catch(() => errors.push("Save-As checkpoint drain failed"));
-    }
+    if (pump.ledger) await pump.ledger.flush().catch(() => errors.push("Save-As checkpoint drain failed"));
     try {
       const report = await pump.handle.close();
-      if (pump.ledger) {
-        await pump.ledger.flush().catch(() => errors.push("Save-As ledger flush failed"));
-      }
+      if (pump.ledger) await pump.ledger.flush().catch(() => errors.push("Save-As ledger flush failed"));
       drainedSessions.push(pump.name);
-      if (!report.clean) {
-        errors.push(...report.errors);
-      }
+      if (!report.clean) errors.push(...report.errors);
     } catch (error) {
       errors.push(`${pump.name} close failed: ${String(error)}`);
     }
-    try {
-      await pump.stream.cancel?.();
-    } catch (error) {
-      if (!this.backend.isCancelledError?.(error)) {
-        errors.push(`${pump.name} stream cancel failed: ${String(error)}`);
-      }
-    }
-    try {
-      await pump.pump;
-    } catch (error) {
-      if (!this.backend.isCancelledError?.(error)) {
-        errors.push(`${pump.name} pump drain failed: ${String(error)}`);
-      }
-    }
-    try {
-      this.backend.releaseReference?.(pump.handle);
-    } catch (error) {
-      errors.push(`${pump.name} release failed: ${String(error)}`);
-    }
+    await this.finalizeStoppedPump(pump, errors);
   }
 
   private readonly handledWorkspaceTaskIds = new Set<string>();
@@ -3011,26 +3103,7 @@ export class TroveWorkerRuntime {
     } catch (error) {
       errors.push(`${pump.name} close failed: ${String(error)}`);
     }
-
-    try {
-      await pump.stream.cancel?.();
-    } catch (error) {
-      if (!this.backend.isCancelledError?.(error)) {
-        errors.push(`${pump.name} stream cancel failed: ${String(error)}`);
-      }
-    }
-    try {
-      await pump.pump;
-    } catch (error) {
-      if (!this.backend.isCancelledError?.(error)) {
-        errors.push(`${pump.name} pump drain failed: ${String(error)}`);
-      }
-    }
-    try {
-      this.backend.releaseReference?.(pump.handle);
-    } catch (error) {
-      errors.push(`${pump.name} release failed: ${String(error)}`);
-    }
+    await this.finalizeStoppedPump(pump, errors);
   }
 
   /**
@@ -3119,26 +3192,7 @@ export class TroveWorkerRuntime {
     } catch (error) {
       errors.push(`${pump.name} close failed: ${String(error)}`);
     }
-
-    try {
-      await pump.stream.cancel?.();
-    } catch (error) {
-      if (!this.backend.isCancelledError?.(error)) {
-        errors.push(`${pump.name} stream cancel failed: ${String(error)}`);
-      }
-    }
-    try {
-      await pump.pump;
-    } catch (error) {
-      if (!this.backend.isCancelledError?.(error)) {
-        errors.push(`${pump.name} pump drain failed: ${String(error)}`);
-      }
-    }
-    try {
-      this.backend.releaseReference?.(pump.handle);
-    } catch (error) {
-      errors.push(`${pump.name} release failed: ${String(error)}`);
-    }
+    await this.finalizeStoppedPump(pump, errors);
   }
 
   /**
@@ -3179,26 +3233,7 @@ export class TroveWorkerRuntime {
     } catch (error) {
       errors.push(`${pump.name} close failed: ${String(error)}`);
     }
-
-    try {
-      await pump.stream.cancel?.();
-    } catch (error) {
-      if (!this.backend.isCancelledError?.(error)) {
-        errors.push(`${pump.name} stream cancel failed: ${String(error)}`);
-      }
-    }
-    try {
-      await pump.pump;
-    } catch (error) {
-      if (!this.backend.isCancelledError?.(error)) {
-        errors.push(`${pump.name} pump drain failed: ${String(error)}`);
-      }
-    }
-    try {
-      this.backend.releaseReference?.(pump.handle);
-    } catch (error) {
-      errors.push(`${pump.name} release failed: ${String(error)}`);
-    }
+    await this.finalizeStoppedPump(pump, errors);
   }
 
   private async closeRetainedMediaHandle(
@@ -3245,6 +3280,9 @@ export class TroveWorkerRuntime {
       activityPump: this.activityPump,
       subscriptionsPump: this.subscriptionsPump,
       routesPump: this.routesPump,
+      coordinator: this.coordinatorHandle,
+      commandJournalHandle: this.commandJournalHandle,
+      portableManagement: this.portableManagementHandle,
       activityExecutor: this.activityExecutor,
       managementOpsExecutor: this.managementOpsExecutor,
       media: this.activeMediaHandle,
@@ -3280,6 +3318,10 @@ export class TroveWorkerRuntime {
     this.activityPump = null;
     this.subscriptionsPump = null;
     this.routesPump = null;
+    this.coordinatorHandle = null;
+    this.commandJournalHandle = null;
+    this.portableManagementHandle = null;
+    this.commandJournal.detachRustJournal();
     this.activityExecutor = null;
     this.managementOpsExecutor = null;
 
@@ -3335,6 +3377,43 @@ export class TroveWorkerRuntime {
       this.stopSessionPump(detached.connection, errors, drainedSessions),
       this.closeRetainedMediaHandle(detached.media, errors, drainedSessions),
     ]);
+
+    // 2b. Close unified Rust TroveUiPortableManagement & TroveUiCoordinatorHandle via R2 CloseBarrier.
+    if (detached.portableManagement) {
+      try {
+        const rep = await detached.portableManagement.close();
+        drainedSessions.push("portable_management");
+        if (!rep.clean) errors.push(...rep.errors);
+      } catch (error) {
+        errors.push(`portable_management close failed: ${String(error)}`);
+      }
+      try {
+        this.backend.releaseReference?.(detached.portableManagement);
+      } catch (error) {
+        errors.push(`portable_management release failed: ${String(error)}`);
+      }
+    }
+    if (detached.coordinator) {
+      try {
+        const rep = await detached.coordinator.close();
+        drainedSessions.push("coordinator");
+        if (!rep.clean) errors.push(...rep.errors);
+      } catch (error) {
+        errors.push(`coordinator close failed: ${String(error)}`);
+      }
+      try {
+        this.backend.releaseReference?.(detached.coordinator);
+      } catch (error) {
+        errors.push(`coordinator release failed: ${String(error)}`);
+      }
+    }
+    if (detached.commandJournalHandle) {
+      try {
+        this.backend.releaseReference?.(detached.commandJournalHandle);
+      } catch (error) {
+        errors.push(`command_journal release failed: ${String(error)}`);
+      }
+    }
 
     // 3. Close TroveUiApp and release its UniFFI reference.
     if (detached.app) {
@@ -3393,46 +3472,91 @@ export class TroveWorkerRuntime {
   }
 
   private sealDetachedExecutorsFirst(detached: DetachedResources): Promise<void> {
-    // Synchronously trigger `close()` on both ConnectRPC executors BEFORE any async
-    // ledger/journal persistence so ZERO late management claims or network fetches can start!
+    try { detached.portableManagement?.revokeAuthorization(); } catch {}
     const ops: Promise<unknown>[] = [];
-    if (detached.managementOpsExecutor) {
-      ops.push(detached.managementOpsExecutor.close().catch(() => {}));
-    }
-    if (detached.activityExecutor) {
-      ops.push(detached.activityExecutor.close().catch(() => {}));
-    }
+    if (detached.managementOpsExecutor) ops.push(detached.managementOpsExecutor.close().catch(() => {}));
+    if (detached.activityExecutor) ops.push(detached.activityExecutor.close().catch(() => {}));
     return ops.length > 0 ? Promise.allSettled(ops).then(() => undefined) : Promise.resolve();
   }
 
-  private invalidateAndClearAllDomains(
-    reason: "offline" | "unauthorized",
-    error?: UiError | null,
-    target?: { readonly nodeId?: string; readonly workspaceId?: string },
-  ): {
-    readonly detached: DetachedResources;
+  private async persistPreviousBeforeTeardown(info: {
     readonly prevWorkspaceId: string | null;
     readonly prevApp: WorkerUiAppHandle | null;
     readonly prevLedgerKey: string | null;
     readonly prevSaveAsFailed: boolean;
     readonly prevHadLedger: boolean;
     readonly prevWorkspacePump: ActiveSessionPump<WorkerWorkspaceSessionHandle> | null;
-  } {
+  }): Promise<void> {
+    if (!info.prevHadLedger && !info.prevSaveAsFailed && info.prevApp && info.prevLedgerKey && typeof info.prevApp.exportPendingSaveAsLedgerJson === "function") {
+      try {
+        await this.opaqueLedgerStorage.save(info.prevLedgerKey, info.prevApp.exportPendingSaveAsLedgerJson()).catch(() => {});
+      } catch {}
+    }
+    if (info.prevWorkspacePump && info.prevLedgerKey && typeof info.prevWorkspacePump.handle.persistJson === "function") {
+      try {
+        const wsJson = info.prevWorkspacePump.handle.persistJson();
+        if (wsJson.trim().length > 0) await this.workspaceStateStorage.save(info.prevLedgerKey, wsJson).catch(() => {});
+      } catch {}
+    }
+    if (info.prevWorkspaceId) await this.commandJournal.markAllUnknown(info.prevWorkspaceId).catch(() => {});
+  }
+
+  private publishClearedSnapshots(
+    reason: "offline" | "unauthorized",
+    error: UiError | null | undefined,
+    closed: boolean,
+    prevViewIds: readonly string[],
+    prevMediaPaneIds: readonly string[],
+    prevInspectorPaneIds: readonly string[],
+    target?: { readonly nodeId?: string; readonly workspaceId?: string },
+  ): void {
+    this.publishMeta({
+      mode: "disconnected", hasPairedRemote: false, remoteWritable: false, remoteManagementAuthorized: false,
+      opfsSupported: this.opfsSupported, opfsUnavailableReason: this.opfsUnavailableReason,
+      activityBackendAvailable: false, hasPlaybackBridge: false,
+    });
+    this.publishSyntheticReset("connection", {
+      ...createRevokedConnectionSnapshot(this.snapshots.connection, reason, error, target),
+      closed,
+    });
+    this.publishSyntheticReset("workspace", createRevokedWorkspaceSnapshot(this.snapshots.workspace, closed));
+    const clearedView: ViewSessionSnapshot = closed
+      ? { ...createRevokedViewSnapshot(this.snapshots.view, reason), phase: { phase: "closed" } }
+      : createRevokedViewSnapshot(this.snapshots.view, reason);
+    this.publishSyntheticReset("view", clearedView);
+    for (const sid of prevViewIds) this.publishSyntheticReset("view", { ...clearedView, session_id: sid }, sid);
+    for (const pid of prevMediaPaneIds) this.publishSyntheticReset("mediaStage", createRevokedMediaStageSnapshot(pid, null, closed), pid);
+    const clearedInsp: InspectorSnapshot = closed
+      ? { ...createRevokedInspectorSnapshot(this.snapshots.inspector, reason), phase: { phase: "closed" } }
+      : createRevokedInspectorSnapshot(this.snapshots.inspector, reason);
+    this.publishSyntheticReset("inspector", clearedInsp);
+    for (const pid of prevInspectorPaneIds) this.publishSyntheticReset("inspector", clearedInsp, pid);
+    this.publishSyntheticReset("actions", { ...createInitialActionCenterSnapshot(), closed });
+    this.publishSyntheticReset("editor", null);
+    this.publishSyntheticReset("activity", { ...createRevokedActivitySnapshot(this.snapshots.activity, reason), closed });
+    this.publishSyntheticReset("subscriptions", createRevokedSubscriptionsSnapshot(this.snapshots.subscriptions, reason, closed));
+    this.publishSyntheticReset("routes", createRevokedRoutesSnapshot(this.snapshots.routes, reason, closed));
+    this.publishSyntheticReset("thumbnails", null);
+  }
+
+  private invalidateAndClearAllDomains(
+    reason: "offline" | "unauthorized",
+    error?: UiError | null,
+    target?: { readonly nodeId?: string; readonly workspaceId?: string },
+  ) {
     this.connectEpoch += 1;
     this.nextSlotToken += 1;
     this.editorSlotToken = this.nextSlotToken;
-    for (const sid of this.viewSlotTokens.keys()) {
-      this.viewSlotTokens.set(sid, this.nextSlotToken);
-    }
-    for (const pid of this.mediaStageSlotTokens.keys()) {
-      this.mediaStageSlotTokens.set(pid, this.nextSlotToken);
-    }
-    const prevWorkspaceId = this.activeWorkspaceId;
-    const prevApp = this.app;
-    const prevLedgerKey = this.activeLibraryIdentityKey;
-    const prevSaveAsFailed = this.saveAsLedgerRestoreFailed;
-    const prevHadLedger = this.ledger !== null;
-    const prevWorkspacePump = this.workspacePump;
+    for (const sid of this.viewSlotTokens.keys()) this.viewSlotTokens.set(sid, this.nextSlotToken);
+    for (const pid of this.mediaStageSlotTokens.keys()) this.mediaStageSlotTokens.set(pid, this.nextSlotToken);
+    const prev = {
+      prevWorkspaceId: this.activeWorkspaceId,
+      prevApp: this.app,
+      prevLedgerKey: this.activeLibraryIdentityKey,
+      prevSaveAsFailed: this.saveAsLedgerRestoreFailed,
+      prevHadLedger: this.ledger !== null,
+      prevWorkspacePump: this.workspacePump,
+    };
     const prevViewIds = Array.from(this.viewSnapshots.keys());
     const prevMediaPaneIds = Array.from(this.mediaStageSnapshots.keys());
     const prevInspectorPaneIds = Array.from(this.inspectorSnapshots.keys());
@@ -3444,7 +3568,6 @@ export class TroveWorkerRuntime {
     this.handledWorkspaceTaskIds.clear();
 
     const detached = this.detachActiveResources();
-    // Seal management & activity claim gates synchronously on detach!
     void this.sealDetachedExecutorsFirst(detached);
     this.queuedOutboundSnapshots.clear();
 
@@ -3452,169 +3575,27 @@ export class TroveWorkerRuntime {
       error && reason === "unauthorized"
         ? sanitizeManagementUiError(error.code, Boolean(error.retryable))
         : error;
-
-    this.publishMeta({
-      mode: "disconnected",
-      hasPairedRemote: false,
-      remoteWritable: false,
-      remoteManagementAuthorized: false,
-      opfsSupported: this.opfsSupported,
-      opfsUnavailableReason: this.opfsUnavailableReason,
-      activityBackendAvailable: false,
-      hasPlaybackBridge: false,
-    });
-
-    const nextConn = createRevokedConnectionSnapshot(
-      this.snapshots.connection,
-      reason,
-      sanitizedError,
-      target,
-    );
-    this.publishSyntheticReset("connection", nextConn);
-    this.publishSyntheticReset(
-      "workspace",
-      createRevokedWorkspaceSnapshot(this.snapshots.workspace, false),
-    );
-
-    const revokedPrimaryView = createRevokedViewSnapshot(this.snapshots.view, reason);
-    this.publishSyntheticReset("view", revokedPrimaryView);
-    for (const sid of prevViewIds) {
-      this.publishSyntheticReset("view", { ...revokedPrimaryView, session_id: sid }, sid);
-    }
-
-    for (const paneId of prevMediaPaneIds) {
-      this.publishSyntheticReset("mediaStage", createRevokedMediaStageSnapshot(paneId), paneId);
-    }
-
-    const revokedPrimaryInspector = createRevokedInspectorSnapshot(this.snapshots.inspector, reason);
-    this.publishSyntheticReset("inspector", revokedPrimaryInspector);
-    for (const paneId of prevInspectorPaneIds) {
-      this.publishSyntheticReset("inspector", revokedPrimaryInspector, paneId);
-    }
-
-    this.publishSyntheticReset("actions", createInitialActionCenterSnapshot());
-    this.publishSyntheticReset("editor", null);
-    this.publishSyntheticReset(
-      "activity",
-      createRevokedActivitySnapshot(this.snapshots.activity, reason),
-    );
-    this.publishSyntheticReset(
-      "subscriptions",
-      createRevokedSubscriptionsSnapshot(this.snapshots.subscriptions, reason),
-    );
-    this.publishSyntheticReset(
-      "routes",
-      createRevokedRoutesSnapshot(this.snapshots.routes, reason),
-    );
-    this.publishSyntheticReset("thumbnails", null);
-
-    return {
-      detached,
-      prevWorkspaceId,
-      prevApp,
-      prevLedgerKey,
-      prevSaveAsFailed,
-      prevHadLedger,
-      prevWorkspacePump,
-    };
+    this.publishClearedSnapshots(reason, sanitizedError, false, prevViewIds, prevMediaPaneIds, prevInspectorPaneIds, target);
+    return { detached, ...prev };
   }
 
   private scheduleRevocation(reason: "offline" | "unauthorized", error?: UiError | null): void {
-    const {
-      detached,
-      prevWorkspaceId,
-      prevApp,
-      prevLedgerKey,
-      prevSaveAsFailed,
-      prevHadLedger,
-      prevWorkspacePump,
-    } = this.invalidateAndClearAllDomains(reason, error);
-    const cleanup = (async () => {
-      await this.sealDetachedExecutorsFirst(detached);
-      if (
-        !prevHadLedger &&
-        !prevSaveAsFailed &&
-        prevApp &&
-        prevLedgerKey &&
-        typeof prevApp.exportPendingSaveAsLedgerJson === "function"
-      ) {
-        try {
-          const opaque = prevApp.exportPendingSaveAsLedgerJson();
-          await this.opaqueLedgerStorage.save(prevLedgerKey, opaque).catch(() => {});
-        } catch {
-          // Ignore export errors during revocation
-        }
-      }
-      if (
-        prevWorkspacePump &&
-        prevLedgerKey &&
-        typeof prevWorkspacePump.handle.persistJson === "function"
-      ) {
-        try {
-          const wsJson = prevWorkspacePump.handle.persistJson();
-          if (wsJson.trim().length > 0) {
-            await this.workspaceStateStorage.save(prevLedgerKey, wsJson).catch(() => {});
-          }
-        } catch {
-          // Ignore workspace persist errors during revocation
-        }
-      }
-      if (prevWorkspaceId) {
-        await this.commandJournal.markAllUnknown(prevWorkspaceId).catch(() => {});
-      }
-      await this.teardownDetachedResources(detached, [], []);
-    })();
-    this.trackTeardown(cleanup);
+    const info = this.invalidateAndClearAllDomains(reason, error);
+    this.trackTeardown((async () => {
+      await this.sealDetachedExecutorsFirst(info.detached);
+      await this.persistPreviousBeforeTeardown(info);
+      await this.teardownDetachedResources(info.detached, [], []);
+    })());
   }
 
   private async applyRevocation(
     reason: "offline" | "unauthorized",
     error?: UiError | null,
   ): Promise<ConnectionSnapshot> {
-    const {
-      detached,
-      prevWorkspaceId,
-      prevApp,
-      prevLedgerKey,
-      prevSaveAsFailed,
-      prevHadLedger,
-      prevWorkspacePump,
-    } = this.invalidateAndClearAllDomains(reason, error);
-    await this.sealDetachedExecutorsFirst(detached);
-    if (
-      !prevHadLedger &&
-      !prevSaveAsFailed &&
-      prevApp &&
-      prevLedgerKey &&
-      typeof prevApp.exportPendingSaveAsLedgerJson === "function"
-    ) {
-      try {
-        const opaque = prevApp.exportPendingSaveAsLedgerJson();
-        await this.opaqueLedgerStorage.save(prevLedgerKey, opaque).catch(() => {});
-      } catch {
-        // Ignore export errors during revocation
-      }
-    }
-    if (
-      prevWorkspacePump &&
-      prevLedgerKey &&
-      typeof prevWorkspacePump.handle.persistJson === "function"
-    ) {
-      try {
-        const wsJson = prevWorkspacePump.handle.persistJson();
-        if (wsJson.trim().length > 0) {
-          await this.workspaceStateStorage.save(prevLedgerKey, wsJson).catch(() => {});
-        }
-      } catch {
-        // Ignore workspace persist errors during revocation
-      }
-    }
-    if (prevWorkspaceId) {
-      await this.commandJournal.markAllUnknown(prevWorkspaceId).catch(() => {});
-    }
-    const errors: string[] = [];
-    const drained: string[] = [];
-    await this.teardownDetachedResources(detached, errors, drained);
+    const info = this.invalidateAndClearAllDomains(reason, error);
+    await this.sealDetachedExecutorsFirst(info.detached);
+    await this.persistPreviousBeforeTeardown(info);
+    await this.teardownDetachedResources(info.detached, [], []);
     return this.snapshots.connection;
   }
 
@@ -3703,58 +3684,14 @@ export class TroveWorkerRuntime {
   }
 
   private async connect(config: WorkerConnectConfig): Promise<ConnectionSnapshot> {
-    const {
-      detached,
-      prevWorkspaceId,
-      prevApp,
-      prevLedgerKey,
-      prevSaveAsFailed,
-      prevHadLedger,
-      prevWorkspacePump,
-    } = this.invalidateAndClearAllDomains("offline", null, {
+    const prev = this.invalidateAndClearAllDomains("offline", null, {
       nodeId: config.nodeId ?? "web-worker",
       workspaceId: config.workspaceId,
     });
     const myConnectEpoch = this.connectEpoch;
-
-    // Seal previous management & activity executors FIRST before any persistence I/O!
-    await this.sealDetachedExecutorsFirst(detached);
-
-    if (
-      !prevHadLedger &&
-      !prevSaveAsFailed &&
-      prevApp &&
-      prevLedgerKey &&
-      typeof prevApp.exportPendingSaveAsLedgerJson === "function"
-    ) {
-      try {
-        const opaque = prevApp.exportPendingSaveAsLedgerJson();
-        await this.opaqueLedgerStorage.save(prevLedgerKey, opaque).catch(() => {});
-      } catch {
-        // Ignore export error on switch
-      }
-    }
-    if (
-      prevWorkspacePump &&
-      prevLedgerKey &&
-      typeof prevWorkspacePump.handle.persistJson === "function"
-    ) {
-      try {
-        const wsJson = prevWorkspacePump.handle.persistJson();
-        if (wsJson.trim().length > 0) {
-          await this.workspaceStateStorage.save(prevLedgerKey, wsJson).catch(() => {});
-        }
-      } catch {
-        // Ignore workspace persist error on switch
-      }
-    }
-    if (prevWorkspaceId) {
-      await this.commandJournal.markAllUnknown(prevWorkspaceId).catch(() => {});
-    }
-
-    const errors: string[] = [];
-    const drained: string[] = [];
-    await this.teardownDetachedResources(detached, errors, drained);
+    await this.sealDetachedExecutorsFirst(prev.detached);
+    await this.persistPreviousBeforeTeardown(prev);
+    await this.teardownDetachedResources(prev.detached, [], []);
 
     if (this.inFlightOpenLibrary) {
       await this.inFlightOpenLibrary.catch(() => {});
@@ -3826,6 +3763,9 @@ export class TroveWorkerRuntime {
           activityPump: null,
           subscriptionsPump: null,
           routesPump: null,
+          coordinator: null,
+          commandJournalHandle: null,
+          portableManagement: null,
           activityExecutor: bundle.activityExecutor ?? null,
           managementOpsExecutor: bundle.managementOpsExecutor ?? null,
           media: null,
@@ -3867,16 +3807,65 @@ export class TroveWorkerRuntime {
         } satisfies UiError;
       }
 
+      // Wire strict Web `UiStoragePort` into Rust `TroveUiApp` & `TroveUiCommandJournal` (Sinks 9b & 10a)
+      // BEFORE restoring Save-As or ordinary journals so both classes share the same durable port!
+      bundle.app.attachStoragePort?.(this.storagePort);
+      if (typeof bundle.app.openCommandJournalWithPort === "function") {
+        const journalHandle = bundle.app.openCommandJournalWithPort(this.storagePort);
+        this.commandJournalHandle = journalHandle;
+        this.commandJournal.attachRustJournal(journalHandle, this.storagePort);
+      }
+
       // Restore Rust's opaque PendingSaveAsLedger JSON verbatim for this library identity!
-      // Use Stage 2 `SaveAsJournal` (compare-and-swap + checkpoint confirmation) whenever
-      // `saveAsLibraryIdentity` is exported; fall back to `opaqueLedgerStorage` only for
-      // legacy unit-test mocks without `saveAsLibraryIdentity`. Always fail CLOSED on error.
       if (
         typeof bundle.app.saveAsLibraryIdentity === "function" &&
         typeof bundle.app.exportPendingSaveAsLedgerJson === "function" &&
         typeof bundle.app.restorePendingSaveAsLedgerJson === "function"
       ) {
-        this.ledger = new SaveAsJournal(bundle.app as SaveAsAppHandle, this.ledgerStorage);
+        const journalMirror = this.commandJournalHandle?.prepareSaveAsCheckpointJson &&
+          this.commandJournalHandle?.commitSaveAsCheckpointJson
+          ? {
+              prepareAndCommit: async (
+                libraryIdentity: string,
+                token: string,
+                commandId: string,
+                exportedLedgerJson: string,
+              ) => {
+                const jh = this.commandJournalHandle;
+                if (!jh?.prepareSaveAsCheckpointJson || !jh.commitSaveAsCheckpointJson) return;
+                await this.storagePort.hydrate("save_as_ledger", libraryIdentity);
+                const parsed = JSON.parse(exportedLedgerJson) as { entries?: Array<Record<string, unknown>> };
+                const matched = Array.isArray(parsed.entries)
+                  ? parsed.entries.find(
+                      (e) =>
+                        (e.command as { command_id?: string } | undefined)?.command_id === commandId ||
+                        e.command_id === commandId,
+                    )
+                  : undefined;
+                const key = matched?.key ?? {
+                  workspace_id: config.workspaceId,
+                  source_item_id: (matched?.source_item_id as string | null | undefined) ?? null,
+                };
+                const command = matched?.command ?? {
+                  command_id: commandId,
+                  source_item_id: (key as { source_item_id?: string | null }).source_item_id ?? null,
+                  new_name: String(matched?.new_name ?? ""),
+                  spec: matched?.spec ?? {},
+                  awaiting_reconcile: true,
+                  reason: null,
+                };
+                const ticket = jh.prepareSaveAsCheckpointJson(
+                  libraryIdentity,
+                  token,
+                  JSON.stringify(key),
+                  JSON.stringify(command),
+                );
+                jh.commitSaveAsCheckpointJson(ticket);
+                await this.storagePort.flushDurably("save_as_ledger", libraryIdentity);
+              },
+            }
+          : undefined;
+        this.ledger = new SaveAsJournal(bundle.app as SaveAsAppHandle, this.ledgerStorage, journalMirror);
         try {
           await this.ledger.restore(() => this.app === bundle.app && !this.closed);
         } catch {
@@ -3948,21 +3937,25 @@ export class TroveWorkerRuntime {
         return this.snapshots.connection;
       }
 
-      // 2. Open `TroveUiWorkspace` with persisted layout/media state when available.
+      // 2. Open Rust `TroveUiCoordinatorHandle` (when exported) & `TroveUiWorkspace`.
       const initialViewId = config.initialViewId ?? "recent_imports";
       let initialViewSessionId = "vs-1";
       let initialPrimaryPaneId = "pane-1";
-      if (typeof bundle.app.openWorkspace === "function") {
-        let persistedWorkspaceJson: string | null = null;
-        if (this.activeLibraryIdentityKey) {
-          try {
-            persistedWorkspaceJson = await this.workspaceStateStorage.load(
-              this.activeLibraryIdentityKey,
-            );
-          } catch {
-            persistedWorkspaceJson = null;
-          }
+      let persistedWorkspaceJson: string | null = null;
+      if (this.activeLibraryIdentityKey) {
+        try {
+          persistedWorkspaceJson = await this.workspaceStateStorage.load(
+            this.activeLibraryIdentityKey,
+          );
+        } catch {
+          persistedWorkspaceJson = null;
         }
+      }
+      if (typeof bundle.app.openCoordinator === "function") {
+        this.coordinatorHandle = bundle.app.openCoordinator(persistedWorkspaceJson, null);
+        await this.coordinatorHandle.reconcilePanesJson?.();
+      }
+      if (typeof bundle.app.openWorkspace === "function") {
         const wsHandle = bundle.app.openWorkspace(persistedWorkspaceJson);
         const wsPump = this.startSessionPump("workspace", "workspace", wsHandle);
         this.workspacePump = wsPump;
@@ -4274,10 +4267,41 @@ export class TroveWorkerRuntime {
           ? WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE
           : WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_TOKEN_REQUIRED;
 
-    // P1-2: ONLY open live Rust `TroveUiSubscriptions` & `TroveUiRoutes` when backed by
-    // an authorized remote management executor! Unbacked modes (OPFS-only / unauthorized)
-    // stay on explicit fail-closed unavailable snapshots (`loading: false`) so read intents
-    // NEVER enter an eternal `loading: true` hang!
+    // Sink 10b: Prefer unified Rust `TroveUiPortableManagement` (`openPortableManagementWithTransport`
+    // or R3 host-claim `openPortableManagement`) when exported; otherwise attach legacy sessions.
+    const hasPortableMgmt =
+      canAttachMgmtOps &&
+      this.managementOpsExecutor !== null &&
+      (typeof bundle.app.openPortableManagementWithTransport === "function" ||
+        typeof bundle.app.openPortableManagement === "function");
+
+    if (hasPortableMgmt && this.managementOpsExecutor) {
+      const exec = this.managementOpsExecutor;
+      const mgmtHandle =
+        typeof bundle.app.openPortableManagementWithTransport === "function"
+          ? bundle.app.openPortableManagementWithTransport(
+              resolvedNodeId,
+              exec.createTransportCallback(),
+            )
+          : bundle.app.openPortableManagement!(resolvedNodeId);
+      this.portableManagementHandle = mgmtHandle;
+      exec.attachPortableManagement(mgmtHandle, {
+        onSnapshotJson: (rawJson) => {
+          if (this.portableManagementHandle === mgmtHandle) {
+            this.publishPortableManagementSnapshotJson(rawJson);
+          }
+        },
+        onAuthRevoked: (err) => {
+          void Promise.resolve()
+            .then(() => bundle.app.setManagementAuthorization?.(false, false, null))
+            .catch(() => {});
+          this.scheduleRevocation("unauthorized", sanitizeManagementUiError(err.code, false));
+        },
+      });
+      this.publishPortableManagementSnapshotJson(mgmtHandle.snapshotJson());
+      return;
+    }
+
     if (
       canAttachMgmtOps &&
       this.managementOpsExecutor &&
@@ -4361,6 +4385,30 @@ export class TroveWorkerRuntime {
   // Workspace Domain (`TroveUiWorkspace`)
   // -------------------------------------------------------------------------
 
+  private publishPortableManagementSnapshotJson(rawJson: string): void {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (parsed.subscriptions !== undefined) {
+      const proj = parseAndSanitizeSubscriptionsSnapshot(JSON.stringify(parsed.subscriptions));
+      this.publishLocalOverlay("subscriptions", proj.snapshot);
+    }
+    if (parsed.routes !== undefined) {
+      const proj = parseAndSanitizeRoutesSnapshot(JSON.stringify(parsed.routes));
+      this.publishLocalOverlay("routes", proj.snapshot);
+    }
+    if (parsed.activity !== undefined && !this.activityPump) {
+      const matrix = this.currentCapabilities();
+      const proj = parseAndProjectRustActivitySnapshot(JSON.stringify(parsed.activity), {
+        canControlJobs: matrix.jobControls.allowed,
+      });
+      this.publishLocalOverlay("activity", proj.snapshot);
+    }
+  }
+
   private async dispatchWorkspace(
     intent: WorkspaceIntent,
     receipt: DispatchReceipt,
@@ -4369,215 +4417,62 @@ export class TroveWorkerRuntime {
     if (pump) {
       const envelope = await pump.handle.dispatchJson(JSON.stringify(intent));
       if (this.closed || !this.isActivePump(pump)) {
-        throw {
-          code: "cancelled",
-          message: "WorkspaceSession was replaced or closed during dispatch",
-        } satisfies UiError;
+        throw { code: "cancelled", message: "WorkspaceSession was replaced or closed during dispatch" } satisfies UiError;
       }
       receipt.decisionJson = envelope.decisionJson ?? null;
       this.tryPublishRustEnvelope("workspace", envelope, pump);
-      await this.reconcileWorkspaceChildSessions(this.snapshots.workspace);
+      await this.syncWorkspacePanes(this.snapshots.workspace);
       return this.snapshots.workspace;
     }
-
-    // Minimal fallback state transitions ONLY when a legacy mock backend omits `openWorkspace`.
+    // Minimal navigation overlay only when a unit-test mock omits `openWorkspace`.
     const cur = this.snapshots.workspace;
     let next: WorkspaceSnapshot = cur;
-    if (intent.kind === "select_fixed_bottom") {
-      next = { ...cur, active_fixed_entry: intent.entry };
-    } else if (intent.kind === "select_tab") {
-      const tab = cur.tabs[intent.tab_id];
-      if (tab) {
-        const firstPane = collectWorkspacePanes(tab.root)[0];
-        next = {
-          ...cur,
-          active_tab_id: intent.tab_id,
-          active_fixed_entry: null,
-          focused_pane_id: firstPane?.pane_id ?? cur.focused_pane_id,
-        };
-      }
-    } else if (intent.kind === "focus_pane") {
-      next = { ...cur, focused_pane_id: intent.pane_id };
-    } else if (intent.kind === "activate_audio_pane") {
-      next = { ...cur, active_audio_pane_id: intent.pane_id };
-    } else if (intent.kind === "add_view_tab") {
-      const sid = `vs-${++this.fallbackPaneSeq}`;
-      const pid = `pane-${this.fallbackPaneSeq}`;
-      const newTab: WorkspaceTab = {
-        tab_id: intent.tab_id,
-        title: intent.title,
-        pin_state: "unpinned",
-        kind: { kind: "independent", view_id: intent.view_id },
-        root: {
-          node: "leaf",
-          pane_id: pid,
-          kind: {
-            kind: "view",
-            session_id: sid,
-            context: { view_id: intent.view_id, layout: intent.layout ?? "list" },
-          },
-        },
-      };
-      next = {
-        ...cur,
-        tabs: { ...cur.tabs, [intent.tab_id]: newTab },
-        unpinned_tabs: cur.unpinned_tabs.includes(intent.tab_id)
-          ? cur.unpinned_tabs
-          : [...cur.unpinned_tabs, intent.tab_id],
-        ...(intent.select
-          ? { active_tab_id: intent.tab_id, active_fixed_entry: null, focused_pane_id: pid }
-          : {}),
-      };
-    } else if (intent.kind === "close_tab") {
-      const remainingTabs = { ...cur.tabs };
-      delete remainingTabs[intent.tab_id];
-      const remainingIds = Object.keys(remainingTabs);
-      const nextActive =
-        cur.active_tab_id === intent.tab_id ? (remainingIds[0] ?? cur.active_tab_id) : cur.active_tab_id;
-      next = {
-        ...cur,
-        tabs: remainingTabs,
-        icon_only_tabs: cur.icon_only_tabs.filter((id) => id !== intent.tab_id),
-        normal_tabs: cur.normal_tabs.filter((id) => id !== intent.tab_id),
-        unpinned_tabs: cur.unpinned_tabs.filter((id) => id !== intent.tab_id),
-        active_tab_id: nextActive,
-      };
-    } else if (intent.kind === "double_click_media") {
-      const tab = cur.tabs[intent.tab_id];
-      if (tab) {
-        const existingMedia = collectWorkspacePanes(tab.root).find(
-          (p) => p.kind.kind === "media" && !p.kind.player_pinned,
-        );
-        if (existingMedia && existingMedia.kind.kind === "media") {
-          next = {
-            ...cur,
-            focused_pane_id: existingMedia.pane_id,
-            active_audio_pane_id: existingMedia.pane_id,
-          };
-        } else {
-          const mediaPaneId = `media-pane-${++this.fallbackPaneSeq}`;
-          const splitId = `split-${this.fallbackPaneSeq}`;
-          const mediaLeaf: WorkspacePaneNode = {
-            node: "leaf",
-            pane_id: mediaPaneId,
-            kind: {
-              kind: "media",
-              binding: intent.media,
-              position_ms: 0,
-              is_playing: false,
-              was_playing_before_leave: false,
-              player_pinned: false,
-              volume: 1,
-              user_muted: false,
-            },
-          };
-          const updatedTab: WorkspaceTab = {
-            ...tab,
-            kind: { kind: "split", source_tab_id: tab.tab_id, source_view_id: tab.tab_id },
-            root: {
-              node: "split",
-              id: splitId,
-              axis: "horizontal",
-              ratio: 0.35,
-              first: tab.root,
-              second: mediaLeaf,
-            },
-          };
-          next = {
-            ...cur,
-            tabs: { ...cur.tabs, [tab.tab_id]: updatedTab },
-            focused_pane_id: mediaPaneId,
-            active_audio_pane_id: mediaPaneId,
-          };
-        }
-      }
-    }
-
-    if (next !== cur) {
-      this.publishLocalOverlay("workspace", next);
-      await this.reconcileWorkspaceChildSessions(next);
-    }
+    if (intent.kind === "select_fixed_bottom") next = { ...cur, active_fixed_entry: intent.entry };
+    else if (intent.kind === "select_tab" && cur.tabs[intent.tab_id]) {
+      const firstPane = collectWorkspacePanes(cur.tabs[intent.tab_id]!.root)[0];
+      next = { ...cur, active_tab_id: intent.tab_id, active_fixed_entry: null, focused_pane_id: firstPane?.pane_id ?? cur.focused_pane_id };
+    } else if (intent.kind === "focus_pane") next = { ...cur, focused_pane_id: intent.pane_id };
+    else if (intent.kind === "activate_audio_pane") next = { ...cur, active_audio_pane_id: intent.pane_id };
+    if (next !== cur) this.publishLocalOverlay("workspace", next);
     return this.snapshots.workspace;
   }
 
   /**
-   * Keep multi-pane `TroveUiView`, `TroveUiMediaStage`, and `TroveUiInspector`
-   * sessions synchronized with Rust `WorkspaceSnapshot` tab/pane lifecycles:
-   * - Lazily open active-tab View sessions (`vs-N`) that are not yet mounted;
-   * - Cleanly drain & release child handles whose panes were removed from ALL tabs.
+   * Sink 1: Delegate pane lifecycle reconciliation to Rust `TroveUiCoordinatorHandle.reconcile_panes_json`
+   * (with thin active-pane hydration only when running against legacy mocks without `openCoordinator`).
    */
-  private async reconcileWorkspaceChildSessions(ws: WorkspaceSnapshot): Promise<void> {
+  private async syncWorkspacePanes(ws: WorkspaceSnapshot): Promise<void> {
     if (this.closed || !this.app) return;
-    const myConnectEpoch = this.connectEpoch;
-
-    const liveViewSessionIds = new Set<string>();
-    const liveMediaPaneIds = new Set<string>();
-    const liveViewPaneIds = new Set<string>();
-
-    for (const tab of Object.values(ws.tabs)) {
-      for (const pane of collectWorkspacePanes(tab.root)) {
-        if (pane.kind.kind === "view") {
-          liveViewSessionIds.add(pane.kind.session_id);
-          liveViewPaneIds.add(pane.pane_id);
-        } else if (pane.kind.kind === "media") {
-          liveMediaPaneIds.add(pane.pane_id);
-        }
-      }
+    if (this.coordinatorHandle?.reconcilePanesJson) {
+      await this.coordinatorHandle.reconcilePanesJson();
+      return;
     }
-
-    // Drain orphaned MediaStage / View / Inspector sessions removed from all tabs.
-    for (const paneId of Array.from(this.mediaStagePumps.keys())) {
-      if (!liveMediaPaneIds.has(paneId)) {
-        await this.closeMediaStage(paneId).catch(() => {});
-      }
-    }
-    for (const sid of Array.from(this.viewPumps.keys())) {
-      if (!liveViewSessionIds.has(sid) && sid !== this.primaryViewSessionId) {
-        await this.closeViewSession(sid).catch(() => {});
-      }
-    }
-    for (const paneId of Array.from(this.inspectorPumps.keys())) {
-      if (!liveViewPaneIds.has(paneId) && paneId !== this.primaryInspectorPaneId) {
-        await this.closeInspectorPane(paneId).catch(() => {});
-      }
-    }
-
-    if (this.closed || this.connectEpoch !== myConnectEpoch || !this.app) return;
-
-    // Ensure every visible view pane in the active tab has an open `TroveUiView`
-    // (skip virtual `"subscriptions"` tab and `"batch:..."` tabs opened explicitly via `openBatchView`).
+    const myEpoch = this.connectEpoch;
+    this.pruneOrphanedPaneSessions(ws);
     const activeTab = ws.tabs[ws.active_tab_id];
-    if (activeTab && !ws.active_fixed_entry) {
-      for (const pane of collectWorkspacePanes(activeTab.root)) {
-        if (this.closed || this.connectEpoch !== myConnectEpoch) return;
-        if (pane.kind.kind === "view") {
-          const sid = pane.kind.session_id;
-          const vid = pane.kind.context.view_id;
-          if (
-            !this.viewPumps.has(sid) &&
-            vid &&
-            vid !== "subscriptions" &&
-            !vid.startsWith("batch:")
-          ) {
-            const ctx = pane.kind.context;
-            await this.openView(sid, vid, null, {
-              ...(ctx.layout !== undefined ? { layout: ctx.layout } : {}),
-              ...(ctx.query_override_json !== undefined
-                ? { query_override_json: ctx.query_override_json }
-                : {}),
-              ...(ctx.column_path ? { column_path: ctx.column_path } : {}),
-              ...(ctx.selection !== undefined ? { selection: ctx.selection } : {}),
-              ...(ctx.anchor !== undefined ? { anchor: ctx.anchor } : {}),
-            }).catch(() => {});
-          }
-        } else if (
-          pane.kind.kind === "media" &&
-          pane.kind.binding != null &&
-          !this.mediaStagePumps.has(pane.pane_id) &&
-          typeof this.app?.openMediaStage === "function"
-        ) {
-          await this.openMediaStage(pane.pane_id, activeTab.tab_id).catch(() => {});
+    if (!activeTab || ws.active_fixed_entry) return;
+    for (const pane of collectWorkspacePanes(activeTab.root)) {
+      if (this.closed || this.connectEpoch !== myEpoch) return;
+      if (pane.kind.kind === "view") {
+        const sid = pane.kind.session_id;
+        const vid = pane.kind.context.view_id;
+        if (!this.viewPumps.has(sid) && vid && vid !== "subscriptions" && !vid.startsWith("batch:")) {
+          const ctx = pane.kind.context;
+          await this.openView(sid, vid, null, {
+            ...(ctx.layout !== undefined ? { layout: ctx.layout } : {}),
+            ...(ctx.query_override_json !== undefined ? { query_override_json: ctx.query_override_json } : {}),
+            ...(ctx.column_path ? { column_path: ctx.column_path } : {}),
+            ...(ctx.selection !== undefined ? { selection: ctx.selection } : {}),
+            ...(ctx.anchor !== undefined ? { anchor: ctx.anchor } : {}),
+          }).catch(() => {});
         }
+      } else if (
+        pane.kind.kind === "media" &&
+        pane.kind.binding != null &&
+        !this.mediaStagePumps.has(pane.pane_id) &&
+        typeof this.app?.openMediaStage === "function"
+      ) {
+        await this.openMediaStage(pane.pane_id, activeTab.tab_id).catch(() => {});
       }
     }
   }
@@ -5620,49 +5515,91 @@ export class TroveWorkerRuntime {
   }
 
   // -------------------------------------------------------------------------
-  // ActionCenter & Authoritative WorkRatingContext Resolution
+  // Wave 3C Coordinator & Dual-Journal RPCs (Sinks 1–3, 5, 9b, 10a)
   // -------------------------------------------------------------------------
 
-  private resolveWorkRatingContext(workId: string): WorkRatingContext | null {
-    // 1. Hydrated pane-local InspectorSnapshots
-    for (const insp of this.inspectorSnapshots.values()) {
-      if (insp.phase.phase !== "ready" || !insp.detail) continue;
-      const disambig = insp.detail.disambiguation;
-      const resolvedWorkId =
-        insp.resolved_work_id ??
-        (disambig.kind === "single_work"
-          ? disambig.work_id
-          : disambig.kind === "ambiguous_multi_work"
-            ? (disambig.chosen_work_id ?? null)
-            : null);
-      if (resolvedWorkId === workId && hasNonEmptyVersion(insp.detail.expected_version)) {
-        return {
-          work_id: workId,
-          expected_version: normalizeItemVersion(insp.detail.expected_version),
-          previous_rating100: insp.detail.rating100 ?? null,
-          binding_id: insp.resolved_binding_id ?? insp.target?.binding_id ?? null,
-        };
-      }
-    }
+  private lookupWorkRatingContext(workId: string): WorkRatingContext | null {
+    const fn =
+      getRustFfiMethod(this.coordinatorHandle, "resolve_work_rating_context_json") ??
+      getRustFfiMethod(this.app, "resolve_work_rating_context_json");
+    if (!fn) return null;
+    const raw = fn(workId);
+    if (typeof raw !== "string" || raw.length === 0) return null;
+    const parsed = JSON.parse(raw) as WorkRatingContext;
+    return hasNonEmptyVersion(parsed.expected_version)
+      ? { ...parsed, work_id: workId, expected_version: normalizeItemVersion(parsed.expected_version) }
+      : null;
+  }
 
-    // 2. Hydrated ViewSessionSnapshots across open view panes
-    for (const viewSnap of this.viewSnapshots.values()) {
-      const row = findRowInView(
-        viewSnap,
-        (r) => r.work_id === workId && hasNonEmptyVersion(r.work_version),
-      );
-      if (row && hasNonEmptyVersion(row.work_version)) {
-        return {
-          work_id: workId,
-          expected_version: normalizeItemVersion(row.work_version),
-          previous_rating100: row.current_rating100 ?? null,
-          binding_id: row.binding?.binding_id ?? null,
-        };
-      }
-    }
+  private async openMediaFromView(
+    tabId: string,
+    viewPaneId: string,
+    target: MediaOpenTarget,
+  ): Promise<string | null> {
+    if (!this.coordinatorHandle?.openMediaFromViewJson) return null;
+    const mediaPaneId = await this.coordinatorHandle.openMediaFromViewJson(
+      tabId,
+      viewPaneId,
+      JSON.stringify(target),
+    );
+    await this.coordinatorHandle.reconcilePanesJson?.();
+    return mediaPaneId ?? null;
+  }
 
-    // Strictly NEVER fabricate `expected_version: null`!
+  private async reconcilePanes(): Promise<unknown | null> {
+    if (!this.coordinatorHandle?.reconcilePanesJson) return null;
+    return JSON.parse(await this.coordinatorHandle.reconcilePanesJson()) as unknown;
+  }
+
+  private async reportPaneThumbnailRange(
+    paneId: string,
+    visibleStart: number,
+    visibleEnd: number,
+    prefetchPad: number,
+    derivationKind: ThumbnailDerivationKind,
+    pixelTier: ThumbnailPixelTier,
+  ): Promise<null> {
+    if (!this.coordinatorHandle?.reportPaneThumbnailRange) {
+      throw new HostCapabilityError("unsupported", "TroveUiCoordinatorHandle does not expose report_pane_thumbnail_range");
+    }
+    await this.coordinatorHandle.reportPaneThumbnailRange(
+      paneId,
+      visibleStart,
+      visibleEnd,
+      prefetchPad,
+      JSON.stringify(derivationKind),
+      JSON.stringify(pixelTier),
+    );
     return null;
+  }
+
+  private async loadListColumnPreferences(viewKey: string): Promise<ListColumnPreferences | null> {
+    if (this.app?.loadListColumnPreferencesJson) {
+      await this.storagePort.hydrate("column_prefs", viewKey);
+      const raw = this.app.loadListColumnPreferencesJson(viewKey);
+      return raw ? (JSON.parse(raw) as ListColumnPreferences) : null;
+    }
+    return this.commandJournal.loadColumnPreferences(viewKey);
+  }
+
+  private async saveListColumnPreferences(
+    viewKey: string,
+    prefs: ListColumnPreferences,
+  ): Promise<null> {
+    if (this.app?.saveListColumnPreferencesJson) {
+      await this.storagePort.hydrate("column_prefs", viewKey);
+      this.app.saveListColumnPreferencesJson(viewKey, JSON.stringify(prefs));
+      await this.storagePort.flushDurably("column_prefs", viewKey);
+      return null;
+    }
+    await this.commandJournal.saveColumnPreferences(viewKey, prefs);
+    return null;
+  }
+
+  private async findPendingSaveAsByCommandId(commandId: string): Promise<unknown | null> {
+    const id = this.app?.saveAsLibraryIdentity?.();
+    if (!id) return null;
+    return this.commandJournal.findSaveAsByCommandId(id, commandId);
   }
 
   private validateActionIntentGate(intent: ActionIntent): void {
@@ -6244,6 +6181,23 @@ export class TroveWorkerRuntime {
       );
     }
 
+    // Sink 10b: Route through unified Rust `TroveUiPortableManagement` when attached!
+    if (this.portableManagementHandle) {
+      const handle = this.portableManagementHandle;
+      try {
+        const snapJson = await handle.dispatchSubscriptionsJson(JSON.stringify(intent));
+        if (this.closed || this.portableManagementHandle !== handle) {
+          throw { code: "cancelled", message: "PortableManagement was replaced or closed" } satisfies UiError;
+        }
+        this.publishPortableManagementSnapshotJson(snapJson);
+        this.managementOpsExecutor?.pumpPortableWork("subscriptions");
+        return this.snapshots.subscriptions;
+      } catch (error) {
+        const classified = classifyError(error);
+        throw new HostCapabilityError(classified.code, sanitizeManagementUiError(classified.code).message);
+      }
+    }
+
     // P1-2: Never forward unbacked remote-work intents into Rust when no management
     // executor is attached (would hang Rust in `loading_groups: true` indefinitely)!
     const pump = this.subscriptionsPump;
@@ -6311,6 +6265,23 @@ export class TroveWorkerRuntime {
             ? (matrix.rateWork.reason ?? WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE)
             : WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_TOKEN_REQUIRED,
       );
+    }
+
+    // Sink 10b: Route through unified Rust `TroveUiPortableManagement` when attached!
+    if (this.portableManagementHandle) {
+      const handle = this.portableManagementHandle;
+      try {
+        const snapJson = await handle.dispatchRoutesJson(JSON.stringify(intent));
+        if (this.closed || this.portableManagementHandle !== handle) {
+          throw { code: "cancelled", message: "PortableManagement was replaced or closed" } satisfies UiError;
+        }
+        this.publishPortableManagementSnapshotJson(snapJson);
+        this.managementOpsExecutor?.pumpPortableWork("routes");
+        return this.snapshots.routes;
+      } catch (error) {
+        const classified = classifyError(error);
+        throw new HostCapabilityError(classified.code, sanitizeManagementUiError(classified.code).message);
+      }
     }
 
     // P1-2: Never forward unbacked remote-work intents into Rust when no management
@@ -6481,68 +6452,28 @@ export class TroveWorkerRuntime {
     this.closingPromise = (async () => {
       const errors: string[] = [];
       const drainedSessions: string[] = [];
-      const prevWorkspaceId = this.activeWorkspaceId;
-      const prevApp = this.app;
-      const prevLedgerKey = this.activeLibraryIdentityKey;
-      const prevSaveAsFailed = this.saveAsLedgerRestoreFailed;
-      const prevHadLedger = this.ledger !== null;
-      const prevWorkspacePump = this.workspacePump;
+      const prev = {
+        prevWorkspaceId: this.activeWorkspaceId,
+        prevApp: this.app,
+        prevLedgerKey: this.activeLibraryIdentityKey,
+        prevSaveAsFailed: this.saveAsLedgerRestoreFailed,
+        prevHadLedger: this.ledger !== null,
+        prevWorkspacePump: this.workspacePump,
+      };
       const prevViewIds = Array.from(this.viewSnapshots.keys());
       const prevMediaPaneIds = Array.from(this.mediaStageSnapshots.keys());
       const prevInspectorPaneIds = Array.from(this.inspectorSnapshots.keys());
 
-      // P1-5: Detach active resources and SEAL management/activity claim gates FIRST
-      // before ANY persistence I/O so zero late network requests can fire after close begins!
       this.connectEpoch += 1;
       const detached = this.detachActiveResources();
       await this.sealDetachedExecutorsFirst(detached);
-
-      if (
-        !prevHadLedger &&
-        !prevSaveAsFailed &&
-        prevApp &&
-        prevLedgerKey &&
-        typeof prevApp.exportPendingSaveAsLedgerJson === "function"
-      ) {
-        try {
-          const opaque = prevApp.exportPendingSaveAsLedgerJson();
-          await this.opaqueLedgerStorage.save(prevLedgerKey, opaque).catch(() => {});
-        } catch {
-          // Best-effort ledger persist before shutdown
-        }
-      }
-      if (
-        prevWorkspacePump &&
-        prevLedgerKey &&
-        typeof prevWorkspacePump.handle.persistJson === "function"
-      ) {
-        try {
-          const wsJson = prevWorkspacePump.handle.persistJson();
-          if (wsJson.trim().length > 0) {
-            await this.workspaceStateStorage.save(prevLedgerKey, wsJson).catch(() => {});
-          }
-        } catch {
-          // Best-effort workspace persist before shutdown
-        }
-      }
-
+      await this.persistPreviousBeforeTeardown(prev);
       this.flushPendingSnapshots();
 
-      if (prevWorkspaceId) {
-        await this.commandJournal.markAllUnknown(prevWorkspaceId).catch(() => {});
-      }
-
-      // P1-5: Await any in-flight openLibrary and ALL tracked background teardowns
-      // (orphan pane pruning, revocation drains, superseded opens) BEFORE closing TroveLibrary/WASM!
-      if (this.inFlightOpenLibrary) {
-        await this.inFlightOpenLibrary.catch(() => {});
-      }
+      if (this.inFlightOpenLibrary) await this.inFlightOpenLibrary.catch(() => {});
       await this.teardownDetachedResources(detached, errors, drainedSessions);
-      while (this.activeTeardowns.size > 0) {
-        await Promise.allSettled(Array.from(this.activeTeardowns));
-      }
+      while (this.activeTeardowns.size > 0) await Promise.allSettled(Array.from(this.activeTeardowns));
 
-      // Clean up any lingering media host ack timers cleanly after teardown.
       for (const [key, waiter] of Array.from(this.pendingMediaHostAcks.entries())) {
         this.pendingMediaHostAcks.delete(key);
         clearTimeout(waiter.timer);
@@ -6557,73 +6488,8 @@ export class TroveWorkerRuntime {
         errors.push(`wasm runtime close failed: ${String(error)}`);
       }
 
-      this.publishMeta({
-        mode: "disconnected",
-        hasPairedRemote: false,
-        remoteWritable: false,
-        remoteManagementAuthorized: false,
-        opfsSupported: this.opfsSupported,
-        opfsUnavailableReason: this.opfsUnavailableReason,
-        activityBackendAvailable: false,
-        hasPlaybackBridge: false,
-      });
-
-      this.publishSyntheticReset("connection", {
-        ...createRevokedConnectionSnapshot(this.snapshots.connection, "offline"),
-        closed: true,
-      });
-      this.publishSyntheticReset(
-        "workspace",
-        createRevokedWorkspaceSnapshot(this.snapshots.workspace, true),
-      );
-      const closedView: ViewSessionSnapshot = {
-        ...createRevokedViewSnapshot(this.snapshots.view, "offline"),
-        phase: { phase: "closed" },
-      };
-      this.publishSyntheticReset("view", closedView);
-      for (const sid of prevViewIds) {
-        this.publishSyntheticReset("view", { ...closedView, session_id: sid }, sid);
-      }
-      for (const paneId of prevMediaPaneIds) {
-        this.publishSyntheticReset(
-          "mediaStage",
-          createRevokedMediaStageSnapshot(paneId, null, true),
-          paneId,
-        );
-      }
-      const closedInspector: InspectorSnapshot = {
-        ...createRevokedInspectorSnapshot(this.snapshots.inspector, "offline"),
-        phase: { phase: "closed" },
-      };
-      this.publishSyntheticReset("inspector", closedInspector);
-      for (const paneId of prevInspectorPaneIds) {
-        this.publishSyntheticReset("inspector", closedInspector, paneId);
-      }
-      this.publishSyntheticReset("actions", {
-        ...createInitialActionCenterSnapshot(),
-        closed: true,
-      });
-      this.publishSyntheticReset("editor", null);
-      this.publishSyntheticReset("activity", {
-        ...createRevokedActivitySnapshot(this.snapshots.activity, "offline"),
-        closed: true,
-      });
-      this.publishSyntheticReset(
-        "subscriptions",
-        createRevokedSubscriptionsSnapshot(this.snapshots.subscriptions, "offline", true),
-      );
-      this.publishSyntheticReset(
-        "routes",
-        createRevokedRoutesSnapshot(this.snapshots.routes, "offline", true),
-      );
-      this.publishSyntheticReset("thumbnails", null);
-
-      return {
-        clean: errors.length === 0 && (wasmClosed || !this.wasmInitialized),
-        errors,
-        drainedSessions,
-        wasmClosed,
-      };
+      this.publishClearedSnapshots("offline", null, true, prevViewIds, prevMediaPaneIds, prevInspectorPaneIds);
+      return { clean: errors.length === 0 && (wasmClosed || !this.wasmInitialized), errors, drainedSessions, wasmClosed };
     })();
 
     return this.closingPromise;

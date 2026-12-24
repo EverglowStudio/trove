@@ -15,6 +15,7 @@
  */
 
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -161,12 +162,14 @@ export function resolveLibraryPersistencePaths({ rootDir, libraryKey }) {
   const stateDir = path.resolve(stateBase, libraryHash);
   const workspaceStorePath = path.resolve(stateDir, "workspace.json");
   const commandStorePath = path.resolve(stateDir, "command-store.json");
+  const journalDir = path.resolve(stateDir, "journal");
   const ledger = resolvePendingSaveAsLedgerPath({ rootDir: resolvedRoot, libraryKey });
 
   if (
     !isStrictlyInside(stateBase, stateDir) ||
     !isStrictlyInside(stateDir, workspaceStorePath) ||
-    !isStrictlyInside(stateDir, commandStorePath)
+    !isStrictlyInside(stateDir, commandStorePath) ||
+    !isStrictlyInside(stateDir, journalDir)
   ) {
     throw new RangeError(`Resolved library persistence paths escaped "${stateBase}"`);
   }
@@ -176,6 +179,7 @@ export function resolveLibraryPersistencePaths({ rootDir, libraryKey }) {
     stateDir,
     workspaceStorePath,
     commandStorePath,
+    journalDir,
     pendingSaveAsLedgerPath: ledger.filePath,
   };
 }
@@ -549,4 +553,99 @@ export class PendingSaveAsLedger {
 
 export function createPendingSaveAsLedger(options) {
   return new PendingSaveAsLedger(options);
+}
+
+/**
+ * Synchronous atomic durable file-backed `UiStoragePort` for Rust `TroveUiCommandJournal`
+ * and `TroveUiApp.attach_storage_port` (Sinks 9b & 10a).
+ *
+ * Uses temp-file creation (`wx`, 0600) + `fsyncSync` + atomic `renameSync`, storing
+ * every `(namespace, key)` strictly inside `<rootDir>/library-state/<hash>/journal/`.
+ */
+export function createAtomicFileUiStoragePort({ rootDir, libraryKey }) {
+  const { journalDir } = resolveLibraryPersistencePaths({ rootDir, libraryKey });
+  fsSync.mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+
+  function slotFilePath(namespace, key) {
+    if (typeof namespace !== "string" || namespace.trim().length === 0 || CONTROL_CHAR_RE.test(namespace)) {
+      throw new RangeError("UiStoragePort namespace must be a non-empty valid string");
+    }
+    if (typeof key !== "string" || key.trim().length === 0 || CONTROL_CHAR_RE.test(key)) {
+      throw new RangeError("UiStoragePort key must be a non-empty valid string");
+    }
+    const safeNs = namespace.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || "slot";
+    const digest = crypto.createHash("sha256").update(`${namespace}\0${key}`).digest("hex");
+    const candidate = path.resolve(journalDir, `${safeNs}-${digest}.json`);
+    if (!isStrictlyInside(journalDir, candidate)) {
+      throw new RangeError(`UiStoragePort path escaped "${journalDir}"`);
+    }
+    return candidate;
+  }
+
+  function readSlotSync(filePath) {
+    try {
+      const raw = fsSync.readFileSync(filePath, "utf8");
+      return raw.length > 0 ? raw : null;
+    } catch (error) {
+      if (error && error.code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  function writeSlotAtomicSync(filePath, payload) {
+    const normalized = typeof payload === "string" && payload.length > 0 ? payload : null;
+    if (normalized === null) {
+      try {
+        fsSync.unlinkSync(filePath);
+      } catch (error) {
+        if (!error || error.code !== "ENOENT") throw error;
+      }
+      return;
+    }
+    fsSync.mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${filePath}.${process.pid}-${crypto.randomBytes(6).toString("hex")}.tmp`;
+    let fd = null;
+    try {
+      fd = fsSync.openSync(tmpPath, "wx", 0o600);
+      fsSync.writeFileSync(fd, normalized, "utf8");
+      fsSync.fsyncSync(fd);
+      fsSync.closeSync(fd);
+      fd = null;
+      fsSync.renameSync(tmpPath, filePath);
+    } catch (error) {
+      if (fd !== null) {
+        try {
+          fsSync.closeSync(fd);
+        } catch {
+          // Ignore close error on rollback
+        }
+      }
+      try {
+        fsSync.unlinkSync(tmpPath);
+      } catch {
+        // Ignore temp cleanup failure
+      }
+      throw error;
+    }
+  }
+
+  return Object.freeze({
+    journalDir,
+    load(namespace, key) {
+      return readSlotSync(slotFilePath(namespace, key));
+    },
+    save(namespace, key, payload) {
+      writeSlotAtomicSync(slotFilePath(namespace, key), payload ?? null);
+    },
+    compareAndSwap(namespace, key, expected, next) {
+      const filePath = slotFilePath(namespace, key);
+      const current = readSlotSync(filePath);
+      const expectedNorm = typeof expected === "string" && expected.length > 0 ? expected : null;
+      if (current !== expectedNorm) {
+        return false;
+      }
+      writeSlotAtomicSync(filePath, next ?? null);
+      return true;
+    },
+  });
 }

@@ -118,14 +118,18 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
   const snapshot = useSnapshotInput(props);
   const target = snapshot.current_target ?? null;
 
-  const effectiveActiveAudio = isActiveAudio ?? snapshot.active_audio ?? true;
+  const effectiveActiveAudio = isActiveAudio ?? snapshot.audio_owner ?? snapshot.active_audio ?? true;
   const effectivePinned = playerPinned ?? snapshot.player_pinned ?? false;
   const isPlaying = snapshot.playback_state.state === "playing";
   const stageError =
     snapshot.playback_state.state === "error" ? snapshot.playback_state.error : null;
 
-  // Manual mute ALWAYS takes precedence over dual-playback active-audio ownership.
-  const effectiveMuted = snapshot.user_muted || !effectiveActiveAudio;
+  // Sink 8: Strictly obey Rust `MediaStageSnapshot.effective_muted` and `audio_owner`
+  // (`user_muted || !active_audio_pane_id`), never maintaining an independent JS audio state.
+  const effectiveMuted =
+    isActiveAudio !== undefined
+      ? snapshot.user_muted || !isActiveAudio || snapshot.effective_muted === true
+      : (snapshot.effective_muted ?? (snapshot.user_muted || !effectiveActiveAudio));
   const restorePendingMs = snapshot.restore_pending_position_ms ?? null;
   const displayedPositionMs = restorePendingMs ?? snapshot.position_ms;
   const durationMs = snapshot.duration_ms ?? 0;

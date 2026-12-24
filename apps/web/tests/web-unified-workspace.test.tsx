@@ -355,6 +355,21 @@ function makeFullAppleParityBackend(options: {
           };
           return trackHandle(makeMockSession(initial, (_i, s) => s).handle);
         },
+        openCoordinator: () =>
+          trackHandle({
+            reconcilePanesJson: async () =>
+              JSON.stringify({ opened_views: [], opened_media: [], opened_inspectors: [], closed_panes: [] }),
+            ["resolve_work_rating_context_json"]: (workId: string) =>
+              workId === "work-3"
+                ? JSON.stringify({
+                    work_id: "work-3",
+                    expected_version: [{ peer_id: U64_MAX_STR, counter: 33 }],
+                    previous_rating100: 100,
+                    binding_id: "bind-work-3",
+                  })
+                : null,
+            close: async () => ({ clean: true, errors: [] }),
+          }),
         openWorkspace: () => {
           const initialWs: WorkspaceSnapshot = {
             workspace_id: wsId,
@@ -1280,7 +1295,7 @@ describe("createWebTroveHostClient full Apple-parity contract", () => {
       "job-batch-42",
     );
 
-    // 3. Pane-local Inspector sessions (`pane-1` vs `pane-2`) + authoritative `resolveWorkRatingContext`
+    // 3. Pane-local Inspector sessions (`pane-1` vs `pane-2`) + authoritative `lookupWorkRatingContext` (Rust coordinator)
     await hostClient1.dispatchInspector("pane-1", {
       kind: "select",
       target: { row_id: "row-1", work_id: "work-1" },
@@ -1292,7 +1307,7 @@ describe("createWebTroveHostClient full Apple-parity contract", () => {
     expect(hostClient1.getInspectorStore("pane-1").getSnapshot().resolved_work_id).toBe("work-1");
     expect(hostClient1.getInspectorStore("pane-2").getSnapshot().resolved_work_id).toBe("work-3");
 
-    const ratingCtx = await hostClient1.resolveWorkRatingContext("work-3");
+    const ratingCtx = await hostClient1.lookupWorkRatingContext!("work-3");
     expect(ratingCtx).toEqual({
       work_id: "work-3",
       expected_version: [{ peer_id: U64_MAX_STR, counter: 33 }],

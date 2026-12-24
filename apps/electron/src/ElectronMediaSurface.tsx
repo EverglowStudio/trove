@@ -25,14 +25,12 @@ export interface ElectronMediaSurfaceProps {
   readonly streamDescriptor: DesktopMediaStreamDescriptor | null;
 }
 
-const activeUnmutedMediaElements = new Set<HTMLMediaElement>();
 const mountedMediaElements = new Set<HTMLMediaElement>();
 const initializedMediaElements = new WeakSet<HTMLMediaElement>();
 const RESTORE_SETTLE_TOLERANCE_MS = 500;
 const MAX_RESTORE_SEEK_RETRIES = 3;
 
 function detachMediaElement(el: HTMLMediaElement): void {
-  activeUnmutedMediaElements.delete(el);
   try {
     if (typeof el.pause === "function") {
       el.pause();
@@ -67,7 +65,6 @@ export function detachAllActiveMediaElements(): number {
   for (const el of elements) {
     detachMediaElement(el);
   }
-  activeUnmutedMediaElements.clear();
   return elements.length;
 }
 
@@ -108,21 +105,23 @@ function classifyMediaElementError(el: HTMLMediaElement): MediaStageError {
   };
 }
 
-function synchronizeAudioOwnership(el: HTMLMediaElement, effectiveMuted: boolean): void {
+/**
+ * Strictly obey Rust `MediaStageSnapshot.effective_muted` and `WorkspaceSnapshot.active_audio_pane_id`
+ * without maintaining an independent JS audio-ownership mutex set. Mutes any outgoing mounted DOM
+ * media element before unmuting the incoming Rust-authorized element so React commit order never
+ * produces dual-unmuted overlap.
+ */
+function applyRustAudioMuteState(el: HTMLMediaElement, effectiveMuted: boolean): void {
   if (effectiveMuted) {
     el.muted = true;
-    activeUnmutedMediaElements.delete(el);
     return;
   }
-  // Mute-before-activate: mute every outgoing media pane synchronously BEFORE unmuting incoming!
-  for (const other of Array.from(activeUnmutedMediaElements)) {
-    if (other !== el) {
+  for (const other of mountedMediaElements) {
+    if (other !== el && !other.muted) {
       other.muted = true;
-      activeUnmutedMediaElements.delete(other);
     }
   }
   el.muted = false;
-  activeUnmutedMediaElements.add(el);
 }
 
 interface RestoreTrackingState {
@@ -178,7 +177,9 @@ export function ElectronMediaSurface({ ctx, streamDescriptor }: ElectronMediaSur
   const streamUrl = streamDescriptor?.url ?? null;
   const mediaKind = resolveEffectiveMediaKind(ctx, streamDescriptor);
   const targetIdentity = `${target.file_id}:${target.expected_hash}:${snapshot.media_generation}`;
-  const effectiveMuted = snapshot.user_muted || !isActiveAudio;
+  // Sink 8: Strictly obey Rust `effective_muted` (`user_muted || !active_audio_pane_id`).
+  const effectiveMuted =
+    ctx.effectiveMuted || snapshot.effective_muted === true || snapshot.user_muted || !isActiveAudio;
   const playbackState = snapshot.playback_state;
   const explicitSeekTargetMs =
     playbackState.state === "seeking"
@@ -225,11 +226,11 @@ export function ElectronMediaSurface({ ctx, streamDescriptor }: ElectronMediaSur
     }
   }
 
-  // Synchronously enforce mute-before-activate audio ownership and volume on every commit.
+  // Synchronously enforce Rust-owned audio mute state and volume on every commit.
   useLayoutEffect(() => {
     const el = mediaRef.current;
     if (!el || (mediaKind !== "video" && mediaKind !== "audio")) return;
-    synchronizeAudioOwnership(el, effectiveMuted);
+    applyRustAudioMuteState(el, effectiveMuted);
     const clampedVolume = Number.isFinite(snapshot.volume)
       ? Math.max(0, Math.min(1, snapshot.volume))
       : 1;
@@ -245,7 +246,7 @@ export function ElectronMediaSurface({ ctx, streamDescriptor }: ElectronMediaSur
       el.setAttribute("src", streamUrl);
     }
     mountedMediaElements.add(el);
-    synchronizeAudioOwnership(el, effectiveMuted);
+    applyRustAudioMuteState(el, effectiveMuted);
 
     return () => {
       mountedMediaElements.delete(el);

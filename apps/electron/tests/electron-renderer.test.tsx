@@ -398,7 +398,8 @@ function createMockDesktopBridge(options: {
       canPublishMounts: true,
     },
     saveAsLedgerRestoreFailed: false,
-    nativeManagementAttached: connected,
+    portableManagementAttached: connected,
+    coordinatorAttached: false,
     portableManagementUnbacked: false,
     connection: connected
       ? {
@@ -406,7 +407,7 @@ function createMockDesktopBridge(options: {
           workspaceId: "ws-desktop",
           nodeId: "electron-desktop",
           readOnlyCeiling: false,
-          nativeManagementAttached: true,
+          portableManagementAttached: true,
         }
       : null,
     capabilities: connected
@@ -442,7 +443,8 @@ function createMockDesktopBridge(options: {
         nodeId: config.nodeId ?? "electron-desktop",
         primaryCacheDir: "/tmp/cache",
         readOnlyCeiling: false,
-        nativeManagementAttached: true,
+        portableManagementAttached: true,
+        coordinatorAttached: false,
         saveAsLedgerRestoreFailed: false,
         capabilities: makeCapabilities().capabilities,
         domains: ["workspace", "connection", "actionCenter", "activity", "subscriptions", "routes"],
@@ -646,8 +648,34 @@ function createMockDesktopBridge(options: {
       calls.push({ method: "reconcilePendingSaveAs" });
       return null;
     },
-    async resolveWorkRatingContext(request) {
-      calls.push({ method: "resolveWorkRatingContext", arg: request });
+    async openMediaFromView(request) {
+      calls.push({ method: "openMediaFromView", arg: request });
+      return `media-${request.viewPaneId}`;
+    },
+    async reconcilePanes() {
+      calls.push({ method: "reconcilePanes" });
+      return { opened_views: [], opened_media: [], opened_inspectors: [], closed_panes: [] };
+    },
+    async reportPaneThumbnailRange(request) {
+      calls.push({ method: "reportPaneThumbnailRange", arg: request });
+    },
+    async loadListColumnPreferences(request) {
+      calls.push({ method: "loadListColumnPreferences", arg: request });
+      return { widths: { "work.title": 280 }, hidden: [] };
+    },
+    async saveListColumnPreferences(request) {
+      calls.push({ method: "saveListColumnPreferences", arg: request });
+    },
+    async lookupWorkRatingContext(request) {
+      calls.push({ method: "lookupWorkRatingContext", arg: request });
+      if (request.workId === "work-1") {
+        return {
+          work_id: "work-1",
+          expected_version: [{ peer_id: "1", counter: 9 }],
+          previous_rating100: 100,
+          binding_id: "bind-1",
+        };
+      }
       if (request.workId === "work-remote-only") {
         return {
           work_id: "work-remote-only",
@@ -880,74 +908,34 @@ describe("createElectronTroveHostClient", () => {
     client.dispose();
   });
 
-  it("implements resolveWorkRatingContext, dispatchViewRowAction (UUID v7), openBatchView, and editor lifecycle", async () => {
+  it("implements lookupWorkRatingContext (Rust coordinator), Wave 3C coordinator methods, dispatchViewRowAction (UUID v7), openBatchView, and editor lifecycle", async () => {
     const mock = createMockDesktopBridge();
     const client = createElectronTroveHostClient(mock.bridge);
     await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-1" });
 
-    // Hydrate view with work-1 having authoritative OCC version
-    mock.emitBatch([
-      {
-        domain: "view",
-        handleId: "vs-1",
-        sessionInstanceId: 1,
-        generation: 1,
-        revision: 1,
-        payloadJson: JSON.stringify(makeViewSnap()),
-        emittedAtMs: 10,
-      },
-    ]);
-
-    const fromView = await client.resolveWorkRatingContext!("work-1");
-    expect(fromView).toEqual({
+    // Authoritative lookupWorkRatingContext delegates directly to Rust coordinator via IPC (zero JS scraping!)
+    const fromRust = await client.lookupWorkRatingContext!("work-1");
+    expect(fromRust).toEqual({
       work_id: "work-1",
-      expected_version: [{ peer_id: "1", counter: 7 }],
-      previous_rating100: 80,
+      expected_version: [{ peer_id: "1", counter: 9 }],
+      previous_rating100: 100,
       binding_id: "bind-1",
     });
 
-    // Hydrate pane-local inspector with fresher OCC version -> inspector takes priority
-    const inspSnap: InspectorSnapshot = {
-      generation: 2,
-      phase: { phase: "ready" },
-      target: { row_id: "row-1", work_id: "work-1", binding_id: "bind-1" },
-      detail: {
-        title: "Alpine Sunset",
-        media_count: 1,
-        rating100: 100,
-        expected_version: [{ peer_id: "1", counter: 9 }],
-        disambiguation: {
-          kind: "single_work",
-          work_id: "work-1",
-          work_title: "Alpine Sunset",
-          binding_id: "bind-1",
-          rating100: 100,
-        },
-      },
-      can_preview: true,
-      can_rate: true,
-      resolved_work_id: "work-1",
-      resolved_binding_id: "bind-1",
-    };
-    mock.emitBatch([
-      {
-        domain: "inspector",
-        handleId: "pane-view-1",
-        sessionInstanceId: 1,
-        generation: 2,
-        revision: 2,
-        payloadJson: JSON.stringify(inspSnap),
-        emittedAtMs: 11,
-      },
-    ]);
-    const fromInspector = await client.resolveWorkRatingContext!("work-1");
-    expect(fromInspector?.expected_version).toEqual([{ peer_id: "1", counter: 9 }]);
-    expect(fromInspector?.previous_rating100).toBe(100);
-
-    // Remote host lookup preserves lossless u64 peer_id string; unknown work returns null (never blind null version!)
-    const fromRemote = await client.resolveWorkRatingContext!("work-remote-only");
+    // Lossless u64 peer_id string preserved; unknown work returns null (never blind null version!)
+    const fromRemote = await client.lookupWorkRatingContext!("work-remote-only");
     expect(fromRemote?.expected_version).toEqual([{ peer_id: "9007199254740993", counter: 4 }]);
-    expect(await client.resolveWorkRatingContext!("work-unknown")).toBeNull();
+    expect(await client.lookupWorkRatingContext!("work-unknown")).toBeNull();
+
+    // Wave 3C coordinator methods: openMediaFromView, reportPaneThumbnailRange, list column prefs
+    const openedMediaPane = await client.openMediaFromView!("tab-1", "pane-view-1", makeSampleTarget());
+    expect(openedMediaPane).toBe("media-pane-view-1");
+    await client.reportPaneThumbnailRange!("pane-view-1", 0, 20, 6, "image_preview", "small");
+    expect(mock.calls.some((c) => c.method === "reportPaneThumbnailRange")).toBe(true);
+    const loadedPrefs = await client.loadListColumnPreferences!("recent_imports");
+    expect(loadedPrefs?.widths["work.title"]).toBe(280);
+    await client.saveListColumnPreferences!("recent_imports", { widths: { "work.title": 320 }, hidden: [] });
+    expect(mock.calls.some((c) => c.method === "saveListColumnPreferences")).toBe(true);
 
     // Seed presented view row so dispatchViewRowAction forwards the exact UI-presented target!
     mock.emitBatch([
@@ -1336,6 +1324,13 @@ describe("Electron <App /> + <WorkspaceShell /> + mountElectronApp prepare-close
       route_generation: 1,
       phase: "connected",
       capabilities: {
+        local_library: true,
+        local_management: true,
+        remote_media: false,
+        remote_management: false,
+        search_ready: true,
+      },
+      capability_ceiling: {
         local_library: true,
         local_management: true,
         remote_media: false,

@@ -329,14 +329,14 @@ function hasNonEmptyVersion(version: ItemVersion | null | undefined): version is
  * NEVER fabricates `null` for `expected_version` — returns `null` when authoritative
  * version/rating state is not yet loaded so blind writes are blocked!
  */
-async function resolveAuthoritativeWorkRatingContext(
+async function lookupAuthoritativeWorkRatingContext(
   client: TroveHostClient,
   panes: readonly Pane[],
   workId: string,
 ): Promise<WorkRatingContext | null> {
-  // 1. Optional host-provided authoritative resolver
-  if (client.resolveWorkRatingContext) {
-    const resolved = await client.resolveWorkRatingContext(workId);
+  // 1. Authoritative Rust coordinator lookup (`TroveUiCoordinatorHandle.resolve_work_rating_context_json`)
+  if (client.lookupWorkRatingContext) {
+    const resolved = await client.lookupWorkRatingContext(workId);
     if (resolved && hasNonEmptyVersion(resolved.expected_version)) {
       return {
         ...resolved,
@@ -486,6 +486,28 @@ function WorkspaceViewPane({
     }
   }, [client, paneId, selectedRow]);
 
+  const loadedColumnPrefsKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!client.loadListColumnPreferences || !viewSnapshot.view_id) return;
+    const prefsKey = `${viewSnapshot.view_id}:${viewState.session_id}`;
+    if (loadedColumnPrefsKeyRef.current === prefsKey) return;
+    loadedColumnPrefsKeyRef.current = prefsKey;
+    let cancelled = false;
+    void client
+      .loadListColumnPreferences(viewSnapshot.view_id)
+      .then((prefs) => {
+        if (cancelled || !prefs || prefs.columns.length === 0) return;
+        return client.dispatchView(viewState.session_id, {
+          kind: "set_list_column_preferences",
+          prefs,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [client, viewSnapshot.view_id, viewState.session_id]);
+
   const handleOpenMediaFromRow = useCallback(
     async (row: ViewRow) => {
       // Strictly never open media for directory rows!
@@ -506,6 +528,20 @@ function WorkspaceViewPane({
         latestView.resolved_media.row_id === row.row_id
           ? latestView.resolved_media
           : null;
+
+      // Sink 2: Route `View -> Workspace -> MediaStage` atomically via Rust coordinator when available!
+      if (resolvedTarget && client.openMediaFromView) {
+        const openedPaneId = await client.openMediaFromView(tabId, paneId, resolvedTarget);
+        if (openedPaneId) {
+          await client.openMediaSequenceFromView(
+            openedPaneId,
+            viewState.session_id,
+            row.row_id,
+            null,
+          );
+          return;
+        }
+      }
 
       // Build binding strictly from Rust `resolved_media`, or from a verified non-directory
       // `row.binding` (NEVER splicing cover `media_ref` with `binding` or forging targets!).
@@ -590,7 +626,28 @@ function WorkspaceViewPane({
             : {})}
           {...(renderRowThumbnail ? { renderRowThumbnail } : {})}
           onIntent={(intent) => {
-            void client.dispatchView(viewState.session_id, intent);
+            const dispatched = client.dispatchView(viewState.session_id, intent);
+            if (
+              (intent.kind === "resize_list_column" || intent.kind === "reorder_list_column") &&
+              client.saveListColumnPreferences &&
+              viewSnapshot.view_id
+            ) {
+              void dispatched
+                .then(() => {
+                  const latestCols =
+                    client.getViewStore(viewState.session_id).getSnapshot().list_columns
+                      ?.visible_columns ?? [];
+                  if (latestCols.length > 0) {
+                    return client.saveListColumnPreferences!(viewSnapshot.view_id, {
+                      columns: latestCols,
+                    });
+                  }
+                  return undefined;
+                })
+                .catch(() => {});
+            } else {
+              void dispatched;
+            }
             if (intent.kind === "select" && intent.row_id) {
               const row = findRowInViewSnapshot(
                 viewSnapshot,
@@ -671,6 +728,20 @@ function WorkspaceViewPane({
           onViewportAnchorChange={(anchor) => {
             void client.setViewportAnchor(viewState.session_id, anchor);
           }}
+          {...(client.reportPaneThumbnailRange
+            ? {
+                onVisibleRangeChange: (visibleStart: number, visibleEnd: number) => {
+                  void client.reportPaneThumbnailRange!(
+                    paneId,
+                    visibleStart,
+                    visibleEnd,
+                    8,
+                    "image_preview",
+                    viewSnapshot.layout === "gallery" ? "medium" : "small",
+                  );
+                },
+              }
+            : {})}
           onReloadDefinition={() => {
             void client.reloadViewDefinition(viewState.session_id, viewSnapshot.view_id);
           }}
@@ -1030,7 +1101,7 @@ export function WorkspaceShell({
             : {}),
         };
       } else {
-        ctx = await resolveAuthoritativeWorkRatingContext(client, activeTabPanes, workId);
+        ctx = await lookupAuthoritativeWorkRatingContext(client, activeTabPanes, workId);
       }
 
       // Strictly refuse blind rating writes without authoritative OCC expected_version!
