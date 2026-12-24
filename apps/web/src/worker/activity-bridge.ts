@@ -32,6 +32,7 @@ import type {
   UiErrorCode,
   WaitingReason,
 } from "@trove/panels";
+import { sanitizeManagementUiError } from "./management-bridge.ts";
 import type { WorkerSnapshotEnvelope } from "./runtime.ts";
 import type { RowSessionHandle } from "./row-frames.ts";
 
@@ -408,7 +409,7 @@ export interface WebManagementActivityExecutor {
    * Must succeed BEFORE calling `app.setManagementAuthorization(false, true, nodeId)`.
    */
   readonly verifyAuthorization: () => Promise<
-    | { readonly ok: true }
+    | { readonly ok: true; readonly nodeId?: string | null }
     | { readonly ok: false; readonly error: UiError }
   >;
   /** Bind the thin transport executor to a live Rust `TroveUiActivity` session. */
@@ -1543,7 +1544,9 @@ export function parseAndProjectRustActivitySnapshot(
     focused_run_command_id: parsed.focused_run_command_id ?? null,
     view_this_batch: parsed.view_this_batch ?? null,
     loading: Boolean(parsed.loading),
-    last_error: parsed.last_error ?? null,
+    last_error: parsed.last_error
+      ? sanitizeManagementUiError(parsed.last_error.code, Boolean(parsed.last_error.retryable))
+      : null,
     availability: {
       available: true,
       reason_code: null,
@@ -1697,6 +1700,11 @@ export function createWebManagementActivityExecutor(
         signal: controller.signal,
       });
 
+      if (response.redirected || response.type === "opaqueredirect") {
+        const sanitized = sanitizeManagementUiError("permission_denied", false);
+        throw new ManagementRpcError(makeRustUiError(sanitized.code, sanitized.message, false));
+      }
+
       const rawText = await response.text();
       let parsed: unknown = {};
       if (rawText.trim().length > 0) {
@@ -1704,33 +1712,27 @@ export function createWebManagementActivityExecutor(
           parsed = JSON.parse(rawText);
         } catch {
           if (!response.ok) {
+            const code = mapConnectErrorCode(null, response.status);
+            const sanitized = sanitizeManagementUiError(code, response.status >= 500);
             throw new ManagementRpcError(
-              makeRustUiError(
-                mapConnectErrorCode(null, response.status),
-                rawText.trim() || `Management RPC ${method} failed (HTTP ${response.status})`,
-                response.status >= 500,
-              ),
+              makeRustUiError(sanitized.code, sanitized.message, Boolean(sanitized.retryable)),
             );
           }
-          throw new ManagementRpcError(
-            makeRustUiError("internal", `Invalid JSON returned by ManagementService/${method}`),
-          );
+          const sanitized = sanitizeManagementUiError("internal", false);
+          throw new ManagementRpcError(makeRustUiError(sanitized.code, sanitized.message, false));
         }
       }
 
       if (!response.ok) {
         const errObj = isObject(parsed) ? parsed : {};
         const codeStr = parseOptionalString(getField(errObj, "code"));
-        const message =
-          parseOptionalString(getField(errObj, "message")) ??
-          `Management RPC ${method} failed (HTTP ${response.status})`;
         const mapped = mapConnectErrorCode(codeStr, response.status);
+        const sanitized = sanitizeManagementUiError(
+          mapped,
+          mapped === "unavailable" || mapped === "deadline_exceeded",
+        );
         throw new ManagementRpcError(
-          makeRustUiError(
-            mapped,
-            message,
-            mapped === "unavailable" || mapped === "deadline_exceeded",
-          ),
+          makeRustUiError(sanitized.code, sanitized.message, Boolean(sanitized.retryable)),
         );
       }
 
@@ -1738,12 +1740,11 @@ export function createWebManagementActivityExecutor(
     } catch (error) {
       if (error instanceof ManagementRpcError) throw error;
       if (controller.signal.aborted || closed) {
-        throw new ManagementRpcError(
-          makeRustUiError("cancelled", `Management RPC ${method} aborted`),
-        );
+        const sanitized = sanitizeManagementUiError("cancelled", false);
+        throw new ManagementRpcError(makeRustUiError(sanitized.code, sanitized.message, false));
       }
-      const msg = error instanceof Error ? error.message : String(error);
-      throw new ManagementRpcError(makeRustUiError("unavailable", msg, true));
+      const sanitized = sanitizeManagementUiError("unavailable", true);
+      throw new ManagementRpcError(makeRustUiError(sanitized.code, sanitized.message, true));
     }
   }
 
@@ -1924,25 +1925,34 @@ export function createWebManagementActivityExecutor(
 
         if (closed || controller.signal.aborted) return;
 
+        if (response.redirected || response.type === "opaqueredirect") {
+          const sanitized = sanitizeManagementUiError("permission_denied", false);
+          throw new ManagementRpcError(makeRustUiError(sanitized.code, sanitized.message, false));
+        }
+
         if (!response.ok) {
           const rawText = await response.text().catch(() => "");
           let codeStr: string | null = null;
-          let message = rawText.trim() || `WatchJobProgress failed (HTTP ${response.status})`;
           try {
             const parsedErr = JSON.parse(rawText);
             if (isObject(parsedErr)) {
               codeStr = parseOptionalString(getField(parsedErr, "code"));
-              message = parseOptionalString(getField(parsedErr, "message")) ?? message;
             }
           } catch {
-            // Non-JSON error body
+            // Non-JSON error body — never echo raw text
           }
           const code = mapConnectErrorCode(codeStr, response.status);
+          const sanitized = sanitizeManagementUiError(
+            code,
+            code === "unavailable" || code === "deadline_exceeded",
+          );
           if (code === "unauthenticated" || code === "permission_denied") {
-            notifyAuthRevoked(makeRustUiError(code, message));
+            notifyAuthRevoked(makeRustUiError(sanitized.code, sanitized.message, false));
             return;
           }
-          throw new ManagementRpcError(makeRustUiError(code, message, true));
+          throw new ManagementRpcError(
+            makeRustUiError(sanitized.code, sanitized.message, Boolean(sanitized.retryable)),
+          );
         }
 
         const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
@@ -2553,36 +2563,43 @@ export function createWebManagementActivityExecutor(
   }
 
   async function verifyAuthorization(): Promise<
-    { readonly ok: true } | { readonly ok: false; readonly error: UiError }
+    | { readonly ok: true; readonly nodeId?: string | null }
+    | { readonly ok: false; readonly error: UiError }
   > {
     if (closed) {
       return {
         ok: false,
-        error: makeRustUiError("closed", "Management activity executor is closed"),
+        error: sanitizeManagementUiError("closed", false),
       };
     }
     const controller = trackController();
-    let result: { readonly ok: true } | { readonly ok: false; readonly error: UiError } = {
+    let result:
+      | { readonly ok: true; readonly nodeId?: string | null }
+      | { readonly ok: false; readonly error: UiError } = {
       ok: false,
-      error: makeRustUiError("unavailable", "Management authorization probe aborted"),
+      error: sanitizeManagementUiError("unavailable", true),
     };
     const probeTask = (async () => {
       try {
-        await callUnary(
+        const resp = await callUnary(
           "ListJobs",
           { workspaceId, after: "", limit: 1 },
           controller,
         );
-        result = { ok: true };
+        const respObj = isObject(resp) ? resp : {};
+        const resolvedNodeId = parseOptionalString(getField(respObj, "nodeId", "node_id"));
+        result = {
+          ok: true,
+          nodeId: resolvedNodeId && resolvedNodeId.trim().length > 0 ? resolvedNodeId.trim() : null,
+        };
       } catch (error) {
         const uiError: RustUiError =
           error instanceof ManagementRpcError
             ? error.uiError
-            : makeRustUiError(
-                "unavailable",
-                error instanceof Error ? error.message : String(error),
-                true,
-              );
+            : (() => {
+                const sanitized = sanitizeManagementUiError("unavailable", true);
+                return makeRustUiError(sanitized.code, sanitized.message, true);
+              })();
         result = { ok: false, error: uiError };
       } finally {
         untrackController(controller);

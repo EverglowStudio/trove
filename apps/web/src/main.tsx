@@ -15,22 +15,23 @@ import { TroveUiWorkerClient } from "./worker/client.ts";
 import { normalizeLosslessU64 } from "./worker/protocol.ts";
 import { WebSurfaceShell } from "./workspace/WebSurfaceShell.tsx";
 import type { WebAppSurface } from "./workspace/WebSurfaceShell.tsx";
+import { createLazyMediaHostStarter, resolveInitialWebSurface } from "./workspace/surface-boot.ts";
 import { WebWorkspaceView } from "./workspace/WebWorkspaceView.tsx";
 import "./style.css";
 
 function readInitialSurface(): WebAppSurface {
-  const hash = window.location.hash.toLowerCase();
-  const params = new URLSearchParams(window.location.search);
-  if (hash.startsWith("#/workspace") || params.get("surface") === "workspace") {
-    return "workspace";
-  }
-  return "media";
+  return resolveInitialWebSurface(
+    window.location.hash,
+    window.location.search,
+    import.meta.env.MODE,
+  );
 }
 
 const initialBootstrap = takeLibraryBootstrap();
 const thumbnails = new BrowserThumbnails();
 const host = new WebMediaHost({ autoStart: false });
 const library = new WebLibraryHost(host, initialBootstrap);
+const mediaHostStarter = createLazyMediaHostStarter(() => host.start());
 let workerClient: TroveUiWorkerClient | null = null;
 
 function ensureWorkerClient(): TroveUiWorkerClient {
@@ -40,22 +41,24 @@ function ensureWorkerClient(): TroveUiWorkerClient {
   return workerClient;
 }
 
-// Host-controlled initialization for the default media stage (never triggered by importing bindings).
-void host.start();
+// Standalone `#/media` WASM host starts lazily ONLY when the user enters `#/media`.
+// Cold-starting `#/workspace` runs ZERO WASM on the browser main thread!
+mediaHostStarter.startForSurface(readInitialSurface());
 
 // Only the page owns the platform. A single media or Library close must leave
 // it available to other owners and to post-close observers.
 async function shutdown() {
   const activeWorker = workerClient;
   workerClient = null;
+  const mediaWasStarted = mediaHostStarter.isStarted();
   const [report, mediaDrained] = await Promise.all([
     library.shutdown(),
-    host.shutdown(),
+    mediaWasStarted ? host.shutdown() : Promise.resolve(true),
     thumbnails.shutdown(),
     activeWorker ? activeWorker.close() : Promise.resolve(null),
   ]);
   const libraryDrained = report ? report.mediaDrained && report.clientLocalDrained : !library.getSnapshot().snapshot;
-  if (mediaDrained && libraryDrained) await closeWebBindings();
+  if (mediaWasStarted && mediaDrained && libraryDrained) await closeWebBindings();
 }
 
 if (import.meta.env.MODE === "contract") {
@@ -85,6 +88,8 @@ function App() {
   const switchSurface = useCallback((next: WebAppSurface) => {
     if (next === "workspace") {
       setWorkspaceMounted(true);
+    } else {
+      mediaHostStarter.startForSurface("media");
     }
     setSurfaceMode(next);
     const nextHash = next === "workspace" ? "#/workspace" : "#/media";
@@ -98,6 +103,8 @@ function App() {
       const next = readInitialSurface();
       if (next === "workspace") {
         setWorkspaceMounted(true);
+      } else {
+        mediaHostStarter.startForSurface("media");
       }
       setSurfaceMode(next);
     };

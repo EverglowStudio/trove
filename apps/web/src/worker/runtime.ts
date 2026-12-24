@@ -1,15 +1,29 @@
-import { SaveAsJournal, browserLedgerStorage, type EditorHandle, type LedgerStorage } from "./save-as.ts";
+import {
+  SaveAsJournal,
+  browserLedgerStorage,
+  type EditorHandle,
+  type LedgerStorage,
+  type SaveAsAppHandle,
+} from "./save-as.ts";
+import {
+  RowReader,
+  displayFrame,
+  type DisplayPatch,
+  type RowFrame,
+  type RowSessionHandle,
+} from "./row-frames.ts";
 /**
  * Worker-side `trove-ui` & WASM session runtime.
  *
  * Designed to execute inside a Dedicated Web Worker (`trove.worker.ts`) so
  * OPFS SQLite access, WASM execution, and HTTPS peer queries never block the
- * browser's main UI thread. Also accepts an injectable `WorkerWasmBackend`
- * and `WebCommandJournal` for deterministic offline Bun tests.
+ * browser's main UI thread. Also accepts an injectable `WorkerWasmBackend`,
+ * `WebCommandJournal`, and `WebOpaqueLedgerStorage` for deterministic offline Bun tests.
  */
 
-import { RowReader, displayFrame, type DisplayPatch, type RowFrame, type RowSessionHandle } from "./row-frames.ts";
 import {
+  DEFAULT_LAYOUT_CHROME,
+  generateUuidV7,
   normalizeItemVersion,
   normalizeUndoToken,
   normalizeViewSpec,
@@ -22,17 +36,37 @@ import type {
   ActivityIntent,
   ActivitySnapshot,
   ActivityUnavailableReasonCode,
+  BatchViewOpenContext,
+  ComputedLayout,
   ConnectionIntent,
   ConnectionSnapshot,
   FrozenActionTarget,
   InspectorIntent,
   InspectorSnapshot,
+  ItemVersion,
+  LayoutChrome,
+  LayoutRect,
+  MediaStageIntent,
+  MediaStageSnapshot,
+  Pane,
+  RouteOpsIntent,
+  RouteOpsSnapshot,
+  SubscriptionOpsIntent,
+  SubscriptionOpsSnapshot,
   UiError,
   UiErrorCode,
   ViewEditorIntent,
   ViewEditorSnapshot,
+  ViewOpenContext,
+  ViewRow,
   ViewSessionSnapshot,
   ViewSpec,
+  ViewportAnchorState,
+  WorkRatingContext,
+  WorkspaceIntent,
+  WorkspacePaneNode,
+  WorkspaceSnapshot,
+  WorkspaceTab,
 } from "@trove/panels";
 import {
   applyWebEditorCapabilityGating,
@@ -40,8 +74,14 @@ import {
   createRevokedActivitySnapshot,
   createRevokedConnectionSnapshot,
   createRevokedInspectorSnapshot,
+  createRevokedMediaStageSnapshot,
+  createRevokedRoutesSnapshot,
+  createRevokedSubscriptionsSnapshot,
   createRevokedViewSnapshot,
+  createRevokedWorkspaceSnapshot,
   createUnavailableActivitySnapshot,
+  createUnavailableRoutesSnapshot,
+  createUnavailableSubscriptionsSnapshot,
   resolveWebCapabilities,
   sanitizeConnectionSyncCommits,
   WEB_CAPABILITY_REASONS,
@@ -54,16 +94,31 @@ import {
 } from "./activity-bridge.ts";
 import {
   createMemoryCommandJournalStorage,
+  createMemoryOpaqueLedgerStorage,
   matchesCommand,
   persistedEntryToActionRecord,
+  sha256Hex,
   WebCommandJournal,
 } from "./command-journal.ts";
-import type { PersistedCommandEntry } from "./command-journal.ts";
+import type { PersistedCommandEntry, WebOpaqueLedgerStorage } from "./command-journal.ts";
+import {
+  parseAndSanitizeRoutesSnapshot,
+  parseAndSanitizeSubscriptionsSnapshot,
+  sanitizeManagementUiError,
+  type WebManagementOpsExecutor,
+  type WorkerManagementOpsSessionHandle,
+} from "./management-bridge.ts";
 import type {
   ListedViewsResult,
   MediaOpenTargetRequest,
   MediaOpenTargetResult,
+  MediaStageAssetResult,
+  MediaStageChunkResult,
   SnapshotDomain,
+  SnapshotPushMessage,
+  ThumbnailKeyLike,
+  ThumbnailRequestLike,
+  ThumbnailWindowSnapshotLike,
   WebRuntimeSessionMeta,
   WebViewIntent,
   WorkerCloseReport,
@@ -77,8 +132,12 @@ import {
   createInitialActivitySnapshot,
   createInitialConnectionSnapshot,
   createInitialInspectorSnapshot,
+  createInitialMediaStageSnapshot,
+  createInitialRoutesSnapshot,
   createInitialRuntimeMeta,
+  createInitialSubscriptionsSnapshot,
   createInitialViewSnapshot,
+  createInitialWorkspaceSnapshot,
   normalizeLosslessU64,
   parseLosslessU64ToBigInt,
 } from "./protocol.ts";
@@ -93,6 +152,32 @@ export interface WorkerSnapshotEnvelope {
   readonly generation: bigint | number;
   readonly json: string;
 }
+
+export interface WorkerUiRowActionTarget {
+  readonly rowId: string;
+  readonly itemId: string | null;
+  readonly workId: string | null;
+  readonly bindingJson: string | null;
+}
+
+export interface WorkerTaskRef {
+  readonly sessionId: string;
+  readonly generation: bigint;
+  readonly taskId: bigint;
+}
+
+export interface WorkerWorkState {
+  readonly snapshot: WorkerSnapshotEnvelope;
+  readonly unacknowledged: readonly WorkerTaskRef[];
+}
+
+export interface WorkerWorkResult {
+  readonly disposition: string;
+  readonly state: WorkerWorkState;
+}
+
+export type WorkerSubscriptionsSessionHandle = WorkerManagementOpsSessionHandle;
+export type WorkerRoutesSessionHandle = WorkerManagementOpsSessionHandle;
 
 export interface WorkerAsyncStream<T> extends AsyncIterable<T> {
   readonly cancel?: () => Promise<void> | void;
@@ -110,6 +195,136 @@ export interface WorkerSessionHandle {
   readonly close: () => Promise<WorkerSessionCloseReport>;
 }
 
+export interface WorkerWorkspaceSessionHandle extends WorkerSessionHandle {
+  readonly computeLayoutJson?: (
+    width: number,
+    height: number,
+    chromeJson: string | null,
+  ) => string;
+  readonly persistJson?: () => string;
+  readonly lastPersistError?: () => string | null;
+  readonly updateMediaStageState?: (
+    tabId: string,
+    stage: WorkerMediaStageSessionHandle,
+    activateAudio: boolean,
+  ) => Promise<WorkerSnapshotEnvelope | null>;
+}
+
+export interface WorkerViewSessionHandle extends WorkerSessionHandle {
+  readonly rowUpdates?: () => WorkerAsyncStream<RowFrame>;
+  readonly setViewportAnchor?: (
+    firstVisibleRowId: string | null,
+    visibleRowIds: string[],
+    pixelOffset: number | null,
+  ) => Promise<WorkerSnapshotEnvelope>;
+  readonly runActionJson?: (
+    actionKey: string,
+    rowId: string | null,
+    commandId: string,
+    payloadJson: string | null,
+  ) => Promise<WorkerSnapshotEnvelope>;
+  readonly setReadOnlyCeiling?: (readOnly: boolean) => Promise<WorkerSnapshotEnvelope>;
+  readonly setWriteAuthorization?: (canWriteViews: boolean) => Promise<WorkerSnapshotEnvelope>;
+  readonly mediaSequenceSourceJson?: () => string;
+}
+
+export interface WorkerMediaBufferHandle {
+  readonly copyInto: (destination: Uint8Array) => void;
+  readonly length: () => number;
+}
+
+export interface WorkerMediaLeaseHandle {
+  readonly finish: () => void;
+}
+
+export interface WorkerMediaReadTaskHandle {
+  readonly cancel?: () => void;
+  readonly wait: () => Promise<WorkerMediaBufferHandle>;
+}
+
+export interface WorkerMediaSessionHandle {
+  readonly snapshot: () => { readonly generation: bigint | number };
+  readonly reserveResource?: (
+    generation: bigint,
+    kind: "Compressed" | string,
+    bytes: bigint,
+    priority: "Visible" | "Prefetch" | string,
+  ) => WorkerMediaLeaseHandle;
+  readonly readAt: (
+    generation: bigint,
+    offset: bigint,
+    length: number,
+    priority: "Visible" | "Prefetch" | string,
+  ) => WorkerMediaReadTaskHandle;
+}
+
+export interface WorkerLibraryMediaHandle {
+  readonly beginClose?: () => void;
+  readonly close?: () => Promise<void>;
+  readonly info?: () => {
+    readonly mediaType?: string;
+    readonly size?: bigint | number;
+    readonly fileId?: string;
+  };
+  readonly media?: () => WorkerMediaSessionHandle;
+}
+
+export interface WorkerMediaStageSessionHandle extends WorkerSessionHandle {
+  readonly activeMedia?: () => WorkerLibraryMediaHandle | null;
+  readonly pendingWorkJson?: () => string;
+  readonly completeWorkJson?:
+    | ((task: WorkerTaskRef, replyJson: string) => Promise<WorkerWorkResult>)
+    | ((taskId: bigint, replyJson: string) => Promise<WorkerSnapshotEnvelope>);
+  readonly acknowledgeWork?: (task: WorkerTaskRef) => boolean;
+  readonly reconcileWork?: () => Promise<WorkerWorkState>;
+  readonly workDisposition?: (task: WorkerTaskRef) => string;
+  readonly bindWorkspace?: (
+    workspace: WorkerWorkspaceSessionHandle,
+    tabId: string,
+    activateAudioOnTransition: boolean,
+  ) => void;
+  readonly unbindWorkspace?: () => void;
+  readonly armRestorePosition?: (positionMs: bigint) => Promise<WorkerSnapshotEnvelope>;
+  readonly restorePositionSettled?: (
+    mediaGeneration: bigint,
+    positionMs: bigint,
+  ) => Promise<WorkerSnapshotEnvelope>;
+}
+
+export interface WorkerActionCenterSessionHandle extends WorkerSessionHandle {
+  readonly dispatchViewRowAction?: (
+    view: WorkerViewSessionHandle,
+    target: WorkerUiRowActionTarget,
+    actionKey: string,
+    commandId: string,
+    payloadJson: string | null,
+  ) => Promise<WorkerSnapshotEnvelope>;
+}
+
+export interface WorkerViewEditorSessionHandle extends WorkerSessionHandle {
+  readonly saveAsCheckpoint?: () => {
+    readonly token: string;
+    readonly commandId: string;
+    readonly libraryIdentity: string;
+  } | null;
+  readonly confirmSaveAsCheckpoint?: (
+    token: string,
+    committedLedgerJson: string | null,
+  ) => boolean;
+  readonly reconcilePendingSaveAs?: () => Promise<WorkerSnapshotEnvelope>;
+  readonly pendingSaveAsJson?: () => string | null;
+}
+
+export interface WorkerThumbnailsSessionHandle extends WorkerSessionHandle {
+  readonly pendingWorkJson?: () => string;
+  readonly completeWorkJson?:
+    | ((task: WorkerTaskRef, replyJson: string) => Promise<WorkerWorkResult>)
+    | ((taskId: bigint, replyJson: string) => Promise<WorkerSnapshotEnvelope>);
+  readonly acknowledgeWork?: (task: WorkerTaskRef) => boolean;
+  readonly reconcileWork?: () => Promise<WorkerWorkState>;
+  readonly workDisposition?: (task: WorkerTaskRef) => string;
+}
+
 /**
  * UniFFI `LibraryMediaOpenTarget` shape where `expectedSize` is a lossless
  * `bigint` (`u64`), never a JS floating-point `number`.
@@ -124,38 +339,99 @@ export interface WorkerUniFfiMediaOpenTarget {
 }
 
 export interface WorkerUiAppHandle {
-  saveAsLibraryIdentity(): string;
-  exportPendingSaveAsLedgerJson(): string;
-  restorePendingSaveAsLedgerJson(json: string): void;
+  readonly openWorkspace?: (persistedJson: string | null) => WorkerWorkspaceSessionHandle;
   readonly openConnection: () => WorkerSessionHandle;
   readonly openView: (
     sessionId: string,
     viewId: string,
     specJson: string | null,
-  ) => Promise<RowSessionHandle>;
+  ) => Promise<WorkerViewSessionHandle>;
+  readonly openViewWithContext?: (
+    sessionId: string,
+    viewId: string,
+    specJson: string | null,
+    contextJson: string | null,
+  ) => Promise<WorkerViewSessionHandle>;
+  readonly openBatchView?: (
+    sessionId: string,
+    runCommandId: string,
+    workIds: string[],
+  ) => Promise<WorkerViewSessionHandle>;
+  readonly openBatchViewJson?: (
+    sessionId: string,
+    batchContextJson: string,
+  ) => Promise<WorkerViewSessionHandle>;
+  readonly openBatchViewWithContext?: (
+    sessionId: string,
+    runCommandId: string,
+    workIds: string[],
+    batchMemberIds: string[],
+    pendingSyncFileIds: string[],
+  ) => Promise<WorkerViewSessionHandle>;
+  readonly openMediaStage?: (paneId: string) => WorkerMediaStageSessionHandle;
   readonly openInspector: () => WorkerSessionHandle;
-  readonly openActionCenter: () => WorkerSessionHandle;
+  readonly openActionCenter: () => WorkerActionCenterSessionHandle;
   readonly openViewEditor: (
     existingViewId: string | null,
     canPublishMounts: boolean,
-  ) => Promise<EditorHandle>;
+  ) => Promise<WorkerViewEditorSessionHandle>;
+  readonly openThumbnails?: () => WorkerThumbnailsSessionHandle;
   readonly openActivity?: (
     managementNodeId: string | null,
     canControlJobs: boolean | null,
   ) => WorkerActivitySessionHandle;
+  readonly openSubscriptions?: (
+    managementNodeId: string | null,
+    canManageSubscriptions: boolean | null,
+  ) => WorkerManagementOpsSessionHandle;
+  readonly openRoutes?: (
+    managementNodeId: string | null,
+    canManageRoutes: boolean | null,
+  ) => WorkerManagementOpsSessionHandle;
+  readonly openMediaSequenceFromView?: (
+    stage: WorkerMediaStageSessionHandle,
+    view: WorkerViewSessionHandle,
+    anchorRowId: string | null,
+    anchorMemberIndex: number | null,
+    anchorFileId: string | null,
+    pageLimit: number | null,
+  ) => Promise<WorkerSnapshotEnvelope>;
+  readonly dispatchViewRowAction?: (
+    view: WorkerViewSessionHandle,
+    target: WorkerUiRowActionTarget,
+    actionKey: string,
+    commandId: string,
+    payloadJson: string | null,
+  ) => Promise<WorkerSnapshotEnvelope>;
+  readonly saveAsLibraryIdentity?: () => string;
+  readonly exportPendingSaveAsLedgerJson?: () => string;
+  readonly restorePendingSaveAsLedgerJson?: (ledgerJson: string) => void;
+  readonly importPendingSaveAsLedgerJson?: (ledgerJson: string) => void;
+  readonly resolveViewReferenceJson?: (viewRef: string) => Promise<string>;
+  readonly setReadOnlyCeiling?: (readOnly: boolean) => Promise<string>;
+  readonly setWriteAuthorization?: (canWriteViews: boolean) => Promise<string>;
   readonly setManagementAuthorization?: (
     localManagement: boolean,
     remoteManagement: boolean,
     managementNodeId: string | null,
   ) => Promise<string>;
+  readonly targetStatusJson?: () => string;
   readonly listViewsJson: () => Promise<string>;
   readonly openMediaTarget?: (target: WorkerUniFfiMediaOpenTarget) => Promise<unknown>;
   readonly close: () => Promise<WorkerSessionCloseReport>;
 }
 
+export interface WorkerLibraryCloseReport {
+  readonly firstError?: unknown;
+  readonly clean?: boolean;
+  readonly errors?: readonly string[];
+  readonly mediaDrained?: boolean;
+  readonly clientLocalDrained?: boolean;
+}
+
 export interface WorkerLibraryHandle {
   readonly beginClose: () => void;
-  readonly close: () => Promise<{ readonly firstError?: unknown } | void>;
+  readonly close: () => Promise<WorkerLibraryCloseReport | void>;
 }
 
 export interface WorkerOpenedBundle {
@@ -163,6 +439,8 @@ export interface WorkerOpenedBundle {
   readonly app: WorkerUiAppHandle;
   /** Thin stateless ConnectRPC HTTPS work executor paired with Rust `TroveUiActivity`. */
   readonly activityExecutor?: WebManagementActivityExecutor | null;
+  /** Thin stateless ConnectRPC HTTPS work executor paired with Rust `TroveUiSubscriptions` & `TroveUiRoutes`. */
+  readonly managementOpsExecutor?: WebManagementOpsExecutor | null;
   readonly opfsSupported?: boolean;
   readonly opfsUnavailableReason?: string | null;
   readonly playbackBridgeAvailable?: boolean;
@@ -178,10 +456,24 @@ export interface WorkerWasmBackend {
 export interface TroveWorkerRuntimeOptions {
   readonly ledgerStorage?: LedgerStorage;
   readonly commandJournal?: WebCommandJournal;
+  readonly opaqueLedgerStorage?: WebOpaqueLedgerStorage;
+  /** Atomic opaque persistence store for Rust `TroveUiWorkspace.persistJson()`. */
+  readonly workspaceStateStorage?: WebOpaqueLedgerStorage;
+  /**
+   * Outbound snapshot coalescing window in milliseconds (default `0` for direct
+   * microtask delivery in unit tests; set `16` in the browser Dedicated Web Worker).
+   */
+  readonly snapshotCoalesceMs?: number;
+  /**
+   * Bounded timeout (ms) waiting for real main-thread `settle_media_stage_work`
+   * acknowledgement before reporting an honest unacknowledged timeout to Rust
+   * (default `1500`).
+   */
+  readonly mediaHostAckTimeoutMs?: number;
 }
 
 // ---------------------------------------------------------------------------
-// Authoritative Action Allowlist (P1 #14 — never trust caller category!)
+// Authoritative Action Allowlist (never trust caller category!)
 // ---------------------------------------------------------------------------
 
 export const AUTHORITATIVE_ACTION_CATEGORIES: Readonly<Record<string, ActionCategory>> = {
@@ -203,6 +495,7 @@ export const AUTHORITATIVE_ACTION_CATEGORIES: Readonly<Record<string, ActionCate
   "view.save": "work_write",
   "view.write": "work_write",
   "view.delete": "work_write",
+  "view.rerandomize": "work_write",
 
   // Management configuration actions
   "mount.publish": "config_manage",
@@ -213,7 +506,6 @@ export const AUTHORITATIVE_ACTION_CATEGORIES: Readonly<Record<string, ActionCate
   "job.pause": "task_control",
   "job.resume": "task_control",
   "job.cancel": "task_control",
-  "job.retry": "task_control",
 };
 
 // ---------------------------------------------------------------------------
@@ -224,14 +516,16 @@ interface DispatchReceipt {
   decisionJson: string | null;
 }
 
-interface ActiveSessionPump {
+interface ActiveSessionPump<H extends WorkerSessionHandle = WorkerSessionHandle> {
   readonly ledger: SaveAsJournal | null;
+  readonly usesRowStream: boolean;
   readonly waiting: Set<() => void>;
   ended: boolean;
   readonly domain: SnapshotDomain;
+  readonly sessionKey?: string;
   readonly name: string;
   readonly handleId: number;
-  readonly handle: WorkerSessionHandle;
+  readonly handle: H;
   readonly stream: WorkerAsyncStream<WorkerSnapshotEnvelope | RowFrame>;
   cancelling: boolean;
   pump: Promise<void>;
@@ -251,16 +545,89 @@ interface DomainCursor {
 }
 
 interface DetachedResources {
-  readonly editor: ActiveSessionPump | null;
-  readonly view: ActiveSessionPump | null;
-  readonly inspector: ActiveSessionPump | null;
-  readonly actions: ActiveSessionPump | null;
+  readonly workspace: ActiveSessionPump<WorkerWorkspaceSessionHandle> | null;
+  readonly editor: ActiveSessionPump<WorkerViewEditorSessionHandle> | null;
+  readonly views: readonly ActiveSessionPump<WorkerViewSessionHandle>[];
+  readonly mediaStages: readonly ActiveSessionPump<WorkerMediaStageSessionHandle>[];
+  readonly inspectors: readonly ActiveSessionPump[];
+  readonly actions: ActiveSessionPump<WorkerActionCenterSessionHandle> | null;
   readonly connection: ActiveSessionPump | null;
+  readonly thumbnails: ActiveSessionPump<WorkerThumbnailsSessionHandle> | null;
   readonly activityPump: ActiveSessionPump | null;
+  readonly subscriptionsPump: ActiveSessionPump<WorkerManagementOpsSessionHandle> | null;
+  readonly routesPump: ActiveSessionPump<WorkerManagementOpsSessionHandle> | null;
   readonly activityExecutor: WebManagementActivityExecutor | null;
+  readonly managementOpsExecutor: WebManagementOpsExecutor | null;
   readonly media: RetainedMediaHandle | null;
   readonly app: WorkerUiAppHandle | null;
   readonly library: WorkerLibraryHandle | null;
+}
+
+interface MediaStagePendingWorkDirective {
+  readonly session_id?: string;
+  readonly generation?: number | string | bigint;
+  readonly task_id: number | string;
+  readonly work:
+    | { readonly kind: "retire_native_media"; readonly pane_id: string; readonly generation: number }
+    | { readonly kind: "stop_audio"; readonly pane_id: string; readonly media_generation?: number | null }
+    | { readonly kind: "release_surfaces"; readonly pane_id: string }
+    | { readonly kind: "await_backend_close"; readonly pane_id: string }
+    | { readonly kind: string; readonly [key: string]: unknown };
+}
+
+interface HostWorkCapableHandle {
+  readonly completeWorkJson?:
+    | ((task: WorkerTaskRef, replyJson: string) => Promise<WorkerWorkResult>)
+    | ((taskId: bigint, replyJson: string) => Promise<WorkerSnapshotEnvelope>);
+  readonly acknowledgeWork?: (task: WorkerTaskRef) => boolean;
+}
+
+async function settleHostWorkDirective(
+  handle: HostWorkCapableHandle,
+  directive: {
+    readonly session_id?: string;
+    readonly generation?: number | string | bigint;
+    readonly task_id: number | string;
+  },
+  replyJson: string,
+): Promise<WorkerSnapshotEnvelope | null> {
+  if (typeof handle.completeWorkJson !== "function") return null;
+  if (typeof handle.acknowledgeWork === "function") {
+    const task: WorkerTaskRef = {
+      sessionId: directive.session_id ?? "",
+      generation: BigInt(directive.generation ?? 0),
+      taskId: BigInt(directive.task_id),
+    };
+    const res = await (
+      handle.completeWorkJson as (task: WorkerTaskRef, replyJson: string) => Promise<WorkerWorkResult>
+    )(task, replyJson);
+    if (
+      res.disposition === "Accepted" ||
+      res.disposition === "Duplicate" ||
+      res.disposition === "Retired"
+    ) {
+      try {
+        handle.acknowledgeWork(task);
+      } catch {
+        // Ignore acknowledge failure during teardown
+      }
+    }
+    for (const pending of res.state.unacknowledged ?? []) {
+      try {
+        handle.acknowledgeWork(pending);
+      } catch {
+        // Ignore acknowledge failure during teardown
+      }
+    }
+    return res.state.snapshot;
+  }
+  return await (
+    handle.completeWorkJson as (taskId: bigint, replyJson: string) => Promise<WorkerSnapshotEnvelope>
+  )(BigInt(directive.task_id), replyJson);
+}
+
+function cursorKey(domain: SnapshotDomain, sessionKey?: string): string {
+  return sessionKey ? `${domain}::${sessionKey}` : domain;
 }
 
 function toBigIntVersion(value: bigint | number): bigint {
@@ -272,6 +639,88 @@ function toBigIntVersion(value: bigint | number): bigint {
 function toSafeWireNumber(value: bigint): number {
   const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
   return value > maxSafe ? Number.MAX_SAFE_INTEGER : Number(value);
+}
+
+function collectWorkspacePanes(node: WorkspacePaneNode, out: Pane[] = []): Pane[] {
+  if (node.node === "leaf") {
+    out.push({ pane_id: node.pane_id, kind: node.kind });
+    return out;
+  }
+  collectWorkspacePanes(node.first, out);
+  collectWorkspacePanes(node.second, out);
+  return out;
+}
+
+function findFirstViewPaneInWorkspace(ws: WorkspaceSnapshot): {
+  readonly tabId: string;
+  readonly paneId: string;
+  readonly sessionId: string;
+  readonly viewId: string;
+} | null {
+  const activeTab = ws.tabs[ws.active_tab_id] ?? Object.values(ws.tabs)[0];
+  if (!activeTab) return null;
+  for (const pane of collectWorkspacePanes(activeTab.root)) {
+    if (pane.kind.kind === "view") {
+      return {
+        tabId: activeTab.tab_id,
+        paneId: pane.pane_id,
+        sessionId: pane.kind.session_id,
+        viewId: pane.kind.context.view_id,
+      };
+    }
+  }
+  return null;
+}
+
+function computeFallbackLayout(
+  tab: WorkspaceTab,
+  bounds: LayoutRect,
+  chrome: LayoutChrome,
+): ComputedLayout {
+  const panes = collectWorkspacePanes(tab.root);
+  const paneMap: Record<string, ComputedLayout["panes"][string]> = {};
+  const count = Math.max(1, panes.length);
+  const widthEach = Math.max(1, bounds.width / count);
+
+  panes.forEach((pane, idx) => {
+    const isMax = Boolean(tab.maximized_pane_id);
+    const hidden = isMax && tab.maximized_pane_id !== pane.pane_id;
+    const frame: LayoutRect = isMax
+      ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
+      : { x: bounds.x + idx * widthEach, y: bounds.y, width: widthEach, height: bounds.height };
+    const contentFrame: LayoutRect =
+      pane.kind.kind === "view"
+        ? {
+            x: frame.x,
+            y: frame.y + chrome.toolbar_height,
+            width: frame.width,
+            height: Math.max(0, frame.height - chrome.toolbar_height),
+          }
+        : frame;
+    paneMap[pane.pane_id] = {
+      pane_id: pane.pane_id,
+      frame,
+      content_frame: contentFrame,
+      degradation: {
+        collapsed_search_and_secondary_tools: frame.width < chrome.search_collapse_width,
+        collapsed_secondary_list_columns: frame.width < 520,
+        collapsed_distant_ancestor_columns: frame.width < chrome.column_ancestor_collapse_width,
+        stacked_hidden: hidden,
+      },
+    };
+  });
+
+  return {
+    content_bounds: bounds,
+    panes: paneMap,
+    dividers: [],
+    degradation: {
+      any_search_collapsed: false,
+      any_list_columns_collapsed: false,
+      any_ancestor_columns_collapsed: false,
+      stacked_subtrees: [],
+    },
+  };
 }
 
 class HostCapabilityError extends Error {
@@ -423,10 +872,6 @@ function extractRevocationErrorFromSnapshot<K extends SnapshotDomain>(
 }
 
 function normalizeViewIntentForWire(intent: WebViewIntent): Record<string, unknown> {
-  if (intent.kind === "refresh" || intent.kind === "apply_refresh") {
-    // Rust `ViewIntent::ApplyRefresh` serializes as `{ "kind": "apply_refresh" }`.
-    return { kind: "apply_refresh" };
-  }
   if (intent.kind === "change_query") {
     return { ...intent, spec: normalizeViewSpec(intent.spec) };
   }
@@ -495,6 +940,31 @@ function isWriteEditorIntent(intent: ViewEditorIntent): boolean {
   );
 }
 
+function isMutatingSubscriptionIntent(intent: SubscriptionOpsIntent): boolean {
+  return (
+    intent.kind === "create_subscription" ||
+    intent.kind === "edit_subscription_draft" ||
+    intent.kind === "update_subscription" ||
+    intent.kind === "toggle_enabled" ||
+    intent.kind === "run_now" ||
+    intent.kind === "withdraw_pending_run_now" ||
+    intent.kind === "request_paid_sync_preview" ||
+    intent.kind === "confirm_apply_paid_sync"
+  );
+}
+
+function isMutatingRouteIntent(intent: RouteOpsIntent): boolean {
+  return (
+    intent.kind === "subscribe_route_feed" ||
+    intent.kind === "import_route_feed" ||
+    intent.kind === "refresh_route_feed" ||
+    intent.kind === "enable_route_node" ||
+    intent.kind === "put_route_pool" ||
+    intent.kind === "set_provider_override" ||
+    intent.kind === "clear_provider_override"
+  );
+}
+
 function buildJournalEntryForAction(
   workspaceId: string,
   intent: ActionIntent,
@@ -532,9 +1002,10 @@ function buildJournalEntryForAction(
       binding_id: null,
       expected_version: token.confirmed_version,
       params: {
-        patch: token.restore_rating100 == null
-          ? { kind: "clear" }
-          : { kind: "exact", rating100: token.restore_rating100 },
+        patch:
+          token.restore_rating100 == null
+            ? { kind: "clear" }
+            : { kind: "exact", rating100: token.restore_rating100 },
         undo_of_command_id: token.original_command_id,
       },
       previous_rating100: null,
@@ -580,6 +1051,34 @@ function buildJournalEntryForAction(
   return null;
 }
 
+function adaptOpaqueStorageToLedgerStorage(storage: WebOpaqueLedgerStorage): LedgerStorage {
+  const queues = new Map<string, Promise<unknown>>();
+  const serialized = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = queues.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    queues.set(key, tail);
+    void tail.finally(() => {
+      if (queues.get(key) === tail) queues.delete(key);
+    });
+    return next;
+  };
+  return {
+    load: (identity) => serialized(identity, () => storage.load(identity)),
+    commit: (identity, previous, json) =>
+      serialized(identity, async () => {
+        const current = await storage.load(identity);
+        if (current !== previous) {
+          throw new Error("Save-As ledger changed concurrently");
+        }
+        await storage.save(identity, json);
+      }),
+  };
+}
+
 function isDefinitiveNonTransportError(code: UiErrorCode): boolean {
   return (
     code === "invalid_argument" ||
@@ -592,9 +1091,127 @@ function isDefinitiveNonTransportError(code: UiErrorCode): boolean {
   );
 }
 
+function hasNonEmptyVersion(version: ItemVersion | null | undefined): version is ItemVersion {
+  return Array.isArray(version) && version.length > 0;
+}
+
+function findRowInView(snapshot: ViewSessionSnapshot, predicate: (row: ViewRow) => boolean): ViewRow | null {
+  for (const row of snapshot.rows ?? []) {
+    if (predicate(row)) return row;
+  }
+  const nav = snapshot.column_navigator;
+  if (nav) {
+    if (nav.inspector_file && predicate(nav.inspector_file)) return nav.inspector_file;
+    for (const col of nav.columns ?? []) {
+      for (const row of col.rows ?? []) {
+        if (predicate(row)) return row;
+      }
+    }
+  }
+  return null;
+}
+
+function parseMediaStageSnapshotAndWork(rawJson: string): {
+  readonly snapshot: MediaStageSnapshot;
+  readonly pendingWork: readonly MediaStagePendingWorkDirective[];
+} {
+  const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+  const pendingWork = Array.isArray(parsed.pending_work)
+    ? (parsed.pending_work as MediaStagePendingWorkDirective[])
+    : [];
+  const { pending_work: _pw, active_media_generation: _amg, ...clean } = parsed;
+  return {
+    snapshot: clean as unknown as MediaStageSnapshot,
+    pendingWork,
+  };
+}
+
+/**
+ * Derive a collision-free SHA-256 identity key from the FULL unique library target
+ * (`mode`, canonical OPFS `storageKey` or remote `origin + pathname`, `workspaceId`,
+ * plus any Rust `targetStatusJson` library identity/node metadata) so distinct OPFS
+ * keys or distinct remote origins sharing the same `workspaceId` NEVER collide.
+ */
+async function computeLibraryIdentityKey(
+  config: WorkerConnectConfig,
+  app: WorkerUiAppHandle,
+): Promise<string> {
+  let targetPart: string;
+  if (config.mode === "opfs_local") {
+    targetPart = `opfs_key=${config.storageKey}`;
+  } else {
+    try {
+      const parsed = new URL(config.url);
+      targetPart = `remote_origin=${parsed.origin}|path=${parsed.pathname.replace(/\/+$/, "")}`;
+    } catch {
+      targetPart = `remote_raw=${config.url}`;
+    }
+  }
+
+  let statusIdentity = "";
+  let statusNodeId = "";
+  try {
+    const raw = app.targetStatusJson?.();
+    if (raw) {
+      const parsed = JSON.parse(raw) as {
+        readonly library_identity?: string;
+        readonly library_node_id?: string;
+      };
+      statusIdentity = parsed.library_identity ?? "";
+      statusNodeId = parsed.library_node_id ?? "";
+    }
+  } catch {
+    // Ignore optional status parse failures
+  }
+
+  const canonical = [
+    `v2`,
+    `mode=${config.mode}`,
+    targetPart,
+    `workspace=${config.workspaceId}`,
+    `lib_id=${statusIdentity}`,
+    `lib_node=${statusNodeId}`,
+  ].join("\0");
+
+  return `lib-${await sha256Hex(canonical)}`;
+}
+
+interface PendingMediaHostAck {
+  readonly paneId: string;
+  readonly taskId: string;
+  readonly workKind: string;
+  readonly generation: number;
+  readonly resolve: (reply: Readonly<Record<string, unknown>>) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+interface ThumbnailPendingWorkDirective {
+  readonly session_id?: string;
+  readonly generation?: number | string | bigint;
+  readonly task_id: number | string;
+  readonly work:
+    | {
+        readonly kind: "decode_thumbnail";
+        readonly viewport_id: string;
+        readonly generation: number;
+        readonly priority: "visible" | "prefetch";
+        readonly request: ThumbnailRequestLike;
+      }
+    | {
+        readonly kind: "release_lease";
+        readonly lease_id: string;
+        readonly key: ThumbnailKeyLike;
+      }
+    | {
+        readonly kind: "evict_cache_entry";
+        readonly key: ThumbnailKeyLike;
+      };
+}
+
 /**
  * Worker-side coordinator owning the WASM runtime, `TroveLibrary`, `TroveUiApp`,
- * durable `WebCommandJournal`, and all child `trove-ui` sessions.
+ * durable `WebCommandJournal`, opaque `PendingSaveAsLedger` persistence,
+ * ConnectRPC management bridges, and all Apple-parity child `trove-ui` sessions.
  */
 export class TroveWorkerRuntime {
   private closed = false;
@@ -604,18 +1221,32 @@ export class TroveWorkerRuntime {
   private library: WorkerLibraryHandle | null = null;
   private app: WorkerUiAppHandle | null = null;
   private activityExecutor: WebManagementActivityExecutor | null = null;
+  private managementOpsExecutor: WebManagementOpsExecutor | null = null;
   private activeMediaHandle: RetainedMediaHandle | null = null;
   private activeWorkspaceId: string | null = null;
+  private activeLibraryIdentityKey: string | null = null;
 
   private connectionPump: ActiveSessionPump | null = null;
-  private viewPump: ActiveSessionPump | null = null;
-  private inspectorPump: ActiveSessionPump | null = null;
-  private actionCenterPump: ActiveSessionPump | null = null;
-  private viewEditorPump: ActiveSessionPump | null = null;
+  private workspacePump: ActiveSessionPump<WorkerWorkspaceSessionHandle> | null = null;
+  private actionCenterPump: ActiveSessionPump<WorkerActionCenterSessionHandle> | null = null;
+  private viewEditorPump: ActiveSessionPump<WorkerViewEditorSessionHandle> | null = null;
   private activityPump: ActiveSessionPump | null = null;
+  private subscriptionsPump: ActiveSessionPump<WorkerManagementOpsSessionHandle> | null = null;
+  private routesPump: ActiveSessionPump<WorkerManagementOpsSessionHandle> | null = null;
+  private thumbnailsPump: ActiveSessionPump<WorkerThumbnailsSessionHandle> | null = null;
+
+  // Multi-pane session registries
+  private readonly viewPumps = new Map<string, ActiveSessionPump<WorkerViewSessionHandle>>();
+  private readonly mediaStagePumps = new Map<string, ActiveSessionPump<WorkerMediaStageSessionHandle>>();
+  private readonly inspectorPumps = new Map<string, ActiveSessionPump>();
+  private readonly settledMediaTaskIds = new Map<string, Set<string>>();
+
+  private primaryViewSessionId: string | null = null;
+  private primaryInspectorPaneId = "pane-1";
 
   private viewCounter = 0;
   private mediaHandleCounter = 0;
+  private fallbackPaneSeq = 10;
   private connectEpoch = 0;
   private nextHandleId = 0;
   private opfsSupported = true;
@@ -625,35 +1256,81 @@ export class TroveWorkerRuntime {
   private readonly ledgerStorage: LedgerStorage;
   private ledger: SaveAsJournal | null = null;
   private readonly commandJournal: WebCommandJournal;
+  private readonly opaqueLedgerStorage: WebOpaqueLedgerStorage;
+  private readonly snapshotCoalesceMs: number;
   private readonly restoredUnresolved = new Map<string, PersistedCommandEntry>();
   private readonly reconcilingEntities = new Set<string>();
 
+  // 16ms outbound snapshot coalescing queue
+  private readonly queuedOutboundSnapshots = new Map<string, SnapshotPushMessage>();
+  private coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+
   private snapshots: WorkerSnapshotMap = {
     connection: createInitialConnectionSnapshot(),
+    workspace: createInitialWorkspaceSnapshot(),
     view: createInitialViewSnapshot(),
+    mediaStage: createInitialMediaStageSnapshot(),
     inspector: createInitialInspectorSnapshot(),
     actions: createInitialActionCenterSnapshot(),
     editor: null,
     activity: createInitialActivitySnapshot(),
+    subscriptions: createInitialSubscriptionsSnapshot(),
+    routes: createInitialRoutesSnapshot(),
+    thumbnails: null,
   };
 
-  private readonly cursors: Record<SnapshotDomain, DomainCursor> = {
-    connection: { handleId: 0, hasPublishedRustEnvelope: false, rustGeneration: 0n, rustRevision: 0n, overlaySeq: 0 },
-    view: { handleId: 0, hasPublishedRustEnvelope: false, rustGeneration: 0n, rustRevision: 0n, overlaySeq: 0 },
-    inspector: { handleId: 0, hasPublishedRustEnvelope: false, rustGeneration: 0n, rustRevision: 0n, overlaySeq: 0 },
-    actions: { handleId: 0, hasPublishedRustEnvelope: false, rustGeneration: 0n, rustRevision: 0n, overlaySeq: 0 },
-    editor: { handleId: 0, hasPublishedRustEnvelope: false, rustGeneration: 0n, rustRevision: 0n, overlaySeq: 0 },
-    activity: { handleId: 0, hasPublishedRustEnvelope: false, rustGeneration: 0n, rustRevision: 0n, overlaySeq: 0 },
-  };
+  private readonly viewSnapshots = new Map<string, ViewSessionSnapshot>();
+  private readonly mediaStageSnapshots = new Map<string, MediaStageSnapshot>();
+  private readonly inspectorSnapshots = new Map<string, InspectorSnapshot>();
+  private readonly cursors = new Map<string, DomainCursor>();
+
+  // Per-slot monotonic tokens & tracked teardowns (P1-3, P1-5)
+  private nextSlotToken = 0;
+  private readonly viewSlotTokens = new Map<string, number>();
+  private readonly mediaStageSlotTokens = new Map<string, number>();
+  private editorSlotToken = 0;
+  private readonly activeTeardowns = new Set<Promise<void>>();
+  private inFlightOpenLibrary: Promise<void> | null = null;
+  private currentReadOnlyCeiling = false;
+
+  // Fail-closed PendingSaveAsLedger restore guard (P0-3)
+  private saveAsLedgerRestoreFailed = false;
+  private saveAsLedgerRestoreError: string | null = null;
+
+  // Real main-thread MediaStage host work acknowledgement waiters (P1-6)
+  private readonly pendingMediaHostAcks = new Map<string, PendingMediaHostAck>();
+  private readonly mediaHostAckTimeoutMs: number;
+  private readonly workspaceStateStorage: WebOpaqueLedgerStorage;
+
+  // Thumbnails host work tracking (P1-9)
+  private readonly handledThumbnailTaskIds = new Set<string>();
+  private thumbnailLeaseSeq = 0;
 
   constructor(
     private readonly backend: WorkerWasmBackend,
     private readonly emit: (message: WorkerOutboundMessage) => void,
     options: TroveWorkerRuntimeOptions = {},
   ) {
-    this.ledgerStorage = options.ledgerStorage ?? browserLedgerStorage;
     this.commandJournal =
       options.commandJournal ?? new WebCommandJournal(createMemoryCommandJournalStorage());
+    this.opaqueLedgerStorage =
+      options.opaqueLedgerStorage ?? createMemoryOpaqueLedgerStorage();
+    this.ledgerStorage =
+      options.ledgerStorage ??
+      (options.opaqueLedgerStorage
+        ? adaptOpaqueStorageToLedgerStorage(options.opaqueLedgerStorage)
+        : browserLedgerStorage);
+    this.workspaceStateStorage =
+      options.workspaceStateStorage ?? createMemoryOpaqueLedgerStorage();
+    this.snapshotCoalesceMs = Math.max(0, options.snapshotCoalesceMs ?? 0);
+    this.mediaHostAckTimeoutMs = Math.max(10, options.mediaHostAckTimeoutMs ?? 1500);
+  }
+
+  private trackTeardown(work: Promise<void>): void {
+    this.activeTeardowns.add(work);
+    void work.finally(() => {
+      this.activeTeardowns.delete(work);
+    });
   }
 
   get isClosed(): boolean {
@@ -669,6 +1346,102 @@ export class TroveWorkerRuntime {
     await this.activityExecutor?.tickStaleness();
   }
 
+  private enqueueSnapshotEmit(message: SnapshotPushMessage): void {
+    if (this.snapshotCoalesceMs <= 0) {
+      this.emit(message);
+      return;
+    }
+    // Never overwrite or reorder a contiguous DisplayPatch delta inside coalescing.
+    if (message.edits !== undefined) {
+      this.flushPendingSnapshots();
+      this.emit(message);
+      return;
+    }
+    const key = cursorKey(message.domain, message.sessionKey);
+    this.queuedOutboundSnapshots.set(key, message);
+    if (this.coalesceTimer === null) {
+      this.coalesceTimer = setTimeout(() => {
+        this.coalesceTimer = null;
+        this.flushPendingSnapshots();
+      }, this.snapshotCoalesceMs);
+    }
+  }
+
+  /**
+   * Synchronously flush any coalesced outbound snapshots as a single
+   * `SnapshotBatchPushMessage` before returning an RPC response or tearing down.
+   */
+  flushPendingSnapshots(): void {
+    if (this.coalesceTimer !== null) {
+      clearTimeout(this.coalesceTimer);
+      this.coalesceTimer = null;
+    }
+    if (this.queuedOutboundSnapshots.size === 0) return;
+    const snapshots = Array.from(this.queuedOutboundSnapshots.values());
+    this.queuedOutboundSnapshots.clear();
+    this.emit({ type: "snapshot_batch", snapshots });
+  }
+
+  private getOrCreateCursor(domain: SnapshotDomain, sessionKey?: string): DomainCursor {
+    const key = cursorKey(domain, sessionKey);
+    let cursor = this.cursors.get(key);
+    if (!cursor) {
+      cursor = {
+        handleId: 0,
+        hasPublishedRustEnvelope: false,
+        rustGeneration: 0n,
+        rustRevision: 0n,
+        overlaySeq: 0,
+      };
+      this.cursors.set(key, cursor);
+    }
+    return cursor;
+  }
+
+  private allocateHandleId(domain: SnapshotDomain, sessionKey?: string): number {
+    this.nextHandleId += 1;
+    const handleId = this.nextHandleId;
+    this.cursors.set(cursorKey(domain, sessionKey), {
+      handleId,
+      hasPublishedRustEnvelope: false,
+      rustGeneration: 0n,
+      rustRevision: 0n,
+      overlaySeq: 0,
+    });
+    return handleId;
+  }
+
+  private isActivePump(entry: ActiveSessionPump): boolean {
+    switch (entry.domain) {
+      case "connection":
+        return this.connectionPump === entry;
+      case "workspace":
+        return this.workspacePump === entry;
+      case "view":
+        return entry.sessionKey !== undefined && this.viewPumps.get(entry.sessionKey) === entry;
+      case "mediaStage":
+        return (
+          entry.sessionKey !== undefined && this.mediaStagePumps.get(entry.sessionKey) === entry
+        );
+      case "inspector":
+        return (
+          entry.sessionKey !== undefined && this.inspectorPumps.get(entry.sessionKey) === entry
+        );
+      case "actions":
+        return this.actionCenterPump === entry;
+      case "editor":
+        return this.viewEditorPump === entry;
+      case "activity":
+        return this.activityPump === entry;
+      case "subscriptions":
+        return this.subscriptionsPump === entry;
+      case "routes":
+        return this.routesPump === entry;
+      case "thumbnails":
+        return this.thumbnailsPump === entry;
+    }
+  }
+
   /**
    * Handle a single RPC request from the main thread and post a typed response.
    */
@@ -676,8 +1449,29 @@ export class TroveWorkerRuntime {
     if (request.method === "close") {
       try {
         const report = await this.close();
+        this.flushPendingSnapshots();
         this.emit({ type: "response", id: request.id, ok: true, result: report });
       } catch (error) {
+        this.flushPendingSnapshots();
+        this.emit({ type: "response", id: request.id, ok: false, error: classifyError(error) });
+      }
+      return;
+    }
+
+    if (
+      request.method === "settle_media_stage_work" &&
+      this.pendingMediaHostAcks.has(`${request.paneId}:${request.taskId}`)
+    ) {
+      try {
+        const result = await this.settleMediaStageWork(
+          request.paneId,
+          request.taskId,
+          request.reply,
+        );
+        this.flushPendingSnapshots();
+        this.emit({ type: "response", id: request.id, ok: true, result });
+      } catch (error) {
+        this.flushPendingSnapshots();
         this.emit({ type: "response", id: request.id, ok: false, error: classifyError(error) });
       }
       return;
@@ -702,23 +1496,32 @@ export class TroveWorkerRuntime {
     const requestEpoch = this.connectEpoch;
     try {
       const value = await operation;
-      if ("intent" in request && request.method !== "dispatch_connection" &&
-          requestEpoch !== this.connectEpoch) {
+      if (
+        "intent" in request &&
+        request.method !== "dispatch_connection" &&
+        requestEpoch !== this.connectEpoch
+      ) {
         throw { code: "cancelled", message: "Dispatch owner changed" } satisfies UiError;
       }
       // Snapshot pushes are ordered before acknowledgements on this port.
-      // Acknowledge list dispatches without sending the same rows twice.
-      const result = request.method === "dispatch_view" || request.method === "dispatch_activity"
-        || request.method === "open_view" ? null : value;
+      // Acknowledge row-backed dispatches without sending the same rows twice.
+      const result =
+        request.method === "dispatch_view" ||
+        request.method === "dispatch_activity" ||
+        request.method === "open_view" ||
+        request.method === "open_batch_view" ||
+        request.method === "set_viewport_anchor" ||
+        request.method === "reload_view_definition"
+          ? null
+          : value;
+      this.flushPendingSnapshots();
       this.emit({ type: "response", id: request.id, ok: true, result, ...receipt });
     } catch (error) {
       const uiError = classifyError(error);
-      // Authoritative backend PermissionDenied OR Unauthenticated immediately
-      // revokes the active session and clears all sensitive domain snapshots.
-      // Local HostCapabilityError denials keep read-only sessions connected.
       if (isAuthRevocationError(error, uiError) && requestEpoch === this.connectEpoch) {
         await this.applyRevocation("unauthorized", uiError);
       }
+      this.flushPendingSnapshots();
       this.emit({ type: "response", id: request.id, ok: false, error: uiError });
     }
   }
@@ -732,38 +1535,118 @@ export class TroveWorkerRuntime {
         return this.connect(request.config);
       case "disconnect":
         return this.disconnect(request.reason, request.message);
-      case "open_view":
-        return this.openView(request.viewId, request.spec ?? null);
       case "reset_rows": {
         const domain = request.domain;
-        const cursor = this.cursors[domain];
+        const sessionKey =
+          domain === "view" ? (request.sessionKey ?? this.primaryViewSessionId ?? undefined) : undefined;
+        const cursor = this.getOrCreateCursor(domain, sessionKey);
         if (cursor.handleId === request.handleId) {
+          const snapshot =
+            domain === "view" && sessionKey
+              ? (this.viewSnapshots.get(sessionKey) ?? this.snapshots.view)
+              : this.snapshots[domain];
+          const isPrimary = domain === "view" && sessionKey === this.primaryViewSessionId;
+          this.flushPendingSnapshots();
           this.emit({
-            type: "snapshot", domain, handleId: cursor.handleId,
+            type: "snapshot",
+            domain,
+            ...(sessionKey !== undefined ? { sessionKey } : {}),
+            ...(isPrimary ? { isPrimary: true } : {}),
+            handleId: cursor.handleId,
+            sessionInstanceId: cursor.handleId,
             generation: toSafeWireNumber(cursor.rustGeneration),
             revision: toSafeWireNumber(cursor.rustRevision),
-            rustGeneration: String(cursor.rustGeneration), rustRevision: String(cursor.rustRevision),
-            overlaySeq: cursor.overlaySeq, snapshot: this.snapshots[domain],
+            rustGeneration: String(cursor.rustGeneration),
+            rustRevision: String(cursor.rustRevision),
+            overlaySeq: cursor.overlaySeq,
+            snapshot,
           });
         }
         return null;
       }
+      case "dispatch_workspace":
+        return this.dispatchWorkspace(request.intent, receipt);
+      case "compute_workspace_layout":
+        return this.computeWorkspaceLayout(request.bounds, request.chrome ?? undefined);
+      case "open_view":
+        return this.openView(
+          request.sessionId,
+          request.viewId,
+          request.spec ?? null,
+          request.context ?? null,
+        );
+      case "open_batch_view":
+        return this.openBatchView(request.sessionId, request.batchContext);
+      case "close_view":
+        return this.closeViewSession(request.sessionId);
       case "list_views":
         return this.listViews();
       case "open_view_editor":
         return this.openViewEditor(request.existingViewId);
+      case "reconcile_pending_save_as":
+        return this.reconcilePendingSaveAs();
       case "close_view_editor":
         return this.closeViewEditor();
       case "dispatch_view":
-        return this.dispatchView(request.intent, receipt);
+        return this.dispatchView(request.sessionId, request.intent, receipt);
+      case "set_viewport_anchor":
+        return this.setViewportAnchor(request.sessionId, request.anchor);
+      case "reload_view_definition":
+        return this.reloadViewDefinition(request.sessionId, request.viewId);
+      case "dispatch_view_row_action":
+        return this.dispatchViewRowAction(
+          request.sessionId,
+          request.rowId,
+          request.actionKey,
+          request.commandId,
+          request.payloadJson ?? null,
+        );
+      case "open_media_stage":
+        return this.openMediaStage(request.paneId, request.tabId ?? null);
+      case "dispatch_media_stage":
+        return this.dispatchMediaStage(request.paneId, request.intent, receipt);
+      case "open_media_sequence_from_view":
+        return this.openMediaSequenceFromView(
+          request.paneId,
+          request.sessionId,
+          request.rowId,
+          request.memberIndex ?? null,
+        );
+      case "close_media_stage":
+        return this.closeMediaStage(request.paneId);
+      case "settle_media_stage_work":
+        return this.settleMediaStageWork(request.paneId, request.taskId, request.reply);
+      case "read_media_stage_chunk":
+        return this.readMediaStageChunk(
+          request.paneId,
+          request.mediaGeneration,
+          request.offset,
+          request.length,
+        );
+      case "load_media_stage_asset":
+        return this.loadMediaStageAsset(
+          request.paneId,
+          request.mediaGeneration,
+          request.maxBytes,
+        );
       case "dispatch_inspector":
-        return this.dispatchInspector(request.intent, receipt);
+        return this.dispatchInspector(request.paneId, request.intent, receipt);
+      case "close_inspector":
+        return this.closeInspectorPane(request.paneId);
       case "dispatch_action":
         return this.dispatchAction(request.intent, receipt);
+      case "resolve_work_rating_context":
+        return this.resolveWorkRatingContext(request.workId);
       case "dispatch_editor":
         return this.dispatchEditor(request.intent, receipt);
       case "dispatch_activity":
         return this.dispatchActivity(request.intent, receipt);
+      case "dispatch_subscriptions":
+        return this.dispatchSubscriptions(request.intent, receipt);
+      case "dispatch_routes":
+        return this.dispatchRoutes(request.intent, receipt);
+      case "dispatch_thumbnails":
+        return this.dispatchThumbnails(request.intent);
       case "dispatch_connection":
         return this.dispatchConnection(request.intent, receipt);
       case "open_media_target":
@@ -792,50 +1675,38 @@ export class TroveWorkerRuntime {
     this.emit({ type: "meta", meta: next });
   }
 
-  private allocateHandleId(domain: SnapshotDomain): number {
-    this.nextHandleId += 1;
-    const handleId = this.nextHandleId;
-    this.cursors[domain] = {
-      handleId,
-      hasPublishedRustEnvelope: false,
-      rustGeneration: 0n,
-      rustRevision: 0n,
-      overlaySeq: 0,
-    };
-    return handleId;
-  }
-
-  private isActivePump(entry: ActiveSessionPump): boolean {
-    switch (entry.domain) {
-      case "connection":
-        return this.connectionPump === entry;
-      case "view":
-        return this.viewPump === entry;
-      case "inspector":
-        return this.inspectorPump === entry;
-      case "actions":
-        return this.actionCenterPump === entry;
-      case "editor":
-        return this.viewEditorPump === entry;
-      case "activity":
-        return this.activityPump === entry;
-    }
-  }
-
-  /**
-   * Publish a worker-synthesized domain reset (switch, disconnect, revocation,
-   * close, or unavailable state) under a brand-new monotonic `handleId`.
-   */
   private publishSyntheticReset<K extends SnapshotDomain>(
     domain: K,
     snapshot: WorkerSnapshotMap[K],
+    sessionKey?: string,
+    isPrimary?: boolean,
   ): void {
-    const handleId = this.allocateHandleId(domain);
-    this.snapshots = { ...this.snapshots, [domain]: snapshot };
+    const handleId = this.allocateHandleId(domain, sessionKey);
+    if (domain === "view" && sessionKey) {
+      this.viewSnapshots.set(sessionKey, snapshot as ViewSessionSnapshot);
+      if (isPrimary) {
+        this.snapshots = { ...this.snapshots, view: snapshot as ViewSessionSnapshot };
+      }
+    } else if (domain === "mediaStage" && sessionKey) {
+      this.mediaStageSnapshots.set(sessionKey, snapshot as MediaStageSnapshot);
+    } else if (domain === "inspector" && sessionKey) {
+      this.inspectorSnapshots.set(sessionKey, snapshot as InspectorSnapshot);
+      if (isPrimary) {
+        this.snapshots = { ...this.snapshots, inspector: snapshot as InspectorSnapshot };
+      }
+    } else {
+      this.snapshots = { ...this.snapshots, [domain]: snapshot };
+    }
+
+    // Resets publish immediately (never stale behind coalesced frames).
+    this.flushPendingSnapshots();
     this.emit({
       type: "snapshot",
       domain,
+      ...(sessionKey !== undefined ? { sessionKey } : {}),
+      ...(isPrimary !== undefined ? { isPrimary } : {}),
       handleId,
+      sessionInstanceId: handleId,
       generation: 0,
       revision: 0,
       rustGeneration: "0",
@@ -845,21 +1716,36 @@ export class TroveWorkerRuntime {
     });
   }
 
-  /**
-   * Publish an updated projection overlay for the CURRENT `(handleId, rustGen, rustRev)`
-   * without ever fabricating or advancing Rust's revision counter.
-   */
   private publishLocalOverlay<K extends SnapshotDomain>(
     domain: K,
     snapshot: WorkerSnapshotMap[K],
+    sessionKey?: string,
+    isPrimary?: boolean,
   ): void {
-    const cursor = this.cursors[domain];
+    const cursor = this.getOrCreateCursor(domain, sessionKey);
     cursor.overlaySeq += 1;
-    this.snapshots = { ...this.snapshots, [domain]: snapshot };
-    this.emit({
+    if (domain === "view" && sessionKey) {
+      this.viewSnapshots.set(sessionKey, snapshot as ViewSessionSnapshot);
+      if (isPrimary) {
+        this.snapshots = { ...this.snapshots, view: snapshot as ViewSessionSnapshot };
+      }
+    } else if (domain === "mediaStage" && sessionKey) {
+      this.mediaStageSnapshots.set(sessionKey, snapshot as MediaStageSnapshot);
+    } else if (domain === "inspector" && sessionKey) {
+      this.inspectorSnapshots.set(sessionKey, snapshot as InspectorSnapshot);
+      if (isPrimary) {
+        this.snapshots = { ...this.snapshots, inspector: snapshot as InspectorSnapshot };
+      }
+    } else {
+      this.snapshots = { ...this.snapshots, [domain]: snapshot };
+    }
+    this.enqueueSnapshotEmit({
       type: "snapshot",
       domain,
+      ...(sessionKey !== undefined ? { sessionKey } : {}),
+      ...(isPrimary !== undefined ? { isPrimary } : {}),
       handleId: cursor.handleId,
+      sessionInstanceId: cursor.handleId,
       generation: toSafeWireNumber(cursor.rustGeneration),
       revision: toSafeWireNumber(cursor.rustRevision),
       rustGeneration: cursor.rustGeneration.toString(10),
@@ -955,13 +1841,378 @@ export class TroveWorkerRuntime {
     return raw;
   }
 
+  private buildHonestMediaTimeoutReply(
+    workKind: string,
+    generation: number,
+  ): Readonly<Record<string, unknown>> {
+    const timeoutError: UiError = {
+      code: "deadline_exceeded",
+      message: `Main-thread media host did not acknowledge ${workKind} before timeout`,
+      retryable: false,
+    };
+    if (workKind === "retire_native_media") {
+      return { kind: "native_media_retired", generation, error: timeoutError };
+    }
+    if (workKind === "stop_audio") {
+      return { kind: "audio_stopped", error: timeoutError };
+    }
+    if (workKind === "release_surfaces") {
+      return { kind: "surfaces_released", error: timeoutError };
+    }
+    return { kind: "backend_closed", acknowledged: false, error: timeoutError };
+  }
+
   /**
-   * Parse and publish a Rust `WorkerSnapshotEnvelope` strictly enforcing
-   * `(handleId, rustGeneration, rustRevision)` monotonicity.
-   *
-   * NEVER invents or promotes stale revisions (`Math.max(rev, current + 1)`).
-   * Returns `true` if published, `false` if dropped (stale, superseded, or revoked).
+   * Emit a real `mediaStage` host-work fact to the browser main thread and AWAIT
+   * genuine `settle_media_stage_work` acknowledgement (with a bounded safety timeout).
+   * If main thread fails to acknowledge before timeout, returns an honest unacknowledged
+   * error reply — NEVER fabricating `{ acknowledged: true }`!
    */
+  private requestMainThreadMediaAck(
+    paneId: string,
+    taskId: string,
+    workKind: "retire_native_media" | "stop_audio" | "release_surfaces" | "await_backend_close",
+    generation: number,
+  ): Promise<Readonly<Record<string, unknown>>> {
+    const ackKey = `${paneId}:${taskId}`;
+    const existing = this.pendingMediaHostAcks.get(ackKey);
+    if (existing) {
+      return new Promise((resolve) => {
+        const prevResolve = existing.resolve;
+        (existing as { resolve: (r: Readonly<Record<string, unknown>>) => void }).resolve = (r) => {
+          prevResolve(r);
+          resolve(r);
+        };
+      });
+    }
+
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const pending = this.pendingMediaHostAcks.get(ackKey);
+        if (!pending) return;
+        this.pendingMediaHostAcks.delete(ackKey);
+        pending.resolve(this.buildHonestMediaTimeoutReply(workKind, generation));
+      }, this.mediaHostAckTimeoutMs);
+
+      this.pendingMediaHostAcks.set(ackKey, {
+        paneId,
+        taskId,
+        workKind,
+        generation,
+        resolve,
+        timer,
+      });
+
+      this.emit({
+        type: "fact",
+        domain: "mediaStage",
+        sessionKey: paneId,
+        kind: workKind,
+        payload: {
+          paneId,
+          taskId,
+          ...(workKind === "retire_native_media" ? { generation } : {}),
+        },
+      });
+    });
+  }
+
+  private settleMediaStageDirectives(
+    paneId: string,
+    pump: ActiveSessionPump<WorkerMediaStageSessionHandle>,
+    directives: readonly MediaStagePendingWorkDirective[],
+  ): void {
+    if (directives.length === 0 || typeof pump.handle.completeWorkJson !== "function") return;
+    let settled = this.settledMediaTaskIds.get(paneId);
+    if (!settled) {
+      settled = new Set<string>();
+      this.settledMediaTaskIds.set(paneId, settled);
+    }
+
+    for (const directive of directives) {
+      const tKey = String(directive.task_id);
+      if (settled.has(tKey)) continue;
+      const work = directive.work;
+      if (
+        work.kind !== "retire_native_media" &&
+        work.kind !== "stop_audio" &&
+        work.kind !== "release_surfaces" &&
+        work.kind !== "await_backend_close"
+      ) {
+        continue;
+      }
+
+      const gen =
+        work.kind === "retire_native_media" && typeof work.generation === "number"
+          ? work.generation
+          : 0;
+      settled.add(tKey);
+      const workKind = work.kind;
+
+      const workPromise = (async () => {
+        const reply = await this.requestMainThreadMediaAck(paneId, tKey, workKind, gen);
+        if (typeof pump.handle.completeWorkJson !== "function") return;
+        try {
+          const env = await settleHostWorkDirective(pump.handle, directive, JSON.stringify(reply));
+          if (env && !pump.cancelling && this.isActivePump(pump)) {
+            this.tryPublishRustEnvelope("mediaStage", env, pump);
+          }
+        } catch {
+          // Session may have already closed cleanly.
+        }
+      })();
+      this.trackTeardown(workPromise);
+    }
+  }
+
+  /**
+   * Consume host-owned `TroveUiThumbnails` pending work (`decode_thumbnail`,
+   * `release_lease`, `evict_cache_entry`), streaming bounded bytes from Rust
+   * media handles and settling every directive via `completeWorkJson`.
+   */
+  private handleThumbnailsPendingWork(
+    pump: ActiveSessionPump<WorkerThumbnailsSessionHandle>,
+    directives: readonly ThumbnailPendingWorkDirective[],
+  ): void {
+    if (directives.length === 0 || typeof pump.handle.completeWorkJson !== "function") return;
+    const app = this.app;
+    const myConnectEpoch = this.connectEpoch;
+
+    for (const directive of directives) {
+      const tKey = `${pump.handleId}:${String(directive.task_id)}`;
+      if (this.handledThumbnailTaskIds.has(tKey)) continue;
+      this.handledThumbnailTaskIds.add(tKey);
+
+      const work = directive.work;
+
+      const workPromise = (async () => {
+        if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(pump)) {
+          return;
+        }
+        try {
+          if (work.kind === "release_lease") {
+            this.emit({
+              type: "thumbnail_asset",
+              action: "release",
+              key: work.key,
+              leaseId: work.lease_id,
+            });
+            const env = await settleHostWorkDirective(
+              pump.handle,
+              directive,
+              JSON.stringify({ kind: "lease_released", lease_id: work.lease_id }),
+            );
+            if (env && !this.closed && this.isActivePump(pump)) {
+              this.tryPublishRustEnvelope("thumbnails", env, pump);
+            }
+            return;
+          }
+
+          if (work.kind === "evict_cache_entry") {
+            this.emit({
+              type: "thumbnail_asset",
+              action: "evict",
+              key: work.key,
+            });
+            const env = await settleHostWorkDirective(
+              pump.handle,
+              directive,
+              JSON.stringify({ kind: "cache_evicted", key: work.key }),
+            );
+            if (env && !this.closed && this.isActivePump(pump)) {
+              this.tryPublishRustEnvelope("thumbnails", env, pump);
+            }
+            return;
+          }
+
+          if (work.kind === "decode_thumbnail") {
+            const req = work.request;
+            const maxThumbBytes = 2 * 1024 * 1024;
+            let bytes: Uint8Array | null = null;
+            let mimeType =
+              req.key.derivation_kind === "video_poster" ? "image/jpeg" : "image/png";
+
+            if (app && typeof app.openMediaTarget === "function") {
+              const rawMedia = (await app.openMediaTarget({
+                itemId: req.file_id,
+                entryId: req.file_id,
+                displayName: req.file_id,
+                expectedHash: req.key.file_hash,
+                expectedSize: BigInt(Math.max(0, req.expected_size)),
+                mediaType: mimeType,
+              })) as WorkerLibraryMediaHandle;
+
+              try {
+                const info = rawMedia?.info?.();
+                if (info?.mediaType) {
+                  mimeType = info.mediaType;
+                }
+                const session = rawMedia?.media?.();
+                if (session) {
+                  const totalSize = Math.min(
+                    maxThumbBytes,
+                    Number(info?.size ?? req.expected_size ?? 0),
+                  );
+                  bytes = await this.readBoundedMediaSessionBytes(
+                    session,
+                    totalSize,
+                    "Prefetch",
+                  );
+                }
+              } finally {
+                try {
+                  rawMedia?.beginClose?.();
+                } catch {
+                  // Ignore beginClose errors on temporary thumbnail media handle
+                }
+                await rawMedia?.close?.().catch(() => {});
+                this.backend.releaseReference?.(rawMedia);
+              }
+            }
+
+            if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(pump)) {
+              return;
+            }
+
+            if (!bytes || bytes.byteLength === 0) {
+              const env = await settleHostWorkDirective(
+                pump.handle,
+                directive,
+                JSON.stringify({
+                  kind: "decode_failed",
+                  key: req.key,
+                  generation: work.generation,
+                  error: {
+                    code: "unavailable",
+                    message: "Thumbnail source bytes unavailable",
+                    retryable: true,
+                  },
+                }),
+              );
+              if (env && !this.closed && this.isActivePump(pump)) {
+                this.tryPublishRustEnvelope("thumbnails", env, pump);
+              }
+              return;
+            }
+
+            const leaseId = `web-thumb-${++this.thumbnailLeaseSeq}`;
+            this.emit({
+              type: "thumbnail_asset",
+              action: "ready",
+              key: req.key,
+              leaseId,
+              mimeType,
+              bytes,
+            });
+
+            const env = await settleHostWorkDirective(
+              pump.handle,
+              directive,
+              JSON.stringify({
+                kind: "decoded",
+                key: req.key,
+                generation: work.generation,
+                lease_id: leaseId,
+                decoded_bytes: bytes.byteLength,
+                cache_bytes: bytes.byteLength,
+              }),
+            );
+            if (env && !this.closed && this.isActivePump(pump)) {
+              this.tryPublishRustEnvelope("thumbnails", env, pump);
+            }
+          }
+        } catch {
+          if (this.closed || !this.isActivePump(pump)) return;
+          if (work.kind === "decode_thumbnail") {
+            await settleHostWorkDirective(
+              pump.handle,
+              directive,
+              JSON.stringify({
+                kind: "decode_failed",
+                key: work.request.key,
+                generation: work.generation,
+                error: {
+                  code: "unavailable",
+                  message: "Thumbnail decode failed",
+                  retryable: true,
+                },
+              }),
+            )
+              .then((env) => {
+                if (env && !this.closed && this.isActivePump(pump)) {
+                  this.tryPublishRustEnvelope("thumbnails", env, pump);
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      })();
+      this.trackTeardown(workPromise);
+    }
+  }
+
+  /**
+   * Read bounded bytes from a `TroveMediaSession` honoring Rust's
+   * `snapshot().generation`, `reserveResource("Compressed")`, `readAt(...)`,
+   * `copyInto(...)`, `lease.finish()`, and deterministic `releaseReference`.
+   */
+  private async readBoundedMediaSessionBytes(
+    session: WorkerMediaSessionHandle,
+    maxBytes: number,
+    priority: "Visible" | "Prefetch",
+  ): Promise<Uint8Array> {
+    if (maxBytes <= 0) return new Uint8Array(0);
+    const snap = session.snapshot();
+    const generation =
+      typeof snap.generation === "bigint" ? snap.generation : BigInt(snap.generation);
+    const chunkLimit = 256 * 1024;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+
+    while (total < maxBytes) {
+      if (this.closed) {
+        throw new HostCapabilityError("cancelled", "Worker closed during media byte read");
+      }
+      const reqLen = Math.min(chunkLimit, maxBytes - total);
+      let lease: WorkerMediaLeaseHandle | null = null;
+      let task: WorkerMediaReadTaskHandle | null = null;
+      let buffer: WorkerMediaBufferHandle | null = null;
+      try {
+        if (typeof session.reserveResource === "function") {
+          lease = session.reserveResource(generation, "Compressed", BigInt(reqLen), priority);
+        }
+        task = session.readAt(generation, BigInt(total), reqLen, priority);
+        buffer = await task.wait();
+        const actualLen = buffer.length();
+        if (actualLen <= 0) break;
+        const copy = new Uint8Array(actualLen);
+        buffer.copyInto(copy);
+        chunks.push(copy);
+        total += actualLen;
+        if (actualLen < reqLen) break;
+      } finally {
+        if (buffer) this.backend.releaseReference?.(buffer);
+        if (task) this.backend.releaseReference?.(task);
+        if (lease) {
+          try {
+            lease.finish();
+          } catch {
+            // Ignore finish failure
+          }
+          this.backend.releaseReference?.(lease);
+        }
+      }
+    }
+
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  }
+
   private tryPublishRustEnvelope<K extends SnapshotDomain>(
     domain: K,
     envelope: WorkerSnapshotEnvelope,
@@ -972,7 +2223,8 @@ export class TroveWorkerRuntime {
     if (this.closed || pump.cancelling || !this.isActivePump(pump)) {
       return false;
     }
-    const cursor = this.cursors[domain];
+    const sessionKey = pump.sessionKey;
+    const cursor = this.getOrCreateCursor(domain, sessionKey);
     if (cursor.handleId !== pump.handleId) {
       return false;
     }
@@ -991,33 +2243,90 @@ export class TroveWorkerRuntime {
 
     let parsed: WorkerSnapshotMap[K];
     let activityPendingWork: readonly PendingActivityWorkDirective[] | null = null;
+    let mediaPendingWork: readonly MediaStagePendingWorkDirective[] | null = null;
+    let thumbnailPendingWork: readonly ThumbnailPendingWorkDirective[] | null = null;
+    let subscriptionsHasQueuedWork = false;
+    let routesHasQueuedWork = false;
+
     if (domain === "activity") {
       const matrix = this.currentCapabilities();
-      const projectedActivity = parseAndProjectRustActivitySnapshot((decoded as ActivitySnapshot | undefined) ?? envelope.json, {
-        canControlJobs: matrix.jobControls.allowed,
-        ...(this.activityExecutor
-          ? {
-              getAuthoritativeJobCapabilities: (runCommandId) =>
-                this.activityExecutor?.getAuthoritativeJobCapabilities(runCommandId) ?? null,
-            }
-          : {}),
-      });
+      const projectedActivity = parseAndProjectRustActivitySnapshot(
+        (decoded as ActivitySnapshot | undefined) ?? envelope.json,
+        {
+          canControlJobs: matrix.jobControls.allowed,
+          ...(this.activityExecutor
+            ? {
+                getAuthoritativeJobCapabilities: (runCommandId) =>
+                  this.activityExecutor?.getAuthoritativeJobCapabilities(runCommandId) ?? null,
+              }
+            : {}),
+        },
+      );
       parsed = projectedActivity.snapshot as WorkerSnapshotMap[K];
       activityPendingWork = projectedActivity.pendingWork;
+    } else if (domain === "subscriptions") {
+      const projectedSubs = parseAndSanitizeSubscriptionsSnapshot(envelope.json);
+      parsed = projectedSubs.snapshot as WorkerSnapshotMap[K];
+      subscriptionsHasQueuedWork = projectedSubs.hasQueuedWork;
+    } else if (domain === "routes") {
+      const projectedRoutes = parseAndSanitizeRoutesSnapshot(envelope.json);
+      parsed = projectedRoutes.snapshot as WorkerSnapshotMap[K];
+      routesHasQueuedWork = projectedRoutes.hasQueuedWork;
+    } else if (domain === "mediaStage") {
+      const extracted = parseMediaStageSnapshotAndWork(envelope.json);
+      parsed = extracted.snapshot as WorkerSnapshotMap[K];
+      mediaPendingWork = extracted.pendingWork;
+      if (
+        mediaPendingWork.length === 0 &&
+        "pendingWorkJson" in pump.handle &&
+        typeof (pump.handle as WorkerMediaStageSessionHandle).pendingWorkJson === "function"
+      ) {
+        try {
+          const fromMethod = JSON.parse(
+            (pump.handle as WorkerMediaStageSessionHandle).pendingWorkJson!(),
+          ) as MediaStagePendingWorkDirective[];
+          if (Array.isArray(fromMethod) && fromMethod.length > 0) {
+            mediaPendingWork = fromMethod;
+          }
+        } catch {
+          // Ignore pendingWorkJson errors during teardown
+        }
+      }
+    } else if (domain === "thumbnails") {
+      const rawObj = JSON.parse(envelope.json) as Record<string, unknown>;
+      const embeddedPending = Array.isArray(rawObj.pending_work)
+        ? (rawObj.pending_work as ThumbnailPendingWorkDirective[])
+        : [];
+      const { pending_work: _tpw, ...cleanThumb } = rawObj;
+      parsed = cleanThumb as unknown as WorkerSnapshotMap[K];
+      thumbnailPendingWork = embeddedPending;
+      if (
+        thumbnailPendingWork.length === 0 &&
+        "pendingWorkJson" in pump.handle &&
+        typeof (pump.handle as WorkerThumbnailsSessionHandle).pendingWorkJson === "function"
+      ) {
+        try {
+          const fromMethod = JSON.parse(
+            (pump.handle as WorkerThumbnailsSessionHandle).pendingWorkJson!(),
+          ) as ThumbnailPendingWorkDirective[];
+          if (Array.isArray(fromMethod) && fromMethod.length > 0) {
+            thumbnailPendingWork = fromMethod;
+          }
+        } catch {
+          // Ignore pendingWorkJson errors during teardown
+        }
+      }
     } else {
-      parsed = (decoded ?? JSON.parse(envelope.json)) as WorkerSnapshotMap[K];
+      parsed = ((decoded as WorkerSnapshotMap[K] | undefined) ??
+        JSON.parse(envelope.json)) as WorkerSnapshotMap[K];
     }
 
-    // Any streamed or returned authorization revocation immediately wipes ALL
-    // sibling domains and tears down the active session!
     const revocationError = extractRevocationErrorFromSnapshot(domain, parsed);
     if (revocationError !== null) {
       this.scheduleRevocation("unauthorized", revocationError);
       return false;
     }
 
-    // Reconcile restored unresolved command map BEFORE projecting so settled
-    // commands disappear immediately from the overlay and durable journal.
     let settledRestoredAny = false;
     if (domain === "actions" && this.activeWorkspaceId) {
       const actionSnap = parsed as ActionCenterSnapshot;
@@ -1033,33 +2342,77 @@ export class TroveWorkerRuntime {
       void this.commandJournal.syncFromActionSnapshot(this.activeWorkspaceId, actionSnap);
     }
 
-    const projected = domain === "activity" ? parsed : this.projectDomainSnapshot(domain, parsed);
+    const projected =
+      domain === "activity" || domain === "subscriptions" || domain === "routes"
+        ? parsed
+        : this.projectDomainSnapshot(domain, parsed);
 
-    if (domain === "connection" && this.activityPump &&
-        this.snapshots.connection.capabilities.remote_management &&
-        (projected as ConnectionSnapshot).phase === "connected" &&
-        !(projected as ConnectionSnapshot).capabilities.remote_management) {
+    if (
+      domain === "connection" &&
+      this.activityPump &&
+      this.snapshots.connection.capabilities.remote_management &&
+      (projected as ConnectionSnapshot).phase === "connected" &&
+      !(projected as ConnectionSnapshot).capabilities.remote_management
+    ) {
       this.scheduleRevocation("unauthorized", {
-        code: "permission_denied", message: WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED,
+        code: "permission_denied",
+        message: WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED,
       });
       return false;
     }
 
-    const display = edits && (domain === "view" || domain === "activity")
-      && cursor.hasPublishedRustEnvelope && cursor.rustGeneration === rustGen
-      && cursor.rustRevision === edits.base
-      ? displayFrame(this.snapshots[domain] as WorkerSnapshotMap["view" | "activity"], projected as WorkerSnapshotMap["view" | "activity"], edits)
-      : null;
+    const prevRowSnapshot =
+      domain === "view" && sessionKey
+        ? (this.viewSnapshots.get(sessionKey) ?? this.snapshots.view)
+        : domain === "view" || domain === "activity"
+          ? this.snapshots[domain]
+          : null;
+    const display =
+      edits &&
+      prevRowSnapshot !== null &&
+      (domain === "view" || domain === "activity") &&
+      cursor.hasPublishedRustEnvelope &&
+      cursor.rustGeneration === rustGen &&
+      cursor.rustRevision === edits.base
+        ? displayFrame(
+            prevRowSnapshot as WorkerSnapshotMap["view" | "activity"],
+            projected as WorkerSnapshotMap["view" | "activity"],
+            edits,
+          )
+        : null;
+
     cursor.hasPublishedRustEnvelope = true;
     cursor.rustGeneration = rustGen;
     cursor.rustRevision = rustRev;
     cursor.overlaySeq = 0;
 
-    this.snapshots = { ...this.snapshots, [domain]: projected };
-    this.emit({
+    const isPrimary =
+      (domain === "view" && sessionKey === this.primaryViewSessionId) ||
+      (domain === "inspector" && sessionKey === this.primaryInspectorPaneId);
+
+    if (domain === "view" && sessionKey) {
+      this.viewSnapshots.set(sessionKey, projected as ViewSessionSnapshot);
+      if (isPrimary) {
+        this.snapshots = { ...this.snapshots, view: projected as ViewSessionSnapshot };
+      }
+    } else if (domain === "mediaStage" && sessionKey) {
+      this.mediaStageSnapshots.set(sessionKey, projected as MediaStageSnapshot);
+    } else if (domain === "inspector" && sessionKey) {
+      this.inspectorSnapshots.set(sessionKey, projected as InspectorSnapshot);
+      if (isPrimary) {
+        this.snapshots = { ...this.snapshots, inspector: projected as InspectorSnapshot };
+      }
+    } else {
+      this.snapshots = { ...this.snapshots, [domain]: projected };
+    }
+
+    this.enqueueSnapshotEmit({
       type: "snapshot",
       domain,
+      ...(sessionKey !== undefined ? { sessionKey } : {}),
+      ...(isPrimary ? { isPrimary: true } : {}),
       handleId: pump.handleId,
+      sessionInstanceId: pump.handleId,
       generation: toSafeWireNumber(rustGen),
       revision: toSafeWireNumber(rustRev),
       rustGeneration: rustGen.toString(10),
@@ -1073,14 +2426,52 @@ export class TroveWorkerRuntime {
         if (this.isActivePump(pump)) this.reportLedgerFailure();
       });
     }
+
     if (domain === "activity" && activityPendingWork !== null) {
       this.activityExecutor?.syncFromRustSnapshot(
         projected as ActivitySnapshot,
         activityPendingWork,
       );
+      this.syncActivityToSiblings(projected as ActivitySnapshot);
     }
 
-    if (settledRestoredAny && this.connectionPump && this.snapshots.connection.phase === "connected") {
+    if (domain === "subscriptions" && subscriptionsHasQueuedWork) {
+      this.managementOpsExecutor?.pumpSubscriptionsWork();
+    }
+
+    if (domain === "routes" && routesHasQueuedWork) {
+      this.managementOpsExecutor?.pumpRoutesWork();
+    }
+
+    if (domain === "mediaStage" && sessionKey && mediaPendingWork && mediaPendingWork.length > 0) {
+      this.settleMediaStageDirectives(
+        sessionKey,
+        pump as ActiveSessionPump<WorkerMediaStageSessionHandle>,
+        mediaPendingWork,
+      );
+    }
+
+    if (domain === "thumbnails" && thumbnailPendingWork && thumbnailPendingWork.length > 0) {
+      this.handleThumbnailsPendingWork(
+        pump as ActiveSessionPump<WorkerThumbnailsSessionHandle>,
+        thumbnailPendingWork,
+      );
+    }
+
+    if (domain === "workspace") {
+      this.pruneOrphanedPaneSessions(projected as WorkspaceSnapshot);
+      this.trackTeardown(this.persistWorkspaceState().catch(() => {}));
+    }
+
+    if (domain === "editor" && !pump.ledger && !this.saveAsLedgerRestoreFailed) {
+      this.trackTeardown(this.persistOpaqueSaveAsLedger(false).catch(() => {}));
+    }
+
+    if (
+      settledRestoredAny &&
+      this.connectionPump &&
+      this.snapshots.connection.phase === "connected"
+    ) {
       const remaining = Array.from(this.restoredUnresolved.keys());
       this.publishLocalOverlay("connection", {
         ...this.snapshots.connection,
@@ -1091,41 +2482,162 @@ export class TroveWorkerRuntime {
     return true;
   }
 
+  private syncActivityToSiblings(activitySnap: ActivitySnapshot): void {
+    // Sync badge to Rust workspace if active
+    if (this.workspacePump && !this.workspacePump.cancelling) {
+      const prevBadge = this.snapshots.workspace.fixed_bottom.find((e) => e.kind === "jobs")
+        ?.jobs_badge;
+      if (
+        !prevBadge ||
+        prevBadge.active_count !== activitySnap.badge.active_count ||
+        prevBadge.has_error !== activitySnap.badge.has_error
+      ) {
+        void this.workspacePump.handle
+          .dispatchJson(
+            JSON.stringify({ kind: "update_jobs_badge", badge: activitySnap.badge }),
+          )
+          .catch(() => {});
+      }
+    }
+  }
+
+  private pruneOrphanedPaneSessions(workspace: WorkspaceSnapshot): void {
+    const liveViewSessions = new Set<string>();
+    const liveMediaPanes = new Set<string>();
+    const liveViewPanes = new Set<string>();
+    for (const tab of Object.values(workspace.tabs)) {
+      for (const pane of collectWorkspacePanes(tab.root)) {
+        if (pane.kind.kind === "view") {
+          liveViewSessions.add(pane.kind.session_id);
+          liveViewPanes.add(pane.pane_id);
+        } else if (pane.kind.kind === "media") {
+          liveMediaPanes.add(pane.pane_id);
+        }
+      }
+    }
+
+    for (const [sid, pump] of Array.from(this.viewPumps.entries())) {
+      if (sid === this.primaryViewSessionId) continue;
+      if (!liveViewSessions.has(sid)) {
+        this.viewSlotTokens.set(sid, ++this.nextSlotToken);
+        this.viewPumps.delete(sid);
+        this.viewSnapshots.delete(sid);
+        this.trackTeardown(this.stopSessionPump(pump, [], []));
+      }
+    }
+
+    for (const [paneId, pump] of Array.from(this.mediaStagePumps.entries())) {
+      if (!liveMediaPanes.has(paneId)) {
+        this.mediaStageSlotTokens.set(paneId, ++this.nextSlotToken);
+        this.mediaStagePumps.delete(paneId);
+        this.mediaStageSnapshots.delete(paneId);
+        this.settledMediaTaskIds.delete(paneId);
+        this.trackTeardown(this.stopMediaStagePump(pump, [], []));
+      }
+    }
+
+    for (const [paneId, pump] of Array.from(this.inspectorPumps.entries())) {
+      if (paneId === this.primaryInspectorPaneId) continue;
+      if (!liveViewPanes.has(paneId)) {
+        this.inspectorPumps.delete(paneId);
+        this.inspectorSnapshots.delete(paneId);
+        this.trackTeardown(this.stopSessionPump(pump, [], []));
+      }
+    }
+  }
+
+  private async persistOpaqueSaveAsLedger(throwOnError = true): Promise<void> {
+    if (this.saveAsLedgerRestoreFailed) {
+      // Never overwrite an unrecovered/corrupt persisted ledger!
+      return;
+    }
+    if (!this.app || !this.activeLibraryIdentityKey) return;
+    if (typeof this.app.exportPendingSaveAsLedgerJson !== "function") return;
+    try {
+      const opaqueJson = this.app.exportPendingSaveAsLedgerJson();
+      await this.opaqueLedgerStorage.save(this.activeLibraryIdentityKey, opaqueJson);
+    } catch (error) {
+      if (throwOnError) {
+        throw new HostCapabilityError(
+          "internal",
+          "Failed to persist opaque PendingSaveAsLedger atomically",
+        );
+      }
+    }
+  }
+
+  private async persistWorkspaceState(): Promise<void> {
+    if (!this.workspacePump || !this.activeLibraryIdentityKey) return;
+    if (typeof this.workspacePump.handle.persistJson !== "function") return;
+    try {
+      const persisted = this.workspacePump.handle.persistJson();
+      if (typeof persisted === "string" && persisted.trim().length > 0) {
+        await this.workspaceStateStorage.save(this.activeLibraryIdentityKey, persisted);
+      }
+    } catch {
+      // Best-effort workspace layout persistence
+    }
+  }
+
   // A dispatch response is an acknowledgement, never a second row producer.
   // A slow reader may jump past the acknowledged revision via a full reset.
-  private async waitForRows(pump: ActiveSessionPump, envelope: WorkerSnapshotEnvelope): Promise<void> {
+  private async waitForRows(
+    pump: ActiveSessionPump,
+    envelope: WorkerSnapshotEnvelope,
+  ): Promise<void> {
+    if (!pump.usesRowStream) {
+      this.tryPublishRustEnvelope(pump.domain, envelope, pump);
+      return;
+    }
     const generation = toBigIntVersion(envelope.generation);
     const revision = toBigIntVersion(envelope.revision);
     while (!this.closed && !pump.cancelling && this.isActivePump(pump)) {
-      const cursor = this.cursors[pump.domain];
+      const cursor = this.getOrCreateCursor(pump.domain, pump.sessionKey);
       if (cursor.handleId !== pump.handleId) break;
-      if (cursor.hasPublishedRustEnvelope && (cursor.rustGeneration > generation ||
-          (cursor.rustGeneration === generation && cursor.rustRevision >= revision))) return;
+      if (
+        cursor.hasPublishedRustEnvelope &&
+        (cursor.rustGeneration > generation ||
+          (cursor.rustGeneration === generation && cursor.rustRevision >= revision))
+      ) {
+        return;
+      }
       if (pump.ended) break;
       await new Promise<void>((resolve) => pump.waiting.add(resolve));
     }
-    throw { code: "cancelled", message: "Row subscription was replaced or closed" } satisfies UiError;
+    throw {
+      code: "cancelled",
+      message: "Row subscription was replaced or closed",
+    } satisfies UiError;
   }
 
-  private startSessionPump(
+  private startSessionPump<H extends WorkerSessionHandle>(
     domain: SnapshotDomain,
     name: string,
-    handle: WorkerSessionHandle,
-  ): ActiveSessionPump {
-    const handleId = this.allocateHandleId(domain);
-    const reader = domain === "view" || domain === "activity"
-      ? new RowReader(domain, () => handle.snapshot()) : null;
-    const stream = reader ? (handle as RowSessionHandle).rowUpdates() : handle.states();
-    const entry: ActiveSessionPump = {
+    handle: H,
+    sessionKey?: string,
+  ): ActiveSessionPump<H> {
+    const handleId = this.allocateHandleId(domain, sessionKey);
+    const hasRowUpdates =
+      (domain === "view" || domain === "activity") &&
+      typeof (handle as Partial<RowSessionHandle>).rowUpdates === "function";
+    const reader = hasRowUpdates
+      ? new RowReader(domain as "view" | "activity", () => handle.snapshot())
+      : null;
+    const stream: WorkerAsyncStream<WorkerSnapshotEnvelope | RowFrame> = reader
+      ? (handle as unknown as RowSessionHandle).rowUpdates()
+      : handle.states();
+    const entry: ActiveSessionPump<H> = {
+      ledger: domain === "editor" ? this.ledger : null,
+      usesRowStream: hasRowUpdates,
+      waiting: new Set(),
+      ended: false,
       domain,
+      ...(sessionKey !== undefined ? { sessionKey } : {}),
       name,
       handleId,
       handle,
       stream,
       cancelling: false,
-      ended: false,
-      waiting: new Set(),
-      ledger: domain === "editor" ? this.ledger : null,
       pump: Promise.resolve(),
     };
 
@@ -1135,7 +2647,15 @@ export class TroveWorkerRuntime {
           if (entry.cancelling || this.closed || !this.isActivePump(entry)) break;
           if ("lists" in frame) {
             const update = reader!.read(frame);
-            if (update) this.tryPublishRustEnvelope(domain, update.envelope, entry, update.value, update.patch);
+            if (update) {
+              this.tryPublishRustEnvelope(
+                domain,
+                update.envelope,
+                entry,
+                update.value,
+                update.patch,
+              );
+            }
             for (const wake of entry.waiting) wake();
             entry.waiting.clear();
           } else {
@@ -1168,10 +2688,14 @@ export class TroveWorkerRuntime {
     pump.cancelling = true;
     for (const wake of pump.waiting) wake();
     pump.waiting.clear();
-    if (pump.ledger) await pump.ledger.flush().catch(() => errors.push("Save-As checkpoint drain failed"));
+    if (pump.ledger) {
+      await pump.ledger.flush().catch(() => errors.push("Save-As checkpoint drain failed"));
+    }
     try {
       const report = await pump.handle.close();
-      if (pump.ledger) await pump.ledger.flush().catch(() => errors.push("Save-As ledger flush failed"));
+      if (pump.ledger) {
+        await pump.ledger.flush().catch(() => errors.push("Save-As ledger flush failed"));
+      }
       drainedSessions.push(pump.name);
       if (!report.clean) {
         errors.push(...report.errors);
@@ -1179,6 +2703,123 @@ export class TroveWorkerRuntime {
     } catch (error) {
       errors.push(`${pump.name} close failed: ${String(error)}`);
     }
+    try {
+      await pump.stream.cancel?.();
+    } catch (error) {
+      if (!this.backend.isCancelledError?.(error)) {
+        errors.push(`${pump.name} stream cancel failed: ${String(error)}`);
+      }
+    }
+    try {
+      await pump.pump;
+    } catch (error) {
+      if (!this.backend.isCancelledError?.(error)) {
+        errors.push(`${pump.name} pump drain failed: ${String(error)}`);
+      }
+    }
+    try {
+      this.backend.releaseReference?.(pump.handle);
+    } catch (error) {
+      errors.push(`${pump.name} release failed: ${String(error)}`);
+    }
+  }
+
+  /**
+   * Close a `TroveUiMediaStage` while actively settling its multi-phase close-drain
+   * host work directives (`StopAudio` -> `ReleaseSurfaces` -> `AwaitBackendClose`)
+   * so Rust's `close()` finishes cleanly without timing out.
+   */
+  private async stopMediaStagePump(
+    pump: ActiveSessionPump<WorkerMediaStageSessionHandle> | null,
+    errors: string[],
+    drainedSessions: string[],
+  ): Promise<void> {
+    if (!pump) return;
+    pump.cancelling = true;
+    const paneId = pump.sessionKey ?? pump.name;
+    const settledDuringClose = new Set<string>();
+    const pendingCloseTasks = new Set<Promise<void>>();
+
+    const settlePendingCloseWork = (): void => {
+      if (
+        typeof pump.handle.pendingWorkJson !== "function" ||
+        typeof pump.handle.completeWorkJson !== "function"
+      ) {
+        return;
+      }
+      try {
+        const raw = pump.handle.pendingWorkJson();
+        const directives = JSON.parse(raw) as MediaStagePendingWorkDirective[];
+        if (!Array.isArray(directives)) return;
+        for (const d of directives) {
+          const tKey = String(d.task_id);
+          if (settledDuringClose.has(tKey)) continue;
+          const work = d.work;
+          if (
+            work.kind !== "retire_native_media" &&
+            work.kind !== "stop_audio" &&
+            work.kind !== "release_surfaces" &&
+            work.kind !== "await_backend_close"
+          ) {
+            continue;
+          }
+          settledDuringClose.add(tKey);
+          const gen =
+            work.kind === "retire_native_media" && typeof work.generation === "number"
+              ? work.generation
+              : 0;
+          const workKind = work.kind;
+
+          // Request REAL main-thread acknowledgement for every close-drain phase
+          // (`stop_audio`, `release_surfaces`, `await_backend_close`); on timeout
+          // report honest unacknowledged failure rather than fabricating `{ acknowledged: true }`!
+          const taskPromise = (async () => {
+            const reply = await this.requestMainThreadMediaAck(paneId, tKey, workKind, gen);
+            await settleHostWorkDirective(pump.handle, d, JSON.stringify(reply)).catch(() => {});
+          })();
+          pendingCloseTasks.add(taskPromise);
+          void taskPromise.finally(() => pendingCloseTasks.delete(taskPromise));
+        }
+      } catch {
+        // Ignore parse/closed errors while draining
+      }
+    };
+
+    try {
+      pump.handle.unbindWorkspace?.();
+    } catch {
+      // Ignore unbind errors
+    }
+
+    let closeDone = false;
+    const closePromise = pump.handle.close().finally(() => {
+      closeDone = true;
+    });
+
+    // Pump close-drain host work settlements until `close()` finishes!
+    const drainLoop = (async () => {
+      let iterations = 0;
+      while (!closeDone && iterations < 128) {
+        iterations += 1;
+        settlePendingCloseWork();
+        if (closeDone) break;
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      if (pendingCloseTasks.size > 0) {
+        await Promise.allSettled(Array.from(pendingCloseTasks));
+      }
+    })();
+
+    try {
+      const [report] = await Promise.all([closePromise, drainLoop]);
+      drainedSessions.push(pump.name);
+      if (!report.clean) {
+        errors.push(...report.errors);
+      }
+    } catch (error) {
+      errors.push(`${pump.name} close failed: ${String(error)}`);
+    }
+
     try {
       await pump.stream.cancel?.();
     } catch (error) {
@@ -1208,7 +2849,10 @@ export class TroveWorkerRuntime {
     if (!retained) return;
     const { handle } = retained;
     if (handle && typeof handle === "object") {
-      if ("close" in handle && typeof (handle as { close: () => Promise<unknown> }).close === "function") {
+      if (
+        "close" in handle &&
+        typeof (handle as { close: () => Promise<unknown> }).close === "function"
+      ) {
         try {
           await (handle as { close: () => Promise<unknown> }).close();
           drainedSessions.push(`media:${retained.id}`);
@@ -1224,44 +2868,67 @@ export class TroveWorkerRuntime {
     }
   }
 
-  /**
-   * Synchronously detach all active session pumps, handles, and workspace-scoped
-   * in-memory state so NO in-flight frame or dispatch reply from the previous
-   * route can ever publish after this call.
-   */
   private detachActiveResources(): DetachedResources {
+    const views = Array.from(this.viewPumps.values());
+    const mediaStages = Array.from(this.mediaStagePumps.values());
+    const inspectors = Array.from(this.inspectorPumps.values());
+
     const detached: DetachedResources = {
+      workspace: this.workspacePump,
       editor: this.viewEditorPump,
-      view: this.viewPump,
-      inspector: this.inspectorPump,
+      views,
+      mediaStages,
+      inspectors,
       actions: this.actionCenterPump,
       connection: this.connectionPump,
+      thumbnails: this.thumbnailsPump,
       activityPump: this.activityPump,
+      subscriptionsPump: this.subscriptionsPump,
+      routesPump: this.routesPump,
       activityExecutor: this.activityExecutor,
+      managementOpsExecutor: this.managementOpsExecutor,
       media: this.activeMediaHandle,
       app: this.app,
       library: this.library,
     };
 
+    if (detached.workspace) detached.workspace.cancelling = true;
     if (detached.editor) detached.editor.cancelling = true;
-    if (detached.view) detached.view.cancelling = true;
-    if (detached.inspector) detached.inspector.cancelling = true;
+    for (const v of detached.views) v.cancelling = true;
+    for (const m of detached.mediaStages) m.cancelling = true;
+    for (const i of detached.inspectors) i.cancelling = true;
     if (detached.actions) detached.actions.cancelling = true;
     if (detached.connection) detached.connection.cancelling = true;
+    if (detached.thumbnails) detached.thumbnails.cancelling = true;
     if (detached.activityPump) detached.activityPump.cancelling = true;
+    if (detached.subscriptionsPump) detached.subscriptionsPump.cancelling = true;
+    if (detached.routesPump) detached.routesPump.cancelling = true;
 
+    this.workspacePump = null;
     this.viewEditorPump = null;
-    this.viewPump = null;
-    this.inspectorPump = null;
+    this.viewPumps.clear();
+    this.mediaStagePumps.clear();
+    this.inspectorPumps.clear();
+    this.settledMediaTaskIds.clear();
+    this.viewSnapshots.clear();
+    this.mediaStageSnapshots.clear();
+    this.inspectorSnapshots.clear();
+    this.primaryViewSessionId = null;
     this.actionCenterPump = null;
     this.connectionPump = null;
+    this.thumbnailsPump = null;
     this.activityPump = null;
+    this.subscriptionsPump = null;
+    this.routesPump = null;
     this.activityExecutor = null;
+    this.managementOpsExecutor = null;
+
     this.activeMediaHandle = null;
     this.app = null;
     this.ledger = null;
     this.library = null;
     this.activeWorkspaceId = null;
+    this.activeLibraryIdentityKey = null;
     this.restoredUnresolved.clear();
     this.reconcilingEntities.clear();
 
@@ -1273,9 +2940,17 @@ export class TroveWorkerRuntime {
     errors: string[],
     drainedSessions: string[],
   ): Promise<void> {
-    // Fix #8: Drain the activity transport executor (abort controllers, cancel
-    // readers, AND await EVERY in-flight fetch/stream promise to settle) BEFORE
-    // reporting `"activity"` drained or closing Rust `app`/`library`!
+    // 1. Drain ConnectRPC executors FIRST (aborts controllers, awaits all in-flight
+    //    `takePendingWorkJson()` claims & cancel acknowledgements) BEFORE closing Rust sessions!
+    if (detached.managementOpsExecutor) {
+      try {
+        await detached.managementOpsExecutor.close();
+        drainedSessions.push("management_ops_executor");
+      } catch (error) {
+        errors.push(`management ops executor close failed: ${String(error)}`);
+      }
+    }
+
     if (detached.activityExecutor) {
       try {
         await detached.activityExecutor.close();
@@ -1285,16 +2960,23 @@ export class TroveWorkerRuntime {
       }
     }
 
+    // 2. Drain all child UI sessions concurrently (media stages settle close-drain host acks).
     await Promise.all([
       this.stopSessionPump(detached.editor, errors, drainedSessions),
-      this.stopSessionPump(detached.view, errors, drainedSessions),
-      this.stopSessionPump(detached.inspector, errors, drainedSessions),
+      ...detached.views.map((p) => this.stopSessionPump(p, errors, drainedSessions)),
+      ...detached.mediaStages.map((p) => this.stopMediaStagePump(p, errors, drainedSessions)),
+      ...detached.inspectors.map((p) => this.stopSessionPump(p, errors, drainedSessions)),
       this.stopSessionPump(detached.actions, errors, drainedSessions),
-      this.stopSessionPump(detached.connection, errors, drainedSessions),
+      this.stopSessionPump(detached.thumbnails, errors, drainedSessions),
       this.stopSessionPump(detached.activityPump, errors, drainedSessions),
+      this.stopSessionPump(detached.subscriptionsPump, errors, drainedSessions),
+      this.stopSessionPump(detached.routesPump, errors, drainedSessions),
+      this.stopSessionPump(detached.workspace, errors, drainedSessions),
+      this.stopSessionPump(detached.connection, errors, drainedSessions),
       this.closeRetainedMediaHandle(detached.media, errors, drainedSessions),
     ]);
 
+    // 3. Close TroveUiApp and release its UniFFI reference.
     if (detached.app) {
       try {
         const appReport = await detached.app.close();
@@ -1312,6 +2994,7 @@ export class TroveWorkerRuntime {
       }
     }
 
+    // 4. Close TroveLibrary and verify every field of LibraryCloseReport!
     if (detached.library) {
       try {
         detached.library.beginClose();
@@ -1321,8 +3004,22 @@ export class TroveWorkerRuntime {
       try {
         const libReport = await detached.library.close();
         drainedSessions.push("library");
-        if (libReport && libReport.firstError != null) {
-          errors.push(`library close error: ${String(libReport.firstError)}`);
+        if (libReport) {
+          if (libReport.firstError != null) {
+            errors.push(`library close error: ${String(libReport.firstError)}`);
+          }
+          if (libReport.clean === false && libReport.firstError == null) {
+            errors.push("library close reported clean=false");
+          }
+          if (Array.isArray(libReport.errors) && libReport.errors.length > 0) {
+            errors.push(...libReport.errors);
+          }
+          if (libReport.mediaDrained === false) {
+            errors.push("library close reported mediaDrained=false");
+          }
+          if (libReport.clientLocalDrained === false) {
+            errors.push("library close reported clientLocalDrained=false");
+          }
         }
       } catch (error) {
         errors.push(`library close failed: ${String(error)}`);
@@ -1335,19 +3032,63 @@ export class TroveWorkerRuntime {
     }
   }
 
-  /**
-   * Synchronously bump the session epoch, invalidate all prior route handles,
-   * set capabilities to none, and wipe ALL sensitive domain snapshots BEFORE
-   * any asynchronous teardown or replacement setup runs (P0 #9).
-   */
+  private sealDetachedExecutorsFirst(detached: DetachedResources): Promise<void> {
+    // Synchronously trigger `close()` on both ConnectRPC executors BEFORE any async
+    // ledger/journal persistence so ZERO late management claims or network fetches can start!
+    const ops: Promise<unknown>[] = [];
+    if (detached.managementOpsExecutor) {
+      ops.push(detached.managementOpsExecutor.close().catch(() => {}));
+    }
+    if (detached.activityExecutor) {
+      ops.push(detached.activityExecutor.close().catch(() => {}));
+    }
+    return ops.length > 0 ? Promise.allSettled(ops).then(() => undefined) : Promise.resolve();
+  }
+
   private invalidateAndClearAllDomains(
     reason: "offline" | "unauthorized",
     error?: UiError | null,
     target?: { readonly nodeId?: string; readonly workspaceId?: string },
-  ): { readonly detached: DetachedResources; readonly prevWorkspaceId: string | null } {
+  ): {
+    readonly detached: DetachedResources;
+    readonly prevWorkspaceId: string | null;
+    readonly prevApp: WorkerUiAppHandle | null;
+    readonly prevLedgerKey: string | null;
+    readonly prevSaveAsFailed: boolean;
+    readonly prevWorkspacePump: ActiveSessionPump<WorkerWorkspaceSessionHandle> | null;
+  } {
     this.connectEpoch += 1;
+    this.nextSlotToken += 1;
+    this.editorSlotToken = this.nextSlotToken;
+    for (const sid of this.viewSlotTokens.keys()) {
+      this.viewSlotTokens.set(sid, this.nextSlotToken);
+    }
+    for (const pid of this.mediaStageSlotTokens.keys()) {
+      this.mediaStageSlotTokens.set(pid, this.nextSlotToken);
+    }
     const prevWorkspaceId = this.activeWorkspaceId;
+    const prevApp = this.app;
+    const prevLedgerKey = this.activeLibraryIdentityKey;
+    const prevSaveAsFailed = this.saveAsLedgerRestoreFailed;
+    const prevWorkspacePump = this.workspacePump;
+    const prevViewIds = Array.from(this.viewSnapshots.keys());
+    const prevMediaPaneIds = Array.from(this.mediaStageSnapshots.keys());
+    const prevInspectorPaneIds = Array.from(this.inspectorSnapshots.keys());
+
+    this.saveAsLedgerRestoreFailed = false;
+    this.saveAsLedgerRestoreError = null;
+    this.currentReadOnlyCeiling = false;
+    this.handledThumbnailTaskIds.clear();
+
     const detached = this.detachActiveResources();
+    // Seal management & activity claim gates synchronously on detach!
+    void this.sealDetachedExecutorsFirst(detached);
+    this.queuedOutboundSnapshots.clear();
+
+    const sanitizedError =
+      error && reason === "unauthorized"
+        ? sanitizeManagementUiError(error.code, Boolean(error.retryable))
+        : error;
 
     this.publishMeta({
       mode: "disconnected",
@@ -1363,38 +3104,143 @@ export class TroveWorkerRuntime {
     const nextConn = createRevokedConnectionSnapshot(
       this.snapshots.connection,
       reason,
-      error,
+      sanitizedError,
       target,
     );
     this.publishSyntheticReset("connection", nextConn);
-    this.publishSyntheticReset("view", createRevokedViewSnapshot(this.snapshots.view, reason));
     this.publishSyntheticReset(
-      "inspector",
-      createRevokedInspectorSnapshot(this.snapshots.inspector, reason),
+      "workspace",
+      createRevokedWorkspaceSnapshot(this.snapshots.workspace, false),
     );
+
+    const revokedPrimaryView = createRevokedViewSnapshot(this.snapshots.view, reason);
+    this.publishSyntheticReset("view", revokedPrimaryView);
+    for (const sid of prevViewIds) {
+      this.publishSyntheticReset("view", { ...revokedPrimaryView, session_id: sid }, sid);
+    }
+
+    for (const paneId of prevMediaPaneIds) {
+      this.publishSyntheticReset("mediaStage", createRevokedMediaStageSnapshot(paneId), paneId);
+    }
+
+    const revokedPrimaryInspector = createRevokedInspectorSnapshot(this.snapshots.inspector, reason);
+    this.publishSyntheticReset("inspector", revokedPrimaryInspector);
+    for (const paneId of prevInspectorPaneIds) {
+      this.publishSyntheticReset("inspector", revokedPrimaryInspector, paneId);
+    }
+
     this.publishSyntheticReset("actions", createInitialActionCenterSnapshot());
     this.publishSyntheticReset("editor", null);
     this.publishSyntheticReset(
       "activity",
       createRevokedActivitySnapshot(this.snapshots.activity, reason),
     );
+    this.publishSyntheticReset(
+      "subscriptions",
+      createRevokedSubscriptionsSnapshot(this.snapshots.subscriptions, reason),
+    );
+    this.publishSyntheticReset(
+      "routes",
+      createRevokedRoutesSnapshot(this.snapshots.routes, reason),
+    );
+    this.publishSyntheticReset("thumbnails", null);
 
-    return { detached, prevWorkspaceId };
+    return {
+      detached,
+      prevWorkspaceId,
+      prevApp,
+      prevLedgerKey,
+      prevSaveAsFailed,
+      prevWorkspacePump,
+    };
   }
 
   private scheduleRevocation(reason: "offline" | "unauthorized", error?: UiError | null): void {
-    const { detached, prevWorkspaceId } = this.invalidateAndClearAllDomains(reason, error);
-    if (prevWorkspaceId) {
-      void this.commandJournal.markAllUnknown(prevWorkspaceId).catch(() => {});
-    }
-    void this.teardownDetachedResources(detached, [], []);
+    const {
+      detached,
+      prevWorkspaceId,
+      prevApp,
+      prevLedgerKey,
+      prevSaveAsFailed,
+      prevWorkspacePump,
+    } = this.invalidateAndClearAllDomains(reason, error);
+    const cleanup = (async () => {
+      await this.sealDetachedExecutorsFirst(detached);
+      if (
+        !prevSaveAsFailed &&
+        prevApp &&
+        prevLedgerKey &&
+        typeof prevApp.exportPendingSaveAsLedgerJson === "function"
+      ) {
+        try {
+          const opaque = prevApp.exportPendingSaveAsLedgerJson();
+          await this.opaqueLedgerStorage.save(prevLedgerKey, opaque).catch(() => {});
+        } catch {
+          // Ignore export errors during revocation
+        }
+      }
+      if (
+        prevWorkspacePump &&
+        prevLedgerKey &&
+        typeof prevWorkspacePump.handle.persistJson === "function"
+      ) {
+        try {
+          const wsJson = prevWorkspacePump.handle.persistJson();
+          if (wsJson.trim().length > 0) {
+            await this.workspaceStateStorage.save(prevLedgerKey, wsJson).catch(() => {});
+          }
+        } catch {
+          // Ignore workspace persist errors during revocation
+        }
+      }
+      if (prevWorkspaceId) {
+        await this.commandJournal.markAllUnknown(prevWorkspaceId).catch(() => {});
+      }
+      await this.teardownDetachedResources(detached, [], []);
+    })();
+    this.trackTeardown(cleanup);
   }
 
   private async applyRevocation(
     reason: "offline" | "unauthorized",
     error?: UiError | null,
   ): Promise<ConnectionSnapshot> {
-    const { detached, prevWorkspaceId } = this.invalidateAndClearAllDomains(reason, error);
+    const {
+      detached,
+      prevWorkspaceId,
+      prevApp,
+      prevLedgerKey,
+      prevSaveAsFailed,
+      prevWorkspacePump,
+    } = this.invalidateAndClearAllDomains(reason, error);
+    await this.sealDetachedExecutorsFirst(detached);
+    if (
+      !prevSaveAsFailed &&
+      prevApp &&
+      prevLedgerKey &&
+      typeof prevApp.exportPendingSaveAsLedgerJson === "function"
+    ) {
+      try {
+        const opaque = prevApp.exportPendingSaveAsLedgerJson();
+        await this.opaqueLedgerStorage.save(prevLedgerKey, opaque).catch(() => {});
+      } catch {
+        // Ignore export errors during revocation
+      }
+    }
+    if (
+      prevWorkspacePump &&
+      prevLedgerKey &&
+      typeof prevWorkspacePump.handle.persistJson === "function"
+    ) {
+      try {
+        const wsJson = prevWorkspacePump.handle.persistJson();
+        if (wsJson.trim().length > 0) {
+          await this.workspaceStateStorage.save(prevLedgerKey, wsJson).catch(() => {});
+        }
+      } catch {
+        // Ignore workspace persist errors during revocation
+      }
+    }
     if (prevWorkspaceId) {
       await this.commandJournal.markAllUnknown(prevWorkspaceId).catch(() => {});
     }
@@ -1412,10 +3258,7 @@ export class TroveWorkerRuntime {
     if (this.restoredUnresolved.size === 0) return;
 
     const matrix = this.currentCapabilities();
-    if (!matrix.canWrite) {
-      // Keep restored entries visible in unknown_awaiting_reconcile; never discard them.
-      return;
-    }
+    if (!matrix.canWrite) return;
 
     const entries = Array.from(this.restoredUnresolved.values());
     for (const entry of entries) {
@@ -1425,12 +3268,24 @@ export class TroveWorkerRuntime {
       // A frozen display record is not an executable command. Missing intent
       // evidence, changed permissions and mismatched identities stay unresolved.
       const replayIntent = entry.replay_intent;
-      if (!entry.idempotent_reconcilable || !replayIntent || entry.workspace_id !== workspaceId ||
-          this.reconcilingEntities.has(entry.target_entity_id)) continue;
+      if (
+        !entry.idempotent_reconcilable ||
+        !replayIntent ||
+        entry.workspace_id !== workspaceId ||
+        this.reconcilingEntities.has(entry.target_entity_id)
+      ) {
+        continue;
+      }
       const command = buildJournalEntryForAction(workspaceId, replayIntent, entry.created_at_ms);
-      if (!command?.idempotent_reconcilable || command.command_id !== entry.command_id ||
-          command.target_entity_id !== entry.target_entity_id || command.action_key !== entry.action_key ||
-          command.category !== entry.category) continue;
+      if (
+        !command?.idempotent_reconcilable ||
+        command.command_id !== entry.command_id ||
+        command.target_entity_id !== entry.target_entity_id ||
+        command.action_key !== entry.action_key ||
+        command.category !== entry.category
+      ) {
+        continue;
+      }
       try {
         this.validateActionIntentGate(replayIntent);
       } catch (error) {
@@ -1448,13 +3303,16 @@ export class TroveWorkerRuntime {
         if (!this.isActivePump(actionPump)) return;
         this.tryPublishRustEnvelope("actions", envelope, actionPump);
 
-        // If backend put the replayed command in `unknown_awaiting_reconcile`, trigger reconcile_pending.
         const currentRec = this.snapshots.actions.commands[entry.command_id];
         if (currentRec && currentRec.status.status === "unknown_awaiting_reconcile") {
           const recEnv = await actionPump.handle.dispatchJson(
             JSON.stringify({ kind: "reconcile_pending" }),
           );
-          if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(actionPump)) {
+          if (
+            this.closed ||
+            this.connectEpoch !== myConnectEpoch ||
+            !this.isActivePump(actionPump)
+          ) {
             return;
           }
           this.tryPublishRustEnvelope("actions", recEnv, actionPump);
@@ -1477,14 +3335,49 @@ export class TroveWorkerRuntime {
   }
 
   private async connect(config: WorkerConnectConfig): Promise<ConnectionSnapshot> {
-    // P0 #9: Synchronously invalidate prior route and wipe ALL sensitive domains
-    // BEFORE awaiting teardown or opening the replacement workspace!
-    const { detached, prevWorkspaceId } = this.invalidateAndClearAllDomains("offline", null, {
+    const {
+      detached,
+      prevWorkspaceId,
+      prevApp,
+      prevLedgerKey,
+      prevSaveAsFailed,
+      prevWorkspacePump,
+    } = this.invalidateAndClearAllDomains("offline", null, {
       nodeId: config.nodeId ?? "web-worker",
       workspaceId: config.workspaceId,
     });
     const myConnectEpoch = this.connectEpoch;
 
+    // Seal previous management & activity executors FIRST before any persistence I/O!
+    await this.sealDetachedExecutorsFirst(detached);
+
+    if (
+      !prevSaveAsFailed &&
+      prevApp &&
+      prevLedgerKey &&
+      typeof prevApp.exportPendingSaveAsLedgerJson === "function"
+    ) {
+      try {
+        const opaque = prevApp.exportPendingSaveAsLedgerJson();
+        await this.opaqueLedgerStorage.save(prevLedgerKey, opaque).catch(() => {});
+      } catch {
+        // Ignore export error on switch
+      }
+    }
+    if (
+      prevWorkspacePump &&
+      prevLedgerKey &&
+      typeof prevWorkspacePump.handle.persistJson === "function"
+    ) {
+      try {
+        const wsJson = prevWorkspacePump.handle.persistJson();
+        if (wsJson.trim().length > 0) {
+          await this.workspaceStateStorage.save(prevLedgerKey, wsJson).catch(() => {});
+        }
+      } catch {
+        // Ignore workspace persist error on switch
+      }
+    }
     if (prevWorkspaceId) {
       await this.commandJournal.markAllUnknown(prevWorkspaceId).catch(() => {});
     }
@@ -1493,15 +3386,37 @@ export class TroveWorkerRuntime {
     const drained: string[] = [];
     await this.teardownDetachedResources(detached, errors, drained);
 
-    if (this.closed || this.connectEpoch !== myConnectEpoch) {
-      throw { code: "closed", message: "Web Worker runtime was closed or superseded during connect" } satisfies UiError;
+    if (this.inFlightOpenLibrary) {
+      await this.inFlightOpenLibrary.catch(() => {});
     }
 
-    let bundle: WorkerOpenedBundle;
+    if (this.closed || this.connectEpoch !== myConnectEpoch) {
+      throw {
+        code: "closed",
+        message: "Web Worker runtime was closed or superseded during connect",
+      } satisfies UiError;
+    }
+
+    let bundle!: WorkerOpenedBundle;
+    let openError: unknown = null;
+    const openOp = (async () => {
+      try {
+        bundle = await this.backend.openLibrary(config);
+      } catch (error) {
+        openError = error;
+      }
+    })();
+    this.inFlightOpenLibrary = openOp;
     try {
-      bundle = await this.backend.openLibrary(config);
-    } catch (error) {
-      const uiError = classifyError(error);
+      await openOp;
+    } finally {
+      if (this.inFlightOpenLibrary === openOp) {
+        this.inFlightOpenLibrary = null;
+      }
+    }
+
+    if (openError !== null) {
+      const uiError = classifyError(openError);
       if (this.connectEpoch === myConnectEpoch && !this.closed) {
         if (config.mode === "opfs_local" && uiError.code === "unsupported") {
           this.opfsSupported = false;
@@ -1512,7 +3427,7 @@ export class TroveWorkerRuntime {
             opfsUnavailableReason: uiError.message,
           });
         }
-        if (!isAuthRevocationError(error, uiError)) {
+        if (!isAuthRevocationError(openError, uiError)) {
           this.publishSyntheticReset(
             "connection",
             createRevokedConnectionSnapshot(this.snapshots.connection, "offline", uiError, {
@@ -1522,22 +3437,27 @@ export class TroveWorkerRuntime {
           );
         }
       }
-      throw error;
+      throw openError;
     }
 
     this.wasmInitialized = true;
 
     if (this.closed || this.connectEpoch !== myConnectEpoch) {
-      // Closed or superseded while openLibrary was awaiting — drain immediately without resurrecting.
       await this.teardownDetachedResources(
         {
+          workspace: null,
           editor: null,
-          view: null,
-          inspector: null,
+          views: [],
+          mediaStages: [],
+          inspectors: [],
           actions: null,
           connection: null,
+          thumbnails: null,
           activityPump: null,
+          subscriptionsPump: null,
+          routesPump: null,
           activityExecutor: bundle.activityExecutor ?? null,
+          managementOpsExecutor: bundle.managementOpsExecutor ?? null,
           media: null,
           app: bundle.app,
           library: bundle.library,
@@ -1545,113 +3465,256 @@ export class TroveWorkerRuntime {
         [],
         [],
       );
-      throw { code: "closed", message: "Web Worker runtime was closed or superseded during connect" } satisfies UiError;
+      throw {
+        code: "closed",
+        message: "Web Worker runtime was closed or superseded during connect",
+      } satisfies UiError;
     }
 
     this.library = bundle.library;
     this.app = bundle.app;
     this.activityExecutor = bundle.activityExecutor ?? null;
+    this.managementOpsExecutor = bundle.managementOpsExecutor ?? null;
     this.activeWorkspaceId = config.workspaceId;
+    this.activeLibraryIdentityKey = await computeLibraryIdentityKey(config, bundle.app);
     this.opfsSupported = bundle.opfsSupported ?? true;
     this.opfsUnavailableReason = bundle.opfsUnavailableReason ?? null;
 
-    // P1 #15: Load persisted unresolved commands for this workspace before opening sessions
-    // so they are restored immediately on reconnect and block subsequent same-entity writes!
-    this.ledger = new SaveAsJournal(bundle.app, this.ledgerStorage);
     try {
-      await this.ledger.restore(() => this.app === bundle.app && !this.closed);
-    } catch {
-      if (this.app === bundle.app) this.reportLedgerFailure();
-    }
-    const persistedEntries = await this.commandJournal.loadWorkspace(config.workspaceId);
-    if (this.closed || this.connectEpoch !== myConnectEpoch) {
-      throw { code: "closed", message: "Web Worker runtime was closed or superseded during connect" } satisfies UiError;
-    }
-    this.restoredUnresolved.clear();
-    for (const entry of persistedEntries) {
-      this.restoredUnresolved.set(entry.command_id, entry);
-    }
+      // Enforce trusted `read_only_ceiling` & write authorization BEFORE opening any child session!
+      const readOnlyCeiling = config.mode === "https_remote" && !(config.writable ?? true);
+      this.currentReadOnlyCeiling = readOnlyCeiling;
+      if (typeof bundle.app.setReadOnlyCeiling === "function") {
+        await bundle.app.setReadOnlyCeiling(readOnlyCeiling);
+      }
+      if (typeof bundle.app.setWriteAuthorization === "function") {
+        await bundle.app.setWriteAuthorization(!readOnlyCeiling);
+      }
+      if (this.closed || this.connectEpoch !== myConnectEpoch) {
+        throw {
+          code: "closed",
+          message: "Web Worker runtime was closed or superseded during connect",
+        } satisfies UiError;
+      }
 
-    const hasPlaybackBridge =
-      bundle.playbackBridgeAvailable !== undefined
-        ? bundle.playbackBridgeAvailable
-        : true;
+      // Restore Rust's opaque PendingSaveAsLedger JSON verbatim for this library identity!
+      // Use Stage 2 `SaveAsJournal` (compare-and-swap + checkpoint confirmation) whenever
+      // `saveAsLibraryIdentity` is exported; fall back to `opaqueLedgerStorage` only for
+      // legacy unit-test mocks without `saveAsLibraryIdentity`. Always fail CLOSED on error.
+      if (
+        typeof bundle.app.saveAsLibraryIdentity === "function" &&
+        typeof bundle.app.exportPendingSaveAsLedgerJson === "function" &&
+        typeof bundle.app.restorePendingSaveAsLedgerJson === "function"
+      ) {
+        this.ledger = new SaveAsJournal(bundle.app as SaveAsAppHandle, this.ledgerStorage);
+        try {
+          await this.ledger.restore(() => this.app === bundle.app && !this.closed);
+        } catch {
+          if (this.app === bundle.app) this.reportLedgerFailure();
+        }
+      } else {
+        const restoreLedgerFn =
+          bundle.app.restorePendingSaveAsLedgerJson ?? bundle.app.importPendingSaveAsLedgerJson;
+        if (typeof restoreLedgerFn === "function" && this.activeLibraryIdentityKey) {
+          try {
+            const savedOpaqueLedger = await this.opaqueLedgerStorage.load(
+              this.activeLibraryIdentityKey,
+            );
+            if (savedOpaqueLedger && savedOpaqueLedger.trim().length > 0) {
+              restoreLedgerFn.call(bundle.app, savedOpaqueLedger);
+            }
+          } catch {
+            this.saveAsLedgerRestoreFailed = true;
+            this.saveAsLedgerRestoreError =
+              "Pending Save As ledger could not be restored; View Editor writes are blocked to prevent overwriting unrecovered state.";
+            if (this.app === bundle.app) this.reportLedgerFailure();
+          }
+        }
+      }
 
-    this.publishMeta({
-      mode: config.mode,
-      hasPairedRemote: config.mode === "opfs_local" ? Boolean(config.hasPairedRemote) : false,
-      remoteWritable: config.mode === "https_remote" ? (config.writable ?? true) : true,
-      remoteManagementAuthorized:
-        config.mode === "https_remote" ? Boolean(config.managementAuthorized) : false,
-      opfsSupported: this.opfsSupported,
-      opfsUnavailableReason: this.opfsUnavailableReason,
-      // Fail-closed until real management auth is verified and Rust `TroveUiActivity` opens
-      activityBackendAvailable: false,
-      hasPlaybackBridge,
-    });
+      const persistedEntries = await this.commandJournal.loadWorkspace(config.workspaceId);
+      if (this.closed || this.connectEpoch !== myConnectEpoch) {
+        throw {
+          code: "closed",
+          message: "Web Worker runtime was closed or superseded during connect",
+        } satisfies UiError;
+      }
+      this.restoredUnresolved.clear();
+      for (const entry of persistedEntries) {
+        this.restoredUnresolved.set(entry.command_id, entry);
+      }
 
-    // Open and pump core UI sessions inside the worker.
-    const connectionHandle = bundle.app.openConnection();
-    const connPump = this.startSessionPump("connection", "connection", connectionHandle);
-    this.connectionPump = connPump;
-    const connEnvelope = await connectionHandle.dispatchJson(JSON.stringify({ kind: "connect" }));
-    if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(connPump)) {
+      const hasPlaybackBridge =
+        bundle.playbackBridgeAvailable !== undefined ? bundle.playbackBridgeAvailable : true;
+
+      this.publishMeta({
+        mode: config.mode,
+        hasPairedRemote: config.mode === "opfs_local" ? Boolean(config.hasPairedRemote) : false,
+        remoteWritable: config.mode === "https_remote" ? (config.writable ?? true) : true,
+        remoteManagementAuthorized:
+          config.mode === "https_remote" ? Boolean(config.managementAuthorized) : false,
+        opfsSupported: this.opfsSupported,
+        opfsUnavailableReason: this.opfsUnavailableReason,
+        activityBackendAvailable: false,
+        hasPlaybackBridge,
+      });
+
+      // 1. Open and connect `TroveUiConnection`.
+      const connectionHandle = bundle.app.openConnection();
+      const connPump = this.startSessionPump("connection", "connection", connectionHandle);
+      this.connectionPump = connPump;
+      const connEnvelope = await connectionHandle.dispatchJson(JSON.stringify({ kind: "connect" }));
+      if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(connPump)) {
+        return this.snapshots.connection;
+      }
+      this.tryPublishRustEnvelope("connection", connEnvelope, connPump);
+      if (
+        this.connectEpoch !== myConnectEpoch ||
+        this.snapshots.connection.phase === "unauthorized"
+      ) {
+        return this.snapshots.connection;
+      }
+
+      // 2. Open `TroveUiWorkspace` with persisted layout/media state when available.
+      const initialViewId = config.initialViewId ?? "recent_imports";
+      let initialViewSessionId = "vs-1";
+      let initialPrimaryPaneId = "pane-1";
+      if (typeof bundle.app.openWorkspace === "function") {
+        let persistedWorkspaceJson: string | null = null;
+        if (this.activeLibraryIdentityKey) {
+          try {
+            persistedWorkspaceJson = await this.workspaceStateStorage.load(
+              this.activeLibraryIdentityKey,
+            );
+          } catch {
+            persistedWorkspaceJson = null;
+          }
+        }
+        const wsHandle = bundle.app.openWorkspace(persistedWorkspaceJson);
+        const wsPump = this.startSessionPump("workspace", "workspace", wsHandle);
+        this.workspacePump = wsPump;
+        this.tryPublishRustEnvelope("workspace", wsHandle.snapshot(), wsPump);
+        const firstPane = findFirstViewPaneInWorkspace(this.snapshots.workspace);
+        if (firstPane) {
+          initialViewSessionId = firstPane.sessionId;
+          initialPrimaryPaneId = firstPane.paneId;
+        }
+      } else {
+        this.viewCounter += 1;
+        initialViewSessionId = `web-view-${this.viewCounter}`;
+        this.publishSyntheticReset(
+          "workspace",
+          createInitialWorkspaceSnapshot(config.workspaceId, initialViewSessionId, initialViewId),
+        );
+      }
+
+      if (this.connectEpoch !== myConnectEpoch) {
+        return this.snapshots.connection;
+      }
+
+      // 3. Open primary pane-local `TroveUiInspector`.
+      this.primaryInspectorPaneId = initialPrimaryPaneId;
+      const inspectorHandle = bundle.app.openInspector();
+      const inspPump = this.startSessionPump(
+        "inspector",
+        `inspector:${initialPrimaryPaneId}`,
+        inspectorHandle,
+        initialPrimaryPaneId,
+      );
+      this.inspectorPumps.set(initialPrimaryPaneId, inspPump);
+      this.tryPublishRustEnvelope("inspector", inspectorHandle.snapshot(), inspPump);
+      if (this.connectEpoch !== myConnectEpoch) {
+        return this.snapshots.connection;
+      }
+
+      // 4. Open shared `TroveUiActionCenter` and reconcile restored unresolved commands.
+      const actionHandle = bundle.app.openActionCenter();
+      const actPump = this.startSessionPump("actions", "action_center", actionHandle);
+      this.actionCenterPump = actPump;
+      this.tryPublishRustEnvelope("actions", actionHandle.snapshot(), actPump);
+      if (this.connectEpoch !== myConnectEpoch) {
+        return this.snapshots.connection;
+      }
+
+      await this.reconcileRestoredCommands(config.workspaceId, actPump, myConnectEpoch);
+      if (this.closed || this.connectEpoch !== myConnectEpoch) {
+        return this.snapshots.connection;
+      }
+
+      // 5. Open initial `TroveUiView` bound to the workspace's primary view session ID.
+      this.primaryViewSessionId = initialViewSessionId;
+      await this.openView(initialViewSessionId, initialViewId, null, null);
+      if (this.closed || this.connectEpoch !== myConnectEpoch) {
+        return this.snapshots.connection;
+      }
+
+      // 6. Open `TroveUiThumbnails` if exported.
+      if (typeof bundle.app.openThumbnails === "function") {
+        const thumbHandle = bundle.app.openThumbnails();
+        const thumbPump = this.startSessionPump("thumbnails", "thumbnails", thumbHandle);
+        this.thumbnailsPump = thumbPump;
+        this.tryPublishRustEnvelope("thumbnails", thumbHandle.snapshot(), thumbPump);
+      }
+
+      // 7. Management domains (`Activity`, `Subscriptions`, `Routes`) — strictly fail-closed!
+      const nodeId = config.nodeId ?? "web-worker";
+      await this.setupManagementDomains(
+        config,
+        bundle,
+        connectionHandle,
+        connPump,
+        nodeId,
+        readOnlyCeiling,
+        myConnectEpoch,
+      );
+
       return this.snapshots.connection;
+    } catch (initError) {
+      // Mid-init failure rollback: drain & release EVERY handle opened so far so zero UniFFI handles leak!
+      if (!this.closed && this.connectEpoch === myConnectEpoch) {
+        const rolledBack = this.detachActiveResources();
+        await this.teardownDetachedResources(rolledBack, [], []);
+      }
+      throw initError;
     }
-    this.tryPublishRustEnvelope("connection", connEnvelope, connPump);
-    if (this.connectEpoch !== myConnectEpoch || this.snapshots.connection.phase === "unauthorized") {
-      return this.snapshots.connection;
-    }
+  }
 
-    const inspectorHandle = bundle.app.openInspector();
-    const inspPump = this.startSessionPump("inspector", "inspector", inspectorHandle);
-    this.inspectorPump = inspPump;
-    this.tryPublishRustEnvelope("inspector", inspectorHandle.snapshot(), inspPump);
-    if (this.connectEpoch !== myConnectEpoch) {
-      return this.snapshots.connection;
-    }
-
-    const actionHandle = bundle.app.openActionCenter();
-    const actPump = this.startSessionPump("actions", "action_center", actionHandle);
-    this.actionCenterPump = actPump;
-    this.tryPublishRustEnvelope("actions", actionHandle.snapshot(), actPump);
-    if (this.connectEpoch !== myConnectEpoch) {
-      return this.snapshots.connection;
-    }
-
-    // Reconcile restored unresolved commands by original `command_id` BEFORE opening
-    // writes to the same entities.
-    await this.reconcileRestoredCommands(config.workspaceId, actPump, myConnectEpoch);
-    if (this.closed || this.connectEpoch !== myConnectEpoch) {
-      return this.snapshots.connection;
-    }
-
-    const initialViewId = config.initialViewId ?? "recent_imports";
-    await this.openView(initialViewId, null);
-    if (this.closed || this.connectEpoch !== myConnectEpoch) {
-      return this.snapshots.connection;
-    }
-
-    const nodeId = config.nodeId ?? "web-worker";
+  private async setupManagementDomains(
+    config: WorkerConnectConfig,
+    bundle: WorkerOpenedBundle,
+    connectionHandle: WorkerSessionHandle,
+    connPump: ActiveSessionPump,
+    nodeId: string,
+    readOnlyCeiling: boolean,
+    myConnectEpoch: number,
+  ): Promise<void> {
+    let remoteMgmtVerified = false;
+    let resolvedNodeId =
+      (config.mode === "https_remote" && config.managementNodeId?.trim()) || nodeId;
 
     if (this.activityExecutor) {
       const executor = this.activityExecutor;
-      // Fix #2: Verify management authorization against the remote HTTPS ManagementService
-      // fail-closed BEFORE calling `app.setManagementAuthorization(false, true, nodeId)` and
-      // opening Rust `TroveUiActivity`!
       const authProbe = await executor.verifyAuthorization();
-      if (this.closed || this.connectEpoch !== myConnectEpoch || this.activityExecutor !== executor) {
+      if (
+        this.closed ||
+        this.connectEpoch !== myConnectEpoch ||
+        this.activityExecutor !== executor
+      ) {
         await executor.close().catch(() => {});
-        return this.snapshots.connection;
+        return;
       }
 
       if (!authProbe.ok) {
         this.activityExecutor = null;
-        await bundle.app.setManagementAuthorization?.(false, false, null).catch(() => {});
+        const mgmtExec = this.managementOpsExecutor;
+        this.managementOpsExecutor = null;
+        await Promise.resolve()
+          .then(() => bundle.app.setManagementAuthorization?.(false, false, null))
+          .catch(() => {});
         await executor.close().catch(() => {});
-        if (this.closed || this.connectEpoch !== myConnectEpoch) {
-          return this.snapshots.connection;
-        }
+        await mgmtExec?.close().catch(() => {});
+        if (this.closed || this.connectEpoch !== myConnectEpoch) return;
+
         this.publishMeta({
           ...this.meta,
           activityBackendAvailable: false,
@@ -1659,40 +3722,63 @@ export class TroveWorkerRuntime {
         const isAuthFailure =
           authProbe.error.code === "unauthenticated" ||
           authProbe.error.code === "permission_denied";
+        const sanitizedProbeErr = sanitizeManagementUiError(
+          authProbe.error.code,
+          Boolean(authProbe.error.retryable),
+        );
         this.publishSyntheticReset(
           "activity",
           createUnavailableActivitySnapshot(
-            nodeId,
+            resolvedNodeId,
             config.workspaceId,
-            authProbe.error.message ||
-              (isAuthFailure
-                ? WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED
-                : WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE),
+            isAuthFailure
+              ? WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED
+              : sanitizedProbeErr.message || WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE,
             isAuthFailure ? "unauthorized" : "backend_unavailable",
           ),
         );
       } else {
-        if (typeof bundle.app.setManagementAuthorization === "function") {
-          await bundle.app.setManagementAuthorization(false, true, nodeId);
-          if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(connPump)) {
+        if (authProbe.nodeId && authProbe.nodeId.trim().length > 0) {
+          resolvedNodeId = authProbe.nodeId.trim();
+        } else if (
+          this.managementOpsExecutor &&
+          !(config.mode === "https_remote" && config.managementNodeId?.trim())
+        ) {
+          // Resolve authoritative server `store.node_id` via `ListSubscriptionProviderGroups`
+          // BEFORE opening `openSubscriptions` / `openRoutes` / `openActivity` (P1-1)!
+          const nodeProbe = await this.managementOpsExecutor.probeNodeIdentity();
+          if (this.closed || this.connectEpoch !== myConnectEpoch) {
             await executor.close().catch(() => {});
-            return this.snapshots.connection;
+            return;
           }
-          // Synchronously publish the updated ConnectionSnapshot so `remote_management` is
-          // guaranteed `true` before opening Rust `TroveUiActivity`.
+          if (nodeProbe.ok && nodeProbe.nodeId) {
+            resolvedNodeId = nodeProbe.nodeId;
+          }
+        }
+        this.managementOpsExecutor?.setBoundNodeId(resolvedNodeId);
+
+        if (typeof bundle.app.setManagementAuthorization === "function") {
+          await bundle.app.setManagementAuthorization(false, true, resolvedNodeId);
+          if (
+            this.closed ||
+            this.connectEpoch !== myConnectEpoch ||
+            !this.isActivePump(connPump)
+          ) {
+            await executor.close().catch(() => {});
+            return;
+          }
           this.tryPublishRustEnvelope("connection", connectionHandle.snapshot(), connPump);
         }
 
         const remoteMgmtAuthorizedByRust =
           this.snapshots.connection.capabilities.remote_management;
         const canOpenRustActivity = typeof bundle.app.openActivity === "function";
+        remoteMgmtVerified = remoteMgmtAuthorizedByRust;
 
         if (!remoteMgmtAuthorizedByRust || !canOpenRustActivity) {
           this.activityExecutor = null;
           await executor.close().catch(() => {});
-          if (this.closed || this.connectEpoch !== myConnectEpoch) {
-            return this.snapshots.connection;
-          }
+          if (this.closed || this.connectEpoch !== myConnectEpoch) return;
           this.publishMeta({
             ...this.meta,
             activityBackendAvailable: false,
@@ -1700,7 +3786,7 @@ export class TroveWorkerRuntime {
           this.publishSyntheticReset(
             "activity",
             createUnavailableActivitySnapshot(
-              nodeId,
+              resolvedNodeId,
               config.workspaceId,
               !remoteMgmtAuthorizedByRust
                 ? WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED
@@ -1709,8 +3795,12 @@ export class TroveWorkerRuntime {
             ),
           );
         } else {
-          // Open Rust `TroveUiActivity` as the SINGLE authoritative state machine!
-          const activityHandle = bundle.app.openActivity!(nodeId, true);
+          // P0-2: Respect `readOnlyCeiling` fail-closed when opening Activity!
+          const effectiveCanControlJobs = !readOnlyCeiling;
+          const activityHandle = bundle.app.openActivity!(
+            resolvedNodeId,
+            effectiveCanControlJobs,
+          );
           this.publishMeta({
             ...this.meta,
             activityBackendAvailable: true,
@@ -1721,12 +3811,20 @@ export class TroveWorkerRuntime {
           executor.attach(activityHandle, {
             onDeliveryError: (error) => {
               if (!this.isActivePump(actSessionPump)) return;
-              this.publishLocalOverlay("activity", { ...this.snapshots.activity, last_error: error });
+              this.publishLocalOverlay("activity", {
+                ...this.snapshots.activity,
+                last_error: error,
+              });
             },
             onAuthRevoked: (err) => {
               if (!this.isActivePump(actSessionPump)) return;
-              void bundle.app.setManagementAuthorization?.(false, false, null).catch(() => {});
-              this.scheduleRevocation("unauthorized", err);
+              void Promise.resolve()
+                .then(() => bundle.app.setManagementAuthorization?.(false, false, null))
+                .catch(() => {});
+              this.scheduleRevocation(
+                "unauthorized",
+                sanitizeManagementUiError(err.code, false),
+              );
             },
           });
 
@@ -1755,8 +3853,6 @@ export class TroveWorkerRuntime {
         }
       }
     } else {
-      // Never publish a misleading empty ready ActivitySnapshot when no activity
-      // backend is present — explicitly publish structured unavailability!
       let unavailableReason: string = WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE;
       let reasonCode: ActivityUnavailableReasonCode = "backend_unavailable";
       if (config.mode === "opfs_local") {
@@ -1782,7 +3878,90 @@ export class TroveWorkerRuntime {
       );
     }
 
-    return this.snapshots.connection;
+    if (this.closed || this.connectEpoch !== myConnectEpoch) return;
+
+    // Subscriptions & Routes sessions (`TroveUiSubscriptions`, `TroveUiRoutes`):
+    // Strictly fail-closed when OPFS-only / read-only / unauthenticated / missing separate mgmt token!
+    const canAttachMgmtOps =
+      config.mode === "https_remote" &&
+      remoteMgmtVerified &&
+      this.managementOpsExecutor !== null;
+    const canManageOps = canAttachMgmtOps && !readOnlyCeiling;
+
+    if (!canAttachMgmtOps && this.managementOpsExecutor) {
+      const unusedExec = this.managementOpsExecutor;
+      this.managementOpsExecutor = null;
+      await unusedExec.close().catch(() => {});
+    }
+
+    const mgmtUnavailableReason =
+      config.mode === "opfs_local"
+        ? WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT
+        : readOnlyCeiling
+          ? WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE
+          : WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_TOKEN_REQUIRED;
+
+    // P1-2: ONLY open live Rust `TroveUiSubscriptions` & `TroveUiRoutes` when backed by
+    // an authorized remote management executor! Unbacked modes (OPFS-only / unauthorized)
+    // stay on explicit fail-closed unavailable snapshots (`loading: false`) so read intents
+    // NEVER enter an eternal `loading: true` hang!
+    if (
+      canAttachMgmtOps &&
+      this.managementOpsExecutor &&
+      typeof bundle.app.openSubscriptions === "function"
+    ) {
+      const subHandle = bundle.app.openSubscriptions(resolvedNodeId, canManageOps);
+      const subPump = this.startSessionPump("subscriptions", "subscriptions", subHandle);
+      this.subscriptionsPump = subPump;
+      this.managementOpsExecutor.attachSubscriptions(subHandle, {
+        onSubscriptionsEnvelope: (env) => {
+          this.tryPublishRustEnvelope("subscriptions", env, subPump);
+        },
+        onAuthRevoked: (err) => {
+          void Promise.resolve()
+            .then(() => bundle.app.setManagementAuthorization?.(false, false, null))
+            .catch(() => {});
+          this.scheduleRevocation("unauthorized", sanitizeManagementUiError(err.code, false));
+        },
+      });
+      this.tryPublishRustEnvelope("subscriptions", subHandle.snapshot(), subPump);
+    } else {
+      this.publishSyntheticReset(
+        "subscriptions",
+        createUnavailableSubscriptionsSnapshot(
+          resolvedNodeId,
+          config.workspaceId,
+          mgmtUnavailableReason,
+        ),
+      );
+    }
+
+    if (
+      canAttachMgmtOps &&
+      this.managementOpsExecutor &&
+      typeof bundle.app.openRoutes === "function"
+    ) {
+      const routesHandle = bundle.app.openRoutes(resolvedNodeId, canManageOps);
+      const routesPump = this.startSessionPump("routes", "routes", routesHandle);
+      this.routesPump = routesPump;
+      this.managementOpsExecutor.attachRoutes(routesHandle, {
+        onRoutesEnvelope: (env) => {
+          this.tryPublishRustEnvelope("routes", env, routesPump);
+        },
+        onAuthRevoked: (err) => {
+          void Promise.resolve()
+            .then(() => bundle.app.setManagementAuthorization?.(false, false, null))
+            .catch(() => {});
+          this.scheduleRevocation("unauthorized", sanitizeManagementUiError(err.code, false));
+        },
+      });
+      this.tryPublishRustEnvelope("routes", routesHandle.snapshot(), routesPump);
+    } else {
+      this.publishSyntheticReset(
+        "routes",
+        createUnavailableRoutesSnapshot(resolvedNodeId, mgmtUnavailableReason),
+      );
+    }
   }
 
   private async disconnect(
@@ -1805,51 +3984,736 @@ export class TroveWorkerRuntime {
     return this.app;
   }
 
-  private async openView(viewId: string, spec: ViewSpec | null): Promise<ViewSessionSnapshot> {
+  // -------------------------------------------------------------------------
+  // Workspace Domain (`TroveUiWorkspace`)
+  // -------------------------------------------------------------------------
+
+  private async dispatchWorkspace(
+    intent: WorkspaceIntent,
+    receipt: DispatchReceipt,
+  ): Promise<WorkspaceSnapshot> {
+    const pump = this.workspacePump;
+    if (pump) {
+      const envelope = await pump.handle.dispatchJson(JSON.stringify(intent));
+      if (this.closed || !this.isActivePump(pump)) {
+        throw {
+          code: "cancelled",
+          message: "WorkspaceSession was replaced or closed during dispatch",
+        } satisfies UiError;
+      }
+      receipt.decisionJson = envelope.decisionJson ?? null;
+      this.tryPublishRustEnvelope("workspace", envelope, pump);
+      await this.reconcileWorkspaceChildSessions(this.snapshots.workspace);
+      return this.snapshots.workspace;
+    }
+
+    // Minimal fallback state transitions ONLY when a legacy mock backend omits `openWorkspace`.
+    const cur = this.snapshots.workspace;
+    let next: WorkspaceSnapshot = cur;
+    if (intent.kind === "select_fixed_bottom") {
+      next = { ...cur, active_fixed_entry: intent.entry };
+    } else if (intent.kind === "select_tab") {
+      const tab = cur.tabs[intent.tab_id];
+      if (tab) {
+        const firstPane = collectWorkspacePanes(tab.root)[0];
+        next = {
+          ...cur,
+          active_tab_id: intent.tab_id,
+          active_fixed_entry: null,
+          focused_pane_id: firstPane?.pane_id ?? cur.focused_pane_id,
+        };
+      }
+    } else if (intent.kind === "focus_pane") {
+      next = { ...cur, focused_pane_id: intent.pane_id };
+    } else if (intent.kind === "activate_audio_pane") {
+      next = { ...cur, active_audio_pane_id: intent.pane_id };
+    } else if (intent.kind === "add_view_tab") {
+      const sid = `vs-${++this.fallbackPaneSeq}`;
+      const pid = `pane-${this.fallbackPaneSeq}`;
+      const newTab: WorkspaceTab = {
+        tab_id: intent.tab_id,
+        title: intent.title,
+        pin_state: "unpinned",
+        kind: { kind: "independent", view_id: intent.view_id },
+        root: {
+          node: "leaf",
+          pane_id: pid,
+          kind: {
+            kind: "view",
+            session_id: sid,
+            context: { view_id: intent.view_id, layout: intent.layout ?? "list" },
+          },
+        },
+      };
+      next = {
+        ...cur,
+        tabs: { ...cur.tabs, [intent.tab_id]: newTab },
+        unpinned_tabs: cur.unpinned_tabs.includes(intent.tab_id)
+          ? cur.unpinned_tabs
+          : [...cur.unpinned_tabs, intent.tab_id],
+        ...(intent.select
+          ? { active_tab_id: intent.tab_id, active_fixed_entry: null, focused_pane_id: pid }
+          : {}),
+      };
+    } else if (intent.kind === "close_tab") {
+      const remainingTabs = { ...cur.tabs };
+      delete remainingTabs[intent.tab_id];
+      const remainingIds = Object.keys(remainingTabs);
+      const nextActive =
+        cur.active_tab_id === intent.tab_id ? (remainingIds[0] ?? cur.active_tab_id) : cur.active_tab_id;
+      next = {
+        ...cur,
+        tabs: remainingTabs,
+        icon_only_tabs: cur.icon_only_tabs.filter((id) => id !== intent.tab_id),
+        normal_tabs: cur.normal_tabs.filter((id) => id !== intent.tab_id),
+        unpinned_tabs: cur.unpinned_tabs.filter((id) => id !== intent.tab_id),
+        active_tab_id: nextActive,
+      };
+    } else if (intent.kind === "double_click_media") {
+      const tab = cur.tabs[intent.tab_id];
+      if (tab) {
+        const existingMedia = collectWorkspacePanes(tab.root).find(
+          (p) => p.kind.kind === "media" && !p.kind.player_pinned,
+        );
+        if (existingMedia && existingMedia.kind.kind === "media") {
+          next = {
+            ...cur,
+            focused_pane_id: existingMedia.pane_id,
+            active_audio_pane_id: existingMedia.pane_id,
+          };
+        } else {
+          const mediaPaneId = `media-pane-${++this.fallbackPaneSeq}`;
+          const splitId = `split-${this.fallbackPaneSeq}`;
+          const mediaLeaf: WorkspacePaneNode = {
+            node: "leaf",
+            pane_id: mediaPaneId,
+            kind: {
+              kind: "media",
+              binding: intent.media,
+              position_ms: 0,
+              is_playing: false,
+              was_playing_before_leave: false,
+              player_pinned: false,
+              volume: 1,
+              user_muted: false,
+            },
+          };
+          const updatedTab: WorkspaceTab = {
+            ...tab,
+            kind: { kind: "split", source_tab_id: tab.tab_id, source_view_id: tab.tab_id },
+            root: {
+              node: "split",
+              id: splitId,
+              axis: "horizontal",
+              ratio: 0.35,
+              first: tab.root,
+              second: mediaLeaf,
+            },
+          };
+          next = {
+            ...cur,
+            tabs: { ...cur.tabs, [tab.tab_id]: updatedTab },
+            focused_pane_id: mediaPaneId,
+            active_audio_pane_id: mediaPaneId,
+          };
+        }
+      }
+    }
+
+    if (next !== cur) {
+      this.publishLocalOverlay("workspace", next);
+      await this.reconcileWorkspaceChildSessions(next);
+    }
+    return this.snapshots.workspace;
+  }
+
+  /**
+   * Keep multi-pane `TroveUiView`, `TroveUiMediaStage`, and `TroveUiInspector`
+   * sessions synchronized with Rust `WorkspaceSnapshot` tab/pane lifecycles:
+   * - Lazily open active-tab View sessions (`vs-N`) that are not yet mounted;
+   * - Cleanly drain & release child handles whose panes were removed from ALL tabs.
+   */
+  private async reconcileWorkspaceChildSessions(ws: WorkspaceSnapshot): Promise<void> {
+    if (this.closed || !this.app) return;
+    const myConnectEpoch = this.connectEpoch;
+
+    const liveViewSessionIds = new Set<string>();
+    const liveMediaPaneIds = new Set<string>();
+    const liveViewPaneIds = new Set<string>();
+
+    for (const tab of Object.values(ws.tabs)) {
+      for (const pane of collectWorkspacePanes(tab.root)) {
+        if (pane.kind.kind === "view") {
+          liveViewSessionIds.add(pane.kind.session_id);
+          liveViewPaneIds.add(pane.pane_id);
+        } else if (pane.kind.kind === "media") {
+          liveMediaPaneIds.add(pane.pane_id);
+        }
+      }
+    }
+
+    // Drain orphaned MediaStage / View / Inspector sessions removed from all tabs.
+    for (const paneId of Array.from(this.mediaStagePumps.keys())) {
+      if (!liveMediaPaneIds.has(paneId)) {
+        await this.closeMediaStage(paneId).catch(() => {});
+      }
+    }
+    for (const sid of Array.from(this.viewPumps.keys())) {
+      if (!liveViewSessionIds.has(sid) && sid !== this.primaryViewSessionId) {
+        await this.closeViewSession(sid).catch(() => {});
+      }
+    }
+    for (const paneId of Array.from(this.inspectorPumps.keys())) {
+      if (!liveViewPaneIds.has(paneId) && paneId !== this.primaryInspectorPaneId) {
+        await this.closeInspectorPane(paneId).catch(() => {});
+      }
+    }
+
+    if (this.closed || this.connectEpoch !== myConnectEpoch || !this.app) return;
+
+    // Ensure every visible view pane in the active tab has an open `TroveUiView`
+    // (skip virtual `"subscriptions"` tab and `"batch:..."` tabs opened explicitly via `openBatchView`).
+    const activeTab = ws.tabs[ws.active_tab_id];
+    if (activeTab && !ws.active_fixed_entry) {
+      for (const pane of collectWorkspacePanes(activeTab.root)) {
+        if (this.closed || this.connectEpoch !== myConnectEpoch) return;
+        if (pane.kind.kind === "view") {
+          const sid = pane.kind.session_id;
+          const vid = pane.kind.context.view_id;
+          if (
+            !this.viewPumps.has(sid) &&
+            vid &&
+            vid !== "subscriptions" &&
+            !vid.startsWith("batch:")
+          ) {
+            const ctx = pane.kind.context;
+            await this.openView(sid, vid, null, {
+              ...(ctx.layout !== undefined ? { layout: ctx.layout } : {}),
+              ...(ctx.query_override_json !== undefined
+                ? { query_override_json: ctx.query_override_json }
+                : {}),
+              ...(ctx.column_path ? { column_path: ctx.column_path } : {}),
+              ...(ctx.selection !== undefined ? { selection: ctx.selection } : {}),
+              ...(ctx.anchor !== undefined ? { anchor: ctx.anchor } : {}),
+            }).catch(() => {});
+          }
+        } else if (
+          pane.kind.kind === "media" &&
+          pane.kind.binding != null &&
+          !this.mediaStagePumps.has(pane.pane_id) &&
+          typeof this.app?.openMediaStage === "function"
+        ) {
+          await this.openMediaStage(pane.pane_id, activeTab.tab_id).catch(() => {});
+        }
+      }
+    }
+  }
+
+  private computeWorkspaceLayout(
+    bounds: LayoutRect,
+    chrome?: Partial<LayoutChrome>,
+  ): ComputedLayout {
+    const mergedChrome: LayoutChrome = { ...DEFAULT_LAYOUT_CHROME, ...chrome };
+    if (this.workspacePump && typeof this.workspacePump.handle.computeLayoutJson === "function") {
+      const chromeJson = chrome ? JSON.stringify(mergedChrome) : null;
+      const raw = this.workspacePump.handle.computeLayoutJson(
+        bounds.width,
+        bounds.height,
+        chromeJson,
+      );
+      return JSON.parse(raw) as ComputedLayout;
+    }
+
+    const ws = this.snapshots.workspace;
+    const activeTab = ws.tabs[ws.active_tab_id] ?? Object.values(ws.tabs)[0];
+    if (!activeTab) {
+      return {
+        content_bounds: bounds,
+        panes: {},
+        dividers: [],
+        degradation: {
+          any_search_collapsed: false,
+          any_list_columns_collapsed: false,
+          any_ancestor_columns_collapsed: false,
+          stacked_subtrees: [],
+        },
+      };
+    }
+    return computeFallbackLayout(activeTab, bounds, mergedChrome);
+  }
+
+  // -------------------------------------------------------------------------
+  // Multi-Pane View Domain (`TroveUiView`)
+  // -------------------------------------------------------------------------
+
+  private async openView(
+    requestedSessionId: string | undefined,
+    viewId: string,
+    spec: ViewSpec | null,
+    context: ViewOpenContext | null,
+  ): Promise<ViewSessionSnapshot> {
     const app = this.requireApp();
     const myConnectEpoch = this.connectEpoch;
     const errors: string[] = [];
     const drained: string[] = [];
 
-    if (this.viewPump) {
-      const old = this.viewPump;
-      this.viewPump = null;
-      old.cancelling = true;
-      await this.stopSessionPump(old, errors, drained);
-    }
-    if (this.closed || this.connectEpoch !== myConnectEpoch || this.app !== app) {
-      throw { code: "cancelled", message: "Connection changed while opening view" } satisfies UiError;
+    const isLegacyReplace = requestedSessionId === undefined;
+    let sessionId: string;
+    if (isLegacyReplace) {
+      if (this.primaryViewSessionId) {
+        sessionId = this.primaryViewSessionId;
+      } else {
+        this.viewCounter += 1;
+        sessionId = `web-view-${this.viewCounter}`;
+        this.primaryViewSessionId = sessionId;
+      }
+    } else {
+      sessionId = requestedSessionId;
+      if (!this.primaryViewSessionId) {
+        this.primaryViewSessionId = sessionId;
+      }
     }
 
-    this.viewCounter += 1;
-    const sessionId = `web-view-${this.viewCounter}`;
+    // Per-slot monotonic token prevents same-connection concurrent open/replace/close races (P1-3).
+    const mySlotToken = ++this.nextSlotToken;
+    this.viewSlotTokens.set(sessionId, mySlotToken);
+
+    const existing = this.viewPumps.get(sessionId) ?? null;
+    if (existing) {
+      this.viewPumps.delete(sessionId);
+      existing.cancelling = true;
+      await this.stopSessionPump(existing, errors, drained);
+    }
+
+    if (
+      this.closed ||
+      this.connectEpoch !== myConnectEpoch ||
+      this.app !== app ||
+      this.viewSlotTokens.get(sessionId) !== mySlotToken
+    ) {
+      throw {
+        code: "cancelled",
+        message: "ViewSession open was superseded or closed before opening",
+      } satisfies UiError;
+    }
+
     const specJson = spec ? JSON.stringify(normalizeViewSpec(spec)) : null;
-    const handle = await app.openView(sessionId, viewId, specJson);
+    const handle =
+      context && typeof app.openViewWithContext === "function"
+        ? await app.openViewWithContext(sessionId, viewId, specJson, JSON.stringify(context))
+        : await app.openView(sessionId, viewId, specJson);
 
-    if (this.closed || this.connectEpoch !== myConnectEpoch || this.app !== app) {
+    if (
+      this.closed ||
+      this.connectEpoch !== myConnectEpoch ||
+      this.app !== app ||
+      this.viewSlotTokens.get(sessionId) !== mySlotToken
+    ) {
       await handle.close().catch(() => {});
       this.backend.releaseReference?.(handle);
-      throw { code: "closed", message: "Web Worker runtime closed or switched during open_view" } satisfies UiError;
+      throw {
+        code: "cancelled",
+        message: "ViewSession open was superseded or closed during open_view",
+      } satisfies UiError;
     }
 
-    const pump = this.startSessionPump("view", sessionId, handle);
-    this.viewPump = pump;
+    const displaced = this.viewPumps.get(sessionId) ?? null;
+    if (displaced) {
+      this.viewPumps.delete(sessionId);
+      displaced.cancelling = true;
+      this.trackTeardown(this.stopSessionPump(displaced, [], []));
+    }
+
+    const pump = this.startSessionPump("view", sessionId, handle, sessionId);
+    this.viewPumps.set(sessionId, pump);
     this.tryPublishRustEnvelope("view", handle.snapshot(), pump);
-    if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(pump)) {
-      return this.snapshots.view;
+    if (
+      this.closed ||
+      this.connectEpoch !== myConnectEpoch ||
+      this.viewSlotTokens.get(sessionId) !== mySlotToken ||
+      !this.isActivePump(pump)
+    ) {
+      return this.viewSnapshots.get(sessionId) ?? this.snapshots.view;
     }
 
-    // P1 #12: Immediately request the initial page on the newly subscribed ViewSession!
-    // Matches Rust `ViewIntent::RequestPage { direction: PageRequestDirection::Initial }`
-    // where `PageRequestDirection` uses `#[serde(tag = "direction", rename_all = "snake_case")]`.
-    const firstPageEnvelope = await handle.dispatchJson(
-      JSON.stringify({ kind: "request_page", direction: { direction: "initial" } }),
-    );
-    if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(pump)) {
-      return this.snapshots.view;
+    // Request initial page if not already restored via `openViewWithContext`.
+    if (!(context && typeof app.openViewWithContext === "function")) {
+      const firstPageEnvelope = await handle.dispatchJson(
+        JSON.stringify({ kind: "request_page", direction: { direction: "initial" } }),
+      );
+      if (
+        this.closed ||
+        this.connectEpoch !== myConnectEpoch ||
+        this.viewSlotTokens.get(sessionId) !== mySlotToken ||
+        !this.isActivePump(pump)
+      ) {
+        return this.viewSnapshots.get(sessionId) ?? this.snapshots.view;
+      }
+      await this.waitForRows(pump, firstPageEnvelope);
     }
-    await this.waitForRows(pump, firstPageEnvelope);
-    return this.snapshots.view;
+
+    return this.viewSnapshots.get(sessionId) ?? this.snapshots.view;
+  }
+
+  private async openBatchView(
+    sessionId: string,
+    batchContext: BatchViewOpenContext,
+  ): Promise<ViewSessionSnapshot> {
+    const app = this.requireApp();
+    const myConnectEpoch = this.connectEpoch;
+    const mySlotToken = ++this.nextSlotToken;
+    this.viewSlotTokens.set(sessionId, mySlotToken);
+
+    const existing = this.viewPumps.get(sessionId);
+    if (existing) {
+      this.viewPumps.delete(sessionId);
+      existing.cancelling = true;
+      await this.stopSessionPump(existing, [], []);
+    }
+    if (
+      this.closed ||
+      this.connectEpoch !== myConnectEpoch ||
+      this.app !== app ||
+      this.viewSlotTokens.get(sessionId) !== mySlotToken
+    ) {
+      throw {
+        code: "cancelled",
+        message: "Batch ViewSession open was superseded or closed",
+      } satisfies UiError;
+    }
+
+    let handle: WorkerViewSessionHandle;
+    if (typeof app.openBatchViewJson === "function") {
+      handle = await app.openBatchViewJson(sessionId, JSON.stringify(batchContext));
+    } else if (typeof app.openBatchViewWithContext === "function") {
+      handle = await app.openBatchViewWithContext(
+        sessionId,
+        batchContext.run_command_id,
+        [...batchContext.work_ids],
+        [...(batchContext.batch_member_ids ?? [])],
+        [...(batchContext.pending_sync_file_ids ?? [])],
+      );
+    } else if (typeof app.openBatchView === "function") {
+      handle = await app.openBatchView(
+        sessionId,
+        batchContext.run_command_id,
+        [...batchContext.work_ids],
+      );
+    } else {
+      throw new HostCapabilityError(
+        "unsupported",
+        "Generated WASM bindings do not export TroveUiApp.openBatchView",
+      );
+    }
+
+    if (
+      this.closed ||
+      this.connectEpoch !== myConnectEpoch ||
+      this.app !== app ||
+      this.viewSlotTokens.get(sessionId) !== mySlotToken
+    ) {
+      await handle.close().catch(() => {});
+      this.backend.releaseReference?.(handle);
+      throw {
+        code: "cancelled",
+        message: "Batch ViewSession was superseded or closed during open_batch_view",
+      } satisfies UiError;
+    }
+
+    const pump = this.startSessionPump("view", sessionId, handle, sessionId);
+    this.viewPumps.set(sessionId, pump);
+    this.tryPublishRustEnvelope("view", handle.snapshot(), pump);
+    return this.viewSnapshots.get(sessionId) ?? this.snapshots.view;
+  }
+
+  private async closeViewSession(sessionId: string): Promise<null> {
+    const myCloseToken = ++this.nextSlotToken;
+    this.viewSlotTokens.set(sessionId, myCloseToken);
+    const existing = this.viewPumps.get(sessionId) ?? null;
+    this.viewPumps.delete(sessionId);
+    this.viewSnapshots.delete(sessionId);
+    if (existing) {
+      await this.stopSessionPump(existing, [], []);
+    }
+    if (this.viewSlotTokens.get(sessionId) === myCloseToken) {
+      if (this.primaryViewSessionId === sessionId) {
+        this.primaryViewSessionId = this.viewPumps.keys().next().value ?? null;
+      }
+      if (existing) {
+        const cursor = this.getOrCreateCursor("view", sessionId);
+        const closedSnap: ViewSessionSnapshot = {
+          ...createInitialViewSnapshot(sessionId),
+          phase: { phase: "closed" },
+        };
+        cursor.rustRevision += 1n;
+        cursor.overlaySeq = 0;
+        this.enqueueSnapshotEmit({
+          type: "snapshot",
+          domain: "view",
+          sessionKey: sessionId,
+          handleId: existing.handleId,
+          sessionInstanceId: existing.handleId,
+          generation: toSafeWireNumber(cursor.rustGeneration),
+          revision: toSafeWireNumber(cursor.rustRevision),
+          rustGeneration: cursor.rustGeneration.toString(10),
+          rustRevision: cursor.rustRevision.toString(10),
+          overlaySeq: 0,
+          snapshot: closedSnap,
+        });
+      }
+    }
+    return null;
+  }
+
+  private resolveViewPump(sessionId?: string): ActiveSessionPump<WorkerViewSessionHandle> {
+    // P1-4: When an explicit `sessionId` is supplied, REQUIRE an exact match —
+    // NEVER fall back to an unrelated View pane!
+    if (sessionId !== undefined) {
+      const exact = this.viewPumps.get(sessionId);
+      if (exact) return exact;
+      throw new HostCapabilityError(
+        "not_found",
+        `ViewSession "${sessionId}" is not open`,
+      );
+    }
+    if (this.primaryViewSessionId) {
+      const primary = this.viewPumps.get(this.primaryViewSessionId);
+      if (primary) return primary;
+    }
+    const fallback = this.viewPumps.values().next().value;
+    if (fallback) return fallback;
+    throw {
+      code: "failed_precondition",
+      message: "No active ViewSession in Web Worker",
+    } satisfies UiError;
+  }
+
+  private async dispatchView(
+    sessionId: string | undefined,
+    intent: WebViewIntent,
+    receipt?: DispatchReceipt,
+  ): Promise<ViewSessionSnapshot> {
+    const rawKind = (intent as { readonly kind?: string }).kind;
+    if (rawKind === "set_read_only_ceiling" || rawKind === "set_write_authorization") {
+      throw new HostCapabilityError(
+        "permission_denied",
+        `Host-only permission intent "${rawKind}" cannot be dispatched from UI thread`,
+      );
+    }
+
+    const matrix = this.currentCapabilities();
+    if (
+      (intent.kind === "enter_search" ||
+        intent.kind === "submit_search" ||
+        intent.kind === "update_search_text") &&
+      !matrix.search.allowed
+    ) {
+      throw {
+        code: "failed_precondition",
+        message: matrix.search.reason ?? WEB_CAPABILITY_REASONS.OFFLINE_SEARCH,
+      } satisfies UiError;
+    }
+    if (intent.kind === "re_randomize_rule" && !matrix.editView.allowed) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        matrix.editView.reason ?? WEB_CAPABILITY_REASONS.OFFLINE_WRITE,
+      );
+    }
+
+    if (intent.kind === "set_available_width" && this.viewPumps.size === 0) {
+      return (sessionId ? this.viewSnapshots.get(sessionId) : undefined) ?? this.snapshots.view;
+    }
+
+    const pump = this.resolveViewPump(sessionId);
+    const wireIntent = normalizeViewIntentForWire(intent);
+    const envelope = await pump.handle.dispatchJson(JSON.stringify(wireIntent));
+    if (this.closed || !this.isActivePump(pump)) {
+      throw {
+        code: "cancelled",
+        message: "ViewSession was replaced or closed during dispatch",
+      } satisfies UiError;
+    }
+    await this.waitForRows(pump, envelope);
+    if (receipt) receipt.decisionJson = envelope.decisionJson ?? null;
+    return (
+      (pump.sessionKey ? this.viewSnapshots.get(pump.sessionKey) : undefined) ??
+      this.snapshots.view
+    );
+  }
+
+  private async setViewportAnchor(
+    sessionId: string | undefined,
+    anchor: ViewportAnchorState,
+  ): Promise<ViewSessionSnapshot> {
+    if (this.viewPumps.size === 0) {
+      return (sessionId ? this.viewSnapshots.get(sessionId) : undefined) ?? this.snapshots.view;
+    }
+    const pump = this.resolveViewPump(sessionId);
+    const visibleRowIds =
+      anchor.visible_row_ids && anchor.visible_row_ids.length > 0
+        ? [...anchor.visible_row_ids]
+        : [anchor.first_visible_row_id];
+
+    const envelope =
+      typeof pump.handle.setViewportAnchor === "function"
+        ? await pump.handle.setViewportAnchor(
+            anchor.first_visible_row_id,
+            visibleRowIds,
+            anchor.pixel_offset,
+          )
+        : await pump.handle.dispatchJson(
+            JSON.stringify({
+              kind: "set_viewport_anchor",
+              first_visible_row_id: anchor.first_visible_row_id,
+              visible_row_ids: visibleRowIds,
+              pixel_offset: anchor.pixel_offset,
+            }),
+          );
+    if (this.closed || !this.isActivePump(pump)) {
+      throw {
+        code: "cancelled",
+        message: "ViewSession was replaced or closed during set_viewport_anchor",
+      } satisfies UiError;
+    }
+    await this.waitForRows(pump, envelope);
+    return (
+      (pump.sessionKey ? this.viewSnapshots.get(pump.sessionKey) : undefined) ??
+      this.snapshots.view
+    );
+  }
+
+  private async reloadViewDefinition(
+    sessionId: string | undefined,
+    viewId: string,
+  ): Promise<ViewSessionSnapshot> {
+    const app = this.requireApp();
+    const pump = this.resolveViewPump(sessionId);
+    if (typeof app.resolveViewReferenceJson === "function") {
+      try {
+        const resolvedRaw = await app.resolveViewReferenceJson(viewId);
+        const resolved = JSON.parse(resolvedRaw) as {
+          readonly spec?: ViewSpec;
+          readonly definition_version?: ItemVersion | null;
+        };
+        if (resolved.spec) {
+          const envelope = await pump.handle.dispatchJson(
+            JSON.stringify({
+              kind: "change_query",
+              spec: normalizeViewSpec(resolved.spec),
+              query_override: null,
+            }),
+          );
+          if (!this.closed && this.isActivePump(pump)) {
+            await this.waitForRows(pump, envelope);
+          }
+          return (
+            (pump.sessionKey ? this.viewSnapshots.get(pump.sessionKey) : undefined) ??
+            this.snapshots.view
+          );
+        }
+      } catch {
+        // Fall back to `apply_refresh`
+      }
+    }
+    return this.dispatchView(sessionId, { kind: "apply_refresh" });
+  }
+
+  private async dispatchViewRowAction(
+    sessionId: string,
+    rowId: string,
+    actionKey: string,
+    commandId?: string,
+    payloadJson?: string | null,
+  ): Promise<ActionCenterSnapshot> {
+    const authoritativeCategory = AUTHORITATIVE_ACTION_CATEGORIES[actionKey];
+    if (!authoritativeCategory) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        `Row action "${actionKey}" is not allowed by the Web host action allowlist`,
+      );
+    }
+    const matrix = this.currentCapabilities();
+    if (authoritativeCategory === "work_write" && !matrix.canWrite) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        matrix.rateWork.reason ?? WEB_CAPABILITY_REASONS.OFFLINE_WRITE,
+      );
+    }
+    if (authoritativeCategory === "config_manage" && !matrix.remoteManagement.allowed) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        matrix.remoteManagement.reason ?? WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED,
+      );
+    }
+    if (authoritativeCategory === "task_control" && !matrix.jobControls.allowed) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        matrix.jobControls.reason ?? WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT,
+      );
+    }
+
+    const viewPump = this.resolveViewPump(sessionId);
+    const acPump = this.actionCenterPump;
+    if (!acPump) {
+      throw {
+        code: "failed_precondition",
+        message: "No active ActionCenter in Web Worker",
+      } satisfies UiError;
+    }
+
+    const viewSnap = this.viewSnapshots.get(sessionId) ?? this.snapshots.view;
+    const row = findRowInView(viewSnap, (r) => r.row_id === rowId);
+    const target: WorkerUiRowActionTarget = {
+      rowId,
+      itemId: row?.item_id ?? null,
+      workId: row?.work_id ?? null,
+      bindingJson: row?.binding ? JSON.stringify(row.binding) : null,
+    };
+
+    const cmdId = commandId && commandId.trim().length > 0 ? commandId : generateUuidV7();
+    let envelope: WorkerSnapshotEnvelope;
+    if (typeof acPump.handle.dispatchViewRowAction === "function") {
+      envelope = await acPump.handle.dispatchViewRowAction(
+        viewPump.handle,
+        target,
+        actionKey,
+        cmdId,
+        payloadJson ?? null,
+      );
+    } else if (this.app && typeof this.app.dispatchViewRowAction === "function") {
+      envelope = await this.app.dispatchViewRowAction(
+        viewPump.handle,
+        target,
+        actionKey,
+        cmdId,
+        payloadJson ?? null,
+      );
+    } else if (typeof viewPump.handle.runActionJson === "function") {
+      const viewEnv = await viewPump.handle.runActionJson(
+        actionKey,
+        rowId,
+        cmdId,
+        payloadJson ?? null,
+      );
+      if (!this.closed && this.isActivePump(viewPump)) {
+        await this.waitForRows(viewPump, viewEnv);
+      }
+      return this.snapshots.actions;
+    } else {
+      throw new HostCapabilityError(
+        "unsupported",
+        "Generated WASM bindings do not export dispatchViewRowAction",
+      );
+    }
+
+    if (this.closed || !this.isActivePump(acPump)) {
+      throw {
+        code: "cancelled",
+        message: "ActionCenter was replaced or closed during dispatch_view_row_action",
+      } satisfies UiError;
+    }
+    this.tryPublishRustEnvelope("actions", envelope, acPump);
+    return this.snapshots.actions;
   }
 
   private async listViews(): Promise<ListedViewsResult> {
@@ -1868,114 +4732,487 @@ export class TroveWorkerRuntime {
     };
   }
 
-  private reportLedgerFailure(): void {
-    this.emit({ type: "fact", domain: "editor", kind: "ledger_unavailable",
-      payload: { code: "unavailable", message: "Save-As ledger unavailable or invalid" } });
-  }
+  // -------------------------------------------------------------------------
+  // Multi-Pane MediaStage Domain (`TroveUiMediaStage`)
+  // -------------------------------------------------------------------------
 
-  private dispatchEditorWrite(pump: ActiveSessionPump, json: string, expectedCommand?: string) {
-    return pump.ledger!.dispatch(pump.handle as EditorHandle, json, () =>
-      !this.closed && this.isActivePump(pump) && this.currentCapabilities().editView.allowed &&
-        this.snapshots.editor?.permissions.can_write_views === true, expectedCommand);
-  }
-
-  private async openViewEditor(existingViewId: string | null): Promise<ViewEditorSnapshot> {
-    const app = this.requireApp();
-    const matrix = this.currentCapabilities();
-    if (!matrix.editView.allowed) {
-      throw new HostCapabilityError(
-        "permission_denied",
-        matrix.editView.reason ?? WEB_CAPABILITY_REASONS.OFFLINE_WRITE,
-      );
+  private findWorkspaceMediaPaneState(paneId: string): {
+    readonly tabId: string;
+    readonly pane: Extract<Pane["kind"], { kind: "media" }>;
+  } | null {
+    for (const tab of Object.values(this.snapshots.workspace.tabs)) {
+      for (const pane of collectWorkspacePanes(tab.root)) {
+        if (pane.pane_id === paneId && pane.kind.kind === "media") {
+          return { tabId: tab.tab_id, pane: pane.kind };
+        }
+      }
     }
-    const myConnectEpoch = this.connectEpoch;
-    const errors: string[] = [];
-    const drained: string[] = [];
-    if (this.viewEditorPump) {
-      const old = this.viewEditorPump;
-      this.viewEditorPump = null;
-      old.cancelling = true;
-      await this.stopSessionPump(old, errors, drained);
-    }
-    if (this.closed || this.connectEpoch !== myConnectEpoch || this.app !== app) {
-      throw { code: "cancelled", message: "Connection changed while opening view editor" } satisfies UiError;
-    }
-    // Web hosts NEVER hold local desktop daemon mount-publish authority.
-    const handle = await app.openViewEditor(existingViewId, matrix.publishMounts.allowed);
-    if (this.closed || this.connectEpoch !== myConnectEpoch || this.app !== app) {
-      await handle.close().catch(() => {});
-      this.backend.releaseReference?.(handle);
-      throw { code: "closed", message: "Web Worker runtime closed during open_view_editor" } satisfies UiError;
-    }
-    const pump = this.startSessionPump("editor", "view_editor", handle);
-    this.viewEditorPump = pump;
-    this.tryPublishRustEnvelope("editor", handle.snapshot(), pump);
-    const opened = this.snapshots.editor as (ViewEditorSnapshot & {
-      pending_save_as?: { command_id: string; awaiting_reconcile: boolean };
-    }) | null;
-    const pending = opened?.pending_save_as;
-    if (pending?.awaiting_reconcile && pending.command_id && opened?.permissions.can_write_views) {
-      const result = await this.dispatchEditorWrite(
-        pump, JSON.stringify({ kind: "reconcile_pending_save_as" }), pending.command_id,
-      );
-      if (!this.isActivePump(pump)) throw { code: "cancelled", message: "Editor replaced" };
-      this.tryPublishRustEnvelope("editor", result, pump);
-    }
-    const snapshot = this.snapshots.editor;
-    if (!snapshot) {
-      throw { code: "internal", message: "ViewEditor returned null snapshot" } satisfies UiError;
-    }
-    return snapshot;
-  }
-
-  private async closeViewEditor(): Promise<null> {
-    const errors: string[] = [];
-    const drained: string[] = [];
-    if (this.viewEditorPump) {
-      const old = this.viewEditorPump;
-      this.viewEditorPump = null;
-      old.cancelling = true;
-      await this.stopSessionPump(old, errors, drained);
-    }
-    this.publishSyntheticReset("editor", null);
     return null;
   }
 
-  private async dispatchView(intent: WebViewIntent, receipt: DispatchReceipt): Promise<ViewSessionSnapshot> {
-    const matrix = this.currentCapabilities();
-    if (
-      (intent.kind === "enter_search" ||
-        intent.kind === "submit_search" ||
-        intent.kind === "update_search_text") &&
-      !matrix.search.allowed
-    ) {
-      throw {
-        code: "failed_precondition",
-        message: matrix.search.reason ?? WEB_CAPABILITY_REASONS.OFFLINE_SEARCH,
-      } satisfies UiError;
+  private ensureMediaStagePump(
+    paneId: string,
+    tabId?: string | null,
+  ): { readonly pump: ActiveSessionPump<WorkerMediaStageSessionHandle>; readonly newlyOpened: boolean } {
+    const existing = this.mediaStagePumps.get(paneId);
+    if (existing) return { pump: existing, newlyOpened: false };
+
+    const app = this.requireApp();
+    if (typeof app.openMediaStage !== "function") {
+      throw new HostCapabilityError(
+        "unsupported",
+        "Generated WASM bindings do not export TroveUiApp.openMediaStage",
+      );
     }
-    const pump = this.viewPump;
-    if (!pump) {
-      throw { code: "failed_precondition", message: "No active ViewSession in Web Worker" } satisfies UiError;
+    const mySlotToken = ++this.nextSlotToken;
+    this.mediaStageSlotTokens.set(paneId, mySlotToken);
+    const handle = app.openMediaStage(paneId);
+    const wsMediaInfo = this.findWorkspaceMediaPaneState(paneId);
+    const effectiveTabId = tabId ?? wsMediaInfo?.tabId ?? this.snapshots.workspace.active_tab_id;
+    if (this.workspacePump && effectiveTabId && typeof handle.bindWorkspace === "function") {
+      try {
+        handle.bindWorkspace(this.workspacePump.handle, effectiveTabId, true);
+      } catch {
+        // Ignore bind error if tabId not yet in workspace
+      }
     }
-    const wireIntent = normalizeViewIntentForWire(intent);
-    const envelope = await pump.handle.dispatchJson(JSON.stringify(wireIntent));
-    if (this.closed || !this.isActivePump(pump)) {
-      throw { code: "cancelled", message: "ViewSession was replaced or closed during dispatch" } satisfies UiError;
-    }
-    await this.waitForRows(pump, envelope);
-    receipt.decisionJson = envelope.decisionJson ?? null;
-    return this.snapshots.view;
+    const pump = this.startSessionPump("mediaStage", `media_stage:${paneId}`, handle, paneId);
+    this.mediaStagePumps.set(paneId, pump);
+    this.tryPublishRustEnvelope("mediaStage", handle.snapshot(), pump);
+    return { pump, newlyOpened: true };
   }
 
-  private async dispatchInspector(intent: InspectorIntent, receipt: DispatchReceipt): Promise<InspectorSnapshot> {
-    const pump = this.inspectorPump;
-    if (!pump) {
+  /**
+   * P1-8: When opening an empty `TroveUiMediaStage` for a persisted workspace
+   * media pane that carries a saved `binding` + `position_ms`, dispatch Rust
+   * `MediaStageIntent::RestoreTarget` automatically so restored playback state
+   * arms `restore_pending_position_ms` cleanly!
+   */
+  private async restorePersistedMediaPaneIfEmpty(
+    paneId: string,
+    pump: ActiveSessionPump<WorkerMediaStageSessionHandle>,
+  ): Promise<void> {
+    const snap = this.mediaStageSnapshots.get(paneId);
+    if (snap?.current_target != null) return;
+    const wsMedia = this.findWorkspaceMediaPaneState(paneId);
+    if (!wsMedia?.pane.binding) return;
+    const b = wsMedia.pane.binding;
+    if (!b.file_id || !b.expected_hash) return;
+
+    const env = await pump.handle.dispatchJson(
+      JSON.stringify({
+        kind: "restore_target",
+        target: {
+          row_id: b.row_id ?? b.file_id,
+          work_id: b.work_id ?? null,
+          artifact_id: b.artifact_id ?? null,
+          binding_id: b.binding_id ?? null,
+          file_id: b.file_id,
+          expected_hash: b.expected_hash,
+          expected_size: b.expected_size,
+          alias_occurrence: b.alias_occurrence ?? null,
+          title: b.title,
+          media_kind: b.media_kind,
+        },
+        position_ms: Math.max(0, Math.round(wsMedia.pane.position_ms ?? 0)),
+      }),
+    );
+    if (!this.closed && this.isActivePump(pump)) {
+      this.tryPublishRustEnvelope("mediaStage", env, pump);
+      if (wsMedia.pane.user_muted) {
+        const muteEnv = await pump.handle.dispatchJson(
+          JSON.stringify({ kind: "set_user_muted", muted: true }),
+        );
+        if (!this.closed && this.isActivePump(pump)) {
+          this.tryPublishRustEnvelope("mediaStage", muteEnv, pump);
+        }
+      }
+      if (typeof wsMedia.pane.volume === "number" && wsMedia.pane.volume !== 1) {
+        const volEnv = await pump.handle.dispatchJson(
+          JSON.stringify({ kind: "set_volume", volume: wsMedia.pane.volume }),
+        );
+        if (!this.closed && this.isActivePump(pump)) {
+          this.tryPublishRustEnvelope("mediaStage", volEnv, pump);
+        }
+      }
+    }
+  }
+
+  private async openMediaStage(paneId: string, tabId: string | null): Promise<MediaStageSnapshot> {
+    const { pump, newlyOpened } = this.ensureMediaStagePump(paneId, tabId);
+    if (newlyOpened) {
+      await this.restorePersistedMediaPaneIfEmpty(paneId, pump).catch(() => {});
+    }
+    return (
+      this.mediaStageSnapshots.get(paneId) ??
+      createInitialMediaStageSnapshot(pump.sessionKey ?? paneId)
+    );
+  }
+
+  private async dispatchMediaStage(
+    paneId: string,
+    intent: MediaStageIntent,
+    receipt?: DispatchReceipt,
+  ): Promise<MediaStageSnapshot> {
+    if (intent.kind === "close") {
+      await this.closeMediaStage(paneId);
+      return createRevokedMediaStageSnapshot(paneId, null, true);
+    }
+    const { pump, newlyOpened } = this.ensureMediaStagePump(paneId);
+    if (newlyOpened && intent.kind !== "open_target" && intent.kind !== "restore_target") {
+      await this.restorePersistedMediaPaneIfEmpty(paneId, pump).catch(() => {});
+    }
+    const envelope = await pump.handle.dispatchJson(JSON.stringify(intent));
+    if (this.closed || !this.isActivePump(pump)) {
       throw {
-        code: "failed_precondition",
-        message: "No active InspectorSession in Web Worker",
+        code: "cancelled",
+        message: "MediaStageSession was replaced or closed during dispatch",
       } satisfies UiError;
     }
+    if (receipt) receipt.decisionJson = envelope.decisionJson ?? null;
+    this.tryPublishRustEnvelope("mediaStage", envelope, pump);
+    return this.mediaStageSnapshots.get(paneId) ?? createInitialMediaStageSnapshot(paneId);
+  }
+
+  private async openMediaSequenceFromView(
+    paneId: string,
+    sessionId: string,
+    rowId: string,
+    memberIndex: number | null,
+  ): Promise<MediaStageSnapshot> {
+    const app = this.requireApp();
+    const viewPump = this.resolveViewPump(sessionId);
+    const { pump: stagePump } = this.ensureMediaStagePump(paneId);
+
+    if (typeof app.openMediaSequenceFromView === "function") {
+      const envelope = await app.openMediaSequenceFromView(
+        stagePump.handle,
+        viewPump.handle,
+        rowId,
+        memberIndex,
+        null,
+        null,
+      );
+      if (this.closed || !this.isActivePump(stagePump)) {
+        throw {
+          code: "cancelled",
+          message: "MediaStageSession was replaced or closed during open_media_sequence_from_view",
+        } satisfies UiError;
+      }
+      this.tryPublishRustEnvelope("mediaStage", envelope, stagePump);
+      return this.mediaStageSnapshots.get(paneId) ?? createInitialMediaStageSnapshot(paneId);
+    }
+
+    // Fallback when mock backend omits `openMediaSequenceFromView`: use view's `resolved_media`.
+    const viewSnap = this.viewSnapshots.get(sessionId) ?? this.snapshots.view;
+    if (viewSnap.resolved_media && typeof viewSnap.resolved_media === "object") {
+      return this.dispatchMediaStage(paneId, {
+        kind: "open_target",
+        target: viewSnap.resolved_media as MediaStageIntent extends { kind: "open_target"; target: infer T } ? T : never,
+      });
+    }
+    return this.mediaStageSnapshots.get(paneId) ?? createInitialMediaStageSnapshot(paneId);
+  }
+
+  private async closeMediaStage(paneId: string): Promise<null> {
+    const myCloseToken = ++this.nextSlotToken;
+    this.mediaStageSlotTokens.set(paneId, myCloseToken);
+    const existing = this.mediaStagePumps.get(paneId) ?? null;
+    this.mediaStagePumps.delete(paneId);
+    this.mediaStageSnapshots.delete(paneId);
+    this.settledMediaTaskIds.delete(paneId);
+    if (existing) {
+      await this.stopMediaStagePump(existing, [], []);
+    }
+    // P1-3: Only emit synthetic closed snapshot if NO newer reopen superseded this slot!
+    if (this.mediaStageSlotTokens.get(paneId) === myCloseToken) {
+      if (existing) {
+        const cursor = this.getOrCreateCursor("mediaStage", paneId);
+        cursor.rustRevision += 1n;
+        cursor.overlaySeq = 0;
+        this.enqueueSnapshotEmit({
+          type: "snapshot",
+          domain: "mediaStage",
+          sessionKey: paneId,
+          handleId: existing.handleId,
+          sessionInstanceId: existing.handleId,
+          generation: toSafeWireNumber(cursor.rustGeneration),
+          revision: toSafeWireNumber(cursor.rustRevision),
+          rustGeneration: cursor.rustGeneration.toString(10),
+          rustRevision: cursor.rustRevision.toString(10),
+          overlaySeq: 0,
+          snapshot: createRevokedMediaStageSnapshot(paneId, null, true),
+        });
+      } else {
+        this.publishSyntheticReset(
+          "mediaStage",
+          createRevokedMediaStageSnapshot(paneId, null, true),
+          paneId,
+        );
+      }
+    }
+    return null;
+  }
+
+  private async settleMediaStageWork(
+    paneId: string,
+    taskId: string,
+    reply: Readonly<Record<string, unknown>>,
+  ): Promise<MediaStageSnapshot | null> {
+    // P1-6: If Worker is awaiting real main-thread settlement for `(paneId, taskId)`,
+    // resolve the waiter so `settleMediaStageDirectives` / `stopMediaStagePump` delivers
+    // the exact real reply to Rust `completeWorkJson` exactly once!
+    const ackKey = `${paneId}:${taskId}`;
+    const waiter = this.pendingMediaHostAcks.get(ackKey);
+    if (waiter) {
+      this.pendingMediaHostAcks.delete(ackKey);
+      clearTimeout(waiter.timer);
+      waiter.resolve(reply);
+      return this.mediaStageSnapshots.get(paneId) ?? null;
+    }
+
+    const pump = this.mediaStagePumps.get(paneId);
+    if (!pump || typeof pump.handle.completeWorkJson !== "function") return null;
+    let settled = this.settledMediaTaskIds.get(paneId);
+    if (!settled) {
+      settled = new Set<string>();
+      this.settledMediaTaskIds.set(paneId, settled);
+    }
+    settled.add(taskId);
+    let matchedDirective: {
+      readonly session_id?: string;
+      readonly generation?: number | string | bigint;
+      readonly task_id: number | string;
+    } = { task_id: taskId };
+    if (typeof pump.handle.pendingWorkJson === "function") {
+      try {
+        const pending = JSON.parse(pump.handle.pendingWorkJson()) as MediaStagePendingWorkDirective[];
+        const found = Array.isArray(pending)
+          ? pending.find((d) => String(d.task_id) === taskId)
+          : undefined;
+        if (found) matchedDirective = found;
+      } catch {
+        // Fall back to bare task_id
+      }
+    }
+    const env = await settleHostWorkDirective(
+      pump.handle,
+      matchedDirective,
+      JSON.stringify(reply),
+    );
+    if (env && !this.closed && this.isActivePump(pump)) {
+      this.tryPublishRustEnvelope("mediaStage", env, pump);
+    }
+    return this.mediaStageSnapshots.get(paneId) ?? null;
+  }
+
+  /**
+   * P1-7: Read one bounded byte chunk directly from Rust `TroveUiMediaStage.activeMedia()`
+   * honoring `TroveMediaSession.reserveResource("Compressed")` & `readAt(...)`.
+   */
+  private async readMediaStageChunk(
+    paneId: string,
+    mediaGeneration: number,
+    offset: number,
+    length: number,
+  ): Promise<MediaStageChunkResult> {
+    const pump = this.mediaStagePumps.get(paneId);
+    const snap = this.mediaStageSnapshots.get(paneId);
+    if (!pump || !snap || !snap.current_target) {
+      throw new HostCapabilityError("not_found", `MediaStage "${paneId}" has no active media`);
+    }
+    if (snap.media_generation !== mediaGeneration) {
+      throw new HostCapabilityError("cancelled", "MediaStage target generation changed");
+    }
+    const activeMedia = pump.handle.activeMedia?.() ?? null;
+    if (!activeMedia || typeof activeMedia.media !== "function") {
+      throw new HostCapabilityError(
+        "unavailable",
+        "Active Rust media session is not ready for byte reads",
+      );
+    }
+    const info = activeMedia.info?.();
+    const mimeType =
+      info?.mediaType ??
+      (snap.current_target.media_kind === "video"
+        ? "video/mp4"
+        : snap.current_target.media_kind === "audio"
+          ? "audio/mpeg"
+          : "image/png");
+    const totalBytes = Number(info?.size ?? snap.current_target.expected_size ?? 0);
+    const clampedLen = Math.max(0, Math.min(256 * 1024, Math.min(length, totalBytes - offset)));
+    if (clampedLen <= 0) {
+      return {
+        bytes: new Uint8Array(0),
+        offset,
+        totalBytes,
+        eof: true,
+        mimeType,
+        mediaGeneration,
+      };
+    }
+
+    const session = activeMedia.media();
+    const sessionSnap = session.snapshot();
+    const liveGen =
+      typeof sessionSnap.generation === "bigint"
+        ? sessionSnap.generation
+        : BigInt(sessionSnap.generation);
+    let lease: WorkerMediaLeaseHandle | null = null;
+    let task: WorkerMediaReadTaskHandle | null = null;
+    let buffer: WorkerMediaBufferHandle | null = null;
+    try {
+      if (typeof session.reserveResource === "function") {
+        lease = session.reserveResource(liveGen, "Compressed", BigInt(clampedLen), "Visible");
+      }
+      task = session.readAt(liveGen, BigInt(offset), clampedLen, "Visible");
+      buffer = await task.wait();
+      const actualLen = buffer.length();
+      const bytes = new Uint8Array(actualLen);
+      if (actualLen > 0) {
+        buffer.copyInto(bytes);
+      }
+      return {
+        bytes,
+        offset,
+        totalBytes,
+        eof: offset + actualLen >= totalBytes || actualLen < clampedLen,
+        mimeType,
+        mediaGeneration,
+      };
+    } finally {
+      if (buffer) this.backend.releaseReference?.(buffer);
+      if (task) this.backend.releaseReference?.(task);
+      if (lease) {
+        try {
+          lease.finish();
+        } catch {
+          // Ignore lease finish failure
+        }
+        this.backend.releaseReference?.(lease);
+      }
+    }
+  }
+
+  /**
+   * P1-7: Load bounded playable bytes directly from Rust `TroveUiMediaStage.activeMedia()`
+   * so `<WorkspaceShell />` media panes render real images, audio, and video without placeholders.
+   */
+  private async loadMediaStageAsset(
+    paneId: string,
+    mediaGeneration: number,
+    maxBytes = 64 * 1024 * 1024,
+  ): Promise<MediaStageAssetResult> {
+    const pump = this.mediaStagePumps.get(paneId);
+    const snap = this.mediaStageSnapshots.get(paneId);
+    if (!pump || !snap || !snap.current_target) {
+      throw new HostCapabilityError("not_found", `MediaStage "${paneId}" has no active media`);
+    }
+    if (snap.media_generation !== mediaGeneration) {
+      throw new HostCapabilityError("cancelled", "MediaStage target generation changed");
+    }
+
+    let activeMedia = pump.handle.activeMedia?.() ?? null;
+    let openedTempMedia: WorkerLibraryMediaHandle | null = null;
+    try {
+      if (!activeMedia && this.app && typeof this.app.openMediaTarget === "function") {
+        const target = snap.current_target;
+        openedTempMedia = (await this.app.openMediaTarget({
+          itemId: target.file_id,
+          entryId: target.binding_id ?? target.row_id,
+          displayName: target.title,
+          expectedHash: target.expected_hash,
+          expectedSize: BigInt(Math.max(0, target.expected_size)),
+          mediaType:
+            target.media_kind === "video"
+              ? "video/mp4"
+              : target.media_kind === "audio"
+                ? "audio/mpeg"
+                : "image/png",
+        })) as WorkerLibraryMediaHandle;
+        activeMedia = openedTempMedia;
+      }
+
+      if (!activeMedia || typeof activeMedia.media !== "function") {
+        throw new HostCapabilityError(
+          "unavailable",
+          "Active Rust media session is unavailable for playback",
+        );
+      }
+      const info = activeMedia.info?.();
+      const mimeType =
+        info?.mediaType ??
+        (snap.current_target.media_kind === "video"
+          ? "video/mp4"
+          : snap.current_target.media_kind === "audio"
+            ? "audio/mpeg"
+            : "image/png");
+      const targetSize = Number(info?.size ?? snap.current_target.expected_size ?? 0);
+      if (targetSize > maxBytes) {
+        throw new HostCapabilityError(
+          "invalid_argument",
+          `Media size (${targetSize} bytes) exceeds bounded Worker asset load ceiling (${maxBytes} bytes)`,
+        );
+      }
+
+      const session = activeMedia.media();
+      const bytes = await this.readBoundedMediaSessionBytes(session, targetSize, "Visible");
+      if (
+        this.closed ||
+        !this.isActivePump(pump) ||
+        this.mediaStageSnapshots.get(paneId)?.media_generation !== mediaGeneration
+      ) {
+        throw new HostCapabilityError("cancelled", "MediaStage target changed during asset read");
+      }
+
+      return {
+        bytes,
+        totalBytes: bytes.byteLength,
+        mimeType,
+        fileId: snap.current_target.file_id,
+        mediaGeneration,
+      };
+    } finally {
+      if (openedTempMedia) {
+        try {
+          openedTempMedia.beginClose?.();
+        } catch {
+          // Ignore beginClose error
+        }
+        await openedTempMedia.close?.().catch(() => {});
+        this.backend.releaseReference?.(openedTempMedia);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pane-Local Inspector Domain (`TroveUiInspector`)
+  // -------------------------------------------------------------------------
+
+  private ensureInspectorPump(paneId?: string): ActiveSessionPump {
+    const targetPaneId = paneId ?? this.primaryInspectorPaneId;
+    const existing = this.inspectorPumps.get(targetPaneId);
+    if (existing) return existing;
+
+    const app = this.requireApp();
+    const handle = app.openInspector();
+    const pump = this.startSessionPump(
+      "inspector",
+      `inspector:${targetPaneId}`,
+      handle,
+      targetPaneId,
+    );
+    this.inspectorPumps.set(targetPaneId, pump);
+    this.tryPublishRustEnvelope("inspector", handle.snapshot(), pump);
+    return pump;
+  }
+
+  private async dispatchInspector(
+    paneId: string | undefined,
+    intent: InspectorIntent,
+    receipt: DispatchReceipt,
+  ): Promise<InspectorSnapshot> {
+    const pump = this.ensureInspectorPump(paneId);
     const envelope = await pump.handle.dispatchJson(
       JSON.stringify(normalizeInspectorIntentForWire(intent)),
     );
@@ -1987,10 +5224,76 @@ export class TroveWorkerRuntime {
     }
     receipt.decisionJson = envelope.decisionJson ?? null;
     this.tryPublishRustEnvelope("inspector", envelope, pump);
-    return this.snapshots.inspector;
+    return (
+      (pump.sessionKey ? this.inspectorSnapshots.get(pump.sessionKey) : undefined) ??
+      this.snapshots.inspector
+    );
+  }
+
+  private async closeInspectorPane(paneId: string): Promise<null> {
+    const existing = this.inspectorPumps.get(paneId) ?? null;
+    this.inspectorPumps.delete(paneId);
+    this.inspectorSnapshots.delete(paneId);
+    if (existing) {
+      await this.stopSessionPump(existing, [], []);
+    }
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // ActionCenter & Authoritative WorkRatingContext Resolution
+  // -------------------------------------------------------------------------
+
+  private resolveWorkRatingContext(workId: string): WorkRatingContext | null {
+    // 1. Hydrated pane-local InspectorSnapshots
+    for (const insp of this.inspectorSnapshots.values()) {
+      if (insp.phase.phase !== "ready" || !insp.detail) continue;
+      const disambig = insp.detail.disambiguation;
+      const resolvedWorkId =
+        insp.resolved_work_id ??
+        (disambig.kind === "single_work"
+          ? disambig.work_id
+          : disambig.kind === "ambiguous_multi_work"
+            ? (disambig.chosen_work_id ?? null)
+            : null);
+      if (resolvedWorkId === workId && hasNonEmptyVersion(insp.detail.expected_version)) {
+        return {
+          work_id: workId,
+          expected_version: normalizeItemVersion(insp.detail.expected_version),
+          previous_rating100: insp.detail.rating100 ?? null,
+          binding_id: insp.resolved_binding_id ?? insp.target?.binding_id ?? null,
+        };
+      }
+    }
+
+    // 2. Hydrated ViewSessionSnapshots across open view panes
+    for (const viewSnap of this.viewSnapshots.values()) {
+      const row = findRowInView(
+        viewSnap,
+        (r) => r.work_id === workId && hasNonEmptyVersion(r.work_version),
+      );
+      if (row && hasNonEmptyVersion(row.work_version)) {
+        return {
+          work_id: workId,
+          expected_version: normalizeItemVersion(row.work_version),
+          previous_rating100: row.current_rating100 ?? null,
+          binding_id: row.binding?.binding_id ?? null,
+        };
+      }
+    }
+
+    // Strictly NEVER fabricate `expected_version: null`!
+    return null;
   }
 
   private validateActionIntentGate(intent: ActionIntent): void {
+    if (intent.kind === "set_read_only_ceiling") {
+      throw new HostCapabilityError(
+        "permission_denied",
+        "Host-only intent `set_read_only_ceiling` cannot be dispatched from UI thread",
+      );
+    }
+
     const matrix = this.currentCapabilities();
 
     if (intent.kind === "rate_work" || intent.kind === "dispatch_undo") {
@@ -2004,7 +5307,6 @@ export class TroveWorkerRuntime {
     }
 
     if (intent.kind === "dispatch") {
-      // P1 #14: Derive category EXCLUSIVELY from authoritative allowlist by action_key!
       const authoritativeCategory = AUTHORITATIVE_ACTION_CATEGORIES[intent.action_key];
       if (!authoritativeCategory) {
         throw new HostCapabilityError(
@@ -2013,9 +5315,6 @@ export class TroveWorkerRuntime {
         );
       }
 
-      // Check capability gate using the AUTHORITATIVE category FIRST so write
-      // actions disguised as read_nav on read-only connections are rejected
-      // with the exact read-only write denial!
       if (authoritativeCategory === "work_write" && !matrix.canWrite) {
         throw new HostCapabilityError(
           "permission_denied",
@@ -2038,7 +5337,8 @@ export class TroveWorkerRuntime {
         if (intent.action_key === "remote.manage" && !matrix.remoteManagement.allowed) {
           throw new HostCapabilityError(
             "permission_denied",
-            matrix.remoteManagement.reason ?? WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED,
+            matrix.remoteManagement.reason ??
+              WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED,
           );
         }
       }
@@ -2049,7 +5349,6 @@ export class TroveWorkerRuntime {
         );
       }
 
-      // Reject ANY caller-supplied category mismatch even on writable connections!
       if (intent.category !== authoritativeCategory) {
         throw new HostCapabilityError(
           "invalid_argument",
@@ -2076,26 +5375,46 @@ export class TroveWorkerRuntime {
     }
   }
 
-  private async settleAdmission(entry: PersistedCommandEntry, envelope: WorkerSnapshotEnvelope, replay = false): Promise<void> {
+  private async settleAdmission(
+    entry: PersistedCommandEntry,
+    envelope: WorkerSnapshotEnvelope,
+    replay = false,
+  ): Promise<void> {
     if (!envelope.decisionJson) return;
     const decision = JSON.parse(envelope.decisionJson) as {
       admission: string;
-      facts: { kind: string; existing_command_id?: string; command_id?: string;
-        target_entity_id?: string; action_key?: string }[];
+      facts: {
+        kind: string;
+        existing_command_id?: string;
+        command_id?: string;
+        target_entity_id?: string;
+        action_key?: string;
+      }[];
     };
     // A replay refused by the engine says nothing about the original attempt.
-    const rejected = (!replay && ["busy", "stale", "invalid_reply", "time_went_back", "unknown_task"].includes(decision.admission))
-      || decision.facts.some(fact =>
-        (fact.kind === "command_rejected" && fact.command_id === entry.command_id) ||
-        (fact.kind === "duplicate_deduplicated" && fact.existing_command_id &&
-          fact.existing_command_id !== entry.command_id && fact.target_entity_id === entry.target_entity_id &&
-          fact.action_key === entry.action_key));
+    const rejected =
+      (!replay &&
+        ["busy", "stale", "invalid_reply", "time_went_back", "unknown_task"].includes(
+          decision.admission,
+        )) ||
+      decision.facts.some(
+        (fact) =>
+          (fact.kind === "command_rejected" && fact.command_id === entry.command_id) ||
+          (fact.kind === "duplicate_deduplicated" &&
+            fact.existing_command_id &&
+            fact.existing_command_id !== entry.command_id &&
+            fact.target_entity_id === entry.target_entity_id &&
+            fact.action_key === entry.action_key),
+      );
     if (!rejected) return;
     this.restoredUnresolved.delete(entry.command_id);
     await this.commandJournal.removeCommands(entry.workspace_id, [entry.command_id]);
   }
 
-  private async dispatchAction(intent: ActionIntent, receipt: DispatchReceipt): Promise<ActionCenterSnapshot> {
+  private async dispatchAction(
+    intent: ActionIntent,
+    receipt: DispatchReceipt,
+  ): Promise<ActionCenterSnapshot> {
     this.validateActionIntentGate(intent);
 
     const pump = this.actionCenterPump;
@@ -2126,9 +5445,7 @@ export class TroveWorkerRuntime {
         : null;
 
     if (journalEntry) {
-      // P1 #15: Enforce entity reconciliation barrier BEFORE allowing subsequent writes!
       this.assertEntityReconcileBarrier(journalEntry.target_entity_id, journalEntry.command_id);
-      // Persist BEFORE calling backend so crash/disconnect preserves original command_id.
       await this.commandJournal.recordPending(journalEntry);
       if (this.closed || !this.isActivePump(pump)) {
         throw {
@@ -2166,7 +5483,214 @@ export class TroveWorkerRuntime {
     return this.snapshots.actions;
   }
 
-  private async dispatchEditor(intent: ViewEditorIntent, receipt: DispatchReceipt): Promise<ViewEditorSnapshot | null> {
+  // -------------------------------------------------------------------------
+  // ViewEditor & Opaque PendingSaveAsLedger (`TroveUiViewEditor`)
+  // -------------------------------------------------------------------------
+
+  private reportLedgerFailure(): void {
+    this.emit({
+      type: "fact",
+      domain: "editor",
+      kind: "ledger_unavailable",
+      payload: { code: "unavailable", message: "Save-As ledger unavailable or invalid" },
+    });
+  }
+
+  private dispatchEditorWrite(
+    pump: ActiveSessionPump<WorkerViewEditorSessionHandle>,
+    json: string,
+    expectedCommand?: string,
+  ): Promise<WorkerSnapshotEnvelope> {
+    return pump.ledger!.dispatch(
+      pump.handle as EditorHandle,
+      json,
+      () =>
+        !this.closed &&
+        this.isActivePump(pump) &&
+        this.currentCapabilities().editView.allowed &&
+        this.snapshots.editor?.permissions.can_write_views === true,
+      expectedCommand,
+    );
+  }
+
+  private assertSaveAsLedgerHealthy(): void {
+    if (this.saveAsLedgerRestoreFailed) {
+      throw new HostCapabilityError(
+        "failed_precondition",
+        this.saveAsLedgerRestoreError ??
+          "PendingSaveAsLedger restore failed; view editor writes are blocked to prevent data loss",
+      );
+    }
+  }
+
+  private async openViewEditor(existingViewId: string | null): Promise<ViewEditorSnapshot> {
+    const app = this.requireApp();
+    this.assertSaveAsLedgerHealthy();
+    const matrix = this.currentCapabilities();
+    if (!matrix.editView.allowed) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        matrix.editView.reason ?? WEB_CAPABILITY_REASONS.OFFLINE_WRITE,
+      );
+    }
+    const myConnectEpoch = this.connectEpoch;
+    const mySlotToken = ++this.nextSlotToken;
+    this.editorSlotToken = mySlotToken;
+    const errors: string[] = [];
+    const drained: string[] = [];
+    if (this.viewEditorPump) {
+      const old = this.viewEditorPump;
+      this.viewEditorPump = null;
+      old.cancelling = true;
+      await this.stopSessionPump(old, errors, drained);
+    }
+    if (
+      this.closed ||
+      this.connectEpoch !== myConnectEpoch ||
+      this.app !== app ||
+      this.editorSlotToken !== mySlotToken
+    ) {
+      throw {
+        code: "cancelled",
+        message: "ViewEditor open was superseded or closed before opening",
+      } satisfies UiError;
+    }
+    // Web hosts NEVER hold local desktop daemon mount-publish authority.
+    const handle = await app.openViewEditor(existingViewId, matrix.publishMounts.allowed);
+    if (
+      this.closed ||
+      this.connectEpoch !== myConnectEpoch ||
+      this.app !== app ||
+      this.editorSlotToken !== mySlotToken
+    ) {
+      await handle.close().catch(() => {});
+      this.backend.releaseReference?.(handle);
+      throw {
+        code: "cancelled",
+        message: "ViewEditor open was superseded or closed during open_view_editor",
+      } satisfies UiError;
+    }
+    const pump = this.startSessionPump("editor", "view_editor", handle);
+    this.viewEditorPump = pump;
+    this.tryPublishRustEnvelope("editor", handle.snapshot(), pump);
+    const opened = this.snapshots.editor as
+      | (ViewEditorSnapshot & {
+          pending_save_as?: { command_id: string; awaiting_reconcile: boolean };
+        })
+      | null;
+    const pending = opened?.pending_save_as;
+    if (
+      pump.ledger &&
+      typeof pump.handle.saveAsCheckpoint === "function" &&
+      pending?.awaiting_reconcile &&
+      pending.command_id &&
+      opened?.permissions.can_write_views
+    ) {
+      const result = await this.dispatchEditorWrite(
+        pump,
+        JSON.stringify({ kind: "reconcile_pending_save_as" }),
+        pending.command_id,
+      );
+      if (!this.isActivePump(pump)) throw { code: "cancelled", message: "Editor replaced" };
+      this.tryPublishRustEnvelope("editor", result, pump);
+    }
+    const snapshot = this.snapshots.editor;
+    if (!snapshot) {
+      throw { code: "internal", message: "ViewEditor returned null snapshot" } satisfies UiError;
+    }
+    return snapshot;
+  }
+
+  private async reconcilePendingSaveAs(): Promise<ViewEditorSnapshot | null> {
+    this.assertSaveAsLedgerHealthy();
+    const matrix = this.currentCapabilities();
+    if (!matrix.editView.allowed) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        matrix.editView.reason ?? WEB_CAPABILITY_REASONS.OFFLINE_WRITE,
+      );
+    }
+    let pump = this.viewEditorPump;
+    if (!pump) {
+      await this.openViewEditor(null);
+      pump = this.viewEditorPump;
+    }
+    if (!pump) return null;
+
+    const useCheckpoint =
+      pump.ledger !== null && typeof pump.handle.saveAsCheckpoint === "function";
+    const envelope = useCheckpoint
+      ? await this.dispatchEditorWrite(
+          pump,
+          JSON.stringify({ kind: "reconcile_pending_save_as" }),
+        )
+      : typeof pump.handle.reconcilePendingSaveAs === "function"
+        ? await pump.handle.reconcilePendingSaveAs()
+        : await pump.handle.dispatchJson(JSON.stringify({ kind: "reconcile_pending_save_as" }));
+    if (this.closed || !this.isActivePump(pump)) {
+      throw {
+        code: "cancelled",
+        message: "ViewEditorSession was replaced or closed during reconcile_pending_save_as",
+      } satisfies UiError;
+    }
+    this.tryPublishRustEnvelope("editor", envelope, pump);
+    if (!useCheckpoint) {
+      await this.persistOpaqueSaveAsLedger(true);
+    }
+    return this.snapshots.editor;
+  }
+
+  private async closeViewEditor(): Promise<null> {
+    const myCloseToken = ++this.nextSlotToken;
+    this.editorSlotToken = myCloseToken;
+    const errors: string[] = [];
+    const drained: string[] = [];
+    const old = this.viewEditorPump;
+    if (old) {
+      this.viewEditorPump = null;
+      old.cancelling = true;
+      await this.stopSessionPump(old, errors, drained);
+    }
+    if (!old?.ledger) {
+      await this.persistOpaqueSaveAsLedger(false);
+    }
+    // P1-3: Only emit synthetic `editor: null` if NO newer `openViewEditor` superseded this close!
+    if (this.editorSlotToken === myCloseToken) {
+      if (old) {
+        const cursor = this.getOrCreateCursor("editor");
+        cursor.rustRevision += 1n;
+        cursor.overlaySeq = 0;
+        this.snapshots = { ...this.snapshots, editor: null };
+        this.enqueueSnapshotEmit({
+          type: "snapshot",
+          domain: "editor",
+          handleId: old.handleId,
+          sessionInstanceId: old.handleId,
+          generation: toSafeWireNumber(cursor.rustGeneration),
+          revision: toSafeWireNumber(cursor.rustRevision),
+          rustGeneration: cursor.rustGeneration.toString(10),
+          rustRevision: cursor.rustRevision.toString(10),
+          overlaySeq: 0,
+          snapshot: null,
+        });
+      } else {
+        this.publishSyntheticReset("editor", null);
+      }
+    }
+    return null;
+  }
+
+  private async dispatchEditor(
+    intent: ViewEditorIntent,
+    receipt: DispatchReceipt,
+  ): Promise<ViewEditorSnapshot | null> {
+    if (intent.kind === "set_permissions" || intent.kind === "set_read_only_ceiling") {
+      throw new HostCapabilityError(
+        "permission_denied",
+        `Host-only permission intent "${intent.kind}" cannot be dispatched from UI thread`,
+      );
+    }
+
     const matrix = this.currentCapabilities();
     if (intent.kind === "set_mount" && intent.mount?.publish && !matrix.publishMounts.allowed) {
       throw new HostCapabilityError(
@@ -2174,14 +5698,20 @@ export class TroveWorkerRuntime {
         matrix.publishMounts.reason ?? WEB_CAPABILITY_REASONS.OPFS_MOUNT_PUBLISH,
       );
     }
-    if (isWriteEditorIntent(intent) && !matrix.editView.allowed) {
-      throw new HostCapabilityError(
-        "permission_denied",
-        matrix.editView.reason ?? WEB_CAPABILITY_REASONS.OFFLINE_WRITE,
-      );
+    if (isWriteEditorIntent(intent)) {
+      this.assertSaveAsLedgerHealthy();
+      if (!matrix.editView.allowed) {
+        throw new HostCapabilityError(
+          "permission_denied",
+          matrix.editView.reason ?? WEB_CAPABILITY_REASONS.OFFLINE_WRITE,
+        );
+      }
     }
     if (intent.kind === "cancel") {
       return this.closeViewEditor();
+    }
+    if (intent.kind === "reconcile_pending_save_as") {
+      return this.reconcilePendingSaveAs();
     }
     const pump = this.viewEditorPump;
     if (!pump) {
@@ -2190,10 +5720,14 @@ export class TroveWorkerRuntime {
         message: "No active ViewEditorSession in Web Worker",
       } satisfies UiError;
     }
-    const json = JSON.stringify(normalizeEditorIntentForWire(intent));
-    const envelope = isWriteEditorIntent(intent)
-      ? await this.dispatchEditorWrite(pump, json)
-      : await pump.handle.dispatchJson(json);
+    const wireJson = JSON.stringify(normalizeEditorIntentForWire(intent));
+    const useCheckpoint =
+      pump.ledger !== null &&
+      typeof pump.handle.saveAsCheckpoint === "function" &&
+      isWriteEditorIntent(intent);
+    const envelope = useCheckpoint
+      ? await this.dispatchEditorWrite(pump, wireJson)
+      : await pump.handle.dispatchJson(wireJson);
     if (this.closed || !this.isActivePump(pump)) {
       throw {
         code: "cancelled",
@@ -2202,10 +5736,27 @@ export class TroveWorkerRuntime {
     }
     receipt.decisionJson = envelope.decisionJson ?? null;
     this.tryPublishRustEnvelope("editor", envelope, pump);
+    if (!useCheckpoint && (intent.kind === "save_as" || intent.kind === "save")) {
+      await this.persistOpaqueSaveAsLedger(true);
+    }
     return this.snapshots.editor;
   }
 
-  private async dispatchActivity(intent: ActivityIntent, receipt: DispatchReceipt): Promise<ActivitySnapshot> {
+  // -------------------------------------------------------------------------
+  // Management Domains (`Activity`, `Subscriptions`, `Routes`)
+  // -------------------------------------------------------------------------
+
+  private async dispatchActivity(
+    intent: ActivityIntent,
+    receipt: DispatchReceipt,
+  ): Promise<ActivitySnapshot> {
+    if (intent.kind === "set_management_capabilities" || intent.kind === "set_node_id") {
+      throw new HostCapabilityError(
+        "permission_denied",
+        `Host-only intent "${intent.kind}" cannot be dispatched from UI thread`,
+      );
+    }
+
     const matrix = this.currentCapabilities();
     if (!matrix.activityAvailable || !this.activityPump) {
       throw new HostCapabilityError(
@@ -2214,35 +5765,26 @@ export class TroveWorkerRuntime {
       );
     }
 
-    // Fix #3: Real `Job` proto carries no replay descriptor for `StartJob` — NEVER fire bare retry!
-    if (intent.kind === "retry_job") {
-      throw new HostCapabilityError(
-        "unsupported",
-        "Job retry requires an explicit replay descriptor and is not supported via bare StartJob",
-      );
-    }
-
     const isControlIntent =
       intent.kind === "pause_job" ||
       intent.kind === "resume_job" ||
       intent.kind === "cancel_job";
-    if (isControlIntent && !matrix.jobControls.allowed) {
+    // P0-2: Strictly fail closed on read-only ceiling AND capability matrix before forwarding job control!
+    if (isControlIntent && (this.currentReadOnlyCeiling || !matrix.jobControls.allowed)) {
       throw new HostCapabilityError(
         "permission_denied",
-        matrix.jobControls.reason ?? WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT,
+        this.currentReadOnlyCeiling
+          ? WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE
+          : (matrix.jobControls.reason ?? WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT),
       );
     }
 
-    // Fix #4: Fail-closed job control validation BEFORE dispatching to Rust or hitting network.
     if (isControlIntent) {
       const targetJob = this.snapshots.activity.jobs.find(
         (job) => job.run_command_id === intent.run_command_id,
       );
       if (!targetJob) {
-        throw new HostCapabilityError(
-          "not_found",
-          `Job "${intent.run_command_id}" was not found`,
-        );
+        throw new HostCapabilityError("not_found", `Job "${intent.run_command_id}" was not found`);
       }
       if (intent.kind === "pause_job") {
         if (!targetJob.supports_pause || targetJob.can_pause === false) {
@@ -2285,7 +5827,171 @@ export class TroveWorkerRuntime {
     return this.snapshots.activity;
   }
 
-  private async dispatchConnection(intent: ConnectionIntent, receipt: DispatchReceipt): Promise<ConnectionSnapshot> {
+  private async dispatchSubscriptions(
+    intent: SubscriptionOpsIntent,
+    receipt: DispatchReceipt,
+  ): Promise<SubscriptionOpsSnapshot> {
+    const rawKind = (intent as { readonly kind?: string }).kind;
+    if (
+      rawKind === "set_node_id" ||
+      rawKind === "set_management_capabilities" ||
+      rawKind === "set_read_only_ceiling" ||
+      rawKind === "set_permissions" ||
+      rawKind === "set_write_authorization"
+    ) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        `Host-only intent "${rawKind}" cannot be dispatched from UI thread`,
+      );
+    }
+
+    const matrix = this.currentCapabilities();
+    const canManage =
+      matrix.remoteManagement.allowed &&
+      matrix.canWrite &&
+      !this.currentReadOnlyCeiling &&
+      this.managementOpsExecutor !== null;
+
+    if (isMutatingSubscriptionIntent(intent) && !canManage) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        !matrix.remoteManagement.allowed
+          ? (matrix.remoteManagement.reason ?? WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT)
+          : !matrix.canWrite || this.currentReadOnlyCeiling
+            ? (matrix.rateWork.reason ?? WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE)
+            : WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_TOKEN_REQUIRED,
+      );
+    }
+
+    // P1-2: Never forward unbacked remote-work intents into Rust when no management
+    // executor is attached (would hang Rust in `loading_groups: true` indefinitely)!
+    const pump = this.subscriptionsPump;
+    if (!pump || !this.managementOpsExecutor) {
+      throw new HostCapabilityError(
+        "unavailable",
+        matrix.remoteManagement.reason ?? WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT,
+      );
+    }
+
+    try {
+      const envelope = await pump.handle.dispatchJson(JSON.stringify(intent));
+      if (this.closed || !this.isActivePump(pump)) {
+        throw {
+          code: "cancelled",
+          message: "Subscriptions session was replaced or closed during dispatch",
+        } satisfies UiError;
+      }
+      receipt.decisionJson = envelope.decisionJson ?? null;
+      this.tryPublishRustEnvelope("subscriptions", envelope, pump);
+      if (this.managementOpsExecutor) {
+        this.managementOpsExecutor.pumpSubscriptionsWork();
+      }
+      return this.snapshots.subscriptions;
+    } catch (error) {
+      const classified = classifyError(error);
+      throw new HostCapabilityError(
+        classified.code,
+        sanitizeManagementUiError(classified.code).message,
+      );
+    }
+  }
+
+  private async dispatchRoutes(
+    intent: RouteOpsIntent,
+    receipt: DispatchReceipt,
+  ): Promise<RouteOpsSnapshot> {
+    const rawKind = (intent as { readonly kind?: string }).kind;
+    if (
+      rawKind === "set_node_id" ||
+      rawKind === "set_management_capabilities" ||
+      rawKind === "set_read_only_ceiling" ||
+      rawKind === "set_permissions" ||
+      rawKind === "set_write_authorization"
+    ) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        `Host-only intent "${rawKind}" cannot be dispatched from UI thread`,
+      );
+    }
+
+    const matrix = this.currentCapabilities();
+    const canManage =
+      matrix.remoteManagement.allowed &&
+      matrix.canWrite &&
+      !this.currentReadOnlyCeiling &&
+      this.managementOpsExecutor !== null;
+
+    if (isMutatingRouteIntent(intent) && !canManage) {
+      throw new HostCapabilityError(
+        "permission_denied",
+        !matrix.remoteManagement.allowed
+          ? (matrix.remoteManagement.reason ?? WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT)
+          : !matrix.canWrite || this.currentReadOnlyCeiling
+            ? (matrix.rateWork.reason ?? WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE)
+            : WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_TOKEN_REQUIRED,
+      );
+    }
+
+    // P1-2: Never forward unbacked remote-work intents into Rust when no management
+    // executor is attached (would hang Rust in `loading: true` indefinitely)!
+    const pump = this.routesPump;
+    if (!pump || !this.managementOpsExecutor) {
+      throw new HostCapabilityError(
+        "unavailable",
+        matrix.remoteManagement.reason ?? WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT,
+      );
+    }
+
+    try {
+      const envelope = await pump.handle.dispatchJson(JSON.stringify(intent));
+      if (this.closed || !this.isActivePump(pump)) {
+        throw {
+          code: "cancelled",
+          message: "Routes session was replaced or closed during dispatch",
+        } satisfies UiError;
+      }
+      receipt.decisionJson = envelope.decisionJson ?? null;
+      this.tryPublishRustEnvelope("routes", envelope, pump);
+      if (this.managementOpsExecutor) {
+        this.managementOpsExecutor.pumpRoutesWork();
+      }
+      return this.snapshots.routes;
+    } catch (error) {
+      // Strictly sanitize ANY error raised while handling SubscribeRouteFeed / ImportRouteFeed
+      // so raw write-only URLs or payloads NEVER escape to the main thread!
+      const classified = classifyError(error);
+      throw new HostCapabilityError(
+        classified.code,
+        sanitizeManagementUiError(classified.code).message,
+      );
+    }
+  }
+
+  private async dispatchThumbnails(
+    intent: Readonly<Record<string, unknown>>,
+  ): Promise<ThumbnailWindowSnapshotLike | null> {
+    const pump = this.thumbnailsPump;
+    if (!pump) {
+      throw {
+        code: "failed_precondition",
+        message: "No active Thumbnails session in Web Worker",
+      } satisfies UiError;
+    }
+    const envelope = await pump.handle.dispatchJson(JSON.stringify(intent));
+    if (this.closed || !this.isActivePump(pump)) {
+      throw {
+        code: "cancelled",
+        message: "Thumbnails session was replaced or closed during dispatch",
+      } satisfies UiError;
+    }
+    this.tryPublishRustEnvelope("thumbnails", envelope, pump);
+    return this.snapshots.thumbnails;
+  }
+
+  private async dispatchConnection(
+    intent: ConnectionIntent,
+    receipt: DispatchReceipt,
+  ): Promise<ConnectionSnapshot> {
     if (intent.kind === "disconnect") {
       return this.disconnect("offline", intent.reason);
     }
@@ -2324,7 +6030,6 @@ export class TroveWorkerRuntime {
       );
     }
 
-    // P1 #17: Encode expectedSize losslessly as decimal string -> BigInt (u64).
     const normalizedSize = normalizeLosslessU64(target.expectedSize, "expectedSize");
     const expectedSizeBigInt = parseLosslessU64ToBigInt(normalizedSize, "expectedSize");
 
@@ -2338,8 +6043,6 @@ export class TroveWorkerRuntime {
       mediaType: target.mediaType,
     };
 
-    // Never suppress errors from openMediaTarget; retain the opened media handle
-    // cleanly instead of opening and immediately closing it!
     const handle = await app.openMediaTarget(uniffiTarget);
 
     if (this.closed || this.connectEpoch !== myConnectEpoch || this.app !== app) {
@@ -2388,7 +6091,7 @@ export class TroveWorkerRuntime {
 
   /**
    * Idempotently drain every active child session, close `TroveUiApp` &
-   * `TroveLibrary`, and close the WASM runtime without resurrection.
+   * `TroveLibrary` (verifying `LibraryCloseReport`), and close the WASM runtime without resurrection.
    */
   close(): Promise<WorkerCloseReport> {
     if (this.closingPromise) return this.closingPromise;
@@ -2398,13 +6101,70 @@ export class TroveWorkerRuntime {
       const errors: string[] = [];
       const drainedSessions: string[] = [];
       const prevWorkspaceId = this.activeWorkspaceId;
+      const prevApp = this.app;
+      const prevLedgerKey = this.activeLibraryIdentityKey;
+      const prevSaveAsFailed = this.saveAsLedgerRestoreFailed;
+      const prevWorkspacePump = this.workspacePump;
+      const prevViewIds = Array.from(this.viewSnapshots.keys());
+      const prevMediaPaneIds = Array.from(this.mediaStageSnapshots.keys());
+      const prevInspectorPaneIds = Array.from(this.inspectorSnapshots.keys());
+
+      // P1-5: Detach active resources and SEAL management/activity claim gates FIRST
+      // before ANY persistence I/O so zero late network requests can fire after close begins!
+      this.connectEpoch += 1;
       const detached = this.detachActiveResources();
+      await this.sealDetachedExecutorsFirst(detached);
+
+      if (
+        !prevSaveAsFailed &&
+        prevApp &&
+        prevLedgerKey &&
+        typeof prevApp.exportPendingSaveAsLedgerJson === "function"
+      ) {
+        try {
+          const opaque = prevApp.exportPendingSaveAsLedgerJson();
+          await this.opaqueLedgerStorage.save(prevLedgerKey, opaque).catch(() => {});
+        } catch {
+          // Best-effort ledger persist before shutdown
+        }
+      }
+      if (
+        prevWorkspacePump &&
+        prevLedgerKey &&
+        typeof prevWorkspacePump.handle.persistJson === "function"
+      ) {
+        try {
+          const wsJson = prevWorkspacePump.handle.persistJson();
+          if (wsJson.trim().length > 0) {
+            await this.workspaceStateStorage.save(prevLedgerKey, wsJson).catch(() => {});
+          }
+        } catch {
+          // Best-effort workspace persist before shutdown
+        }
+      }
+
+      this.flushPendingSnapshots();
 
       if (prevWorkspaceId) {
         await this.commandJournal.markAllUnknown(prevWorkspaceId).catch(() => {});
       }
 
+      // P1-5: Await any in-flight openLibrary and ALL tracked background teardowns
+      // (orphan pane pruning, revocation drains, superseded opens) BEFORE closing TroveLibrary/WASM!
+      if (this.inFlightOpenLibrary) {
+        await this.inFlightOpenLibrary.catch(() => {});
+      }
       await this.teardownDetachedResources(detached, errors, drainedSessions);
+      while (this.activeTeardowns.size > 0) {
+        await Promise.allSettled(Array.from(this.activeTeardowns));
+      }
+
+      // Clean up any lingering media host ack timers cleanly after teardown.
+      for (const [key, waiter] of Array.from(this.pendingMediaHostAcks.entries())) {
+        this.pendingMediaHostAcks.delete(key);
+        clearTimeout(waiter.timer);
+        waiter.resolve(this.buildHonestMediaTimeoutReply(waiter.workKind, waiter.generation));
+      }
 
       let wasmClosed = false;
       try {
@@ -2429,14 +6189,33 @@ export class TroveWorkerRuntime {
         ...createRevokedConnectionSnapshot(this.snapshots.connection, "offline"),
         closed: true,
       });
-      this.publishSyntheticReset("view", {
+      this.publishSyntheticReset(
+        "workspace",
+        createRevokedWorkspaceSnapshot(this.snapshots.workspace, true),
+      );
+      const closedView: ViewSessionSnapshot = {
         ...createRevokedViewSnapshot(this.snapshots.view, "offline"),
         phase: { phase: "closed" },
-      });
-      this.publishSyntheticReset("inspector", {
+      };
+      this.publishSyntheticReset("view", closedView);
+      for (const sid of prevViewIds) {
+        this.publishSyntheticReset("view", { ...closedView, session_id: sid }, sid);
+      }
+      for (const paneId of prevMediaPaneIds) {
+        this.publishSyntheticReset(
+          "mediaStage",
+          createRevokedMediaStageSnapshot(paneId, null, true),
+          paneId,
+        );
+      }
+      const closedInspector: InspectorSnapshot = {
         ...createRevokedInspectorSnapshot(this.snapshots.inspector, "offline"),
         phase: { phase: "closed" },
-      });
+      };
+      this.publishSyntheticReset("inspector", closedInspector);
+      for (const paneId of prevInspectorPaneIds) {
+        this.publishSyntheticReset("inspector", closedInspector, paneId);
+      }
       this.publishSyntheticReset("actions", {
         ...createInitialActionCenterSnapshot(),
         closed: true,
@@ -2446,6 +6225,15 @@ export class TroveWorkerRuntime {
         ...createRevokedActivitySnapshot(this.snapshots.activity, "offline"),
         closed: true,
       });
+      this.publishSyntheticReset(
+        "subscriptions",
+        createRevokedSubscriptionsSnapshot(this.snapshots.subscriptions, "offline", true),
+      );
+      this.publishSyntheticReset(
+        "routes",
+        createRevokedRoutesSnapshot(this.snapshots.routes, "offline", true),
+      );
+      this.publishSyntheticReset("thumbnails", null);
 
       return {
         clean: errors.length === 0 && (wasmClosed || !this.wasmInitialized),

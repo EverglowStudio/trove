@@ -135,6 +135,7 @@ const ALLOWED_JOB_KEYS = new Set([
   "node_id",
   "name",
   "provider_id",
+  "origin",
   "durable_revision",
   "progress",
   "expanded",

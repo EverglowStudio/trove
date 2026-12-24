@@ -1,9 +1,11 @@
 /**
- * Main-thread typed RPC client & immutable `StoreAdapter<T>` bridge over the
- * Dedicated Web Worker (`trove.worker.ts`).
+ * Main-thread typed RPC client, immutable `StoreAdapter<T>` bridge, and
+ * host-agnostic `TroveHostClient` factory over the Dedicated Web Worker
+ * (`trove.worker.ts`).
  *
- * Exposes `StoreAdapter<T>` instances directly compatible with
- * `@trove/components`'s `useSnapshotStore` and `@trove/panels`.
+ * Strictly zero WASM, SQLite, or business state machines on the main thread:
+ * all snapshots come from Rust `trove-ui` sessions hosted inside the Dedicated
+ * Web Worker and are consumed via `useSyncExternalStore` (`StoreAdapter<T>`).
  */
 
 import { applyDisplayPatch } from "./row-frames.ts";
@@ -15,24 +17,46 @@ import type {
   ActionIntent,
   ActivityIntent,
   ActivitySnapshot,
+  BatchViewOpenContext,
+  ComputedLayout,
   ConnectionIntent,
   ConnectionSnapshot,
   InspectorIntent,
   InspectorSnapshot,
   ItemVersionInput,
+  LayoutChrome,
+  LayoutRect,
+  MediaStageIntent,
+  MediaStageSnapshot,
+  RouteOpsIntent,
+  RouteOpsSnapshot,
+  SubscriptionOpsIntent,
+  SubscriptionOpsSnapshot,
+  TroveHostCapabilities,
+  TroveHostClient,
   UiError,
   UndoToken,
   ViewEditorIntent,
   ViewEditorSnapshot,
+  ViewOpenContext,
   ViewSessionSnapshot,
   ViewSpec,
+  ViewportAnchorState,
+  WorkRatingContext,
+  WorkspaceIntent,
+  WorkspaceSnapshot,
 } from "@trove/panels";
 import {
   createRevokedActivitySnapshot,
   createRevokedConnectionSnapshot,
   createRevokedInspectorSnapshot,
+  createRevokedMediaStageSnapshot,
+  createRevokedRoutesSnapshot,
+  createRevokedSubscriptionsSnapshot,
   createRevokedViewSnapshot,
+  createRevokedWorkspaceSnapshot,
   resolveWebCapabilities,
+  toTroveHostCapabilities,
 } from "../capabilities.ts";
 import type { WebCapabilityMatrix } from "../capabilities.ts";
 import {
@@ -40,8 +64,12 @@ import {
   createInitialActivitySnapshot,
   createInitialConnectionSnapshot,
   createInitialInspectorSnapshot,
+  createInitialMediaStageSnapshot,
+  createInitialRoutesSnapshot,
   createInitialRuntimeMeta,
+  createInitialSubscriptionsSnapshot,
   createInitialViewSnapshot,
+  createInitialWorkspaceSnapshot,
   normalizeLosslessU64,
 } from "./protocol.ts";
 import type {
@@ -50,14 +78,21 @@ import type {
   MediaOpenTargetInput,
   MediaOpenTargetRequest,
   MediaOpenTargetResult,
+  MediaStageAssetResult,
+  MediaStageChunkResult,
   OpfsLocalConnectConfig,
   SnapshotDomain,
   SnapshotPushMessage,
+  ThumbnailAssetPushMessage,
+  ThumbnailKeyLike,
+  ThumbnailRequestLike,
+  ThumbnailWindowSnapshotLike,
   UiWorkerTransport,
   WebRuntimeSessionMeta,
   WebViewIntent,
   WorkerCloseReport,
   WorkerConnectConfig,
+  WorkerFactPushMessage,
   WorkerOutboundMessage,
   WorkerRequest,
   WorkerSnapshotMap,
@@ -67,10 +102,16 @@ import type { TroveWorkerRuntimeOptions, WorkerWasmBackend } from "./runtime.ts"
 
 export {
   createBrowserCommandJournalStorage,
+  createBrowserOpaqueLedgerStorage,
   createMemoryCommandJournalStorage,
+  createMemoryOpaqueLedgerStorage,
   WebCommandJournal,
 } from "./command-journal.ts";
-export type { PersistedCommandEntry, WebCommandJournalStorage } from "./command-journal.ts";
+export type {
+  PersistedCommandEntry,
+  WebCommandJournalStorage,
+  WebOpaqueLedgerStorage,
+} from "./command-journal.ts";
 
 export interface WebWorkerClientStatus {
   readonly closed: boolean;
@@ -114,6 +155,32 @@ let commandCounter = 0;
 function nextCommandId(prefix: string): string {
   commandCounter += 1;
   return `${prefix}-${Date.now()}-${commandCounter}`;
+}
+
+export function formatThumbnailKey(key: ThumbnailKeyLike): string {
+  return `${key.file_hash}:${key.derivation_kind}:${key.pixel_tier}`;
+}
+
+function makeCursorKey(domain: SnapshotDomain, sessionKey?: string): string {
+  return sessionKey ? `${domain}:${sessionKey}` : domain;
+}
+
+function createEmptyCursor(): ClientDomainCursor {
+  return { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 };
+}
+
+function createEmptyComputedLayout(bounds: LayoutRect): ComputedLayout {
+  return {
+    content_bounds: bounds,
+    panes: {},
+    dividers: [],
+    degradation: {
+      any_search_collapsed: false,
+      any_list_columns_collapsed: false,
+      any_ancestor_columns_collapsed: false,
+      stacked_subtrees: [],
+    },
+  };
 }
 
 /**
@@ -161,7 +228,7 @@ export function createDedicatedWorkerTransport(
 /**
  * Create a deterministic in-memory `UiWorkerTransport` running `TroveWorkerRuntime`
  * asynchronously over microtasks — enables full end-to-end Worker RPC, snapshot,
- * command-journal restart, and fatal-worker-error tests in Bun.
+ * command-journal restart, opaque ledger persistence, and fatal-worker-error tests in Bun.
  */
 export function createInMemoryWorkerTransport(
   backend: WorkerWasmBackend,
@@ -187,7 +254,16 @@ export function createInMemoryWorkerTransport(
       });
     },
     {
-      ledgerStorage: { load: async () => null, commit: async () => { throw new Error("No test ledger configured"); } },
+      ...(options.ledgerStorage === undefined && options.opaqueLedgerStorage === undefined
+        ? {
+            ledgerStorage: {
+              load: async () => null,
+              commit: async () => {
+                throw new Error("No test ledger configured");
+              },
+            },
+          }
+        : {}),
       ...options,
     },
   );
@@ -242,70 +318,108 @@ export class TroveUiWorkerClient {
   private readonly unsubscribeMessage: () => void;
   private readonly unsubscribeError: (() => void) | null;
   private readonly pending = new Map<number, PendingRpc>();
-  private readonly recoveringRows = new Map<"view" | "activity", {
-    handleId: number;
-    ready: Promise<void>;
-  }>();
+  private readonly recoveringRows = new Map<
+    string,
+    {
+      handleId: number;
+      ready: Promise<void>;
+    }
+  >();
+  private primaryViewSessionKey: string | undefined = undefined;
+  private readonly factListeners = new Set<(fact: WorkerFactPushMessage) => void>();
   private nextRequestId = 1;
   private closed = false;
+  private terminated = false;
   private fatalError: UiError | null = null;
   private fatalCloseReport: WorkerCloseReport | null = null;
   private closingPromise: Promise<WorkerCloseReport> | null = null;
   private inFlightRequests = 0;
 
-  private readonly cursors: Record<SnapshotDomain, ClientDomainCursor> = {
-    connection: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
-    view: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
-    inspector: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
-    actions: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
-    editor: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
-    activity: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
-  };
+  private readonly cursors = new Map<string, ClientDomainCursor>();
+
+  // P1-9: Decoded thumbnail object URLs + ref-counted full-viewport `SetViewport` coalescer
+  private readonly thumbnailObjectUrls = new Map<string, string>();
+  private readonly visibleThumbnails = new Map<
+    string,
+    { count: number; request: ThumbnailRequestLike }
+  >();
+  private thumbnailViewportGeneration = 0;
+  private thumbnailViewportFlushScheduled = false;
+  private readonly thumbnailUrlsAdapter: WritableStoreAdapter<Readonly<Record<string, string>>>;
 
   private readonly connectionAdapter: WritableStoreAdapter<ConnectionSnapshot>;
+  private readonly workspaceAdapter: WritableStoreAdapter<WorkspaceSnapshot>;
   private readonly viewAdapter: WritableStoreAdapter<ViewSessionSnapshot>;
   private readonly inspectorAdapter: WritableStoreAdapter<InspectorSnapshot>;
   private readonly actionCenterAdapter: WritableStoreAdapter<ActionCenterSnapshot>;
   private readonly viewEditorAdapter: WritableStoreAdapter<ViewEditorSnapshot | null>;
   private readonly activityAdapter: WritableStoreAdapter<ActivitySnapshot>;
+  private readonly subscriptionsAdapter: WritableStoreAdapter<SubscriptionOpsSnapshot>;
+  private readonly routesAdapter: WritableStoreAdapter<RouteOpsSnapshot>;
+  private readonly thumbnailsAdapter: WritableStoreAdapter<ThumbnailWindowSnapshotLike | null>;
+  private readonly capabilitiesAdapter: WritableStoreAdapter<TroveHostCapabilities>;
   private readonly statusAdapter: WritableStoreAdapter<WebWorkerClientStatus>;
 
+  private readonly viewAdapters = new Map<string, WritableStoreAdapter<ViewSessionSnapshot>>();
+  private readonly mediaStageAdapters = new Map<string, WritableStoreAdapter<MediaStageSnapshot>>();
+  private readonly inspectorAdapters = new Map<string, WritableStoreAdapter<InspectorSnapshot>>();
+
   readonly connectionStore: StoreAdapter<ConnectionSnapshot>;
+  readonly workspaceStore: StoreAdapter<WorkspaceSnapshot>;
   readonly viewStore: StoreAdapter<ViewSessionSnapshot>;
   readonly inspectorStore: StoreAdapter<InspectorSnapshot>;
   readonly actionCenterStore: StoreAdapter<ActionCenterSnapshot>;
   readonly viewEditorStore: StoreAdapter<ViewEditorSnapshot | null>;
   readonly activityStore: StoreAdapter<ActivitySnapshot>;
+  readonly subscriptionsStore: StoreAdapter<SubscriptionOpsSnapshot>;
+  readonly routesStore: StoreAdapter<RouteOpsSnapshot>;
+  readonly thumbnailsStore: StoreAdapter<ThumbnailWindowSnapshotLike | null>;
+  readonly thumbnailUrlsStore: StoreAdapter<Readonly<Record<string, string>>>;
+  readonly capabilitiesStore: StoreAdapter<TroveHostCapabilities>;
   readonly statusStore: StoreAdapter<WebWorkerClientStatus>;
 
   constructor(transport?: UiWorkerTransport) {
     this.transport = transport ?? createDedicatedWorkerTransport();
 
     const initialConnection = createInitialConnectionSnapshot();
+    const initialWorkspace = createInitialWorkspaceSnapshot();
     const initialMeta = createInitialRuntimeMeta();
+    const initialMatrix = this.recomputeCapabilities(initialMeta, initialConnection);
 
     this.connectionAdapter = createMemoryStoreAdapter(initialConnection);
+    this.workspaceAdapter = createMemoryStoreAdapter(initialWorkspace);
     this.viewAdapter = createMemoryStoreAdapter(createInitialViewSnapshot());
     this.inspectorAdapter = createMemoryStoreAdapter(createInitialInspectorSnapshot());
     this.actionCenterAdapter = createMemoryStoreAdapter(createInitialActionCenterSnapshot());
     this.viewEditorAdapter = createMemoryStoreAdapter<ViewEditorSnapshot | null>(null);
     this.activityAdapter = createMemoryStoreAdapter(createInitialActivitySnapshot());
+    this.subscriptionsAdapter = createMemoryStoreAdapter(createInitialSubscriptionsSnapshot());
+    this.routesAdapter = createMemoryStoreAdapter(createInitialRoutesSnapshot());
+    this.thumbnailsAdapter = createMemoryStoreAdapter<ThumbnailWindowSnapshotLike | null>(null);
+    this.thumbnailUrlsAdapter = createMemoryStoreAdapter<Readonly<Record<string, string>>>({});
+    this.capabilitiesAdapter = createMemoryStoreAdapter(toTroveHostCapabilities(initialMatrix));
     this.statusAdapter = createMemoryStoreAdapter<WebWorkerClientStatus>({
       closed: false,
       failed: false,
       busy: false,
       meta: initialMeta,
-      capabilities: this.recomputeCapabilities(initialMeta, initialConnection),
+      capabilities: initialMatrix,
       lastError: null,
       lastCloseReport: null,
     });
 
     this.connectionStore = this.connectionAdapter;
+    this.workspaceStore = this.workspaceAdapter;
     this.viewStore = this.viewAdapter;
     this.inspectorStore = this.inspectorAdapter;
     this.actionCenterStore = this.actionCenterAdapter;
     this.viewEditorStore = this.viewEditorAdapter;
     this.activityStore = this.activityAdapter;
+    this.subscriptionsStore = this.subscriptionsAdapter;
+    this.routesStore = this.routesAdapter;
+    this.thumbnailsStore = this.thumbnailsAdapter;
+    this.thumbnailUrlsStore = this.thumbnailUrlsAdapter;
+    this.capabilitiesStore = this.capabilitiesAdapter;
     this.statusStore = this.statusAdapter;
 
     this.unsubscribeMessage = this.transport.onMessage((message) => {
@@ -324,6 +438,194 @@ export class TroveUiWorkerClient {
 
   get isFailed(): boolean {
     return this.fatalError !== null;
+  }
+
+  private getOrCreateCursor(domain: SnapshotDomain, sessionKey?: string): ClientDomainCursor {
+    const key = makeCursorKey(domain, sessionKey);
+    let cursor = this.cursors.get(key);
+    if (!cursor) {
+      cursor = createEmptyCursor();
+      this.cursors.set(key, cursor);
+    }
+    return cursor;
+  }
+
+  private getOrCreateViewAdapter(sessionId: string): WritableStoreAdapter<ViewSessionSnapshot> {
+    let adapter = this.viewAdapters.get(sessionId);
+    if (!adapter) {
+      adapter = createMemoryStoreAdapter(createInitialViewSnapshot(sessionId));
+      this.viewAdapters.set(sessionId, adapter);
+    }
+    return adapter;
+  }
+
+  private getOrCreateMediaStageAdapter(paneId: string): WritableStoreAdapter<MediaStageSnapshot> {
+    let adapter = this.mediaStageAdapters.get(paneId);
+    if (!adapter) {
+      adapter = createMemoryStoreAdapter(createInitialMediaStageSnapshot(paneId));
+      this.mediaStageAdapters.set(paneId, adapter);
+    }
+    return adapter;
+  }
+
+  private getOrCreateInspectorAdapter(paneId: string): WritableStoreAdapter<InspectorSnapshot> {
+    let adapter = this.inspectorAdapters.get(paneId);
+    if (!adapter) {
+      adapter = createMemoryStoreAdapter(createInitialInspectorSnapshot());
+      this.inspectorAdapters.set(paneId, adapter);
+    }
+    return adapter;
+  }
+
+  /**
+   * Return a referentially stable `StoreAdapter<ViewSessionSnapshot>` for a
+   * specific multi-pane Rust `TroveUiView` session (`vs-N`).
+   */
+  getViewStore(sessionId: string): StoreAdapter<ViewSessionSnapshot> {
+    return this.getOrCreateViewAdapter(sessionId);
+  }
+
+  /**
+   * Return a referentially stable `StoreAdapter<MediaStageSnapshot>` for a
+   * specific media pane (`paneId`).
+   */
+  getMediaStageStore(paneId: string): StoreAdapter<MediaStageSnapshot> {
+    return this.getOrCreateMediaStageAdapter(paneId);
+  }
+
+  /**
+   * Return a referentially stable `StoreAdapter<InspectorSnapshot>` for a
+   * specific pane-local inspector (`paneId`).
+   */
+  getInspectorStore(paneId: string): StoreAdapter<InspectorSnapshot> {
+    return this.getOrCreateInspectorAdapter(paneId);
+  }
+
+  /**
+   * Subscribe to out-of-band Rust/Worker fact pushes (e.g. MediaStage surface
+   * retirement, audio stop, or navigation facts).
+   */
+  onFact(listener: (fact: WorkerFactPushMessage) => void): () => void {
+    this.factListeners.add(listener);
+    return () => {
+      this.factListeners.delete(listener);
+    };
+  }
+
+  /**
+   * P1-9: Register a visible thumbnail request in the full-viewport ref-counted
+   * tracker. Multiple simultaneous mounts/unmounts coalesce into a single
+   * `ThumbnailIntent::SetViewport` dispatch containing ALL currently visible keys.
+   */
+  registerVisibleThumbnail(request: ThumbnailRequestLike): () => void {
+    const k = formatThumbnailKey(request.key);
+    const existing = this.visibleThumbnails.get(k);
+    if (existing) {
+      existing.count += 1;
+      existing.request = request;
+    } else {
+      this.visibleThumbnails.set(k, { count: 1, request });
+      this.scheduleThumbnailViewportFlush();
+    }
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const cur = this.visibleThumbnails.get(k);
+      if (!cur) return;
+      cur.count -= 1;
+      if (cur.count <= 0) {
+        this.visibleThumbnails.delete(k);
+        this.scheduleThumbnailViewportFlush();
+      }
+    };
+  }
+
+  private scheduleThumbnailViewportFlush(): void {
+    if (this.thumbnailViewportFlushScheduled || this.closed || this.fatalError !== null) return;
+    this.thumbnailViewportFlushScheduled = true;
+    queueMicrotask(() => {
+      this.thumbnailViewportFlushScheduled = false;
+      if (this.closed || this.fatalError !== null) return;
+      if (this.thumbnailsAdapter.getSnapshot() === null) return;
+      const visible = Array.from(this.visibleThumbnails.values()).map((entry) => entry.request);
+      this.thumbnailViewportGeneration += 1;
+      void this.dispatchThumbnails({
+        kind: "set_viewport",
+        viewport_id: "web-main",
+        generation: this.thumbnailViewportGeneration,
+        visible,
+        prefetch: [],
+      }).catch(() => {});
+    });
+  }
+
+  private handleThumbnailAssetPush(message: ThumbnailAssetPushMessage): void {
+    const k = formatThumbnailKey(message.key);
+    if (message.action === "ready") {
+      const prevUrl = this.thumbnailObjectUrls.get(k);
+      if (prevUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        try {
+          URL.revokeObjectURL(prevUrl);
+        } catch {
+          // Ignore revoke error
+        }
+      }
+      if (
+        message.bytes &&
+        typeof URL !== "undefined" &&
+        typeof URL.createObjectURL === "function"
+      ) {
+        const copy = new Uint8Array(message.bytes.byteLength);
+        copy.set(message.bytes);
+        const url = URL.createObjectURL(
+          new Blob([copy], { type: message.mimeType ?? "image/png" }),
+        );
+        this.thumbnailObjectUrls.set(k, url);
+        this.thumbnailUrlsAdapter.setSnapshot({
+          ...this.thumbnailUrlsAdapter.getSnapshot(),
+          [k]: url,
+        });
+      }
+      return;
+    }
+
+    const prevUrl = this.thumbnailObjectUrls.get(k);
+    if (prevUrl) {
+      this.thumbnailObjectUrls.delete(k);
+      if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        try {
+          URL.revokeObjectURL(prevUrl);
+        } catch {
+          // Ignore revoke error
+        }
+      }
+      const next = { ...this.thumbnailUrlsAdapter.getSnapshot() };
+      delete next[k];
+      this.thumbnailUrlsAdapter.setSnapshot(next);
+    }
+
+    // P1-9: If Rust evicted a cache entry that is STILL visible in the viewport,
+    // immediately coalesce a fresh full-viewport `SetViewport` re-request!
+    if (message.action === "evict" && this.visibleThumbnails.has(k)) {
+      this.scheduleThumbnailViewportFlush();
+    }
+  }
+
+  private revokeAllThumbnailUrls(): void {
+    if (this.thumbnailObjectUrls.size === 0) return;
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      for (const url of this.thumbnailObjectUrls.values()) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore revoke error
+        }
+      }
+    }
+    this.thumbnailObjectUrls.clear();
+    this.thumbnailUrlsAdapter.setSnapshot({});
   }
 
   private recomputeCapabilities(
@@ -346,24 +648,29 @@ export class TroveUiWorkerClient {
   private updateStatus(
     patch: Partial<Omit<WebWorkerClientStatus, "capabilities">>,
   ): void {
+    let nextMatrix: WebCapabilityMatrix | null = null;
     this.statusAdapter.updateSnapshot((current) => {
       const nextMeta = patch.meta ?? current.meta;
       const nextConnection = this.connectionAdapter.getSnapshot();
+      nextMatrix = this.recomputeCapabilities(nextMeta, nextConnection);
       return {
         ...current,
         ...patch,
         meta: nextMeta,
-        capabilities: this.recomputeCapabilities(nextMeta, nextConnection),
+        capabilities: nextMatrix,
       };
     });
+    if (nextMatrix) {
+      this.capabilitiesAdapter.setSnapshot(toTroveHostCapabilities(nextMatrix));
+    }
   }
 
   /**
-   * P1 #20: Immediately transition into a terminal failed state when the Worker
-   * emits a fatal `error` / `messageerror` or dies unexpectedly:
+   * Immediately transition into a terminal failed state when the Worker emits a
+   * fatal `error` / `messageerror` or dies unexpectedly:
    * - Reject ALL in-flight RPCs with a typed transport error,
    * - Clear `busy`,
-   * - Invalidate capabilities & wipe ALL sensitive snapshots,
+   * - Invalidate capabilities & wipe ALL sensitive singleton and keyed snapshots,
    * - Ensure `close()` resolves immediately with an explicit failed report.
    */
   private handleFatalWorkerFailure(error: unknown): void {
@@ -378,10 +685,13 @@ export class TroveUiWorkerClient {
 
     this.fatalError = transportError;
     this.closed = true;
+    this.terminated = true;
     this.inFlightRequests = 0;
 
+    this.revokeAllThumbnailUrls();
     this.unsubscribeMessage();
     this.unsubscribeError?.();
+    this.factListeners.clear();
     try {
       this.transport.terminate();
     } catch {
@@ -396,7 +706,6 @@ export class TroveUiWorkerClient {
     };
     this.fatalCloseReport = failedReport;
 
-    // Immediately wipe all sensitive domain snapshots & invalidate capabilities.
     const revokedConnection: ConnectionSnapshot = {
       ...createRevokedConnectionSnapshot(
         this.connectionAdapter.getSnapshot(),
@@ -405,6 +714,10 @@ export class TroveUiWorkerClient {
       ),
       closed: true,
     };
+    const revokedWorkspace = createRevokedWorkspaceSnapshot(
+      this.workspaceAdapter.getSnapshot(),
+      true,
+    );
     const revokedView: ViewSessionSnapshot = {
       ...createRevokedViewSnapshot(this.viewAdapter.getSnapshot(), "offline"),
       phase: { phase: "closed" },
@@ -422,13 +735,44 @@ export class TroveUiWorkerClient {
       last_error: transportError,
       closed: true,
     };
+    const revokedSubscriptions = createRevokedSubscriptionsSnapshot(
+      this.subscriptionsAdapter.getSnapshot(),
+      "offline",
+      true,
+    );
+    const revokedRoutes = createRevokedRoutesSnapshot(
+      this.routesAdapter.getSnapshot(),
+      "offline",
+      true,
+    );
 
     this.connectionAdapter.setSnapshot(revokedConnection);
+    this.workspaceAdapter.setSnapshot(revokedWorkspace);
     this.viewAdapter.setSnapshot(revokedView);
     this.inspectorAdapter.setSnapshot(revokedInspector);
     this.actionCenterAdapter.setSnapshot(revokedActions);
     this.viewEditorAdapter.setSnapshot(null);
     this.activityAdapter.setSnapshot(revokedActivity);
+    this.subscriptionsAdapter.setSnapshot(revokedSubscriptions);
+    this.routesAdapter.setSnapshot(revokedRoutes);
+    this.thumbnailsAdapter.setSnapshot(null);
+
+    for (const [sid, adapter] of this.viewAdapters.entries()) {
+      adapter.setSnapshot({
+        ...createRevokedViewSnapshot(adapter.getSnapshot(), "offline"),
+        session_id: sid,
+        phase: { phase: "closed" },
+      });
+    }
+    for (const [paneId, adapter] of this.mediaStageAdapters.entries()) {
+      adapter.setSnapshot(createRevokedMediaStageSnapshot(paneId, adapter.getSnapshot(), true));
+    }
+    for (const adapter of this.inspectorAdapters.values()) {
+      adapter.setSnapshot({
+        ...createRevokedInspectorSnapshot(adapter.getSnapshot(), "offline"),
+        phase: { phase: "closed" },
+      });
+    }
 
     const prevMeta = this.statusAdapter.getSnapshot().meta;
     const failedMeta: WebRuntimeSessionMeta = {
@@ -451,7 +795,6 @@ export class TroveUiWorkerClient {
       lastCloseReport: failedReport,
     });
 
-    // Reject EVERY outstanding RPC immediately with typed WorkerRpcError.
     const rpcError = new WorkerRpcError(transportError);
     for (const [id, entry] of Array.from(this.pending.entries())) {
       this.pending.delete(id);
@@ -475,24 +818,71 @@ export class TroveUiWorkerClient {
       return;
     }
 
-    if (message.type === "fact" && message.kind === "ledger_unavailable") {
-      this.updateStatus({ lastError: message.payload as UiError });
+    if (message.type === "meta") {
+      if (message.meta.mode === "disconnected") {
+        this.revokeAllThumbnailUrls();
+      }
+      this.updateStatus({ meta: message.meta });
       return;
     }
-    if (message.type === "meta") {
-      this.updateStatus({ meta: message.meta });
+
+    if (message.type === "thumbnail_asset") {
+      this.handleThumbnailAssetPush(message);
       return;
     }
 
     if (message.type === "snapshot") {
       this.applySnapshotPush(message);
+      return;
+    }
+
+    if (message.type === "snapshot_batch") {
+      for (const item of message.snapshots) {
+        if (this.fatalError !== null) return;
+        this.applySnapshotPush(item);
+      }
+      return;
+    }
+
+    if (message.type === "fact") {
+      if (message.kind === "ledger_unavailable") {
+        this.updateStatus({ lastError: message.payload as UiError });
+      }
+      for (const listener of Array.from(this.factListeners)) {
+        try {
+          listener(message);
+        } catch {
+          // Isolate listener errors
+        }
+      }
+    }
+  }
+
+  /**
+   * Advance all keyed cursors for a multi-pane domain when an unkeyed synthetic
+   * reset (disconnect/revocation) supersedes all older handles.
+   */
+  private advanceKeyedCursorsOnDomainReset(
+    domain: "view" | "mediaStage" | "inspector",
+    resetHandleId: number | undefined,
+  ): void {
+    if (resetHandleId === undefined) return;
+    const prefix = `${domain}:`;
+    for (const [key, cursor] of this.cursors.entries()) {
+      if (key.startsWith(prefix) && resetHandleId > cursor.handleId) {
+        cursor.handleId = resetHandleId;
+        cursor.generation = -1n;
+        cursor.revision = -1n;
+        cursor.overlaySeq = -1;
+      }
     }
   }
 
   private applySnapshotPush(message: SnapshotPushMessage): void {
     if (this.fatalError !== null) return;
 
-    const prev = this.cursors[message.domain];
+    const prev = this.getOrCreateCursor(message.domain, message.sessionKey);
+    const effectiveHandleId = message.sessionInstanceId ?? message.handleId;
     const msgGen =
       message.rustGeneration !== undefined
         ? BigInt(message.rustGeneration)
@@ -503,11 +893,10 @@ export class TroveUiWorkerClient {
         : BigInt(message.revision);
     const msgOverlay = message.overlaySeq ?? 0;
 
-    // P1 #13: Strictly enforce monotonic `(handleId, rustGeneration, rustRevision, overlaySeq)`.
-    // Drop any message from a superseded handle or with older/duplicate `(generation, revision)`.
-    if (message.handleId !== undefined) {
-      if (message.handleId < prev.handleId) return;
-      if (message.handleId === prev.handleId) {
+    // Strictly enforce monotonic `(sessionInstanceId/handleId, rustGeneration, rustRevision, overlaySeq)`.
+    if (effectiveHandleId !== undefined) {
+      if (effectiveHandleId < prev.handleId) return;
+      if (effectiveHandleId === prev.handleId) {
         if (msgGen < prev.generation) return;
         if (msgGen === prev.generation && msgRev < prev.revision) return;
         if (msgGen === prev.generation && msgRev === prev.revision && msgOverlay <= prev.overlaySeq) {
@@ -524,36 +913,113 @@ export class TroveUiWorkerClient {
 
     let snapshot = message.snapshot;
     if (message.edits) {
-      const { domain, handleId, edits } = message;
-      if ((domain !== "view" && domain !== "activity") || handleId === undefined) return;
-      const current = domain === "view" ? this.viewAdapter.getSnapshot() : this.activityAdapter.getSnapshot();
-      const next = handleId === prev.handleId && msgGen === prev.generation &&
-          edits.base === prev.revision && msgRev === edits.base + 1n
-        ? applyDisplayPatch(current, snapshot as WorkerSnapshotMap["view" | "activity"], edits)
-        : null;
+      const { domain, edits } = message;
+      if ((domain !== "view" && domain !== "activity") || effectiveHandleId === undefined) return;
+      const current =
+        domain === "view"
+          ? message.sessionKey
+            ? this.getOrCreateViewAdapter(message.sessionKey).getSnapshot()
+            : this.viewAdapter.getSnapshot()
+          : this.activityAdapter.getSnapshot();
+      const next =
+        effectiveHandleId === prev.handleId &&
+        msgGen === prev.generation &&
+        edits.base === prev.revision &&
+        msgRev === edits.base + 1n
+          ? applyDisplayPatch(current, snapshot as WorkerSnapshotMap["view" | "activity"], edits)
+          : null;
       if (!next) {
-        this.recoverRows(domain, handleId);
+        this.recoverRows(domain, effectiveHandleId, message.sessionKey);
         return;
       }
       snapshot = next;
     }
 
-    if (message.handleId !== undefined) prev.handleId = message.handleId;
+    if (effectiveHandleId !== undefined) prev.handleId = effectiveHandleId;
     prev.generation = msgGen;
     prev.revision = msgRev;
     prev.overlaySeq = msgOverlay;
+
+    // Keep the unkeyed primary cursor synchronized with `isPrimary` keyed updates so
+    // stale unkeyed snapshots arriving later with lower `(generation, revision)` are rejected.
+    if (
+      message.sessionKey !== undefined &&
+      message.isPrimary &&
+      (message.domain === "view" || message.domain === "inspector")
+    ) {
+      if (message.domain === "view") {
+        this.primaryViewSessionKey = message.sessionKey;
+      }
+      const primaryCursor = this.getOrCreateCursor(message.domain);
+      if (effectiveHandleId !== undefined && effectiveHandleId >= primaryCursor.handleId) {
+        primaryCursor.handleId = effectiveHandleId;
+      }
+      if (
+        msgGen > primaryCursor.generation ||
+        (msgGen === primaryCursor.generation && msgRev > primaryCursor.revision) ||
+        (msgGen === primaryCursor.generation &&
+          msgRev === primaryCursor.revision &&
+          msgOverlay > primaryCursor.overlaySeq)
+      ) {
+        primaryCursor.generation = msgGen;
+        primaryCursor.revision = msgRev;
+        primaryCursor.overlaySeq = msgOverlay;
+      }
+    }
 
     switch (message.domain) {
       case "connection":
         this.connectionAdapter.setSnapshot(snapshot as WorkerSnapshotMap["connection"]);
         this.updateStatus({});
         break;
-      case "view":
-        this.viewAdapter.setSnapshot(snapshot as WorkerSnapshotMap["view"]);
+      case "workspace":
+        this.workspaceAdapter.setSnapshot(snapshot as WorkerSnapshotMap["workspace"]);
         break;
-      case "inspector":
-        this.inspectorAdapter.setSnapshot(snapshot as WorkerSnapshotMap["inspector"]);
+      case "view": {
+        const snap = snapshot as WorkerSnapshotMap["view"];
+        if (message.sessionKey) {
+          this.getOrCreateViewAdapter(message.sessionKey).setSnapshot(snap);
+          if (message.isPrimary) {
+            this.viewAdapter.setSnapshot(snap);
+          }
+        } else {
+          this.primaryViewSessionKey = undefined;
+          this.advanceKeyedCursorsOnDomainReset("view", effectiveHandleId);
+          this.viewAdapter.setSnapshot(snap);
+          for (const [sid, adapter] of this.viewAdapters.entries()) {
+            adapter.setSnapshot({ ...snap, session_id: sid });
+          }
+        }
         break;
+      }
+      case "mediaStage": {
+        const snap = snapshot as WorkerSnapshotMap["mediaStage"];
+        if (message.sessionKey) {
+          this.getOrCreateMediaStageAdapter(message.sessionKey).setSnapshot(snap);
+        } else {
+          this.advanceKeyedCursorsOnDomainReset("mediaStage", effectiveHandleId);
+          for (const [paneId, adapter] of this.mediaStageAdapters.entries()) {
+            adapter.setSnapshot({ ...snap, pane_id: paneId });
+          }
+        }
+        break;
+      }
+      case "inspector": {
+        const snap = snapshot as WorkerSnapshotMap["inspector"];
+        if (message.sessionKey) {
+          this.getOrCreateInspectorAdapter(message.sessionKey).setSnapshot(snap);
+          if (message.isPrimary) {
+            this.inspectorAdapter.setSnapshot(snap);
+          }
+        } else {
+          this.advanceKeyedCursorsOnDomainReset("inspector", effectiveHandleId);
+          this.inspectorAdapter.setSnapshot(snap);
+          for (const adapter of this.inspectorAdapters.values()) {
+            adapter.setSnapshot(snap);
+          }
+        }
+        break;
+      }
       case "actions":
         this.actionCenterAdapter.setSnapshot(snapshot as WorkerSnapshotMap["actions"]);
         break;
@@ -563,29 +1029,68 @@ export class TroveUiWorkerClient {
       case "activity":
         this.activityAdapter.setSnapshot(snapshot as WorkerSnapshotMap["activity"]);
         break;
+      case "subscriptions":
+        this.subscriptionsAdapter.setSnapshot(
+          snapshot as WorkerSnapshotMap["subscriptions"],
+        );
+        break;
+      case "routes":
+        this.routesAdapter.setSnapshot(snapshot as WorkerSnapshotMap["routes"]);
+        break;
+      case "thumbnails": {
+        const prevThumb = this.thumbnailsAdapter.getSnapshot();
+        const next = snapshot as WorkerSnapshotMap["thumbnails"];
+        this.thumbnailsAdapter.setSnapshot(next);
+        if (next === null) {
+          this.revokeAllThumbnailUrls();
+        } else if (prevThumb === null && this.visibleThumbnails.size > 0) {
+          this.scheduleThumbnailViewportFlush();
+        }
+        break;
+      }
     }
   }
 
-  private recoverRows(domain: "view" | "activity", handleId: number): void {
-    if (this.recoveringRows.get(domain)?.handleId === handleId) return;
+  private recoverRows(domain: "view" | "activity", handleId: number, sessionKey?: string): void {
+    const key = makeCursorKey(domain, sessionKey);
+    if (this.recoveringRows.get(key)?.handleId === handleId) return;
     const ready = this.sendRequest<void>((id) => ({
-      type: "request", id, method: "reset_rows", domain, handleId,
+      type: "request",
+      id,
+      method: "reset_rows",
+      domain,
+      handleId,
+      ...(sessionKey !== undefined ? { sessionKey } : {}),
     })).finally(() => {
-      if (this.recoveringRows.get(domain)?.ready === ready) this.recoveringRows.delete(domain);
+      if (this.recoveringRows.get(key)?.ready === ready) this.recoveringRows.delete(key);
     });
-    this.recoveringRows.set(domain, { handleId, ready });
+    this.recoveringRows.set(key, { handleId, ready });
     void ready.catch(() => {});
   }
 
-  private async readRows<K extends "view" | "activity">(domain: K): Promise<WorkerSnapshotMap[K]> {
-    const recovery = this.recoveringRows.get(domain);
-    if (recovery && recovery.handleId >= this.cursors[domain].handleId) {
+  private async readRows<K extends "view" | "activity">(
+    domain: K,
+    sessionKey?: string,
+  ): Promise<WorkerSnapshotMap[K]> {
+    const effectiveKey =
+      domain === "view" && sessionKey === undefined ? this.primaryViewSessionKey : sessionKey;
+    const cursorKey = makeCursorKey(domain, effectiveKey);
+    const recovery = this.recoveringRows.get(cursorKey);
+    const cursor = this.getOrCreateCursor(domain, effectiveKey);
+    if (recovery && recovery.handleId >= cursor.handleId) {
       await recovery.ready;
-      if (this.cursors[domain].handleId !== recovery.handleId) {
+      if (this.getOrCreateCursor(domain, effectiveKey).handleId !== recovery.handleId) {
         throw new WorkerRpcError({ code: "cancelled", message: "Row owner changed during recovery" });
       }
     }
-    return (domain === "view" ? this.viewAdapter.getSnapshot() : this.activityAdapter.getSnapshot()) as WorkerSnapshotMap[K];
+    if (domain === "activity") {
+      return this.activityAdapter.getSnapshot() as WorkerSnapshotMap[K];
+    }
+    return (
+      sessionKey !== undefined
+        ? this.getOrCreateViewAdapter(sessionKey).getSnapshot()
+        : this.viewAdapter.getSnapshot()
+    ) as WorkerSnapshotMap[K];
   }
 
   private sendRequest<T>(
@@ -670,6 +1175,35 @@ export class TroveUiWorkerClient {
     }));
   }
 
+  dispatchWorkspace(
+    intent: WorkspaceIntent,
+    onDecision?: DecisionReceiver,
+  ): Promise<WorkspaceSnapshot> {
+    return this.sendRequest<WorkspaceSnapshot>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "dispatch_workspace",
+        intent,
+      }),
+      false,
+      onDecision,
+    );
+  }
+
+  computeWorkspaceLayout(
+    bounds: LayoutRect,
+    chrome?: Partial<LayoutChrome> | null,
+  ): Promise<ComputedLayout> {
+    return this.sendRequest<ComputedLayout>((id) => ({
+      type: "request",
+      id,
+      method: "compute_workspace_layout",
+      bounds,
+      ...(chrome !== undefined ? { chrome } : {}),
+    }));
+  }
+
   openView(viewId: string, spec?: ViewSpec | null): Promise<ViewSessionSnapshot> {
     return this.sendRequest<null>((id) => ({
       type: "request",
@@ -678,6 +1212,45 @@ export class TroveUiWorkerClient {
       viewId,
       ...(spec !== undefined ? { spec } : {}),
     })).then(() => this.readRows("view"));
+  }
+
+  openViewSession(
+    sessionId: string,
+    viewId: string,
+    context?: ViewOpenContext | null,
+    spec?: ViewSpec | null,
+  ): Promise<ViewSessionSnapshot> {
+    return this.sendRequest<null>((id) => ({
+      type: "request",
+      id,
+      method: "open_view",
+      sessionId,
+      viewId,
+      ...(context !== undefined ? { context } : {}),
+      ...(spec !== undefined ? { spec } : {}),
+    })).then(() => this.readRows("view", sessionId));
+  }
+
+  openBatchView(
+    sessionId: string,
+    batchContext: BatchViewOpenContext,
+  ): Promise<ViewSessionSnapshot> {
+    return this.sendRequest<null>((id) => ({
+      type: "request",
+      id,
+      method: "open_batch_view",
+      sessionId,
+      batchContext,
+    })).then(() => this.readRows("view", sessionId));
+  }
+
+  closeViewSession(sessionId: string): Promise<null> {
+    return this.sendRequest<null>((id) => ({
+      type: "request",
+      id,
+      method: "close_view",
+      sessionId,
+    }));
   }
 
   listViews(): Promise<ListedViewsResult> {
@@ -697,6 +1270,14 @@ export class TroveUiWorkerClient {
     }));
   }
 
+  reconcilePendingSaveAs(): Promise<ViewEditorSnapshot | null> {
+    return this.sendRequest<ViewEditorSnapshot | null>((id) => ({
+      type: "request",
+      id,
+      method: "reconcile_pending_save_as",
+    }));
+  }
+
   closeViewEditor(): Promise<null> {
     return this.sendRequest<null>((id) => ({
       type: "request",
@@ -705,62 +1286,321 @@ export class TroveUiWorkerClient {
     }));
   }
 
-  dispatchView(intent: WebViewIntent, onDecision?: DecisionReceiver): Promise<ViewSessionSnapshot> {
+  dispatchView(
+    intent: WebViewIntent,
+    sessionIdOrDecision?: string | DecisionReceiver,
+    onDecision?: DecisionReceiver,
+  ): Promise<ViewSessionSnapshot> {
+    const sessionId =
+      typeof sessionIdOrDecision === "string" ? sessionIdOrDecision : undefined;
+    const decision =
+      typeof sessionIdOrDecision === "function" ? sessionIdOrDecision : onDecision;
+    return this.sendRequest<null>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "dispatch_view",
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        intent,
+      }),
+      false,
+      decision,
+    ).then(() => this.readRows("view", sessionId));
+  }
+
+  setViewportAnchor(
+    anchor: ViewportAnchorState,
+    sessionId?: string,
+  ): Promise<ViewSessionSnapshot> {
     return this.sendRequest<null>((id) => ({
       type: "request",
       id,
-      method: "dispatch_view",
-      intent,
-    }), false, onDecision).then(() => this.readRows("view"));
+      method: "set_viewport_anchor",
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      anchor,
+    })).then(() => this.readRows("view", sessionId));
   }
 
-  dispatchInspector(intent: InspectorIntent, onDecision?: DecisionReceiver): Promise<InspectorSnapshot> {
-    return this.sendRequest<InspectorSnapshot>((id) => ({
+  reloadViewDefinition(
+    viewId: string,
+    sessionId?: string,
+  ): Promise<ViewSessionSnapshot> {
+    return this.sendRequest<null>((id) => ({
       type: "request",
       id,
-      method: "dispatch_inspector",
-      intent,
-    }), false, onDecision);
+      method: "reload_view_definition",
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      viewId,
+    })).then(() => this.readRows("view", sessionId));
   }
 
-  dispatchAction(intent: ActionIntent, onDecision?: DecisionReceiver): Promise<ActionCenterSnapshot> {
+  dispatchViewRowAction(
+    sessionId: string,
+    rowId: string,
+    actionKey: string,
+    payloadJson?: string | null,
+    commandId?: string,
+  ): Promise<ActionCenterSnapshot> {
     return this.sendRequest<ActionCenterSnapshot>((id) => ({
       type: "request",
       id,
-      method: "dispatch_action",
+      method: "dispatch_view_row_action",
+      sessionId,
+      rowId,
+      actionKey,
+      ...(commandId !== undefined ? { commandId } : {}),
+      ...(payloadJson !== undefined ? { payloadJson } : {}),
+    }));
+  }
+
+  openMediaStage(paneId: string, tabId?: string | null): Promise<MediaStageSnapshot> {
+    return this.sendRequest<MediaStageSnapshot>((id) => ({
+      type: "request",
+      id,
+      method: "open_media_stage",
+      paneId,
+      ...(tabId !== undefined ? { tabId } : {}),
+    }));
+  }
+
+  dispatchMediaStage(
+    paneId: string,
+    intent: MediaStageIntent,
+  ): Promise<MediaStageSnapshot> {
+    return this.sendRequest<MediaStageSnapshot>((id) => ({
+      type: "request",
+      id,
+      method: "dispatch_media_stage",
+      paneId,
       intent,
-    }), false, onDecision);
+    }));
+  }
+
+  openMediaSequenceFromView(
+    paneId: string,
+    sessionId: string,
+    rowId: string,
+    memberIndex?: number | null,
+  ): Promise<MediaStageSnapshot> {
+    return this.sendRequest<MediaStageSnapshot>((id) => ({
+      type: "request",
+      id,
+      method: "open_media_sequence_from_view",
+      paneId,
+      sessionId,
+      rowId,
+      ...(memberIndex !== undefined ? { memberIndex } : {}),
+    }));
+  }
+
+  closeMediaStage(paneId: string): Promise<null> {
+    return this.sendRequest<null>((id) => ({
+      type: "request",
+      id,
+      method: "close_media_stage",
+      paneId,
+    }));
+  }
+
+  settleMediaStageWork(
+    paneId: string,
+    taskId: string,
+    reply: Readonly<Record<string, unknown>>,
+  ): Promise<MediaStageSnapshot | null> {
+    return this.sendRequest<MediaStageSnapshot | null>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "settle_media_stage_work",
+        paneId,
+        taskId,
+        reply,
+      }),
+      // P1-6: Allow main-thread media drain acks while `close()` is actively draining
+      // BEFORE the worker terminates (never resurrecting after termination!).
+      !this.terminated,
+    );
+  }
+
+  readMediaStageChunk(
+    paneId: string,
+    mediaGeneration: number,
+    offset: number,
+    length: number,
+  ): Promise<MediaStageChunkResult> {
+    return this.sendRequest<MediaStageChunkResult>((id) => ({
+      type: "request",
+      id,
+      method: "read_media_stage_chunk",
+      paneId,
+      mediaGeneration,
+      offset,
+      length,
+    }));
+  }
+
+  loadMediaStageAsset(
+    paneId: string,
+    mediaGeneration: number,
+    maxBytes?: number,
+  ): Promise<MediaStageAssetResult> {
+    return this.sendRequest<MediaStageAssetResult>((id) => ({
+      type: "request",
+      id,
+      method: "load_media_stage_asset",
+      paneId,
+      mediaGeneration,
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
+    }));
+  }
+
+  dispatchInspector(
+    intent: InspectorIntent,
+    paneIdOrDecision?: string | DecisionReceiver,
+    onDecision?: DecisionReceiver,
+  ): Promise<InspectorSnapshot> {
+    const paneId = typeof paneIdOrDecision === "string" ? paneIdOrDecision : undefined;
+    const decision = typeof paneIdOrDecision === "function" ? paneIdOrDecision : onDecision;
+    return this.sendRequest<InspectorSnapshot>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "dispatch_inspector",
+        ...(paneId !== undefined ? { paneId } : {}),
+        intent,
+      }),
+      false,
+      decision,
+    );
+  }
+
+  closeInspectorPane(paneId: string): Promise<null> {
+    return this.sendRequest<null>((id) => ({
+      type: "request",
+      id,
+      method: "close_inspector",
+      paneId,
+    }));
+  }
+
+  dispatchAction(
+    intent: ActionIntent,
+    onDecision?: DecisionReceiver,
+  ): Promise<ActionCenterSnapshot> {
+    return this.sendRequest<ActionCenterSnapshot>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "dispatch_action",
+        intent,
+      }),
+      false,
+      onDecision,
+    );
+  }
+
+  resolveWorkRatingContext(workId: string): Promise<WorkRatingContext | null> {
+    return this.sendRequest<WorkRatingContext | null>((id) => ({
+      type: "request",
+      id,
+      method: "resolve_work_rating_context",
+      workId,
+    }));
   }
 
   reconcilePending(): Promise<ActionCenterSnapshot> {
     return this.dispatchAction({ kind: "reconcile_pending" });
   }
 
-  dispatchEditor(intent: ViewEditorIntent, onDecision?: DecisionReceiver): Promise<ViewEditorSnapshot | null> {
-    return this.sendRequest<ViewEditorSnapshot | null>((id) => ({
-      type: "request",
-      id,
-      method: "dispatch_editor",
-      intent,
-    }), false, onDecision);
+  dispatchEditor(
+    intent: ViewEditorIntent,
+    onDecision?: DecisionReceiver,
+  ): Promise<ViewEditorSnapshot | null> {
+    return this.sendRequest<ViewEditorSnapshot | null>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "dispatch_editor",
+        intent,
+      }),
+      false,
+      onDecision,
+    );
   }
 
-  dispatchActivity(intent: ActivityIntent, onDecision?: DecisionReceiver): Promise<ActivitySnapshot> {
-    return this.sendRequest<null>((id) => ({
-      type: "request",
-      id,
-      method: "dispatch_activity",
-      intent,
-    }), false, onDecision).then(() => this.readRows("activity"));
+  dispatchActivity(
+    intent: ActivityIntent,
+    onDecision?: DecisionReceiver,
+  ): Promise<ActivitySnapshot> {
+    return this.sendRequest<null>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "dispatch_activity",
+        intent,
+      }),
+      false,
+      onDecision,
+    ).then(() => this.readRows("activity"));
   }
 
-  dispatchConnection(intent: ConnectionIntent, onDecision?: DecisionReceiver): Promise<ConnectionSnapshot> {
-    return this.sendRequest<ConnectionSnapshot>((id) => ({
+  dispatchSubscriptions(
+    intent: SubscriptionOpsIntent,
+    onDecision?: DecisionReceiver,
+  ): Promise<SubscriptionOpsSnapshot> {
+    return this.sendRequest<SubscriptionOpsSnapshot>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "dispatch_subscriptions",
+        intent,
+      }),
+      false,
+      onDecision,
+    );
+  }
+
+  dispatchRoutes(
+    intent: RouteOpsIntent,
+    onDecision?: DecisionReceiver,
+  ): Promise<RouteOpsSnapshot> {
+    return this.sendRequest<RouteOpsSnapshot>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "dispatch_routes",
+        intent,
+      }),
+      false,
+      onDecision,
+    );
+  }
+
+  dispatchThumbnails(
+    intent: Readonly<Record<string, unknown>>,
+  ): Promise<ThumbnailWindowSnapshotLike | null> {
+    return this.sendRequest<ThumbnailWindowSnapshotLike | null>((id) => ({
       type: "request",
       id,
-      method: "dispatch_connection",
+      method: "dispatch_thumbnails",
       intent,
-    }), false, onDecision);
+    }));
+  }
+
+  dispatchConnection(
+    intent: ConnectionIntent,
+    onDecision?: DecisionReceiver,
+  ): Promise<ConnectionSnapshot> {
+    return this.sendRequest<ConnectionSnapshot>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "dispatch_connection",
+        intent,
+      }),
+      false,
+      onDecision,
+    );
   }
 
   openMediaTarget(target: MediaOpenTargetInput): Promise<MediaOpenTargetResult> {
@@ -904,7 +1744,6 @@ export class TroveUiWorkerClient {
         return this.fatalCloseReport;
       }
 
-      // Reject any straggler requests that did not settle before worker teardown.
       for (const [id, entry] of Array.from(this.pending.entries())) {
         this.pending.delete(id);
         entry.reject(
@@ -915,8 +1754,11 @@ export class TroveUiWorkerClient {
         );
       }
 
+      this.terminated = true;
+      this.revokeAllThumbnailUrls();
       this.unsubscribeMessage();
       this.unsubscribeError?.();
+      this.factListeners.clear();
       this.transport.terminate();
 
       this.updateStatus({
@@ -930,4 +1772,242 @@ export class TroveUiWorkerClient {
 
     return this.closingPromise;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Host-Agnostic `TroveHostClient` Factory for `<WorkspaceShell />`
+// ---------------------------------------------------------------------------
+
+export interface CreateWebTroveHostClientOptions {
+  /** Existing `TroveUiWorkerClient` to adapt (if omitted, a new Dedicated Worker client is created). */
+  readonly client?: TroveUiWorkerClient;
+  /** Optional `UiWorkerTransport` used when `client` is omitted. */
+  readonly transport?: UiWorkerTransport;
+  /** Optional external link opener (defaults to `window.open(..., "_blank", "noopener,noreferrer")`). */
+  readonly openExternal?: (url: string) => Promise<void>;
+  /** Optional callback invoked on worker RPC rejection (still propagates errors to awaiters). */
+  readonly onError?: (error: unknown) => void;
+}
+
+export interface WebTroveHostClient extends TroveHostClient {
+  readonly hostKind: "web";
+  readonly capabilitiesStore: StoreAdapter<TroveHostCapabilities>;
+  readonly workerClient: TroveUiWorkerClient;
+  readonly statusStore: StoreAdapter<WebWorkerClientStatus>;
+  readonly thumbnailsStore: StoreAdapter<ThumbnailWindowSnapshotLike | null>;
+  readonly thumbnailUrlsStore: StoreAdapter<Readonly<Record<string, string>>>;
+  registerVisibleThumbnail(request: ThumbnailRequestLike): () => void;
+  settleMediaStageWork(
+    paneId: string,
+    taskId: string,
+    reply: Readonly<Record<string, unknown>>,
+  ): Promise<MediaStageSnapshot | null>;
+  readMediaStageChunk(
+    paneId: string,
+    mediaGeneration: number,
+    offset: number,
+    length: number,
+  ): Promise<MediaStageChunkResult>;
+  loadMediaStageAsset(
+    paneId: string,
+    mediaGeneration: number,
+    maxBytes?: number,
+  ): Promise<MediaStageAssetResult>;
+  connect(config: WorkerConnectConfig): Promise<ConnectionSnapshot>;
+  connectOpfsLocal(config: Omit<OpfsLocalConnectConfig, "mode">): Promise<ConnectionSnapshot>;
+  connectHttpsRemote(config: Omit<HttpsRemoteConnectConfig, "mode">): Promise<ConnectionSnapshot>;
+  disconnect(
+    reason?: "offline" | "unauthorized",
+    message?: string,
+  ): Promise<ConnectionSnapshot>;
+  onFact(listener: (fact: WorkerFactPushMessage) => void): () => void;
+  dispose(): Promise<WorkerCloseReport>;
+  close(): Promise<WorkerCloseReport>;
+}
+
+/**
+ * Create a full Apple-parity `@trove/panels` `TroveHostClient` backed strictly
+ * by `StoreAdapter<T>` snapshots streamed from the Dedicated Web Worker.
+ */
+export function createWebTroveHostClient(
+  options: CreateWebTroveHostClientOptions = {},
+): WebTroveHostClient {
+  const workerClient = options.client ?? new TroveUiWorkerClient(options.transport);
+  const ownsClient = options.client === undefined;
+  const onError = options.onError;
+
+  const track = async <T>(promise: Promise<T>): Promise<T> => {
+    try {
+      return await promise;
+    } catch (error) {
+      onError?.(error);
+      throw error;
+    }
+  };
+
+  const defaultOpenExternal = async (url: string): Promise<void> => {
+    const trimmed = url.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      throw new Error("Only http:// and https:// external URLs may be opened from Web");
+    }
+    if (typeof window !== "undefined" && typeof window.open === "function") {
+      window.open(trimmed, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  const hostClient: WebTroveHostClient = {
+    hostKind: "web",
+    get capabilities(): TroveHostCapabilities {
+      return workerClient.capabilitiesStore.getSnapshot();
+    },
+    capabilitiesStore: workerClient.capabilitiesStore,
+    workspaceStore: workerClient.workspaceStore,
+    connectionStore: workerClient.connectionStore,
+    actionCenterStore: workerClient.actionCenterStore,
+    activityStore: workerClient.activityStore,
+    subscriptionsStore: workerClient.subscriptionsStore,
+    routesStore: workerClient.routesStore,
+    viewEditorStore: workerClient.viewEditorStore,
+    workerClient,
+    statusStore: workerClient.statusStore,
+    thumbnailsStore: workerClient.thumbnailsStore,
+    thumbnailUrlsStore: workerClient.thumbnailUrlsStore,
+    registerVisibleThumbnail: (req) => workerClient.registerVisibleThumbnail(req),
+    settleMediaStageWork: (paneId, taskId, reply) =>
+      workerClient.settleMediaStageWork(paneId, taskId, reply),
+    readMediaStageChunk: (paneId, mediaGeneration, offset, length) =>
+      workerClient.readMediaStageChunk(paneId, mediaGeneration, offset, length),
+    loadMediaStageAsset: (paneId, mediaGeneration, maxBytes) =>
+      workerClient.loadMediaStageAsset(paneId, mediaGeneration, maxBytes),
+
+    getViewStore: (sessionId) => workerClient.getViewStore(sessionId),
+    getMediaStageStore: (paneId) => workerClient.getMediaStageStore(paneId),
+    getInspectorStore: (paneId) => workerClient.getInspectorStore(paneId),
+
+    dispatchWorkspace: async (intent) => {
+      await track(workerClient.dispatchWorkspace(intent));
+    },
+
+    computeWorkspaceLayout: async (bounds, chrome) => {
+      if (workerClient.isClosed || workerClient.isFailed) {
+        return createEmptyComputedLayout(bounds);
+      }
+      try {
+        return await workerClient.computeWorkspaceLayout(bounds, chrome);
+      } catch {
+        return createEmptyComputedLayout(bounds);
+      }
+    },
+
+    openView: async (sessionId, viewId, context) => {
+      await track(workerClient.openViewSession(sessionId, viewId, context ?? null));
+    },
+
+    openBatchView: async (sessionId, batchContext) => {
+      await track(workerClient.openBatchView(sessionId, batchContext));
+    },
+
+    dispatchView: async (sessionId, intent) => {
+      if (intent.kind === "set_available_width" && (workerClient.isClosed || workerClient.isFailed)) {
+        return;
+      }
+      await track(workerClient.dispatchView(intent, sessionId));
+    },
+
+    setViewportAnchor: async (sessionId, anchor) => {
+      if (workerClient.isClosed || workerClient.isFailed) {
+        return;
+      }
+      await track(workerClient.setViewportAnchor(anchor, sessionId));
+    },
+
+    reloadViewDefinition: async (sessionId, viewId) => {
+      await track(workerClient.reloadViewDefinition(viewId, sessionId));
+    },
+
+    dispatchViewRowAction: async (sessionId, rowId, actionKey, payloadJson) => {
+      await track(
+        workerClient.dispatchViewRowAction(sessionId, rowId, actionKey, payloadJson ?? null),
+      );
+    },
+
+    dispatchInspector: async (paneId, intent) => {
+      await track(workerClient.dispatchInspector(intent, paneId));
+    },
+
+    dispatchActionCenter: async (intent) => {
+      await track(workerClient.dispatchAction(intent));
+    },
+
+    resolveWorkRatingContext: async (workId) => {
+      if (workerClient.isClosed || workerClient.isFailed) return null;
+      try {
+        return await workerClient.resolveWorkRatingContext(workId);
+      } catch {
+        return null;
+      }
+    },
+
+    dispatchMediaStage: async (paneId, intent) => {
+      await track(workerClient.dispatchMediaStage(paneId, intent));
+    },
+
+    openMediaSequenceFromView: async (paneId, sessionId, rowId, memberIndex) => {
+      await track(
+        workerClient.openMediaSequenceFromView(paneId, sessionId, rowId, memberIndex ?? null),
+      );
+    },
+
+    openViewEditor: async (existingViewId) => {
+      await track(workerClient.openViewEditor(existingViewId ?? null));
+    },
+
+    dispatchViewEditor: async (intent) => {
+      await track(workerClient.dispatchEditor(intent));
+    },
+
+    reconcilePendingSaveAs: async () => {
+      await track(workerClient.reconcilePendingSaveAs());
+    },
+
+    closeViewEditor: async () => {
+      await track(workerClient.closeViewEditor());
+    },
+
+    dispatchActivity: async (intent) => {
+      await track(workerClient.dispatchActivity(intent));
+    },
+
+    dispatchSubscriptions: async (intent) => {
+      await track(workerClient.dispatchSubscriptions(intent));
+    },
+
+    dispatchRoutes: async (intent) => {
+      await track(workerClient.dispatchRoutes(intent));
+    },
+
+    openExternal: options.openExternal ?? defaultOpenExternal,
+
+    connect: (config) => track(workerClient.connect(config)),
+    connectOpfsLocal: (config) => track(workerClient.connectOpfsLocal(config)),
+    connectHttpsRemote: (config) => track(workerClient.connectHttpsRemote(config)),
+    disconnect: (reason, message) => track(workerClient.disconnect(reason, message)),
+    onFact: (listener) => workerClient.onFact(listener),
+
+    dispose: () => {
+      if (!ownsClient) {
+        return Promise.resolve({
+          clean: true,
+          errors: [],
+          drainedSessions: [],
+          wasmClosed: false,
+        });
+      }
+      return workerClient.close();
+    },
+
+    close: () => workerClient.close(),
+  };
+
+  return hostClient;
 }

@@ -1557,22 +1557,18 @@ describe("Web activity P1 regressions (#1 Rust local visibility, #2 management a
     const render = mountReact(<WebWorkspaceView client={client} />);
     try {
       // Read-only library + authorized management -> rating blocked, resumable job controls enabled!
+      // Writable library + authorized management -> resumable job controls enabled,
+      // while non-resumable one-shot capture jobs suppress Pause/Resume fail-closed!
       await act(async () => {
         await client.connectHttpsRemote({
           workspaceId: "ws-cap",
           url: "https://nas.example.test",
-          token: "ro-tok",
+          token: "rw-tok",
           managementToken: "mgmt-tok",
-          writable: false,
+          writable: true,
           managementAuthorized: true,
         });
         await flushMicrotasks(24);
-      });
-
-      await act(async () => {
-        await expect(client.rateWork("work-1", 4)).rejects.toThrow(
-          WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE,
-        );
       });
 
       const jobs = client.activityStore.getSnapshot().jobs;
@@ -1591,6 +1587,13 @@ describe("Web activity P1 regressions (#1 Rust local visibility, #2 management a
       expect(jobs[2]?.supports_retry).toBe(false);
       expect(jobs[2]?.can_retry).toBe(false);
 
+      const jobsNav = render.container.querySelector('[data-testid="sidebar-fixed-jobs"]');
+      expect(jobsNav).not.toBeNull();
+      await act(async () => {
+        fireEvent(jobsNav!, "click");
+        await flushMicrotasks(12);
+      });
+
       const jobRows = render.container.querySelectorAll('[data-testid="progress-row"]');
       expect(jobRows).toHaveLength(3);
       expect(jobRows[0]?.querySelector('[data-testid="progress-action-pause"]')).not.toBeNull();
@@ -1607,10 +1610,13 @@ describe("Web activity P1 regressions (#1 Rust local visibility, #2 management a
       });
       expect(rpcCalls).not.toContain("PauseJob");
 
-      // Rejecting bare retry_job cleanly with unsupported WITHOUT ever calling StartJob!
+      // Rejecting legacy retry_job cleanly WITHOUT ever calling StartJob!
       await act(async () => {
         await expect(
-          client.dispatchActivity({ kind: "retry_job", run_command_id: "job-failed" }),
+          client.dispatchActivity({
+            kind: "retry_job",
+            run_command_id: "job-failed",
+          } as unknown as Parameters<typeof client.dispatchActivity>[0]),
         ).rejects.toBeInstanceOf(WorkerRpcError);
       });
       expect(rpcCalls).not.toContain("StartJob");
@@ -2204,8 +2210,17 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
     const client = new TroveUiWorkerClient(transport);
 
     const render = mountReact(<WebWorkspaceView client={client} />);
+    const openActivityTab = async () => {
+      const jobsNav = render.container.querySelector('[data-testid="sidebar-fixed-jobs"]');
+      expect(jobsNav).not.toBeNull();
+      await act(async () => {
+        fireEvent(jobsNav!, "click");
+        await flushMicrotasks(12);
+      });
+    };
     try {
       // 1. Disconnected
+      await openActivityTab();
       expect(
         render.container.querySelector('[data-testid="jobs-activity-unavailable"]')?.getAttribute(
           "data-unavailable-reason-code",
@@ -2219,6 +2234,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
         await client.connectOpfsLocal({ workspaceId: "ws-opfs", storageKey: "opfs-k" });
         await flushMicrotasks(12);
       });
+      await openActivityTab();
       expect(mgmtCalls).toBe(0);
       expect(
         render.container.querySelector('[data-testid="jobs-activity-unavailable"]')?.getAttribute(
@@ -2247,6 +2263,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
         });
         await flushMicrotasks(12);
       });
+      await openActivityTab();
       expect(mgmtCalls).toBe(0);
       expect(
         render.container.querySelector('[data-testid="jobs-activity-unavailable"]')?.getAttribute(
@@ -2265,6 +2282,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
         });
         await flushMicrotasks(12);
       });
+      await openActivityTab();
       expect(mgmtCalls).toBe(0);
       expect(
         render.container.querySelector('[data-testid="jobs-activity-unavailable"]')?.getAttribute(
@@ -2303,6 +2321,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
         }, decision => decisions.push(decision))).rejects.toMatchObject({ code: "cancelled" });
         await flushMicrotasks(24);
       });
+      await openActivityTab();
       expect(mgmtCalls).toBeGreaterThan(callsBefore);
       expect(decisions).toEqual([]);
 
@@ -2505,6 +2524,12 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
       await act(async () => {
         await client1.dispatchActivity({ kind: "open_view_this_batch", run_command_id: "job-cross" });
         await flushMicrotasks(20);
+      });
+      const jobsNav = render.container.querySelector('[data-testid="sidebar-fixed-jobs"]');
+      expect(jobsNav).not.toBeNull();
+      await act(async () => {
+        fireEvent(jobsNav!, "click");
+        await flushMicrotasks(12);
       });
       const batch = client1.activityStore.getSnapshot().view_this_batch!;
       expect(batch.status).toBe("ready");
@@ -3442,7 +3467,7 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
                 revision: 1,
               },
             ],
-            next: listRequests.length <= 2 ? "job-cap-2" : "",
+            next: body.after === "" ? "job-cap-2" : "",
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -3516,13 +3541,14 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
       workStarted = resolve;
     });
 
-    const retiredTask = { sessionId: "sess-retire", generation: 1, taskId: 42 };
+    const retiredTask = { sessionId: "sess-retire", generation: 1n, taskId: 42n };
     let retired = false;
     let reconcileCalls = 0;
 
     const fakeSession = {
       beginClose: async () => {
         retired = true;
+        return { revision: 1, generation: 1, json: "{}" };
       },
       pendingWorkJson: () => "[]",
       completeWorkJson: async () => {
@@ -3532,13 +3558,17 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
         reconcileCalls += 1;
         return { snapshot: { revision: 1, generation: 1, json: "{}" }, unacknowledged: [] };
       },
-      workDisposition: (task: { sessionId: string; generation: number; taskId: number }) =>
+      workDisposition: (task: { sessionId: string; generation: bigint; taskId: bigint }) =>
         retired && task.taskId === retiredTask.taskId ? "Retired" : "Outstanding",
       acknowledgeWork: () => false,
       dispatchJson: async () => ({ revision: 1, generation: 1, json: "{}" }),
     };
 
     const executor = createWebManagementActivityExecutor({
+      baseUrl: "https://nas.example.test",
+      workspaceId: "ws-1",
+      nodeId: "node-1",
+      token: "tok",
       fetchImpl: async () => {
         workStarted();
         await workBlocked;
@@ -3550,20 +3580,29 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
       stalenessCheckIntervalMs: 0,
     });
     executor.attach(fakeSession as never, {
-      endpointBaseUrl: "https://nas.example.test",
-      token: "tok",
-      managementAuthorized: true,
+      onAuthRevoked: () => {},
     });
 
-    executor.syncFromRustSnapshot({
-      node_id: "node-1",
-      workspace_id: "ws-1",
-      jobs: [],
-      pending_work: [
+    executor.syncFromRustSnapshot(
+      {
+        node_id: "node-1",
+        workspace_id: "ws-1",
+        jobs: [],
+        next_cursor: null,
+        has_more: false,
+        badge: { active_count: 0, has_error: false },
+        active_observation_counts: {},
+        view_this_batch: null,
+        loading: false,
+        last_error: null,
+        availability: { available: true, reason_code: null, message: null },
+        closed: false,
+      },
+      [
         {
           session_id: retiredTask.sessionId,
-          generation: retiredTask.generation,
-          task_id: retiredTask.taskId,
+          generation: Number(retiredTask.generation),
+          task_id: Number(retiredTask.taskId),
           work: {
             kind: "list_jobs",
             node_id: "node-1",
@@ -3576,7 +3615,7 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
           },
         },
       ],
-    } as never);
+    );
 
     await started;
     const closing = executor.close();

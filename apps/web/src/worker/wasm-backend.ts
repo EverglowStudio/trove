@@ -11,6 +11,11 @@ import {
   createWebManagementActivityExecutor,
   type WebManagementActivityExecutor,
 } from "./activity-bridge.ts";
+import {
+  createWebManagementOpsExecutor,
+  validateRemoteManagementEndpoint,
+  type WebManagementOpsExecutor,
+} from "./management-bridge.ts";
 import type { WorkerConnectConfig } from "./protocol.ts";
 import type {
   WorkerLibraryHandle,
@@ -309,6 +314,7 @@ export function createWasmWorkerBackend(
           : null;
 
       let library: WorkerLibraryHandle;
+      let rangeIo: WorkerRangeIoCallback | null = null;
       if (config.mode === "opfs_local") {
         if (!browserOpfsSupported) {
           throw {
@@ -329,7 +335,7 @@ export function createWasmWorkerBackend(
           config.create ?? false,
         );
       } else {
-        const rangeIo = createWorkerRangeIo(api, bridge.releaseReference);
+        rangeIo = createWorkerRangeIo(api, bridge.releaseReference);
         try {
           const parsedUrl = new URL(config.url);
           library =
@@ -352,10 +358,31 @@ export function createWasmWorkerBackend(
         }
       }
 
+      const rollbackLibrary = async (appToRollback?: WorkerUiAppHandle | null): Promise<void> => {
+        if (appToRollback) {
+          await appToRollback.close().catch(() => {});
+          try {
+            bridge.releaseReference(appToRollback);
+          } catch {
+            // Best-effort release on rollback
+          }
+        }
+        try {
+          library.beginClose();
+        } catch {
+          // Best-effort close on rollback
+        }
+        await library.close().catch(() => {});
+        try {
+          bridge.releaseReference(library);
+        } catch {
+          // Best-effort release on rollback
+        }
+        await rangeIo?.close().catch(() => {});
+      };
+
       if (!api.TroveUiApp || typeof api.TroveUiApp.fromLibrary !== "function") {
-        library.beginClose();
-        await library.close();
-        bridge.releaseReference(library);
+        await rollbackLibrary(null);
         throw {
           code: "unsupported",
           message:
@@ -363,38 +390,73 @@ export function createWasmWorkerBackend(
         } satisfies UiError;
       }
 
-      const nodeId = config.nodeId ?? "web-worker";
-      const app = api.TroveUiApp.fromLibrary(library, nodeId, null);
+      const nodeId =
+        (config.mode === "https_remote" ? config.managementNodeId : undefined) ??
+        config.nodeId ??
+        "web-worker";
+      let app: WorkerUiAppHandle;
+      try {
+        app = api.TroveUiApp.fromLibrary(library, nodeId, null);
+      } catch (error) {
+        await rollbackLibrary(null);
+        throw error;
+      }
 
-      // Supply ONLY the thin stateless ConnectRPC HTTPS transport executor when
-      // connecting to a management-authorized remote endpoint; Rust `TroveUiActivity`
-      // (opened after `verifyAuthorization()` + `app.setManagementAuthorization`)
-      // owns all business state, observation guards, result folding, and local
-      // `CheckLocalFileVisibility` execution.
+      // Supply ONLY thin stateless ConnectRPC HTTPS transport executors inside the
+      // Worker when connecting to a management-authorized remote endpoint that passes
+      // strict HTTPS/loopback validation. OPFS-only / read-only / unauthenticated modes
+      // receive ZERO management executors and perform ZERO network calls!
       let activityExecutor: WebManagementActivityExecutor | null = null;
-      if (config.mode === "https_remote" && Boolean(config.managementAuthorized)) {
-        activityExecutor = createWebManagementActivityExecutor({
-          baseUrl: config.url,
-          workspaceId: config.workspaceId,
-          nodeId,
-          token: config.token,
-          ...(config.managementToken !== undefined
-            ? { managementToken: config.managementToken }
-            : {}),
-          ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
-          ...(options.activityStalenessCheckIntervalMs !== undefined
-            ? { stalenessCheckIntervalMs: options.activityStalenessCheckIntervalMs }
-            : {}),
-        });
+      let managementOpsExecutor: WebManagementOpsExecutor | null = null;
+      try {
+        if (config.mode === "https_remote" && Boolean(config.managementAuthorized)) {
+          const rawEndpoint = config.remoteManagementEndpoint ?? config.url;
+          const validated = validateRemoteManagementEndpoint(rawEndpoint);
+          if (validated.ok) {
+            activityExecutor = createWebManagementActivityExecutor({
+              baseUrl: validated.baseUrl,
+              workspaceId: config.workspaceId,
+              nodeId,
+              token: config.managementBearerToken ?? config.token,
+              ...(config.managementToken !== undefined
+                ? { managementToken: config.managementToken }
+                : {}),
+              ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+              ...(options.activityStalenessCheckIntervalMs !== undefined
+                ? { stalenessCheckIntervalMs: options.activityStalenessCheckIntervalMs }
+                : {}),
+            });
+
+            // Subscriptions & Routes ConnectRPC transport strictly requires a separate
+            // non-empty management token in addition to the validated HTTPS/loopback endpoint.
+            const trimmedMgmtToken = (config.managementToken ?? "").trim();
+            if (trimmedMgmtToken.length > 0) {
+              managementOpsExecutor = createWebManagementOpsExecutor({
+                endpoint: validated.baseUrl,
+                workspaceId: config.workspaceId,
+                nodeId,
+                managementToken: trimmedMgmtToken,
+                bearerToken: (config.managementBearerToken ?? config.token).trim(),
+                ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+              });
+            }
+          }
+        }
+      } catch (error) {
+        await activityExecutor?.close().catch(() => {});
+        await managementOpsExecutor?.close().catch(() => {});
+        await rollbackLibrary(app);
+        throw error;
       }
 
       return {
         library,
         app,
         activityExecutor,
+        managementOpsExecutor,
         opfsSupported,
         opfsUnavailableReason,
-        playbackBridgeAvailable: options.playbackBridgeAvailable ?? false,
+        playbackBridgeAvailable: options.playbackBridgeAvailable ?? true,
       };
     },
     releaseReference: (handle) => bridge.releaseReference(handle),

@@ -1119,7 +1119,10 @@ describe("Explicit OPFS Local vs HTTPS Remote capability gating", () => {
       reason: WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE,
     });
     expect(readOnlyRemote.remoteManagement.allowed).toBe(true);
-    expect(readOnlyRemote.jobControls.allowed).toBe(true);
+    expect(readOnlyRemote.jobControls).toEqual({
+      allowed: false,
+      reason: WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE,
+    });
     expect(readOnlyRemote.activity.allowed).toBe(true);
     expect(readOnlyRemote.activityAvailable).toBe(true);
 
@@ -1218,7 +1221,14 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
         WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT,
       );
 
-      // Rate 5 stars via Inspector RatingControl -> lossless u64::MAX peer_id preserved!
+      // Expand pane-local Inspector and rate 5 stars -> lossless u64::MAX peer_id preserved!
+      const inspToggle = render.container.querySelector('[data-testid="pane-inspector-toggle-pane-1"]');
+      expect(inspToggle).not.toBeNull();
+      await act(async () => {
+        fireEvent(inspToggle!, "click");
+        await flushMicrotasks();
+      });
+
       const star5 = render.container.querySelector('button[data-star="5"]');
       expect(star5).not.toBeNull();
       expect(star5?.disabled).toBe(false);
@@ -1284,6 +1294,14 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
       );
       expect(editorMountToggle?.disabled).toBe(true);
 
+      // Open Activity via WorkspaceShell sidebar fixed entry
+      const jobsNav = render.container.querySelector('[data-testid="sidebar-fixed-jobs"]');
+      expect(jobsNav).not.toBeNull();
+      await act(async () => {
+        fireEvent(jobsNav!, "click");
+        await flushMicrotasks();
+      });
+
       // OPFS cannot authorize management or expose job data.
       expect(render.container.querySelector('[data-testid="jobs-activity-unavailable"]')).not.toBeNull();
       expect(render.container.querySelector('[data-testid="activity-refresh-button"]')?.disabled).toBe(true);
@@ -1305,6 +1323,13 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
           workspaceId: "ws-jobs", url: "https://nas.example.test", token: "jobs-token",
           writable: true, managementAuthorized: true,
         });
+        await flushMicrotasks();
+      });
+      const jobsNavAfter = render.container.querySelector('[data-testid="sidebar-fixed-jobs"]');
+      expect(jobsNavAfter).not.toBeNull();
+      await act(async () => {
+        fireEvent(jobsNavAfter!, "click");
+        await flushMicrotasks();
       });
       expect(render.container.querySelector('[data-testid="jobs-activity-panel"]')).not.toBeNull();
       const expandJobBtn = render.container.querySelector('[data-testid="progress-expand-toggle"]');
@@ -1329,6 +1354,12 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
 
       const roReason = render.container.querySelector('[data-testid="workspace-readonly-reason"]');
       expect(roReason?.textContent).toBe(WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE);
+      const roInspToggle = render.container.querySelector('[data-testid="pane-inspector-toggle-pane-1"]');
+      expect(roInspToggle).not.toBeNull();
+      await act(async () => {
+        fireEvent(roInspToggle!, "click");
+        await flushMicrotasks();
+      });
       const star1ReadOnly = render.container.querySelector('button[data-star="1"]');
       expect(star1ReadOnly?.disabled).toBe(true);
       const remoteMountBtn = render.container.querySelector('[data-testid="web-cap-publish-mount"]');
@@ -1606,6 +1637,17 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       expect(listReq.headers.authorization).toBe("Bearer lib-bearer-secret");
       expect(listReq.headers["x-trove-management"]).toBe("mgmt-header-secret");
 
+      // Open Activity fixed sidebar view to inspect live JobsActivityPanel
+      const openActivityTab = async () => {
+        const jobsNav = render.container.querySelector('[data-testid="sidebar-fixed-jobs"]');
+        expect(jobsNav).not.toBeNull();
+        await act(async () => {
+          fireEvent(jobsNav!, "click");
+          await flushMicrotasks(12);
+        });
+      };
+      await openActivityTab();
+
       // Live progress + stage meter flowed from Rust TroveUiActivity directly into JobsActivityPanel
       expect(render.container.querySelector('[data-testid="jobs-activity-unavailable"]')).toBeNull();
       expect(render.container.textContent).toContain("media-sync (job-real-1)");
@@ -1645,6 +1687,7 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
         await flushMicrotasks(12);
       });
       expect(requests.length).toBe(reqCountBeforeOpfs);
+      await openActivityTab();
       const opfsUnavail = render.container.querySelector('[data-testid="jobs-activity-unavailable"]');
       expect(opfsUnavail).not.toBeNull();
       expect(opfsUnavail?.getAttribute("data-unavailable-reason-code")).toBe("opfs_local_only");
@@ -1666,6 +1709,7 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
         await flushMicrotasks(12);
       });
       expect(requests.length).toBe(reqCountBeforeOpfs);
+      await openActivityTab();
       const roUnavail = render.container.querySelector('[data-testid="jobs-activity-unavailable"]');
       expect(roUnavail).not.toBeNull();
       expect(roUnavail?.getAttribute("data-unavailable-reason-code")).toBe("read_only_no_management");

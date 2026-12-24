@@ -1,5 +1,11 @@
 import { openJournalIndexedDb } from "./command-journal.ts";
-import type { WorkerSessionHandle, WorkerUiAppHandle } from "./runtime.ts";
+import type { WorkerSessionHandle } from "./runtime.ts";
+
+export interface SaveAsAppHandle {
+  saveAsLibraryIdentity(): string;
+  exportPendingSaveAsLedgerJson(): string;
+  restorePendingSaveAsLedgerJson(json: string): void;
+}
 
 export interface EditorHandle extends WorkerSessionHandle {
   saveAsCheckpoint(): { token: string; commandId: string; libraryIdentity: string } | null;
@@ -52,7 +58,7 @@ export class SaveAsJournal {
   private restored = false;
   private tail = Promise.resolve();
 
-  constructor(private readonly app: WorkerUiAppHandle, private readonly storage: LedgerStorage) {}
+  constructor(private readonly app: SaveAsAppHandle, private readonly storage: LedgerStorage) {}
 
   async restore(active: () => boolean): Promise<void> {
     try {

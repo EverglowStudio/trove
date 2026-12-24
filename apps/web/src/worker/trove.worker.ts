@@ -12,7 +12,11 @@ import {
   releaseReference,
 } from "../bindings.ts";
 import type { WorkerOutboundMessage, WorkerRequest } from "./protocol.ts";
-import { createBrowserCommandJournalStorage, WebCommandJournal } from "./command-journal.ts";
+import {
+  createBrowserCommandJournalStorage,
+  createBrowserOpaqueLedgerStorage,
+  WebCommandJournal,
+} from "./command-journal.ts";
 import { TroveWorkerRuntime } from "./runtime.ts";
 import { createWasmWorkerBackend } from "./wasm-backend.ts";
 import type { GeneratedWasmApiLike } from "./wasm-backend.ts";
@@ -38,13 +42,23 @@ const backend = createWasmWorkerBackend({
 });
 
 const commandJournal = new WebCommandJournal(createBrowserCommandJournalStorage());
+const opaqueLedgerStorage = createBrowserOpaqueLedgerStorage();
+const workspaceStateStorage = createBrowserOpaqueLedgerStorage({
+  namespace: "workspace",
+  dirName: "trove-workspace-state",
+});
 
 const runtime = new TroveWorkerRuntime(
   backend,
   (message) => {
     workerScope.postMessage(message);
   },
-  { commandJournal },
+  {
+    commandJournal,
+    opaqueLedgerStorage,
+    workspaceStateStorage,
+    snapshotCoalesceMs: 16,
+  },
 );
 
 workerScope.addEventListener("message", (event) => {

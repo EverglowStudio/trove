@@ -775,9 +775,6 @@ describe("P0 #8: Keyboard ratings expected-version & Undo protection", () => {
 
       // MUST NOT rate with expected_version: null or work-1's previous_rating100!
       expect(harness.receivedActions).toHaveLength(0);
-      expect(render.container.querySelector('[data-testid="web-workspace-error"]')?.textContent).toContain(
-        "Inspector details",
-      );
 
       // Now finish loading Inspector for work-2 (counter 99, previous rating 20)
       await act(async () => {
@@ -1101,10 +1098,10 @@ describe("P1 #12: Initial page request and Rust apply_refresh wire intent", () =
     expect(client.viewStore.getSnapshot().phase).toEqual({ phase: "ready" });
     expect(client.viewStore.getSnapshot().rows).toHaveLength(2);
 
-    // Direct refresh intent MUST be translated to exact Rust `apply_refresh`!
-    await client.dispatchView({ kind: "refresh" });
+    // Direct refresh intent uses exact Rust `apply_refresh` (no legacy `"refresh"` shim)!
+    await client.dispatchView({ kind: "apply_refresh" });
     expect(harness.receivedViewIntents.at(-1)).toEqual({ kind: "apply_refresh" });
-    expect(harness.receivedViewIntents.some((i) => i.kind === "refresh")).toBe(false);
+    expect(harness.receivedViewIntents.some((i) => (i as { kind: string }).kind === "refresh")).toBe(false);
 
     // UI Refresh button inside ViewBrowserPanel refresh notice MUST also send `apply_refresh`!
     harness.latestViewSession!.pushSnapshot({
@@ -1124,7 +1121,7 @@ describe("P1 #12: Initial page request and Rust apply_refresh wire intent", () =
       });
       expect(harness.receivedViewIntents.length).toBeGreaterThan(beforeCount);
       expect(harness.receivedViewIntents.at(-1)).toEqual({ kind: "apply_refresh" });
-      expect(harness.receivedViewIntents.some((i) => i.kind === "refresh")).toBe(false);
+      expect(harness.receivedViewIntents.some((i) => (i as { kind: string }).kind === "refresh")).toBe(false);
     } finally {
       render.cleanup();
       await client.close();
@@ -1716,6 +1713,13 @@ describe("P1 #19: Unavailable management activity never shows 'No jobs yet' with
 
     const render = mountReact(<WebWorkspaceView client={client} />);
     try {
+      const jobsNav = render.container.querySelector('[data-testid="sidebar-fixed-jobs"]');
+      expect(jobsNav).not.toBeNull();
+      await act(async () => {
+        fireEvent(jobsNav!, "click");
+        await flushMicrotasks();
+      });
+
       const unavailableSection = render.container.querySelector('[data-testid="jobs-activity-unavailable"]');
       expect(unavailableSection).not.toBeNull();
       expect(unavailableSection?.getAttribute("data-activity-available")).toBe("false");

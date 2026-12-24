@@ -16,9 +16,14 @@ import type {
   ConnectionPhase,
   ConnectionSnapshot,
   InspectorSnapshot,
+  MediaStageSnapshot,
+  RouteOpsSnapshot,
+  SubscriptionOpsSnapshot,
+  TroveHostCapabilities,
   UiError,
   ViewEditorSnapshot,
   ViewSessionSnapshot,
+  WorkspaceSnapshot,
 } from "@trove/panels";
 
 export type WebRuntimeMode = "opfs_local" | "https_remote" | "disconnected";
@@ -41,6 +46,10 @@ export const WEB_CAPABILITY_REASONS = {
   REMOTE_OFFLINE_LOCAL_WRITE: "Offline local-only OPFS writes require Web OPFS Local mode",
   REMOTE_MANAGEMENT_UNAUTHORIZED:
     "Remote management requires explicit authenticated management capability",
+  REMOTE_MANAGEMENT_TOKEN_REQUIRED:
+    "Remote management mutations require an explicit separate management token over HTTPS or loopback",
+  REMOTE_MANAGEMENT_INSECURE_ENDPOINT:
+    "Remote management endpoint must use HTTPS or loopback HTTP without embedded credentials",
   REMOTE_MEDIA_UNAVAILABLE: "Remote media channel is unavailable on this HTTPS connection",
   REMOTE_SEARCH_NOT_READY: "Remote search index is not ready yet",
 
@@ -340,12 +349,14 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
       : deny(WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED),
     activity: activityAvailable ? allow() : deny(unavailableActivityReason),
     jobControls:
-      activityAvailable && remoteManagementReady
+      activityAvailable && remoteManagementReady && remoteWritable
         ? allow()
         : deny(
-            remoteManagementReady
-              ? WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE
-              : WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED,
+            !remoteWritable
+              ? WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE
+              : remoteManagementReady
+                ? WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE
+                : WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED,
           ),
     offlineLocalWrite: deny(
       remoteWritable
@@ -597,5 +608,263 @@ export function createUnavailableActivitySnapshot(
       message: reason,
     },
     closed: true,
+  };
+}
+
+/**
+ * Project the Web capability matrix into `@trove/panels`'s host-agnostic
+ * `TroveHostCapabilities` contract consumed by `<WorkspaceShell />`.
+ */
+export function toTroveHostCapabilities(matrix: WebCapabilityMatrix): TroveHostCapabilities {
+  const isConnected = matrix.mode !== "disconnected";
+  const readOnlyCeiling = !isConnected || !matrix.canWrite;
+  const canManageOps = matrix.remoteManagement.allowed && !readOnlyCeiling;
+
+  const managementReason = !matrix.remoteManagement.allowed
+    ? matrix.remoteManagement.reason
+    : readOnlyCeiling
+      ? (matrix.rateWork.reason ?? WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE)
+      : null;
+
+  return {
+    canReadLibrary: isConnected && (matrix.localLibrary.allowed || matrix.mode === "https_remote"),
+    canWriteLibrary: matrix.rateWork.allowed,
+    canWriteViews: matrix.editView.allowed,
+    canPublishMounts: matrix.publishMounts.allowed,
+    canLocalManagement: matrix.localManagement.allowed,
+    canRemoteManagement: matrix.remoteManagement.allowed,
+    canManageSubscriptions: canManageOps,
+    canManageRoutes: canManageOps,
+    canControlJobs: matrix.jobControls.allowed && !readOnlyCeiling,
+    canViewActivity: matrix.activityAvailable,
+    canPlayMedia: matrix.playback.allowed,
+    readOnlyCeiling,
+    disabledReasons: {
+      libraryWrite: matrix.rateWork.reason,
+      viewWrite: matrix.editView.reason,
+      mountPublish: matrix.publishMounts.reason,
+      management: managementReason,
+      subscriptions: managementReason,
+      routes: managementReason,
+      activity: matrix.activity.reason,
+      jobControl:
+        matrix.jobControls.allowed && readOnlyCeiling
+          ? (matrix.rateWork.reason ?? WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE)
+          : matrix.jobControls.reason,
+      playback: matrix.playback.reason,
+    },
+  };
+}
+
+/**
+ * Clear sensitive tabs/panes from a `WorkspaceSnapshot` on disconnect or revocation
+ * while keeping a clean default shell structure.
+ */
+export function createRevokedWorkspaceSnapshot(
+  prev: WorkspaceSnapshot,
+  closed = false,
+): WorkspaceSnapshot {
+  const defaultTabId = "tab-recent";
+  const defaultPaneId = "pane-1";
+  const defaultSessionId = "vs-1";
+  return {
+    workspace_id: prev.workspace_id,
+    active_tab_id: defaultTabId,
+    active_fixed_entry: null,
+    focused_pane_id: defaultPaneId,
+    active_audio_pane_id: null,
+    icon_only_tabs: [],
+    normal_tabs: [defaultTabId],
+    unpinned_tabs: [],
+    fixed_bottom: [
+      { kind: "routes", title: "Routes" },
+      { kind: "jobs", title: "Activity", jobs_badge: { active_count: 0, has_error: false } },
+    ],
+    tabs: {
+      [defaultTabId]: {
+        tab_id: defaultTabId,
+        title: "Recent Imports",
+        pin_state: "normal",
+        kind: { kind: "independent", view_id: "recent_imports" },
+        root: {
+          node: "leaf",
+          pane_id: defaultPaneId,
+          kind: {
+            kind: "view",
+            session_id: defaultSessionId,
+            context: { view_id: "recent_imports", layout: "list" },
+          },
+        },
+      },
+    },
+    closed,
+  };
+}
+
+/**
+ * Clear all sensitive subscription groups/previews when disconnected, unauthorized, or closed.
+ */
+export function createRevokedSubscriptionsSnapshot(
+  prev: SubscriptionOpsSnapshot,
+  reason: "offline" | "unauthorized",
+  closed = false,
+): SubscriptionOpsSnapshot {
+  const message =
+    reason === "unauthorized"
+      ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS
+      : WEB_CAPABILITY_REASONS.OFFLINE_JOBS;
+  return {
+    node_id: prev.node_id,
+    workspace_id: prev.workspace_id,
+    groups: [],
+    paid_sync_preview: null,
+    last_paid_sync_receipt: null,
+    in_flight_paid_sync_applies: [],
+    loading_groups: false,
+    last_error:
+      reason === "unauthorized"
+        ? { code: "unauthenticated", message }
+        : null,
+    closed,
+  };
+}
+
+/**
+ * Create an explicit unavailable `SubscriptionOpsSnapshot` for fail-closed modes
+ * (OPFS-local, read-only, or unauthorized management).
+ */
+export function createUnavailableSubscriptionsSnapshot(
+  nodeId: string,
+  workspaceId: string,
+  reason: string = WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT,
+): SubscriptionOpsSnapshot {
+  return {
+    node_id: nodeId,
+    workspace_id: workspaceId,
+    groups: [],
+    paid_sync_preview: null,
+    last_paid_sync_receipt: null,
+    in_flight_paid_sync_applies: [],
+    loading_groups: false,
+    last_error: {
+      code: "permission_denied",
+      message: reason,
+    },
+    closed: false,
+  };
+}
+
+/**
+ * Clear all sensitive route catalog entries & overrides when disconnected, unauthorized, or closed.
+ */
+export function createRevokedRoutesSnapshot(
+  prev: RouteOpsSnapshot,
+  reason: "offline" | "unauthorized",
+  closed = false,
+): RouteOpsSnapshot {
+  const message =
+    reason === "unauthorized"
+      ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS
+      : WEB_CAPABILITY_REASONS.OFFLINE_JOBS;
+  return {
+    node_id: prev.node_id,
+    catalog: {
+      generation: prev.catalog.generation,
+      direct_enabled: false,
+      active_leases: 0,
+      queued_leases: 0,
+      closed: true,
+      candidate_pending: false,
+      failure: null,
+      subscriptions: [],
+      nodes: [],
+      pools: [],
+    },
+    provider_overrides: {},
+    frozen_run_routes: {},
+    frozen_active_routes: {},
+    refreshing_subscriptions: [],
+    loading: false,
+    last_error:
+      reason === "unauthorized"
+        ? { code: "unauthenticated", message }
+        : null,
+    closed,
+  };
+}
+
+/**
+ * Create an explicit unavailable `RouteOpsSnapshot` for fail-closed modes.
+ */
+export function createUnavailableRoutesSnapshot(
+  nodeId: string,
+  reason: string = WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT,
+): RouteOpsSnapshot {
+  return {
+    node_id: nodeId,
+    catalog: {
+      generation: 0,
+      direct_enabled: false,
+      active_leases: 0,
+      queued_leases: 0,
+      closed: true,
+      candidate_pending: false,
+      failure: null,
+      subscriptions: [],
+      nodes: [],
+      pools: [],
+    },
+    provider_overrides: {},
+    frozen_run_routes: {},
+    frozen_active_routes: {},
+    refreshing_subscriptions: [],
+    loading: false,
+    last_error: {
+      code: "permission_denied",
+      message: reason,
+    },
+    closed: false,
+  };
+}
+
+/**
+ * Clear a pane's `MediaStageSnapshot` target & playback state on disconnect/revocation/close.
+ */
+export function createRevokedMediaStageSnapshot(
+  paneId: string,
+  prev?: MediaStageSnapshot | null,
+  closed = false,
+): MediaStageSnapshot {
+  return {
+    pane_id: paneId,
+    media_generation: (prev?.media_generation ?? 0) + 1,
+    current_target: null,
+    group_index: null,
+    member_index: null,
+    playback_state: { state: "paused" },
+    playback_intent: "paused",
+    position_ms: 0,
+    restore_pending_position_ms: null,
+    position_is_explicit: false,
+    duration_ms: null,
+    volume: prev?.volume ?? 1,
+    user_muted: prev?.user_muted ?? false,
+    last_rendered_frame_generation: null,
+    boundary_notice: null,
+    has_prev_page: false,
+    has_next_page: false,
+    loading_boundary: false,
+    close_phase: closed
+      ? {
+          phase: "closed",
+          report: {
+            pane_id: paneId,
+            read_errors: [],
+            backend_errors: [],
+            cleanup_errors: [],
+            coalesced_close_requests: 0,
+          },
+        }
+      : { phase: "idle" },
   };
 }

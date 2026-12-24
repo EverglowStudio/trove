@@ -8,35 +8,102 @@ import type {
   ActionIntent,
   ActivityIntent,
   ActivitySnapshot,
+  BatchViewOpenContext,
+  ComputedLayout,
   ConnectionIntent,
   ConnectionSnapshot,
   InspectorIntent,
   InspectorSnapshot,
+  LayoutChrome,
+  LayoutRect,
+  MediaStageIntent,
+  MediaStageSnapshot,
+  RouteOpsIntent,
+  RouteOpsSnapshot,
+  SubscriptionOpsIntent,
+  SubscriptionOpsSnapshot,
   UiError,
   ViewEditorIntent,
   ViewEditorSnapshot,
   ViewIntent,
+  ViewOpenContext,
   ViewRecord,
   ViewSessionSnapshot,
   ViewSpec,
+  ViewportAnchorState,
+  WorkRatingContext,
+  WorkspaceIntent,
+  WorkspaceSnapshot,
 } from "@trove/panels";
 import type { WebRuntimeMode } from "../capabilities.ts";
 
 export type SnapshotDomain =
   | "connection"
+  | "workspace"
   | "view"
+  | "mediaStage"
   | "inspector"
   | "actions"
   | "editor"
-  | "activity";
+  | "activity"
+  | "subscriptions"
+  | "routes"
+  | "thumbnails";
+
+export interface ThumbnailKeyLike {
+  readonly file_hash: string;
+  readonly derivation_kind: "image_preview" | "video_poster" | "comic_cover";
+  readonly pixel_tier: "small" | "medium" | "large";
+}
+
+export interface ThumbnailRequestLike {
+  readonly key: ThumbnailKeyLike;
+  readonly file_id: string;
+  readonly expected_size: number;
+}
+
+export interface ThumbnailWindowSnapshotLike {
+  readonly viewport_id: string;
+  readonly generation: number;
+  readonly ready_leases?: ReadonlyArray<{
+    readonly lease_id: string;
+    readonly key: ThumbnailKeyLike;
+    readonly decoded_bytes: number;
+    readonly generation: number;
+  }>;
+  readonly closed?: boolean;
+  readonly [key: string]: unknown;
+}
+
+export interface MediaStageChunkResult {
+  readonly bytes: Uint8Array;
+  readonly offset: number;
+  readonly totalBytes: number;
+  readonly eof: boolean;
+  readonly mimeType: string;
+  readonly mediaGeneration: number;
+}
+
+export interface MediaStageAssetResult {
+  readonly bytes: Uint8Array;
+  readonly totalBytes: number;
+  readonly mimeType: string;
+  readonly fileId: string;
+  readonly mediaGeneration: number;
+}
 
 export interface WorkerSnapshotMap {
   readonly connection: ConnectionSnapshot;
+  readonly workspace: WorkspaceSnapshot;
   readonly view: ViewSessionSnapshot;
+  readonly mediaStage: MediaStageSnapshot;
   readonly inspector: InspectorSnapshot;
   readonly actions: ActionCenterSnapshot;
   readonly editor: ViewEditorSnapshot | null;
   readonly activity: ActivitySnapshot;
+  readonly subscriptions: SubscriptionOpsSnapshot;
+  readonly routes: RouteOpsSnapshot;
+  readonly thumbnails: ThumbnailWindowSnapshotLike | null;
 }
 
 export interface OpfsLocalConnectConfig {
@@ -54,7 +121,14 @@ export interface HttpsRemoteConnectConfig {
   readonly workspaceId: string;
   readonly url: string;
   readonly token: string;
+  /** Optional dedicated remote management endpoint (must be HTTPS or loopback HTTP). */
+  readonly remoteManagementEndpoint?: string;
+  /** Separate management token sent via `x-trove-management` (required for Subscriptions/Routes mutations). */
   readonly managementToken?: string;
+  /** Optional separate management bearer token sent via `Authorization: Bearer` to management endpoint. */
+  readonly managementBearerToken?: string;
+  /** Optional explicit remote management node ID (auto-probed from server if omitted). */
+  readonly managementNodeId?: string;
   readonly nodeId?: string;
   readonly writable?: boolean;
   readonly managementAuthorized?: boolean;
@@ -63,7 +137,8 @@ export interface HttpsRemoteConnectConfig {
 
 export type WorkerConnectConfig = OpfsLocalConnectConfig | HttpsRemoteConnectConfig;
 
-export type WebViewIntent = ViewIntent | { readonly kind: "apply_refresh" };
+/** Strict Rust `ViewIntent` union (no legacy `"refresh"` shim; use `"apply_refresh"`). */
+export type WebViewIntent = ViewIntent;
 
 export type LosslessU64String = string;
 export type LosslessU64Input = string | bigint | number;
@@ -173,7 +248,14 @@ export interface WorkerCloseReport {
 }
 
 export type WorkerRequest =
-  | { readonly type: "request"; readonly id: number; readonly method: "reset_rows"; readonly domain: "view" | "activity"; readonly handleId: number }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "reset_rows";
+      readonly domain: "view" | "activity";
+      readonly handleId: number;
+      readonly sessionKey?: string;
+    }
   | { readonly type: "request"; readonly id: number; readonly method: "connect"; readonly config: WorkerConnectConfig }
   | {
       readonly type: "request";
@@ -185,9 +267,37 @@ export type WorkerRequest =
   | {
       readonly type: "request";
       readonly id: number;
+      readonly method: "dispatch_workspace";
+      readonly intent: WorkspaceIntent;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "compute_workspace_layout";
+      readonly bounds: LayoutRect;
+      readonly chrome?: Partial<LayoutChrome> | null;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
       readonly method: "open_view";
+      readonly sessionId?: string;
       readonly viewId: string;
       readonly spec?: ViewSpec | null;
+      readonly context?: ViewOpenContext | null;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "open_batch_view";
+      readonly sessionId: string;
+      readonly batchContext: BatchViewOpenContext;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "close_view";
+      readonly sessionId: string;
     }
   | { readonly type: "request"; readonly id: number; readonly method: "list_views" }
   | {
@@ -196,15 +306,113 @@ export type WorkerRequest =
       readonly method: "open_view_editor";
       readonly existingViewId: string | null;
     }
+  | { readonly type: "request"; readonly id: number; readonly method: "reconcile_pending_save_as" }
   | { readonly type: "request"; readonly id: number; readonly method: "close_view_editor" }
-  | { readonly type: "request"; readonly id: number; readonly method: "dispatch_view"; readonly intent: WebViewIntent }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "dispatch_view";
+      readonly sessionId?: string;
+      readonly intent: WebViewIntent;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "set_viewport_anchor";
+      readonly sessionId?: string;
+      readonly anchor: ViewportAnchorState;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "reload_view_definition";
+      readonly sessionId?: string;
+      readonly viewId: string;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "dispatch_view_row_action";
+      readonly sessionId: string;
+      readonly rowId: string;
+      readonly actionKey: string;
+      readonly commandId?: string;
+      readonly payloadJson?: string | null;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "open_media_stage";
+      readonly paneId: string;
+      readonly tabId?: string | null;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "dispatch_media_stage";
+      readonly paneId: string;
+      readonly intent: MediaStageIntent;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "open_media_sequence_from_view";
+      readonly paneId: string;
+      readonly sessionId: string;
+      readonly rowId: string;
+      readonly memberIndex?: number | null;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "close_media_stage";
+      readonly paneId: string;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "settle_media_stage_work";
+      readonly paneId: string;
+      readonly taskId: string;
+      readonly reply: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "read_media_stage_chunk";
+      readonly paneId: string;
+      readonly mediaGeneration: number;
+      readonly offset: number;
+      readonly length: number;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "load_media_stage_asset";
+      readonly paneId: string;
+      readonly mediaGeneration: number;
+      readonly maxBytes?: number;
+    }
   | {
       readonly type: "request";
       readonly id: number;
       readonly method: "dispatch_inspector";
+      readonly paneId?: string;
       readonly intent: InspectorIntent;
     }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "close_inspector";
+      readonly paneId: string;
+    }
   | { readonly type: "request"; readonly id: number; readonly method: "dispatch_action"; readonly intent: ActionIntent }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "resolve_work_rating_context";
+      readonly workId: string;
+    }
   | {
       readonly type: "request";
       readonly id: number;
@@ -216,6 +424,24 @@ export type WorkerRequest =
       readonly id: number;
       readonly method: "dispatch_activity";
       readonly intent: ActivityIntent;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "dispatch_subscriptions";
+      readonly intent: SubscriptionOpsIntent;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "dispatch_routes";
+      readonly intent: RouteOpsIntent;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "dispatch_thumbnails";
+      readonly intent: Readonly<Record<string, unknown>>;
     }
   | {
       readonly type: "request";
@@ -252,8 +478,14 @@ export type WorkerResponse = WorkerSuccessResponse | WorkerErrorResponse;
 export interface SnapshotPushMessage<K extends SnapshotDomain = SnapshotDomain> {
   readonly type: "snapshot";
   readonly domain: K;
+  /** Optional multi-pane session/pane key (`sessionId` for `view`, `paneId` for `mediaStage`/`inspector`). */
+  readonly sessionKey?: string;
+  /** True when this keyed view/inspector snapshot also mirrors the primary default store. */
+  readonly isPrimary?: boolean;
   /** Monotonic Worker-owned handle identifier distinguishing active session handles across resets/switches. */
   readonly handleId?: number;
+  /** Explicit monotonic session instance ID matching `handleId`. */
+  readonly sessionInstanceId?: number;
   readonly revision: number;
   readonly generation: number;
   /** Lossless decimal encoding of Rust `u64` generation & revision. */
@@ -265,6 +497,12 @@ export interface SnapshotPushMessage<K extends SnapshotDomain = SnapshotDomain> 
   readonly edits?: import("./row-frames.ts").DisplayPatch;
 }
 
+/** 16ms coalesced outbound snapshot batch from Dedicated Web Worker -> main thread. */
+export interface SnapshotBatchPushMessage {
+  readonly type: "snapshot_batch";
+  readonly snapshots: readonly SnapshotPushMessage[];
+}
+
 export interface RuntimeMetaPushMessage {
   readonly type: "meta";
   readonly meta: WebRuntimeSessionMeta;
@@ -273,15 +511,27 @@ export interface RuntimeMetaPushMessage {
 export interface WorkerFactPushMessage {
   readonly type: "fact";
   readonly domain: SnapshotDomain;
+  readonly sessionKey?: string;
   readonly kind: string;
   readonly payload: unknown;
+}
+
+export interface ThumbnailAssetPushMessage {
+  readonly type: "thumbnail_asset";
+  readonly action: "ready" | "release" | "evict";
+  readonly key: ThumbnailKeyLike;
+  readonly leaseId?: string;
+  readonly mimeType?: string;
+  readonly bytes?: Uint8Array;
 }
 
 export type WorkerOutboundMessage =
   | WorkerResponse
   | SnapshotPushMessage
+  | SnapshotBatchPushMessage
   | RuntimeMetaPushMessage
-  | WorkerFactPushMessage;
+  | WorkerFactPushMessage
+  | ThumbnailAssetPushMessage;
 
 /**
  * Transport abstraction between the main thread `TroveUiWorkerClient` and the
@@ -293,6 +543,9 @@ export interface UiWorkerTransport {
   readonly onError?: (listener: (error: Error) => void) => () => void;
   readonly terminate: () => void;
 }
+
+// Re-export key response types for callers
+export type { ComputedLayout, WorkRatingContext };
 
 // ---------------------------------------------------------------------------
 // Initial idle snapshots (immutable, matching `trove-ui` schemas)
@@ -322,8 +575,65 @@ export function createInitialConnectionSnapshot(
   };
 }
 
+export function createInitialWorkspaceSnapshot(
+  workspaceId = "default",
+  defaultSessionId = "vs-1",
+  defaultViewId = "recent_imports",
+): WorkspaceSnapshot {
+  const defaultTabId = "tab-recent";
+  const subscriptionsTabId = "tab-subscriptions";
+  const defaultPaneId = "pane-1";
+  return {
+    workspace_id: workspaceId,
+    active_tab_id: defaultTabId,
+    active_fixed_entry: null,
+    focused_pane_id: defaultPaneId,
+    active_audio_pane_id: null,
+    icon_only_tabs: [],
+    normal_tabs: [defaultTabId, subscriptionsTabId],
+    unpinned_tabs: [],
+    fixed_bottom: [
+      { kind: "routes", title: "Routes" },
+      { kind: "jobs", title: "Activity", jobs_badge: { active_count: 0, has_error: false } },
+    ],
+    tabs: {
+      [defaultTabId]: {
+        tab_id: defaultTabId,
+        title: "Recent Imports",
+        pin_state: "normal",
+        kind: { kind: "independent", view_id: defaultViewId },
+        root: {
+          node: "leaf",
+          pane_id: defaultPaneId,
+          kind: {
+            kind: "view",
+            session_id: defaultSessionId,
+            context: { view_id: defaultViewId, layout: "list" },
+          },
+        },
+      },
+      [subscriptionsTabId]: {
+        tab_id: subscriptionsTabId,
+        title: "Subscriptions",
+        pin_state: "normal",
+        kind: { kind: "independent", view_id: "subscriptions" },
+        root: {
+          node: "leaf",
+          pane_id: "pane-subscriptions",
+          kind: {
+            kind: "view",
+            session_id: "vs-subscriptions",
+            context: { view_id: "subscriptions", layout: "list" },
+          },
+        },
+      },
+    },
+    closed: false,
+  };
+}
+
 export function createInitialViewSnapshot(
-  sessionId = "web-view-idle",
+  sessionId = "vs-1",
   viewId = "recent_imports",
   title = "Recent Imports",
 ): ViewSessionSnapshot {
@@ -380,6 +690,30 @@ export function createInitialViewSnapshot(
   };
 }
 
+export function createInitialMediaStageSnapshot(paneId = "media-pane-1"): MediaStageSnapshot {
+  return {
+    pane_id: paneId,
+    media_generation: 0,
+    current_target: null,
+    group_index: null,
+    member_index: null,
+    playback_state: { state: "paused" },
+    playback_intent: "paused",
+    position_ms: 0,
+    restore_pending_position_ms: null,
+    position_is_explicit: false,
+    duration_ms: null,
+    volume: 1,
+    user_muted: false,
+    last_rendered_frame_generation: null,
+    boundary_notice: null,
+    has_prev_page: false,
+    has_next_page: false,
+    loading_boundary: false,
+    close_phase: { phase: "idle" },
+  };
+}
+
 export function createInitialInspectorSnapshot(): InspectorSnapshot {
   return {
     generation: 0,
@@ -422,6 +756,48 @@ export function createInitialActivitySnapshot(
       reason_code: "disconnected",
       message: "Job controls are unavailable while offline",
     },
+    closed: false,
+  };
+}
+
+export function createInitialSubscriptionsSnapshot(
+  nodeId = "web-worker",
+  workspaceId = "default",
+): SubscriptionOpsSnapshot {
+  return {
+    node_id: nodeId,
+    workspace_id: workspaceId,
+    groups: [],
+    paid_sync_preview: null,
+    last_paid_sync_receipt: null,
+    in_flight_paid_sync_applies: [],
+    loading_groups: false,
+    last_error: null,
+    closed: false,
+  };
+}
+
+export function createInitialRoutesSnapshot(nodeId = "web-worker"): RouteOpsSnapshot {
+  return {
+    node_id: nodeId,
+    catalog: {
+      generation: 0,
+      direct_enabled: false,
+      active_leases: 0,
+      queued_leases: 0,
+      closed: true,
+      candidate_pending: false,
+      failure: null,
+      subscriptions: [],
+      nodes: [],
+      pools: [],
+    },
+    provider_overrides: {},
+    frozen_run_routes: {},
+    frozen_active_routes: {},
+    refreshing_subscriptions: [],
+    loading: false,
+    last_error: null,
     closed: false,
   };
 }
