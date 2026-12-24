@@ -235,7 +235,7 @@ pub struct RouteOpsSnapshot {
 }
 
 /// Intents driving `RouteOps`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RouteOpsIntent {
     /// Update authoritative executor `node_id` resolved from connected management backend (Wave 3B P1 #7).
@@ -291,7 +291,7 @@ pub enum RouteOpsIntent {
 }
 
 /// Asynchronous work emitted by `RouteOps`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RouteOpsWork {
     ListRoutes {
@@ -335,6 +335,164 @@ pub enum RouteOpsWork {
         node_id: String,
         pool: RoutePoolDisplay,
     },
+}
+
+impl std::fmt::Debug for RouteOpsIntent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SetNodeId { node_id } => f
+                .debug_struct("SetNodeId")
+                .field("node_id", node_id)
+                .finish(),
+            Self::LoadRoutes => f.write_str("LoadRoutes"),
+            Self::SubscribeRouteFeed {
+                subscription_id,
+                first_port,
+                fetch_route,
+                ..
+            } => f
+                .debug_struct("SubscribeRouteFeed")
+                .field("subscription_id", subscription_id)
+                .field("url", &"<redacted>")
+                .field("first_port", first_port)
+                .field("fetch_route", fetch_route)
+                .finish(),
+            Self::ImportRouteFeed {
+                subscription_id,
+                content,
+                first_port,
+                ..
+            } => f
+                .debug_struct("ImportRouteFeed")
+                .field("subscription_id", subscription_id)
+                .field("url", &"<redacted>")
+                .field("content_bytes", &content.len())
+                .field("first_port", first_port)
+                .finish(),
+            Self::RefreshRouteFeed {
+                subscription_id,
+                fetch_route,
+            } => f
+                .debug_struct("RefreshRouteFeed")
+                .field("subscription_id", subscription_id)
+                .field("fetch_route", fetch_route)
+                .finish(),
+            Self::EnableRouteNode { node_id, enabled } => f
+                .debug_struct("EnableRouteNode")
+                .field("node_id", node_id)
+                .field("enabled", enabled)
+                .finish(),
+            Self::PutRoutePool { pool } => {
+                f.debug_struct("PutRoutePool").field("pool", pool).finish()
+            }
+            Self::SetProviderOverride { provider_id, route } => f
+                .debug_struct("SetProviderOverride")
+                .field("provider_id", provider_id)
+                .field("route", route)
+                .finish(),
+            Self::ClearProviderOverride { provider_id } => f
+                .debug_struct("ClearProviderOverride")
+                .field("provider_id", provider_id)
+                .finish(),
+            Self::FreezeRunRoute {
+                run_command_id,
+                route,
+            } => f
+                .debug_struct("FreezeRunRoute")
+                .field("run_command_id", run_command_id)
+                .field("route", route)
+                .finish(),
+            Self::ReleaseRunRoute { run_command_id } => f
+                .debug_struct("ReleaseRunRoute")
+                .field("run_command_id", run_command_id)
+                .finish(),
+            Self::SyncFrozenActiveRoutes { active_routes } => f
+                .debug_struct("SyncFrozenActiveRoutes")
+                .field("active_routes", active_routes)
+                .finish(),
+            Self::Close => f.write_str("Close"),
+        }
+    }
+}
+
+impl std::fmt::Debug for RouteOpsWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ListRoutes {
+                node_id,
+                workspace_id,
+            } => f
+                .debug_struct("ListRoutes")
+                .field("node_id", node_id)
+                .field("workspace_id", workspace_id)
+                .finish(),
+            Self::PersistProviderRouteOverride {
+                node_id,
+                workspace_id,
+                provider_id,
+                route,
+            } => f
+                .debug_struct("PersistProviderRouteOverride")
+                .field("node_id", node_id)
+                .field("workspace_id", workspace_id)
+                .field("provider_id", provider_id)
+                .field("route", route)
+                .finish(),
+            Self::SubscribeFeed {
+                node_id,
+                subscription_id,
+                first_port,
+                fetch_route,
+                ..
+            } => f
+                .debug_struct("SubscribeFeed")
+                .field("node_id", node_id)
+                .field("subscription_id", subscription_id)
+                .field("url", &"<redacted>")
+                .field("first_port", first_port)
+                .field("fetch_route", fetch_route)
+                .finish(),
+            Self::ImportFeed {
+                node_id,
+                subscription_id,
+                content,
+                first_port,
+                ..
+            } => f
+                .debug_struct("ImportFeed")
+                .field("node_id", node_id)
+                .field("subscription_id", subscription_id)
+                .field("url", &"<redacted>")
+                .field("content_bytes", &content.len())
+                .field("first_port", first_port)
+                .finish(),
+            Self::RefreshFeed {
+                node_id,
+                subscription_id,
+                fetch_route,
+            } => f
+                .debug_struct("RefreshFeed")
+                .field("node_id", node_id)
+                .field("subscription_id", subscription_id)
+                .field("fetch_route", fetch_route)
+                .finish(),
+            Self::EnableNode {
+                node_id,
+                route_node_id,
+                enabled,
+            } => f
+                .debug_struct("EnableNode")
+                .field("node_id", node_id)
+                .field("route_node_id", route_node_id)
+                .field("enabled", enabled)
+                .finish(),
+            Self::PutPool { node_id, pool } => f
+                .debug_struct("PutPool")
+                .field("node_id", node_id)
+                .field("pool", pool)
+                .finish(),
+        }
+    }
 }
 
 /// Replies returned to `RouteOps`.

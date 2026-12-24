@@ -144,6 +144,19 @@ impl UiFfiError {
         }
     }
 
+    /// Redacted JSON parse error for sensitive/private management payloads:
+    /// NEVER embeds raw Serde error messages that can echo secret strings or tokens.
+    fn redacted_invalid_json(context: &str, error: &serde_json::Error) -> Self {
+        Self::InvalidInput {
+            message: format!(
+                "invalid {context} JSON ({:?}) at line {}, column {}",
+                error.classify(),
+                error.line(),
+                error.column()
+            ),
+        }
+    }
+
     fn serialization(error: serde_json::Error) -> Self {
         Self::Serialization {
             message: error.to_string(),
@@ -459,12 +472,17 @@ struct ChildEntry {
     session: Weak<dyn ClosableSession>,
 }
 
+trait RetainedDrain: ClosableSession {
+    fn is_terminal(&self) -> bool;
+}
+
 #[derive(Default)]
 struct RegistryState {
     closing: bool,
     pending_factories: usize,
     children: Vec<ChildEntry>,
     closing_orphans: Vec<Arc<dyn ClosableSession>>,
+    retained_drains: Vec<Arc<dyn RetainedDrain>>,
     action_center: Option<Weak<TroveUiActionCenter>>,
     views: Vec<Weak<TroveUiView>>,
     view_editors: Vec<Weak<TroveUiViewEditor>>,
@@ -581,6 +599,12 @@ impl ChildRegistry {
         }
         for orphan in std::mem::take(&mut state.closing_orphans) {
             push_unique_session(&mut out, orphan);
+        }
+        for drain in std::mem::take(&mut state.retained_drains) {
+            if !drain.is_terminal() {
+                let erased: Arc<dyn ClosableSession> = drain;
+                push_unique_session(&mut out, erased);
+            }
         }
         out
     }
@@ -707,6 +731,7 @@ impl ChildRegistry {
         subscriptions: &Arc<TroveUiSubscriptions>,
     ) -> Result<(), UiFfiError> {
         let erased: Arc<dyn ClosableSession> = subscriptions.clone();
+        let drain: Arc<dyn RetainedDrain> = subscriptions.drain.clone();
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if state.closing {
             state.closing_orphans.push(erased);
@@ -716,16 +741,19 @@ impl ChildRegistry {
             .children
             .retain(|entry| entry.session.strong_count() > 0);
         state.subscriptions.retain(|w| w.strong_count() > 0);
+        state.retained_drains.retain(|d| !d.is_terminal());
         state.children.push(ChildEntry {
             tag: ChildTag::Subscriptions,
             session: Arc::downgrade(&erased),
         });
         state.subscriptions.push(Arc::downgrade(subscriptions));
+        state.retained_drains.push(drain);
         Ok(())
     }
 
     fn try_register_routes(&self, routes: &Arc<TroveUiRoutes>) -> Result<(), UiFfiError> {
         let erased: Arc<dyn ClosableSession> = routes.clone();
+        let drain: Arc<dyn RetainedDrain> = routes.drain.clone();
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if state.closing {
             state.closing_orphans.push(erased);
@@ -735,11 +763,13 @@ impl ChildRegistry {
             .children
             .retain(|entry| entry.session.strong_count() > 0);
         state.routes.retain(|w| w.strong_count() > 0);
+        state.retained_drains.retain(|d| !d.is_terminal());
         state.children.push(ChildEntry {
             tag: ChildTag::Routes,
             session: Arc::downgrade(&erased),
         });
         state.routes.push(Arc::downgrade(routes));
+        state.retained_drains.push(drain);
         Ok(())
     }
 
@@ -1672,12 +1702,10 @@ impl AppCoordinator {
 
     async fn broadcast_capabilities_and_editors(&self) {
         let capabilities = self.capabilities();
-        let can_control = (capabilities.local_management || capabilities.remote_management)
-            && !self.read_only_ceiling();
         self.broadcast_connection_intent(ConnectionIntent::UpdateCapabilities { capabilities })
             .await;
         for activity in self.registry.live_activities() {
-            let _ = activity.set_management_capabilities(can_control).await;
+            activity.sync_live_capabilities().await;
         }
         self.broadcast_management_ops_capabilities().await;
         self.broadcast_editor_permissions().await;
@@ -3211,27 +3239,37 @@ impl TroveUiApp {
         can_control_jobs: Option<bool>,
     ) -> Result<Arc<TroveUiActivity>, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
-        let effective_node = management_node_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                let state = self
-                    .coordinator
-                    .target_state
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner());
-                let (_, _, mgmt_node) = state.effective_management(&self.node_id);
-                mgmt_node.unwrap_or_else(|| self.node_id.clone())
-            });
-        let caps = self.coordinator.capabilities();
-        let authorized_control = (caps.local_management || caps.remote_management)
-            && !self.coordinator.read_only_ceiling();
+        if let Some(node) = &management_node_id
+            && node.contains('\0')
+        {
+            return Err(UiFfiError::invalid_input(
+                "management_node_id must not contain NUL",
+            ));
+        }
+        let (bound_node_id, initial_authority) = {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let (_, _, mgmt_node) = state.effective_management(&self.node_id);
+            let node = management_node_id
+                .and_then(|s| {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+                .unwrap_or_else(|| mgmt_node.unwrap_or_else(|| self.node_id.clone()));
+            let authority = state.authorize_target(&self.node_id, &node);
+            (node, authority)
+        };
         let effective_control = can_control_jobs
-            .map(|requested| requested && authorized_control)
-            .unwrap_or(authorized_control);
+            .map(|requested| requested && initial_authority.is_some())
+            .unwrap_or(initial_authority.is_some());
+        let bound_authority = Mutex::new(effective_control.then_some(initial_authority).flatten());
         let core_lib = self.core_library.clone();
         let drv_coord = self.coordinator.clone();
 
-        let initial = ActivitySession::new(effective_node, self.library.workspace_id())
+        let initial = ActivitySession::new(bound_node_id.clone(), self.library.workspace_id())
             .with_management_control(effective_control);
         let session = UiSession::start_from_store(
             Store::new(initial),
@@ -3282,6 +3320,11 @@ impl TroveUiApp {
         let handle = Arc::new(TroveUiActivity {
             session,
             coordinator: self.coordinator.clone(),
+            bound_node_id,
+            bound_authority,
+            requested_can_control: Mutex::new(can_control_jobs),
+            can_control: AtomicBool::new(effective_control),
+            revoked_by_retarget: AtomicBool::new(false),
             closed_flag: AtomicBool::new(false),
         });
         self.registry.try_register_activity(&handle)?;
@@ -3375,6 +3418,17 @@ impl TroveUiApp {
                 }
             },
         )?;
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let handle_dropped = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(PrivateHostDrain {
+            label: "subscriptions",
+            session: session.clone(),
+            work_tracker: work_tracker.clone(),
+            closed_flag: closed_flag.clone(),
+            handle_dropped: handle_dropped.clone(),
+            terminal: AtomicBool::new(false),
+            close_intent: || SubscriptionOpsIntent::Close,
+        });
         let handle = Arc::new(TroveUiSubscriptions {
             session,
             coordinator: self.coordinator.clone(),
@@ -3384,7 +3438,9 @@ impl TroveUiApp {
             can_manage: can_manage_flag,
             revoked_by_retarget: AtomicBool::new(false),
             work_tracker,
-            closed_flag: Arc::new(AtomicBool::new(false)),
+            closed_flag,
+            drain,
+            clock: Arc::new(portable_unix_ms),
         });
         self.registry.try_register_subscriptions(&handle)?;
         Ok(handle)
@@ -3479,6 +3535,17 @@ impl TroveUiApp {
                 }
             },
         )?;
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let handle_dropped = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(PrivateHostDrain {
+            label: "routes",
+            session: session.clone(),
+            work_tracker: work_tracker.clone(),
+            closed_flag: closed_flag.clone(),
+            handle_dropped: handle_dropped.clone(),
+            terminal: AtomicBool::new(false),
+            close_intent: || RouteOpsIntent::Close,
+        });
         let handle = Arc::new(TroveUiRoutes {
             session,
             coordinator: self.coordinator.clone(),
@@ -3488,7 +3555,8 @@ impl TroveUiApp {
             can_manage: can_manage_flag,
             revoked_by_retarget: AtomicBool::new(false),
             work_tracker,
-            closed_flag: Arc::new(AtomicBool::new(false)),
+            closed_flag,
+            drain,
         });
         self.registry.try_register_routes(&handle)?;
         Ok(handle)
@@ -3802,7 +3870,7 @@ impl TroveUiApp {
             )?
         };
         for view in self.registry.live_views() {
-            let _ = view.set_read_only_ceiling(read_only).await;
+            let _ = view.sync_live_permissions().await;
         }
         if let Some(ac) = self.registry.live_action_center() {
             let _ = ac
@@ -3835,7 +3903,9 @@ impl TroveUiApp {
             )?
         };
         for view in self.registry.live_views() {
-            let _ = view.set_write_authorization(can_write_views).await;
+            view.requested_write_authorization
+                .store(can_write_views, Ordering::Release);
+            let _ = view.sync_live_permissions().await;
         }
         self.coordinator.broadcast_editor_permissions().await;
         Ok(status_json)
@@ -4540,6 +4610,8 @@ impl TroveUiApp {
             effective_spec,
             directory_mount,
             viewport_anchor: Mutex::new(None),
+            requested_read_only: AtomicBool::new(false),
+            requested_write_authorization: AtomicBool::new(self.coordinator.can_write_views()),
             canonical_alias,
             watch_cancel,
             watch_task: Arc::new(Mutex::new(Some(watch_task))),
@@ -4984,12 +5056,32 @@ pub struct TroveUiView {
     effective_spec: Arc<Mutex<ViewSpec>>,
     directory_mount: Arc<Mutex<Option<DirectoryMountContext>>>,
     viewport_anchor: Mutex<Option<ViewViewportAnchor>>,
+    requested_read_only: AtomicBool,
+    requested_write_authorization: AtomicBool,
     canonical_alias: Option<BuiltinViewAlias>,
     watch_cancel: CancellationToken,
     watch_task: Arc<Mutex<Option<TaskHandle<()>>>>,
 }
 
 impl TroveUiView {
+    async fn sync_live_permissions(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let effective_ro = self.requested_read_only.load(Ordering::Acquire)
+            || self.coordinator.read_only_ceiling();
+        let effective_write = self.requested_write_authorization.load(Ordering::Acquire)
+            && self.coordinator.can_write_views()
+            && !effective_ro;
+        let _ = self
+            .session
+            .dispatch(ViewIntent::SetReadOnlyCeiling {
+                read_only: effective_ro,
+            })
+            .await?;
+        self.session
+            .dispatch(ViewIntent::SetWriteAuthorization {
+                can_write_views: effective_write,
+            })
+            .await
+    }
     fn canonical_alias(&self) -> Option<BuiltinViewAlias> {
         self.canonical_alias
     }
@@ -5146,15 +5238,13 @@ impl TroveUiView {
                 return Err(UiFfiError::invalid_json(orig_err));
             }
         };
-        let mut intent = trove_ui::driver::prepare_view_intent(intent);
-        match &mut intent {
+        let intent = trove_ui::driver::prepare_view_intent(intent);
+        match &intent {
             ViewIntent::SetReadOnlyCeiling { read_only } => {
-                *read_only = *read_only || self.coordinator.read_only_ceiling();
+                return self.set_read_only_ceiling(*read_only).await;
             }
             ViewIntent::SetWriteAuthorization { can_write_views } => {
-                *can_write_views = *can_write_views
-                    && self.coordinator.can_write_views()
-                    && !self.coordinator.read_only_ceiling();
+                return self.set_write_authorization(*can_write_views).await;
             }
             ViewIntent::ChangeQuery { spec, .. }
             | ViewIntent::SaveDefinition { spec }
@@ -5255,12 +5345,8 @@ impl TroveUiView {
         &self,
         read_only: bool,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let effective = read_only || self.coordinator.read_only_ceiling();
-        self.session
-            .dispatch(ViewIntent::SetReadOnlyCeiling {
-                read_only: effective,
-            })
-            .await
+        self.requested_read_only.store(read_only, Ordering::Release);
+        self.sync_live_permissions().await
     }
 
     /// Update whether this `ViewSession` holds view-definition write authorization.
@@ -5269,14 +5355,9 @@ impl TroveUiView {
         &self,
         can_write_views: bool,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let effective = can_write_views
-            && self.coordinator.can_write_views()
-            && !self.coordinator.read_only_ceiling();
-        self.session
-            .dispatch(ViewIntent::SetWriteAuthorization {
-                can_write_views: effective,
-            })
-            .await
+        self.requested_write_authorization
+            .store(can_write_views, Ordering::Release);
+        self.sync_live_permissions().await
     }
 
     /// Build the exact Rust `MediaSequenceSource` JSON reflecting this view's active mode
@@ -6868,6 +6949,11 @@ fn serialize_activity_snapshot(
 pub struct TroveUiActivity {
     session: UiSession<ActivitySession>,
     coordinator: Arc<AppCoordinator>,
+    bound_node_id: String,
+    bound_authority: Mutex<Option<(ManagementScope, u64)>>,
+    requested_can_control: Mutex<Option<bool>>,
+    can_control: AtomicBool,
+    revoked_by_retarget: AtomicBool,
     closed_flag: AtomicBool,
 }
 
@@ -6876,11 +6962,97 @@ impl TroveUiActivity {
         self.closed_flag.load(Ordering::Acquire)
     }
 
-    fn effective_job_control(&self, requested: bool) -> bool {
-        let caps = self.coordinator.capabilities();
-        let authorized = (caps.local_management || caps.remote_management)
-            && !self.coordinator.read_only_ceiling();
-        requested && authorized
+    fn can_control_jobs_now(&self) -> bool {
+        if self.is_closed()
+            || self.revoked_by_retarget.load(Ordering::Acquire)
+            || !self.can_control.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let requested = *self
+            .requested_can_control
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if requested == Some(false) {
+            return false;
+        }
+        let bound = self
+            .bound_authority
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some((bound_scope, bound_epoch)) = *bound else {
+            return false;
+        };
+        let Some((live_scope, live_epoch)) = self.coordinator.authorize_target(&self.bound_node_id)
+        else {
+            return false;
+        };
+        bound_scope == live_scope && bound_epoch == live_epoch
+    }
+
+    async fn sync_live_capabilities_inner(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if self.is_closed() {
+            return self.session.snapshot();
+        }
+        let live_auth = self.coordinator.authorize_target(&self.bound_node_id);
+        let retargeted_away = self
+            .coordinator
+            .target_retargeted_away_from(&self.bound_node_id);
+        let requested = *self
+            .requested_can_control
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let next = {
+            let mut bound = self
+                .bound_authority
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if self.revoked_by_retarget.load(Ordering::Acquire) {
+                false
+            } else {
+                let scope_changed = match (*bound, live_auth) {
+                    (Some((prev_scope, _)), Some((next_scope, _))) => prev_scope != next_scope,
+                    _ => false,
+                };
+                if bound.is_some() && (retargeted_away || scope_changed) {
+                    self.revoked_by_retarget.store(true, Ordering::Release);
+                    *bound = None;
+                    false
+                } else {
+                    let allowed = requested
+                        .map(|req| req && live_auth.is_some())
+                        .unwrap_or(live_auth.is_some());
+                    if allowed {
+                        *bound = live_auth;
+                    } else if live_auth.is_none() {
+                        *bound = None;
+                    }
+                    allowed
+                }
+            }
+        };
+        self.can_control.store(next, Ordering::Release);
+        self.session
+            .dispatch(ActivityIntent::SetManagementCapabilities {
+                can_control_jobs: next,
+            })
+            .await
+    }
+
+    async fn sync_live_capabilities(&self) {
+        let _ = self.sync_live_capabilities_inner().await;
+    }
+
+    fn require_job_control(&self) -> Result<(), UiFfiError> {
+        if !self.can_control_jobs_now() {
+            return Err(UiFfiError::PermissionDenied {
+                message: format!(
+                    "activity job control on node '{}' requires matching management authorization and writable app state",
+                    self.bound_node_id
+                ),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -6910,7 +7082,7 @@ impl TroveUiActivity {
         &self,
         intent_json: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let mut intent: ActivityIntent =
+        let intent: ActivityIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         if matches!(intent, ActivityIntent::SetNodeId { .. }) {
             return Err(UiFfiError::PermissionDenied {
@@ -6919,13 +7091,25 @@ impl TroveUiActivity {
                         .into(),
             });
         }
-        if let ActivityIntent::SetManagementCapabilities {
-            ref mut can_control_jobs,
-        } = intent
-        {
-            *can_control_jobs = self.effective_job_control(*can_control_jobs);
+        if let ActivityIntent::SetManagementCapabilities { can_control_jobs } = intent {
+            return self.set_management_capabilities(can_control_jobs).await;
         }
-        self.session.dispatch(intent).await
+        let is_job_control = matches!(
+            intent,
+            ActivityIntent::PauseJob { .. }
+                | ActivityIntent::ResumeJob { .. }
+                | ActivityIntent::CancelJob { .. }
+        );
+        if is_job_control && let Err(err) = self.require_job_control() {
+            self.sync_live_capabilities().await;
+            return Err(err);
+        }
+        let envelope = self.session.dispatch(intent).await?;
+        if is_job_control && !self.can_control_jobs_now() {
+            self.sync_live_capabilities().await;
+            return self.session.snapshot();
+        }
+        Ok(envelope)
     }
 
     pub fn pending_work_json(&self) -> Result<String, UiFfiError> {
@@ -6961,9 +7145,19 @@ impl TroveUiActivity {
                 "run_command_id must be non-empty",
             ));
         }
-        self.session
+        if let Err(err) = self.require_job_control() {
+            self.sync_live_capabilities().await;
+            return Err(err);
+        }
+        let envelope = self
+            .session
             .dispatch(ActivityIntent::PauseJob { run_command_id })
-            .await
+            .await?;
+        if !self.can_control_jobs_now() {
+            self.sync_live_capabilities().await;
+            return self.session.snapshot();
+        }
+        Ok(envelope)
     }
 
     pub async fn resume_job(
@@ -6975,9 +7169,19 @@ impl TroveUiActivity {
                 "run_command_id must be non-empty",
             ));
         }
-        self.session
+        if let Err(err) = self.require_job_control() {
+            self.sync_live_capabilities().await;
+            return Err(err);
+        }
+        let envelope = self
+            .session
             .dispatch(ActivityIntent::ResumeJob { run_command_id })
-            .await
+            .await?;
+        if !self.can_control_jobs_now() {
+            self.sync_live_capabilities().await;
+            return self.session.snapshot();
+        }
+        Ok(envelope)
     }
 
     pub async fn cancel_job(
@@ -6989,21 +7193,30 @@ impl TroveUiActivity {
                 "run_command_id must be non-empty",
             ));
         }
-        self.session
+        if let Err(err) = self.require_job_control() {
+            self.sync_live_capabilities().await;
+            return Err(err);
+        }
+        let envelope = self
+            .session
             .dispatch(ActivityIntent::CancelJob { run_command_id })
-            .await
+            .await?;
+        if !self.can_control_jobs_now() {
+            self.sync_live_capabilities().await;
+            return self.session.snapshot();
+        }
+        Ok(envelope)
     }
 
     pub async fn set_management_capabilities(
         &self,
         can_control_jobs: bool,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let effective = self.effective_job_control(can_control_jobs);
-        self.session
-            .dispatch(ActivityIntent::SetManagementCapabilities {
-                can_control_jobs: effective,
-            })
-            .await
+        *self
+            .requested_can_control
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(can_control_jobs);
+        self.sync_live_capabilities_inner().await
     }
 
     /// Return the exact D06 `BatchViewOpenContext` JSON for the active `view_this_batch`, if any.
@@ -7088,6 +7301,83 @@ impl Drop for TroveUiActivity {
 // Host-driven management work tracker (shared by TroveUiSubscriptions & TroveUiRoutes)
 // ============================================================================
 
+/// Trusted portable wall-clock sample in Unix milliseconds (works on both native and wasm32).
+fn portable_unix_ms() -> Option<u64> {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
+/// Sanitize host-supplied error diagnostics so arbitrary host failure strings carrying
+/// raw URLs, credentials, headers, or import payloads NEVER enter observable snapshots.
+fn sanitize_management_diagnostic(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "management host error".into();
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let contains_sensitive = trimmed.len() > 240
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || lowered.contains("://")
+        || lowered.contains("token=")
+        || lowered.contains("auth=")
+        || lowered.contains("apikey=")
+        || lowered.contains("api_key=")
+        || lowered.contains("key=")
+        || lowered.contains("secret")
+        || lowered.contains("password")
+        || lowered.contains("bearer ")
+        || lowered.contains("x-trove-management")
+        || lowered.contains("authorization:")
+        || lowered.contains("-----begin ")
+        || lowered.contains("proxies:");
+    if contains_sensitive {
+        "management host request failed (details redacted)".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn sanitize_ui_error(error: &mut UiError) {
+    error.message = sanitize_management_diagnostic(&error.message);
+}
+
+fn sanitize_subscription_reply(reply: &mut SubscriptionOpsReply) {
+    match reply {
+        SubscriptionOpsReply::Failed { error, .. }
+        | SubscriptionOpsReply::RunNowFailed { error, .. }
+        | SubscriptionOpsReply::PaidSyncApplyFailed { error, .. } => sanitize_ui_error(error),
+        SubscriptionOpsReply::RunNowReceipt { state, .. } => match state {
+            trove_ui::RunNowState::Deferred { reason, .. }
+            | trove_ui::RunNowState::Rejected { reason, .. } => {
+                *reason = sanitize_management_diagnostic(reason);
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn sanitize_route_reply(reply: &mut RouteOpsReply) {
+    match reply {
+        RouteOpsReply::Failed { error, .. } => sanitize_ui_error(error),
+        RouteOpsReply::RoutesLoaded { catalog, .. } => {
+            if let Some(failure) = catalog.failure.as_mut() {
+                *failure = sanitize_management_diagnostic(failure);
+            }
+            for sub in &mut catalog.subscriptions {
+                sub.masked_label = trove_ui::mask_route_subscription_label(&sub.subscription_id);
+                if let Some(err) = sub.last_error.as_mut() {
+                    *err = sanitize_management_diagnostic(err);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Wrapper for write-only sensitive host work payloads (`url`, tokens, import bytes)
 /// ensuring `Debug` formatting NEVER leaks raw payload contents into logs or diagnostics.
 struct SensitivePayload<W>(W);
@@ -7105,6 +7395,21 @@ enum HostWorkState {
     Claimed,
     CancelRequested,
     InFlightIrreversible,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaimPermission {
+    Closed,
+    ReadOnly,
+    ReadWrite,
+}
+
+enum ClaimedReplyTake<R> {
+    Ready { tx: oneshot::Sender<R> },
+    SettleOnly,
+    Unclaimed,
+    UnknownOrReplayed,
+    MismatchedReply,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -7139,6 +7444,7 @@ struct TrackedHostWork<W, M, R, E> {
     irreversible_once_claimed: bool,
     state: HostWorkState,
     cancel_notified: bool,
+    completed: bool,
     cancel_meta: M,
     expected: E,
     reply_tx: Option<oneshot::Sender<R>>,
@@ -7158,8 +7464,22 @@ impl<W, M, R, E> std::fmt::Debug for TrackedHostWork<W, M, R, E> {
     }
 }
 
+struct TrackerEntries<W, M, R, E> {
+    closing: bool,
+    map: BTreeMap<TaskId, TrackedHostWork<W, M, R, E>>,
+}
+
+impl<W, M, R, E> std::fmt::Debug for TrackerEntries<W, M, R, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackerEntries")
+            .field("closing", &self.closing)
+            .field("map", &self.map)
+            .finish()
+    }
+}
+
 struct HostWorkTracker<W, M, R, E> {
-    entries: Mutex<BTreeMap<TaskId, TrackedHostWork<W, M, R, E>>>,
+    entries: Mutex<TrackerEntries<W, M, R, E>>,
     completion_waiters: Mutex<BTreeMap<TaskId, oneshot::Sender<()>>>,
     in_flight_settlements: AtomicUsize,
     settled_notify: Notify,
@@ -7198,7 +7518,10 @@ where
 {
     fn new(classify_fn: fn(&W) -> ClassifiedHostWork<M>, expected_fn: fn(&W) -> E) -> Self {
         Self {
-            entries: Mutex::new(BTreeMap::new()),
+            entries: Mutex::new(TrackerEntries {
+                closing: false,
+                map: BTreeMap::new(),
+            }),
             completion_waiters: Mutex::new(BTreeMap::new()),
             in_flight_settlements: AtomicUsize::new(0),
             settled_notify: Notify::new(),
@@ -7217,7 +7540,10 @@ where
         let expected = (self.expected_fn)(work);
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        entries.insert(
+        if entries.closing {
+            return;
+        }
+        entries.map.insert(
             id,
             TrackedHostWork {
                 work: Some(SensitivePayload(work.clone())),
@@ -7226,6 +7552,7 @@ where
                 irreversible_once_claimed: classified.irreversible_once_claimed,
                 state: HostWorkState::Queued,
                 cancel_notified: false,
+                completed: false,
                 cancel_meta: classified.cancel_meta,
                 expected,
                 reply_tx: Some(reply_tx),
@@ -7238,24 +7565,52 @@ where
         self.entries
             .lock()
             .unwrap_or_else(|err| err.into_inner())
+            .map
             .get_mut(&id)
             .and_then(|entry| entry.reply_rx.take())
     }
 
-    fn expected_for(&self, id: TaskId) -> Option<E> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(&id)
-            .map(|entry| entry.expected.clone())
-    }
-
-    fn take_reply_tx(&self, id: TaskId) -> Option<oneshot::Sender<R>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get_mut(&id)
-            .and_then(|entry| entry.reply_tx.take())
+    /// Atomically verify that `id` is in a claimed lifecycle state (rejecting queued,
+    /// unknown, or replayed completions), validate the reply against `expected`, and
+    /// consume its reply channel.
+    fn take_claimed_reply(
+        &self,
+        id: TaskId,
+        validate: impl FnOnce(&E) -> bool,
+    ) -> ClaimedReplyTake<R> {
+        let mut notify = false;
+        let outcome = {
+            let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+            let Some(entry) = entries.map.get_mut(&id) else {
+                return ClaimedReplyTake::UnknownOrReplayed;
+            };
+            if entry.state == HostWorkState::Queued {
+                return ClaimedReplyTake::Unclaimed;
+            }
+            if entry.completed {
+                return ClaimedReplyTake::UnknownOrReplayed;
+            }
+            if !validate(&entry.expected) {
+                return ClaimedReplyTake::MismatchedReply;
+            }
+            if let Some(tx) = entry.reply_tx.take() {
+                entry.completed = true;
+                ClaimedReplyTake::Ready { tx }
+            } else if matches!(
+                entry.state,
+                HostWorkState::CancelRequested | HostWorkState::InFlightIrreversible
+            ) {
+                entries.map.remove(&id);
+                notify = true;
+                ClaimedReplyTake::SettleOnly
+            } else {
+                ClaimedReplyTake::UnknownOrReplayed
+            }
+        };
+        if notify {
+            self.settled_notify.notify_waiters();
+        }
+        outcome
     }
 
     fn register_completion_waiter(&self, id: TaskId, done: oneshot::Sender<()>) {
@@ -7277,6 +7632,7 @@ where
             .entries
             .lock()
             .unwrap_or_else(|err| err.into_inner())
+            .map
             .remove(&id)
             .is_some();
         if let Some(done) = self
@@ -7297,13 +7653,13 @@ where
         let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
         let mut should_notify = false;
         let mut emit_cancel = false;
-        if let Some(entry) = entries.get_mut(&id) {
+        if let Some(entry) = entries.map.get_mut(&id) {
             // Drop any unsent reply channel since Engine cancelled its task token.
             let _ = entry.reply_tx.take();
             let _ = entry.reply_rx.take();
             emit_cancel = !entry.cancel_notified;
             if entry.state == HostWorkState::Queued {
-                entries.remove(&id);
+                entries.map.remove(&id);
                 should_notify = true;
             } else {
                 if entry.state == HostWorkState::Claimed {
@@ -7319,22 +7675,28 @@ where
         emit_cancel
     }
 
+    /// Remove the received task from `entries` BEFORE snapshot projection so the projected
+    /// snapshot excludes the completed task while including any follow-up `Effect::Run`.
+    /// Waiters are NOT woken here; `after_published` wakes them strictly AFTER publish.
     fn on_received(&self, id: TaskId) {
-        let removed = self
-            .entries
+        self.entries
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .remove(&id)
-            .is_some();
-        if let Some(done) = self
-            .completion_waiters
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(&id)
-        {
-            let _ = done.send(());
-        }
-        if removed {
+            .map
+            .remove(&id);
+    }
+
+    /// Wake completion and drain waiters STRICTLY AFTER `state.publish_now()` succeeds.
+    fn after_published(&self, received_id: Option<TaskId>) {
+        if let Some(id) = received_id {
+            if let Some(done) = self
+                .completion_waiters
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&id)
+            {
+                let _ = done.send(());
+            }
             self.settled_notify.notify_waiters();
         }
     }
@@ -7355,6 +7717,7 @@ where
     fn snapshot_entries(&self) -> Vec<RedactedPendingWorkEntry> {
         let entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
         entries
+            .map
             .iter()
             .map(|(task_id, entry)| RedactedPendingWorkEntry {
                 task_id: *task_id,
@@ -7366,10 +7729,23 @@ where
             .collect()
     }
 
-    fn claim_pending(&self, allow_writes: bool) -> Vec<ClaimedWorkDirective<W>> {
+    /// Linearize closure check, authorization/epoch validation, and one-shot payload
+    /// extraction under a single synchronized lock acquisition.
+    fn claim_pending_authorized(
+        &self,
+        authorize: impl FnOnce() -> ClaimPermission,
+    ) -> Vec<ClaimedWorkDirective<W>> {
         let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        if entries.closing {
+            return Vec::new();
+        }
+        let allow_writes = match authorize() {
+            ClaimPermission::Closed => return Vec::new(),
+            ClaimPermission::ReadOnly => false,
+            ClaimPermission::ReadWrite => true,
+        };
         let mut claimed = Vec::new();
-        for (task_id, entry) in entries.iter_mut() {
+        for (task_id, entry) in entries.map.iter_mut() {
             if entry.state != HostWorkState::Queued {
                 continue;
             }
@@ -7390,13 +7766,14 @@ where
     fn revoke_writes(&self) -> RevokedWorkPlan<M, R> {
         let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
         let queued_write_ids: Vec<TaskId> = entries
+            .map
             .iter()
             .filter(|(_, e)| e.is_write && e.state == HostWorkState::Queued)
             .map(|(id, _)| *id)
             .collect();
         let mut cancelled_queued_writes = Vec::with_capacity(queued_write_ids.len());
         for id in queued_write_ids {
-            if let Some(mut entry) = entries.remove(&id) {
+            if let Some(mut entry) = entries.map.remove(&id) {
                 // Explicitly drop executable payload before returning.
                 let _ = entry.work.take();
                 cancelled_queued_writes.push((id, entry.cancel_meta, entry.reply_tx.take()));
@@ -7404,7 +7781,7 @@ where
         }
         let mut cancel_requested_claimed = Vec::new();
         let mut in_flight_irreversible = Vec::new();
-        for (id, entry) in entries.iter_mut() {
+        for (id, entry) in entries.map.iter_mut() {
             if !entry.is_write {
                 continue;
             }
@@ -7435,14 +7812,16 @@ where
 
     fn begin_close_all(&self) -> (Vec<TaskId>, Vec<TaskId>) {
         let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        entries.closing = true;
         let queued_ids: Vec<TaskId> = entries
+            .map
             .iter()
             .filter(|(_, e)| e.state == HostWorkState::Queued)
             .map(|(id, _)| *id)
             .collect();
         let mut cancel_to_emit = Vec::new();
         for id in queued_ids {
-            if let Some(mut entry) = entries.remove(&id) {
+            if let Some(mut entry) = entries.map.remove(&id) {
                 let _ = entry.work.take();
                 let _ = entry.reply_tx.take();
                 if !entry.cancel_notified {
@@ -7451,7 +7830,7 @@ where
             }
         }
         let mut remaining_in_flight = Vec::new();
-        for (id, entry) in entries.iter_mut() {
+        for (id, entry) in entries.map.iter_mut() {
             if entry.state == HostWorkState::Claimed {
                 entry.state = HostWorkState::CancelRequested;
             }
@@ -7470,10 +7849,12 @@ where
         let removed = {
             let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
             let can_ack = entries
+                .map
                 .get(&id)
                 .is_some_and(|e| e.state != HostWorkState::Queued);
             if can_ack {
                 entries
+                    .map
                     .remove(&id)
                     .map(|mut e| (e.cancel_meta, e.reply_tx.take()))
             } else {
@@ -7490,19 +7871,28 @@ where
         self.entries
             .lock()
             .unwrap_or_else(|err| err.into_inner())
+            .map
             .keys()
             .copied()
             .collect()
     }
 
-    async fn wait_all_settled(&self) {
+    fn is_fully_settled(&self) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        entries.map.is_empty() && self.in_flight_settlements.load(Ordering::Acquire) == 0
+    }
+
+    async fn wait_settled_or_handle_dropped(&self, handle_dropped: &AtomicBool) {
         loop {
             let notified = self.settled_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-                if entries.is_empty() && self.in_flight_settlements.load(Ordering::Acquire) == 0 {
+                let in_flight = self.in_flight_settlements.load(Ordering::Acquire);
+                if in_flight == 0
+                    && (entries.map.is_empty() || handle_dropped.load(Ordering::Acquire))
+                {
                     return;
                 }
             }
@@ -7518,6 +7908,202 @@ where
             return false;
         }
         done_rx.await.is_ok()
+    }
+}
+
+/// Independently owned drain handle retained in `ChildRegistry` until terminal settlement
+/// so dropping a `TroveUiSubscriptions` or `TroveUiRoutes` handle with claimed work
+/// CANNOT bypass application close drain or abandon unsettled host tasks.
+struct PrivateHostDrain<F, W, M, R, E>
+where
+    F: rust_state::RuntimeFeature + 'static,
+    W: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
+    M: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
+    R: SendOutsideWasm + SyncOutsideWasm + 'static,
+    E: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
+{
+    label: &'static str,
+    session: UiSession<F>,
+    work_tracker: Arc<HostWorkTracker<W, M, R, E>>,
+    closed_flag: Arc<AtomicBool>,
+    handle_dropped: Arc<AtomicBool>,
+    terminal: AtomicBool,
+    close_intent: fn() -> F::Intent,
+}
+
+impl<F, W, M, R, E> PrivateHostDrain<F, W, M, R, E>
+where
+    F: rust_state::RuntimeFeature + 'static,
+    F::Intent: SendOutsideWasm + 'static,
+    F::View: Clone + Serialize + SendOutsideWasm + SyncOutsideWasm + 'static,
+    F::Fact: Serialize,
+    F::Work: Clone + Serialize + SyncOutsideWasm,
+    F::Reply: Clone + PartialEq + SyncOutsideWasm,
+    W: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
+    M: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
+    R: SendOutsideWasm + SyncOutsideWasm + 'static,
+    E: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
+{
+    async fn emit_close_cancellations(&self, is_view_closed: impl FnOnce(&F::View) -> bool) {
+        let already_closed = self
+            .session
+            .current_view()
+            .is_ok_and(|v| is_view_closed(&v));
+        if !already_closed {
+            let _ = self.session.cleanup((self.close_intent)()).await;
+        }
+        let (cancel_to_emit, _) = self.work_tracker.begin_close_all();
+        let facts = self.session.fact_sender();
+        for task_id in cancel_to_emit {
+            facts.push(UiFactEvent {
+                cursor: 0,
+                kind: "work.cancel_task".into(),
+                json: serde_json::json!({
+                    "task_id": task_id,
+                    "reason": "session_closing",
+                })
+                .to_string(),
+            });
+        }
+        let _ = self.session.republish_snapshot().await;
+    }
+
+    async fn close_with(&self, is_view_closed: fn(&F::View) -> bool) -> UiCloseReport {
+        self.closed_flag.store(true, Ordering::Release);
+        let label = self.label;
+        let session = self.session.clone();
+        let work_tracker = self.work_tracker.clone();
+        let closed_flag = self.closed_flag.clone();
+        let handle_dropped = self.handle_dropped.clone();
+        let close_intent = self.close_intent;
+        let report = self
+            .session
+            .close_once(async move {
+                closed_flag.store(true, Ordering::Release);
+                let mut errors = Vec::new();
+                let already_closed = session.current_view().is_ok_and(|v| is_view_closed(&v));
+                if !already_closed {
+                    let _ = session.cleanup(close_intent()).await;
+                }
+                let (cancel_to_emit, _) = work_tracker.begin_close_all();
+                let facts = session.fact_sender();
+                for task_id in cancel_to_emit {
+                    facts.push(UiFactEvent {
+                        cursor: 0,
+                        kind: "work.cancel_task".into(),
+                        json: serde_json::json!({
+                            "task_id": task_id,
+                            "reason": "session_closing",
+                        })
+                        .to_string(),
+                    });
+                }
+                let _ = session.republish_snapshot().await;
+
+                // Retain the session and acknowledgement channel until ALL claimed tasks
+                // and in-flight settlements complete. Never abandon live claimed work on a
+                // wall-clock timeout. Only if the last public handle was dropped while
+                // claimed tasks remained (making acknowledgement impossible) do we surface
+                // an explicit non-clean error after in-flight settlements drain.
+                loop {
+                    if work_tracker.is_fully_settled() {
+                        break;
+                    }
+                    let _ = weft_core::timeout(
+                        MANAGEMENT_OPS_CLOSE_TIMEOUT,
+                        work_tracker.wait_settled_or_handle_dropped(&handle_dropped),
+                    )
+                    .await;
+                    if work_tracker.is_fully_settled() {
+                        break;
+                    }
+                    if handle_dropped.load(Ordering::Acquire)
+                        && work_tracker.in_flight_settlements.load(Ordering::Acquire) == 0
+                    {
+                        let remaining = work_tracker.remaining_task_ids();
+                        if !remaining.is_empty() {
+                            errors.push(format!(
+                                "{label} handle dropped with {} unsettled claimed host task(s): {:?}",
+                                remaining.len(),
+                                remaining
+                            ));
+                        }
+                        break;
+                    }
+                }
+                let shutdown = session.shutdown().await;
+                errors.extend(shutdown.errors);
+                UiCloseReport {
+                    clean: errors.is_empty(),
+                    errors,
+                }
+            })
+            .await;
+        self.terminal.store(true, Ordering::Release);
+        report
+    }
+
+    fn on_handle_drop(&self) {
+        self.closed_flag.store(true, Ordering::Release);
+        self.handle_dropped.store(true, Ordering::Release);
+        let (cancel_to_emit, _) = self.work_tracker.begin_close_all();
+        let facts = self.session.fact_sender();
+        for task_id in cancel_to_emit {
+            facts.push(UiFactEvent {
+                cursor: 0,
+                kind: "work.cancel_task".into(),
+                json: serde_json::json!({
+                    "task_id": task_id,
+                    "reason": "session_dropped",
+                })
+                .to_string(),
+            });
+        }
+        self.work_tracker.settled_notify.notify_waiters();
+    }
+}
+
+impl ClosableSession
+    for PrivateHostDrain<
+        SubscriptionOps,
+        SubscriptionOpsWork,
+        SubscriptionCancelMeta,
+        SubscriptionOpsReply,
+        SubscriptionOpsExpected,
+    >
+{
+    fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
+        Box::pin(self.close_with(|v| v.closed))
+    }
+}
+
+impl RetainedDrain
+    for PrivateHostDrain<
+        SubscriptionOps,
+        SubscriptionOpsWork,
+        SubscriptionCancelMeta,
+        SubscriptionOpsReply,
+        SubscriptionOpsExpected,
+    >
+{
+    fn is_terminal(&self) -> bool {
+        self.terminal.load(Ordering::Acquire)
+    }
+}
+
+impl ClosableSession
+    for PrivateHostDrain<RouteOps, RouteOpsWork, RouteCancelMeta, RouteOpsReply, RouteOpsExpected>
+{
+    fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
+        Box::pin(self.close_with(|v| v.closed))
+    }
+}
+
+impl RetainedDrain
+    for PrivateHostDrain<RouteOps, RouteOpsWork, RouteCancelMeta, RouteOpsReply, RouteOpsExpected>
+{
+    fn is_terminal(&self) -> bool {
+        self.terminal.load(Ordering::Acquire)
     }
 }
 
@@ -7540,6 +8126,10 @@ where
 
     fn on_received(&self, id: TaskId) {
         self.0.on_received(id);
+    }
+
+    fn after_published(&self, received_id: Option<TaskId>) {
+        self.0.after_published(received_id);
     }
 
     fn format_work_fact(&self, id: TaskId, work: &W) -> Option<UiFactEvent> {
@@ -7719,10 +8309,226 @@ fn validate_subscription_reply(
     }
 }
 
+/// Allowlisted metadata summary for `SubscriptionOpsWork` exposed in observable
+/// snapshots and `facts()`. NEVER serializes executable drafts, configs, or credentials.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RedactedSubscriptionOpsWork<'a> {
+    ListProviderGroups {
+        node_id: &'a str,
+        workspace_id: &'a str,
+    },
+    ListGroupSubscriptions {
+        node_id: &'a str,
+        workspace_id: &'a str,
+        provider_id: &'a str,
+        after: &'a str,
+        limit: u32,
+    },
+    EnsureSubscription {
+        command_id: &'a str,
+        workspace_id: &'a str,
+        provider_id: &'a str,
+        draft_redacted: bool,
+    },
+    UpdateSubscription {
+        command_id: &'a str,
+        workspace_id: &'a str,
+        subscription_id: &'a str,
+        expected_revision: u64,
+        config_redacted: bool,
+    },
+    SetSubscriptionEnabled {
+        command_id: &'a str,
+        workspace_id: &'a str,
+        subscription_id: &'a str,
+        enabled: bool,
+        clear_credential_pause: bool,
+    },
+    RunSubscriptionNow {
+        request_id: &'a str,
+        workspace_id: &'a str,
+        subscription_id: &'a str,
+        expected_revision: u64,
+        defer: bool,
+        query: bool,
+        cancel: bool,
+    },
+    PreviewPaidSync {
+        workspace_id: &'a str,
+        provider_id: &'a str,
+        account_id: &'a str,
+        route: &'a RouteChoiceValue,
+    },
+    ApplyPaidSync {
+        expires_at_ms: u64,
+        command_id: &'a str,
+        preview_id: &'a str,
+        node_id: &'a str,
+        workspace_id: &'a str,
+        provider: &'a str,
+        account_id: &'a str,
+        batch_id: &'a str,
+        rule_version: u64,
+        pause_missing: bool,
+        expect_complete: bool,
+    },
+    ListSubscriptionRuns {
+        workspace_id: &'a str,
+        subscription_id: &'a str,
+    },
+    RefreshSubscriptionStats {
+        node_id: &'a str,
+        workspace_id: &'a str,
+        provider_id: &'a str,
+        subscription_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target_run_command_id: Option<&'a str>,
+        attempt: u32,
+    },
+}
+
+fn redact_subscription_work(work: &SubscriptionOpsWork) -> RedactedSubscriptionOpsWork<'_> {
+    match work {
+        SubscriptionOpsWork::ListProviderGroups {
+            node_id,
+            workspace_id,
+        } => RedactedSubscriptionOpsWork::ListProviderGroups {
+            node_id,
+            workspace_id,
+        },
+        SubscriptionOpsWork::ListGroupSubscriptions {
+            node_id,
+            workspace_id,
+            provider_id,
+            after,
+            limit,
+        } => RedactedSubscriptionOpsWork::ListGroupSubscriptions {
+            node_id,
+            workspace_id,
+            provider_id,
+            after,
+            limit: *limit,
+        },
+        SubscriptionOpsWork::EnsureSubscription {
+            command_id,
+            workspace_id,
+            draft,
+        } => RedactedSubscriptionOpsWork::EnsureSubscription {
+            command_id,
+            workspace_id,
+            provider_id: &draft.source_provider,
+            draft_redacted: true,
+        },
+        SubscriptionOpsWork::UpdateSubscription {
+            command_id,
+            workspace_id,
+            subscription_id,
+            expected_revision,
+            ..
+        } => RedactedSubscriptionOpsWork::UpdateSubscription {
+            command_id,
+            workspace_id,
+            subscription_id,
+            expected_revision: *expected_revision,
+            config_redacted: true,
+        },
+        SubscriptionOpsWork::SetSubscriptionEnabled {
+            command_id,
+            workspace_id,
+            subscription_id,
+            enabled,
+            clear_credential_pause,
+        } => RedactedSubscriptionOpsWork::SetSubscriptionEnabled {
+            command_id,
+            workspace_id,
+            subscription_id,
+            enabled: *enabled,
+            clear_credential_pause: *clear_credential_pause,
+        },
+        SubscriptionOpsWork::RunSubscriptionNow {
+            request_id,
+            workspace_id,
+            subscription_id,
+            expected_revision,
+            defer,
+            query,
+            cancel,
+        } => RedactedSubscriptionOpsWork::RunSubscriptionNow {
+            request_id,
+            workspace_id,
+            subscription_id,
+            expected_revision: *expected_revision,
+            defer: *defer,
+            query: *query,
+            cancel: *cancel,
+        },
+        SubscriptionOpsWork::PreviewPaidSync {
+            workspace_id,
+            provider_id,
+            account_id,
+            route,
+        } => RedactedSubscriptionOpsWork::PreviewPaidSync {
+            workspace_id,
+            provider_id,
+            account_id,
+            route,
+        },
+        SubscriptionOpsWork::ApplyPaidSync {
+            expires_at_ms,
+            command_id,
+            preview_id,
+            node_id,
+            workspace_id,
+            provider,
+            account_id,
+            batch_id,
+            rule_version,
+            pause_missing,
+            expect_complete,
+        } => RedactedSubscriptionOpsWork::ApplyPaidSync {
+            expires_at_ms: *expires_at_ms,
+            command_id,
+            preview_id,
+            node_id,
+            workspace_id,
+            provider,
+            account_id,
+            batch_id,
+            rule_version: *rule_version,
+            pause_missing: *pause_missing,
+            expect_complete: *expect_complete,
+        },
+        SubscriptionOpsWork::ListSubscriptionRuns {
+            workspace_id,
+            subscription_id,
+        } => RedactedSubscriptionOpsWork::ListSubscriptionRuns {
+            workspace_id,
+            subscription_id,
+        },
+        SubscriptionOpsWork::RefreshSubscriptionStats {
+            node_id,
+            workspace_id,
+            provider_id,
+            subscription_id,
+            target_run_command_id,
+            attempt,
+        } => RedactedSubscriptionOpsWork::RefreshSubscriptionStats {
+            node_id,
+            workspace_id,
+            provider_id,
+            subscription_id,
+            target_run_command_id: target_run_command_id.as_deref(),
+            attempt: *attempt,
+        },
+    }
+}
+
 fn classify_subscription_work(
     work: &SubscriptionOpsWork,
 ) -> ClassifiedHostWork<SubscriptionCancelMeta> {
-    let summary = serde_json::to_value(work).unwrap_or(serde_json::Value::Null);
+    let redacted = redact_subscription_work(work);
+    let summary = serde_json::to_value(&redacted).unwrap_or(serde_json::Value::Null);
     let work_tag = summary
         .get("kind")
         .and_then(serde_json::Value::as_str)
@@ -7874,6 +8680,16 @@ pub struct TroveUiSubscriptions {
         >,
     >,
     closed_flag: Arc<AtomicBool>,
+    drain: Arc<
+        PrivateHostDrain<
+            SubscriptionOps,
+            SubscriptionOpsWork,
+            SubscriptionCancelMeta,
+            SubscriptionOpsReply,
+            SubscriptionOpsExpected,
+        >,
+    >,
+    clock: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 
 impl TroveUiSubscriptions {
@@ -7888,14 +8704,29 @@ impl TroveUiSubscriptions {
         {
             return false;
         }
-        let Some((live_scope, _)) = self.coordinator.authorize_target(&self.bound_node_id) else {
-            return false;
-        };
         let bound = self
             .bound_authority
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        bound.is_none_or(|(bound_scope, _)| bound_scope == live_scope)
+        let Some((bound_scope, bound_epoch)) = *bound else {
+            return false;
+        };
+        let Some((live_scope, live_epoch)) = self.coordinator.authorize_target(&self.bound_node_id)
+        else {
+            return false;
+        };
+        bound_scope == live_scope && bound_epoch == live_epoch
+    }
+
+    fn claim_permission_now(&self) -> ClaimPermission {
+        if self.is_closed() {
+            return ClaimPermission::Closed;
+        }
+        if self.can_manage_now() {
+            ClaimPermission::ReadWrite
+        } else {
+            ClaimPermission::ReadOnly
+        }
     }
 
     async fn sync_live_capabilities(&self) {
@@ -7989,35 +8820,6 @@ impl TroveUiSubscriptions {
             let _ = self.session.republish_snapshot().await;
         }
     }
-
-    async fn emit_close_cancellations_for(
-        session: &UiSession<SubscriptionOps>,
-        work_tracker: &HostWorkTracker<
-            SubscriptionOpsWork,
-            SubscriptionCancelMeta,
-            SubscriptionOpsReply,
-            SubscriptionOpsExpected,
-        >,
-    ) {
-        let already_closed = session.current_view().is_ok_and(|v| v.closed);
-        if !already_closed {
-            let _ = session.cleanup(SubscriptionOpsIntent::Close).await;
-        }
-        let (cancel_to_emit, _) = work_tracker.begin_close_all();
-        let facts = session.fact_sender();
-        for task_id in cancel_to_emit {
-            facts.push(UiFactEvent {
-                cursor: 0,
-                kind: "work.cancel_task".into(),
-                json: serde_json::json!({
-                    "task_id": task_id,
-                    "reason": "session_closing",
-                })
-                .to_string(),
-            });
-        }
-        let _ = session.republish_snapshot().await;
-    }
 }
 
 #[uniffi::export]
@@ -8043,14 +8845,26 @@ impl TroveUiSubscriptions {
         intent_json: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let _ = self.session.snapshot()?;
-        let intent: SubscriptionOpsIntent =
-            serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        let mut intent: SubscriptionOpsIntent = serde_json::from_str(&intent_json)
+            .map_err(|err| UiFfiError::redacted_invalid_json("subscription intent", &err))?;
         if matches!(intent, SubscriptionOpsIntent::SetNodeId { .. }) {
             return Err(UiFfiError::PermissionDenied {
                 message:
                     "retargeting bound management node_id via SetNodeId is forbidden; open a new session for the target node"
                         .into(),
             });
+        }
+        if matches!(intent, SubscriptionOpsIntent::PreviewClock { .. }) {
+            return Err(UiFfiError::invalid_input(
+                "preview clock is owned by Rust; host-provided clock intents are forbidden",
+            ));
+        }
+        if let SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            ref mut sampled_unix_ms,
+            ..
+        } = intent
+        {
+            *sampled_unix_ms = (self.clock)();
         }
         let is_mutating = is_mutating_subscription_intent(&intent);
         if is_mutating && !self.can_manage_now() {
@@ -8069,6 +8883,21 @@ impl TroveUiSubscriptions {
         Ok(envelope)
     }
 
+    /// Refresh the active paid-sync preview's expiry flag using the trusted Rust clock.
+    pub async fn refresh_paid_sync_clock(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let view = self.session.current_view()?;
+        let Some(preview) = view.paid_sync_preview else {
+            return self.session.snapshot();
+        };
+        self.session
+            .dispatch(SubscriptionOpsIntent::PreviewClock {
+                preview_id: preview.preview_id,
+                expires_at_ms: preview.expires_at_ms,
+                sampled_unix_ms: (self.clock)(),
+            })
+            .await
+    }
+
     /// Return read-only redacted metadata and lifecycle state for all tracked host tasks
     /// (`[{"task_id", "state", "is_write", "irreversible_once_claimed", "work"}]`).
     pub fn pending_work_json(&self) -> Result<String, UiFfiError> {
@@ -8082,13 +8911,52 @@ impl TroveUiSubscriptions {
     /// Transitions claimed tasks from `queued` to `claimed` and republishes the snapshot.
     pub async fn take_pending_work_json(&self) -> Result<String, UiFfiError> {
         let _ = self.session.snapshot()?;
-        if self.is_closed() {
+        let claimed = self
+            .work_tracker
+            .claim_pending_authorized(|| self.claim_permission_now());
+        if claimed.is_empty() {
             return Ok("[]".into());
         }
-        let allow_writes = self.can_manage_now();
-        let claimed = self.work_tracker.claim_pending(allow_writes);
-        let json = serde_json::to_string(&claimed).map_err(UiFfiError::serialization)?;
-        if !claimed.is_empty() {
+        let mut executable = Vec::with_capacity(claimed.len());
+        let mut expired_applies = Vec::new();
+        for item in claimed {
+            if let SubscriptionOpsWork::ApplyPaidSync {
+                expires_at_ms,
+                ref command_id,
+                ref preview_id,
+                rule_version,
+                ..
+            } = item.work
+            {
+                let now = (self.clock)();
+                if now.is_none_or(|ms| ms >= expires_at_ms) {
+                    expired_applies.push((
+                        item.task_id,
+                        SubscriptionOpsReply::PaidSyncExpiredBeforeSend {
+                            command_id: command_id.clone(),
+                            preview_id: preview_id.clone(),
+                            expires_at_ms,
+                            rule_version,
+                            sampled_unix_ms: now,
+                        },
+                    ));
+                    continue;
+                }
+            }
+            executable.push(item);
+        }
+        if !expired_applies.is_empty() {
+            let _settle_guard = self.work_tracker.enter_settlement();
+            for (task_id, reply) in expired_applies {
+                if let ClaimedReplyTake::Ready { tx } =
+                    self.work_tracker.take_claimed_reply(task_id, |_| true)
+                {
+                    let _ = self.work_tracker.deliver_reply(task_id, tx, reply).await;
+                }
+            }
+        }
+        let json = serde_json::to_string(&executable).map_err(UiFfiError::serialization)?;
+        if !executable.is_empty() {
             let _ = self.session.republish_snapshot().await;
         }
         Ok(json)
@@ -8101,8 +8969,20 @@ impl TroveUiSubscriptions {
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let _settle_guard = self.work_tracker.enter_settlement();
         let _ = self.session.snapshot()?;
-        let reply: SubscriptionOpsReply =
-            serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
+        let mut reply: SubscriptionOpsReply = serde_json::from_str(&reply_json)
+            .map_err(|err| UiFfiError::redacted_invalid_json("subscription reply", &err))?;
+        sanitize_subscription_reply(&mut reply);
+        match &mut reply {
+            SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                sampled_unix_ms, ..
+            }
+            | SubscriptionOpsReply::PaidSyncExpiredBeforeSend {
+                sampled_unix_ms, ..
+            } => {
+                *sampled_unix_ms = (self.clock)();
+            }
+            _ => {}
+        }
         if let SubscriptionOpsReply::ProviderGroupsLoaded {
             node_id: Some(ref reply_node),
             ..
@@ -8118,24 +8998,32 @@ impl TroveUiSubscriptions {
                 });
             }
         }
-        if let Some(expected) = self.work_tracker.expected_for(task_id)
-            && !validate_subscription_reply(&expected, &reply, &self.bound_node_id)
-        {
-            return Err(UiFfiError::invalid_input(format!(
-                "reply does not match expected subscription task {task_id}"
-            )));
-        }
-        if let Some(tx) = self.work_tracker.take_reply_tx(task_id) {
-            if self.work_tracker.deliver_reply(task_id, tx, reply).await {
-                return self.session.snapshot();
+        let bound_node_id = &self.bound_node_id;
+        match self.work_tracker.take_claimed_reply(task_id, |expected| {
+            validate_subscription_reply(expected, &reply, bound_node_id)
+        }) {
+            ClaimedReplyTake::Ready { tx } => {
+                if self.work_tracker.deliver_reply(task_id, tx, reply).await {
+                    return self.session.snapshot();
+                }
+                self.work_tracker.settle_if_present(task_id);
+                self.session.republish_snapshot().await
             }
-            self.work_tracker.settle_if_present(task_id);
-            return self.session.republish_snapshot().await;
+            ClaimedReplyTake::SettleOnly => self.session.republish_snapshot().await,
+            ClaimedReplyTake::Unclaimed => Err(UiFfiError::PermissionDenied {
+                message: format!(
+                    "cannot complete unclaimed subscription host task {task_id}; claim via take_pending_work_json first"
+                ),
+            }),
+            ClaimedReplyTake::UnknownOrReplayed => Err(UiFfiError::NotFound {
+                message: format!(
+                    "no active claimed subscription host task {task_id} awaiting completion"
+                ),
+            }),
+            ClaimedReplyTake::MismatchedReply => Err(UiFfiError::invalid_input(format!(
+                "reply does not match expected subscription task {task_id}"
+            ))),
         }
-        if self.work_tracker.settle_if_present(task_id) {
-            return self.session.republish_snapshot().await;
-        }
-        self.session.snapshot()
     }
 
     /// Acknowledge host-side cancellation/abort of a claimed or cancel-requested task,
@@ -8162,49 +9050,15 @@ impl TroveUiSubscriptions {
     /// emitting explicit `work.cancel_task` directives for all pending read and write tasks.
     pub async fn begin_close(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
         self.closed_flag.store(true, Ordering::Release);
-        Self::emit_close_cancellations_for(&self.session, &self.work_tracker).await;
+        self.drain.emit_close_cancellations(|v| v.closed).await;
         self.session.snapshot()
     }
 
     /// Gracefully and idempotently close this subscriptions session, emitting explicit
-    /// `work.cancel_task` for all pending tasks and waiting up to `MANAGEMENT_OPS_CLOSE_TIMEOUT`
-    /// for every claimed host task to reach a terminal state. Reports `clean: false` if any
-    /// claimed task remains unsettled.
+    /// `work.cancel_task` for all pending tasks and retaining the session & acknowledgement
+    /// channel until every claimed host task and in-flight settlement finishes.
     pub async fn close(&self) -> UiCloseReport {
-        self.closed_flag.store(true, Ordering::Release);
-        let session = self.session.clone();
-        let work_tracker = self.work_tracker.clone();
-        let closed_flag = self.closed_flag.clone();
-        self.session
-            .close_once(async move {
-                closed_flag.store(true, Ordering::Release);
-                let mut errors = Vec::new();
-                Self::emit_close_cancellations_for(&session, &work_tracker).await;
-                if !work_tracker.remaining_task_ids().is_empty()
-                    && weft_core::timeout(
-                        MANAGEMENT_OPS_CLOSE_TIMEOUT,
-                        work_tracker.wait_all_settled(),
-                    )
-                    .await
-                    .is_err()
-                {
-                    let remaining = work_tracker.remaining_task_ids();
-                    if !remaining.is_empty() {
-                        errors.push(format!(
-                            "subscriptions close timed out with {} unsettled host task(s): {:?}",
-                            remaining.len(),
-                            remaining
-                        ));
-                    }
-                }
-                let shutdown = session.shutdown().await;
-                errors.extend(shutdown.errors);
-                UiCloseReport {
-                    clean: errors.is_empty(),
-                    errors,
-                }
-            })
-            .await
+        self.drain.close_with(|v| v.closed).await
     }
 }
 
@@ -8216,8 +9070,13 @@ impl ClosableSession for TroveUiSubscriptions {
 
 impl Drop for TroveUiSubscriptions {
     fn drop(&mut self) {
-        self.closed_flag.store(true, Ordering::Release);
-        self.session.cancel();
+        self.drain.on_handle_drop();
+        if self.work_tracker.is_fully_settled() {
+            let drain = self.drain.clone();
+            let _ = rust_runtime::spawn(async move {
+                let _ = drain.close_with(|v| v.closed).await;
+            });
+        }
     }
 }
 
@@ -8484,6 +9343,9 @@ pub struct TroveUiRoutes {
     work_tracker:
         Arc<HostWorkTracker<RouteOpsWork, RouteCancelMeta, RouteOpsReply, RouteOpsExpected>>,
     closed_flag: Arc<AtomicBool>,
+    drain: Arc<
+        PrivateHostDrain<RouteOps, RouteOpsWork, RouteCancelMeta, RouteOpsReply, RouteOpsExpected>,
+    >,
 }
 
 impl TroveUiRoutes {
@@ -8498,14 +9360,29 @@ impl TroveUiRoutes {
         {
             return false;
         }
-        let Some((live_scope, _)) = self.coordinator.authorize_target(&self.bound_node_id) else {
-            return false;
-        };
         let bound = self
             .bound_authority
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        bound.is_none_or(|(bound_scope, _)| bound_scope == live_scope)
+        let Some((bound_scope, bound_epoch)) = *bound else {
+            return false;
+        };
+        let Some((live_scope, live_epoch)) = self.coordinator.authorize_target(&self.bound_node_id)
+        else {
+            return false;
+        };
+        bound_scope == live_scope && bound_epoch == live_epoch
+    }
+
+    fn claim_permission_now(&self) -> ClaimPermission {
+        if self.is_closed() {
+            return ClaimPermission::Closed;
+        }
+        if self.can_manage_now() {
+            ClaimPermission::ReadWrite
+        } else {
+            ClaimPermission::ReadOnly
+        }
     }
 
     async fn sync_live_capabilities(&self) {
@@ -8599,35 +9476,6 @@ impl TroveUiRoutes {
             let _ = self.session.republish_snapshot().await;
         }
     }
-
-    async fn emit_close_cancellations_for(
-        session: &UiSession<RouteOps>,
-        work_tracker: &HostWorkTracker<
-            RouteOpsWork,
-            RouteCancelMeta,
-            RouteOpsReply,
-            RouteOpsExpected,
-        >,
-    ) {
-        let already_closed = session.current_view().is_ok_and(|v| v.closed);
-        if !already_closed {
-            let _ = session.cleanup(RouteOpsIntent::Close).await;
-        }
-        let (cancel_to_emit, _) = work_tracker.begin_close_all();
-        let facts = session.fact_sender();
-        for task_id in cancel_to_emit {
-            facts.push(UiFactEvent {
-                cursor: 0,
-                kind: "work.cancel_task".into(),
-                json: serde_json::json!({
-                    "task_id": task_id,
-                    "reason": "session_closing",
-                })
-                .to_string(),
-            });
-        }
-        let _ = session.republish_snapshot().await;
-    }
 }
 
 #[uniffi::export]
@@ -8653,8 +9501,8 @@ impl TroveUiRoutes {
         intent_json: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let _ = self.session.snapshot()?;
-        let intent: RouteOpsIntent =
-            serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        let intent: RouteOpsIntent = serde_json::from_str(&intent_json)
+            .map_err(|err| UiFfiError::redacted_invalid_json("route intent", &err))?;
         if matches!(intent, RouteOpsIntent::SetNodeId { .. }) {
             return Err(UiFfiError::PermissionDenied {
                 message:
@@ -8693,11 +9541,9 @@ impl TroveUiRoutes {
     /// Moves write-only subscribe URLs and import payloads out of Rust memory on claim.
     pub async fn take_pending_work_json(&self) -> Result<String, UiFfiError> {
         let _ = self.session.snapshot()?;
-        if self.is_closed() {
-            return Ok("[]".into());
-        }
-        let allow_writes = self.can_manage_now();
-        let claimed = self.work_tracker.claim_pending(allow_writes);
+        let claimed = self
+            .work_tracker
+            .claim_pending_authorized(|| self.claim_permission_now());
         let json = serde_json::to_string(&claimed).map_err(UiFfiError::serialization)?;
         if !claimed.is_empty() {
             let _ = self.session.republish_snapshot().await;
@@ -8712,26 +9558,33 @@ impl TroveUiRoutes {
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let _settle_guard = self.work_tracker.enter_settlement();
         let _ = self.session.snapshot()?;
-        let reply: RouteOpsReply =
-            serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
-        if let Some(expected) = self.work_tracker.expected_for(task_id)
-            && !validate_route_reply(&expected, &reply)
+        let mut reply: RouteOpsReply = serde_json::from_str(&reply_json)
+            .map_err(|err| UiFfiError::redacted_invalid_json("route reply", &err))?;
+        sanitize_route_reply(&mut reply);
+        match self
+            .work_tracker
+            .take_claimed_reply(task_id, |expected| validate_route_reply(expected, &reply))
         {
-            return Err(UiFfiError::invalid_input(format!(
-                "reply does not match expected route task {task_id}"
-            )));
-        }
-        if let Some(tx) = self.work_tracker.take_reply_tx(task_id) {
-            if self.work_tracker.deliver_reply(task_id, tx, reply).await {
-                return self.session.snapshot();
+            ClaimedReplyTake::Ready { tx } => {
+                if self.work_tracker.deliver_reply(task_id, tx, reply).await {
+                    return self.session.snapshot();
+                }
+                self.work_tracker.settle_if_present(task_id);
+                self.session.republish_snapshot().await
             }
-            self.work_tracker.settle_if_present(task_id);
-            return self.session.republish_snapshot().await;
+            ClaimedReplyTake::SettleOnly => self.session.republish_snapshot().await,
+            ClaimedReplyTake::Unclaimed => Err(UiFfiError::PermissionDenied {
+                message: format!(
+                    "cannot complete unclaimed route host task {task_id}; claim via take_pending_work_json first"
+                ),
+            }),
+            ClaimedReplyTake::UnknownOrReplayed => Err(UiFfiError::NotFound {
+                message: format!("no active claimed route host task {task_id} awaiting completion"),
+            }),
+            ClaimedReplyTake::MismatchedReply => Err(UiFfiError::invalid_input(format!(
+                "reply does not match expected route task {task_id}"
+            ))),
         }
-        if self.work_tracker.settle_if_present(task_id) {
-            return self.session.republish_snapshot().await;
-        }
-        self.session.snapshot()
     }
 
     /// Acknowledge host-side cancellation/abort of a claimed or cancel-requested task,
@@ -8758,49 +9611,15 @@ impl TroveUiRoutes {
     /// explicit `work.cancel_task` directives for all pending read and write tasks.
     pub async fn begin_close(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
         self.closed_flag.store(true, Ordering::Release);
-        Self::emit_close_cancellations_for(&self.session, &self.work_tracker).await;
+        self.drain.emit_close_cancellations(|v| v.closed).await;
         self.session.snapshot()
     }
 
     /// Gracefully and idempotently close this routes session, emitting explicit
-    /// `work.cancel_task` for all pending tasks (including write tasks) and waiting up to
-    /// `MANAGEMENT_OPS_CLOSE_TIMEOUT` for every claimed host task to settle terminally.
-    /// Reports `clean: false` if any claimed task remains unsettled.
+    /// `work.cancel_task` for all pending tasks and retaining the session & acknowledgement
+    /// channel until every claimed host task and in-flight settlement finishes.
     pub async fn close(&self) -> UiCloseReport {
-        self.closed_flag.store(true, Ordering::Release);
-        let session = self.session.clone();
-        let work_tracker = self.work_tracker.clone();
-        let closed_flag = self.closed_flag.clone();
-        self.session
-            .close_once(async move {
-                closed_flag.store(true, Ordering::Release);
-                let mut errors = Vec::new();
-                Self::emit_close_cancellations_for(&session, &work_tracker).await;
-                if !work_tracker.remaining_task_ids().is_empty()
-                    && weft_core::timeout(
-                        MANAGEMENT_OPS_CLOSE_TIMEOUT,
-                        work_tracker.wait_all_settled(),
-                    )
-                    .await
-                    .is_err()
-                {
-                    let remaining = work_tracker.remaining_task_ids();
-                    if !remaining.is_empty() {
-                        errors.push(format!(
-                            "routes close timed out with {} unsettled host task(s): {:?}",
-                            remaining.len(),
-                            remaining
-                        ));
-                    }
-                }
-                let shutdown = session.shutdown().await;
-                errors.extend(shutdown.errors);
-                UiCloseReport {
-                    clean: errors.is_empty(),
-                    errors,
-                }
-            })
-            .await
+        self.drain.close_with(|v| v.closed).await
     }
 }
 
@@ -8812,8 +9631,13 @@ impl ClosableSession for TroveUiRoutes {
 
 impl Drop for TroveUiRoutes {
     fn drop(&mut self) {
-        self.closed_flag.store(true, Ordering::Release);
-        self.session.cancel();
+        self.drain.on_handle_drop();
+        if self.work_tracker.is_fully_settled() {
+            let drain = self.drain.clone();
+            let _ = rust_runtime::spawn(async move {
+                let _ = drain.close_with(|v| v.closed).await;
+            });
+        }
     }
 }
 
@@ -9778,6 +10602,13 @@ mod unit_tests {
         assert_eq!(route_mut_pending.len(), 1);
         assert_eq!(route_mut_pending[0]["work"]["kind"], "enable_node");
         let enable_task_id = route_mut_pending[0]["task_id"].as_u64().unwrap();
+        let claimed_enable: Vec<serde_json::Value> =
+            serde_json::from_str(&routes.take_pending_work_json().await.unwrap()).unwrap();
+        assert_eq!(claimed_enable.len(), 1);
+        assert_eq!(
+            claimed_enable[0]["task_id"].as_u64().unwrap(),
+            enable_task_id
+        );
 
         routes
             .complete_work_json(
@@ -10005,46 +10836,52 @@ mod unit_tests {
         drop(buf);
         assert_eq!(owned_bytes, &payload[9..24]);
 
-        drop(states);
         drop(active);
         drop(media_session);
-        // Close stage cleanly via UiTaskRef host completions + acknowledgements.
+        // Close stage cleanly via event-driven UiTaskRef host completions + acknowledgements (zero sleep).
         let stage_ref = stage.clone();
-        let close_handle = tokio::spawn(async move { stage_ref.close().await });
-        for _ in 0..32 {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            let Ok(pending_raw) = stage.pending_work_json() else {
-                break;
-            };
-            let pending: Vec<serde_json::Value> = serde_json::from_str(&pending_raw).unwrap();
-            for item in pending {
-                let task: UiTaskRef = UiTaskRef {
-                    session_id: item["session_id"].as_str().unwrap().to_owned(),
-                    generation: item["generation"].as_u64().unwrap(),
-                    task_id: item["task_id"].as_u64().unwrap(),
-                };
-                let kind = item["work"]["kind"].as_str().unwrap_or_default();
-                let reply = match kind {
-                    "stop_audio" => MediaStageReply::AudioStopped { error: None },
-                    "release_surfaces" => MediaStageReply::SurfacesReleased { error: None },
-                    "await_backend_close" => MediaStageReply::BackendClosed {
-                        acknowledged: true,
-                        error: None,
-                    },
-                    _ => continue,
-                };
-                if let Ok(result) = stage
-                    .complete_work_json(task.clone(), serde_json::to_string(&reply).unwrap())
-                    .await
-                {
-                    for unack in result.state.unacknowledged {
-                        let _ = stage.acknowledge_work(unack);
+        let mut close_handle = tokio::spawn(async move { stage_ref.close().await });
+        let stage_report = loop {
+            if let Ok(pending_raw) = stage.pending_work_json() {
+                let pending: Vec<serde_json::Value> = serde_json::from_str(&pending_raw).unwrap();
+                for item in pending {
+                    let task = UiTaskRef {
+                        session_id: item["session_id"].as_str().unwrap().to_owned(),
+                        generation: item["generation"].as_u64().unwrap(),
+                        task_id: item["task_id"].as_u64().unwrap(),
+                    };
+                    let kind = item["work"]["kind"].as_str().unwrap_or_default();
+                    let reply = match kind {
+                        "stop_audio" => MediaStageReply::AudioStopped { error: None },
+                        "release_surfaces" => MediaStageReply::SurfacesReleased { error: None },
+                        "await_backend_close" => MediaStageReply::BackendClosed {
+                            acknowledged: true,
+                            error: None,
+                        },
+                        _ => continue,
+                    };
+                    if let Ok(result) = stage
+                        .complete_work_json(task.clone(), serde_json::to_string(&reply).unwrap())
+                        .await
+                    {
+                        for unack in result.state.unacknowledged {
+                            let _ = stage.acknowledge_work(unack);
+                        }
+                        let _ = stage.acknowledge_work(task);
                     }
-                    let _ = stage.acknowledge_work(task);
                 }
             }
-        }
-        let stage_report = close_handle.await.unwrap();
+            tokio::select! {
+                biased;
+                res = &mut close_handle => break res.unwrap(),
+                next = states.next() => {
+                    if next.is_none() {
+                        break close_handle.await.unwrap();
+                    }
+                }
+            }
+        };
+        drop(states);
         assert!(
             stage_report.clean,
             "stage close report must be clean: {stage_report:?}"
@@ -10506,7 +11343,9 @@ mod unit_tests {
             .await
             .expect("lift read-only ceiling");
 
-        // 2a. Unsettled claimed write task on Routes causes `close()` to report `clean: false`.
+        // 2a. Unsettled claimed write task on Routes blocks `close()` indefinitely while the
+        //     handle is alive (retaining the ack channel) and resolves `clean: true` ONLY after
+        //     explicit host acknowledgement (zero sleeps, deterministic future-pending proof!).
         let routes_stuck = app
             .open_routes(Some("node-a".into()), Some(true))
             .expect("open routes_stuck");
@@ -10542,34 +11381,44 @@ mod unit_tests {
         assert_eq!(stuck_pending.len(), 1);
         assert_eq!(stuck_pending[0]["state"], "in_flight_irreversible");
 
-        // Closing WITHOUT settling the claimed write task MUST emit `work.cancel_task` AND report `clean: false`!
-        let stuck_close = routes_stuck.close().await;
-        assert!(
-            !stuck_close.clean,
-            "unsettled claimed write task MUST NOT report clean: {stuck_close:?}"
-        );
-        assert!(
-            stuck_close
-                .errors
-                .iter()
-                .any(|e| e.contains("unsettled host task")),
-            "expected explicit unsettled host task error, got {stuck_close:?}"
-        );
+        // Start `close()` while claimed task is unsettled: it MUST emit `work.cancel_task` AND
+        // stay Pending until host acknowledges cancellation (never abandoning claimed work!).
+        let mut stuck_close_fut = Box::pin(routes_stuck.close());
         let mut saw_stuck_cancel = false;
-        while let Ok(Some(Ok(ev))) =
-            tokio::time::timeout(Duration::from_millis(100), stuck_facts.next()).await
-        {
-            if ev.kind == "work.cancel_task"
-                && serde_json::from_str::<serde_json::Value>(&ev.json).unwrap()["task_id"]
-                    == stuck_tid
-            {
-                saw_stuck_cancel = true;
-                break;
+        while !saw_stuck_cancel {
+            tokio::select! {
+                biased;
+                report = &mut stuck_close_fut => {
+                    panic!("routes close resolved before claimed task {stuck_tid} settled: {report:?}");
+                }
+                ev = stuck_facts.next() => {
+                    let ev = ev.expect("facts stream open").expect("fact ok");
+                    if ev.kind == "work.cancel_task"
+                        && serde_json::from_str::<serde_json::Value>(&ev.json).unwrap()["task_id"]
+                            == stuck_tid
+                    {
+                        saw_stuck_cancel = true;
+                    }
+                }
             }
         }
+        // Deterministically prove `close()` remains Pending while task is unacknowledged.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            assert!(
+                futures::poll!(&mut stuck_close_fut).is_pending(),
+                "close() MUST remain Pending while claimed task {stuck_tid} is unacknowledged"
+            );
+        }
+        // Retained acknowledgement channel still accepts host acknowledgement, releasing `close()`!
+        routes_stuck
+            .acknowledge_task_cancelled(stuck_tid)
+            .await
+            .expect("acknowledge_task_cancelled while close pending");
+        let stuck_close = stuck_close_fut.await;
         assert!(
-            saw_stuck_cancel,
-            "routes close MUST emit explicit work.cancel_task for claimed write task {stuck_tid}"
+            stuck_close.clean,
+            "routes close must succeed cleanly once claimed task is acknowledged: {stuck_close:?}"
         );
         drop(stuck_facts);
         drop(routes_stuck);
@@ -10599,32 +11448,29 @@ mod unit_tests {
 
         routes_clean.begin_close().await.expect("begin_close");
         let mut saw_write_cancel = false;
-        while let Ok(Some(Ok(ev))) =
-            tokio::time::timeout(Duration::from_millis(100), clean_route_facts.next()).await
-        {
+        while !saw_write_cancel {
+            let ev = clean_route_facts.next().await.unwrap().unwrap();
             if ev.kind == "work.cancel_task"
                 && serde_json::from_str::<serde_json::Value>(&ev.json).unwrap()["task_id"]
                     == clean_tid
             {
                 saw_write_cancel = true;
-                break;
             }
         }
-        assert!(
-            saw_write_cancel,
-            "begin_close MUST emit explicit work.cancel_task for claimed write tasks"
-        );
 
-        let routes_for_ack = routes_clean.clone();
-        let ack_handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            routes_for_ack
-                .acknowledge_task_cancelled(clean_tid)
-                .await
-                .expect("acknowledge_task_cancelled");
-        });
-        let clean_report = routes_clean.close().await;
-        ack_handle.await.unwrap();
+        let mut clean_close_fut = Box::pin(routes_clean.close());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            assert!(
+                futures::poll!(&mut clean_close_fut).is_pending(),
+                "routes_clean.close() must remain Pending prior to acknowledge_task_cancelled"
+            );
+        }
+        routes_clean
+            .acknowledge_task_cancelled(clean_tid)
+            .await
+            .expect("acknowledge_task_cancelled");
+        let clean_report = clean_close_fut.await;
         assert!(
             clean_report.clean,
             "settled routes close must be clean: {clean_report:?}"
@@ -10655,39 +11501,36 @@ mod unit_tests {
 
         subs_clean.begin_close().await.expect("subs begin_close");
         let mut saw_sub_cancel = false;
-        while let Ok(Some(Ok(ev))) =
-            tokio::time::timeout(Duration::from_millis(100), clean_sub_facts.next()).await
-        {
+        while !saw_sub_cancel {
+            let ev = clean_sub_facts.next().await.unwrap().unwrap();
             if ev.kind == "work.cancel_task"
                 && serde_json::from_str::<serde_json::Value>(&ev.json).unwrap()["task_id"]
                     == sub_clean_tid
             {
                 saw_sub_cancel = true;
-                break;
             }
         }
-        assert!(
-            saw_sub_cancel,
-            "subs begin_close MUST emit explicit work.cancel_task for claimed write tasks"
-        );
 
-        let subs_for_settle = subs_clean.clone();
-        let settle_handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            subs_for_settle
-                .complete_work_json(
-                    sub_clean_tid,
-                    serde_json::to_string(&SubscriptionOpsReply::Failed {
-                        provider_id: None,
-                        error: UiError::cancelled(),
-                    })
-                    .unwrap(),
-                )
-                .await
-                .expect("complete_work_json during close");
-        });
-        let sub_clean_report = subs_clean.close().await;
-        settle_handle.await.unwrap();
+        let mut sub_close_fut = Box::pin(subs_clean.close());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            assert!(
+                futures::poll!(&mut sub_close_fut).is_pending(),
+                "subs_clean.close() must remain Pending prior to complete_work_json"
+            );
+        }
+        subs_clean
+            .complete_work_json(
+                sub_clean_tid,
+                serde_json::to_string(&SubscriptionOpsReply::Failed {
+                    provider_id: None,
+                    error: UiError::cancelled(),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("complete_work_json during close");
+        let sub_clean_report = sub_close_fut.await;
         assert!(
             sub_clean_report.clean,
             "settled subscriptions close must be clean: {sub_clean_report:?}"
@@ -10876,6 +11719,405 @@ mod unit_tests {
         assert!(ac.close().await.clean);
         assert!(view.close().await.clean);
         assert!(app.close().await.clean);
+        assert_eq!(lib.close().await.first_error, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_regressions_drop_drain_redaction_unclaimed_clock_activity_and_view_write_restore()
+     {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("review-regressions-lib");
+        let lib =
+            TroveLibrary::initialize_local(root.to_string_lossy().into_owned(), "ws-review".into())
+                .await
+                .expect("initialize_local");
+        let app = TroveUiApp::from_library(lib.clone(), "node-a".into(), None)
+            .expect("TroveUiApp::from_library");
+
+        // Finding #3: Underlying RouteOpsIntent/Work and SubscriptionOpsIntent/Work Debug are redacted,
+        // malformed private JSON errors never echo secret strings, subscription summaries are allowlisted
+        // (never serialize draft/config wholesale), and host error diagnostics are sanitized.
+        let secret_url = "https://secret-sub.example.invalid/feed?token=secret-tok-42";
+        let secret_body = b"RAW-SECRET-FEED-BODY-999".to_vec();
+        let dbg_route_intent = format!(
+            "{:?}",
+            RouteOpsIntent::ImportRouteFeed {
+                subscription_id: "sub-dbg".into(),
+                url: secret_url.into(),
+                content: secret_body.clone(),
+                first_port: 12000,
+            }
+        );
+        assert!(
+            !dbg_route_intent.contains("secret-tok-42") && !dbg_route_intent.contains("RAW-SECRET")
+        );
+        assert!(dbg_route_intent.contains("<redacted>"));
+        let dbg_route_work = format!(
+            "{:?}",
+            RouteOpsWork::ImportFeed {
+                node_id: "node-a".into(),
+                subscription_id: "sub-dbg".into(),
+                url: secret_url.into(),
+                content: secret_body,
+                first_port: 12000,
+            }
+        );
+        assert!(
+            !dbg_route_work.contains("secret-tok-42") && !dbg_route_work.contains("RAW-SECRET")
+        );
+        assert!(dbg_route_work.contains("<redacted>"));
+
+        let routes = app
+            .open_routes(Some("node-a".into()), Some(true))
+            .expect("open_routes");
+        // Malformed private JSON MUST NOT echo offending secret tokens in UiFfiError!
+        let bad_json_err = routes
+            .dispatch_json(format!(
+                r#"{{"kind":"subscribe_route_feed","subscription_id":"s1","url":"{secret_url}","first_port":"not-a-number"}}"#
+            ))
+            .await
+            .expect_err("malformed private JSON must fail");
+        let bad_err_str = bad_json_err.to_string();
+        assert!(
+            !bad_err_str.contains("secret-tok-42") && !bad_err_str.contains("not-a-number"),
+            "redacted JSON error must never echo input strings: {bad_err_str}"
+        );
+
+        // Finding #7: Unclaimed, unknown, and replayed completions are rejected atomically.
+        routes
+            .dispatch_json(serde_json::to_string(&RouteOpsIntent::LoadRoutes).unwrap())
+            .await
+            .expect("LoadRoutes");
+        let queued_routes: Vec<serde_json::Value> =
+            serde_json::from_str(&routes.pending_work_json().unwrap()).unwrap();
+        let queued_tid = queued_routes[0]["task_id"].as_u64().unwrap();
+        assert!(matches!(
+            routes
+                .complete_work_json(
+                    queued_tid,
+                    serde_json::to_string(&RouteOpsReply::Failed {
+                        subscription_id: None,
+                        error: UiError::unavailable("cannot complete before claim"),
+                    })
+                    .unwrap(),
+                )
+                .await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            routes
+                .complete_work_json(
+                    999_999,
+                    serde_json::to_string(&RouteOpsReply::Failed {
+                        subscription_id: None,
+                        error: UiError::unavailable("unknown"),
+                    })
+                    .unwrap(),
+                )
+                .await,
+            Err(UiFfiError::NotFound { .. })
+        ));
+        // Claim and complete with leaky host error -> snapshot MUST sanitize the secret URL!
+        let claimed = routes.take_pending_work_json().await.unwrap();
+        let claimed_val: Vec<serde_json::Value> = serde_json::from_str(&claimed).unwrap();
+        assert_eq!(claimed_val.len(), 1);
+        let done_env = routes
+            .complete_work_json(
+                queued_tid,
+                serde_json::to_string(&RouteOpsReply::Failed {
+                    subscription_id: None,
+                    error: UiError::unavailable(format!("fetch failed for {secret_url}")),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("complete claimed task");
+        // Finding #6 + #3: Returned envelope is already post-publish AND sanitized!
+        let done_val: serde_json::Value = serde_json::from_str(&done_env.json).unwrap();
+        assert_eq!(done_val["pending_work"].as_array().unwrap().len(), 0);
+        assert!(
+            !done_env.json.contains("secret-tok-42")
+                && !done_env.json.contains("secret-sub.example.invalid"),
+            "leaky host error must be sanitized: {}",
+            done_env.json
+        );
+        // Replayed completion MUST be rejected with NotFound!
+        assert!(matches!(
+            routes
+                .complete_work_json(
+                    queued_tid,
+                    serde_json::to_string(&RouteOpsReply::Failed {
+                        subscription_id: None,
+                        error: UiError::unavailable("replay"),
+                    })
+                    .unwrap(),
+                )
+                .await,
+            Err(UiFfiError::NotFound { .. })
+        ));
+        assert!(routes.close().await.clean);
+
+        // Finding #3 (allowlisted subscription summaries + sanitized failure) & Finding #8 (trusted clock)
+        let fake_clock = Arc::new(AtomicU64::new(1_000));
+        let subs_base = app
+            .open_subscriptions(Some("node-a".into()), Some(true))
+            .expect("open_subscriptions");
+        // Reject externally supplied PreviewClock!
+        assert!(matches!(
+            subs_base
+                .dispatch_json(
+                    serde_json::to_string(&SubscriptionOpsIntent::PreviewClock {
+                        preview_id: "p1".into(),
+                        expires_at_ms: 5_000,
+                        sampled_unix_ms: Some(1),
+                    })
+                    .unwrap(),
+                )
+                .await,
+            Err(UiFfiError::InvalidInput { .. })
+        ));
+        // Sanitized subscription host failure + allowlisted summary check
+        let subs_with_clock = Arc::new(TroveUiSubscriptions {
+            session: subs_base.session.clone(),
+            coordinator: subs_base.coordinator.clone(),
+            bound_node_id: subs_base.bound_node_id.clone(),
+            bound_authority: Mutex::new(
+                *subs_base
+                    .bound_authority
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
+            requested_can_manage: subs_base.requested_can_manage,
+            can_manage: subs_base.can_manage.clone(),
+            revoked_by_retarget: AtomicBool::new(false),
+            work_tracker: subs_base.work_tracker.clone(),
+            closed_flag: subs_base.closed_flag.clone(),
+            drain: subs_base.drain.clone(),
+            clock: {
+                let c = fake_clock.clone();
+                Arc::new(move || Some(c.load(Ordering::Acquire)))
+            },
+        });
+        // Seed provider group supporting paid sync (`prov-a`, `acct-a`) before requesting preview.
+        subs_with_clock
+            .dispatch_json(
+                serde_json::to_string(&SubscriptionOpsIntent::LoadProviderGroups).unwrap(),
+            )
+            .await
+            .expect("LoadProviderGroups");
+        let claimed_groups: Vec<serde_json::Value> =
+            serde_json::from_str(&subs_with_clock.take_pending_work_json().await.unwrap()).unwrap();
+        let groups_tid = claimed_groups[0]["task_id"].as_u64().unwrap();
+        subs_with_clock
+            .complete_work_json(
+                groups_tid,
+                serde_json::to_string(&SubscriptionOpsReply::ProviderGroupsLoaded {
+                    node_id: Some("node-a".into()),
+                    groups: vec![trove_ui::ProviderGroupState {
+                        provider_id: "prov-a".into(),
+                        label: "Provider A".into(),
+                        plugin_available: true,
+                        authorized: true,
+                        unavailable_reason: None,
+                        total_subscription_count: 0,
+                        supports_paid_sync: true,
+                        provider_route_override: None,
+                        route_ready: true,
+                        route_unavailable_reason: None,
+                        accounts: vec![trove_ui::ProviderAccountOption {
+                            account_id: "acct-a".into(),
+                            provider: "prov-a".into(),
+                            label: "Account A".into(),
+                            enabled: true,
+                            credential_ready: true,
+                        }],
+                        manifest_metadata: None,
+                        entries: Vec::new(),
+                        next_cursor: None,
+                        has_more: false,
+                        loading_page: false,
+                    }],
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("complete ProviderGroupsLoaded");
+        subs_with_clock
+            .dispatch_json(
+                serde_json::to_string(&SubscriptionOpsIntent::RequestPaidSyncPreview {
+                    provider_id: "prov-a".into(),
+                    account_id: "acct-a".into(),
+                    route: RouteChoiceValue::Direct,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("RequestPaidSyncPreview");
+        let claimed_prev: Vec<serde_json::Value> =
+            serde_json::from_str(&subs_with_clock.take_pending_work_json().await.unwrap()).unwrap();
+        let prev_tid = claimed_prev[0]["task_id"].as_u64().unwrap();
+        subs_with_clock
+            .complete_work_json(
+                prev_tid,
+                serde_json::to_string(&SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                    sampled_unix_ms: Some(9_999_999), // Untrusted host timestamp MUST be overwritten!
+                    preview: Box::new(trove_ui::PaidSyncPreviewState {
+                        preview_id: "prev-1".into(),
+                        node_id: "node-a".into(),
+                        workspace_id: "ws-review".into(),
+                        provider: "prov-a".into(),
+                        account_id: "acct-a".into(),
+                        batch_id: "batch-1".into(),
+                        rule_version: 1,
+                        created_at_ms: 900,
+                        expires_at_ms: 2_000,
+                        complete: true,
+                        is_expired: false,
+                        can_apply_pause_missing: true,
+                        incomplete_reason: None,
+                        indeterminate_count: 0,
+                        warnings: Vec::new(),
+                        items: Vec::new(),
+                        added_count: 0,
+                        existing_count: 0,
+                        conflict_count: 0,
+                        may_pause_count: 0,
+                        last_receipt: None,
+                    }),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("complete preview load");
+        // Even with missing caller timestamp, trusted clock (1000 < 2000) allows ConfirmApplyPaidSync!
+        subs_with_clock
+            .dispatch_json(
+                serde_json::to_string(&SubscriptionOpsIntent::ConfirmApplyPaidSync {
+                    sampled_unix_ms: None,
+                    command_id: "cmd-apply-1".into(),
+                    preview_id: "prev-1".into(),
+                    account_id: "acct-a".into(),
+                    pause_missing: false,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("ConfirmApplyPaidSync with trusted clock");
+        // Advance trusted Rust clock past expiry BEFORE host claims ApplyPaidSync ->
+        // Rust MUST settle PaidSyncExpiredBeforeSend and NEVER hand ApplyPaidSync to the host!
+        fake_clock.store(2_500, Ordering::Release);
+        let claimed_after_expiry: Vec<serde_json::Value> =
+            serde_json::from_str(&subs_with_clock.take_pending_work_json().await.unwrap()).unwrap();
+        assert!(
+            claimed_after_expiry.is_empty(),
+            "expired ApplyPaidSync MUST NOT be handed to host: {claimed_after_expiry:?}"
+        );
+        let expired_snap: serde_json::Value =
+            serde_json::from_str(&subs_with_clock.snapshot().unwrap().json).unwrap();
+        assert_eq!(expired_snap["paid_sync_preview"]["is_expired"], true);
+        drop(subs_with_clock);
+        assert!(subs_base.close().await.clean);
+
+        // Finding #5: Activity job control is strictly target-node bound (no cross-node escalation!)
+        let act_other = app
+            .open_activity(Some("node-b".into()), Some(true))
+            .expect("open_activity node-b");
+        let act_other_snap: serde_json::Value =
+            serde_json::from_str(&act_other.snapshot().unwrap().json).unwrap();
+        assert_eq!(act_other_snap["can_control_jobs"], false);
+        assert!(matches!(
+            act_other.pause_job("job-1".into()).await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            act_other
+                .dispatch_json(
+                    serde_json::to_string(&ActivityIntent::CancelJob {
+                        run_command_id: "job-1".into(),
+                    })
+                    .unwrap(),
+                )
+                .await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert!(act_other.close().await.clean);
+
+        // Finding #9: Granting write authorization while read-only restores write capability when ceiling lifts!
+        app.set_read_only_ceiling(true)
+            .await
+            .expect("set_read_only_ceiling(true)");
+        app.set_write_authorization(false)
+            .await
+            .expect("set_write_authorization(false)");
+        let spec = app_builtin_views_with_refs(
+            &AppBuiltinMountRefs::default(),
+            CANONICAL_BUILTIN_SIMILAR_SEED.into(),
+        )
+        .into_iter()
+        .find(|preset| preset.id == "recent_imports")
+        .unwrap()
+        .spec;
+        let view_restore = app
+            .open_view(
+                "pane-write-restore".into(),
+                "recent_imports".into(),
+                Some(serde_json::to_string(&spec).unwrap()),
+            )
+            .await
+            .expect("open_view");
+        // Grant write auth WHILE read-only ceiling is still active!
+        app.set_write_authorization(true)
+            .await
+            .expect("grant write auth while read-only");
+        let snap_while_ro: serde_json::Value =
+            serde_json::from_str(&view_restore.snapshot().unwrap().json).unwrap();
+        assert_eq!(snap_while_ro["capabilities"]["can_edit_view"], false);
+        // Now lift read-only ceiling -> view MUST restore `can_edit_view == true`!
+        app.set_read_only_ceiling(false)
+            .await
+            .expect("lift read-only ceiling");
+        let snap_after_lift: serde_json::Value =
+            serde_json::from_str(&view_restore.snapshot().unwrap().json).unwrap();
+        assert_eq!(
+            snap_after_lift["capabilities"]["can_edit_view"], true,
+            "lifting read_only_ceiling must restore authorized write capability on live views"
+        );
+        assert!(view_restore.close().await.clean);
+
+        // Finding #2: Dropping a session handle after claiming work CANNOT bypass app.close() drain!
+        let routes_dropped = app
+            .open_routes(Some("node-a".into()), Some(true))
+            .expect("open routes_dropped");
+        routes_dropped
+            .dispatch_json(
+                serde_json::to_string(&RouteOpsIntent::EnableRouteNode {
+                    node_id: "edge-dropped".into(),
+                    enabled: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("EnableRouteNode dropped");
+        let claimed_dropped: Vec<serde_json::Value> =
+            serde_json::from_str(&routes_dropped.take_pending_work_json().await.unwrap()).unwrap();
+        assert_eq!(claimed_dropped.len(), 1);
+        // Drop the last handle WITHOUT calling close() or settling the claimed task!
+        drop(routes_dropped);
+        let app_report = app.close().await;
+        assert!(
+            !app_report.clean,
+            "app.close() MUST NOT report clean when a dropped session left claimed work unsettled: {app_report:?}"
+        );
+        assert!(
+            app_report
+                .errors
+                .iter()
+                .any(|e| e.contains("unsettled claimed host task")),
+            "expected explicit unsettled claimed host task error, got {app_report:?}"
+        );
         assert_eq!(lib.close().await.first_error, None);
     }
 }

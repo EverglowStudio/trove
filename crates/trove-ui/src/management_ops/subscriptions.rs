@@ -442,7 +442,7 @@ pub struct SubscriptionOpsSnapshot {
 }
 
 /// Intents driving `SubscriptionOps`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SubscriptionOpsIntent {
     /// Update authoritative executor `node_id` resolved from connected management backend (Wave 3B P1 #7).
@@ -544,7 +544,7 @@ pub enum SubscriptionOpsIntent {
 }
 
 /// Asynchronous work emitted by `SubscriptionOps`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SubscriptionOpsWork {
     ListProviderGroups {
@@ -623,6 +623,296 @@ pub enum SubscriptionOpsWork {
         #[serde(default)]
         attempt: u32,
     },
+}
+
+impl std::fmt::Debug for SubscriptionOpsIntent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SetNodeId { node_id } => f
+                .debug_struct("SetNodeId")
+                .field("node_id", node_id)
+                .finish(),
+            Self::LoadProviderGroups => f.write_str("LoadProviderGroups"),
+            Self::LoadGroupPage { provider_id, reset } => f
+                .debug_struct("LoadGroupPage")
+                .field("provider_id", provider_id)
+                .field("reset", reset)
+                .finish(),
+            Self::CreateSubscription {
+                command_id,
+                provider_id,
+                ..
+            } => f
+                .debug_struct("CreateSubscription")
+                .field("command_id", command_id)
+                .field("provider_id", provider_id)
+                .field("draft", &"<redacted>")
+                .finish(),
+            Self::EditSubscriptionDraft {
+                subscription_id, ..
+            } => f
+                .debug_struct("EditSubscriptionDraft")
+                .field("subscription_id", subscription_id)
+                .field("draft", &"<redacted>")
+                .finish(),
+            Self::DiscardSubscriptionDraft { subscription_id } => f
+                .debug_struct("DiscardSubscriptionDraft")
+                .field("subscription_id", subscription_id)
+                .finish(),
+            Self::UpdateSubscription {
+                command_id,
+                provider_id,
+                subscription_id,
+                expected_revision,
+                ..
+            } => f
+                .debug_struct("UpdateSubscription")
+                .field("command_id", command_id)
+                .field("provider_id", provider_id)
+                .field("subscription_id", subscription_id)
+                .field("expected_revision", expected_revision)
+                .field("config", &"<redacted>")
+                .finish(),
+            Self::ToggleEnabled {
+                command_id,
+                subscription_id,
+                enabled,
+                clear_credential_pause,
+            } => f
+                .debug_struct("ToggleEnabled")
+                .field("command_id", command_id)
+                .field("subscription_id", subscription_id)
+                .field("enabled", enabled)
+                .field("clear_credential_pause", clear_credential_pause)
+                .finish(),
+            Self::RunNow {
+                request_id,
+                subscription_id,
+                expected_revision,
+                defer,
+            } => f
+                .debug_struct("RunNow")
+                .field("request_id", request_id)
+                .field("subscription_id", subscription_id)
+                .field("expected_revision", expected_revision)
+                .field("defer", defer)
+                .finish(),
+            Self::WithdrawPendingRunNow {
+                subscription_id,
+                request_id,
+                expected_revision,
+            } => f
+                .debug_struct("WithdrawPendingRunNow")
+                .field("subscription_id", subscription_id)
+                .field("request_id", request_id)
+                .field("expected_revision", expected_revision)
+                .finish(),
+            Self::ConnectionInterrupted { reason } => f
+                .debug_struct("ConnectionInterrupted")
+                .field("reason", reason)
+                .finish(),
+            Self::ReconcileRunNow => f.write_str("ReconcileRunNow"),
+            Self::SyncLiveProgress {
+                subscription_id,
+                run_command_id,
+                settled,
+                ..
+            } => f
+                .debug_struct("SyncLiveProgress")
+                .field("subscription_id", subscription_id)
+                .field("run_command_id", run_command_id)
+                .field("settled", settled)
+                .finish(),
+            Self::RequestPaidSyncPreview {
+                provider_id,
+                account_id,
+                route,
+            } => f
+                .debug_struct("RequestPaidSyncPreview")
+                .field("provider_id", provider_id)
+                .field("account_id", account_id)
+                .field("route", route)
+                .finish(),
+            Self::ConfirmApplyPaidSync {
+                sampled_unix_ms,
+                command_id,
+                preview_id,
+                account_id,
+                pause_missing,
+            } => f
+                .debug_struct("ConfirmApplyPaidSync")
+                .field("sampled_unix_ms", sampled_unix_ms)
+                .field("command_id", command_id)
+                .field("preview_id", preview_id)
+                .field("account_id", account_id)
+                .field("pause_missing", pause_missing)
+                .finish(),
+            Self::PreviewClock {
+                preview_id,
+                expires_at_ms,
+                sampled_unix_ms,
+            } => f
+                .debug_struct("PreviewClock")
+                .field("preview_id", preview_id)
+                .field("expires_at_ms", expires_at_ms)
+                .field("sampled_unix_ms", sampled_unix_ms)
+                .finish(),
+            Self::CancelPaidSyncPreview => f.write_str("CancelPaidSyncPreview"),
+            Self::LoadSubscriptionRuns { subscription_id } => f
+                .debug_struct("LoadSubscriptionRuns")
+                .field("subscription_id", subscription_id)
+                .finish(),
+            Self::Close => f.write_str("Close"),
+        }
+    }
+}
+
+impl std::fmt::Debug for SubscriptionOpsWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ListProviderGroups {
+                node_id,
+                workspace_id,
+            } => f
+                .debug_struct("ListProviderGroups")
+                .field("node_id", node_id)
+                .field("workspace_id", workspace_id)
+                .finish(),
+            Self::ListGroupSubscriptions {
+                node_id,
+                workspace_id,
+                provider_id,
+                after,
+                limit,
+            } => f
+                .debug_struct("ListGroupSubscriptions")
+                .field("node_id", node_id)
+                .field("workspace_id", workspace_id)
+                .field("provider_id", provider_id)
+                .field("after", after)
+                .field("limit", limit)
+                .finish(),
+            Self::EnsureSubscription {
+                command_id,
+                workspace_id,
+                draft,
+            } => f
+                .debug_struct("EnsureSubscription")
+                .field("command_id", command_id)
+                .field("workspace_id", workspace_id)
+                .field("provider_id", &draft.source_provider)
+                .field("draft", &"<redacted>")
+                .finish(),
+            Self::UpdateSubscription {
+                command_id,
+                workspace_id,
+                subscription_id,
+                expected_revision,
+                ..
+            } => f
+                .debug_struct("UpdateSubscription")
+                .field("command_id", command_id)
+                .field("workspace_id", workspace_id)
+                .field("subscription_id", subscription_id)
+                .field("expected_revision", expected_revision)
+                .field("config", &"<redacted>")
+                .finish(),
+            Self::SetSubscriptionEnabled {
+                command_id,
+                workspace_id,
+                subscription_id,
+                enabled,
+                clear_credential_pause,
+            } => f
+                .debug_struct("SetSubscriptionEnabled")
+                .field("command_id", command_id)
+                .field("workspace_id", workspace_id)
+                .field("subscription_id", subscription_id)
+                .field("enabled", enabled)
+                .field("clear_credential_pause", clear_credential_pause)
+                .finish(),
+            Self::RunSubscriptionNow {
+                request_id,
+                workspace_id,
+                subscription_id,
+                expected_revision,
+                defer,
+                query,
+                cancel,
+            } => f
+                .debug_struct("RunSubscriptionNow")
+                .field("request_id", request_id)
+                .field("workspace_id", workspace_id)
+                .field("subscription_id", subscription_id)
+                .field("expected_revision", expected_revision)
+                .field("defer", defer)
+                .field("query", query)
+                .field("cancel", cancel)
+                .finish(),
+            Self::PreviewPaidSync {
+                workspace_id,
+                provider_id,
+                account_id,
+                route,
+            } => f
+                .debug_struct("PreviewPaidSync")
+                .field("workspace_id", workspace_id)
+                .field("provider_id", provider_id)
+                .field("account_id", account_id)
+                .field("route", route)
+                .finish(),
+            Self::ApplyPaidSync {
+                expires_at_ms,
+                command_id,
+                preview_id,
+                node_id,
+                workspace_id,
+                provider,
+                account_id,
+                batch_id,
+                rule_version,
+                pause_missing,
+                expect_complete,
+            } => f
+                .debug_struct("ApplyPaidSync")
+                .field("expires_at_ms", expires_at_ms)
+                .field("command_id", command_id)
+                .field("preview_id", preview_id)
+                .field("node_id", node_id)
+                .field("workspace_id", workspace_id)
+                .field("provider", provider)
+                .field("account_id", account_id)
+                .field("batch_id", batch_id)
+                .field("rule_version", rule_version)
+                .field("pause_missing", pause_missing)
+                .field("expect_complete", expect_complete)
+                .finish(),
+            Self::ListSubscriptionRuns {
+                workspace_id,
+                subscription_id,
+            } => f
+                .debug_struct("ListSubscriptionRuns")
+                .field("workspace_id", workspace_id)
+                .field("subscription_id", subscription_id)
+                .finish(),
+            Self::RefreshSubscriptionStats {
+                node_id,
+                workspace_id,
+                provider_id,
+                subscription_id,
+                target_run_command_id,
+                attempt,
+            } => f
+                .debug_struct("RefreshSubscriptionStats")
+                .field("node_id", node_id)
+                .field("workspace_id", workspace_id)
+                .field("provider_id", provider_id)
+                .field("subscription_id", subscription_id)
+                .field("target_run_command_id", target_run_command_id)
+                .field("attempt", attempt)
+                .finish(),
+        }
+    }
 }
 
 /// Replies returned to `SubscriptionOps`.

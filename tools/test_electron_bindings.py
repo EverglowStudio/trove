@@ -637,6 +637,68 @@ class ElectronBindingsTests(unittest.TestCase):
             electron_bindings.build(args)
         self.assertFalse(self.receipt.exists())
 
+    def test_build_and_check_serialize_via_checkout_bindings_lock_and_atomic_receipt(self):
+        import fcntl
+        import threading
+
+        fake_generator = self.target / "binding-cache/generator/weft-bindgen"
+        fake_generator.parent.mkdir(parents=True, exist_ok=True)
+        fake_generator.write_text("#!/bin/sh\nexit 0\n")
+        fake_generator.chmod(0o700)
+
+        events: list[str] = []
+        build_entered = threading.Event()
+        check_attempting_lock = threading.Event()
+        release_build = threading.Event()
+        check_error: list[BaseException] = []
+
+        def blocked_run_build(argv: list[str], evidence: Path, env: dict[str, str]) -> None:
+            events.append("build:start")
+            # Prove exclusive checkout lock is genuinely held during build.
+            lock_path = self.receipt.parent / ".bindings.lock"
+            self.assertTrue(lock_path.is_file())
+            with lock_path.open("rb") as probe:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            build_entered.set()
+            assert check_attempting_lock.wait(timeout=5.0), "check thread never started"
+            assert release_build.wait(timeout=5.0), "timed out waiting to release build"
+            populate_generated_package(self.package)
+            events.append("build:populated")
+
+        def run_concurrent_check() -> None:
+            try:
+                assert build_entered.wait(timeout=5.0)
+                check_attempting_lock.set()
+                release_build.set()
+                electron_bindings.check(offline=True)
+                events.append("check:done")
+            except BaseException as exc:  # pragma: no cover
+                check_error.append(exc)
+
+        worker = threading.Thread(target=run_concurrent_check)
+        with (
+            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
+            patch.object(electron_bindings, "owned_target", return_value=self.target),
+            patch.object(electron_bindings, "build_generator", return_value=fake_generator),
+            patch.object(electron_bindings, "run_build", side_effect=blocked_run_build),
+            patch.object(
+                electron_bindings,
+                "metadata",
+                side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata),
+            ),
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            worker.start()
+            args = electron_bindings.parse_args(["--offline", "build"])
+            electron_bindings.build(args)
+            worker.join(timeout=5.0)
+        self.assertEqual(check_error, [])
+        self.assertEqual(events, ["build:start", "build:populated", "check:done"])
+        # Verify no leftover temp receipt files exist alongside atomic receipt.
+        leftovers = list(self.receipt.parent.glob(f".{self.receipt.name}.*"))
+        self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()

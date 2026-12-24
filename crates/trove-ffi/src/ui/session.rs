@@ -36,7 +36,12 @@ pub(super) trait PrivateWorkObserver<W>: SendOutsideWasm + SyncOutsideWasm {
     fn on_effect_run(&self, id: TaskId, work: &W);
     /// Returns `true` when `work.cancel_task` should be emitted to `facts()`.
     fn on_effect_cancel(&self, id: TaskId) -> bool;
+    /// Updates tracker entries BEFORE snapshot projection so the new snapshot
+    /// omits the received task while including any follow-up `Effect::Run`.
     fn on_received(&self, id: TaskId);
+    /// Signals completion waiters STRICTLY AFTER the updated snapshot and any
+    /// follow-up effects have been published.
+    fn after_published(&self, received_id: Option<TaskId>);
     fn format_work_fact(&self, id: TaskId, work: &W) -> Option<UiFactEvent>;
 }
 
@@ -461,10 +466,12 @@ where
                     output.publish_event(kind, value.to_string());
                 }
                 let mut tracker_changed = false;
+                let mut received_id = None;
                 if let Input::Receive { id, .. } = &batch.input
                     && matches!(batch.step.admission, Admission::Applied | Admission::Stale)
                 {
                     observer.on_received(*id);
+                    received_id = Some(*id);
                     tracker_changed = true;
                 }
                 for effect in &batch.step.effects {
@@ -496,15 +503,18 @@ where
                         }
                     }
                 }
-                let mut state = obs_republish.lock().unwrap_or_else(|err| err.into_inner());
-                state.view = batch.view.clone();
-                state.sequence = batch.step.seq;
-                state.view_revision = batch.revision;
-                if batch.changed || tracker_changed {
-                    state
-                        .publish_now(&output.views)
-                        .map_err(|_| ActorError::ExecutorStopped)?;
+                {
+                    let mut state = obs_republish.lock().unwrap_or_else(|err| err.into_inner());
+                    state.view = batch.view.clone();
+                    state.sequence = batch.step.seq;
+                    state.view_revision = batch.revision;
+                    if batch.changed || tracker_changed {
+                        state
+                            .publish_now(&output.views)
+                            .map_err(|_| ActorError::ExecutorStopped)?;
+                    }
                 }
+                observer.after_published(received_id);
                 Ok(())
             })
             .start(driver)?;

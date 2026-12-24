@@ -10,11 +10,22 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 
 sys.dont_write_bytecode = True
-from apple_sources import ROOT, build_generator, digest, hashes, metadata, owned_target, sources, unique  # noqa: E402
+from apple_sources import (  # noqa: E402
+    ROOT,
+    build_generator,
+    checkout_bindings_lock,
+    digest,
+    hashes,
+    metadata,
+    owned_target,
+    sources,
+    unique,
+)
 
 PACKAGE = ROOT / "target/bindings/trove-electron"
 RECEIPT = ROOT / ".artifacts/electron/bindings.json"
@@ -54,6 +65,21 @@ RECEIPT_SCHEMA = 2
 def write(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+
+
+def write_atomic(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def dir_hashes_excluding_target(root: Path) -> dict[str, str]:
@@ -536,79 +562,85 @@ def build(args: argparse.Namespace) -> None:
     profile = resolve_profile(args)
     if not (MANIFEST.parent / "uniffi.toml").is_file():
         raise RuntimeError("Missing crates/trove-ffi/uniffi.toml lifecycle configuration")
-    RECEIPT.unlink(missing_ok=True)
-    origin = sources(args.offline)
-    evidence = ROOT / ".artifacts/electron" / f"bindings-{time.time_ns()}"
-    evidence.mkdir(parents=True)
-    write(evidence / "sources.json", origin)
-    target = owned_target(args.target_dir or origin["cargo_target_directory"])
-    env = {
-        **os.environ,
-        "CARGO_TARGET_DIR": str(target),
-        "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"),
-        "CARGO_INCREMENTAL": "0",
-        "WEFT_CARGO_CONSUMER_ROOT": str(ROOT),
-        "WEFT_CARGO_CONSUMER_TARGET": str(target),
-    }
-    if args.offline:
-        env["CARGO_NET_OFFLINE"] = "true"
-    generator = build_generator(origin, env)
-    write(
-        evidence / "generator.json",
-        {"manifest": origin["generator_manifest"], "executable": str(generator)},
-    )
-    command = build_command(generator, target, profile=profile)
-    pre_build_files: dict[str, str] = {}
-    for top in ("crates", "proto", "browser-helper"):
-        directory = ROOT / top
-        if directory.is_dir():
-            for rel, sha in dir_hashes_excluding_target(directory).items():
-                pre_build_files[f"{top}/{rel}"] = sha
-    run_build(command, evidence, env)
-    plan = build_plan(profile, args.offline, command)
-    generated = artifacts(origin, args.offline, plan)
-    ws_inputs = workspace_inputs(plan["host_metadata"])
-    if sources(args.offline) != origin:
-        raise RuntimeError("Workspace or platform sources changed during build; refusing to issue receipt")
-    for rel_path, sha in ws_inputs["files"].items():
-        if rel_path in pre_build_files and pre_build_files[rel_path] != sha:
-            raise RuntimeError(
-                f"Workspace source file changed during build ({rel_path}); refusing to issue receipt"
+    with checkout_bindings_lock(RECEIPT.parent, exclusive=True):
+        RECEIPT.unlink(missing_ok=True)
+        try:
+            origin = sources(args.offline)
+            evidence = RECEIPT.parent / f"bindings-{time.time_ns()}"
+            evidence.mkdir(parents=True)
+            write(evidence / "sources.json", origin)
+            target = owned_target(args.target_dir or origin["cargo_target_directory"])
+            env = {
+                **os.environ,
+                "CARGO_TARGET_DIR": str(target),
+                "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"),
+                "CARGO_INCREMENTAL": "0",
+                "WEFT_CARGO_CONSUMER_ROOT": str(ROOT),
+                "WEFT_CARGO_CONSUMER_TARGET": str(target),
+            }
+            if args.offline:
+                env["CARGO_NET_OFFLINE"] = "true"
+            generator = build_generator(origin, env)
+            write(
+                evidence / "generator.json",
+                {"manifest": origin["generator_manifest"], "executable": str(generator)},
             )
-    write(
-        RECEIPT,
-        {
-            "schema": RECEIPT_SCHEMA,
-            "plan": plan,
-            "sources": origin,
-            "workspace_inputs": ws_inputs,
-            "artifacts": generated,
-            "evidence": str(evidence),
-            "build": "passed",
-        },
-    )
-    print(PACKAGE)
+            command = build_command(generator, target, profile=profile)
+            pre_build_files: dict[str, str] = {}
+            for top in ("crates", "proto", "browser-helper"):
+                directory = ROOT / top
+                if directory.is_dir():
+                    for rel, sha in dir_hashes_excluding_target(directory).items():
+                        pre_build_files[f"{top}/{rel}"] = sha
+            run_build(command, evidence, env)
+            plan = build_plan(profile, args.offline, command)
+            generated = artifacts(origin, args.offline, plan)
+            ws_inputs = workspace_inputs(plan["host_metadata"])
+            if sources(args.offline) != origin:
+                raise RuntimeError("Workspace or platform sources changed during build; refusing to issue receipt")
+            for rel_path, sha in ws_inputs["files"].items():
+                if rel_path in pre_build_files and pre_build_files[rel_path] != sha:
+                    raise RuntimeError(
+                        f"Workspace source file changed during build ({rel_path}); refusing to issue receipt"
+                    )
+            write_atomic(
+                RECEIPT,
+                {
+                    "schema": RECEIPT_SCHEMA,
+                    "plan": plan,
+                    "sources": origin,
+                    "workspace_inputs": ws_inputs,
+                    "artifacts": generated,
+                    "evidence": str(evidence),
+                    "build": "passed",
+                },
+            )
+            print(PACKAGE)
+        except Exception:
+            RECEIPT.unlink(missing_ok=True)
+            raise
 
 
 def check(offline: bool) -> None:
-    if not RECEIPT.is_file():
-        raise RuntimeError(
-            "Missing Electron bindings receipt at .artifacts/electron/bindings.json; run the build subcommand first"
-        )
-    receipt = json.loads(RECEIPT.read_text())
-    origin = sources(offline)
-    if receipt.get("schema") != RECEIPT_SCHEMA or receipt.get("build") != "passed":
-        raise RuntimeError("Electron bindings receipt schema or status is invalid; rebuild bindings")
-    generated = artifacts(origin, offline, receipt["plan"])
-    ws_inputs = workspace_inputs(receipt["plan"]["host_metadata"])
-    if (
-        receipt.get("sources") != origin
-        or receipt.get("workspace_inputs") != ws_inputs
-        or receipt.get("artifacts") != generated
-    ):
-        raise RuntimeError("Electron binding inputs or generated artifacts drifted; rebuild bindings")
-    fingerprint = hashlib.sha256(RECEIPT.read_bytes()).hexdigest()
-    print(f"Trove Electron N-API sources and artifacts verified, receipt sha256={fingerprint}")
+    with checkout_bindings_lock(RECEIPT.parent, exclusive=False):
+        if not RECEIPT.is_file():
+            raise RuntimeError(
+                "Missing Electron bindings receipt at .artifacts/electron/bindings.json; run the build subcommand first"
+            )
+        receipt = json.loads(RECEIPT.read_text())
+        origin = sources(offline)
+        if receipt.get("schema") != RECEIPT_SCHEMA or receipt.get("build") != "passed":
+            raise RuntimeError("Electron bindings receipt schema or status is invalid; rebuild bindings")
+        generated = artifacts(origin, offline, receipt["plan"])
+        ws_inputs = workspace_inputs(receipt["plan"]["host_metadata"])
+        if (
+            receipt.get("sources") != origin
+            or receipt.get("workspace_inputs") != ws_inputs
+            or receipt.get("artifacts") != generated
+        ):
+            raise RuntimeError("Electron binding inputs or generated artifacts drifted; rebuild bindings")
+        fingerprint = hashlib.sha256(RECEIPT.read_bytes()).hexdigest()
+        print(f"Trove Electron N-API sources and artifacts verified, receipt sha256={fingerprint}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

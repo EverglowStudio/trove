@@ -5825,12 +5825,16 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     drop(d06_states);
     d06_view.close().await;
 
-    // Portable `TroveUiActivity` (works identically on wasm32 & native): starts read-only when
-    // management auth is absent, promotes when authorized, executes `CheckLocalFileVisibility`
+    // Portable `TroveUiActivity` (works identically on wasm32 & native): binds authorization
+    // strictly to its target node_id (authorizing `mac-p1-node` MUST NOT escalate `nas-1`),
+    // promotes matching-node sessions when authorized, executes `CheckLocalFileVisibility`
     // directly in Rust, and emits `view_this_batch_context_json()` -> `open_batch_view_json()`!
-    let activity = ui_app
+    let activity_other_node = ui_app
         .open_activity(Some("nas-1".into()), None)
-        .expect("open_activity");
+        .expect("open_activity nas-1");
+    let activity = ui_app
+        .open_activity(Some("mac-p1-node".into()), None)
+        .expect("open_activity mac-p1-node");
     let initial_activity = activity.snapshot().unwrap();
     let act_snap0: serde_json::Value = serde_json::from_str(&initial_activity.json).unwrap();
     assert_eq!(act_snap0["can_control_jobs"], false);
@@ -5839,6 +5843,13 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
         .set_management_authorization(true, false, Some("mac-p1-node".into()))
         .await
         .expect("set_management_authorization");
+    let other_snap: serde_json::Value =
+        serde_json::from_str(&activity_other_node.snapshot().unwrap().json).unwrap();
+    assert_eq!(
+        other_snap["can_control_jobs"], false,
+        "authorizing mac-p1-node MUST NOT enable job control on activity bound to nas-1"
+    );
+    assert!(activity_other_node.close().await.clean);
     let authorized = activity.snapshot().unwrap();
     assert!(authorized.view_revision > initial_activity.view_revision);
     assert_eq!(
@@ -11168,8 +11179,11 @@ async fn adjacent_concurrent_close_drains_worker_for_all_callers() {
             if let Some(items) = snap["pending_work"].as_array() {
                 for item in items {
                     let task: UiTaskRef = serde_json::from_value(item.clone()).unwrap();
-                    if !acknowledged.insert((task.session_id.clone(), task.generation, task.task_id))
-                    {
+                    if !acknowledged.insert((
+                        task.session_id.clone(),
+                        task.generation,
+                        task.task_id,
+                    )) {
                         continue;
                     }
                     let reply = match item["work"]["kind"].as_str() {
