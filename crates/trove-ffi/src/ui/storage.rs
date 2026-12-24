@@ -165,8 +165,8 @@ pub(super) fn save_column_preferences_to_journal(
         .map_err(UiFfiError::from)
 }
 
-/// UniFFI handle over Rust's unified dual-class command journal (`Save-As` CAS checkpoints
-/// + ordinary `ActionCenter` commands + list column preferences), backed by either Native
+/// UniFFI handle over Rust's unified dual-class command journal (`Save-As` CAS checkpoints,
+/// ordinary `ActionCenter` commands, and list column preferences), backed by either Native
 /// atomic directory storage or a foreign [`UiStoragePort`] callback (OPFS / IndexedDB / custom).
 #[derive(uniffi::Object)]
 pub struct TroveUiCommandJournal {

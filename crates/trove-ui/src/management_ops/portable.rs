@@ -13,16 +13,22 @@ use crate::{
         SubscriptionOpsIntent, SubscriptionOpsReply, SubscriptionOpsSnapshot, SubscriptionOpsWork,
     },
 };
-use rust_runtime::{BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm};
+use futures::{StreamExt, stream};
+use rust_runtime::{
+    BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm, TaskHandle,
+};
 use rust_state::{
     ActorError, BarrierReport, ClaimAuthority, ClaimError, ClaimToken, ClaimedTask, CloseBarrier,
-    Decision, Engine, Event, PendingSnapshot, PendingUpdate, TaskRef, WorkClassification,
+    Decision, Engine, Event, PendingSnapshot, PendingUpdate, Published, TaskRef,
+    WorkClassification,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
 use std::{
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -343,12 +349,12 @@ fn is_mutating_activity_intent(intent: &ActivityIntent) -> bool {
 /// clamping, R3 sensitive claim vault, R2 `CloseBarrier`, R4 `ScopedCallHub` revocation)
 /// cleanly from platform transports (`UDS` / `HTTPS` / `Worker` / `HostClaim`).
 pub struct PortableManagementCore {
-    node_id: String,
+    node_id: Arc<Mutex<String>>,
     workspace_id: String,
     source_id: u64,
     transport_kind: ManagementTransportKind,
     route_generation: AtomicU64,
-    capabilities: std::sync::Mutex<Capabilities>,
+    capabilities: Mutex<Capabilities>,
     subscriptions: Arc<Engine<SubscriptionOps>>,
     routes: Arc<Engine<RouteOps>>,
     activity: Arc<Engine<ActivitySession>>,
@@ -356,6 +362,10 @@ pub struct PortableManagementCore {
     route_authority: ClaimAuthority,
     activity_authority: ClaimAuthority,
     scoped_calls: ScopedCallHub<(), ()>,
+    #[cfg(not(target_arch = "wasm32"))]
+    clock: Option<crate::driver::ClockFn>,
+    bg_cancel: CancellationToken,
+    bg_tasks: Mutex<Vec<TaskHandle<()>>>,
     closed: AtomicBool,
 }
 
@@ -422,11 +432,11 @@ impl PortableManagementCore {
 
         Ok(Arc::new(Self {
             source_id: scoped_source_id(&format!("mgmt:{node_id}:{workspace_id}")),
-            node_id,
+            node_id: Arc::new(Mutex::new(node_id)),
             workspace_id,
             transport_kind: ManagementTransportKind::HostClaim,
             route_generation: AtomicU64::new(1),
-            capabilities: std::sync::Mutex::new(capabilities),
+            capabilities: Mutex::new(capabilities),
             subscriptions: Arc::new(subscriptions),
             routes: Arc::new(routes),
             activity: Arc::new(activity),
@@ -434,6 +444,10 @@ impl PortableManagementCore {
             route_authority,
             activity_authority,
             scoped_calls: ScopedCallHub::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            clock: None,
+            bg_cancel: CancellationToken::new(),
+            bg_tasks: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         }))
     }
@@ -543,11 +557,11 @@ impl PortableManagementCore {
 
         Ok(Arc::new(Self {
             source_id: scoped_source_id(&format!("mgmt:{node_id}:{workspace_id}")),
-            node_id,
+            node_id: Arc::new(Mutex::new(node_id)),
             workspace_id,
             transport_kind,
             route_generation: AtomicU64::new(1),
-            capabilities: std::sync::Mutex::new(capabilities),
+            capabilities: Mutex::new(capabilities),
             subscriptions: Arc::new(subscriptions),
             routes: Arc::new(routes),
             activity: Arc::new(activity),
@@ -555,12 +569,175 @@ impl PortableManagementCore {
             route_authority,
             activity_authority,
             scoped_calls: ScopedCallHub::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            clock: None,
+            bg_cancel: CancellationToken::new(),
+            bg_tasks: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         }))
     }
 
-    pub fn node_id(&self) -> &str {
-        &self.node_id
+    /// Start a portable management core directly backed by a native `ManagementBackend`
+    /// (`UnixUds` or paired `HttpsConnect`), reusing the unified `PortableManagementCore`
+    /// state machines, capability clamping, R2 `CloseBarrier`, and R4 `ScopedCallHub`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_backend<B: crate::driver::ManagementBackend>(
+        node_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        capabilities: Capabilities,
+        transport_kind: ManagementTransportKind,
+        backend: Arc<B>,
+        library: Option<Arc<trove_core::library::Library>>,
+        clock: crate::driver::ClockFn,
+    ) -> Result<Arc<Self>, UiError> {
+        let node_id = node_id.into();
+        let workspace_id = workspace_id.into();
+        let can_manage = capabilities.local_management || capabilities.remote_management;
+        let events = NonZeroUsize::new(PORTABLE_EVENT_CAPACITY).unwrap();
+        let active_node_id = Arc::new(Mutex::new(node_id.clone()));
+
+        let sub_backend = backend.clone();
+        let sub_clock = clock.clone();
+        let subscriptions = Arc::new(
+            Engine::builder(SubscriptionOps::new(node_id.clone(), workspace_id.clone()))
+                .events(events)
+                .start(move |_id, work, _cancel| {
+                    let b = sub_backend.clone();
+                    let c = sub_clock.clone();
+                    async move { Ok(crate::driver::execute_subscription_work(&*b, &c, work).await) }
+                })
+                .map_err(|err| {
+                    UiError::new(
+                        UiErrorCode::Internal,
+                        format!("start subscriptions: {err:?}"),
+                    )
+                })?,
+        );
+
+        let route_backend = backend.clone();
+        let routes = Arc::new(
+            Engine::builder(RouteOps::for_workspace(
+                node_id.clone(),
+                workspace_id.clone(),
+            ))
+            .events(events)
+            .start(move |_id, work, _cancel| {
+                let b = route_backend.clone();
+                async move { Ok(crate::driver::execute_route_work(&*b, work).await) }
+            })
+            .map_err(|err| UiError::new(UiErrorCode::Internal, format!("start routes: {err:?}")))?,
+        );
+
+        let act_backend = backend.clone();
+        let act_library = library;
+        let activity_slot = Arc::new(OnceLock::<rust_state::Inbox<ActivitySession>>::new());
+        let activity_slot_driver = activity_slot.clone();
+        let activity = Arc::new(
+            Engine::builder(
+                ActivitySession::new(node_id.clone(), workspace_id.clone())
+                    .with_management_control(can_manage),
+            )
+            .events(events)
+            .start(move |_id, work, _cancel| {
+                let b = act_backend.clone();
+                let lib = act_library.clone();
+                let slot = activity_slot_driver.clone();
+                async move {
+                    Ok(
+                        crate::driver::execute_activity_work(&*b, lib.as_ref(), slot.get(), work)
+                            .await,
+                    )
+                }
+            })
+            .map_err(|err| {
+                UiError::new(UiErrorCode::Internal, format!("start activity: {err:?}"))
+            })?,
+        );
+        let _ = activity_slot.set(activity.inbox());
+
+        let bg_cancel = CancellationToken::new();
+        let bg_tasks = crate::driver::management::spawn_backend_background_tasks(
+            active_node_id.clone(),
+            workspace_id.clone(),
+            backend,
+            clock.clone(),
+            &subscriptions,
+            &routes,
+            &activity,
+            bg_cancel.clone(),
+        );
+
+        let sub_authority = ClaimAuthority::new();
+        sub_authority.set_privileged(can_manage);
+        let route_authority = ClaimAuthority::new();
+        route_authority.set_privileged(can_manage);
+        let activity_authority = ClaimAuthority::new();
+        activity_authority.set_privileged(can_manage);
+
+        Ok(Arc::new(Self {
+            source_id: scoped_source_id(&format!("mgmt:{node_id}:{workspace_id}")),
+            node_id: active_node_id,
+            workspace_id,
+            transport_kind,
+            route_generation: AtomicU64::new(1),
+            capabilities: Mutex::new(capabilities),
+            subscriptions,
+            routes,
+            activity,
+            sub_authority,
+            route_authority,
+            activity_authority,
+            scoped_calls: ScopedCallHub::new(),
+            clock: Some(clock),
+            bg_cancel,
+            bg_tasks: Mutex::new(bg_tasks),
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn node_id(&self) -> String {
+        self.node_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn set_metrics_enabled(&self, enabled: bool) {
+        self.subscriptions.enable_metrics(enabled);
+        self.routes.enable_metrics(enabled);
+        self.activity.enable_metrics(enabled);
+    }
+
+    pub fn drain_subscription_diagnostics(
+        &self,
+    ) -> (
+        rust_state::Batch<crate::SubscriptionOpsMetric>,
+        rust_state::RuntimeCounters,
+    ) {
+        self.subscriptions.drain_diagnostics()
+    }
+
+    pub fn drain_route_diagnostics(
+        &self,
+    ) -> (
+        rust_state::Batch<crate::RouteOpsMetric>,
+        rust_state::RuntimeCounters,
+    ) {
+        self.routes.drain_diagnostics()
+    }
+
+    pub fn drain_activity_diagnostics(
+        &self,
+    ) -> (
+        rust_state::Batch<crate::ActivityMetric>,
+        rust_state::RuntimeCounters,
+    ) {
+        self.activity.drain_diagnostics()
     }
 
     pub fn workspace_id(&self) -> &str {
@@ -614,6 +791,9 @@ impl PortableManagementCore {
     }
 
     pub fn snapshot(&self) -> Result<PortableManagementSnapshot, UiError> {
+        if self.is_closed() {
+            return Err(UiError::new(UiErrorCode::Closed, "management closed"));
+        }
         let subscriptions = self
             .subscriptions
             .snapshot()
@@ -629,8 +809,9 @@ impl PortableManagementCore {
             .snapshot()
             .ok_or_else(|| UiError::new(UiErrorCode::Closed, "activity closed"))?
             .view;
+        let node_id = self.node_id();
         Ok(PortableManagementSnapshot {
-            node_id: self.node_id.clone(),
+            node_id,
             workspace_id: self.workspace_id.clone(),
             transport_kind: self.transport_kind,
             route_generation: self.route_generation.load(Ordering::Acquire),
@@ -638,19 +819,176 @@ impl PortableManagementCore {
             subscriptions,
             routes,
             activity,
-            closed: self.closed.load(Ordering::Acquire),
+            closed: self.is_closed(),
         })
+    }
+
+    /// Stream combined `PortableManagementSnapshot` updates across subscriptions, routes,
+    /// and activity (portable across Native and `wasm32-unknown-unknown`).
+    pub fn states(
+        self: &Arc<Self>,
+    ) -> BoxStream<'static, Result<PortableManagementSnapshot, UiError>> {
+        enum DomainUpdate {
+            Sub(Published<SubscriptionOpsSnapshot>),
+            Route(Published<RouteOpsSnapshot>),
+            Act(Published<ActivitySnapshot>),
+        }
+
+        let Ok(initial_sub) = self
+            .subscriptions
+            .snapshot()
+            .ok_or_else(|| UiError::new(UiErrorCode::Closed, "subscriptions closed"))
+        else {
+            return Box::pin(stream::empty());
+        };
+        let Ok(initial_route) = self
+            .routes
+            .snapshot()
+            .ok_or_else(|| UiError::new(UiErrorCode::Closed, "routes closed"))
+        else {
+            return Box::pin(stream::empty());
+        };
+        let Ok(initial_act) = self
+            .activity
+            .snapshot()
+            .ok_or_else(|| UiError::new(UiErrorCode::Closed, "activity closed"))
+        else {
+            return Box::pin(stream::empty());
+        };
+
+        let sub_s = self
+            .subscriptions
+            .updates()
+            .filter_map(|item| async move { item.ok().map(DomainUpdate::Sub) });
+        let route_s = self
+            .routes
+            .updates()
+            .filter_map(|item| async move { item.ok().map(DomainUpdate::Route) });
+        let act_s = self
+            .activity
+            .updates()
+            .filter_map(|item| async move { item.ok().map(DomainUpdate::Act) });
+        let merged = stream::select(sub_s, stream::select(route_s, act_s));
+
+        struct State<S> {
+            core: Arc<PortableManagementCore>,
+            stream: S,
+            emitted_initial: bool,
+            sub_rev: u64,
+            route_rev: u64,
+            act_rev: u64,
+            subs: SubscriptionOpsSnapshot,
+            routes: RouteOpsSnapshot,
+            activity: ActivitySnapshot,
+        }
+
+        let state = State {
+            core: Arc::clone(self),
+            stream: Box::pin(merged),
+            emitted_initial: false,
+            sub_rev: initial_sub.revision,
+            route_rev: initial_route.revision,
+            act_rev: initial_act.revision,
+            subs: initial_sub.view,
+            routes: initial_route.view,
+            activity: initial_act.view,
+        };
+
+        Box::pin(stream::unfold(state, |mut st| async move {
+            if !st.emitted_initial {
+                st.emitted_initial = true;
+                if st.core.is_closed() {
+                    return None;
+                }
+                let snap = PortableManagementSnapshot {
+                    node_id: st.core.node_id(),
+                    workspace_id: st.core.workspace_id.clone(),
+                    transport_kind: st.core.transport_kind,
+                    route_generation: st.core.route_generation.load(Ordering::Acquire),
+                    capabilities: st.core.capabilities(),
+                    subscriptions: st.subs.clone(),
+                    routes: st.routes.clone(),
+                    activity: st.activity.clone(),
+                    closed: st.core.is_closed(),
+                };
+                return Some((Ok(snap), st));
+            }
+            loop {
+                let update = st.stream.next().await?;
+                let changed = match update {
+                    DomainUpdate::Sub(p) => {
+                        if p.revision > st.sub_rev
+                            || (p.revision == st.sub_rev && p.view != st.subs)
+                        {
+                            st.sub_rev = p.revision;
+                            st.subs = p.view;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    DomainUpdate::Route(p) => {
+                        if p.revision > st.route_rev
+                            || (p.revision == st.route_rev && p.view != st.routes)
+                        {
+                            st.route_rev = p.revision;
+                            st.routes = p.view;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    DomainUpdate::Act(p) => {
+                        if p.revision > st.act_rev
+                            || (p.revision == st.act_rev && p.view != st.activity)
+                        {
+                            st.act_rev = p.revision;
+                            st.activity = p.view;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if !changed {
+                    continue;
+                }
+                if st.core.is_closed() {
+                    return None;
+                }
+                let snap = PortableManagementSnapshot {
+                    node_id: st.core.node_id(),
+                    workspace_id: st.core.workspace_id.clone(),
+                    transport_kind: st.core.transport_kind,
+                    route_generation: st.core.route_generation.load(Ordering::Acquire),
+                    capabilities: st.core.capabilities(),
+                    subscriptions: st.subs.clone(),
+                    routes: st.routes.clone(),
+                    activity: st.activity.clone(),
+                    closed: st.core.is_closed(),
+                };
+                return Some((Ok(snap), st));
+            }
+        }))
     }
 
     // ---- Intents with centralized capability enforcement ----
 
     pub async fn dispatch_subscriptions(
         &self,
-        intent: SubscriptionOpsIntent,
+        mut intent: SubscriptionOpsIntent,
     ) -> Result<Decision<crate::management_ops::SubscriptionOpsFact>, UiError> {
+        if self.is_closed() {
+            return Err(UiError::new(UiErrorCode::Closed, "management closed"));
+        }
         if matches!(intent, SubscriptionOpsIntent::SetNodeId { .. }) {
             return Err(UiError::permission_denied(
                 "retargeting bound management node_id is forbidden",
+            ));
+        }
+        if matches!(intent, SubscriptionOpsIntent::PreviewClock { .. }) {
+            return Err(UiError::invalid_argument(
+                "preview clock is owned by the management driver",
             ));
         }
         if is_mutating_subscription_intent(&intent) && !self.can_manage() {
@@ -658,16 +996,58 @@ impl PortableManagementCore {
                 "subscription mutation blocked by management capability ceiling",
             ));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            sampled_unix_ms, ..
+        } = &mut intent
+            && let Some(clock) = &self.clock
+        {
+            *sampled_unix_ms = (clock)();
+        }
         self.subscriptions
             .dispatch(intent)
             .await
             .map_err(|err| UiError::new(UiErrorCode::Closed, format!("subscriptions: {err:?}")))
     }
 
+    pub async fn refresh_subscription_clock(
+        &self,
+    ) -> Result<Option<Decision<crate::management_ops::SubscriptionOpsFact>>, UiError> {
+        if self.is_closed() {
+            return Err(UiError::new(UiErrorCode::Closed, "management closed"));
+        }
+        let Some(preview) = self
+            .subscriptions
+            .snapshot()
+            .ok_or_else(|| UiError::new(UiErrorCode::Closed, "subscriptions closed"))?
+            .view
+            .paid_sync_preview
+        else {
+            return Ok(None);
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let sampled_unix_ms = self.clock.as_ref().and_then(|c| (c)());
+        #[cfg(target_arch = "wasm32")]
+        let sampled_unix_ms = None;
+        let decision = self
+            .subscriptions
+            .dispatch(SubscriptionOpsIntent::PreviewClock {
+                preview_id: preview.preview_id,
+                expires_at_ms: preview.expires_at_ms,
+                sampled_unix_ms,
+            })
+            .await
+            .map_err(|err| UiError::new(UiErrorCode::Closed, format!("subscriptions: {err:?}")))?;
+        Ok(Some(decision))
+    }
+
     pub async fn dispatch_routes(
         &self,
         intent: RouteOpsIntent,
     ) -> Result<Decision<crate::management_ops::RouteOpsFact>, UiError> {
+        if self.is_closed() {
+            return Err(UiError::new(UiErrorCode::Closed, "management closed"));
+        }
         if matches!(intent, RouteOpsIntent::SetNodeId { .. }) {
             return Err(UiError::permission_denied(
                 "retargeting bound route node_id is forbidden",
@@ -688,6 +1068,9 @@ impl PortableManagementCore {
         &self,
         intent: ActivityIntent,
     ) -> Result<Decision<crate::management_ops::ActivityFact>, UiError> {
+        if self.is_closed() {
+            return Err(UiError::new(UiErrorCode::Closed, "management closed"));
+        }
         if is_mutating_activity_intent(&intent) && !self.can_manage() {
             return Err(UiError::permission_denied(
                 "job control blocked by management capability ceiling",
@@ -823,6 +1206,13 @@ impl PortableManagementCore {
     /// order and retire scoped calls strictly outside locks.
     pub async fn close(&self) -> BarrierReport {
         self.closed.store(true, Ordering::Release);
+        self.bg_cancel.cancel();
+        let bg_tasks =
+            std::mem::take(&mut *self.bg_tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in bg_tasks {
+            handle.cancel();
+            let _ = handle.wait().await;
+        }
         let _ = self
             .subscriptions
             .cleanup(SubscriptionOpsIntent::Close)
@@ -836,6 +1226,20 @@ impl PortableManagementCore {
         let report = barrier.drain().await;
         self.scoped_calls.retire();
         report
+    }
+}
+
+impl Drop for PortableManagementCore {
+    fn drop(&mut self) {
+        self.bg_cancel.cancel();
+        for task in self
+            .bg_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            task.cancel();
+        }
     }
 }
 

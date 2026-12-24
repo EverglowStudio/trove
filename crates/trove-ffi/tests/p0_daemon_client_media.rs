@@ -657,6 +657,31 @@ async fn wait_envelope<T: serde::de::DeserializeOwned>(
     }
 }
 
+async fn wait_json_stream<T: serde::de::DeserializeOwned>(
+    stream: &mut rust_runtime::BoxStream<'static, Result<String, UiFfiError>>,
+    mut predicate: impl FnMut(&T) -> bool,
+) -> (String, T) {
+    let mut last_json = String::new();
+    match tokio::time::timeout(DEADLINE, async {
+        while let Some(item) = stream.next().await {
+            let json = item.expect("ui json state stream error");
+            last_json = json.clone();
+            let parsed: T = serde_json::from_str(&json).expect("valid snapshot JSON");
+            if predicate(&parsed) {
+                return (json, parsed);
+            }
+        }
+        panic!("ui json state stream ended before predicate matched; last={last_json}");
+    })
+    .await
+    {
+        Ok(found) => found,
+        Err(err) => {
+            panic!("timed out waiting for expected JSON snapshot ({err}); last={last_json}")
+        }
+    }
+}
+
 struct SeedWorkSpec<'a> {
     dir_id: &'a str,
     work_title: &'a str,
@@ -1259,13 +1284,14 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     assert!(conn_snap.capabilities.local_management);
     assert!(conn_snap.capabilities.search_ready);
 
-    // 6f. `TroveUiManagement`: attach over real `management.sock` Connect RPC and load routes & jobs.
+    // 6f. `TroveUiPortableManagement`: attach over real `management.sock` Connect RPC and load routes & jobs.
     let management = ui_app
-        .attach_management_unix(management_sock.clone(), WS_P0.into())
-        .expect("attach_management_unix");
-    let mut mgmt_states = management.states();
+        .open_portable_management_unix(management_sock.clone(), WS_P0.into())
+        .expect("open_portable_management_unix");
+    assert_eq!(management.transport_kind(), "unix_uds");
+    let mut mgmt_states = management.states_json();
     management
-        .dispatch_route_json(serde_json::to_string(&trove_ui::RouteOpsIntent::LoadRoutes).unwrap())
+        .dispatch_routes_json(serde_json::to_string(&trove_ui::RouteOpsIntent::LoadRoutes).unwrap())
         .await
         .expect("RouteOpsIntent::LoadRoutes");
     management
@@ -1280,7 +1306,7 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         )
         .await
         .expect("ActivityIntent::LoadJobs");
-    let (_, mgmt_val) = wait_envelope(&mut mgmt_states, |v: &serde_json::Value| {
+    let (_, mgmt_val) = wait_json_stream(&mut mgmt_states, |v: &serde_json::Value| {
         v["routes"]["loading"] == false && v["activity"]["loading"] == false
     })
     .await;
@@ -2674,7 +2700,7 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     sim_editor.close().await;
 
     // 2. P1 #10: Workspace switching MUST verify the actual connected library and reject mismatch;
-    //    `attach_management_unix` MUST reject mismatched workspace_id!
+    //    `open_portable_management_unix` MUST reject mismatched workspace_id!
     let conn = ui_app.open_connection().expect("open_connection");
     let mut conn_states = conn.states();
     conn.dispatch_json(
@@ -2695,10 +2721,11 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     assert!(rejected_conn.last_error.is_some());
     conn.close().await;
 
-    let mgmt_mismatch = ui_app.attach_management_unix(management_sock.clone(), WS_OTHER.into());
+    let mgmt_mismatch =
+        ui_app.open_portable_management_unix(management_sock.clone(), WS_OTHER.into());
     assert!(
         matches!(mgmt_mismatch, Err(UiFfiError::PermissionDenied { .. })),
-        "attach_management_unix with mismatched workspace_id must return PermissionDenied"
+        "open_portable_management_unix with mismatched workspace_id must return PermissionDenied"
     );
 
     // 3. P1 #11: `TroveUiThumbnails` retains unacknowledged decode AND release directives in
@@ -5801,7 +5828,7 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     assert_eq!(restored_media_pane.position_ms, 83_000);
     assert!(!restored_media_pane.is_playing);
 
-    // 7. D06 Batch view highlights & pending_sync + Portable TroveUiActivity + Live TroveUiManagement!
+    // 7. D06 Batch view highlights & pending_sync + Portable TroveUiActivity + Live TroveUiPortableManagement!
     let d06_view = ui_app
         .open_batch_view_with_context(
             "sess-d06-ctx".into(),
@@ -5952,8 +5979,7 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     drop(d06_act_states);
     d06_from_act.close().await;
 
-    // Exercise live `TroveUiManagement` typed methods (`edit_subscription_draft_json`,
-    // `discard_subscription_draft`, `run_subscription_now(..., enqueue_if_busy)`, `resume_job`)!
+    // Exercise live `TroveUiPortableManagement` subscription draft, run_now (defer), and resume_job!
     let sub_draft = trove_core::library::catalog::SubscriptionDraft {
         kind: trove_core::library::catalog::SubscriptionKind::PublicIdentity,
         title: "P1 Test Subscription".into(),
@@ -5981,21 +6007,21 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
         .expect("seed subscription in catalog");
 
     let mgmt = ui_app
-        .attach_management_unix(endpoints.management.to_str().unwrap().into(), WS_P0.into())
-        .expect("attach_management_unix");
-    let mut mgmt_states = mgmt.states();
-    mgmt.dispatch_subscription_json(
+        .open_portable_management_unix(endpoints.management.to_str().unwrap().into(), WS_P0.into())
+        .expect("open_portable_management_unix");
+    let mut mgmt_states = mgmt.states_json();
+    mgmt.dispatch_subscriptions_json(
         serde_json::to_string(&trove_ui::SubscriptionOpsIntent::LoadProviderGroups).unwrap(),
     )
     .await
     .expect("LoadProviderGroups");
-    let _ = wait_envelope(&mut mgmt_states, |v: &serde_json::Value| {
+    let _ = wait_json_stream(&mut mgmt_states, |v: &serde_json::Value| {
         v["subscriptions"]["groups"]
             .as_array()
             .is_some_and(|arr| arr.iter().any(|g| g["provider_id"] == "generic-feed"))
     })
     .await;
-    mgmt.dispatch_subscription_json(
+    mgmt.dispatch_subscriptions_json(
         serde_json::to_string(&trove_ui::SubscriptionOpsIntent::LoadGroupPage {
             provider_id: "generic-feed".into(),
             reset: true,
@@ -6005,7 +6031,7 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     .await
     .expect("LoadGroupPage");
     let (_, mgmt_sub_snap): (_, serde_json::Value) =
-        wait_envelope(&mut mgmt_states, |v: &serde_json::Value| {
+        wait_json_stream(&mut mgmt_states, |v: &serde_json::Value| {
             v["subscriptions"]["groups"]
                 .as_array()
                 .is_some_and(|groups| {
@@ -6029,14 +6055,17 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     // Stage unsaved draft edit -> verify `draft_dirty == true`, then discard -> `draft_dirty == false` (F04)!
     let mut edited_draft = sub_draft;
     edited_draft.title = "Edited Unsaved Title".into();
-    let draft_env = mgmt
-        .edit_subscription_draft_json(
-            sub_id.clone(),
-            serde_json::to_string(&edited_draft).unwrap(),
+    let draft_json = mgmt
+        .dispatch_subscriptions_json(
+            serde_json::to_string(&trove_ui::SubscriptionOpsIntent::EditSubscriptionDraft {
+                subscription_id: sub_id.clone(),
+                draft: Box::new(edited_draft),
+            })
+            .unwrap(),
         )
         .await
-        .expect("edit_subscription_draft_json");
-    let draft_snap: serde_json::Value = serde_json::from_str(&draft_env.json).unwrap();
+        .expect("EditSubscriptionDraft");
+    let draft_snap: serde_json::Value = serde_json::from_str(&draft_json).unwrap();
     let draft_entry = &draft_snap["subscriptions"]["groups"]
         .as_array()
         .unwrap()
@@ -6045,11 +6074,16 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
         .unwrap()["entries"][0];
     assert_eq!(draft_entry["draft_dirty"], true);
 
-    let discarded_env = mgmt
-        .discard_subscription_draft(sub_id.clone())
+    let discarded_json = mgmt
+        .dispatch_subscriptions_json(
+            serde_json::to_string(&trove_ui::SubscriptionOpsIntent::DiscardSubscriptionDraft {
+                subscription_id: sub_id.clone(),
+            })
+            .unwrap(),
+        )
         .await
-        .expect("discard_subscription_draft");
-    let discarded_snap: serde_json::Value = serde_json::from_str(&discarded_env.json).unwrap();
+        .expect("DiscardSubscriptionDraft");
+    let discarded_snap: serde_json::Value = serde_json::from_str(&discarded_json).unwrap();
     let discarded_entry = &discarded_snap["subscriptions"]["groups"]
         .as_array()
         .unwrap()
@@ -6058,13 +6092,21 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
         .unwrap()["entries"][0];
     assert_eq!(discarded_entry["draft_dirty"], false);
 
-    // Trigger `run_subscription_now` with `enqueue_if_busy: true` (C02)!
+    // Trigger `RunNow` with `defer: true` (`enqueue_if_busy`, C02)!
     let _ = mgmt
-        .run_subscription_now("req-run-now-1".into(), sub_id, sub_rev, true)
+        .dispatch_subscriptions_json(
+            serde_json::to_string(&trove_ui::SubscriptionOpsIntent::RunNow {
+                request_id: "req-run-now-1".into(),
+                subscription_id: sub_id,
+                expected_revision: sub_rev,
+                defer: true,
+            })
+            .unwrap(),
+        )
         .await
-        .expect("run_subscription_now with enqueue_if_busy");
+        .expect("RunNow with defer=true");
 
-    // Verify `resume_job` routes through `TroveUiApp` -> `TroveUiManagement` -> `ManagementBackend::resume_job`!
+    // Verify `resume_job` routes through `TroveUiApp` -> `TroveUiPortableManagement` -> `ManagementBackend::resume_job`!
     let _ = ui_app
         .resume_job("nonexistent-job-check".into())
         .await
@@ -6390,22 +6432,23 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
     let conn = paired_app.open_connection().expect("open_connection");
 
     let paired_mgmt = local_app
-        .attach_management_paired_library(
+        .open_portable_management_paired_library(
             "nas-exec".into(),
             paired_lib.clone(),
             mgmt_token.clone(),
             WS_P0.into(),
         )
         .await
-        .expect("attach_management_paired_library while paired");
-    let mut mgmt_states = paired_mgmt.states();
+        .expect("open_portable_management_paired_library while paired");
+    assert_eq!(paired_mgmt.transport_kind(), "https_connect");
+    let mut mgmt_states = paired_mgmt.states_json();
     paired_mgmt
-        .dispatch_subscription_json(
+        .dispatch_subscriptions_json(
             serde_json::to_string(&trove_ui::SubscriptionOpsIntent::LoadProviderGroups).unwrap(),
         )
         .await
         .expect("LoadProviderGroups while paired");
-    let _ = wait_envelope(&mut mgmt_states, |v: &serde_json::Value| {
+    let _ = wait_json_stream(&mut mgmt_states, |v: &serde_json::Value| {
         v["subscriptions"]["groups"]
             .as_array()
             .is_some_and(|arr| arr.iter().any(|g| g["provider_id"] == "generic-feed"))
@@ -6583,10 +6626,10 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
         "revoked pairing view save MUST NOT persist in remote ViewStore!"
     );
 
-    // Already-open paired TroveUiManagement RPC AND new attach_management_paired_library MUST fail closed!
+    // Already-open paired TroveUiPortableManagement RPC AND new open_portable_management_paired_library MUST fail closed!
     assert!(matches!(
         paired_mgmt
-            .dispatch_subscription_json(
+            .dispatch_subscriptions_json(
                 serde_json::to_string(&trove_ui::SubscriptionOpsIntent::LoadProviderGroups)
                     .unwrap(),
             )
@@ -6594,12 +6637,19 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
         Err(UiFfiError::PermissionDenied { .. })
     ));
     assert!(matches!(
-        paired_mgmt.resume_job("job-after-revoke".into()).await,
+        paired_mgmt
+            .dispatch_activity_json(
+                serde_json::to_string(&trove_ui::ActivityIntent::ResumeJob {
+                    run_command_id: "job-after-revoke".into(),
+                })
+                .unwrap(),
+            )
+            .await,
         Err(UiFfiError::PermissionDenied { .. })
     ));
     assert!(matches!(
         local_app
-            .attach_management_paired_library(
+            .open_portable_management_paired_library(
                 "nas-exec-2".into(),
                 paired_lib.clone(),
                 mgmt_token,
@@ -7066,17 +7116,17 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
     let ui_app = TroveUiApp::from_library(daemon_lib.clone(), "mac-p1-fix".into(), None)
         .expect("TroveUiApp");
 
-    // Bug #6: Attach TWO TroveUiManagement handles; closing #1 must preserve #2's auth and
+    // Bug #6: Attach TWO TroveUiPortableManagement handles; closing #1 must preserve #2's auth and
     // route `resume_job` to live #2; dropping #2 without close() must clear auth & routing!
     let status0: serde_json::Value =
         serde_json::from_str(&ui_app.target_status_json().unwrap()).unwrap();
     assert_eq!(status0["capabilities"]["local_management"], false);
 
     let m1 = ui_app
-        .attach_management_unix(endpoints.management.to_str().unwrap().into(), WS_P0.into())
+        .open_portable_management_unix(endpoints.management.to_str().unwrap().into(), WS_P0.into())
         .expect("attach m1");
     let m2 = ui_app
-        .attach_management_unix(endpoints.management.to_str().unwrap().into(), WS_P0.into())
+        .open_portable_management_unix(endpoints.management.to_str().unwrap().into(), WS_P0.into())
         .expect("attach m2");
     let status_two: serde_json::Value =
         serde_json::from_str(&ui_app.target_status_json().unwrap()).unwrap();
@@ -7402,7 +7452,7 @@ async fn initialize_local_and_management_authorization_enforcement() {
     assert!(reopened.snapshot().entries.is_empty());
 
     // 2. Explicit management authorization restriction closes existing live management handles
-    //    and blocks subsequent attach_management_unix / attach_management_paired fail-closed.
+    //    and blocks subsequent open_portable_management_unix / open_portable_management_paired fail-closed.
     let daemon_dir = tempfile::tempdir().expect("daemon tempdir");
     let host_root = daemon_dir.path().join("host-auth");
     let app_cache = daemon_dir.path().join("client-cache");
@@ -7424,13 +7474,13 @@ async fn initialize_local_and_management_authorization_enforcement() {
     let app = TroveUiApp::from_library(daemon_lib.clone(), "mac-local".into(), None)
         .expect("open TroveUiApp");
     let mgmt = app
-        .attach_management_unix(
+        .open_portable_management_unix(
             endpoints.management.to_string_lossy().to_string(),
             "local".into(),
         )
-        .expect("attach local management while allowed");
+        .expect("open local portable management while allowed");
 
-    // Disable local & remote management authorization: must close live handle AND reject re-attach.
+    // Disable local & remote management authorization: must close live handle AND reject re-open.
     let status_json = app
         .set_management_authorization(false, false, None)
         .await
@@ -7439,18 +7489,18 @@ async fn initialize_local_and_management_authorization_enforcement() {
     assert_eq!(status["capabilities"]["local_management"], false);
     assert_eq!(status["capabilities"]["remote_management"], false);
     assert!(
-        mgmt.snapshot().is_err(),
+        mgmt.snapshot_json().is_err(),
         "disabling management authorization must close already-attached local management handle"
     );
 
     let denied_unix = app
-        .attach_management_unix(
+        .open_portable_management_unix(
             endpoints.management.to_string_lossy().to_string(),
             "local".into(),
         )
         .err()
         .expect(
-            "attach_management_unix must fail closed when local management is explicitly disabled",
+            "open_portable_management_unix must fail closed when local management is explicitly disabled",
         );
     assert!(
         matches!(denied_unix, UiFfiError::PermissionDenied { .. }),
@@ -7458,25 +7508,25 @@ async fn initialize_local_and_management_authorization_enforcement() {
     );
 
     let denied_paired = app
-        .attach_management_paired("tok-secret".into(), "local".into())
+        .open_portable_management_paired("tok-secret".into(), "local".into())
         .err()
-        .expect("attach_management_paired must fail closed when remote management is explicitly disabled");
+        .expect("open_portable_management_paired must fail closed when remote management is explicitly disabled");
     assert!(
         matches!(denied_paired, UiFfiError::PermissionDenied { .. }),
         "expected PermissionDenied, got {denied_paired:?}"
     );
 
-    // Re-enabling local management allows re-attaching cleanly.
+    // Re-enabling local management allows re-opening cleanly.
     let _ = app
         .set_management_authorization(true, false, Some("mac-local".into()))
         .await
         .expect("re-enable local management");
     let mgmt2 = app
-        .attach_management_unix(
+        .open_portable_management_unix(
             endpoints.management.to_string_lossy().to_string(),
             "local".into(),
         )
-        .expect("attach local management after re-enabling");
+        .expect("open local portable management after re-enabling");
     let _ = mgmt2.close().await;
 
     let app_close = app.close().await;

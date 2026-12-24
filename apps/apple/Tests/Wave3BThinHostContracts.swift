@@ -481,6 +481,182 @@ final class Wave3BThinHostContracts: XCTestCase {
         XCTAssertTrue(appClose.clean, "app close: \(appClose.errors)")
         _ = try await lib.close()
     }
+
+    // MARK: - Wave 3Z FFI Regressions: Standalone MediaStage Sink 8 + Coordinator OpenMediaInPane
+
+    func testStandaloneMediaStageEmitsSink8FieldsAndCoordinatorOpenMediaKeepsWorkspaceAlive() async throws {
+        let base = try makeTempDir("w3z-regressions")
+        let libRoot = base.appendingPathComponent("library", isDirectory: true)
+        let storeDir = base.appendingPathComponent("store", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+
+        let (lib, app) = try await openLocalApp(root: libRoot, storeDir: storeDir, workspaceId: "ws-w3z")
+
+        // 1. Standalone `TroveUiMediaStage` must emit all 5 Sink 8 fields accurately!
+        let stage = try app.openMediaStage(paneId: "pane-standalone-w3z")
+        let target = MediaOpenTarget(
+            sessionId: "sess-w3z",
+            queryGeneration: 1,
+            rowId: "row-w3z",
+            title: "Standalone Clip",
+            workId: nil,
+            artifactId: nil,
+            bindingId: nil,
+            fileId: "file-w3z",
+            expectedHash: String(repeating: "a", count: 64),
+            expectedSize: 4096,
+            aliasOccurrence: nil,
+            mediaKind: .video
+        )
+        let restoredEnv = try await stage.dispatchJson(
+            intentJson: try UiJson.encode(MediaStageIntent.restoreTarget(target: target, positionMs: 42_000))
+        )
+        let restoredSnap = try UiJson.decode(MediaStageSnapshot.self, from: restoredEnv.json)
+        XCTAssertEqual(restoredSnap.targetPositionMs, 42_000)
+        XCTAssertEqual(restoredSnap.restorePendingPositionMs, 42_000)
+        XCTAssertEqual(restoredSnap.explicitSeekEpoch, 0)
+        XCTAssertFalse(restoredSnap.firstFrameRendered)
+        XCTAssertTrue(restoredSnap.audioOwner)
+        XCTAssertFalse(restoredSnap.effectiveMuted)
+
+        let ffEnv = try await stage.dispatchJson(
+            intentJson: try UiJson.encode(MediaStageIntent.firstFrameRendered(mediaGeneration: restoredSnap.mediaGeneration))
+        )
+        let ffSnap = try UiJson.decode(MediaStageSnapshot.self, from: ffEnv.json)
+        XCTAssertTrue(ffSnap.firstFrameRendered)
+
+        let mutedEnv = try await stage.dispatchJson(
+            intentJson: try UiJson.encode(MediaStageIntent.setAudioOwnership(isOwner: false, mutedByCoordinator: true))
+        )
+        let mutedSnap = try UiJson.decode(MediaStageSnapshot.self, from: mutedEnv.json)
+        XCTAssertFalse(mutedSnap.audioOwner)
+        XCTAssertTrue(mutedSnap.effectiveMuted)
+
+        let seekEnv = try await stage.dispatchJson(
+            intentJson: try UiJson.encode(MediaStageIntent.seek(targetMs: 0))
+        )
+        let seekSnap = try UiJson.decode(MediaStageSnapshot.self, from: seekEnv.json)
+        XCTAssertEqual(seekSnap.targetPositionMs, 0)
+        XCTAssertNil(seekSnap.restorePendingPositionMs)
+        XCTAssertGreaterThanOrEqual(seekSnap.explicitSeekEpoch, 1)
+
+        // Drive host close acks for standalone `stage` so `stage.close()` & `app.close()` report clean!
+        let ackTask = Task {
+            for _ in 0..<80 {
+                guard let env = try? stage.snapshot(),
+                      let data = env.json.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { break }
+                var acked = false
+                if let pending = obj["pending_work"] as? [[String: Any]] {
+                    for item in pending {
+                        guard let sid = item["session_id"] as? String,
+                              let gen = (item["generation"] as? NSNumber)?.uint64Value,
+                              let tid = (item["task_id"] as? NSNumber)?.uint64Value,
+                              let work = item["work"] as? [String: Any],
+                              let kind = work["kind"] as? String
+                        else { continue }
+                        let taskRef = UiTaskRef(sessionId: sid, generation: gen, taskId: tid)
+                        let replyJson: String? = switch kind {
+                        case "stop_audio": #"{"kind":"audio_stopped","error":null}"#
+                        case "release_surfaces": #"{"kind":"surfaces_released","error":null}"#
+                        case "await_backend_close": #"{"kind":"backend_closed","acknowledged":true,"error":null}"#
+                        default: nil
+                        }
+                        if let replyJson {
+                            _ = try? await stage.completeWorkJson(task: taskRef, replyJson: replyJson)
+                            _ = try? stage.acknowledgeWork(task: taskRef)
+                            acked = true
+                        }
+                    }
+                }
+                if (obj["close_phase"] as? String) == "closed" { break }
+                if !acked {
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+            }
+        }
+        let stageClose = try await stage.close()
+        _ = await ackTask.value
+        XCTAssertTrue(stageClose.clean, "standalone stage close: \(stageClose.errors)")
+
+        // 2. `TroveUiCoordinatorHandle.openMediaFromViewJson` (`DoubleClickMedia` -> `OpenMediaInPane`)
+        //    MUST return `DirectiveCompleted` so workspace engine stays alive and routes into MediaStage!
+        let coordinator = try app.openCoordinator(persistedWorkspaceJson: nil, workspaceStorePath: nil)
+        _ = try await coordinator.reconcilePanesJson()
+        let wsInit = try UiJson.decode(WorkspaceSnapshot.self, from: try coordinator.workspaceSnapshotJson())
+        let activeTab = try XCTUnwrap(wsInit.tabs[wsInit.activeTabId])
+        var viewPaneId: String?
+        func findViewPane(_ node: PaneNode) {
+            switch node {
+            case let .leaf(pane):
+                if case .view = pane.kind { viewPaneId = pane.paneId }
+            case let .split(_, _, _, first, second):
+                findViewPane(first)
+                findViewPane(second)
+            }
+        }
+        findViewPane(activeTab.root)
+        let sourceViewPane = try XCTUnwrap(viewPaneId)
+
+        let spawnedPaneOpt = try await coordinator.openMediaFromViewJson(
+            tabId: wsInit.activeTabId,
+            viewPaneId: sourceViewPane,
+            targetJson: try UiJson.encode(target)
+        )
+        let spawnedPane = try XCTUnwrap(spawnedPaneOpt)
+        try await Task.sleep(nanoseconds: 25_000_000)
+
+        // Workspace engine MUST remain alive (NOT closed)!
+        let wsAfterFirst = try UiJson.decode(WorkspaceSnapshot.self, from: try coordinator.workspaceSnapshotJson())
+        XCTAssertFalse(wsAfterFirst.closed)
+
+        let recSummary = try UiJson.decode(PaneReconcileSummary.self, from: try await coordinator.reconcilePanesJson())
+        XCTAssertTrue(recSummary.spawnedMediaPanes.contains(spawnedPane))
+
+        // Second double-click reuses the spawned media pane and routes directly into MediaStage!
+        viewPaneId = nil
+        if let splitTab = wsAfterFirst.tabs[wsAfterFirst.activeTabId] {
+            findViewPane(splitTab.root)
+        }
+        let splitViewPane = try XCTUnwrap(viewPaneId)
+        let target2 = MediaOpenTarget(
+            sessionId: "sess-w3z",
+            queryGeneration: 1,
+            rowId: "row-w3z-2",
+            title: "Second Clip",
+            workId: nil,
+            artifactId: nil,
+            bindingId: nil,
+            fileId: "file-w3z-2",
+            expectedHash: String(repeating: "b", count: 64),
+            expectedSize: 8192,
+            aliasOccurrence: nil,
+            mediaKind: .video
+        )
+        let reusedPaneOpt = try await coordinator.openMediaFromViewJson(
+            tabId: wsAfterFirst.activeTabId,
+            viewPaneId: splitViewPane,
+            targetJson: try UiJson.encode(target2)
+        )
+        let reusedPane = try XCTUnwrap(reusedPaneOpt)
+        XCTAssertEqual(reusedPane, spawnedPane)
+        try await Task.sleep(nanoseconds: 25_000_000)
+
+        let wsAfterSecond = try UiJson.decode(WorkspaceSnapshot.self, from: try coordinator.workspaceSnapshotJson())
+        XCTAssertFalse(wsAfterSecond.closed)
+        let stageAfterRoute = try UiJson.decode(
+            MediaStageSnapshot.self,
+            from: try coordinator.mediaStageSnapshotJson(paneId: spawnedPane)
+        )
+        XCTAssertEqual(stageAfterRoute.currentTarget?.fileId, "file-w3z-2")
+
+        let coordClose = try await coordinator.close()
+        XCTAssertTrue(coordClose.clean, "coordinator close: \(coordClose.errors)")
+        let appClose = try await app.close()
+        XCTAssertTrue(appClose.clean, "app close: \(appClose.errors)")
+        _ = try await lib.close()
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

@@ -52,7 +52,7 @@ REQUIRED_NATIVE_FILE_DTS_SYMBOLS = (
     "connectDaemon",
     "openExisting",
     "initializeLocal",
-    "attachManagementUnix",
+    "openPortableManagementUnix",
     "openFile",
 )
 REQUIRED_OWNED_BYTE_DTS_SYMBOLS = ("copyBytes",)

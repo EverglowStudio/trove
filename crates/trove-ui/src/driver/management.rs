@@ -2459,6 +2459,609 @@ async fn forward_watch(
     let _ = engine.dispatch(end).await;
 }
 
+/// Execute one `ActivityWork` against a native `ManagementBackend` (and optional local
+/// `Library` for file visibility resolution), forwarding live progress watches into
+/// `activity_inbox` when provided.
+pub async fn execute_activity_work<B: ManagementBackend>(
+    backend: &B,
+    library: Option<&Arc<Library>>,
+    activity_inbox: Option<&Inbox<ActivitySession>>,
+    work: ActivityWork,
+) -> ActivityReply {
+    match work {
+        ActivityWork::ListJobs {
+            node_id: nid,
+            workspace_id,
+            status_filter,
+            provider_filter,
+            origin_filter,
+            after,
+            limit,
+        } => {
+            let append = !after.is_empty();
+            match backend
+                .list_jobs(JobPage {
+                    after,
+                    limit,
+                    state: status_filter,
+                    provider_id: provider_filter,
+                    workspace_id: Some(workspace_id),
+                    newest_first: true,
+                    origin: origin_filter,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(resp) => ActivityReply::JobsLoaded {
+                    jobs: resp
+                        .jobs
+                        .into_iter()
+                        .map(|j| wire_job_to_row(&nid, j))
+                        .collect(),
+                    next_cursor: (!resp.next.is_empty()).then_some(resp.next),
+                    append,
+                },
+                Err(err) => ActivityReply::Failed {
+                    error: UiError::from(err),
+                },
+            }
+        }
+        ActivityWork::StartWatchJobProgress {
+            key,
+            watch_generation,
+        } => {
+            if let Some(inbox) = activity_inbox {
+                forward_watch(backend, inbox, &key, watch_generation).await;
+            }
+            ActivityReply::WatchAcknowledged { key }
+        }
+        ActivityWork::StopWatchJobProgress { key, .. } => ActivityReply::WatchAcknowledged { key },
+        ActivityWork::ReadDurableJobState { key } => match backend
+            .get_job(JobKey {
+                command_id: key.run_command_id.clone(),
+                workspace_id: Some(key.workspace_id.clone()),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(job) => ActivityReply::DurableJobLoaded {
+                job: Box::new(wire_job_to_row(&key.node_id, job)),
+                key,
+            },
+            Err(err) => ActivityReply::Failed {
+                error: UiError::from(err),
+            },
+        },
+        ActivityWork::ListJobTargets {
+            workspace_id,
+            run_command_id,
+            after_target_key,
+            limit,
+        } => {
+            let append = !after_target_key.is_empty();
+            match backend
+                .list_job_targets(ListJobTargetsRequest {
+                    command_id: run_command_id.clone(),
+                    after_target_key,
+                    limit,
+                    filter: JobTargetFilter::All.into(),
+                    workspace_id: Some(workspace_id),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(resp) => ActivityReply::TargetsLoaded {
+                    run_command_id,
+                    targets: resp
+                        .targets
+                        .into_iter()
+                        .map(wire_job_target_to_row)
+                        .collect(),
+                    next_target_key: (!resp.next_target_key.is_empty())
+                        .then_some(resp.next_target_key),
+                    append,
+                },
+                Err(err) => ActivityReply::Failed {
+                    error: UiError::from(err),
+                },
+            }
+        }
+        ActivityWork::PauseJob {
+            node_id: nid,
+            workspace_id,
+            run_command_id,
+        } => match backend
+            .pause_job(JobKey {
+                command_id: run_command_id,
+                workspace_id: Some(workspace_id),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(job) => ActivityReply::JobControlApplied {
+                job: Box::new(wire_job_to_row(&nid, job)),
+            },
+            Err(err) => ActivityReply::Failed {
+                error: UiError::from(err),
+            },
+        },
+        ActivityWork::ResumeJob {
+            node_id: nid,
+            workspace_id,
+            run_command_id,
+        } => match backend
+            .resume_job(JobKey {
+                command_id: run_command_id,
+                workspace_id: Some(workspace_id),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(job) => ActivityReply::JobControlApplied {
+                job: Box::new(wire_job_to_row(&nid, job)),
+            },
+            Err(err) => ActivityReply::Failed {
+                error: UiError::from(err),
+            },
+        },
+        ActivityWork::CancelJob {
+            node_id: nid,
+            workspace_id,
+            run_command_id,
+        } => match backend
+            .cancel_job(JobKey {
+                command_id: run_command_id,
+                workspace_id: Some(workspace_id),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(job) => ActivityReply::JobControlApplied {
+                job: Box::new(wire_job_to_row(&nid, job)),
+            },
+            Err(err) => ActivityReply::Failed {
+                error: UiError::from(err),
+            },
+        },
+        ActivityWork::ListJobResults {
+            workspace_id,
+            run_command_id,
+            after,
+            limit,
+        } => match backend
+            .list_job_results(MappingPage {
+                command_id: run_command_id.clone(),
+                after,
+                limit,
+                workspace_id: Some(workspace_id),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(resp) => {
+                let (coverage, entries, summary, next_cursor) = wire_job_results_to_entries(resp);
+                let local_visible_files = if let Some(library) = library {
+                    let mut check_ids = BTreeSet::new();
+                    for e in &entries {
+                        if let Some(fid) = &e.file_id {
+                            check_ids.insert(fid.clone());
+                        }
+                    }
+                    if let Some(sum) = &summary {
+                        for fid in &sum.imported_file_ids {
+                            check_ids.insert(fid.clone());
+                        }
+                    }
+                    let mut visible = BTreeSet::new();
+                    for fid in check_ids {
+                        if library.get(fid.clone()).await.is_ok() {
+                            visible.insert(fid);
+                        }
+                    }
+                    Some(visible)
+                } else {
+                    None
+                };
+                ActivityReply::JobResultsLoaded {
+                    run_command_id,
+                    coverage,
+                    entries,
+                    summary,
+                    next_cursor,
+                    local_visible_files,
+                }
+            }
+            Err(err) => ActivityReply::Failed {
+                error: UiError::from(err),
+            },
+        },
+        ActivityWork::CheckLocalFileVisibility {
+            run_command_id,
+            file_ids,
+            ..
+        } => {
+            let mut visible_file_to_works: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(library) = library {
+                for fid in file_ids {
+                    let hit = SearchHit {
+                        item_id: fid.clone(),
+                        kind: SearchKind::File,
+                        title: String::new(),
+                        field: SearchField::FileName,
+                        matched_as: SearchMatch::Exact,
+                        snippet: String::new(),
+                    };
+                    if let Ok(ResolvedSearchHit::File { work_bindings, .. }) = library
+                        .catalog()
+                        .resolve_search_hit_checked(&hit, &ItemQueryScope::All, None, None)
+                        .await
+                    {
+                        let work_ids = work_bindings.into_iter().map(|b| b.work_id).collect();
+                        visible_file_to_works.insert(fid, work_ids);
+                    }
+                }
+            }
+            ActivityReply::LocalFileVisibilityChecked {
+                run_command_id,
+                visible_file_to_works,
+            }
+        }
+    }
+}
+
+/// Spawn the shared native management background tasks (authoritative `node_id` resolution,
+/// `Activity <-> SubscriptionOps/RouteOps` live progress bridging, observation staleness ticks,
+/// and paid-sync preview deadline clock) bounded by `cancel`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_backend_background_tasks<B: ManagementBackend>(
+    active_node_id: Arc<Mutex<String>>,
+    workspace_id: String,
+    backend: Arc<B>,
+    clock: ClockFn,
+    subscriptions: &Arc<Engine<SubscriptionOps>>,
+    routes: &Arc<Engine<RouteOps>>,
+    activity: &Arc<Engine<ActivitySession>>,
+    driver_cancel: CancellationToken,
+) -> Vec<TaskHandle<()>> {
+    let initial_node_id = active_node_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut background_tasks = Vec::new();
+
+    // 1. Resolve authoritative executor `node_id` from connected ManagementBackend and
+    //    propagate across SubscriptionOps, RouteOps, and ActivitySession (Wave 3B P1 #7).
+    {
+        let cancel = driver_cancel.clone();
+        let b = backend.clone();
+        let ws = workspace_id;
+        let initial_nid = initial_node_id;
+        let nid_slot = active_node_id.clone();
+        let subs = subscriptions.inbox();
+        let rts = routes.inbox();
+        let act = activity.inbox();
+        background_tasks.push(rust_runtime::spawn(async move {
+            let resolved = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                nid = resolve_authoritative_node_id(&*b, &ws, &initial_nid) => nid,
+            };
+            if resolved.trim().is_empty() || resolved == initial_nid {
+                return;
+            }
+            *nid_slot.lock().unwrap_or_else(|e| e.into_inner()) = resolved.clone();
+            let _ = subs
+                .dispatch(SubscriptionOpsIntent::SetNodeId {
+                    node_id: resolved.clone(),
+                })
+                .await;
+            let _ = rts
+                .dispatch(RouteOpsIntent::SetNodeId {
+                    node_id: resolved.clone(),
+                })
+                .await;
+            let _ = act
+                .dispatch(ActivityIntent::SetNodeId { node_id: resolved })
+                .await;
+        }));
+    }
+
+    // 2. Bridge live progress & terminal settlement from ActivitySession -> SubscriptionOps
+    //    & RouteOps, and mirror active subscription frozen routes -> RouteOps (Wave 3B P1 #13/#14).
+    {
+        let cancel = driver_cancel.clone();
+        let nid_slot = active_node_id;
+        let subs = subscriptions.inbox();
+        let rts = routes.inbox();
+        let act = activity.inbox();
+        let mut sub_stream = subscriptions.updates();
+        let mut act_stream = activity.updates();
+        background_tasks.push(rust_runtime::spawn(async move {
+            use futures::StreamExt;
+            let mut run_to_sub: BTreeMap<String, String> = BTreeMap::new();
+            let mut sub_to_active_run: BTreeMap<String, String> = BTreeMap::new();
+            let mut last_forwarded: BTreeMap<
+                (String, String),
+                (Option<SubscriptionLiveProgress>, bool),
+            > = BTreeMap::new();
+            let mut last_frozen_routes: BTreeMap<String, RouteChoiceValue> = BTreeMap::new();
+            let mut latest_jobs: BTreeMap<String, JobRowState> = BTreeMap::new();
+            let mut projection = super::RowProjection::default();
+            let mut node_generation = 0u64;
+            let mut last_propagated_node_id = nid_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+
+            let forward_for_job = |job: &JobRowState,
+                                   run_to_sub: &BTreeMap<String, String>,
+                                   sub_to_active_run: &BTreeMap<String, String>,
+                                   last_forwarded: &mut BTreeMap<
+                (String, String),
+                (Option<SubscriptionLiveProgress>, bool),
+            >|
+             -> Option<(
+                SubscriptionOpsIntent,
+                Option<(String, String)>,
+            )> {
+                let sub_id = run_to_sub.get(&job.run_command_id)?;
+                // Ignore late events for runs that have been superseded by a newer run!
+                if sub_to_active_run.get(sub_id) != Some(&job.run_command_id) {
+                    return None;
+                }
+                let (progress, settled, release_run) = if job.progress.state.is_terminal() {
+                    (
+                        None,
+                        true,
+                        Some((sub_id.clone(), job.run_command_id.clone())),
+                    )
+                } else if job.progress.state.is_active() || job.progress.observation_stale {
+                    (
+                        Some(SubscriptionLiveProgress {
+                            run_command_id: job.run_command_id.clone(),
+                            phase: job.progress.phase.clone(),
+                            percent: job.progress.display_percent,
+                            rate_per_sec: job.progress.rate_per_sec,
+                            eta_seconds: job.progress.eta_seconds,
+                            stale: job.progress.observation_stale,
+                        }),
+                        false,
+                        None,
+                    )
+                } else {
+                    return None;
+                };
+                let dedup_key = (sub_id.clone(), job.run_command_id.clone());
+                let val = (progress.clone(), settled);
+                if last_forwarded.get(&dedup_key) == Some(&val) {
+                    return None;
+                }
+                last_forwarded.insert(dedup_key, val);
+                Some((
+                    SubscriptionOpsIntent::SyncLiveProgress {
+                        subscription_id: sub_id.clone(),
+                        run_command_id: Some(job.run_command_id.clone()),
+                        progress,
+                        settled,
+                    },
+                    release_run,
+                ))
+            };
+
+            loop {
+                let changed_runs = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    sub_item = sub_stream.next() => {
+                        let Some(Ok(snap)) = sub_item else {
+                            break;
+                        };
+                        if !snap.view.node_id.trim().is_empty()
+                            && snap.view.node_id != last_propagated_node_id
+                        {
+                            node_generation = node_generation.saturating_add(1);
+                            latest_jobs.clear();
+                            last_forwarded.clear();
+                            run_to_sub.clear();
+                            sub_to_active_run.clear();
+                            last_frozen_routes.clear();
+                            last_propagated_node_id = snap.view.node_id.clone();
+                            *nid_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                last_propagated_node_id.clone();
+                            let _ = rts
+                                .dispatch(RouteOpsIntent::SetNodeId {
+                                    node_id: last_propagated_node_id.clone(),
+                                })
+                                .await;
+                            let _ = act
+                                .dispatch(ActivityIntent::SetNodeId {
+                                    node_id: last_propagated_node_id.clone(),
+                                })
+                                .await;
+                        }
+                        let mut active_routes: BTreeMap<String, RouteChoiceValue> =
+                            BTreeMap::new();
+                        let mut newly_linked_runs = Vec::new();
+                        for group in &snap.view.groups {
+                            for row in &group.entries {
+                                let active_cmd = row
+                                    .active_run_command_id
+                                    .as_deref()
+                                    .or_else(|| {
+                                        row.run_now
+                                            .as_ref()
+                                            .and_then(RunNowState::run_command_id)
+                                    });
+                                if let Some(run_id) = active_cmd {
+                                    if let Some(prev_run_id) = sub_to_active_run.insert(
+                                        row.subscription_id.clone(),
+                                        run_id.to_owned(),
+                                    ) && prev_run_id != run_id
+                                    {
+                                        run_to_sub.remove(&prev_run_id);
+                                        last_forwarded.remove(&(
+                                            row.subscription_id.clone(),
+                                            prev_run_id,
+                                        ));
+                                    }
+                                    if run_to_sub.insert(
+                                        run_id.to_owned(),
+                                        row.subscription_id.clone(),
+                                    ).is_none() {
+                                        newly_linked_runs.push(run_id.to_owned());
+                                    }
+                                    if let Some(choice) = &row.active_route_choice {
+                                        active_routes
+                                            .insert(run_id.to_owned(), choice.clone());
+                                    }
+                                } else if let Some(prev_run_id) =
+                                    sub_to_active_run.remove(&row.subscription_id)
+                                {
+                                    run_to_sub.remove(&prev_run_id);
+                                    last_forwarded.remove(&(
+                                        row.subscription_id.clone(),
+                                        prev_run_id,
+                                    ));
+                                }
+                            }
+                        }
+                        let mut delta_routes = BTreeMap::new();
+                        for (run_id, choice) in active_routes {
+                            if last_frozen_routes.get(&run_id) != Some(&choice) {
+                                last_frozen_routes.insert(run_id.clone(), choice.clone());
+                                delta_routes.insert(run_id, choice);
+                            }
+                        }
+                        if !delta_routes.is_empty() {
+                            let _ = rts
+                                .dispatch(RouteOpsIntent::SyncFrozenActiveRoutes {
+                                    active_routes: delta_routes,
+                                })
+                                .await;
+                        }
+                        newly_linked_runs
+                    }
+                    act_item = act_stream.next() => {
+                        let Some(Ok(snap)) = act_item else { break; };
+                        if snap.view.node_id != last_propagated_node_id { continue; }
+                        let Ok(Some(update)) = projection.update(node_generation, snap.revision,
+                            &snap.view.jobs, |job| job.run_command_id.clone()) else { continue; };
+                        let jobs = match update {
+                            ListUpdate::Reset { rows, .. } => {
+                                latest_jobs.clear();
+                                rows
+                            }
+                            ListUpdate::Patch(delta) => delta.changes.into_iter().filter_map(|change| match change {
+                                Change::Insert {value,..} | Change::Replace {value,..} => Some(value),
+                                Change::Remove(key) => { latest_jobs.remove(&key); None }
+                                Change::Move {..} => None,
+                            }).collect(),
+                        };
+                        jobs.into_iter().map(|job| {
+                            let id = job.run_command_id.clone();
+                            latest_jobs.insert(id.clone(), job);
+                            id
+                        }).collect::<Vec<_>>()
+                    }
+                };
+                for run_id in changed_runs {
+                    let Some(job) = latest_jobs.get(&run_id) else {
+                        continue;
+                    };
+                    let Some((intent, release_run)) = forward_for_job(
+                        job,
+                        &run_to_sub,
+                        &sub_to_active_run,
+                        &mut last_forwarded,
+                    ) else {
+                        continue;
+                    };
+                    if subs.dispatch(intent).await.is_err() {
+                        return;
+                    }
+                    if let Some((rel_sub, rel_run)) = release_run {
+                        run_to_sub.remove(&rel_run);
+                        if sub_to_active_run.get(&rel_sub) == Some(&rel_run) {
+                            sub_to_active_run.remove(&rel_sub);
+                        }
+                        last_frozen_routes.remove(&rel_run);
+                        let _ = rts
+                            .dispatch(RouteOpsIntent::ReleaseRunRoute {
+                                run_command_id: rel_run,
+                            })
+                            .await;
+                    }
+                }
+            }
+        }));
+    }
+
+    // 3. Observation staleness ticks scoped to live observation subscriptions.
+    {
+        let cancel = driver_cancel.clone();
+        let act = activity.inbox();
+        let mut snapshots = activity.updates();
+        background_tasks.push(rust_runtime::spawn(async move {
+            use futures::StreamExt;
+            let mut live = false;
+            let mut tick = Box::pin(rust_runtime::sleep(Duration::from_millis(250)));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = &mut tick, if live => {
+                        if act.dispatch(ActivityIntent::TickStaleness).await.is_err() { break; }
+                        tick = Box::pin(rust_runtime::sleep(Duration::from_millis(250)));
+                    }
+                    frame = snapshots.next() => {
+                        let Some(Ok(frame)) = frame else { break; };
+                        live = !frame.view.active_observation_counts.is_empty();
+                    }
+                }
+            }
+        }));
+    }
+
+    // 4. Paid-sync preview expiration timer.
+    {
+        let cancel = driver_cancel;
+        let inbox = subscriptions.inbox();
+        let mut snapshots = subscriptions.updates();
+        let timer_clock = clock;
+        background_tasks.push(rust_runtime::spawn(async move {
+            use futures::StreamExt;
+            let mut deadline: Option<(String, u64)> = None;
+            loop {
+                let wait = deadline.as_ref().map_or(0, |(_, end)| {
+                    end.saturating_sub(timer_clock().unwrap_or(u64::MAX))
+                        .min(60_000)
+                });
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = rust_runtime::sleep(Duration::from_millis(wait)), if deadline.is_some() => {
+                        let sample = timer_clock();
+                        let Some((preview_id,expires_at_ms)) = deadline.as_ref() else {continue;};
+                        if sample.is_some_and(|now| now < *expires_at_ms) {continue;}
+                        if inbox.dispatch(SubscriptionOpsIntent::PreviewClock {
+                            preview_id: preview_id.clone(), expires_at_ms: *expires_at_ms, sampled_unix_ms: sample,
+                        }).await.is_err() {break;}
+                        deadline = None;
+                    }
+                    frame = snapshots.next() => {
+                        let Some(Ok(frame)) = frame else { break; };
+                        deadline = frame.view.paid_sync_preview
+                            .filter(|p| !p.is_expired)
+                            .map(|p| (p.preview_id, p.expires_at_ms));
+                    }
+                }
+            }
+        }));
+    }
+
+    background_tasks
+}
+
 /// Live driver coordinating `SubscriptionOps`, `RouteOps`, and `ActivitySession` against
 /// any `ManagementBackend` (local direct `Arc<Management>` or Connect IPC/HTTPS client).
 pub struct ManagementOpsDriver<B: ManagementBackend> {
@@ -2516,588 +3119,22 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                 let b = act_backend.clone();
                 let lib = act_library.clone();
                 let eng_slot = activity_slot_driver.clone();
-                async move {
-                    match work {
-                        ActivityWork::ListJobs {
-                            node_id: nid,
-                            workspace_id,
-                            status_filter,
-                            provider_filter,
-                            origin_filter,
-                            after,
-                            limit,
-                        } => {
-                            let append = !after.is_empty();
-                            match b
-                                .list_jobs(JobPage {
-                                    after,
-                                    limit,
-                                    state: status_filter,
-                                    provider_id: provider_filter,
-                                    workspace_id: Some(workspace_id),
-                                    newest_first: true,
-                                    origin: origin_filter,
-                                    ..Default::default()
-                                })
-                                .await
-                            {
-                                Ok(resp) => ActivityReply::JobsLoaded {
-                                    jobs: resp
-                                        .jobs
-                                        .into_iter()
-                                        .map(|j| wire_job_to_row(&nid, j))
-                                        .collect(),
-                                    next_cursor: (!resp.next.is_empty()).then_some(resp.next),
-                                    append,
-                                },
-                                Err(err) => ActivityReply::Failed {
-                                    error: UiError::from(err),
-                                },
-                            }
-                        }
-                        ActivityWork::StartWatchJobProgress {
-                            key,
-                            watch_generation,
-                        } => {
-                            if let Some(inbox) = eng_slot.get() {
-                                forward_watch(&*b, inbox, &key, watch_generation).await;
-                            }
-                            ActivityReply::WatchAcknowledged { key }
-                        }
-                        ActivityWork::StopWatchJobProgress { key, .. } => {
-                            ActivityReply::WatchAcknowledged { key }
-                        }
-                        ActivityWork::ReadDurableJobState { key } => {
-                            match b
-                                .get_job(JobKey {
-                                    command_id: key.run_command_id.clone(),
-                                    workspace_id: Some(key.workspace_id.clone()),
-                                    ..Default::default()
-                                })
-                                .await
-                            {
-                                Ok(job) => ActivityReply::DurableJobLoaded {
-                                    job: Box::new(wire_job_to_row(&key.node_id, job)),
-                                    key,
-                                },
-                                Err(err) => ActivityReply::Failed {
-                                    error: UiError::from(err),
-                                },
-                            }
-                        }
-                        ActivityWork::ListJobTargets {
-                            workspace_id,
-                            run_command_id,
-                            after_target_key,
-                            limit,
-                        } => {
-                            let append = !after_target_key.is_empty();
-                            match b
-                                .list_job_targets(ListJobTargetsRequest {
-                                    command_id: run_command_id.clone(),
-                                    after_target_key,
-                                    limit,
-                                    filter: JobTargetFilter::All.into(),
-                                    workspace_id: Some(workspace_id),
-                                    ..Default::default()
-                                })
-                                .await
-                            {
-                                Ok(resp) => ActivityReply::TargetsLoaded {
-                                    run_command_id,
-                                    targets: resp
-                                        .targets
-                                        .into_iter()
-                                        .map(wire_job_target_to_row)
-                                        .collect(),
-                                    next_target_key: (!resp.next_target_key.is_empty())
-                                        .then_some(resp.next_target_key),
-                                    append,
-                                },
-                                Err(err) => ActivityReply::Failed {
-                                    error: UiError::from(err),
-                                },
-                            }
-                        }
-                        ActivityWork::PauseJob {
-                            node_id: nid,
-                            workspace_id,
-                            run_command_id,
-                        } => {
-                            match b
-                                .pause_job(JobKey {
-                                    command_id: run_command_id,
-                                    workspace_id: Some(workspace_id),
-                                    ..Default::default()
-                                })
-                                .await
-                            {
-                                Ok(job) => ActivityReply::JobControlApplied {
-                                    job: Box::new(wire_job_to_row(&nid, job)),
-                                },
-                                Err(err) => ActivityReply::Failed {
-                                    error: UiError::from(err),
-                                },
-                            }
-                        }
-                        ActivityWork::ResumeJob {
-                            node_id: nid,
-                            workspace_id,
-                            run_command_id,
-                        } => {
-                            match b
-                                .resume_job(JobKey {
-                                    command_id: run_command_id,
-                                    workspace_id: Some(workspace_id),
-                                    ..Default::default()
-                                })
-                                .await
-                            {
-                                Ok(job) => ActivityReply::JobControlApplied {
-                                    job: Box::new(wire_job_to_row(&nid, job)),
-                                },
-                                Err(err) => ActivityReply::Failed {
-                                    error: UiError::from(err),
-                                },
-                            }
-                        }
-                        ActivityWork::CancelJob {
-                            node_id: nid,
-                            workspace_id,
-                            run_command_id,
-                        } => {
-                            match b
-                                .cancel_job(JobKey {
-                                    command_id: run_command_id,
-                                    workspace_id: Some(workspace_id),
-                                    ..Default::default()
-                                })
-                                .await
-                            {
-                                Ok(job) => ActivityReply::JobControlApplied {
-                                    job: Box::new(wire_job_to_row(&nid, job)),
-                                },
-                                Err(err) => ActivityReply::Failed {
-                                    error: UiError::from(err),
-                                },
-                            }
-                        }
-                        ActivityWork::ListJobResults {
-                            workspace_id,
-                            run_command_id,
-                            after,
-                            limit,
-                        } => {
-                            match b
-                                .list_job_results(MappingPage {
-                                    command_id: run_command_id.clone(),
-                                    after,
-                                    limit,
-                                    workspace_id: Some(workspace_id),
-                                    ..Default::default()
-                                })
-                                .await
-                            {
-                                Ok(resp) => {
-                                    let (coverage, entries, summary, next_cursor) =
-                                        wire_job_results_to_entries(resp);
-                                    let local_visible_files = if let Some(library) = &lib {
-                                        let mut check_ids = BTreeSet::new();
-                                        for e in &entries {
-                                            if let Some(fid) = &e.file_id {
-                                                check_ids.insert(fid.clone());
-                                            }
-                                        }
-                                        if let Some(sum) = &summary {
-                                            for fid in &sum.imported_file_ids {
-                                                check_ids.insert(fid.clone());
-                                            }
-                                        }
-                                        let mut visible = BTreeSet::new();
-                                        for fid in check_ids {
-                                            if library.get(fid.clone()).await.is_ok() {
-                                                visible.insert(fid);
-                                            }
-                                        }
-                                        Some(visible)
-                                    } else {
-                                        None
-                                    };
-                                    ActivityReply::JobResultsLoaded {
-                                        run_command_id,
-                                        coverage,
-                                        entries,
-                                        summary,
-                                        next_cursor,
-                                        local_visible_files,
-                                    }
-                                }
-                                Err(err) => ActivityReply::Failed {
-                                    error: UiError::from(err),
-                                },
-                            }
-                        }
-                        ActivityWork::CheckLocalFileVisibility {
-                            run_command_id,
-                            file_ids,
-                            ..
-                        } => {
-                            let mut visible_file_to_works: BTreeMap<String, Vec<String>> =
-                                BTreeMap::new();
-                            if let Some(library) = &lib {
-                                for fid in file_ids {
-                                    let hit = SearchHit {
-                                        item_id: fid.clone(),
-                                        kind: SearchKind::File,
-                                        title: String::new(),
-                                        field: SearchField::FileName,
-                                        matched_as: SearchMatch::Exact,
-                                        snippet: String::new(),
-                                    };
-                                    if let Ok(ResolvedSearchHit::File { work_bindings, .. }) =
-                                        library
-                                            .catalog()
-                                            .resolve_search_hit_checked(
-                                                &hit,
-                                                &ItemQueryScope::All,
-                                                None,
-                                                None,
-                                            )
-                                            .await
-                                    {
-                                        let work_ids =
-                                            work_bindings.into_iter().map(|b| b.work_id).collect();
-                                        visible_file_to_works.insert(fid, work_ids);
-                                    }
-                                }
-                            }
-                            ActivityReply::LocalFileVisibilityChecked {
-                                run_command_id,
-                                visible_file_to_works,
-                            }
-                        }
-                    }
-                }
+                async move { execute_activity_work(&*b, lib.as_ref(), eng_slot.get(), work).await }
             },
         )?);
         let _ = activity_slot.set(activity.inbox());
 
         let driver_cancel = CancellationToken::new();
-        let mut background_tasks = Vec::new();
-
-        // 1. Resolve authoritative executor `node_id` from connected ManagementBackend and
-        //    propagate across SubscriptionOps, RouteOps, and ActivitySession (Wave 3B P1 #7).
-        {
-            let cancel = driver_cancel.clone();
-            let b = backend.clone();
-            let ws = workspace_id.clone();
-            let initial_nid = node_id.clone();
-            let nid_slot = active_node_id.clone();
-            let subs = subscriptions.inbox();
-            let rts = routes.inbox();
-            let act = activity.inbox();
-            background_tasks.push(rust_runtime::spawn(async move {
-                let resolved = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
-                    nid = resolve_authoritative_node_id(&*b, &ws, &initial_nid) => nid,
-                };
-                if resolved.trim().is_empty() || resolved == initial_nid {
-                    return;
-                }
-                *nid_slot.lock().unwrap() = resolved.clone();
-                let _ = subs
-                    .dispatch(SubscriptionOpsIntent::SetNodeId {
-                        node_id: resolved.clone(),
-                    })
-                    .await;
-                let _ = rts
-                    .dispatch(RouteOpsIntent::SetNodeId {
-                        node_id: resolved.clone(),
-                    })
-                    .await;
-                let _ = act
-                    .dispatch(ActivityIntent::SetNodeId { node_id: resolved })
-                    .await;
-            }));
-        }
-
-        // 2. Bridge live progress & terminal settlement from ActivitySession -> SubscriptionOps
-        //    & RouteOps, and mirror active subscription frozen routes -> RouteOps (Wave 3B P1 #13/#14).
-        {
-            let cancel = driver_cancel.clone();
-            let nid_slot = active_node_id.clone();
-            let subs = subscriptions.inbox();
-            let rts = routes.inbox();
-            let act = activity.inbox();
-            let mut sub_stream = subscriptions.updates();
-            let mut act_stream = activity.updates();
-            background_tasks.push(rust_runtime::spawn(async move {
-                use futures::StreamExt;
-                let mut run_to_sub: BTreeMap<String, String> = BTreeMap::new();
-                let mut sub_to_active_run: BTreeMap<String, String> = BTreeMap::new();
-                let mut last_forwarded: BTreeMap<
-                    (String, String),
-                    (Option<SubscriptionLiveProgress>, bool),
-                > = BTreeMap::new();
-                let mut last_frozen_routes: BTreeMap<String, RouteChoiceValue> = BTreeMap::new();
-                let mut latest_jobs: BTreeMap<String, JobRowState> = BTreeMap::new();
-                let mut projection = super::RowProjection::default();
-                let mut node_generation = 0u64;
-                let mut last_propagated_node_id = nid_slot.lock().unwrap().clone();
-
-                let forward_for_job = |job: &JobRowState,
-                                       run_to_sub: &BTreeMap<String, String>,
-                                       sub_to_active_run: &BTreeMap<String, String>,
-                                       last_forwarded: &mut BTreeMap<
-                    (String, String),
-                    (Option<SubscriptionLiveProgress>, bool),
-                >|
-                 -> Option<(
-                    SubscriptionOpsIntent,
-                    Option<(String, String)>,
-                )> {
-                    let sub_id = run_to_sub.get(&job.run_command_id)?;
-                    // Ignore late events for runs that have been superseded by a newer run!
-                    if sub_to_active_run.get(sub_id) != Some(&job.run_command_id) {
-                        return None;
-                    }
-                    let (progress, settled, release_run) = if job.progress.state.is_terminal() {
-                        (
-                            None,
-                            true,
-                            Some((sub_id.clone(), job.run_command_id.clone())),
-                        )
-                    } else if job.progress.state.is_active() || job.progress.observation_stale {
-                        (
-                            Some(SubscriptionLiveProgress {
-                                run_command_id: job.run_command_id.clone(),
-                                phase: job.progress.phase.clone(),
-                                percent: job.progress.display_percent,
-                                rate_per_sec: job.progress.rate_per_sec,
-                                eta_seconds: job.progress.eta_seconds,
-                                stale: job.progress.observation_stale,
-                            }),
-                            false,
-                            None,
-                        )
-                    } else {
-                        return None;
-                    };
-                    let dedup_key = (sub_id.clone(), job.run_command_id.clone());
-                    let val = (progress.clone(), settled);
-                    if last_forwarded.get(&dedup_key) == Some(&val) {
-                        return None;
-                    }
-                    last_forwarded.insert(dedup_key, val);
-                    Some((
-                        SubscriptionOpsIntent::SyncLiveProgress {
-                            subscription_id: sub_id.clone(),
-                            run_command_id: Some(job.run_command_id.clone()),
-                            progress,
-                            settled,
-                        },
-                        release_run,
-                    ))
-                };
-
-                loop {
-                    let changed_runs = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break,
-                        sub_item = sub_stream.next() => {
-                            let Some(Ok(snap)) = sub_item else {
-                                break;
-                            };
-                            if !snap.view.node_id.trim().is_empty()
-                                && snap.view.node_id != last_propagated_node_id
-                            {
-                                node_generation = node_generation.saturating_add(1);
-                                latest_jobs.clear();
-                                last_forwarded.clear();
-                                run_to_sub.clear();
-                                sub_to_active_run.clear();
-                                last_frozen_routes.clear();
-                                last_propagated_node_id = snap.view.node_id.clone();
-                                *nid_slot.lock().unwrap() = last_propagated_node_id.clone();
-                                let _ = rts
-                                    .dispatch(RouteOpsIntent::SetNodeId {
-                                        node_id: last_propagated_node_id.clone(),
-                                    })
-                                    .await;
-                                let _ = act
-                                    .dispatch(ActivityIntent::SetNodeId {
-                                        node_id: last_propagated_node_id.clone(),
-                                    })
-                                    .await;
-                            }
-                            let mut active_routes: BTreeMap<String, RouteChoiceValue> =
-                                BTreeMap::new();
-                            let mut newly_linked_runs = Vec::new();
-                            for group in &snap.view.groups {
-                                for row in &group.entries {
-                                    let active_cmd = row
-                                        .active_run_command_id
-                                        .as_deref()
-                                        .or_else(|| {
-                                            row.run_now
-                                                .as_ref()
-                                                .and_then(RunNowState::run_command_id)
-                                        });
-                                    if let Some(run_id) = active_cmd {
-                                        // Prune obsolete run mapping when a newer run supersedes an older one!
-                                        if let Some(prev_run_id) = sub_to_active_run.insert(
-                                            row.subscription_id.clone(),
-                                            run_id.to_owned(),
-                                        ) && prev_run_id != run_id
-                                        {
-                                            run_to_sub.remove(&prev_run_id);
-                                            last_forwarded.remove(&(
-                                                row.subscription_id.clone(),
-                                                prev_run_id,
-                                            ));
-                                        }
-                                        if run_to_sub.insert(
-                                            run_id.to_owned(),
-                                            row.subscription_id.clone(),
-                                        ).is_none() {
-                                            newly_linked_runs.push(run_id.to_owned());
-                                        }
-                                        if let Some(choice) = &row.active_route_choice {
-                                            active_routes
-                                                .insert(run_id.to_owned(), choice.clone());
-                                        }
-                                    } else if let Some(prev_run_id) =
-                                        sub_to_active_run.remove(&row.subscription_id)
-                                    {
-                                        run_to_sub.remove(&prev_run_id);
-                                        last_forwarded.remove(&(
-                                            row.subscription_id.clone(),
-                                            prev_run_id,
-                                        ));
-                                    }
-                                }
-                            }
-                            let mut delta_routes = BTreeMap::new();
-                            for (run_id, choice) in active_routes {
-                                if last_frozen_routes.get(&run_id) != Some(&choice) {
-                                    last_frozen_routes.insert(run_id.clone(), choice.clone());
-                                    delta_routes.insert(run_id, choice);
-                                }
-                            }
-                            if !delta_routes.is_empty() {
-                                let _ = rts
-                                    .dispatch(RouteOpsIntent::SyncFrozenActiveRoutes {
-                                        active_routes: delta_routes,
-                                    })
-                                    .await;
-                            }
-                            newly_linked_runs
-                        }
-                        act_item = act_stream.next() => {
-                            let Some(Ok(snap)) = act_item else { break; };
-                            if snap.view.node_id != last_propagated_node_id { continue; }
-                            let Ok(Some(update)) = projection.update(node_generation, snap.revision,
-                                &snap.view.jobs, |job| job.run_command_id.clone()) else { continue; };
-                            let jobs = match update {
-                                ListUpdate::Reset { rows, .. } => {
-                                    latest_jobs.clear();
-                                    rows
-                                }
-                                ListUpdate::Patch(delta) => delta.changes.into_iter().filter_map(|change| match change {
-                                    Change::Insert {value,..} | Change::Replace {value,..} => Some(value),
-                                    Change::Remove(key) => { latest_jobs.remove(&key); None }
-                                    Change::Move {..} => None,
-                                }).collect(),
-                            };
-                            jobs.into_iter().map(|job| {
-                                let id = job.run_command_id.clone();
-                                latest_jobs.insert(id.clone(), job);
-                                id
-                            }).collect::<Vec<_>>()
-                        }
-                    };
-                    // A change to either side of the join uses exactly the same settlement path.
-                    for run_id in changed_runs {
-                        let Some(job) = latest_jobs.get(&run_id) else { continue; };
-                        let Some((intent, release_run)) = forward_for_job(job, &run_to_sub, &sub_to_active_run, &mut last_forwarded) else { continue; };
-                        if subs.dispatch(intent).await.is_err() { return; }
-                        if let Some((rel_sub, rel_run)) = release_run {
-                            run_to_sub.remove(&rel_run);
-                            if sub_to_active_run.get(&rel_sub) == Some(&rel_run) {
-                                sub_to_active_run.remove(&rel_sub);
-                            }
-                            last_frozen_routes.remove(&rel_run);
-                            let _ = rts.dispatch(RouteOpsIntent::ReleaseRunRoute {run_command_id: rel_run}).await;
-                        }
-                    }
-                }
-            }));
-        }
-
-        // Ticks are scoped to a live observation. Apart from the weak inbox,
-        // readers retain only the watch channel and never own the actor.
-        {
-            let cancel = driver_cancel.clone();
-            let act = activity.inbox();
-            let mut snapshots = activity.updates();
-            background_tasks.push(rust_runtime::spawn(async move {
-                use futures::StreamExt;
-                let mut live = false;
-                let mut tick = Box::pin(rust_runtime::sleep(Duration::from_millis(250)));
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break,
-                        _ = &mut tick, if live => {
-                            if act.dispatch(ActivityIntent::TickStaleness).await.is_err() { break; }
-                            tick = Box::pin(rust_runtime::sleep(Duration::from_millis(250)));
-                        }
-                        frame = snapshots.next() => {
-                            let Some(Ok(frame)) = frame else { break; };
-                            live = !frame.view.active_observation_counts.is_empty();
-                        }
-                    }
-                }
-            }));
-        }
-
-        // An absolute preview deadline must also fire while the user is idle.
-        // Replacing or dismissing the preview drops the old sleep immediately.
-        {
-            let cancel = driver_cancel.clone();
-            let inbox = subscriptions.inbox();
-            let mut snapshots = subscriptions.updates();
-            let timer_clock = clock.clone();
-            background_tasks.push(rust_runtime::spawn(async move {
-                use futures::StreamExt;
-                let mut deadline: Option<(String, u64)> = None;
-                loop {
-                    let wait = deadline.as_ref().map_or(0, |(_, end)| {
-                        end.saturating_sub(timer_clock().unwrap_or(u64::MAX)).min(60_000)
-                    });
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break,
-                        _ = rust_runtime::sleep(Duration::from_millis(wait)), if deadline.is_some() => {
-                            let sample = timer_clock();
-                            let Some((preview_id,expires_at_ms)) = deadline.as_ref() else {continue;};
-                            if sample.is_some_and(|now| now < *expires_at_ms) {continue;}
-                            if inbox.dispatch(SubscriptionOpsIntent::PreviewClock {
-                                preview_id: preview_id.clone(), expires_at_ms: *expires_at_ms, sampled_unix_ms: sample,
-                            }).await.is_err() {break;}
-                            deadline = None;
-                        }
-                        frame = snapshots.next() => {
-                            let Some(Ok(frame)) = frame else { break; };
-                            deadline = frame.view.paid_sync_preview
-                                .filter(|p| !p.is_expired)
-                                .map(|p| (p.preview_id, p.expires_at_ms));
-                        }
-                    }
-                }
-            }));
-        }
+        let background_tasks = spawn_backend_background_tasks(
+            active_node_id,
+            workspace_id,
+            backend.clone(),
+            clock.clone(),
+            &subscriptions,
+            &routes,
+            &activity,
+            driver_cancel.clone(),
+        );
 
         Ok(Self {
             backend,

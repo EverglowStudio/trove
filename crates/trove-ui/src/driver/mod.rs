@@ -33,6 +33,6 @@ pub use library::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use management::{
-    ClockFn, ManagementBackend, ManagementOpsDriver, execute_route_work, execute_subscription_work,
-    resolve_authoritative_node_id,
+    ClockFn, ManagementBackend, ManagementOpsDriver, execute_activity_work, execute_route_work,
+    execute_subscription_work, resolve_authoritative_node_id,
 };

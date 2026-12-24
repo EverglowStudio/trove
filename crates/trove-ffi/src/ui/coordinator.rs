@@ -227,13 +227,22 @@ impl TroveUiCoordinatorHandle {
                             WorkspaceWork::DrainAllSessions { .. } => {
                                 Ok(WorkspaceReply::AllSessionsDrained)
                             }
-                            WorkspaceWork::CloneViewSession { .. }
+                            other @ (WorkspaceWork::CloneViewSession { .. }
                             | WorkspaceWork::OpenMediaInPane { .. }
                             | WorkspaceWork::PauseMediaPane { .. }
                             | WorkspaceWork::ResumeMediaPane { .. }
                             | WorkspaceWork::MuteAudioPane { .. }
                             | WorkspaceWork::ApplyAudioState { .. }
-                            | WorkspaceWork::StopAudioTrack { .. } => Ok(WorkspaceReply::Persisted),
+                            | WorkspaceWork::StopAudioTrack { .. }) => {
+                                let (kind, target) = other
+                                    .directive()
+                                    .expect("workspace host directive must map to DirectiveKind");
+                                Ok(WorkspaceReply::DirectiveCompleted {
+                                    kind,
+                                    target: target.to_owned(),
+                                    error: None,
+                                })
+                            }
                         }
                     }
                 })?,

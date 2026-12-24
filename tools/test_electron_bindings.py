@@ -231,7 +231,7 @@ def populate_generated_package(package: Path, *, manifest_features: list[str] | 
             "  copyBytes(): Uint8Array;\n"
             "}\n"
             "export class TroveUiApp {\n"
-            "  attachManagementUnix(): unknown;\n"
+            "  openPortableManagementUnix(): unknown;\n"
             "  openSubscriptions(): unknown;\n"
             "  openRoutes(): unknown;\n"
             "}\n"

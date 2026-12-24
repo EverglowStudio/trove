@@ -19,9 +19,8 @@ use trove_core::library::{
 use trove_ui::{
     ActivitySnapshot, ActivityWork, BatchViewOpenContext, ColumnAnchorRestoreSnapshot, ColumnState,
     JobRowState, JobsBadge, ListColumnsLayoutSnapshot, MediaOpenTarget, RandomOrderRuleDescriptor,
-    RefreshNotice, RenderedRowGroup, RouteOpsSnapshot, SearchUiState, SectionSnapshot,
-    SortDirection, SubscriptionOpsSnapshot, UiError, ViewCapabilities, ViewPhase, ViewRow,
-    ViewSnapshot, ViewThisBatchState,
+    RefreshNotice, RenderedRowGroup, SearchUiState, SectionSnapshot, SortDirection, UiError,
+    ViewCapabilities, ViewPhase, ViewRow, ViewSnapshot, ViewThisBatchState,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -408,7 +407,7 @@ impl KeyExtractor<CompactKey> for CompactKeyExtractor {
         row.as_str()
     }
 
-    fn keys_eq<'a, 'b>(&self, left: &&'a str, right: &&'b str) -> bool {
+    fn keys_eq(&self, left: &&str, right: &&str) -> bool {
         *left == *right
     }
 }
@@ -910,85 +909,7 @@ fn serialize_activity_wire(
     serialize_presized(&wire, estimated)
 }
 
-#[derive(Serialize)]
-struct ManagementActivityWire<'a> {
-    node_id: &'a str,
-    workspace_id: &'a str,
-    can_control_jobs: bool,
-    jobs: &'a [JobRowState],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    next_cursor: Option<&'a str>,
-    has_more: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status_filter: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider_filter: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    origin_filter: Option<&'a str>,
-    badge: &'a JobsBadge,
-    active_observation_counts: &'a std::collections::BTreeMap<String, usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    focused_run_command_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    view_this_batch: Option<&'a ViewThisBatchState>,
-    loading: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_error: Option<&'a UiError>,
-    closed: bool,
-}
-
-#[derive(Serialize)]
-struct ManagementWire<'a> {
-    node_id: &'a str,
-    workspace_id: &'a str,
-    subscriptions: &'a SubscriptionOpsSnapshot,
-    routes: &'a RouteOpsSnapshot,
-    activity: ManagementActivityWire<'a>,
-    closed: bool,
-}
-
-fn serialize_management_wire(
-    node_id: &str,
-    workspace_id: &str,
-    subscriptions: &SubscriptionOpsSnapshot,
-    routes: &RouteOpsSnapshot,
-    activity_header: &ActivitySnapshot,
-    jobs: &[JobRowState],
-    closed: bool,
-) -> Result<String, UiFfiError> {
-    let wire = ManagementWire {
-        node_id,
-        workspace_id,
-        subscriptions,
-        routes,
-        activity: ManagementActivityWire {
-            node_id: &activity_header.node_id,
-            workspace_id: &activity_header.workspace_id,
-            can_control_jobs: activity_header.can_control_jobs,
-            jobs,
-            next_cursor: activity_header.next_cursor.as_deref(),
-            has_more: activity_header.has_more,
-            status_filter: activity_header.status_filter.as_deref(),
-            provider_filter: activity_header.provider_filter.as_deref(),
-            origin_filter: activity_header.origin_filter.as_deref(),
-            badge: &activity_header.badge,
-            active_observation_counts: &activity_header.active_observation_counts,
-            focused_run_command_id: activity_header.focused_run_command_id.as_deref(),
-            view_this_batch: activity_header.view_this_batch.as_ref(),
-            loading: activity_header.loading,
-            last_error: activity_header.last_error.as_ref(),
-            closed: activity_header.closed,
-        },
-        closed,
-    };
-    let per_job = jobs
-        .first()
-        .and_then(|sample| serde_json::to_string(sample).ok())
-        .map_or(256, |s| s.len().saturating_add(16));
-    let estimated = 2048 + jobs.len().saturating_mul(per_job);
-    serialize_presized(&wire, estimated)
-}
-
+#[allow(clippy::large_enum_variant)]
 enum TypedData {
     View {
         header: ViewSnapshot,
@@ -998,15 +919,6 @@ enum TypedData {
         header: ActivitySnapshot,
         pending_work: Box<RawValue>,
         jobs: TypedRowList<JobRowState>,
-    },
-    Management {
-        node_id: String,
-        workspace_id: String,
-        subscriptions: SubscriptionOpsSnapshot,
-        routes: RouteOpsSnapshot,
-        activity_header: ActivitySnapshot,
-        jobs: TypedRowList<JobRowState>,
-        closed: bool,
     },
 }
 
@@ -1024,23 +936,6 @@ impl TypedData {
                 pending_work,
                 jobs,
             } => serialize_activity_wire(header, jobs.rows(), pending_work),
-            Self::Management {
-                node_id,
-                workspace_id,
-                subscriptions,
-                routes,
-                activity_header,
-                jobs,
-                closed,
-            } => serialize_management_wire(
-                node_id,
-                workspace_id,
-                subscriptions,
-                routes,
-                activity_header,
-                jobs.rows(),
-                *closed,
-            ),
         }
     }
 }
@@ -1386,77 +1281,6 @@ impl Frame {
                     header: view,
                     pending_work: pending_raw,
                     jobs: jobs_list,
-                },
-                full_cache: OnceLock::new(),
-            }),
-            patch,
-        }))
-    }
-
-    /// Zero-double-parse R1 typed frame builder for combined `ManagementSnapshot`
-    /// (portable across both Unix native driver and WASM/Electron portable core).
-    pub(super) fn from_typed_management(
-        meta: FrameMeta,
-        node_id: String,
-        workspace_id: String,
-        subscriptions: SubscriptionOpsSnapshot,
-        routes: RouteOpsSnapshot,
-        mut activity: ActivitySnapshot,
-        closed: bool,
-        session: &str,
-        old: Option<&Self>,
-    ) -> Result<Arc<Self>, UiFfiError> {
-        let jobs_vec = std::mem::take(&mut activity.jobs);
-        let scope = Scope::Activity(activity.node_id.clone(), activity.workspace_id.clone());
-
-        let prior_typed = old
-            .filter(|p| p.meta.generation == meta.generation)
-            .and_then(|p| match p.typed.as_ref().map(|t| &t.data) {
-                Some(TypedData::Management { jobs, .. }) => Some((p.meta.revision, jobs)),
-                _ => None,
-            });
-
-        let can_patch = prior_typed.is_some_and(|(prior_rev, prior_jobs)| {
-            prior_rev.checked_add(1) == Some(meta.revision) && prior_jobs.scope == scope
-        });
-
-        let (jobs_list, patch) = if can_patch {
-            let (prior_rev, prior_jobs) = prior_typed.expect("checked can_patch");
-            let (next_jobs, segs) = prior_jobs.advance(jobs_vec)?;
-            let batch = segments_to_batch(None, prior_jobs.len(), next_jobs.rows(), &segs)?;
-            let header_json = serialize_management_wire(
-                &node_id,
-                &workspace_id,
-                &subscriptions,
-                &routes,
-                &activity,
-                &[],
-                closed,
-            )?;
-            let patch = UiRowFrame {
-                session_id: session.into(),
-                base: Some(prior_rev),
-                snapshot: meta.into_envelope(header_json),
-                lists: vec![batch],
-            };
-            (next_jobs, Some(patch))
-        } else {
-            let jobs = TypedRowList::initial(scope, jobs_vec)?;
-            (jobs, None)
-        };
-
-        Ok(Arc::new(Self {
-            meta,
-            raw: None,
-            typed: Some(TypedFrameState {
-                data: TypedData::Management {
-                    node_id,
-                    workspace_id,
-                    subscriptions,
-                    routes,
-                    activity_header: activity,
-                    jobs: jobs_list,
-                    closed,
                 },
                 full_cache: OnceLock::new(),
             }),

@@ -24,5 +24,6 @@ cleanup_methods = [
     "TroveUiActivity.close",
     "TroveUiSubscriptions.close",
     "TroveUiRoutes.close",
-    "TroveUiManagement.close",
+    "TroveUiCoordinatorHandle.close",
+    "TroveUiPortableManagement.close",
 ]

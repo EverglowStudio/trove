@@ -448,6 +448,7 @@ impl ThumbnailWindowSession {
         self.active_players
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_merged_viewport(
         &mut self,
         viewport_changed: bool,

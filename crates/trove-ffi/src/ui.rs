@@ -7,8 +7,6 @@
 mod adjacent;
 pub mod coordinator;
 pub mod diagnostics;
-#[cfg(unix)]
-mod management;
 pub mod portable_management;
 pub use coordinator::TroveUiCoordinatorHandle;
 pub use diagnostics::{UiDiagnostics, UiMetric};
@@ -459,12 +457,8 @@ struct TargetStatusWire {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ChildTag {
-    View {
-        session_id: String,
-    },
-    MediaStage {
-        pane_id: String,
-    },
+    View { session_id: String },
+    MediaStage { pane_id: String },
     Workspace,
     Inspector,
     ActionCenter,
@@ -476,8 +470,6 @@ enum ChildTag {
     Routes,
     Coordinator,
     PortableManagement,
-    #[cfg(unix)]
-    Management,
 }
 
 struct ChildEntry {
@@ -503,8 +495,7 @@ struct RegistryState {
     activities: Vec<Weak<TroveUiActivity>>,
     subscriptions: Vec<Weak<TroveUiSubscriptions>>,
     routes: Vec<Weak<TroveUiRoutes>>,
-    #[cfg(unix)]
-    managements: Vec<Weak<TroveUiManagement>>,
+    portable_managements: Vec<Weak<TroveUiPortableManagement>>,
 }
 
 struct ChildRegistry {
@@ -786,8 +777,10 @@ impl ChildRegistry {
         Ok(())
     }
 
-    #[cfg(unix)]
-    fn try_register_management(&self, mgmt: &Arc<TroveUiManagement>) -> Result<(), UiFfiError> {
+    fn try_register_portable_management(
+        &self,
+        mgmt: &Arc<TroveUiPortableManagement>,
+    ) -> Result<(), UiFfiError> {
         let erased: Arc<dyn ClosableSession> = mgmt.clone();
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if state.closing {
@@ -797,12 +790,12 @@ impl ChildRegistry {
         state
             .children
             .retain(|entry| entry.session.strong_count() > 0);
-        state.managements.retain(|w| w.strong_count() > 0);
+        state.portable_managements.retain(|w| w.strong_count() > 0);
         state.children.push(ChildEntry {
-            tag: ChildTag::Management,
+            tag: ChildTag::PortableManagement,
             session: Arc::downgrade(&erased),
         });
-        state.managements.push(Arc::downgrade(mgmt));
+        state.portable_managements.push(Arc::downgrade(mgmt));
         Ok(())
     }
 
@@ -896,14 +889,13 @@ impl ChildRegistry {
             .collect()
     }
 
-    #[cfg(unix)]
-    fn live_managements(&self) -> Vec<Arc<TroveUiManagement>> {
+    fn live_portable_managements(&self) -> Vec<Arc<TroveUiPortableManagement>> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         state
-            .managements
+            .portable_managements
             .retain(|w| w.upgrade().is_some_and(|m| !m.is_closed()));
         state
-            .managements
+            .portable_managements
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|m| !m.is_closed())
@@ -921,7 +913,7 @@ impl ChildRegistry {
 struct LiveManagementRecord {
     is_remote: bool,
     node_id: String,
-    handle: Weak<TroveUiManagement>,
+    handle: Weak<TroveUiPortableManagement>,
 }
 
 struct RemoteSyncPeer {
@@ -2315,7 +2307,7 @@ impl TroveUiApp {
     }
 
     /// Open a live D06 batch result view directly from a serialized `BatchViewOpenContext` JSON
-    /// (e.g. produced by `TroveUiManagement::view_this_batch_context_json()` or
+    /// (e.g. produced by `TroveUiPortableManagement::view_this_batch_context_json()` or
     /// `TroveUiActivity::view_this_batch_context_json()`).
     pub async fn open_batch_view_json(
         &self,
@@ -3251,8 +3243,7 @@ impl TroveUiApp {
             caps,
         )?;
         let handle = TroveUiPortableManagement::from_core(core);
-        self.registry
-            .try_register_sync(ChildTag::PortableManagement, &handle)?;
+        self.registry.try_register_portable_management(&handle)?;
         Ok(handle)
     }
 
@@ -3306,8 +3297,7 @@ impl TroveUiApp {
             executor,
         )?;
         let handle = TroveUiPortableManagement::from_core(core);
-        self.registry
-            .try_register_sync(ChildTag::PortableManagement, &handle)?;
+        self.registry.try_register_portable_management(&handle)?;
         Ok(handle)
     }
 
@@ -4043,7 +4033,7 @@ impl TroveUiApp {
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
         #[cfg(unix)]
-        let mut to_close: Vec<Arc<TroveUiManagement>> = Vec::new();
+        let mut to_close: Vec<Arc<TroveUiPortableManagement>> = Vec::new();
         let status_json = {
             let mut state = self
                 .coordinator
@@ -4086,6 +4076,7 @@ impl TroveUiApp {
         };
         #[cfg(unix)]
         for handle in to_close {
+            handle.revoke_authorization();
             let _ = handle.close().await;
         }
         self.coordinator.broadcast_capabilities_and_editors().await;
@@ -4167,9 +4158,20 @@ impl TroveUiApp {
                 "run_command_id must be non-empty",
             ));
         }
-        #[cfg(unix)]
-        if let Some(mgmt) = self.registry.live_managements().into_iter().last() {
-            return mgmt.resume_job(run_command_id).await;
+        if let Some(mgmt) = self.registry.live_portable_managements().into_iter().last() {
+            let intent_json = serde_json::to_string(&ActivityIntent::ResumeJob { run_command_id })
+                .map_err(UiFfiError::serialization)?;
+            let snapshot_json = mgmt.dispatch_activity_json(intent_json).await?;
+            return Ok(UiSnapshotEnvelope {
+                decision_json: None,
+                sequence: 0,
+                view_revision: 0,
+                pending_revision: 0,
+                event_cursor: 0,
+                revision: 0,
+                generation: 0,
+                json: snapshot_json,
+            });
         }
         if let Some(activity) = self.registry.live_activities().into_iter().last() {
             return activity.resume_job(run_command_id).await;
@@ -4379,12 +4381,13 @@ impl TroveUiApp {
 #[cfg(unix)]
 #[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveUiApp {
-    /// Attach a live `TroveUiManagement` session connected over a local daemon `management.sock`.
-    pub fn attach_management_unix(
+    /// Open a unified `TroveUiPortableManagement` session backed directly by a local daemon
+    /// `management.sock` Connect RPC transport (`ManagementTransportKind::UnixUds`).
+    pub fn open_portable_management_unix(
         &self,
         management_sock: String,
         workspace_id: String,
-    ) -> Result<Arc<TroveUiManagement>, UiFfiError> {
+    ) -> Result<Arc<TroveUiPortableManagement>, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
         if !crate::library::valid_scope_pub(&workspace_id) {
             return Err(UiFfiError::invalid_input("invalid workspace_id"));
@@ -4397,7 +4400,7 @@ impl TroveUiApp {
                 ),
             });
         }
-        {
+        let mut caps = {
             let state = self
                 .coordinator
                 .target_state
@@ -4408,7 +4411,9 @@ impl TroveUiApp {
                     message: "local management authorization is explicitly disabled".into(),
                 });
             }
-        }
+            state.capabilities(&self.node_id, self.coordinator.library_is_remote)
+        };
+        caps.local_management = true;
         let (client_handle, backend) =
             crate::library::daemon::unix_management_client(&management_sock)?;
         let handle_id = self.coordinator.next_management_handle_id();
@@ -4429,21 +4434,33 @@ impl TroveUiApp {
                 });
             }
         });
-        let inner = management::ManagementInner::start(
+        let authority = if self.library.matches_management_socket(&management_sock) {
+            portable_management::native_transport::ProgressAuthority::Local(self.library.clone())
+        } else {
+            portable_management::native_transport::ProgressAuthority::Independent
+        };
+        let guarded_backend = Arc::new(
+            portable_management::native_transport::LivePairingManagementBackend {
+                inner: Arc::new(backend),
+                authority,
+            },
+        );
+        let core = trove_ui::PortableManagementCore::start_with_backend(
             self.node_id.clone(),
             workspace_id,
-            Arc::new(backend),
-            if self.library.matches_management_socket(&management_sock) {
-                management::ProgressAuthority::Local(self.library.clone())
-            } else {
-                management::ProgressAuthority::Independent
-            },
-            Some(client_handle),
+            caps,
+            trove_ui::ManagementTransportKind::UnixUds,
+            guarded_backend,
             Some(self.core_library.clone()),
-            Some(on_close),
+            Arc::new(trove_management::runtime_unix_ms),
         )?;
-        let handle = Arc::new(TroveUiManagement { inner });
-        self.registry.try_register_management(&handle)?;
+        let handle = TroveUiPortableManagement::from_core_unix(
+            core,
+            None,
+            Some(client_handle),
+            Some(on_close),
+        );
+        self.registry.try_register_portable_management(&handle)?;
         let denied_after_connect = {
             let mut state = self
                 .coordinator
@@ -4485,14 +4502,14 @@ impl TroveUiApp {
         Ok(handle)
     }
 
-    /// Attach a live `TroveUiManagement` session over an active direct paired HTTPS Library
-    /// connection using an explicit separate NAS management authorization token.
-    pub fn attach_management_paired(
+    /// Open a unified `TroveUiPortableManagement` session over an active direct paired HTTPS
+    /// Library connection using an explicit separate NAS management authorization token.
+    pub fn open_portable_management_paired(
         &self,
         management_token: String,
         workspace_id: String,
-    ) -> Result<Arc<TroveUiManagement>, UiFfiError> {
-        let handle = self.attach_management_paired_inner(
+    ) -> Result<Arc<TroveUiPortableManagement>, UiFfiError> {
+        let handle = self.open_portable_management_paired_inner(
             self.node_id.clone(),
             self.library.clone(),
             management_token,
@@ -4505,6 +4522,7 @@ impl TroveUiApp {
                 if paired_lib.verify_pairing_live().await.is_err()
                     && let Some(h) = weak_handle.upgrade()
                 {
+                    h.revoke_authorization();
                     let _ = h.close().await;
                 }
             });
@@ -4512,18 +4530,18 @@ impl TroveUiApp {
         Ok(handle)
     }
 
-    /// Attach a live `TroveUiManagement` session targeting a separate paired HTTPS `TroveLibrary`
-    /// (e.g. remote NAS execution node) independently of this app's local SQLite/daemon Library (E01).
+    /// Open a unified `TroveUiPortableManagement` session targeting a separate paired HTTPS
+    /// `TroveLibrary` (e.g. remote NAS execution node) independently of this app's local Library.
     ///
-    /// Live-verifies the local daemon pairing before opening the management session so a disabled
-    /// or revoked local pairing always fails closed even if remote bearer/management tokens are still valid.
-    pub async fn attach_management_paired_library(
+    /// Live-verifies local daemon pairing before opening the session so a disabled or revoked
+    /// local pairing always fails closed even if remote bearer/management tokens are still valid.
+    pub async fn open_portable_management_paired_library(
         &self,
         management_node_id: String,
         paired_library: Arc<TroveLibrary>,
         management_token: String,
         workspace_id: String,
-    ) -> Result<Arc<TroveUiManagement>, UiFfiError> {
+    ) -> Result<Arc<TroveUiPortableManagement>, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
         if management_node_id.trim().is_empty() || management_node_id.contains('\0') {
             return Err(UiFfiError::invalid_input(
@@ -4535,7 +4553,7 @@ impl TroveUiApp {
         }
         self.coordinator.verify_library_pairing_ffi().await?;
         paired_library.verify_pairing_live().await?;
-        self.attach_management_paired_inner(
+        self.open_portable_management_paired_inner(
             management_node_id.trim().to_owned(),
             paired_library,
             management_token,
@@ -4546,20 +4564,20 @@ impl TroveUiApp {
 
 #[cfg(unix)]
 impl TroveUiApp {
-    fn attach_management_paired_inner(
+    fn open_portable_management_paired_inner(
         &self,
         management_node_id: String,
         paired_library: Arc<TroveLibrary>,
         management_token: String,
         workspace_id: String,
-    ) -> Result<Arc<TroveUiManagement>, UiFfiError> {
+    ) -> Result<Arc<TroveUiPortableManagement>, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
         if !crate::library::valid_scope_pub(&workspace_id) || management_token.trim().is_empty() {
             return Err(UiFfiError::invalid_input(
                 "invalid workspace_id or management_token",
             ));
         }
-        {
+        let mut caps = {
             let state = self
                 .coordinator
                 .target_state
@@ -4570,7 +4588,9 @@ impl TroveUiApp {
                     message: "remote management authorization is explicitly disabled".into(),
                 });
             }
-        }
+            state.capabilities(&self.node_id, self.coordinator.library_is_remote)
+        };
+        caps.remote_management = true;
         if workspace_id != self.library.workspace_id()
             || workspace_id != paired_library.workspace_id()
         {
@@ -4608,17 +4628,31 @@ impl TroveUiApp {
                 });
             }
         });
-        let inner = management::ManagementInner::start(
+        let guarded_backend = Arc::new(
+            portable_management::native_transport::LivePairingManagementBackend {
+                inner: Arc::new(backend),
+                authority: portable_management::native_transport::ProgressAuthority::Paired(
+                    paired_library.clone(),
+                    management_token.into(),
+                ),
+            },
+        );
+        let core = trove_ui::PortableManagementCore::start_with_backend(
             management_node_id.clone(),
             workspace_id,
-            Arc::new(backend),
-            management::ProgressAuthority::Paired(paired_library, management_token.into()),
-            None,
+            caps,
+            trove_ui::ManagementTransportKind::HttpsConnect,
+            guarded_backend,
             Some(self.core_library.clone()),
-            Some(on_close),
+            Arc::new(trove_management::runtime_unix_ms),
         )?;
-        let handle = Arc::new(TroveUiManagement { inner });
-        self.registry.try_register_management(&handle)?;
+        let handle = TroveUiPortableManagement::from_core_unix(
+            core,
+            Some(paired_library),
+            None,
+            Some(on_close),
+        );
+        self.registry.try_register_portable_management(&handle)?;
         let denied_after_connect = {
             let mut state = self
                 .coordinator
@@ -6192,10 +6226,12 @@ async fn sync_media_stage_binding(
     }
 }
 
+type AdjacentTaskSlot = Arc<Mutex<Option<TaskHandle<Result<(), LibraryError>>>>>;
+
 #[derive(uniffi::Object)]
 pub struct TroveUiMediaStage {
     adjacent: Arc<Mutex<adjacent::Slot>>,
-    adjacent_task: Arc<Mutex<Option<TaskHandle<Result<(), LibraryError>>>>>,
+    adjacent_task: AdjacentTaskSlot,
     session: Arc<UiSession<MediaStageSession>>,
     active_media: ActiveStageMedia,
     core_library: Arc<Library>,
@@ -6555,13 +6591,18 @@ struct JsonMediaStageSnapshot<'a> {
     playback_state: &'a PlaybackState,
     playback_intent: PlaybackIntent,
     position_ms: u64,
+    target_position_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     restore_pending_position_ms: Option<u64>,
     position_is_explicit: bool,
+    explicit_seek_epoch: u64,
+    first_frame_rendered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
     volume: f32,
     user_muted: bool,
+    audio_owner: bool,
+    effective_muted: bool,
     last_rendered_frame_generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     boundary_notice: Option<BoundaryNotice>,
@@ -6588,11 +6629,16 @@ fn serialize_media_stage_snapshot(
         playback_state: &view.playback_state,
         playback_intent: view.playback_intent,
         position_ms: view.position_ms,
+        target_position_ms: view.target_position_ms,
         restore_pending_position_ms: view.restore_pending_position_ms,
         position_is_explicit: view.position_is_explicit,
+        explicit_seek_epoch: view.explicit_seek_epoch,
+        first_frame_rendered: view.first_frame_rendered,
         duration_ms: view.duration_ms,
         volume: view.volume,
         user_muted: view.user_muted,
+        audio_owner: view.audio_owner,
+        effective_muted: view.effective_muted,
         last_rendered_frame_generation: view.last_rendered_frame_generation,
         boundary_notice: view.boundary_notice,
         has_prev_page: view.has_prev_page,
@@ -7667,13 +7713,14 @@ fn sanitize_subscription_reply(reply: &mut SubscriptionOpsReply) {
         SubscriptionOpsReply::Failed { error, .. }
         | SubscriptionOpsReply::RunNowFailed { error, .. }
         | SubscriptionOpsReply::PaidSyncApplyFailed { error, .. } => sanitize_ui_error(error),
-        SubscriptionOpsReply::RunNowReceipt { state, .. } => match state {
-            trove_ui::RunNowState::Deferred { reason, .. }
-            | trove_ui::RunNowState::Rejected { reason, .. } => {
-                *reason = sanitize_management_diagnostic(reason);
-            }
-            _ => {}
-        },
+        SubscriptionOpsReply::RunNowReceipt {
+            state:
+                trove_ui::RunNowState::Deferred { reason, .. }
+                | trove_ui::RunNowState::Rejected { reason, .. },
+            ..
+        } => {
+            *reason = sanitize_management_diagnostic(reason);
+        }
         _ => {}
     }
 }
@@ -9986,402 +10033,6 @@ impl Drop for TroveUiRoutes {
                 let _ = drain.close_with(|v| v.closed).await;
             });
         }
-    }
-}
-
-// ============================================================================
-// TroveUiManagement (live driver on Unix; portable stub type for UniFFI metadata)
-// ============================================================================
-
-#[derive(uniffi::Object)]
-pub struct TroveUiManagement {
-    #[cfg(unix)]
-    inner: Arc<management::ManagementInner>,
-}
-
-#[cfg(unix)]
-impl TroveUiManagement {
-    fn is_closed(&self) -> bool {
-        self.inner.is_closed()
-    }
-}
-
-#[uniffi::export]
-impl TroveUiManagement {
-    pub fn snapshot(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.snapshot()
-        }
-        #[cfg(not(unix))]
-        {
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    pub fn states(&self) -> BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>> {
-        #[cfg(unix)]
-        {
-            self.inner.states()
-        }
-        #[cfg(not(unix))]
-        {
-            Box::pin(futures::stream::once(async {
-                Err(UiFfiError::Unsupported {
-                    message: "management sessions are only supported on Unix hosts".into(),
-                })
-            }))
-        }
-    }
-
-    /// Each reader owns an independent revision. A skipped commit always yields a reset.
-    pub fn row_updates(&self) -> BoxStream<'static, Result<UiRowFrame, UiFfiError>> {
-        #[cfg(unix)]
-        {
-            self.inner.row_updates()
-        }
-        #[cfg(not(unix))]
-        {
-            Box::pin(futures::stream::once(async {
-                Err(UiFfiError::Unsupported {
-                    message: "management sessions are only supported on Unix hosts".into(),
-                })
-            }))
-        }
-    }
-
-    pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
-        #[cfg(unix)]
-        {
-            self.inner.facts()
-        }
-        #[cfg(not(unix))]
-        {
-            Box::pin(futures::stream::once(async {
-                Err(UiFfiError::Unsupported {
-                    message: "management sessions are only supported on Unix hosts".into(),
-                })
-            }))
-        }
-    }
-
-    /// Resume from the last event delivered or from the reset envelope.
-    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
-        #[cfg(unix)]
-        {
-            self.inner.facts_after(cursor)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = cursor;
-            Box::pin(futures::stream::once(async {
-                Err(UiFfiError::Unsupported {
-                    message: "management sessions are only supported on Unix hosts".into(),
-                })
-            }))
-        }
-    }
-
-    /// Dispatch a domain-tagged management intent JSON:
-    /// `{"domain": "subscriptions" | "routes" | "activity", "intent": {...}}`.
-    pub async fn dispatch_json(
-        &self,
-        intent_json: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.dispatch_json(intent_json).await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = intent_json;
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Refresh the displayed preview on foreground or reconnect. Neither
-    /// the preview identity nor the clock can be supplied by a UI client.
-    pub async fn refresh_subscription_clock(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.refresh_subscription_clock().await
-        }
-        #[cfg(not(unix))]
-        {
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Convenience helper accepting a direct `SubscriptionOpsIntent` JSON payload.
-    pub async fn dispatch_subscription_json(
-        &self,
-        intent_json: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.dispatch_subscription_json(intent_json).await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = intent_json;
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Convenience helper accepting a direct `RouteOpsIntent` JSON payload.
-    pub async fn dispatch_route_json(
-        &self,
-        intent_json: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.dispatch_route_json(intent_json).await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = intent_json;
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Convenience helper accepting a direct `ActivityIntent` JSON payload.
-    pub async fn dispatch_activity_json(
-        &self,
-        intent_json: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.dispatch_activity_json(intent_json).await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = intent_json;
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Pause a running/pending job by `run_command_id` via `ManagementBackend::pause_job`.
-    pub async fn pause_job(
-        &self,
-        run_command_id: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.pause_job(run_command_id).await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = run_command_id;
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Resume a paused job by `run_command_id` via `ManagementBackend::resume_job` (C04/D05).
-    pub async fn resume_job(
-        &self,
-        run_command_id: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.resume_job(run_command_id).await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = run_command_id;
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Cancel an active or paused job by `run_command_id` via `ManagementBackend::cancel_job`.
-    pub async fn cancel_job(
-        &self,
-        run_command_id: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.cancel_job(run_command_id).await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = run_command_id;
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Enable or disable management job controls (`pause`/`resume`/`cancel`) based on route auth.
-    pub async fn set_management_capabilities(
-        &self,
-        can_control_jobs: bool,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner
-                .set_management_capabilities(can_control_jobs)
-                .await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = can_control_jobs;
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Trigger manual Run Now for a subscription, forwarding `enqueue_if_busy` (`defer`) (C02).
-    pub async fn run_subscription_now(
-        &self,
-        request_id: String,
-        subscription_id: String,
-        expected_revision: u64,
-        enqueue_if_busy: bool,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner
-                .run_subscription_now(
-                    request_id,
-                    subscription_id,
-                    expected_revision,
-                    enqueue_if_busy,
-                )
-                .await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (
-                request_id,
-                subscription_id,
-                expected_revision,
-                enqueue_if_busy,
-            );
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Withdraw a queued/deferred manual Run Now request (C02).
-    pub async fn withdraw_pending_run_now(
-        &self,
-        subscription_id: String,
-        request_id: String,
-        expected_revision: u64,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner
-                .withdraw_pending_run_now(subscription_id, request_id, expected_revision)
-                .await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (subscription_id, request_id, expected_revision);
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Stage local unsaved edits on a subscription row (`draft_dirty`/`draft_conflict` protection, F04).
-    pub async fn edit_subscription_draft_json(
-        &self,
-        subscription_id: String,
-        draft_json: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner
-                .edit_subscription_draft_json(subscription_id, draft_json)
-                .await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (subscription_id, draft_json);
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Discard local unsaved draft edits and re-adopt the server revision for `subscription_id` (F04).
-    pub async fn discard_subscription_draft(
-        &self,
-        subscription_id: String,
-    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.discard_subscription_draft(subscription_id).await
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = subscription_id;
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Return the exact D06 `BatchViewOpenContext` JSON (`work_ids`, `batch_member_ids`,
-    /// `pending_sync_file_ids`) for the currently open `view_this_batch`, ready for
-    /// `TroveUiApp::open_batch_view_json`.
-    pub fn view_this_batch_context_json(&self) -> Result<Option<String>, UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.view_this_batch_context_json()
-        }
-        #[cfg(not(unix))]
-        {
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    /// Gracefully stop observation streams and UI actors without cancelling any backend jobs.
-    pub async fn close(&self) -> UiCloseReport {
-        #[cfg(unix)]
-        {
-            self.inner.close().await
-        }
-        #[cfg(not(unix))]
-        {
-            UiCloseReport {
-                clean: true,
-                errors: Vec::new(),
-            }
-        }
-    }
-}
-
-impl ClosableSession for TroveUiManagement {
-    fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
-        Box::pin(self.close())
-    }
-}
-
-#[cfg(unix)]
-impl Drop for TroveUiManagement {
-    fn drop(&mut self) {
-        self.inner.cancel();
     }
 }
 
@@ -12906,6 +12557,307 @@ mod unit_tests {
         assert!(flushed.json.contains("\"pane-1\":1.5"));
         assert!(ws.close().await.clean);
 
+        assert!(app.close().await.clean);
+        assert_eq!(lib.close().await.first_error, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn standalone_media_stage_snapshot_emits_all_five_sink8_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("lib-sink8-stage");
+        let lib =
+            TroveLibrary::initialize_local(root.to_string_lossy().to_string(), "ws-sink8".into())
+                .await
+                .expect("init local lib");
+        let app =
+            TroveUiApp::from_library(lib.clone(), "node-sink8".into(), None).expect("from_library");
+        let stage = app
+            .open_media_stage("pane-standalone-s8".into())
+            .expect("open_media_stage");
+
+        let target = MediaOpenTarget {
+            session_id: "sess-standalone-s8".into(),
+            query_generation: 1,
+            row_id: "row-s8".into(),
+            title: "Clip".into(),
+            work_id: None,
+            artifact_id: None,
+            binding_id: None,
+            file_id: "file-s8".into(),
+            expected_hash: "h".repeat(64),
+            expected_size: 2048,
+            alias_occurrence: None,
+            media_kind: MediaItemKind::Video,
+        };
+
+        let restored_env = stage
+            .dispatch_json(
+                serde_json::to_string(&MediaStageIntent::RestoreTarget {
+                    target,
+                    position_ms: 42_000,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("RestoreTarget");
+        let restored_val: serde_json::Value = serde_json::from_str(&restored_env.json).unwrap();
+        assert_eq!(restored_val["target_position_ms"], 42_000);
+        assert_eq!(restored_val["restore_pending_position_ms"], 42_000);
+        assert_eq!(restored_val["explicit_seek_epoch"], 0);
+        assert_eq!(restored_val["first_frame_rendered"], false);
+        assert_eq!(restored_val["audio_owner"], true);
+        assert_eq!(restored_val["effective_muted"], false);
+        let media_gen = restored_val["media_generation"].as_u64().unwrap();
+
+        let ff_env = stage
+            .dispatch_json(
+                serde_json::to_string(&MediaStageIntent::FirstFrameRendered {
+                    media_generation: media_gen,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("FirstFrameRendered");
+        let ff_val: serde_json::Value = serde_json::from_str(&ff_env.json).unwrap();
+        assert_eq!(ff_val["first_frame_rendered"], true);
+
+        let muted_env = stage
+            .dispatch_json(
+                serde_json::to_string(&MediaStageIntent::SetAudioOwnership {
+                    is_owner: false,
+                    muted_by_coordinator: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("SetAudioOwnership");
+        let muted_val: serde_json::Value = serde_json::from_str(&muted_env.json).unwrap();
+        assert_eq!(muted_val["audio_owner"], false);
+        assert_eq!(muted_val["effective_muted"], true);
+
+        let seek_env = stage
+            .dispatch_json(serde_json::to_string(&MediaStageIntent::Seek { target_ms: 0 }).unwrap())
+            .await
+            .expect("Seek(0)");
+        let seek_val: serde_json::Value = serde_json::from_str(&seek_env.json).unwrap();
+        assert_eq!(seek_val["target_position_ms"], 0);
+        assert!(seek_val["restore_pending_position_ms"].is_null());
+        assert!(seek_val["explicit_seek_epoch"].as_u64().unwrap() >= 1);
+
+        // Verify standalone snapshot JSON parses cleanly into canonical `MediaStageSnapshot`
+        // once the host-directive envelope field `pending_work` is stripped.
+        let mut canonical_obj = seek_val.as_object().unwrap().clone();
+        canonical_obj.remove("pending_work");
+        let parsed: MediaStageSnapshot =
+            serde_json::from_value(serde_json::Value::Object(canonical_obj))
+                .expect("standalone JSON must deserialize cleanly into MediaStageSnapshot");
+        assert_eq!(parsed.target_position_ms, 0);
+        assert!(parsed.explicit_seek_epoch >= 1);
+        assert!(parsed.first_frame_rendered);
+        assert!(!parsed.audio_owner);
+        assert!(parsed.effective_muted);
+
+        // Drive host close acks and verify clean teardown.
+        let stage_for_ack = stage.clone();
+        let ack_loop = tokio::spawn(async move {
+            for _ in 0..80 {
+                let Ok(env) = stage_for_ack.snapshot() else {
+                    break;
+                };
+                let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
+                let mut acked = false;
+                if let Some(arr) = val["pending_work"].as_array() {
+                    for item in arr {
+                        let task = UiTaskRef {
+                            session_id: item["session_id"].as_str().unwrap().into(),
+                            generation: item["generation"].as_u64().unwrap(),
+                            task_id: item["task_id"].as_u64().unwrap(),
+                        };
+                        let reply = match item["work"]["kind"].as_str() {
+                            Some("stop_audio") => {
+                                Some(MediaStageReply::AudioStopped { error: None })
+                            }
+                            Some("release_surfaces") => {
+                                Some(MediaStageReply::SurfacesReleased { error: None })
+                            }
+                            Some("await_backend_close") => Some(MediaStageReply::BackendClosed {
+                                acknowledged: true,
+                                error: None,
+                            }),
+                            _ => None,
+                        };
+                        if let Some(r) = reply {
+                            let _ = stage_for_ack
+                                .complete_work_json(
+                                    task.clone(),
+                                    serde_json::to_string(&r).unwrap(),
+                                )
+                                .await;
+                            let _ = stage_for_ack.acknowledge_work(task);
+                            acked = true;
+                        }
+                    }
+                }
+                if val["close_phase"] == "closed" {
+                    break;
+                }
+                if !acked {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        });
+        assert!(stage.close().await.clean);
+        ack_loop.await.unwrap();
+        assert!(app.close().await.clean);
+        assert_eq!(lib.close().await.first_error, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn coordinator_open_media_from_view_keeps_workspace_alive_and_routes_to_media_stage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("lib-coord-open-media");
+        let lib = TroveLibrary::initialize_local(
+            root.to_string_lossy().to_string(),
+            "ws-coord-media".into(),
+        )
+        .await
+        .expect("init local lib");
+        let app = TroveUiApp::from_library(lib.clone(), "node-coord-media".into(), None)
+            .expect("from_library");
+        let coord = app.open_coordinator(None, None).expect("open_coordinator");
+        let _ = coord
+            .reconcile_panes_json()
+            .await
+            .expect("initial reconcile");
+
+        let ws_before: WorkspaceSnapshot =
+            serde_json::from_str(&coord.workspace_snapshot_json().expect("ws snap")).unwrap();
+        let tab_id = ws_before.active_tab_id.clone();
+        let mut view_pane_id = String::new();
+        ws_before.tabs[&tab_id].root.for_each_pane(&mut |pane| {
+            if pane.is_view() {
+                view_pane_id = pane.pane_id.clone();
+            }
+        });
+        assert!(!view_pane_id.is_empty());
+
+        let target1 = MediaOpenTarget {
+            session_id: "sess-coord-1".into(),
+            query_generation: 1,
+            row_id: "row-clip-1".into(),
+            title: "First Clip".into(),
+            work_id: None,
+            artifact_id: None,
+            binding_id: None,
+            file_id: "file-clip-1".into(),
+            expected_hash: "a".repeat(64),
+            expected_size: 4096,
+            alias_occurrence: None,
+            media_kind: MediaItemKind::Video,
+        };
+
+        // 1. First double-click spawns a split tab & emits WorkspaceWork::OpenMediaInPane.
+        //    Workspace engine MUST stay alive (DirectiveCompleted, NOT Persisted!).
+        let spawned_media_pane = coord
+            .open_media_from_view_json(
+                tab_id.clone(),
+                view_pane_id.clone(),
+                serde_json::to_string(&target1).unwrap(),
+            )
+            .await
+            .expect("first open_media_from_view_json must succeed")
+            .expect("must return spawned media pane id");
+
+        // Yield briefly so workspace engine processes the worker's DirectiveCompleted reply.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let ws_after_first: WorkspaceSnapshot = serde_json::from_str(
+            &coord
+                .workspace_snapshot_json()
+                .expect("workspace engine MUST stay alive after OpenMediaInPane"),
+        )
+        .unwrap();
+        assert!(!ws_after_first.closed);
+        let split_tab_id = ws_after_first.active_tab_id.clone();
+
+        // Reconcile spawns the live MediaStageSession for `spawned_media_pane`.
+        let rec_json = coord
+            .reconcile_panes_json()
+            .await
+            .expect("reconcile after split tab");
+        let rec_val: serde_json::Value = serde_json::from_str(&rec_json).unwrap();
+        assert!(
+            rec_val["spawned_media_panes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(spawned_media_pane.as_str())),
+            "reconcile must spawn MediaStageSession for {spawned_media_pane}: {rec_val}"
+        );
+
+        // 2. Second double-click from the split tab's view pane reuses the media pane
+        //    AND routes the new target directly into `MediaStageSession`!
+        let mut split_view_pane_id = String::new();
+        ws_after_first.tabs[&split_tab_id]
+            .root
+            .for_each_pane(&mut |pane| {
+                if pane.is_view() {
+                    split_view_pane_id = pane.pane_id.clone();
+                }
+            });
+        let target2 = MediaOpenTarget {
+            session_id: "sess-coord-1".into(),
+            query_generation: 1,
+            row_id: "row-clip-2".into(),
+            title: "Second Clip".into(),
+            work_id: None,
+            artifact_id: None,
+            binding_id: None,
+            file_id: "file-clip-2".into(),
+            expected_hash: "b".repeat(64),
+            expected_size: 8192,
+            alias_occurrence: None,
+            media_kind: MediaItemKind::Video,
+        };
+        let reused_pane = coord
+            .open_media_from_view_json(
+                split_tab_id,
+                split_view_pane_id,
+                serde_json::to_string(&target2).unwrap(),
+            )
+            .await
+            .expect("second open_media_from_view_json must succeed")
+            .expect("must return reused media pane id");
+        assert_eq!(reused_pane, spawned_media_pane);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Workspace engine STILL alive!
+        let ws_after_second: WorkspaceSnapshot = serde_json::from_str(
+            &coord
+                .workspace_snapshot_json()
+                .expect("workspace engine MUST stay alive after reuse OpenMediaInPane"),
+        )
+        .unwrap();
+        assert!(!ws_after_second.closed);
+
+        // MediaStageSession received `target2`!
+        let stage_snap: MediaStageSnapshot = serde_json::from_str(
+            &coord
+                .media_stage_snapshot_json(spawned_media_pane)
+                .expect("media_stage_snapshot_json"),
+        )
+        .unwrap();
+        assert_eq!(
+            stage_snap
+                .current_target
+                .as_ref()
+                .map(|t| t.file_id.as_str()),
+            Some("file-clip-2")
+        );
+
+        let coord_close = coord.close().await;
+        assert!(coord_close.clean, "coord close: {coord_close:?}");
         assert!(app.close().await.clean);
         assert_eq!(lib.close().await.first_error, None);
     }

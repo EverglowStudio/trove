@@ -3,7 +3,7 @@
 use super::*;
 use futures::StreamExt;
 use serde::Deserialize;
-use trove_ffi::{TroveLibrary, TroveUiApp, TroveUiManagement};
+use trove_ffi::{TroveLibrary, TroveUiApp, TroveUiPortableManagement};
 use trove_ui::{ActivityIntent, ActivitySnapshot, JobObservationKey, JobRowState};
 
 #[derive(Deserialize)]
@@ -13,7 +13,7 @@ struct Snapshot {
 
 struct Native {
     app: Arc<TroveUiApp>,
-    management: Arc<TroveUiManagement>,
+    management: Arc<TroveUiPortableManagement>,
     keys: Vec<JobObservationKey>,
 }
 
@@ -30,7 +30,7 @@ impl Native {
             .await
             .unwrap();
         let management = app
-            .attach_management_unix(
+            .open_portable_management_unix(
                 root.join("management.sock").to_str().unwrap().into(),
                 WORKSPACE.into(),
             )
@@ -51,10 +51,10 @@ impl Native {
     }
 
     async fn until(&self, check: impl Fn(&[JobRowState]) -> bool) -> Vec<JobRowState> {
-        let mut states = self.management.states();
+        let mut states = self.management.states_json();
         loop {
-            let envelope = states.next().await.unwrap().unwrap();
-            let view: Snapshot = serde_json::from_str(&envelope.json).unwrap();
+            let json = states.next().await.unwrap().unwrap();
+            let view: Snapshot = serde_json::from_str(&json).unwrap();
             if check(&view.activity.jobs) {
                 return view.activity.jobs;
             }
@@ -100,10 +100,10 @@ impl Native {
     async fn receive(&mut self, event: &Event) {
         match event {
             Event::Ready { ids, node_id } => {
-                let mut states = self.management.states();
+                let mut states = self.management.states_json();
                 loop {
-                    let envelope = states.next().await.unwrap().unwrap();
-                    let view: Snapshot = serde_json::from_str(&envelope.json).unwrap();
+                    let json = states.next().await.unwrap().unwrap();
+                    let view: Snapshot = serde_json::from_str(&json).unwrap();
                     eprintln!("E07 node_resolved={}", view.activity.node_id == *node_id);
                     if view.activity.node_id == *node_id {
                         break;

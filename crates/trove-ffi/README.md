@@ -240,7 +240,8 @@ claim. The root Cargo manifest pins the published Weft revision containing the s
 
 Apple and Node generation enable the `native-file-bindings` Cargo feature to
 export the Unix `open_file`, `open_existing`, and `connect_daemon` constructors,
-`TroveUiApp::attach_management_unix` / `attach_management_paired`, and the local
+`TroveUiApp::open_portable_management_unix` / `open_portable_management_paired`
+/ `open_portable_management_paired_library`, and the local
 and paired job progress streams. Rust callers on Unix can use those methods with
 the default features. Browser generation uses the default
 feature set and exports `open_source` with the retained callback contract along
@@ -291,15 +292,17 @@ UniFFI on both Apple (`native-file-bindings`) and WASM:
   native (or `InMemoryCommandStore` when `None` / WASM). Exposes
   `open_workspace`, `open_view`, `open_inspector`, `open_action_center`,
   `open_view_editor`, `open_media_stage`, `open_thumbnails`, `open_connection`,
-  `list_views_json`, `search_readiness_json`, `open_media_target`, `close`, and
-  (Unix + `native-file-bindings`) `attach_management_unix` /
-  `attach_management_paired`.
+  `open_coordinator`, `open_command_journal`, `open_portable_management`,
+  `open_portable_management_with_transport`, `list_views_json`,
+  `search_readiness_json`, `open_media_target`, `close`, and (Unix +
+  `native-file-bindings`) `open_portable_management_unix` /
+  `open_portable_management_paired` / `open_portable_management_paired_library`.
 - Session handles (`TroveUiWorkspace`, `TroveUiView`, `TroveUiInspector`,
   `TroveUiActionCenter`, `TroveUiViewEditor`, `TroveUiMediaStage`,
-  `TroveUiThumbnails`, `TroveUiConnection`, `TroveUiManagement`): each exposes
-  `snapshot()`, coalescing `states()` stream, typed `facts()` stream,
-  `dispatch_json(intent_json)`, and idempotent `close()` (all registered in
-  `uniffi.toml` `cleanup_methods`).
+  `TroveUiThumbnails`, `TroveUiConnection`, `TroveUiCoordinatorHandle`,
+  `TroveUiPortableManagement`): each exposes
+  snapshot/state access, intent dispatch, and idempotent `close()` (all
+  registered in `uniffi.toml` `cleanup_methods`).
 - Session-specific helpers and JSON conventions:
   - `TroveUiWorkspace::compute_layout_json(width, height, chrome_json)` defaults
     to `LayoutChrome::net()` when `chrome_json` is `None`; `persist_json()`
@@ -308,9 +311,9 @@ UniFFI on both Apple (`native-file-bindings`) and WASM:
     thumbnail decode replies; its snapshot JSON encodes `ready_leases` as a
     deterministic array of `OutputLease` objects (each carrying its `key:
     ThumbnailKey`) because JSON object keys must be strings.
-  - `TroveUiManagement` routes `{"domain": "subscriptions" | "routes" | "activity", "intent": ...}`
-    to live `ManagementOpsDriver` sub-sessions and streams unified domain
-    snapshots and facts without cancelling backend management jobs on close.
+  - `TroveUiPortableManagement` unifies management across Apple, Electron, and
+    Web (R3 host-claim, foreign `UiManagementTransportCallback`, and native Unix
+    UDS / paired HTTPS Connect RPC) without cancelling backend jobs on close.
 
 ## Library image preview
 

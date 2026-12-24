@@ -93,34 +93,3 @@ diagnostics!(
     TroveUiSubscriptions,
     TroveUiRoutes,
 );
-
-#[uniffi::export]
-impl TroveUiManagement {
-    pub fn set_metrics_enabled(&self, enabled: bool) -> Result<(), UiFfiError> {
-        #[cfg(unix)]
-        {
-            self.inner.set_metrics_enabled(enabled);
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = enabled;
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-
-    pub fn drain_diagnostics(&self) -> Result<UiDiagnostics, UiFfiError> {
-        #[cfg(unix)]
-        {
-            Ok(self.inner.drain_diagnostics())
-        }
-        #[cfg(not(unix))]
-        {
-            Err(UiFfiError::Unsupported {
-                message: "management sessions are only supported on Unix hosts".into(),
-            })
-        }
-    }
-}

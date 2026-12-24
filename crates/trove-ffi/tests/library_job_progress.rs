@@ -580,7 +580,7 @@ async fn revocation_ends_live_paired_progress_and_discards_unread_frames() {
     assert!(!node.is_empty());
     let app = trove_ffi::TroveUiApp::from_library(lib.clone(), node.clone(), None).unwrap();
     let management = app
-        .attach_management_paired(MANAGEMENT.into(), WORKSPACE.into())
+        .open_portable_management_paired(MANAGEMENT.into(), WORKSPACE.into())
         .unwrap();
     let key = trove_ui::JobObservationKey {
         node_id: node,
@@ -605,9 +605,9 @@ async fn revocation_ends_live_paired_progress_and_discards_unread_frames() {
             .dispatch_activity_json(serde_json::to_string(&acquire).unwrap())
             .await
             .unwrap();
-        let mut states = management.states();
-        let progress = |envelope: trove_ffi::UiSnapshotEnvelope| {
-            let state: serde_json::Value = serde_json::from_str(&envelope.json).unwrap();
+        let mut states = management.states_json();
+        let progress = |json: String| {
+            let state: serde_json::Value = serde_json::from_str(&json).unwrap();
             let activity: trove_ui::ActivitySnapshot =
                 serde_json::from_value(state["activity"].clone()).unwrap();
             activity

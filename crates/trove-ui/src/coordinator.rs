@@ -114,7 +114,8 @@ pub fn frozen_write_to_action_intent(
             "work.clearRating" | "work.clear_rating"
         ) {
             WorkRatingInput::Clear
-        } else if let Some(obj) = frozen.params.as_object() {
+        } else {
+            let obj = frozen.params.as_object()?;
             if let Some(stars) = obj.get("stars").and_then(|v| v.as_u64()) {
                 let s = u8::try_from(stars).ok()?;
                 if s == 0 {
@@ -124,16 +125,13 @@ pub fn frozen_write_to_action_intent(
                 } else {
                     return None;
                 }
-            } else if let Some(exact) = obj.get("rating100").and_then(|v| v.as_i64()) {
+            } else {
+                let exact = obj.get("rating100").and_then(|v| v.as_i64())?;
                 if !(0..=100).contains(&exact) {
                     return None;
                 }
                 WorkRatingInput::Exact { rating100: exact }
-            } else {
-                return None;
             }
-        } else {
-            return None;
         };
         let active_filter_may_exclude = frozen
             .params
