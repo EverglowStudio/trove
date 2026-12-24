@@ -4,7 +4,7 @@ use super::{
     UiCloseReport, UiFactEvent, UiFfiError, UiRowFrame, UiSnapshotEnvelope, UiTaskRef,
     UiWorkDisposition, UiWorkResult, UiWorkState,
     receipts::{Directives, PendingWorkDirective},
-    rows::{self, Frame, Layout, Views},
+    rows::{self, Frame, FrameMeta, Layout, Views},
 };
 use futures::{StreamExt, stream};
 use rust_runtime::{
@@ -105,12 +105,13 @@ impl<V> RepublishState<V> {
 
     fn publish_if_changed(&mut self) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let current = self.views.borrow().clone().ok_or(UiFfiError::Closed)?;
+        let current_full = current.full_envelope();
         let next_json = self
             .serialize
             .project(&self.view)
             .map_err(UiFfiError::serialization)?;
-        if next_json == current.full.json {
-            return Ok(current.full.clone());
+        if next_json == current_full.json {
+            return Ok(current_full);
         }
         self.revision = self
             .revision
@@ -401,6 +402,145 @@ where
         })
     }
 
+    /// Start a session whose row frames are projected directly from typed views
+    /// via R1 `IndexedProjection` without double JSON serialization/parsing.
+    pub(super) fn start_typed_from_store<Fut, Build>(
+        store: Store<S>,
+        generation: fn(&S::View) -> u64,
+        build_frame: Build,
+        delivery: Delivery<S>,
+        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
+    ) -> Result<Self, UiFfiError>
+    where
+        Build: Fn(
+                FrameMeta,
+                &S::View,
+                Directives<'_, S::Work>,
+                &str,
+                Option<&Frame>,
+            ) -> Result<Arc<Frame>, UiFfiError>
+            + SendOutsideWasm
+            + 'static,
+        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
+    {
+        let uuid = uuid::Uuid::now_v7();
+        let session: Arc<str> = uuid.to_string().into();
+        let owner = uuid.as_u128() as u64;
+        let seq = store.sequence();
+        let mut builder = Engine::from_store(store)?.mailbox(64);
+        let initial_meta = FrameMeta {
+            sequence: seq,
+            revision: 0,
+            view_revision: 0,
+            pending_revision: 0,
+            event_cursor: 0,
+            generation: generation(builder.view()),
+        };
+        let initial_frame = build_frame(
+            initial_meta,
+            builder.view(),
+            Directives {
+                session: &session,
+                pending: &Pending::default(),
+            },
+            &session,
+            None,
+        )?;
+        let is_host = matches!(delivery, Delivery::Host { .. });
+        if let Delivery::Host {
+            generation,
+            reserve,
+            reply_slots,
+            private_slots,
+        } = delivery
+        {
+            builder = builder
+                .external(
+                    owner,
+                    generation,
+                    NonZeroUsize::new(RECEIPT_CAPACITY).unwrap(),
+                )
+                .reserve_host(reserve)
+                .reserve_followups(reply_slots, private_slots);
+        }
+        let (tx, views) = watch::channel(Some(initial_frame));
+        let facts = EventLog::new(NonZeroUsize::new(EVENT_CAPACITY).unwrap());
+        let output = Output {
+            views: tx,
+            facts: facts.clone(),
+        };
+        let key = session.clone();
+        let mut revision = 0u64;
+        let engine = builder
+            .observe(move |frame| {
+                let batch = frame.batch;
+                for fact in &batch.step.facts {
+                    let value =
+                        serde_json::to_value(fact).map_err(|_| ActorError::ExecutorStopped)?;
+                    let kind = value
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("fact")
+                        .to_owned();
+                    output.publish_event(kind, value.to_string());
+                }
+                for effect in &batch.step.effects {
+                    match effect {
+                        Effect::Run { id, work } if is_host => {
+                            if let Some(task) = frame.outstanding.tasks.get(id) {
+                                output.publish_work(work, Some(UiTaskRef::new(&key, *task)))?;
+                            }
+                        }
+                        Effect::Notify { work } => {
+                            output.publish_work(work, None)?;
+                        }
+                        Effect::Cancel { id } if is_host => {
+                            output.publish_event(
+                                "work.cancel_task".into(),
+                                serde_json::json!({"session_id":&*key,"task_id":id}).to_string(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if batch.changed || frame.pending_changed {
+                    revision = revision.checked_add(1).ok_or(ActorError::ExecutorStopped)?;
+                    let meta = FrameMeta {
+                        sequence: batch.step.seq,
+                        revision,
+                        view_revision: batch.revision,
+                        pending_revision: frame.outstanding.revision,
+                        event_cursor: output.facts.cursor(),
+                        generation: generation(&batch.view),
+                    };
+                    let published = build_frame(
+                        meta,
+                        &batch.view,
+                        Directives {
+                            session: &key,
+                            pending: frame.outstanding,
+                        },
+                        &key,
+                        output.views.borrow().as_deref(),
+                    )
+                    .map_err(|_| ActorError::ExecutorStopped)?;
+                    output.views.send_replace(Some(published));
+                }
+                Ok(())
+            })
+            .start(driver)?;
+        Ok(Self {
+            engine: Arc::new(engine),
+            session,
+            owner,
+            views,
+            facts,
+            acknowledged: watch::channel(()).0,
+            republish: None,
+            close: Arc::default(),
+        })
+    }
+
     /// Start a session backed by `Engine` whose host work is privately owned and
     /// redacted by `observer`. `Engine` never retains work in its external `Pending`
     /// book, and `facts()`/`snapshot()` only ever receive observer-redacted payloads.
@@ -564,7 +704,7 @@ where
         self.views
             .borrow()
             .as_ref()
-            .map(|frame| frame.full.clone())
+            .map(|frame| frame.full_envelope())
             .ok_or(UiFfiError::Closed)
     }
     pub(super) fn current_view(&self) -> Result<S::View, UiFfiError> {
@@ -582,7 +722,7 @@ where
         Box::pin(stream::unfold(rx, |mut rx| async move {
             rx.changed().await.ok()?;
             let value = rx.borrow_and_update().clone()?;
-            Some((Ok(value.full.clone()), rx))
+            Some((Ok(value.full_envelope()), rx))
         }))
     }
     pub(super) fn row_updates(&self) -> BoxStream<'static, Result<UiRowFrame, UiFfiError>> {
@@ -632,7 +772,11 @@ where
         let result = self
             .engine
             .request(cmd, move |decision, accepted| {
-                let mut snapshot = rx.borrow().as_ref().ok_or(UiFfiError::Closed)?.full.clone();
+                let mut snapshot = rx
+                    .borrow()
+                    .as_ref()
+                    .ok_or(UiFfiError::Closed)?
+                    .full_envelope();
                 let mut disposition = None;
                 if let Some(result) = decision {
                     if host.is_none() && result.admission != Admission::Applied {

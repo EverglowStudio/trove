@@ -25,6 +25,127 @@ use futures::StreamExt;
 use rust_runtime::BoxStream;
 use std::sync::{Arc, Mutex};
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct AllocStats {
+        pub alloc_bytes: usize,
+        pub dealloc_bytes: usize,
+        pub alloc_count: usize,
+        pub peak_live_bytes: usize,
+    }
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+        static DEALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+        static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+        static LIVE_BYTES: Cell<isize> = const { Cell::new(0) };
+        static PEAK_LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct CountingAllocator;
+
+    #[inline]
+    fn record_alloc(size: usize) {
+        let _ = ACTIVE.try_with(|active| {
+            if !active.get() {
+                return;
+            }
+            ALLOC_BYTES.with(|b| b.set(b.get().saturating_add(size)));
+            ALLOC_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+            LIVE_BYTES.with(|live| {
+                let next = live.get().saturating_add(size as isize);
+                live.set(next);
+                if next > 0 {
+                    PEAK_LIVE_BYTES.with(|peak| {
+                        let next_u = next as usize;
+                        if next_u > peak.get() {
+                            peak.set(next_u);
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    #[inline]
+    fn record_dealloc(size: usize) {
+        let _ = ACTIVE.try_with(|active| {
+            if !active.get() {
+                return;
+            }
+            DEALLOC_BYTES.with(|b| b.set(b.get().saturating_add(size)));
+            LIVE_BYTES.with(|live| live.set(live.get().saturating_sub(size as isize)));
+        });
+    }
+
+    // SAFETY: Delegates all allocations directly to `std::alloc::System` and updates
+    // thread-local integer counters only when explicitly enabled on the measurement thread.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                record_alloc(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            record_dealloc(layout.size());
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                record_alloc(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let next = unsafe { System.realloc(ptr, layout, new_size) };
+            if !next.is_null() {
+                record_dealloc(layout.size());
+                record_alloc(new_size);
+            }
+            next
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL_ALLOC: CountingAllocator = CountingAllocator;
+
+    pub(crate) fn measure_alloc<R>(f: impl FnOnce() -> R) -> (R, AllocStats) {
+        ALLOC_BYTES.with(|b| b.set(0));
+        DEALLOC_BYTES.with(|b| b.set(0));
+        ALLOC_COUNT.with(|c| c.set(0));
+        LIVE_BYTES.with(|l| l.set(0));
+        PEAK_LIVE_BYTES.with(|p| p.set(0));
+        ACTIVE.with(|a| a.set(true));
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                ACTIVE.with(|a| a.set(false));
+            }
+        }
+        let _guard = Guard;
+        let result = f();
+        ACTIVE.with(|a| a.set(false));
+        let stats = AllocStats {
+            alloc_bytes: ALLOC_BYTES.with(Cell::get),
+            dealloc_bytes: DEALLOC_BYTES.with(Cell::get),
+            alloc_count: ALLOC_COUNT.with(Cell::get),
+            peak_live_bytes: PEAK_LIVE_BYTES.with(Cell::get),
+        };
+        (result, stats)
+    }
+}
+
 uniffi::setup_scaffolding!();
 
 #[derive(uniffi::Object)]

@@ -3271,11 +3271,13 @@ impl TroveUiApp {
 
         let initial = ActivitySession::new(bound_node_id.clone(), self.library.workspace_id())
             .with_management_control(effective_control);
-        let session = UiSession::start_from_store(
+        let session = UiSession::start_typed_from_store(
             Store::new(initial),
             |_: &ActivitySnapshot| 0,
-            serialize_activity_snapshot,
-            rows::Layout::Activity,
+            |meta, view, directives, session_id, old| {
+                let items = directives.items();
+                rows::Frame::from_typed_activity(meta, view.clone(), &items, session_id, old)
+            },
             Delivery::Host {
                 generation: activity_host_generation,
                 reserve: ActivitySession::host_slots,
@@ -4464,10 +4466,13 @@ impl TroveUiApp {
         let drv_session_id = session_id.clone();
         let drv_view_id = initial_view_id.clone();
 
-        let session = Arc::new(UiSession::start(
-            initial,
+        let session = Arc::new(UiSession::start_typed_from_store(
+            Store::new(initial),
             |v: &ViewSnapshot| v.generation,
-            rows::Layout::View,
+            |meta, view, _directives, session_id, old| {
+                rows::Frame::from_typed_view(meta, view.clone(), session_id, old)
+            },
+            Delivery::Internal,
             move |_id, work, _cancel| {
                 let lib = driver_lib.clone();
                 let spec_slot = drv_spec.clone();

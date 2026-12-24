@@ -147,8 +147,8 @@ fn each_column_identity_component_and_generation_fences_patches() {
         let reset = next.read(SESSION, Some(1));
         assert_eq!(reset.base, None, "{path}");
         assert!(!Arc::ptr_eq(
-            &original.indices[1].indexed,
-            &next.indices[1].indexed
+            &original.raw.as_ref().unwrap().indices[1].indexed,
+            &next.raw.as_ref().unwrap().indices[1].indexed
         ));
         assert_eq!(merge(&mut Value::Null, reset), after);
     }
@@ -161,10 +161,10 @@ fn each_column_identity_component_and_generation_fences_patches() {
         )
         .unwrap();
         assert_eq!(reset.read(SESSION, Some(1)).base, None);
-        if generation != original.full.generation {
+        if generation != original.meta.generation {
             assert!(!Arc::ptr_eq(
-                &original.indices[0].indexed,
-                &reset.indices[0].indexed
+                &original.raw.as_ref().unwrap().indices[0].indexed,
+                &reset.raw.as_ref().unwrap().indices[0].indexed
             ));
         }
     }
@@ -451,10 +451,13 @@ fn borrowed_element_ranges_preserve_brackets_escapes_and_opaque_values() {
     let patch = current.read(SESSION, Some(1));
     assert_eq!(patch.base, Some(1));
     assert!(Arc::ptr_eq(
-        &prior.indices[0].indexed,
-        &current.indices[0].indexed
+        &prior.raw.as_ref().unwrap().indices[0].indexed,
+        &current.raw.as_ref().unwrap().indices[0].indexed
     ));
-    assert_ne!(prior.indices[0].spans[2], current.indices[0].spans[2]);
+    assert_ne!(
+        prior.raw.as_ref().unwrap().indices[0].spans[2],
+        current.raw.as_ref().unwrap().indices[0].spans[2]
+    );
     assert_eq!(patch.lists[0].runs.len(), 3);
     assert_eq!(patch.lists[0].runs[0].start, Some(0));
     assert_eq!(patch.lists[0].runs[1].start, None);
@@ -492,8 +495,8 @@ fn matching_contents_do_not_hide_a_replaced_identity_or_a_duplicate_in_the_suffi
     )
     .unwrap();
     assert!(!Arc::ptr_eq(
-        &initial.indices[0].indexed,
-        &next.indices[0].indexed
+        &initial.raw.as_ref().unwrap().indices[0].indexed,
+        &next.raw.as_ref().unwrap().indices[0].indexed
     ));
     let patch = next.read(SESSION, Some(1));
     assert_eq!(patch.lists[0].runs[1].start, Some(1));
@@ -539,4 +542,317 @@ fn job_identity_retains_field_boundaries_and_decodes_json_escapes() {
     assert_ne!(raw, duplicate.json);
     duplicate.json = raw;
     assert!(Frame::new(duplicate, Layout::Activity, SESSION, Some(&next)).is_err());
+}
+
+fn sample_view_row(id: usize, title: &str) -> ViewRow {
+    ViewRow {
+        row_id: format!("item-{id}"),
+        item_id: Some(format!("it-{id}")),
+        work_id: Some(format!("wk-{id}")),
+        binding: None,
+        group_path: vec!["2026".into(), "12".into()],
+        sort_keys: Vec::new(),
+        title: title.to_owned(),
+        subtitle: Some(format!("subtitle-{id}")),
+        fields: Vec::new(),
+        badges: Vec::new(),
+        media_ref: None,
+        available_actions: Vec::new(),
+        highlighted_member_ids: Vec::new(),
+        current_rating100: Some(80),
+        work_version: None,
+    }
+}
+
+fn sample_view_snapshot(
+    root_rows: Vec<ViewRow>,
+    col_rows: Vec<Vec<ViewRow>>,
+    generation: u64,
+) -> ViewSnapshot {
+    use trove_core::library::{
+        ItemSpaceKey,
+        views::{DirectoryKey, ViewLayout, ViewSourceKind},
+    };
+    use trove_ui::{
+        ColumnNavigatorSnapshot, ListColumnPreferences, SearchUiState, ViewCapabilities, ViewPhase,
+    };
+
+    let columns = col_rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, rows)| {
+            let mut nav = trove_ui::ColumnNavigator::new(
+                format!("col-{idx}"),
+                vec!["root".into(), idx.to_string()],
+                Some(DirectoryKey {
+                    library: ItemSpaceKey {
+                        app_id: "trove".into(),
+                        workspace_id: "ws-1".into(),
+                    },
+                    view: "recent_imports".into(),
+                    node: format!("dir-{idx}"),
+                    groups: Vec::new(),
+                }),
+            );
+            let mut col = nav.columns.pop().unwrap();
+            col.column_index = idx;
+            col.generation = generation;
+            col.rows = rows;
+            col.resident_page_count = 1;
+            col
+        })
+        .collect();
+    let total_rows = root_rows.len() as u64;
+    ViewSnapshot {
+        session_id: "vs-1".into(),
+        view_id: "recent_imports".into(),
+        title: "Recent".into(),
+        source_kind: ViewSourceKind::Works,
+        generation,
+        revision: 1,
+        read_version: None,
+        definition_version: None,
+        phase: ViewPhase::Ready,
+        capabilities: ViewCapabilities::for_source(ViewSourceKind::Works, false),
+        read_only_ceiling: false,
+        layout: ViewLayout::Column,
+        path: vec!["root".into()],
+        active_sort_field: None,
+        active_sort_direction: None,
+        sections: Vec::new(),
+        rows: root_rows,
+        selection: Some("item-0".into()),
+        anchor: None,
+        has_previous: false,
+        has_next: false,
+        resident_page_count: 1,
+        total_rows,
+        pending_actions: Vec::new(),
+        refresh_notice: None,
+        search: SearchUiState::default(),
+        column_navigator: Some(ColumnNavigatorSnapshot {
+            breadcrumb_collapsed_ancestors: Vec::new(),
+            visible_column_indices: vec![0, 1],
+            columns,
+            inspector_file: None,
+        }),
+        list_columns: ListColumnPreferences::default().layout_for_width(900.0),
+        resolved_media: None,
+        media_error: None,
+        last_refresh_error: None,
+        batch_context: None,
+        random_order_rules: Vec::new(),
+    }
+}
+
+fn sample_job_row(id: usize, name: &str) -> JobRowState {
+    use trove_ui::{
+        JobProgressView, ObservationLifecycleStatus, ObservationWatermark, ObservedJobState,
+        TotalKind, WaitingReason,
+    };
+    JobRowState {
+        run_command_id: format!("run-{id}"),
+        namespace: "ingest".into(),
+        workspace_id: "ws-1".into(),
+        node_id: "node-1".into(),
+        name: name.to_owned(),
+        provider_id: "example".into(),
+        origin: Some("manual".into()),
+        durable_revision: Some(id as u64),
+        progress: JobProgressView {
+            watermark: ObservationWatermark::default(),
+            observation_status: ObservationLifecycleStatus::Live,
+            state: ObservedJobState::Running,
+            phase: "fetch".into(),
+            completed: id as u64,
+            total: Some(100),
+            total_kind: TotalKind::Exact,
+            exact_percent: Some(50.0),
+            display_percent: Some(50),
+            bytes_retried: 0,
+            rate_per_sec: None,
+            eta_seconds: None,
+            eta_basis: "items".into(),
+            waiting_reason: WaitingReason::None,
+            observation_stale: false,
+            targets_known: 1,
+            targets_done: 0,
+            targets_final: false,
+            last_sample_at_ms: 1_000,
+            stage_meters: Vec::new(),
+        },
+        expanded: false,
+        targets: Default::default(),
+        next_target_cursor: None,
+        has_more_targets: false,
+        supports_pause: true,
+        supports_resume: false,
+        supports_cancel: true,
+        supports_retry: false,
+        server_can_pause: Some(true),
+        server_can_resume: Some(false),
+        error_id: None,
+    }
+}
+
+#[test]
+fn typed_view_wire_matches_view_snapshot_serde_and_never_materializes_full_on_patch() {
+    let snap0 = sample_view_snapshot(
+        vec![sample_view_row(0, "a"), sample_view_row(1, "b")],
+        vec![
+            vec![sample_view_row(10, "c0"), sample_view_row(11, "c1")],
+            vec![],
+        ],
+        7,
+    );
+    let expected0: Value = serde_json::to_value(&snap0).unwrap();
+
+    let meta0 = FrameMeta {
+        sequence: 1,
+        revision: 1,
+        view_revision: 1,
+        pending_revision: 0,
+        event_cursor: 0,
+        generation: 7,
+    };
+    let frame0 = Frame::from_typed_view(meta0, snap0.clone(), SESSION, None).unwrap();
+    assert!(!frame0.is_full_json_materialized());
+    let first = frame0.read(SESSION, None);
+    assert_eq!(first.base, None);
+    assert!(first.lists.is_empty());
+    let actual0: Value = serde_json::from_str(&first.snapshot.json).unwrap();
+    assert_eq!(
+        actual0, expected0,
+        "typed ViewSnapshotWire must match serde verbatim"
+    );
+
+    // Edit 1 row in column 0 without touching root rows or key ordering.
+    let mut snap1 = snap0.clone();
+    snap1.column_navigator.as_mut().unwrap().columns[0].rows[0].title = "updated-c0".into();
+    let expected1: Value = serde_json::to_value(&snap1).unwrap();
+    let meta1 = FrameMeta {
+        sequence: 2,
+        revision: 2,
+        view_revision: 2,
+        pending_revision: 0,
+        event_cursor: 0,
+        generation: 7,
+    };
+    let frame1 = Frame::from_typed_view(meta1, snap1.clone(), SESSION, Some(&frame0)).unwrap();
+    assert!(
+        !frame1.is_full_json_materialized(),
+        "R1 typed patch frame must NEVER eagerly serialize full JSON"
+    );
+    // Shares R1 KeyIndex across both root and column 0 because key ordering is unchanged!
+    if let (Some(TypedData::View { lists: l0, .. }), Some(TypedData::View { lists: l1, .. })) = (
+        frame0.typed.as_ref().map(|t| &t.data),
+        frame1.typed.as_ref().map(|t| &t.data),
+    ) {
+        assert!(l0[0].shares_index(&l1[0]));
+        assert!(l0[1].shares_index(&l1[1]));
+    } else {
+        panic!("expected typed view frames");
+    }
+
+    let patch1 = frame1.read(SESSION, Some(1));
+    assert_eq!(patch1.base, Some(1));
+    assert!(
+        !frame1.is_full_json_materialized(),
+        "reading a contiguous patch must NOT materialize full JSON"
+    );
+    let mut display = expected0.clone();
+    let merged1 = merge(&mut display, patch1);
+    assert_eq!(merged1, expected1);
+
+    // Edit-then-reverse verifies the current_rows invariant (updated-c0 is copied, not stale c0!).
+    let mut snap2 = snap1.clone();
+    snap2.rows.reverse();
+    snap2.column_navigator.as_mut().unwrap().columns[0]
+        .rows
+        .reverse();
+    let expected2: Value = serde_json::to_value(&snap2).unwrap();
+    let meta2 = FrameMeta {
+        sequence: 3,
+        revision: 3,
+        view_revision: 3,
+        pending_revision: 0,
+        event_cursor: 0,
+        generation: 7,
+    };
+    let frame2 = Frame::from_typed_view(meta2, snap2, SESSION, Some(&frame1)).unwrap();
+    let patch2 = frame2.read(SESSION, Some(2));
+    assert_eq!(patch2.base, Some(2));
+    // Pure reverse emits zero Insert JSON runs!
+    for batch in &patch2.lists {
+        for run in &batch.runs {
+            assert!(run.json.is_none(), "pure reverse must only emit Copy runs");
+        }
+    }
+    let merged2 = merge(&mut expected1.clone(), patch2);
+    assert_eq!(merged2, expected2);
+
+    // Slow reader with stale cursor gets full reset automatically.
+    let reset = frame2.read(SESSION, Some(0));
+    assert_eq!(reset.base, None);
+    assert!(reset.lists.is_empty());
+    assert_eq!(merge(&mut Value::Null, reset), expected2);
+
+    // Duplicate row_id is rejected on initial and on patch.
+    let mut dup = snap0.clone();
+    dup.rows.push(sample_view_row(0, "duplicate"));
+    assert!(Frame::from_typed_view(meta0, dup.clone(), SESSION, None).is_err());
+    assert!(Frame::from_typed_view(meta1, dup, SESSION, Some(&frame0)).is_err());
+}
+
+#[test]
+fn typed_activity_and_management_frames_preserve_exact_wire_format_and_reject_duplicates() {
+    let act0 = ActivitySnapshot {
+        node_id: "node-1".into(),
+        workspace_id: "ws-1".into(),
+        can_control_jobs: true,
+        jobs: vec![sample_job_row(0, "first"), sample_job_row(1, "second")],
+        next_cursor: None,
+        has_more: false,
+        status_filter: None,
+        provider_filter: None,
+        origin_filter: None,
+        badge: JobsBadge::default(),
+        active_observation_counts: Default::default(),
+        focused_run_command_id: None,
+        view_this_batch: None,
+        loading: false,
+        last_error: None,
+        closed: false,
+    };
+    let meta0 = FrameMeta {
+        sequence: 1,
+        revision: 1,
+        view_revision: 1,
+        pending_revision: 0,
+        event_cursor: 0,
+        generation: 0,
+    };
+    let f0 = Frame::from_typed_activity(meta0, act0.clone(), &[], SESSION, None).unwrap();
+    let first = f0.read(SESSION, None);
+    let mut display: Value = serde_json::from_str(&first.snapshot.json).unwrap();
+    assert_eq!(display["jobs"].as_array().unwrap().len(), 2);
+
+    let mut act1 = act0.clone();
+    act1.jobs[1].name = "second-updated".into();
+    let meta1 = FrameMeta {
+        revision: 2,
+        ..meta0
+    };
+    let f1 = Frame::from_typed_activity(meta1, act1.clone(), &[], SESSION, Some(&f0)).unwrap();
+    assert!(!f1.is_full_json_materialized());
+    let patch = f1.read(SESSION, Some(1));
+    assert_eq!(patch.base, Some(1));
+    let merged = merge(&mut display, patch);
+    assert_eq!(merged["jobs"][1]["name"], "second-updated");
+    assert_eq!(merged["jobs"][0]["name"], "first");
+
+    // Duplicate job key rejected.
+    let mut dup = act1.clone();
+    dup.jobs.push(sample_job_row(0, "dup"));
+    assert!(Frame::from_typed_activity(meta1, dup, &[], SESSION, Some(&f0)).is_err());
 }

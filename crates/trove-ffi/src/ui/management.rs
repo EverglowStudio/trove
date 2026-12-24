@@ -3,13 +3,13 @@
 
 use super::{
     UiCloseReport, UiFactEvent, UiFfiError, UiRowFrame, UiSnapshotEnvelope,
-    rows::{self, Frame, Layout},
+    rows::{self, Frame, FrameMeta},
 };
 use crate::library::{LibraryError, TroveLibrary};
 use futures::{StreamExt, stream};
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken, TaskHandle};
 use rust_state::{EventLog, Published};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -401,16 +401,6 @@ impl ManagementBackend for LivePairingManagementBackend {
 
 const MANAGEMENT_FACT_CAPACITY: usize = 256;
 
-#[derive(Clone, Debug, Serialize)]
-struct ManagementSnapshot {
-    node_id: String,
-    workspace_id: String,
-    subscriptions: SubscriptionOpsSnapshot,
-    routes: RouteOpsSnapshot,
-    activity: ActivitySnapshot,
-    closed: bool,
-}
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(
     tag = "domain",
@@ -443,7 +433,7 @@ struct PublishState {
     last_routes: RouteOpsSnapshot,
     last_activity: ActivitySnapshot,
     published_rev: u64,
-    latest_envelope: UiSnapshotEnvelope,
+    event_cursor: u64,
     closed: bool,
 }
 
@@ -454,27 +444,8 @@ impl PublishState {
         subs: Published<SubscriptionOpsSnapshot>,
         routes: Published<RouteOpsSnapshot>,
         activity: Published<ActivitySnapshot>,
-    ) -> Result<Self, UiFfiError> {
-        let closed = subs.view.closed && routes.view.closed && activity.view.closed;
-        let initial_snap = ManagementSnapshot {
-            node_id: node_id.clone(),
-            workspace_id: workspace_id.clone(),
-            subscriptions: subs.view.clone(),
-            routes: routes.view.clone(),
-            activity: activity.view.clone(),
-            closed,
-        };
-        let initial_envelope = UiSnapshotEnvelope {
-            decision_json: None,
-            sequence: 0,
-            view_revision: 0,
-            pending_revision: 0,
-            event_cursor: 0,
-            revision: 0,
-            generation: 0,
-            json: serde_json::to_string(&initial_snap).map_err(UiFfiError::serialization)?,
-        };
-        Ok(Self {
+    ) -> Self {
+        Self {
             node_id,
             workspace_id,
             subs_rev: subs.revision,
@@ -484,24 +455,49 @@ impl PublishState {
             last_routes: routes.view,
             last_activity: activity.view,
             published_rev: 0,
-            latest_envelope: initial_envelope,
+            event_cursor: 0,
             closed: false,
-        })
+        }
     }
 
-    fn apply_domain(
-        &mut self,
-        update: DomainUpdate,
-    ) -> Result<Option<(UiSnapshotEnvelope, &'static str)>, UiFfiError> {
+    fn build_typed_frame(
+        &self,
+        session: &str,
+        old: Option<&Frame>,
+    ) -> Result<Arc<Frame>, UiFfiError> {
+        let meta = FrameMeta {
+            sequence: self.published_rev,
+            revision: self.published_rev,
+            view_revision: self.published_rev,
+            pending_revision: 0,
+            event_cursor: self.event_cursor,
+            generation: 0,
+        };
+        let combined_closed =
+            self.last_subs.closed && self.last_routes.closed && self.last_activity.closed;
+        Frame::from_typed_management(
+            meta,
+            self.node_id.clone(),
+            self.workspace_id.clone(),
+            self.last_subs.clone(),
+            self.last_routes.clone(),
+            self.last_activity.clone(),
+            combined_closed,
+            session,
+            old,
+        )
+    }
+
+    fn apply_domain(&mut self, update: DomainUpdate) -> Option<(u64, &'static str)> {
         if self.closed {
-            return Ok(None);
+            return None;
         }
         let fact = match update {
             DomainUpdate::Subscriptions(published) => {
                 if published.revision < self.subs_rev
                     || (published.revision == self.subs_rev && published.view == self.last_subs)
                 {
-                    return Ok(None);
+                    return None;
                 }
                 if !published.view.node_id.trim().is_empty() {
                     self.node_id = published.view.node_id.clone();
@@ -514,7 +510,7 @@ impl PublishState {
                 if published.revision < self.routes_rev
                     || (published.revision == self.routes_rev && published.view == self.last_routes)
                 {
-                    return Ok(None);
+                    return None;
                 }
                 if !published.view.node_id.trim().is_empty() {
                     self.node_id = published.view.node_id.clone();
@@ -528,7 +524,7 @@ impl PublishState {
                     || (published.revision == self.activity_rev
                         && published.view == self.last_activity)
                 {
-                    return Ok(None);
+                    return None;
                 }
                 if !published.view.node_id.trim().is_empty() {
                     self.node_id = published.view.node_id.clone();
@@ -538,8 +534,8 @@ impl PublishState {
                 "activity_updated"
             }
         };
-        let envelope = self.build_and_advance()?;
-        Ok(Some((envelope, fact)))
+        self.published_rev = self.published_rev.saturating_add(1);
+        Some((self.published_rev, fact))
     }
 
     fn apply_combined(
@@ -547,7 +543,7 @@ impl PublishState {
         subs: Published<SubscriptionOpsSnapshot>,
         routes: Published<RouteOpsSnapshot>,
         activity: Published<ActivitySnapshot>,
-    ) -> Result<(UiSnapshotEnvelope, bool), UiFfiError> {
+    ) -> Result<bool, UiFfiError> {
         if self.closed {
             return Err(UiFfiError::Closed);
         }
@@ -582,36 +578,10 @@ impl PublishState {
             self.last_activity = activity.view;
             changed = true;
         }
-        if !changed {
-            return Ok((self.latest_envelope.clone(), false));
+        if changed {
+            self.published_rev = self.published_rev.saturating_add(1);
         }
-        let envelope = self.build_and_advance()?;
-        Ok((envelope, true))
-    }
-
-    fn build_and_advance(&mut self) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let combined = ManagementSnapshot {
-            node_id: self.node_id.clone(),
-            workspace_id: self.workspace_id.clone(),
-            subscriptions: self.last_subs.clone(),
-            routes: self.last_routes.clone(),
-            activity: self.last_activity.clone(),
-            closed: self.last_subs.closed && self.last_routes.closed && self.last_activity.closed,
-        };
-        let json = serde_json::to_string(&combined).map_err(UiFfiError::serialization)?;
-        self.published_rev = self.published_rev.saturating_add(1);
-        let envelope = UiSnapshotEnvelope {
-            decision_json: None,
-            sequence: self.published_rev,
-            view_revision: self.published_rev,
-            pending_revision: 0,
-            event_cursor: self.latest_envelope.event_cursor,
-            revision: self.published_rev,
-            generation: 0,
-            json,
-        };
-        self.latest_envelope = envelope.clone();
-        Ok(envelope)
+        Ok(changed)
     }
 }
 
@@ -676,11 +646,10 @@ impl ManagementInner {
             initial_sub,
             initial_route,
             initial_act,
-        )?;
-        let initial_envelope = publish_state.latest_envelope.clone();
+        );
 
         let session: Arc<str> = uuid::Uuid::now_v7().to_string().into();
-        let initial = Frame::new(initial_envelope, Layout::Management, &session, None)?;
+        let initial = publish_state.build_typed_frame(&session, None)?;
         let (views_tx, views_rx) = watch::channel(Some(initial));
         let pump_session = session.clone();
         let facts_tx =
@@ -731,29 +700,18 @@ impl ManagementInner {
 
                 if let Some(update) = update {
                     let mut guard = pump_publish.lock().unwrap_or_else(|err| err.into_inner());
-                    let (mut envelope, fact) = match guard.apply_domain(update) {
-                        Ok(Some(frame)) => frame,
-                        Ok(None) => continue,
-                        Err(_) => {
-                            pump_views.send_replace(None);
-                            break;
-                        }
+                    let Some((revision, fact)) = guard.apply_domain(update) else {
+                        continue;
                     };
-                    envelope.event_cursor = pump_facts
+                    guard.event_cursor = pump_facts
                         .push(UiFactEvent {
                             cursor: 0,
                             kind: fact.into(),
-                            json: serde_json::json!({"kind":fact,"revision":envelope.revision})
-                                .to_string(),
+                            json: serde_json::json!({"kind":fact,"revision":revision}).to_string(),
                         })
                         .unwrap_or_else(|| pump_facts.cursor());
-                    guard.latest_envelope.event_cursor = envelope.event_cursor;
-                    let frame = Frame::new(
-                        envelope,
-                        Layout::Management,
-                        &pump_session,
-                        pump_views.borrow().as_deref(),
-                    );
+                    let frame =
+                        guard.build_typed_frame(&pump_session, pump_views.borrow().as_deref());
                     match frame {
                         Ok(frame) => {
                             pump_views.send_replace(Some(frame));
@@ -811,7 +769,7 @@ impl ManagementInner {
         self.views_rx
             .borrow()
             .as_ref()
-            .map(|frame| frame.full.clone())
+            .map(|frame| frame.full_envelope())
             .ok_or(UiFfiError::Closed)
     }
 
@@ -823,7 +781,7 @@ impl ManagementInner {
             if rx.changed().await.is_ok() {
                 let next = rx.borrow_and_update().clone();
                 if let Some(value) = next {
-                    return Some((Ok(value.full.clone()), Some(rx)));
+                    return Some((Ok(value.full_envelope()), Some(rx)));
                 }
             }
             None
@@ -1108,17 +1066,19 @@ impl ManagementInner {
         let routes = driver.route_snapshot().ok_or(UiFfiError::Closed)?;
         let activity = driver.activity_snapshot().ok_or(UiFfiError::Closed)?;
         let mut guard = self.publish.lock().unwrap_or_else(|err| err.into_inner());
-        let (envelope, changed) = guard.apply_combined(subs, routes, activity)?;
+        let changed = guard.apply_combined(subs, routes, activity)?;
         if changed {
-            let frame = Frame::new(
-                envelope.clone(),
-                Layout::Management,
-                &self.session,
-                self.views_tx.borrow().as_deref(),
-            )?;
+            let frame =
+                guard.build_typed_frame(&self.session, self.views_tx.borrow().as_deref())?;
+            let envelope = frame.full_envelope();
             self.views_tx.send_replace(Some(frame));
+            return Ok(envelope);
         }
-        Ok(envelope)
+        self.views_rx
+            .borrow()
+            .as_ref()
+            .map(|frame| frame.full_envelope())
+            .ok_or(UiFfiError::Closed)
     }
 
     pub(super) fn cancel(&self) {
@@ -1237,30 +1197,26 @@ mod tests {
                 revision: 1,
                 view: act0.clone(),
             },
-        )
-        .expect("init publish state");
+        );
 
         let mut sub_v3 = sub0.clone();
         sub_v3.closed = true;
-        let (env1, fact1) = state
+        let (rev1, fact1) = state
             .apply_domain(DomainUpdate::Subscriptions(Published {
                 revision: 3,
                 view: sub_v3.clone(),
             }))
-            .expect("apply sub v3")
             .expect("should publish v3");
-        assert_eq!(env1.revision, 1);
+        assert_eq!(rev1, 1);
         assert_eq!(fact1, "subscriptions_updated");
 
         // Stale pump delivery (revision 2 < 3) MUST be ignored and MUST NOT regress `subscriptions.closed`!
         let mut sub_v2 = sub0.clone();
         sub_v2.closed = false;
-        let stale = state
-            .apply_domain(DomainUpdate::Subscriptions(Published {
-                revision: 2,
-                view: sub_v2.clone(),
-            }))
-            .expect("apply stale sub v2");
+        let stale = state.apply_domain(DomainUpdate::Subscriptions(Published {
+            revision: 2,
+            view: sub_v2.clone(),
+        }));
         assert!(stale.is_none(), "stale revision 2 must be rejected");
         assert!(state.last_subs.closed, "subscriptions must not regress");
         assert_eq!(state.published_rev, 1);
@@ -1269,7 +1225,7 @@ mod tests {
         // MUST keep subscriptions rev 3 AND advance activity to rev 4!
         let mut act_v4 = act0;
         act_v4.closed = true;
-        let (env2, changed) = state
+        let changed = state
             .apply_combined(
                 Published {
                     revision: 2,
@@ -1286,6 +1242,11 @@ mod tests {
             )
             .expect("apply combined");
         assert!(changed);
+        assert_eq!(state.published_rev, 2);
+        let frame2 = state
+            .build_typed_frame("sess-1", None)
+            .expect("build frame");
+        let env2 = frame2.full_envelope();
         assert_eq!(env2.revision, 2);
         let parsed: serde_json::Value = serde_json::from_str(&env2.json).unwrap();
         assert_eq!(
