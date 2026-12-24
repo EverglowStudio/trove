@@ -112,7 +112,7 @@ async fn reap_retains_media_cleanup_once_in_the_window_and_parent() {
             assert!(
                 state
                     .thumbnails
-                    .prepared(task, Ok(Arc::new(TroveLibraryThumbnail { inner: output })))
+                    .adopt(task, Arc::new(TroveLibraryThumbnail { inner: output }))
             );
             state.thumbnails.withdraw();
         }
@@ -136,4 +136,118 @@ async fn reap_retains_media_cleanup_once_in_the_window_and_parent() {
             Some(closed)
         );
     }
+}
+
+#[test]
+fn preemption_waits_for_cleanup_and_retry_never_reserves_the_same_row_twice() {
+    let mut window = Thumbnails::new(Default::default());
+    let low = row("prefetch", None);
+    let first = row("visible", None);
+    window.install(vec![low.clone()]).unwrap();
+    let (old, old_work) = window.prepare().unwrap();
+    window.install(vec![first.clone(), low.clone()]).unwrap();
+    assert_eq!(window.state().rows[1].phase, LibraryThumbnailPhase::Yielded);
+    assert!(window.prepare().is_none());
+    window.failed(old, old_work.row, old_work.source, LibraryError::Storage);
+    assert!(window.prepare().is_none());
+    window.settled(old);
+    let (task, work) = window.prepare().unwrap();
+    assert_eq!(work.source, first);
+    assert!(window.prepare().is_none());
+    window.failed(task, work.row, work.source, LibraryError::Storage);
+    window.settled(task);
+    assert_eq!(window.state().rows[0].phase, LibraryThumbnailPhase::Failed);
+    window.install(vec![first, low]).unwrap();
+    let (retry, work) = window.prepare().unwrap();
+    assert_ne!(retry, task);
+    assert_eq!(work.row, 2);
+    assert!(window.prepare().is_none());
+    window.withdraw();
+    window.settled(retry);
+    window.finish_close();
+    assert!(window.done.completed().unwrap().media_drained);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn withdrawal_after_open_drains_the_actual_candidate_before_same_key_reopens() {
+    use crate::library::runtime::close_tests::Fixture;
+    use std::sync::{Arc, Mutex};
+    let fixture = Fixture::open(None).await;
+    let source = row("close-item", None);
+    let mut window = Thumbnails::new(Default::default());
+    window.install(vec![source.clone()]).unwrap();
+    let (task, work) = window.prepare().unwrap();
+    let session = &fixture.media.session;
+    let buffer = session
+        .read_at(
+            session.snapshot().generation,
+            0,
+            5,
+            crate::WorkPriority::Visible,
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let output = Arc::new(output::Output {
+        media: fixture.media.clone(),
+        parent: Arc::downgrade(&fixture.shared),
+        row: work.row,
+        navigation: 0,
+        source: source.clone(),
+        published_item: "candidate".into(),
+        published_file: weft_core::items::ItemFile {
+            hash: "b".repeat(64),
+            size: 19,
+            media_type: "image/png".into(),
+        },
+        sealed: Mutex::new(None),
+    });
+    window.withdraw();
+    assert!(!window.adopt(
+        task,
+        Arc::new(TroveLibraryThumbnail {
+            inner: output.clone()
+        })
+    ));
+    assert!(window.outputs.is_empty());
+    let drain = control::drain_candidate(&fixture.shared, &output, LibraryError::Cancelled);
+    futures::pin_mut!(drain);
+    assert!(futures::poll!(&mut drain).is_pending());
+    window.finish_close();
+    assert!(window.done.completed().is_none());
+    assert_eq!(
+        window.install(vec![source.clone()]),
+        Err(LibraryError::Busy)
+    );
+    drop(buffer);
+    drain.await;
+    assert_eq!(session.snapshot().budget.resources, 0);
+    assert!(session.snapshot().close_result.is_some());
+    window.settled(task);
+    window.finish_close();
+    assert!(window.done.completed().unwrap().media_drained);
+    window.install(vec![source.clone()]).unwrap();
+    let (next, current) = window.prepare().unwrap();
+    assert_ne!(current.row, work.row);
+    window.settled(task);
+    window.failed(next, work.row, source, LibraryError::Storage);
+    assert_eq!(
+        window.state().rows[0].phase,
+        LibraryThumbnailPhase::Preparing
+    );
+    window.failed(
+        next,
+        current.row,
+        current.source,
+        LibraryError::VersionChanged,
+    );
+    assert_eq!(
+        window.state().rows[0].error,
+        Some(LibraryError::VersionChanged)
+    );
+    window.withdraw();
+    window.finish_close();
+    assert!(window.done.completed().unwrap().media_drained);
 }

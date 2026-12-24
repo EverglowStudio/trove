@@ -20,7 +20,7 @@ pub(super) struct Window {
     pub closing: bool,
     finished: bool,
     next_row: u64,
-    active: Option<(TaskId, u64)>,
+    slot: Slot,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,7 @@ pub(super) enum Intent {
     YieldLast,
     OutputClosed(u64),
     Withdraw,
+    Settled(TaskId),
     Drained,
 }
 
@@ -39,6 +40,21 @@ pub(super) enum Intent {
 pub(super) struct Prepare {
     pub row: u64,
     pub source: LibraryEntry,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Slot {
+    #[default]
+    Idle,
+    Preparing(TaskId, u64),
+    Draining,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Prepared {
+    pub row: u64,
+    pub source: LibraryEntry,
+    pub result: Result<()>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +122,19 @@ impl Window {
         for row in old {
             self.retire(row, cx);
         }
+        // A newly visible row above an in-flight prefetch has priority.
+        if let Slot::Preparing(_, active) = self.slot
+            && self
+                .rows
+                .iter()
+                .take_while(|row| row.id != active)
+                .any(|row| matches!(row.phase, Phase::Pending | Phase::Yielded))
+        {
+            self.cancel(active, cx);
+            if let Some(row) = self.rows.iter_mut().find(|row| row.id == active) {
+                row.phase = Phase::Yielded;
+            }
+        }
         self.epoch = epoch;
         self.finished = false;
         Ok(())
@@ -119,11 +148,11 @@ impl Window {
     }
 
     fn cancel(&mut self, id: u64, cx: &mut Decisions<'_>) {
-        if let Some((task, row)) = self.active
+        if let Slot::Preparing(task, row) = self.slot
             && row == id
         {
-            self.active = None;
-            cx.cancel(task);
+            self.slot = Slot::Draining;
+            cx.drain(task);
         }
     }
 
@@ -142,11 +171,28 @@ impl Window {
 impl Feature for Window {
     type Intent = Intent;
     type Work = Prepare;
-    type Reply = Result<()>;
+    type Reply = Prepared;
+    // Row identifiers never recur, including after a withdrawal of the same
+    // file. The live row retains the full file identity, not its display name.
+    type ExpectedReply = u64;
+
+    fn expected(work: &Prepare) -> u64 {
+        work.row
+    }
+
+    fn accepts(&self, id: TaskId, expected: &u64, reply: &Prepared) -> bool {
+        self.slot == Slot::Preparing(id, *expected)
+            && reply.row == *expected
+            && self.rows.iter().any(|row| {
+                row.id == *expected
+                    && row.phase == Phase::Preparing
+                    && same_source(&row.source, &reply.source)
+            })
+    }
     type Fact = Fact;
     type View = Vec<LibraryThumbnailRow>;
     type Metric = LibraryMetric;
-    const SCHEMA: &'static str = "trove.library.thumbnails.v1";
+    const SCHEMA: &'static str = "trove.library.thumbnails.v2";
 
     fn view(&self) -> Self::View {
         self.rows
@@ -185,7 +231,11 @@ impl Feature for Window {
                     match result {
                         Ok(source) => {
                             if let Some(row) = self.rows.iter_mut().find(|row| row.id == *id) {
-                                row.source.clone_from(source);
+                                if same_source(&row.source, source) {
+                                    row.source.clone_from(source);
+                                } else {
+                                    self.fail(*id, LibraryError::VersionChanged, cx);
+                                }
                             }
                         }
                         Err(error) => self.fail(*id, *error, cx),
@@ -199,7 +249,7 @@ impl Feature for Window {
             }
             Send(Intent::OutputClosed(id)) => self.fail(*id, LibraryError::Closed, cx),
             Send(Intent::Prepare) => {
-                if self.active.is_none()
+                if self.slot == Slot::Idle
                     && let Some(row) = self
                         .rows
                         .iter_mut()
@@ -209,13 +259,13 @@ impl Feature for Window {
                         row: row.id,
                         source: row.source.clone(),
                     });
-                    self.active = Some((id, row.id));
+                    self.slot = Slot::Preparing(id, row.id);
                     row.phase = Phase::Preparing;
                 }
             }
             Send(Intent::Foreground) => {
-                if let Some((task, _)) = self.active.take() {
-                    cx.cancel(task);
+                if let Slot::Preparing(_, row) = self.slot {
+                    self.cancel(row, cx);
                 }
                 for row in &mut self.rows {
                     if matches!(row.phase, Phase::Pending | Phase::Preparing) {
@@ -243,15 +293,21 @@ impl Feature for Window {
                     }
                 }
             }
+            Send(Intent::Settled(id)) => {
+                if cx.drained(*id) {
+                    self.slot = Slot::Idle;
+                }
+            }
             Send(Intent::Drained) => {
-                if self.closing {
+                if self.closing && self.slot == Slot::Idle {
                     self.closing = false;
                     self.finished = true;
                 }
             }
             Receive { reply, .. } => {
-                if let Some((_, id)) = self.active.take() {
-                    match reply {
+                if let Slot::Preparing(_, id) = self.slot {
+                    self.slot = Slot::Idle;
+                    match &reply.result {
                         Ok(()) => {
                             if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
                                 row.phase = Phase::Ready;
@@ -299,16 +355,16 @@ mod tests {
         let tape = TestStore::record(
             Window::default(),
             vec![],
-            NonZeroUsize::new(16).unwrap(),
+            NonZeroUsize::new(24).unwrap(),
             |s| {
                 let visible =
                     |s: &mut TestStore<Window>, name: &str, id: u64, cancel: Option<TaskId>| {
                         let source = row(name, None);
                         s.send(Intent::Visible(vec![source.clone()]), |e| {
                             if let Some(task) = cancel {
-                                e.cancel(task);
+                                e.drain(task);
+                                e.state.slot = Slot::Draining;
                             }
-                            e.state.active = None;
                             e.state.next_row = id;
                             e.state.epoch = id;
                             e.state.rows = vec![Row {
@@ -323,9 +379,16 @@ mod tests {
                                 error: None,
                             }];
                         });
+                        if let Some(task) = cancel {
+                            s.send(Intent::Prepare, |_| {});
+                            s.send(Intent::Settled(task), |e| {
+                                e.drained(task);
+                                e.state.slot = Slot::Idle;
+                            });
+                        }
                         s.send(Intent::Prepare, |e| {
                             let task = e.run(Prepare { row: id, source });
-                            e.state.active = Some((task, id));
+                            e.state.slot = Slot::Preparing(task, id);
                             e.state.rows[0].phase = Phase::Preparing;
                             e.view[0].phase = Phase::Preparing;
                             task
@@ -333,26 +396,39 @@ mod tests {
                     };
                 let old = visible(s, "old", 1, None);
                 let current = visible(s, "current", 2, Some(old));
-                s.late(old, Ok(()));
+                let result = |id, item, result| Prepared {
+                    row: id,
+                    source: row(item, None),
+                    result,
+                };
+                s.late(old, result(1, "old", Ok(())));
+                s.invalid_reply(current, result(1, "current", Ok(())));
+                s.invalid_reply(current, result(2, "old", Err(LibraryError::Storage)));
                 s.send(Intent::Foreground, |e| {
-                    e.cancel(current);
-                    e.state.active = None;
+                    e.drain(current);
+                    e.state.slot = Slot::Draining;
                     e.state.rows[0].phase = Phase::Yielded;
                     e.view[0].phase = Phase::Yielded;
                 });
-                s.late(current, Err(LibraryError::Cancelled));
+                s.late(current, result(2, "current", Err(LibraryError::Cancelled)));
+                s.send(Intent::Settled(old), |_| {});
+                s.send(Intent::Prepare, |_| {});
+                s.send(Intent::Settled(current), |e| {
+                    e.drained(current);
+                    e.state.slot = Slot::Idle;
+                });
                 let retry = s.send(Intent::Prepare, |e| {
                     let task = e.run(Prepare {
                         row: 2,
                         source: row("current", None),
                     });
-                    e.state.active = Some((task, 2));
+                    e.state.slot = Slot::Preparing(task, 2);
                     e.state.rows[0].phase = Phase::Preparing;
                     e.view[0].phase = Phase::Preparing;
                     task
                 });
-                s.receive(retry, Ok(()), |e| {
-                    e.state.active = None;
+                s.receive(retry, result(2, "current", Ok(())), |e| {
+                    e.state.slot = Slot::Idle;
                     e.state.rows[0].phase = Phase::Ready;
                     e.view[0].phase = Phase::Ready;
                     e.fact(Fact::Ready(2));
@@ -377,7 +453,7 @@ mod tests {
         assert!(tape.replay().unwrap().finished);
         assert_eq!(
             tape.metrics().collect::<Vec<_>>(),
-            [(9, &LibraryMetric::ThumbnailReady)]
+            [(16, &LibraryMetric::ThumbnailReady)]
         );
     }
 }

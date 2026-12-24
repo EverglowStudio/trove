@@ -264,7 +264,6 @@ pub(in crate::library) fn start(
         )
         .await;
         let mut state = shared.lock();
-        state.thumbnails.active = None;
         if let Err(failure) = result {
             let primary = failure.primary;
             state.control_uncertain |= !failure.settled;
@@ -282,8 +281,11 @@ pub(in crate::library) fn start(
                 }
                 state.remember_failure(primary, failure.cleanup);
             }
-            state.thumbnails.prepared(key.task, Err(primary));
+            state
+                .thumbnails
+                .failed(key.task, key.row, key.source, primary);
         }
+        state.thumbnails.settled(key.task);
         shared.publish(&state);
     }))
 }
@@ -434,29 +436,7 @@ async fn prepare(
         {
             Ok(generation) => generation,
             Err(error) => {
-                if error != LibraryError::Cancelled {
-                    shared.remember_failure(error, std::iter::empty());
-                    shared
-                        .lock()
-                        .thumbnails
-                        .report
-                        .first_error
-                        .get_or_insert(error);
-                }
-                output.seal(error);
-                let closed = output.media.close().await;
-                let errors = match &closed {
-                    Ok(report) => {
-                        crate::library::error::media_close_errors(report).collect::<Vec<_>>()
-                    }
-                    Err(error) => vec![*error],
-                };
-                shared.media_failure(&output.media, closed);
-                let mut state = shared.lock();
-                for error in errors {
-                    state.thumbnails.media_failed = true;
-                    state.thumbnails.report.record(error);
-                }
+                drain_candidate(shared, &output, error).await;
                 return Err(Failure::new(error));
             }
         };
@@ -471,17 +451,41 @@ async fn prepare(
         if state.directory().pending || state.directory().generation != generation {
             continue;
         }
-        if state.thumbnails.prepared(
+        if state.thumbnails.adopt(
             key.task,
-            Ok(Arc::new(TroveLibraryThumbnail {
+            Arc::new(TroveLibraryThumbnail {
                 inner: output.clone(),
-            })),
+            }),
         ) {
             shared.publish(&state);
             return Ok(());
         }
         // A retired task owns its candidate until the cancellation path above drains it.
         cancel.cancel();
+    }
+}
+
+pub(super) async fn drain_candidate(shared: &Shared, output: &Output, error: LibraryError) {
+    if error != LibraryError::Cancelled {
+        shared.remember_failure(error, std::iter::empty());
+        shared
+            .lock()
+            .thumbnails
+            .report
+            .first_error
+            .get_or_insert(error);
+    }
+    output.seal(error);
+    let closed = output.media.close().await;
+    let errors = match &closed {
+        Ok(report) => crate::library::error::media_close_errors(report).collect::<Vec<_>>(),
+        Err(error) => vec![*error],
+    };
+    shared.media_failure(&output.media, closed);
+    let mut state = shared.lock();
+    for error in errors {
+        state.thumbnails.media_failed = true;
+        state.thumbnails.report.record(error);
     }
 }
 

@@ -14,21 +14,20 @@ pub(super) async fn run(
     let mut changes = library.watch();
     let mut command: Option<BoxFuture<'static, ()>> = None;
     let mut thumbnail: Option<BoxFuture<'static, ()>> = None;
-    let mut validation = None;
     let mut stopping = false;
     loop {
         thumbnail_control::reap(&shared);
         if !stopping {
             // S1 keeps its admitted revision until its owned command settles.
             // Watch still seals guards immediately and coalesces the latest proof.
-            if command.is_none() && validation.is_none() {
-                validation = reconcile::start(&shared, &library, &client, &backing);
+            if command.is_none() {
+                command = reconcile::start(&shared, &library, &client, &backing);
             }
             if thumbnail.is_none() {
                 thumbnail = thumbnail_control::start(&shared, &client, &library.space(), &backing);
             }
         }
-        if stopping && command.is_none() && thumbnail.is_none() && validation.is_none() {
+        if stopping && command.is_none() && thumbnail.is_none() {
             break;
         }
         let media = shared
@@ -60,11 +59,7 @@ pub(super) async fn run(
                 }
             },
             _ = poll(&mut command), if command.is_some() => { command = None; },
-            proof = poll(&mut validation), if validation.is_some() => {
-                validation = None;
-                reconcile::commit(&shared, proof);
-            },
-            value = rx.recv(), if !stopping && command.is_none() && validation.is_none() => {
+            value = rx.recv(), if !stopping && command.is_none() => {
                 if let Some(value) = value {
                     command = Some(Box::pin(dispatch(shared.clone(), library.clone(), client.clone(), backing.clone(), value)));
                 } else {
@@ -431,6 +426,7 @@ async fn load_page(
             return Err(LibraryError::Cancelled);
         }
     }
+    let cursor = query.cursor();
     let Query::Children {
         parent,
         after,
@@ -465,7 +461,13 @@ async fn load_page(
     }
     .await;
     shared
-        .dispatch(&mut shared.lock(), Input::Receive { id, reply: result })
+        .dispatch(
+            &mut shared.lock(),
+            Input::Receive {
+                id,
+                reply: directory::Read { cursor, result },
+            },
+        )
         .map(|_| ())
 }
 

@@ -4,7 +4,6 @@ This Unix example provisions real Item and CAS data for the frozen Web Library
 contracts. It uses one `FileStore`, `Owner::attach_files`, Trove `Library::apply`,
 and the existing authenticated LAN Item/FileService/FileHttp implementation.
 It does not create media, synthesize Ready, or represent remote native media derivation.
-The source-only handoff has not been built or run.
 
 The same executable accepts these modes and one absolute private JSON path:
 
@@ -36,10 +35,14 @@ the supplied public TLS endpoint.
 
 The namespace is `trove`, and the isolated workspace is `m12-web-fixture`.
 Initialization creates exactly 65 real root folders, selects a folder from the
-actual first page, and creates and links the original media Item inside it. Both
-CAS versions remain available. A real `Client::authenticated_loopback` checks
-64+1 root pagination, the child Item and its original metadata, and FileService
-tickets for both versions before the receipt is written.
+actual first page, and links one mutable media Item inside it. A second folder
+holds separate, stable Items for the original and replacement. These references
+keep both versions authorized within this workspace while the selection changes.
+An authenticated loopback Client verifies 64+1 root pagination, the sole child
+and its original metadata, and denial of both files before local verification.
+The Owner checks each file in the CAS and records Ready for all three Items.
+The Client checks tickets for both versions before writing the receipt and
+after each replacement or restoration.
 
 The root receives `token`, `control.json` and `receipt.json`, each newly created
 with 0600 permissions. Only `token` contains the credential. Standard output

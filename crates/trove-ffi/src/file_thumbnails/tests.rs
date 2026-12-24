@@ -18,35 +18,59 @@ fn strip_bounds_cover_selection_without_wrapping() {
 #[test]
 fn late_open_and_withdrawal_replay_without_files_or_platform_resources() {
     use FileThumbnailAction::{Drain, Open};
-    let tape = TestStore::record(Window::default(), (), NonZeroUsize::new(16).unwrap(), |s| {
-        let drain = s.send(Intent::Show(vec![false, true, false, true, true]), |e| {
-            e.state.slots = [1, 3].into();
-            e.state.draining = true;
-            e.run(Drain)
-        });
-        let old = s.receive(drain, (), |e| {
-            e.state.draining = false;
-            e.state.slots = [3].into();
-            e.run_latest(|w| &mut w.opening, Open { slot: 1 })
-        });
-        let drain = s.send(Intent::Show(vec![true]), |e| {
-            e.cancel_slot(|w| &mut w.opening);
-            e.state.slots = [0].into();
-            e.state.draining = true;
-            e.run(Drain)
-        });
-        s.late(old, ());
-        s.send(Intent::Show(vec![]), |e| e.state.slots.clear());
-        s.receive(drain, (), |e| e.state.draining = false);
-        let final_drain = s.send(Intent::Close, |e| {
-            e.state.closed = true;
-            e.state.draining = true;
-            e.run(Drain)
-        });
-        s.send(Intent::Show(vec![true]), |_| {});
-        s.receive(final_drain, (), |e| e.state.draining = false);
-        s.send(Intent::Close, |_| {});
-    });
+    let tape = TestStore::record(
+        Window::default(),
+        None,
+        NonZeroUsize::new(16).unwrap(),
+        |s| {
+            let drain = s.send(Intent::Show(vec![false, true, false, true, true]), |e| {
+                e.state.slots = [1, 3].into();
+                let id = e.run(Drain);
+                let task = Some(FileThumbnailTask { id, action: Drain });
+                e.state.current = task;
+                *e.view = task;
+                id
+            });
+            let open = s.receive(drain, Completion::Drained, |e| {
+                e.state.slots = [3].into();
+                let id = e.run(Open { slot: 1 });
+                let task = Some(FileThumbnailTask {
+                    id,
+                    action: Open { slot: 1 },
+                });
+                e.state.current = task;
+                *e.view = task;
+                id
+            });
+            s.send(Intent::Show(vec![true]), |e| {
+                e.drain(open);
+                e.state.current = None;
+                *e.view = None;
+                e.state.retired = Some((open, 1));
+                e.state.slots = [0].into();
+            });
+            s.late(open, Completion::OpenFinished { slot: 1 });
+            s.send(Intent::Close, |e| {
+                e.state.closed = true;
+                e.state.slots.clear();
+            });
+            s.send(Intent::ReleaseCancelledOpen { id: open, slot: 2 }, |_| {});
+            let final_drain = s.send(Intent::ReleaseCancelledOpen { id: open, slot: 1 }, |e| {
+                e.drained(open);
+                e.state.retired = None;
+                let id = e.run(Drain);
+                let task = Some(FileThumbnailTask { id, action: Drain });
+                e.state.current = task;
+                *e.view = task;
+                id
+            });
+            s.receive(final_drain, Completion::Drained, |e| {
+                e.state.current = None;
+                *e.view = None;
+            });
+            s.send(Intent::Close, |_| {});
+        },
+    );
     assert_eq!(
         tape.replay().unwrap(),
         Window {
@@ -62,38 +86,41 @@ fn old_source_settles_before_latest_page_starts_and_duplicate_replies_are_inert(
     let strip = TroveFileThumbnails::open();
     let drain = strip.show(vec![true; 8]).unwrap();
     assert_eq!(drain.action, Drain);
-    let old = strip.finish(drain.id).unwrap();
+    assert!(strip.finish_open(drain.id, 0).is_none());
+    let old = strip.finish_drain(drain.id).unwrap();
+    assert!(strip.finish_drain(old.id).is_none());
+    assert!(strip.finish_open(old.id, 1).is_none());
     assert_eq!(old.action, Open { slot: 0 });
     assert!(strip.is_current(old.id));
     assert!(strip.show(vec![true]).is_none());
     assert!(!strip.is_current(old.id));
     assert!(strip.show(vec![false, true]).is_none());
-    assert!(strip.finish(drain.id).is_none());
-    let drain = strip.finish(old.id).unwrap();
+    assert!(strip.finish_drain(drain.id).is_none());
+    let drain = strip.finish_open(old.id, 0).unwrap();
     assert_eq!(drain.action, Drain);
-    assert!(strip.finish(old.id).is_none());
+    assert!(strip.finish_open(old.id, 0).is_none());
     assert!(strip.show(vec![false, false, true, true, true]).is_none());
-    let work = strip.finish(drain.id).unwrap();
+    let work = strip.finish_drain(drain.id).unwrap();
     assert_eq!(work.action, Open { slot: 2 });
     assert!(strip.is_current(work.id));
-    let last = strip.finish(work.id).unwrap();
+    let last = strip.finish_open(work.id, 2).unwrap();
     assert_eq!(last.action, Open { slot: 3 });
     assert!(!strip.is_current(work.id));
-    assert!(strip.finish(work.id).is_none());
+    assert!(strip.finish_open(work.id, 2).is_none());
     assert!(strip.is_current(last.id));
-    assert!(strip.finish(last.id).is_none());
+    assert!(strip.finish_open(last.id, 3).is_none());
     let withdraw = strip.show(vec![]).unwrap();
     assert_eq!(withdraw.action, Drain);
-    assert!(strip.finish(withdraw.id).is_none());
+    assert!(strip.finish_drain(withdraw.id).is_none());
     let reopen = strip.show(vec![true]).unwrap();
-    let work = strip.finish(reopen.id).unwrap();
+    let work = strip.finish_drain(reopen.id).unwrap();
     assert!(strip.begin_close().is_none());
     assert!(!strip.is_current(work.id));
     assert!(strip.show(vec![true]).is_none());
-    let final_drain = strip.finish(work.id).unwrap();
+    let final_drain = strip.finish_open(work.id, 0).unwrap();
     assert_eq!(final_drain.action, Drain);
     assert!(strip.begin_close().is_none());
-    assert!(strip.finish(final_drain.id).is_none());
+    assert!(strip.finish_drain(final_drain.id).is_none());
     assert!(strip.show(vec![true]).is_none());
 }
 
@@ -108,7 +135,7 @@ async fn withdrawal_waits_for_a_real_file_buffer_before_reopening() {
     std::fs::write(&path, b"synthetic source").unwrap();
     let strip = TroveFileThumbnails::open();
     let initial = strip.show(vec![true]).unwrap();
-    let open = strip.finish(initial.id).unwrap();
+    let open = strip.finish_drain(initial.id).unwrap();
     let media = TroveMediaSession::open_file(path.to_str().unwrap().into())
         .await
         .unwrap();
@@ -119,7 +146,7 @@ async fn withdrawal_waits_for_a_real_file_buffer_before_reopening() {
         .wait()
         .await
         .unwrap();
-    assert!(strip.finish(open.id).is_none());
+    assert!(strip.finish_open(open.id, 0).is_none());
 
     let drain = strip.show(vec![]).unwrap();
     assert_eq!(drain.action, Drain);
@@ -131,9 +158,9 @@ async fn withdrawal_waits_for_a_real_file_buffer_before_reopening() {
     drop(buffer);
     assert_eq!(close.await.unwrap(), MediaCloseResult::default());
     assert_eq!(media.snapshot().budget.resources, 0);
-    let next = strip.finish(drain.id).unwrap();
+    let next = strip.finish_drain(drain.id).unwrap();
     assert_eq!(next.action, Open { slot: 1 });
-    assert!(strip.finish(next.id).is_none());
+    assert!(strip.finish_open(next.id, 1).is_none());
     let last = strip.begin_close().unwrap();
-    assert!(strip.finish(last.id).is_none());
+    assert!(strip.finish_drain(last.id).is_none());
 }

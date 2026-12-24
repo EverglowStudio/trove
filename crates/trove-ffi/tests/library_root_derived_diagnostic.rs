@@ -14,8 +14,9 @@ use trove_core::library::{
 };
 use trove_ffi::{
     ImageViewport, LibraryCloseReport, LibraryEntry, LibraryError, LibraryFile, LibraryImagePhase,
-    LibraryItemKind, LibraryThumbnailPhase as Phase, LibraryView, TroveLibrary, TroveLibraryImage,
-    TroveLibraryImageOutput, TroveLibraryMedia, TroveLibraryThumbnail,
+    LibraryItemKind, LibraryMediaOpenTarget, LibraryThumbnailPhase as Phase, LibraryView,
+    TroveLibrary, TroveLibraryImage, TroveLibraryImageOutput, TroveLibraryMedia,
+    TroveLibraryThumbnail,
 };
 use weft_core::{ConnectError, client::Client};
 
@@ -430,13 +431,54 @@ async fn seed(h: &Harness, owners: &mut Owners, trace: &mut Trace) -> Step<Vec<L
     )?;
     let page = trace.observation("seed.folder", view(&product, settled).await)?;
     trace.check("seed.five_rows", page.entries.len() == 5 && !page.has_more)?;
+    // Four aliases share the same Item and immutable file. Only the committed edge identifies a row.
+    trace.check(
+        "seed.ambiguous_original_rejected",
+        matches!(
+            product
+                .open_item(small.clone(), small_file.hash.clone(), small_file.size)
+                .await,
+            Err(LibraryError::InvalidInput)
+        ),
+    )?;
+    let Some(edge) = receipt.created_edges.get("small-0") else {
+        trace.check("seed.alias_missing", false)?;
+        return Err(());
+    };
+    trace.check(
+        "seed.exact_alias",
+        page.entries.iter().any(|row| {
+            row.entry_id.as_ref() == Some(edge)
+                && row.item_id == small
+                && row.display_name == "small.png"
+                && row.file.as_ref().is_some_and(|file| {
+                    file.hash == small_file.hash
+                        && file.size == small_file.size
+                        && file.media_type == small_file.media_type
+                })
+        }),
+    )?;
     let original = trace.library(
         "seed.open_original",
         product
-            .open_item(small, small_file.hash, small_file.size)
+            .open_media_target(LibraryMediaOpenTarget {
+                item_id: small.clone(),
+                entry_id: edge.clone(),
+                display_name: "small.png".into(),
+                expected_hash: small_file.hash,
+                expected_size: small_file.size,
+                media_type: small_file.media_type,
+            })
             .await,
     )?;
     owners.original = Some(original.clone());
+    let info = original.info();
+    trace.check(
+        "seed.original_identity",
+        info.item_id == small
+            && info.entry_id.as_ref() == Some(edge)
+            && info.display_name == "small.png",
+    )?;
     let image = trace.library("seed.select_image", product.select_image(original))?;
     owners.image = Some(image.clone());
     // A fixed real ROI demand produces two distinct media derivation products. This is not an

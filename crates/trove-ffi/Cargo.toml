@@ -27,8 +27,9 @@ weft-archive.workspace = true
 rust-runtime.workspace = true
 rust-state.workspace = true
 serde = { version = "1", features = ["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 uniffi.workspace = true
+uuid.workspace = true
 futures.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros"] }
@@ -77,4 +78,3 @@ png = "=0.18.1"
 sha2 = "=0.10.9"
 tokio = { workspace = true, features = ["signal"] }
 url = "2"
-uuid.workspace = true

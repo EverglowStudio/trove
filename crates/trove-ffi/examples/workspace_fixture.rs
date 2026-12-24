@@ -11,8 +11,8 @@ mod native {
         env, fs,
         os::unix::fs::FileTypeExt,
         path::Path,
-        sync::{Arc, atomic::Ordering},
-        time::{Duration, SystemTime, UNIX_EPOCH},
+        sync::{Arc, OnceLock, atomic::Ordering},
+        time::{Duration, Instant},
     };
     use trove_core::library::{
         ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemRef, Library,
@@ -49,11 +49,12 @@ mod native {
         png: ItemFile,
     }
 
+    const FIXTURE_BASE_MS: i64 = 1_735_000_000_000;
+
     fn millis() -> Result<i64> {
-        Ok(SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_millis()
-            .try_into()?)
+        static START: OnceLock<Instant> = OnceLock::new();
+        let elapsed = i64::try_from(START.get_or_init(Instant::now).elapsed().as_millis())?;
+        Ok(FIXTURE_BASE_MS.saturating_add(elapsed))
     }
 
     fn append_work(

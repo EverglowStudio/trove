@@ -467,7 +467,15 @@ async fn stale_business_error_does_not_replace_view_error_and_cleanup_group_is_s
         .unwrap();
     image.set_view(view(0.25)).unwrap();
     let latest = image.set_view(view(0.75)).unwrap().view_epoch;
-    control::remember(&image.inner, 0, Failure::new(LibraryError::Derivation));
+    let stale = (
+        0,
+        Decode {
+            selection_id: image.snapshot().selection_id,
+            selected_page_revision: image.snapshot().selected_page_revision,
+            kind: DemandKind::Detail(latest - 1),
+        },
+    );
+    control::remember(&image.inner, stale, Failure::new(LibraryError::Derivation));
     assert_eq!(image.snapshot().view_epoch, latest);
     assert_eq!(image.snapshot().error, None);
     let operation = PreviewOperation {
@@ -482,7 +490,7 @@ async fn stale_business_error_does_not_replace_view_error_and_cleanup_group_is_s
     for _ in 0..2 {
         control::remember(
             &image.inner,
-            0,
+            stale,
             Failure {
                 primary: LibraryError::Cancelled,
                 cleanup: vec![LibraryError::Storage, LibraryError::Unavailable],

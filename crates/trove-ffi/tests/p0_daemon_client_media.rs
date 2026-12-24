@@ -47,13 +47,155 @@ use trove_ui::{
     PageRequestDirection, Pane, PaneKind, PaneNode, PersistedPendingCommand,
     ThumbnailDerivationKind, ThumbnailIntent, ThumbnailKey, ThumbnailPixelTier, ThumbnailReply,
     ThumbnailRequest, ViewEditorIntent, ViewEditorPhase, ViewEditorSnapshot, ViewIntent, ViewPhase,
-    ViewSnapshot, WorkMediaGroup, WorkRatingInput, WorkspaceIntent, WorkspaceSnapshot,
+    ViewSnapshot, WorkMediaGroup, WorkRatingInput, WorkspaceIntent,
 };
 use weft_core::{
     file_http::MAX_HTTP_READERS,
     files::{CHUNK_SIZE, Manifest},
     items::{DIRECTORY_RELATION, DIRECTORY_TYPE},
 };
+
+use trove_ffi::{UiTaskRef, UiWorkDisposition};
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct WorkspaceSnapshot {
+    #[serde(flatten)]
+    view: trove_ui::WorkspaceSnapshot,
+    #[serde(rename = "pending_work")]
+    _directives: Vec<UiTaskRef>,
+}
+
+impl std::ops::Deref for WorkspaceSnapshot {
+    type Target = trove_ui::WorkspaceSnapshot;
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
+
+macro_rules! deliver_work {
+    ($session:expr,$id:expr,$json:expr,$label:expr) => {{
+        let session = &$session;
+        let tasks: Vec<UiTaskRef> =
+            serde_json::from_str(&session.pending_work_json().unwrap()).unwrap();
+        let task = tasks
+            .into_iter()
+            .find(|task| task.task_id == $id)
+            .expect("active host task");
+        let json: String = $json;
+        let mut wrong = task.clone();
+        wrong.generation = wrong.generation.wrapping_add(1);
+        let rejected = session
+            .complete_work_json(wrong, json.clone())
+            .await
+            .unwrap();
+        assert_eq!(rejected.disposition, UiWorkDisposition::WrongSource);
+        assert_eq!(
+            session.work_disposition(task.clone()).unwrap(),
+            UiWorkDisposition::Outstanding
+        );
+        let result = session
+            .complete_work_json(task.clone(), json.clone())
+            .await
+            .expect($label);
+        assert_eq!(result.disposition, UiWorkDisposition::Accepted);
+        assert!(result.state.unacknowledged.contains(&task));
+        assert_eq!(
+            session
+                .complete_work_json(task.clone(), json)
+                .await
+                .unwrap()
+                .disposition,
+            UiWorkDisposition::Duplicate
+        );
+        assert!(session.acknowledge_work(task.clone()).unwrap());
+        assert!(!session.acknowledge_work(task.clone()).unwrap());
+        assert_eq!(
+            session.work_disposition(task).unwrap(),
+            UiWorkDisposition::Retired
+        );
+        result.state.snapshot
+    }};
+}
+
+// Drive the same ordered host protocol as the Apple shell. These fixtures
+// have no physical player; real backend acknowledgements use the stage path.
+async fn close_workspace(ws: &trove_ffi::TroveUiWorkspace) -> trove_ffi::UiCloseReport {
+    let close = ws.close();
+    tokio::pin!(close);
+    let mut states = ws.states();
+    loop {
+        tokio::select! {
+            report=&mut close=>return report,
+            frame=states.next()=>{
+                let Some(frame)=frame else {return close.await};
+                let _=frame.unwrap();
+                let tasks:Vec<serde_json::Value>=serde_json::from_str(&ws.pending_work_json().unwrap()).unwrap();
+                for item in tasks {
+                    let task:UiTaskRef=serde_json::from_value(item.clone()).unwrap();
+                    let work:trove_ui::WorkspaceWork=serde_json::from_value(item["work"].clone()).unwrap();
+                    let (kind,target)=work.directive().expect("only native requests");
+                    let reply=trove_ui::WorkspaceReply::DirectiveCompleted{kind,target:target.to_owned(),error:None};
+                    match ws.complete_work_json(task.clone(),serde_json::to_string(&reply).unwrap()).await {
+                        Ok(result) if result.disposition == UiWorkDisposition::Accepted => {
+                            assert!(ws.acknowledge_work(task.clone()).unwrap());
+                        }
+                        Ok(result) => assert_eq!(result.disposition,UiWorkDisposition::Retired),
+                        Err(trove_ffi::UiFfiError::Closed) => {
+                            assert_eq!(ws.work_disposition(task.clone()).unwrap(),UiWorkDisposition::Retired);
+                            assert!(!ws.acknowledge_work(task.clone()).unwrap());
+                        }
+                        Err(error) => panic!("unexpected close result for {kind:?} {task:?}: {error}"),
+                    }
+                    assert_eq!(ws.work_disposition(task).unwrap(),UiWorkDisposition::Retired);
+                }
+            }
+        }
+    }
+}
+
+// Keep serving the native resource owner while either the workspace or
+// the thumbnail session itself initiates shutdown.
+async fn drain_thumbnails(session: &trove_ffi::TroveUiThumbnails) -> Vec<String> {
+    let mut states = session.states();
+    let mut releases = Vec::new();
+    while let Some(frame) = states.next().await {
+        frame.unwrap();
+        let tasks: Vec<serde_json::Value> =
+            serde_json::from_str(&session.pending_work_json().unwrap()).unwrap();
+        for item in tasks {
+            let task: UiTaskRef = serde_json::from_value(item.clone()).unwrap();
+            let work: trove_ui::ThumbnailWork =
+                serde_json::from_value(item["work"].clone()).unwrap();
+            let reply = match work {
+                trove_ui::ThumbnailWork::ReleaseLease { lease_id, .. } => {
+                    releases.push(lease_id.clone());
+                    ThumbnailReply::LeaseReleased { lease_id }
+                }
+                trove_ui::ThumbnailWork::EvictCacheEntry { key } => {
+                    ThumbnailReply::CacheEvicted { key }
+                }
+                trove_ui::ThumbnailWork::DecodeThumbnail { .. } => continue,
+            };
+            deliver_work!(
+                session,
+                task.task_id,
+                serde_json::to_string(&reply).unwrap(),
+                "thumbnail retirement"
+            );
+        }
+    }
+    releases
+}
+
+async fn close_thumbnails(session: &trove_ffi::TroveUiThumbnails) {
+    let (report, _) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(session.close(), drain_thumbnails(session))
+    })
+    .await
+    .expect("thumbnail host drain");
+    assert!(report.clean, "{report:?}");
+    assert_eq!(session.pending_work_json().unwrap(), "[]");
+}
 
 const DEADLINE: Duration = Duration::from_secs(15);
 const WS_P0: &str = "ws-p0";
@@ -361,13 +503,43 @@ async fn drive_media_stage_close_with_host_acks(stage: &Arc<TroveUiMediaStage>) 
         .unwrap()["task_id"]
         .as_u64()
         .unwrap();
-    stage
-        .complete_work_json(
-            stop_task_id,
-            serde_json::to_string(&MediaStageReply::AudioStopped { error: None }).unwrap(),
-        )
-        .await
-        .expect("complete StopAudio");
+    let pending = stage.reconcile_work().await.unwrap();
+    let task: UiTaskRef = serde_json::from_value(
+        stop_snap["pending_work"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["task_id"] == stop_task_id)
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    for reply in [
+        MediaStageReply::SurfacesReleased { error: None },
+        MediaStageReply::ReadsDrained { error: None },
+        MediaStageReply::BackendClosed {
+            acknowledged: true,
+            error: None,
+        },
+        MediaStageReply::RustReaderClosed { error: None },
+    ] {
+        let rejected = stage
+            .complete_work_json(task.clone(), serde_json::to_string(&reply).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rejected.disposition, UiWorkDisposition::InvalidReply);
+        assert_eq!(
+            pending.snapshot.pending_revision,
+            rejected.state.snapshot.pending_revision
+        );
+        assert_eq!(pending.snapshot.json, rejected.state.snapshot.json);
+    }
+    deliver_work!(
+        stage,
+        stop_task_id,
+        serde_json::to_string(&MediaStageReply::AudioStopped { error: None }).unwrap(),
+        "complete StopAudio"
+    );
 
     // 2. ReleasingSurfaces -> MUST wait for host `SurfacesReleased`!
     let (_, release_snap): (_, serde_json::Value) =
@@ -386,13 +558,12 @@ async fn drive_media_stage_close_with_host_acks(stage: &Arc<TroveUiMediaStage>) 
         .unwrap()["task_id"]
         .as_u64()
         .unwrap();
-    stage
-        .complete_work_json(
-            release_task_id,
-            serde_json::to_string(&MediaStageReply::SurfacesReleased { error: None }).unwrap(),
-        )
-        .await
-        .expect("complete ReleaseSurfaces");
+    deliver_work!(
+        stage,
+        release_task_id,
+        serde_json::to_string(&MediaStageReply::SurfacesReleased { error: None }).unwrap(),
+        "complete ReleaseSurfaces"
+    );
 
     // 3. AwaitingBackendAck -> MUST wait for host `BackendClosed`!
     let (_, backend_snap): (_, serde_json::Value) =
@@ -412,17 +583,16 @@ async fn drive_media_stage_close_with_host_acks(stage: &Arc<TroveUiMediaStage>) 
         .unwrap()["task_id"]
         .as_u64()
         .unwrap();
-    stage
-        .complete_work_json(
-            backend_task_id,
-            serde_json::to_string(&MediaStageReply::BackendClosed {
-                acknowledged: true,
-                error: None,
-            })
-            .unwrap(),
-        )
-        .await
-        .expect("complete AwaitBackendClose");
+    deliver_work!(
+        stage,
+        backend_task_id,
+        serde_json::to_string(&MediaStageReply::BackendClosed {
+            acknowledged: true,
+            error: None,
+        })
+        .unwrap(),
+        "complete AwaitBackendClose"
+    );
 
     // 4. Rust automatically executes `CloseRustReader`, closes `active_media`, and transitions to `Closed`!
     let _ = wait_envelope(&mut states, |v: &serde_json::Value| {
@@ -1371,17 +1541,16 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         .expect("switching active media MUST emit RetireNativeMedia for previous generation")["task_id"]
         .as_u64()
         .unwrap();
-    media_stage
-        .complete_work_json(
-            retire_task_id,
-            serde_json::to_string(&MediaStageReply::NativeMediaRetired {
-                generation: gen1,
-                error: None,
-            })
-            .unwrap(),
-        )
-        .await
-        .expect("complete RetireNativeMedia");
+    deliver_work!(
+        media_stage,
+        retire_task_id,
+        serde_json::to_string(&MediaStageReply::NativeMediaRetired {
+            generation: gen1,
+            error: None,
+        })
+        .unwrap(),
+        "complete RetireNativeMedia"
+    );
     // Wait until Rust actually opens `mp4_file_id` and publishes `active_media_generation`!
     let _ = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
         v["media_generation"].as_u64() == Some(next_env.generation)
@@ -1497,20 +1666,19 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     })
     .await
     .expect("decode_thumbnail fact timeout");
-    let completed_env = thumbs
-        .complete_work_json(
-            visible_task_id,
-            serde_json::to_string(&ThumbnailReply::Decoded {
-                key: thumb_key.clone(),
-                generation: 1,
-                lease_id: "lease-png-1".into(),
-                decoded_bytes: 32 * 1024,
-                cache_bytes: 8 * 1024,
-            })
-            .unwrap(),
-        )
-        .await
-        .expect("complete_work_json");
+    let completed_env = deliver_work!(
+        thumbs,
+        visible_task_id,
+        serde_json::to_string(&ThumbnailReply::Decoded {
+            key: thumb_key.clone(),
+            generation: 1,
+            lease_id: "lease-png-1".into(),
+            decoded_bytes: 32 * 1024,
+            cache_bytes: 8 * 1024,
+        })
+        .unwrap(),
+        "complete_work_json"
+    );
     let thumb_snap: serde_json::Value = serde_json::from_str(&completed_env.json).unwrap();
     let ready_leases: Vec<OutputLease> =
         serde_json::from_value(thumb_snap["ready_leases"].clone()).unwrap();
@@ -1744,7 +1912,41 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
             }
         });
 
-    workspace
+    assert_ne!(split_tab_1, split_tab_2);
+    let background = workspace
+        .dispatch_json(
+            serde_json::to_string(&WorkspaceIntent::ActivateAudioPane {
+                tab_id: split_tab_1.clone(),
+                pane_id: media_pane_1.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<WorkspaceSnapshot>(&background.json)
+            .unwrap()
+            .active_audio_pane_id,
+        split2_ws.active_audio_pane_id,
+    );
+    for intent in [
+        WorkspaceIntent::SplitPaneAtEdge {
+            source_tab_id: split_tab_2.clone(),
+            source_pane_id: media_pane_2.clone(),
+            target_tab_id: split_tab_1.clone(),
+            target_pane_id: media_pane_1.clone(),
+            edge: trove_ui::DropEdge::Bottom,
+        },
+        WorkspaceIntent::SelectTab {
+            tab_id: split_tab_1.clone(),
+        },
+    ] {
+        workspace
+            .dispatch_json(serde_json::to_string(&intent).unwrap())
+            .await
+            .unwrap();
+    }
+    let first_audio = workspace
         .dispatch_json(
             serde_json::to_string(&WorkspaceIntent::ActivateAudioPane {
                 tab_id: split_tab_1.clone(),
@@ -1754,10 +1956,17 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         )
         .await
         .expect("ActivateAudioPane 1");
+    assert_eq!(
+        serde_json::from_str::<WorkspaceSnapshot>(&first_audio.json)
+            .unwrap()
+            .active_audio_pane_id
+            .as_deref(),
+        Some(media_pane_1.as_str()),
+    );
     let switch_env = workspace
         .dispatch_json(
             serde_json::to_string(&WorkspaceIntent::ActivateAudioPane {
-                tab_id: split_tab_2.clone(),
+                tab_id: split_tab_1.clone(),
                 pane_id: media_pane_2.clone(),
             })
             .unwrap(),
@@ -1778,12 +1987,12 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
             let ev = ev.unwrap();
             if ev.kind == "work.mute_audio_pane" {
                 let v: serde_json::Value = serde_json::from_str(&ev.json).unwrap();
-                if v["pane_id"] == media_pane_1 {
+                if v["work"]["pane_id"] == media_pane_1 {
                     saw_mute_1 = true;
                 }
             } else if ev.kind == "work.apply_audio_state" {
                 let v: serde_json::Value = serde_json::from_str(&ev.json).unwrap();
-                if v["pane_id"] == media_pane_2 && v["effective_muted"] == false {
+                if v["work"]["pane_id"] == media_pane_2 && v["work"]["effective_muted"] == false {
                     assert!(
                         saw_mute_1,
                         "MuteAudioPane(old) MUST be emitted strictly BEFORE ApplyAudioState(new)!"
@@ -1806,7 +2015,16 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     let recovered_snap: WorkspaceSnapshot =
         serde_json::from_str(&recovered_ws.snapshot().unwrap().json).unwrap();
     assert_eq!(recovered_snap.active_audio_pane_id, None);
-    recovered_ws.close().await;
+    // DrainAllSessions closes the app's non-workspace children, including
+    // the thumbnail window. The lease owner must still be active here.
+    let (recovered_close, releases) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(close_workspace(&recovered_ws), drain_thumbnails(&thumbs))
+    })
+    .await
+    .expect("workspace child drain");
+    assert!(recovered_close.clean, "{recovered_close:?}");
+    assert_eq!(releases, ["lease-png-1"]);
+    assert_eq!(thumbs.pending_work_json().unwrap(), "[]");
 
     // 7. Live PNG deletion on daemon rejects re-open immediately, followed by clean idempotent
     //    close of the primary TroveUiApp and TroveLibrary (cache_closed == true, zero errors).
@@ -1866,6 +2084,9 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     drop(backend_requests);
     mp4_media.close().await.expect("close mp4_media");
 
+    close_thumbnails(&thumbs).await;
+    let workspace_close = close_workspace(&workspace).await;
+    assert!(workspace_close.clean, "{workspace_close:?}");
     let ui_close_1 = ui_app.close().await;
     assert!(
         ui_close_1.clean,
@@ -2397,6 +2618,37 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
         trove_core::library::views::ViewSourceKind::Similar
     );
     drop(sim_view_states);
+    {
+        use trove_core::library::views::ViewLayout;
+        use trove_ffi::{UiDiagnostics, UiMetric};
+        assert_eq!(sim_view.drain_diagnostics(), UiDiagnostics::default());
+        sim_view.set_metrics_enabled(true);
+        let layout = |layout| serde_json::to_string(&ViewIntent::SetLayout { layout }).unwrap();
+        sim_view
+            .dispatch_json(layout(ViewLayout::Column))
+            .await
+            .unwrap();
+        assert!(sim_view.drain_diagnostics().events.is_empty());
+        let next = if sim_view_snap.layout == ViewLayout::List {
+            ViewLayout::Gallery
+        } else {
+            ViewLayout::List
+        };
+        sim_view.dispatch_json(layout(next)).await.unwrap();
+        sim_view.dispatch_json(layout(next)).await.unwrap();
+        assert_eq!(
+            sim_view.drain_diagnostics().events,
+            [UiMetric::LayoutSwitched]
+        );
+        sim_view
+            .dispatch_json(layout(sim_view_snap.layout))
+            .await
+            .unwrap();
+        sim_view.set_metrics_enabled(false);
+        sim_view.set_metrics_enabled(true);
+        assert_eq!(sim_view.drain_diagnostics(), UiDiagnostics::default());
+        sim_view.set_metrics_enabled(false);
+    }
 
     let sim_editor = ui_app
         .open_view_editor(Some("similar".into()), false)
@@ -2487,20 +2739,19 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
         .as_u64()
         .unwrap();
 
-    thumbs
-        .complete_work_json(
-            decode_task_id,
-            serde_json::to_string(&ThumbnailReply::Decoded {
-                key: key1.clone(),
-                generation: 1,
-                lease_id: "lease-late-1".into(),
-                decoded_bytes: 16 * 1024,
-                cache_bytes: 4 * 1024,
-            })
-            .unwrap(),
-        )
-        .await
-        .expect("complete recovered DecodeThumbnail");
+    deliver_work!(
+        thumbs,
+        decode_task_id,
+        serde_json::to_string(&ThumbnailReply::Decoded {
+            key: key1.clone(),
+            generation: 1,
+            lease_id: "lease-late-1".into(),
+            decoded_bytes: 16 * 1024,
+            cache_bytes: 4 * 1024,
+        })
+        .unwrap(),
+        "complete recovered DecodeThumbnail"
+    );
     let after_decode_pending: serde_json::Value =
         serde_json::from_str(&thumbs.pending_work_json().unwrap()).unwrap();
     assert!(
@@ -2536,16 +2787,15 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
         .expect("ReleaseLease MUST NOT be auto-acknowledged; must stay in pending_work")["task_id"]
         .as_u64()
         .unwrap();
-    thumbs
-        .complete_work_json(
-            release_task_id,
-            serde_json::to_string(&ThumbnailReply::LeaseReleased {
-                lease_id: "lease-late-1".into(),
-            })
-            .unwrap(),
-        )
-        .await
-        .expect("complete ReleaseLease");
+    deliver_work!(
+        thumbs,
+        release_task_id,
+        serde_json::to_string(&ThumbnailReply::LeaseReleased {
+            lease_id: "lease-late-1".into(),
+        })
+        .unwrap(),
+        "complete ReleaseLease"
+    );
     let final_pending: serde_json::Value =
         serde_json::from_str(&thumbs.pending_work_json().unwrap()).unwrap();
     assert!(
@@ -2556,7 +2806,7 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
             .any(|w| w["task_id"].as_u64() == Some(release_task_id)),
         "settled ReleaseLease must be cleared from pending_work"
     );
-    thumbs.close().await;
+    close_thumbnails(&thumbs).await;
 
     // 4. P1 #13: `open_action_center()` returns the ONE shared Arc<TroveUiActionCenter>!
     let ac1 = ui_app.open_action_center().expect("open_action_center #1");
@@ -2633,7 +2883,7 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     .await
     .expect("CloseTab");
     // Wait for `tab_closed` / `DrainTabResources` completion via state stream & close!
-    let ws_close = ws.close().await;
+    let ws_close = close_workspace(&ws).await;
     assert!(
         ws_close.clean,
         "workspace close must be clean: {ws_close:?}"
@@ -2653,7 +2903,7 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
         .open_workspace_with_store(None, Some(ws_store_path.to_str().unwrap().into()))
         .expect("reload workspace from durable store_path");
     assert!(ws_reloaded.snapshot().is_ok());
-    assert!(ws_reloaded.close().await.clean);
+    assert!(close_workspace(&ws_reloaded).await.clean);
 
     // Unwritable workspace store path (replaced with a directory before close!) MUST surface error on close!
     let bad_ws_path = dir.path().join("workspace-persist-fail.json");
@@ -2663,7 +2913,7 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
         .open_workspace_with_store(None, Some(bad_ws_path.to_str().unwrap().into()))
         .expect("open workspace before path becomes unwritable");
     std::fs::create_dir(&bad_ws_path).expect("replace target path with directory");
-    let bad_ws_close = bad_ws.close().await;
+    let bad_ws_close = close_workspace(&bad_ws).await;
     assert!(
         !bad_ws_close.clean && !bad_ws_close.errors.is_empty(),
         "unwritable workspace store MUST report non-clean close: {bad_ws_close:?}"
@@ -2950,6 +3200,11 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         .unwrap();
     let gen2 = open2.generation;
     assert!(gen2 > gen1);
+    // The physical reader is retained until acknowledgement below, while the
+    // public projection must not invite a new attachment to either generation.
+    let retiring: serde_json::Value = serde_json::from_str(&open2.json).unwrap();
+    assert_eq!(retiring["media_generation"].as_u64(), Some(gen2));
+    assert!(retiring.get("active_media_generation").is_none());
     let pending: serde_json::Value =
         serde_json::from_str(&stage.pending_work_json().unwrap()).unwrap();
     let retire_task = pending
@@ -2970,17 +3225,16 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
     );
 
     // Acknowledge NativeMediaRetired -> OpenMedia runs prev_media.close() and opens target 2!
-    stage
-        .complete_work_json(
-            retire_task,
-            serde_json::to_string(&MediaStageReply::NativeMediaRetired {
-                generation: gen1,
-                error: None,
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
+    deliver_work!(
+        stage,
+        retire_task,
+        serde_json::to_string(&MediaStageReply::NativeMediaRetired {
+            generation: gen1,
+            error: None,
+        })
+        .unwrap(),
+        "complete stage work"
+    );
     let _ = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
         v["active_media_generation"].as_u64() == Some(gen2)
     })
@@ -3015,13 +3269,12 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         .unwrap()["task_id"]
         .as_u64()
         .unwrap();
-    stage
-        .complete_work_json(
-            stop_id,
-            serde_json::to_string(&MediaStageReply::AudioStopped { error: None }).unwrap(),
-        )
-        .await
-        .unwrap();
+    deliver_work!(
+        stage,
+        stop_id,
+        serde_json::to_string(&MediaStageReply::AudioStopped { error: None }).unwrap(),
+        "complete stage work"
+    );
     let (_, surf_snap): (_, serde_json::Value) =
         wait_envelope(&mut stage_states, |v: &serde_json::Value| {
             v["close_phase"]["phase"] == "releasing_surfaces"
@@ -3035,13 +3288,12 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         .unwrap()["task_id"]
         .as_u64()
         .unwrap();
-    stage
-        .complete_work_json(
-            surf_id,
-            serde_json::to_string(&MediaStageReply::SurfacesReleased { error: None }).unwrap(),
-        )
-        .await
-        .unwrap();
+    deliver_work!(
+        stage,
+        surf_id,
+        serde_json::to_string(&MediaStageReply::SurfacesReleased { error: None }).unwrap(),
+        "complete stage work"
+    );
     let (_, ack_snap): (_, serde_json::Value) =
         wait_envelope(&mut stage_states, |v: &serde_json::Value| {
             v["close_phase"]["phase"] == "awaiting_backend_ack"
@@ -3057,13 +3309,12 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         .unwrap();
 
     // Send BackendClosed with `acknowledged: false`!
-    stage
-        .complete_work_json(
-            ack_id,
-            r#"{"kind":"backend_closed","acknowledged":false,"error":"mpv unack"}"#.into(),
-        )
-        .await
-        .unwrap();
+    deliver_work!(
+        stage,
+        ack_id,
+        r#"{"kind":"backend_closed","acknowledged":false,"error":"mpv unack"}"#.into(),
+        "complete stage work"
+    );
     let _ = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
         v["close_phase"]["phase"] == "closed"
     })
@@ -5580,16 +5831,21 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     let activity = ui_app
         .open_activity(Some("nas-1".into()), None)
         .expect("open_activity");
-    let act_snap0: serde_json::Value =
-        serde_json::from_str(&activity.snapshot().unwrap().json).unwrap();
+    let initial_activity = activity.snapshot().unwrap();
+    let act_snap0: serde_json::Value = serde_json::from_str(&initial_activity.json).unwrap();
     assert_eq!(act_snap0["can_control_jobs"], false);
 
     ui_app
         .set_management_authorization(true, false, Some("mac-p1-node".into()))
         .await
         .expect("set_management_authorization");
-    let act_snap1: serde_json::Value =
-        serde_json::from_str(&activity.snapshot().unwrap().json).unwrap();
+    let authorized = activity.snapshot().unwrap();
+    assert!(authorized.view_revision > initial_activity.view_revision);
+    assert_eq!(
+        authorized.pending_revision,
+        initial_activity.pending_revision
+    );
+    let act_snap1: serde_json::Value = serde_json::from_str(&authorized.json).unwrap();
     assert_eq!(act_snap1["can_control_jobs"], true);
 
     // Editor opened AFTER management authorization now receives `allow_management_actions: true`!
@@ -5622,42 +5878,41 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
         .expect("list_job_results pending work")["task_id"]
         .as_u64()
         .unwrap();
-    activity
-        .complete_work_json(
-            list_results_task_id,
-            serde_json::to_string(&trove_ui::ActivityReply::JobResultsLoaded {
-                run_command_id: "run-web-88".into(),
-                coverage: trove_ui::ResultsCoverage::Complete,
-                entries: vec![
-                    trove_ui::BatchResultEntry {
-                        target_key: "t1".into(),
-                        outcome: trove_ui::BatchResultOutcome::Added,
-                        projected: true,
-                        quarantined: false,
-                        directory: false,
-                        file_id: Some(w1_f0.clone()),
-                        work_id: Some(w1_id.clone()),
-                        work_ids: vec![w1_id.clone()],
-                    },
-                    trove_ui::BatchResultEntry {
-                        target_key: "t2".into(),
-                        outcome: trove_ui::BatchResultOutcome::Added,
-                        projected: true,
-                        quarantined: false,
-                        directory: false,
-                        file_id: Some("lagging-remote-file".into()),
-                        work_id: None,
-                        work_ids: Vec::new(),
-                    },
-                ],
-                summary: None,
-                next_cursor: None,
-                local_visible_files: Some(BTreeSet::from([w1_f0.clone()])),
-            })
-            .unwrap(),
-        )
-        .await
-        .expect("complete ListJobResults");
+    deliver_work!(
+        activity,
+        list_results_task_id,
+        serde_json::to_string(&trove_ui::ActivityReply::JobResultsLoaded {
+            run_command_id: "run-web-88".into(),
+            coverage: trove_ui::ResultsCoverage::Complete,
+            entries: vec![
+                trove_ui::BatchResultEntry {
+                    target_key: "t1".into(),
+                    outcome: trove_ui::BatchResultOutcome::Added,
+                    projected: true,
+                    quarantined: false,
+                    directory: false,
+                    file_id: Some(w1_f0.clone()),
+                    work_id: Some(w1_id.clone()),
+                    work_ids: vec![w1_id.clone()],
+                },
+                trove_ui::BatchResultEntry {
+                    target_key: "t2".into(),
+                    outcome: trove_ui::BatchResultOutcome::Added,
+                    projected: true,
+                    quarantined: false,
+                    directory: false,
+                    file_id: Some("lagging-remote-file".into()),
+                    work_id: None,
+                    work_ids: Vec::new(),
+                },
+            ],
+            summary: None,
+            next_cursor: None,
+            local_visible_files: Some(BTreeSet::from([w1_f0.clone()])),
+        })
+        .unwrap(),
+        "complete ListJobResults"
+    );
     let batch_ctx_json = activity
         .view_this_batch_context_json()
         .expect("view_this_batch_context_json")
@@ -5811,9 +6066,9 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     assert!(act_close.clean, "activity close: {act_close:?}");
     let conn_close = conn.close().await;
     assert!(conn_close.clean, "conn close: {conn_close:?}");
-    let ws_close = ws.close().await;
+    let ws_close = close_workspace(&ws).await;
     assert!(ws_close.clean, "ws close: {ws_close:?}");
-    let restored_ws_close = restored_ws.close().await;
+    let restored_ws_close = close_workspace(&restored_ws).await;
     assert!(
         restored_ws_close.clean,
         "restored_ws close: {restored_ws_close:?}"
@@ -6993,7 +7248,7 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
     drop(ws_states);
     stage.unbind_workspace();
     let _ = drive_media_stage_close_with_host_acks(&stage).await;
-    let _ = ws.close().await;
+    let _ = close_workspace(&ws).await;
 
     // Bug #8: Portable `TroveUiActivity::close()` MUST honestly drain host-owned
     // `StopWatchJobProgress` directives (clean when acked; non-clean on timeout!).
@@ -7027,16 +7282,15 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
         .expect("start_watch_job_progress pending")["task_id"]
         .as_u64()
         .unwrap();
-    act_clean
-        .complete_work_json(
-            start_task_id,
-            serde_json::to_string(&trove_ui::ActivityReply::WatchAcknowledged {
-                key: watch_key.clone(),
-            })
-            .unwrap(),
-        )
-        .await
-        .expect("ack StartWatchJobProgress");
+    deliver_work!(
+        act_clean,
+        start_task_id,
+        serde_json::to_string(&trove_ui::ActivityReply::WatchAcknowledged {
+            key: watch_key.clone(),
+        })
+        .unwrap(),
+        "ack StartWatchJobProgress"
+    );
 
     let begin_env = act_clean.begin_close().await.expect("begin_close");
     let begin_snap: serde_json::Value = serde_json::from_str(&begin_env.json).unwrap();
@@ -7052,17 +7306,13 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
     let act_for_ack = act_clean.clone();
     let key_for_ack = watch_key.clone();
     let ack_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        act_for_ack
-            .complete_work_json(
-                stop_task_id,
-                serde_json::to_string(&trove_ui::ActivityReply::WatchAcknowledged {
-                    key: key_for_ack,
-                })
+        deliver_work!(
+            act_for_ack,
+            stop_task_id,
+            serde_json::to_string(&trove_ui::ActivityReply::WatchAcknowledged { key: key_for_ack })
                 .unwrap(),
-            )
-            .await
-            .expect("ack StopWatchJobProgress");
+            "ack StopWatchJobProgress"
+        );
     });
     let clean_report = act_clean.close().await;
     ack_task.await.unwrap();
@@ -8485,6 +8735,7 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
         )
         .await
         .expect("dispatch SaveAs on editor1");
+    persist_save_as(&app, &editor1);
 
     let (_, ed1_err_snap) = wait_envelope(&mut ed1_states, |s: &ViewEditorSnapshot| {
         matches!(s.phase, ViewEditorPhase::Error { .. }) && s.pending_save_as.is_some()
@@ -8541,6 +8792,7 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
         .reconcile_pending_save_as()
         .await
         .expect("reconcile_pending_save_as on editor2");
+    persist_save_as(&app, &editor2);
     let (_, ed2_saved) = wait_envelope(&mut ed2_states, |s: &ViewEditorSnapshot| {
         matches!(s.phase, ViewEditorPhase::Saved) && s.pending_save_as.is_none()
     })
@@ -8736,7 +8988,38 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .await
         .expect("record 83_000 ms pause position");
     let persisted_ws_json = ws_init.persist_json().expect("persist workspace json");
-    let _ = ws_init.close().await;
+    let opening: Vec<serde_json::Value> =
+        serde_json::from_str(&ws_init.pending_work_json().unwrap()).unwrap();
+    let mut retired = Vec::new();
+    let (mut cloned, mut opened) = (false, false);
+    for item in opening {
+        let work: trove_ui::WorkspaceWork = serde_json::from_value(item["work"].clone()).unwrap();
+        match work {
+            trove_ui::WorkspaceWork::CloneViewSession { .. } => cloned = true,
+            trove_ui::WorkspaceWork::OpenMediaInPane { pane_id, .. } => {
+                assert_eq!(pane_id, media_pane_id);
+                opened = true;
+            }
+            _ => continue,
+        }
+        let task: UiTaskRef = serde_json::from_value(item).unwrap();
+        assert_eq!(
+            ws_init.work_disposition(task.clone()).unwrap(),
+            UiWorkDisposition::Outstanding
+        );
+        retired.push(task);
+    }
+    assert!(cloned && opened);
+    let report = close_workspace(&ws_init).await;
+    assert!(report.clean && report.errors.is_empty(), "{report:?}");
+    assert_eq!(ws_init.pending_work_json().unwrap(), "[]");
+    for task in retired {
+        assert_eq!(
+            ws_init.work_disposition(task.clone()).unwrap(),
+            UiWorkDisposition::Retired
+        );
+        assert!(!ws_init.acknowledge_work(task).unwrap());
+    }
 
     let ws = app
         .open_workspace(Some(persisted_ws_json))
@@ -10110,6 +10393,7 @@ async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
         )
         .await
         .expect("editor A SaveAs C1");
+    persist_save_as(&app_a, &editor_a);
     let _ = wait_envelope(&mut a_states, |s: &ViewEditorSnapshot| {
         s.pending_save_as
             .as_ref()
@@ -10129,6 +10413,7 @@ async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
         )
         .await
         .expect("editor B SaveAs C2");
+    persist_save_as(&app_a, &editor_b);
     let _ = wait_envelope(&mut b_states, |s: &ViewEditorSnapshot| {
         s.pending_save_as
             .as_ref()
@@ -10148,6 +10433,7 @@ async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
         .reconcile_pending_save_as()
         .await
         .expect("reconcile C1 on editor A");
+    persist_save_as(&app_a, &editor_a);
     let _ = wait_envelope(&mut a_states, |s: &ViewEditorSnapshot| {
         matches!(s.phase, ViewEditorPhase::Saved) && s.pending_save_as.is_none()
     })
@@ -10191,6 +10477,7 @@ async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
         .reconcile_pending_save_as()
         .await
         .expect("reconcile C2 on editor C");
+    persist_save_as(&app_a, &editor_c);
     let _ = wait_envelope(&mut c_states, |s: &ViewEditorSnapshot| {
         matches!(s.phase, ViewEditorPhase::Saved) && s.pending_save_as.is_none()
     })
@@ -10237,6 +10524,7 @@ async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
         )
         .await
         .expect("draft SaveAs on A");
+    persist_save_as(&app_a, &draft_editor_a);
     let _ = wait_envelope(&mut draft_a_states, |s: &ViewEditorSnapshot| {
         s.pending_save_as
             .as_ref()
@@ -10745,27 +11033,375 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
         image.close().await.unwrap();
         let pending: serde_json::Value =
             serde_json::from_str(&stage.pending_work_json().unwrap()).unwrap();
-        let task = pending
+        let task_id = pending
             .as_array()
             .unwrap()
             .iter()
             .find(|w| w["work"]["kind"] == "retire_native_media")
+            .unwrap()["task_id"]
+            .as_u64()
             .unwrap();
-        stage
-            .complete_work_json(
-                task["task_id"].as_u64().unwrap(),
-                serde_json::to_string(&MediaStageReply::NativeMediaRetired {
-                    generation,
-                    error: None,
-                })
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+        deliver_work!(
+            stage,
+            task_id,
+            serde_json::to_string(&MediaStageReply::NativeMediaRetired {
+                generation,
+                error: None,
+            })
+            .unwrap(),
+            "complete RetireNativeMedia"
+        );
     }
     drop(states);
     assert!(drive_media_stage_close_with_host_acks(&stage).await.clean);
     assert!(!stage.adjacent_image_ready());
+    assert!(app.close().await.clean);
+    assert!(library.close().await.media_drained);
+    host.close().await.unwrap();
+}
+
+fn persist_save_as(app: &trove_ffi::TroveUiApp, editor: &trove_ffi::TroveUiViewEditor) {
+    let checkpoint = editor
+        .save_as_checkpoint()
+        .unwrap()
+        .expect("save-as waits for storage");
+    assert_eq!(checkpoint.library_identity, app.save_as_library_identity());
+    let ledger = app.export_pending_save_as_ledger_json().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let path = local.path().join("commands.json");
+    let file = std::fs::File::create(&path).unwrap();
+    std::io::Write::write_all(&mut &file, ledger.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    let committed = std::fs::read_to_string(path).unwrap();
+    assert!(
+        editor
+            .confirm_save_as_checkpoint(checkpoint.token.clone(), Some(committed.clone()))
+            .unwrap()
+    );
+    assert!(
+        !editor
+            .confirm_save_as_checkpoint(checkpoint.token, Some(committed))
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn adjacent_concurrent_close_drains_worker_for_all_callers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = TroveHost::initialize(host_config(tmp.path().join("adj-concurrent")))
+        .await
+        .unwrap();
+    let direct = Library::local(host.files().owner().clone(), WS_P0);
+    let mut targets = Vec::new();
+    for (i, bytes) in [generate_real_png(24, 24), multi_block_png()]
+        .iter()
+        .enumerate()
+    {
+        let name = format!("adj-conc-{i}.png");
+        let (id, file) = seed_file_item(
+            &host,
+            &direct,
+            tmp.path(),
+            &format!("adj-conc:{i}"),
+            &name,
+            bytes,
+            "image/png",
+        )
+        .await;
+        targets.push(MediaOpenTarget {
+            session_id: "images".into(),
+            query_generation: 1,
+            row_id: id.clone(),
+            title: name,
+            work_id: None,
+            artifact_id: None,
+            binding_id: None,
+            file_id: id,
+            expected_hash: file.hash,
+            expected_size: file.size,
+            alias_occurrence: None,
+            media_kind: MediaItemKind::Image,
+        });
+    }
+    let library = TroveLibrary::from_host(host.clone(), WS_P0.into(), LibraryLocation::Local)
+        .await
+        .unwrap();
+    let app = TroveUiApp::from_library(library.clone(), "adj-conc".into(), None).unwrap();
+    let stage = app.open_media_stage("image".into()).unwrap();
+    let mut states = stage.states();
+    stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::OpenSequence {
+                sequence: MediaSequence::Flat { items: targets },
+                group_index: 0,
+                member_index: 0,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    wait_envelope(&mut states, |v: &serde_json::Value| {
+        v["active_media_generation"].as_u64() == Some(1)
+    })
+    .await;
+    let image = TroveImageSession::open(stage.active_media().unwrap().media()).unwrap();
+    image.probe().await.unwrap();
+    let lease = image.reserve_input().unwrap().unwrap();
+    let _ = stage.take_adjacent_image(image.clone()).await.unwrap();
+    lease.finish().unwrap();
+    drop(lease);
+    tokio::time::timeout(DEADLINE, async {
+        while !stage.adjacent_image_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    image.close().await.unwrap();
+
+    // Concurrent `close()` callers must share the winning drain and await the adjacent worker.
+    let ack_stage = stage.clone();
+    let ack_task = tokio::spawn(async move {
+        let mut acknowledged = std::collections::HashSet::new();
+        while let Some(Ok(env)) = states.next().await {
+            let snap: serde_json::Value = serde_json::from_str(&env.json).unwrap();
+            if let Some(items) = snap["pending_work"].as_array() {
+                for item in items {
+                    let task: UiTaskRef = serde_json::from_value(item.clone()).unwrap();
+                    if !acknowledged.insert((task.session_id.clone(), task.generation, task.task_id))
+                    {
+                        continue;
+                    }
+                    let reply = match item["work"]["kind"].as_str() {
+                        Some("stop_audio") => MediaStageReply::AudioStopped { error: None },
+                        Some("release_surfaces") => {
+                            MediaStageReply::SurfacesReleased { error: None }
+                        }
+                        Some("await_backend_close") => MediaStageReply::BackendClosed {
+                            acknowledged: true,
+                            error: None,
+                        },
+                        _ => continue,
+                    };
+                    let res = ack_stage
+                        .complete_work_json(task.clone(), serde_json::to_string(&reply).unwrap())
+                        .await
+                        .unwrap();
+                    if matches!(res.disposition, UiWorkDisposition::Accepted) {
+                        let _ = ack_stage.acknowledge_work(task);
+                    }
+                }
+            }
+            if snap["close_phase"]["phase"] == "closed" {
+                break;
+            }
+        }
+    });
+    let (r1, r2, r3) = tokio::join!(stage.close(), stage.close(), stage.close());
+    ack_task.await.unwrap();
+    assert!(r1.clean, "first close must be clean: {:?}", r1.errors);
+    assert!(r2.clean, "second close must be clean: {:?}", r2.errors);
+    assert!(r3.clean, "third close must be clean: {:?}", r3.errors);
+    assert!(!stage.adjacent_image_ready());
+    assert!(app.close().await.clean);
+    assert!(library.close().await.media_drained);
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn media_stage_playback_follows_set_playback_after_restore_seek_and_eof_rewind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = TroveHost::initialize(host_config(tmp.path().join("playback-order")))
+        .await
+        .unwrap();
+    let direct = Library::local(host.files().owner().clone(), WS_P0);
+    let mp4_bytes = generate_playable_multichunk_mp4(tmp.path(), "clip.mp4", 9);
+    let (file_id, file) = seed_file_item(
+        &host,
+        &direct,
+        tmp.path(),
+        "playback-order:video",
+        "clip.mp4",
+        &mp4_bytes,
+        "video/mp4",
+    )
+    .await;
+    let target = MediaOpenTarget {
+        session_id: "videos".into(),
+        query_generation: 1,
+        row_id: file_id.clone(),
+        title: "clip.mp4".into(),
+        work_id: None,
+        artifact_id: None,
+        binding_id: None,
+        file_id,
+        expected_hash: file.hash,
+        expected_size: file.size,
+        alias_occurrence: None,
+        media_kind: MediaItemKind::Video,
+    };
+    let library = TroveLibrary::from_host(host.clone(), WS_P0.into(), LibraryLocation::Local)
+        .await
+        .unwrap();
+    let app = TroveUiApp::from_library(library.clone(), "playback-order".into(), None).unwrap();
+    let stage = app.open_media_stage("video".into()).unwrap();
+    let mut states = stage.states();
+
+    // 1. Restore paused at 4000ms, then send early Playing intent BEFORE ObserveBackendReady.
+    stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::RestoreTarget {
+                target,
+                position_ms: 4_000,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    wait_envelope(&mut states, |v: &serde_json::Value| {
+        v["active_media_generation"].as_u64() == Some(1)
+    })
+    .await;
+
+    let session = stage.active_media().unwrap().media();
+    let mut requests = session.attach_backend().unwrap();
+    let open_req = tokio::time::timeout(DEADLINE, requests.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(open_req.target.intent, PlaybackIntent::Paused);
+
+    stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::SetPlaybackIntent {
+                media_generation: 1,
+                intent: trove_ui::PlaybackIntent::Playing,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Raw playback_intent is now Playing, yet the bridge MUST NOT issue Play before restore seek!
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        session.snapshot().desired.intent,
+        PlaybackIntent::Paused,
+        "bridge must not issue Play before restore seek completes"
+    );
+
+    // 2. ObserveBackendReady triggers SeekMedia(4000) -> SeekCompleted -> SetPlayback(true).
+    //    `requests` is watch-backed, so Seek(4000) and Play may coalesce into one delivery,
+    //    but generation must advance by +1 (Seek) and sequence by +2 (Seek then Play).
+    stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::ObserveBackendReady {
+                media_generation: 1,
+                duration_ms: Some(10_000),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let play_req = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let req = requests.next().await.unwrap().unwrap();
+            if req.target.intent == PlaybackIntent::Playing {
+                break req;
+            }
+            assert_eq!(
+                req.target.seek_us,
+                Some(4_000_000),
+                "intermediate request before Play must be the restore seek"
+            );
+        }
+    })
+    .await
+    .expect("restore seek followed by Play");
+    assert_eq!(play_req.target.seek_us, Some(4_000_000));
+    assert_eq!(play_req.generation, open_req.generation + 1);
+    assert_eq!(
+        play_req.sequence,
+        open_req.sequence + 2,
+        "Seek(4000) and SetPlayback(true) must execute as two ordered commands"
+    );
+
+    // 3. ObserveEnded pauses; replaying from EOF must issue Seek(0) strictly before Play!
+    stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::ObserveEnded {
+                media_generation: 1,
+                backend_generation: play_req.generation,
+                position_ms: 9_994,
+                duration_ms: Some(10_000),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pause_req = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let req = requests.next().await.unwrap().unwrap();
+            if req.target.intent == PlaybackIntent::Paused {
+                break req;
+            }
+        }
+    })
+    .await
+    .expect("ObserveEnded pauses playback");
+    assert_eq!(pause_req.sequence, play_req.sequence + 1);
+
+    stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::SetPlaybackIntent {
+                media_generation: 1,
+                intent: trove_ui::PlaybackIntent::Playing,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let replay_req = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let req = requests.next().await.unwrap().unwrap();
+            if req.target.intent == PlaybackIntent::Playing {
+                break req;
+            }
+            assert_eq!(
+                req.target.seek_us,
+                Some(0),
+                "intermediate request before EOF replay must be rewind Seek(0)"
+            );
+        }
+    })
+    .await
+    .expect("EOF rewind Seek(0) followed by Play");
+    assert_eq!(replay_req.target.seek_us, Some(0));
+    assert_eq!(replay_req.generation, pause_req.generation + 1);
+    assert_eq!(
+        replay_req.sequence,
+        pause_req.sequence + 2,
+        "EOF rewind Seek(0) and SetPlayback(true) must execute as two ordered commands"
+    );
+
+    let close_req = session.command(MediaCommand::Close).unwrap();
+    session
+        .report_backend(BackendReport {
+            sequence: close_req.sequence,
+            generation: close_req.generation,
+            event: BackendEvent::Closed {
+                result: MediaCloseResult {
+                    first_error: None,
+                    cleanup_errors: Vec::new(),
+                    omitted_cleanup_errors: 0,
+                },
+            },
+        })
+        .unwrap();
+    drop(requests);
+    drop(session);
+    drop(states);
+    assert!(drive_media_stage_close_with_host_acks(&stage).await.clean);
     assert!(app.close().await.clean);
     assert!(library.close().await.media_drained);
     host.close().await.unwrap();
