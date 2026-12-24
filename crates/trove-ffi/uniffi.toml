@@ -21,5 +21,8 @@ cleanup_methods = [
     "TroveUiMediaStage.close",
     "TroveUiThumbnails.close",
     "TroveUiConnection.close",
+    "TroveUiActivity.close",
+    "TroveUiSubscriptions.close",
+    "TroveUiRoutes.close",
     "TroveUiManagement.close",
 ]

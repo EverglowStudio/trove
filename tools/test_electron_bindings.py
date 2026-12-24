@@ -1,0 +1,642 @@
+"""Unit tests for tools/electron-bindings.py (offline, mocked, zero Cargo builds)."""
+from __future__ import annotations
+
+import copy
+import importlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+    electron_bindings = importlib.import_module("electron-bindings")
+
+PLATFORM_REV = "a" * 40
+PLATFORM_SOURCE = f"git+https://github.com/EverglowStudio/weft.git?rev={PLATFORM_REV}#{PLATFORM_REV}"
+
+
+def make_origin(root: Path, platform_root: Path, target_dir: Path) -> dict:
+    uniffi_root = platform_root / "uniffi-rs"
+    return {
+        "trove": {"root": str(root), "revision": "b" * 40},
+        "platform": {"root": str(platform_root), "revision": PLATFORM_REV},
+        "platform_source": PLATFORM_SOURCE,
+        "uniffi": {"root": str(uniffi_root), "revision": "c" * 40},
+        "uniffi_gitlink": "c" * 40,
+        "runtime": {
+            "rust-runtime": "git+https://github.com/EverglowStudio/rust-runtime.git#0.1.0",
+            "rust-state": "git+https://github.com/EverglowStudio/rust-state.git#0.1.0",
+        },
+        "generator_manifest": str(platform_root / "tools/weft-bindgen/Cargo.toml"),
+        "generator_lock": "d" * 64,
+        "cargo_target_directory": str(target_dir),
+        "trove_inputs": {"Cargo.toml": "e" * 64},
+    }
+
+
+def make_raw_host_metadata(root: Path, platform_root: Path, origin: dict) -> dict:
+    uniffi_root = Path(origin["uniffi"]["root"])
+    host_id = "path+file:///tmp/stage/native/hosts/napi#trove-ffi-napi-host@0.0.0"
+    ffi_id = f"path+file://{root}/crates/trove-ffi#trove-ffi@0.1.0"
+    ui_id = f"path+file://{root}/crates/trove-ui#trove-ui@0.1.0"
+    core_id = f"path+file://{root}/crates/trove-core#trove-core@0.1.0"
+    mgmt_id = f"path+file://{root}/crates/trove-management#trove-management@0.1.0"
+    host_crate_id = f"path+file://{root}/crates/trove-host#trove-host@0.1.0"
+
+    packages = [
+        {
+            "id": host_id,
+            "name": "trove-ffi-napi-host",
+            "version": "0.0.0",
+            "manifest_path": str(root / "target/bindings/trove-electron/native/hosts/napi/Cargo.toml"),
+            "source": None,
+        },
+        {
+            "id": ffi_id,
+            "name": "trove-ffi",
+            "version": "0.1.0",
+            "manifest_path": str(root / "crates/trove-ffi/Cargo.toml"),
+            "source": None,
+        },
+        {
+            "id": ui_id,
+            "name": "trove-ui",
+            "version": "0.1.0",
+            "manifest_path": str(root / "crates/trove-ui/Cargo.toml"),
+            "source": None,
+        },
+        {
+            "id": core_id,
+            "name": "trove-core",
+            "version": "0.1.0",
+            "manifest_path": str(root / "crates/trove-core/Cargo.toml"),
+            "source": None,
+        },
+        {
+            "id": mgmt_id,
+            "name": "trove-management",
+            "version": "0.1.0",
+            "manifest_path": str(root / "crates/trove-management/Cargo.toml"),
+            "source": None,
+        },
+        {
+            "id": host_crate_id,
+            "name": "trove-host",
+            "version": "0.1.0",
+            "manifest_path": str(root / "crates/trove-host/Cargo.toml"),
+            "source": None,
+        },
+    ]
+
+    uniffi_ids: dict[str, str] = {}
+    for name in ("uniffi", "uniffi_core", "uniffi_macros", "uniffi_pipeline"):
+        pkg_id = f"{PLATFORM_SOURCE}#{name}@0.32.1"
+        uniffi_ids[name] = pkg_id
+        packages.append(
+            {
+                "id": pkg_id,
+                "name": name,
+                "version": "0.32.1",
+                "manifest_path": str(uniffi_root / name / "Cargo.toml"),
+                "source": PLATFORM_SOURCE,
+            }
+        )
+
+    weft_ids: dict[str, str] = {}
+    for name in ("weft-core", "weft-media", "weft-archive", "weft-file-host", "weft-ingest"):
+        pkg_id = f"{PLATFORM_SOURCE}#{name}@0.1.0"
+        weft_ids[name] = pkg_id
+        packages.append(
+            {
+                "id": pkg_id,
+                "name": name,
+                "version": "0.1.0",
+                "manifest_path": str(platform_root / "crates" / name / "Cargo.toml"),
+                "source": PLATFORM_SOURCE,
+            }
+        )
+
+    connectrpc_id = f"{PLATFORM_SOURCE}#connectrpc@0.9.0"
+    packages.append(
+        {
+            "id": connectrpc_id,
+            "name": "connectrpc",
+            "version": "0.9.0",
+            "manifest_path": str(platform_root / "connect-rust/connectrpc/Cargo.toml"),
+            "source": PLATFORM_SOURCE,
+        }
+    )
+
+    runtime_ids: dict[str, str] = {}
+    for name, pkg_id in origin["runtime"].items():
+        runtime_ids[name] = pkg_id
+        packages.append(
+            {
+                "id": pkg_id,
+                "name": name,
+                "version": "0.1.0",
+                "manifest_path": str(platform_root / name / "Cargo.toml"),
+                "source": f"git+https://github.com/EverglowStudio/{name}.git?rev={PLATFORM_REV}#{PLATFORM_REV}",
+            }
+        )
+
+    def dep(name: str, pkg_id: str) -> dict:
+        return {"name": name.replace("-", "_"), "pkg": pkg_id, "dep_kinds": [{"kind": None, "target": None}]}
+
+    nodes = [
+        {
+            "id": host_id,
+            "features": [],
+            "deps": [dep("trove_ffi", ffi_id), dep("uniffi", uniffi_ids["uniffi"])],
+        },
+        {
+            "id": ffi_id,
+            "features": ["native-file-bindings", "owned-byte-bindings"],
+            "deps": [
+                dep("trove_ui", ui_id),
+                dep("trove_core", core_id),
+                dep("trove_management", mgmt_id),
+                dep("trove_host", host_crate_id),
+                dep("uniffi", uniffi_ids["uniffi"]),
+                dep("weft_core", weft_ids["weft-core"]),
+                dep("weft_media", weft_ids["weft-media"]),
+                dep("weft_archive", weft_ids["weft-archive"]),
+                dep("rust_runtime", runtime_ids["rust-runtime"]),
+                dep("rust_state", runtime_ids["rust-state"]),
+            ],
+        },
+        {"id": ui_id, "features": [], "deps": [dep("trove_core", core_id), dep("rust_state", runtime_ids["rust-state"])]},
+        {"id": core_id, "features": [], "deps": [dep("weft_core", weft_ids["weft-core"]), dep("connectrpc", connectrpc_id)]},
+        {"id": mgmt_id, "features": [], "deps": [dep("trove_core", core_id), dep("connectrpc", connectrpc_id)]},
+        {
+            "id": host_crate_id,
+            "features": [],
+            "deps": [
+                dep("trove_management", mgmt_id),
+                dep("weft_file_host", weft_ids["weft-file-host"]),
+                dep("weft_ingest", weft_ids["weft-ingest"]),
+            ],
+        },
+        {
+            "id": uniffi_ids["uniffi"],
+            "features": [],
+            "deps": [
+                dep("uniffi_core", uniffi_ids["uniffi_core"]),
+                dep("uniffi_macros", uniffi_ids["uniffi_macros"]),
+                dep("uniffi_pipeline", uniffi_ids["uniffi_pipeline"]),
+            ],
+        },
+        {"id": uniffi_ids["uniffi_core"], "features": [], "deps": []},
+        {"id": uniffi_ids["uniffi_macros"], "features": [], "deps": []},
+        {"id": uniffi_ids["uniffi_pipeline"], "features": [], "deps": []},
+        {"id": weft_ids["weft-core"], "features": [], "deps": []},
+        {"id": weft_ids["weft-media"], "features": [], "deps": []},
+        {"id": weft_ids["weft-archive"], "features": ["native-libarchive"], "deps": []},
+        {"id": weft_ids["weft-file-host"], "features": [], "deps": []},
+        {"id": weft_ids["weft-ingest"], "features": [], "deps": []},
+        {"id": connectrpc_id, "features": [], "deps": []},
+        {"id": runtime_ids["rust-runtime"], "features": [], "deps": []},
+        {"id": runtime_ids["rust-state"], "features": [], "deps": []},
+    ]
+    return {"packages": packages, "resolve": {"root": host_id, "nodes": nodes}}
+
+
+def populate_generated_package(package: Path, *, manifest_features: list[str] | None = None) -> None:
+    rel_ffi = "../../../../../../crates/trove-ffi"
+    if manifest_features is not None:
+        features_toml = ", ".join(json.dumps(f) for f in manifest_features)
+        ffi_dep = f'trove_ffi = {{ package = "trove-ffi", path = "{rel_ffi}", features = [{features_toml}] }}\n'
+    else:
+        ffi_dep = f'trove_ffi = {{ package = "trove-ffi", path = "{rel_ffi}" }}\n'
+    files = {
+        "src/index.node.js": 'export * from "./ffi/node/index.js";\n',
+        "src/ffi/node/index.js": "export const TroveUiApp = {};\n",
+        "src/ffi/node/index.d.ts": "export class TroveUiApp {}\n",
+        "src/ffi/node/platform.js": "export function loadNative() {}\n",
+        "src/ffi/node/platform.d.ts": "export function loadNative(): unknown;\n",
+        "src/ffi/components/trove_ffi/index.d.ts": (
+            "export class TroveLibrary {\n"
+            "  static connectDaemon(): Promise<TroveLibrary>;\n"
+            "  static openExisting(): Promise<TroveLibrary>;\n"
+            "  static initializeLocal(): Promise<TroveLibrary>;\n"
+            "}\n"
+            "export class TroveMediaSession {\n"
+            "  static openFile(path: string): Promise<TroveMediaSession>;\n"
+            "}\n"
+            "export class TroveMediaBuffer {\n"
+            "  copyBytes(): Uint8Array;\n"
+            "}\n"
+            "export class TroveUiApp {\n"
+            "  attachManagementUnix(): unknown;\n"
+            "  openSubscriptions(): unknown;\n"
+            "  openRoutes(): unknown;\n"
+            "}\n"
+        ),
+        "native/node.rs": (
+            "// generated N-API glue\n"
+            "fn uniffi_trove_ffi_fn_constructor_trovelibrary_connect_daemon() {}\n"
+            "fn uniffi_trove_ffi_fn_method_trovemediabuffer_copy_bytes() {}\n"
+        ),
+        "native/hosts/napi/Cargo.toml": (
+            '[package]\nname = "trove-ffi-napi-host"\nversion = "0.0.0"\n\n'
+            f"[dependencies]\n{ffi_dep}"
+        ),
+        "native/hosts/napi/Cargo.lock": "version = 4\n",
+    }
+    for rel, content in files.items():
+        path = package / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    addon = package / "artifacts/node/trove_ffi_napi_host.node"
+    addon.parent.mkdir(parents=True, exist_ok=True)
+    addon.write_bytes(b"\xcf\xfa\xed\xfeFAKE_NODE_BINARY")
+
+
+class ElectronBindingsTests(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = base / "trove"
+        self.platform = base / "weft"
+        self.target = self.root / "target"
+        self.package = self.target / "bindings/trove-electron"
+        self.receipt = self.root / ".artifacts/electron/bindings.json"
+        self.manifest = self.root / "crates/trove-ffi/Cargo.toml"
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "Cargo.toml").write_text("[workspace]\n")
+        (self.root / "Cargo.lock").write_text("version = 4\n")
+        for crate_name in ("trove-ffi", "trove-ui", "trove-core", "trove-management", "trove-host"):
+            cdir = self.root / "crates" / crate_name
+            (cdir / "src").mkdir(parents=True, exist_ok=True)
+            (cdir / "Cargo.toml").write_text(f'[package]\nname = "{crate_name}"\n')
+            (cdir / "src/lib.rs").write_text(f"// {crate_name}\n")
+        (self.manifest.parent / "uniffi.toml").write_text("[bindings.lifecycle]\n")
+        proto = self.root / "proto/trove/management/v1/management.proto"
+        proto.parent.mkdir(parents=True, exist_ok=True)
+        proto.write_text('syntax = "proto3";\npackage trove.management.v1;\n')
+        self.platform.mkdir(parents=True)
+
+        self.origin = make_origin(self.root, self.platform, self.target)
+        self.raw_metadata = make_raw_host_metadata(self.root, self.platform, self.origin)
+
+        self.enterContext(patch.object(electron_bindings, "ROOT", self.root))
+        self.enterContext(patch.object(electron_bindings, "PACKAGE", self.package))
+        self.enterContext(patch.object(electron_bindings, "RECEIPT", self.receipt))
+        self.enterContext(patch.object(electron_bindings, "MANIFEST", self.manifest))
+
+    def test_build_command_uses_exact_node_target_features_and_disjoint_cache(self):
+        generator = self.target / "binding-cache/generator/weft-bindgen"
+        debug_cmd = electron_bindings.build_command(generator, self.target, profile="debug")
+        self.assertEqual(debug_cmd[:3], [str(generator), "artifacts", "build"])
+        self.assertEqual(debug_cmd[debug_cmd.index("--target") + 1], "node")
+        self.assertEqual(
+            debug_cmd[debug_cmd.index("--cargo-feature") + 1],
+            "native-file-bindings,owned-byte-bindings",
+        )
+        self.assertIn("--managed-layout", debug_cmd)
+        self.assertIn("--no-format", debug_cmd)
+        self.assertEqual(debug_cmd[debug_cmd.index("--crate") + 1], "trove_ffi")
+        self.assertEqual(Path(debug_cmd[debug_cmd.index("--manifest-path") + 1]), self.manifest)
+        package_dir = Path(debug_cmd[debug_cmd.index("--package-dir") + 1])
+        napi_cache = Path(debug_cmd[debug_cmd.index("--napi-target-dir") + 1])
+        self.assertEqual(package_dir, self.package)
+        self.assertEqual(napi_cache, self.target / "binding-cache/trove-electron")
+        self.assertFalse(napi_cache.is_relative_to(package_dir) or package_dir.is_relative_to(napi_cache))
+        self.assertNotIn("--release", debug_cmd)
+
+        release_cmd = electron_bindings.build_command(generator, self.target, profile="release")
+        self.assertIn("--release", release_cmd)
+
+        with self.assertRaises(ValueError):
+            electron_bindings.build_command(generator, self.target, profile="custom")
+
+    def test_parse_args_and_profile_resolution(self):
+        args_before = electron_bindings.parse_args(["--offline", "build", "--release"])
+        self.assertTrue(args_before.offline)
+        self.assertEqual(electron_bindings.resolve_profile(args_before), "release")
+
+        args_after = electron_bindings.parse_args(["build", "--offline", "--profile", "release"])
+        self.assertTrue(args_after.offline)
+        self.assertEqual(electron_bindings.resolve_profile(args_after), "release")
+
+        args_default = electron_bindings.parse_args(["build"])
+        self.assertFalse(args_default.offline)
+        self.assertEqual(electron_bindings.resolve_profile(args_default), "debug")
+
+        args_check = electron_bindings.parse_args(["check", "--offline"])
+        self.assertEqual(args_check.command, "check")
+        self.assertTrue(args_check.offline)
+
+        args_conflict = electron_bindings.parse_args(["build", "--release", "--profile", "debug"])
+        with self.assertRaises(ValueError):
+            electron_bindings.resolve_profile(args_conflict)
+
+    def test_derive_host_feature_args_from_manifest_or_build_argv(self):
+        # Case 1: features passed via CLI argv, not in Cargo.toml -> derived into --features args.
+        populate_generated_package(self.package)
+        argv = electron_bindings.build_command(Path("weft-bindgen"), self.target, profile="release")
+        feats, args = electron_bindings.derive_host_feature_args(self.package / electron_bindings.HOST, argv)
+        self.assertEqual(feats, ["native-file-bindings", "owned-byte-bindings"])
+        self.assertEqual(args, ["--features", "trove_ffi/native-file-bindings,trove_ffi/owned-byte-bindings"])
+
+        # Case 2: features declared directly in host Cargo.toml -> zero redundant CLI --features injected!
+        populate_generated_package(
+            self.package, manifest_features=["native-file-bindings", "owned-byte-bindings"]
+        )
+        feats2, args2 = electron_bindings.derive_host_feature_args(
+            self.package / electron_bindings.HOST, ["weft-bindgen", "artifacts", "build", "--target", "node"]
+        )
+        self.assertEqual(set(feats2), {"native-file-bindings", "owned-byte-bindings"})
+        self.assertEqual(args2, [])
+
+        # Case 3: host Cargo.toml pointing at wrong path fails immediately.
+        host_toml = self.package / electron_bindings.HOST
+        host_toml.write_text(
+            '[package]\nname = "trove-ffi-napi-host"\n[dependencies]\n'
+            'trove_ffi = { package = "trove-ffi", path = "/tmp/other-trove-ffi" }\n'
+        )
+        with self.assertRaises(RuntimeError):
+            electron_bindings.parse_host_manifest(host_toml)
+
+    def test_validate_host_enforces_edge_features_and_all_reachable_weft_crates(self):
+        with patch.object(electron_bindings, "metadata", return_value=copy.deepcopy(self.raw_metadata)):
+            graph = electron_bindings.host_graph(offline=True, feature_args=())
+        electron_bindings.validate_host(self.origin, graph)
+
+        # P1-4 #1: Missing direct `host -> trove-ffi` dependency edge MUST be rejected!
+        no_edge = copy.deepcopy(graph)
+        for node in no_edge["resolve"]["nodes"]:
+            if node["id"] == "<generated-host>":
+                node["deps"] = [d for d in node["deps"] if "trove-ffi" not in d["pkg"]]
+        with self.assertRaises(RuntimeError):
+            electron_bindings.validate_host(self.origin, no_edge)
+
+        # P1-4 #2: Missing `native-file-bindings` or `owned-byte-bindings` on resolved `trove-ffi` node MUST be rejected!
+        for missing_feature in ("native-file-bindings", "owned-byte-bindings"):
+            bad = copy.deepcopy(graph)
+            for node in bad["resolve"]["nodes"]:
+                if "trove-ffi" in node["id"]:
+                    node["features"] = [f for f in node["features"] if f != missing_feature]
+            with self.subTest(missing_feature=missing_feature), self.assertRaises(RuntimeError):
+                electron_bindings.validate_host(self.origin, bad)
+
+        # P1-4 #3: Missing `weft-archive/native-libarchive` activation MUST be rejected!
+        no_libarchive = copy.deepcopy(graph)
+        for node in no_libarchive["resolve"]["nodes"]:
+            if "weft-archive" in node["id"]:
+                node["features"] = []
+        with self.assertRaises(RuntimeError):
+            electron_bindings.validate_host(self.origin, no_libarchive)
+
+        # P1-4 #4: Mismatched source on ANY reachable Weft crate (`weft-archive`, `weft-file-host`,
+        #          `weft-ingest`, `connectrpc`, `weft-core`, `weft-media`, `uniffi*`) MUST be rejected!
+        stale_source = "git+https://github.com/EverglowStudio/weft.git?rev=" + ("f" * 40) + "#" + ("f" * 40)
+        for crate_name in (
+            "uniffi",
+            "uniffi_core",
+            "uniffi_macros",
+            "uniffi_pipeline",
+            "weft-core",
+            "weft-media",
+            "weft-archive",
+            "weft-file-host",
+            "weft-ingest",
+            "connectrpc",
+        ):
+            bad = copy.deepcopy(graph)
+            for pkg in bad["packages"]:
+                if pkg["name"] == crate_name:
+                    pkg["source"] = stale_source
+            with self.subTest(crate=crate_name), self.assertRaises(RuntimeError):
+                electron_bindings.validate_host(self.origin, bad)
+
+        # Reject mismatched trove-ffi manifest or external source.
+        bad_ffi_path = copy.deepcopy(graph)
+        for pkg in bad_ffi_path["packages"]:
+            if pkg["name"] == "trove-ffi":
+                pkg["manifest_path"] = str(self.root / "other/trove-ffi/Cargo.toml")
+        with self.assertRaises(RuntimeError):
+            electron_bindings.validate_host(self.origin, bad_ffi_path)
+
+        # Reject mismatched pinned rust-runtime / rust-state IDs.
+        for rt_name in ("rust-runtime", "rust-state"):
+            bad = copy.deepcopy(graph)
+            for pkg in bad["packages"]:
+                if pkg["name"] == rt_name:
+                    pkg["id"] = f"registry+crates-io#{rt_name}@0.1.0"
+            with self.subTest(runtime=rt_name), self.assertRaises(RuntimeError):
+                electron_bindings.validate_host(self.origin, bad)
+
+        # Reject duplicate package entry.
+        dup = copy.deepcopy(graph)
+        dup["packages"].append(copy.deepcopy(dup["packages"][-1]))
+        with self.assertRaises(RuntimeError):
+            electron_bindings.validate_host(self.origin, dup)
+
+    def test_verify_compiled_feature_surface_rejects_missing_or_wrong_feature_exports(self):
+        populate_generated_package(self.package)
+        electron_bindings.verify_compiled_feature_surface()
+
+        dts_path = self.package / "src/ffi/components/trove_ffi/index.d.ts"
+        original_dts = dts_path.read_text()
+
+        # Missing `native-file-bindings` symbol (`connectDaemon`) -> fails!
+        dts_path.write_text(original_dts.replace("connectDaemon", "removedSymbol"))
+        with self.assertRaises(RuntimeError):
+            electron_bindings.verify_compiled_feature_surface()
+
+        # Missing `owned-byte-bindings` symbol (`copyBytes`) -> fails!
+        dts_path.write_text(original_dts.replace("copyBytes", "removedCopy"))
+        with self.assertRaises(RuntimeError):
+            electron_bindings.verify_compiled_feature_surface()
+
+        # Presence of forbidden non-owned-byte symbol (`copyInto`) -> fails!
+        dts_path.write_text(original_dts + "\nexport function copyInto(): void;\n")
+        with self.assertRaises(RuntimeError):
+            electron_bindings.verify_compiled_feature_surface()
+        dts_path.write_text(original_dts)
+
+        # Missing feature symbol in generated `native/node.rs` -> fails!
+        node_rs = self.package / "native/node.rs"
+        original_rs = node_rs.read_text()
+        node_rs.write_text(original_rs.replace("copy_bytes", "copy_into"))
+        with self.assertRaises(RuntimeError):
+            electron_bindings.verify_compiled_feature_surface()
+
+    def test_check_plan_rejects_feature_target_profile_or_uniffi_toml_drift(self):
+        populate_generated_package(self.package)
+        argv = electron_bindings.build_command(Path("weft-bindgen"), self.target, profile="release")
+        with patch.object(electron_bindings, "metadata", return_value=copy.deepcopy(self.raw_metadata)):
+            plan = electron_bindings.build_plan("release", offline=True, build_argv=argv)
+        electron_bindings.check_plan(plan, self.origin)
+
+        for field, bad_value in (
+            ("target", "wasm"),
+            ("profile", "bench"),
+            ("cargo_features", ["native-file-bindings"]),
+            ("host_feature_args", ["--features", "trove_ffi/native-file-bindings"]),
+            ("artifact", "artifacts/browser/trove.wasm"),
+            ("build_argv", ["weft-bindgen", "artifacts", "build", "--target", "node", "--release"]),
+        ):
+            bad_plan = copy.deepcopy(plan)
+            bad_plan[field] = bad_value
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                electron_bindings.check_plan(bad_plan, self.origin)
+
+        (self.manifest.parent / "uniffi.toml").unlink()
+        with self.assertRaises(RuntimeError):
+            electron_bindings.check_plan(plan, self.origin)
+
+    def test_build_writes_receipt_and_check_detects_transitive_crate_proto_and_artifact_drift(self):
+        fake_generator = self.target / "binding-cache/generator/weft-bindgen"
+        fake_generator.parent.mkdir(parents=True, exist_ok=True)
+        fake_generator.write_text("#!/bin/sh\nexit 0\n")
+        fake_generator.chmod(0o700)
+
+        captured_argv: list[str] = []
+
+        def fake_run_build(argv: list[str], evidence: Path, env: dict[str, str]) -> None:
+            captured_argv.extend(argv)
+            self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+            populate_generated_package(self.package)
+            electron_bindings.write(evidence / "bindings.json", {"argv": argv, "exit_code": 0})
+
+        with (
+            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
+            patch.object(electron_bindings, "owned_target", return_value=self.target),
+            patch.object(electron_bindings, "build_generator", return_value=fake_generator),
+            patch.object(electron_bindings, "run_build", side_effect=fake_run_build),
+            patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
+            patch.object(sys, "stdout", io.StringIO()) as stdout,
+        ):
+            args = electron_bindings.parse_args(["--offline", "build", "--release"])
+            electron_bindings.build(args)
+            self.assertEqual(stdout.getvalue().strip(), str(self.package))
+
+        self.assertIn("--release", captured_argv)
+        self.assertEqual(
+            captured_argv[captured_argv.index("--cargo-feature") + 1],
+            "native-file-bindings,owned-byte-bindings",
+        )
+        self.assertTrue(self.receipt.is_file())
+        receipt = json.loads(self.receipt.read_text())
+        self.assertEqual(receipt["schema"], electron_bindings.RECEIPT_SCHEMA)
+        self.assertEqual(receipt["build"], "passed")
+        self.assertEqual(receipt["plan"]["profile"], "release")
+        self.assertEqual(receipt["artifacts"]["entry"], "src/index.node.js")
+        self.assertEqual(receipt["artifacts"]["types"], "src/ffi/node/index.d.ts")
+        self.assertEqual(receipt["artifacts"]["node_addon"], "artifacts/node/trove_ffi_napi_host.node")
+
+        # Verify P1-5: ALL reachable local workspace crates & shared proto files are covered in receipt!
+        covered_names = {entry["name"] for entry in receipt["workspace_inputs"]["covered_crates"]}
+        self.assertEqual(
+            covered_names,
+            {"trove-core", "trove-ffi", "trove-host", "trove-management", "trove-ui"},
+        )
+        self.assertEqual(receipt["workspace_inputs"]["proto_roots"], ["proto"])
+        self.assertIn("proto/trove/management/v1/management.proto", receipt["workspace_inputs"]["files"])
+        self.assertIn("crates/trove-management/src/lib.rs", receipt["workspace_inputs"]["files"])
+        self.assertIn("crates/trove-host/src/lib.rs", receipt["workspace_inputs"]["files"])
+
+        # Clean check passes.
+        with (
+            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
+            patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
+            patch.object(sys, "stdout", io.StringIO()) as stdout,
+        ):
+            electron_bindings.check(offline=True)
+            self.assertIn("receipt sha256=", stdout.getvalue())
+
+        # P1-5 Drift A: Mutating a transitive local workspace crate (`crates/trove-management/src/lib.rs`) fails check!
+        mgmt_src = self.root / "crates/trove-management/src/lib.rs"
+        original_mgmt = mgmt_src.read_text()
+        mgmt_src.write_text(original_mgmt + "// uncommitted edit\n")
+        with (
+            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
+            patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
+            self.assertRaises(RuntimeError),
+        ):
+            electron_bindings.check(offline=True)
+        mgmt_src.write_text(original_mgmt)
+
+        # P1-5 Drift B: Mutating a shared `proto/**/*.proto` file fails check!
+        proto_file = self.root / "proto/trove/management/v1/management.proto"
+        original_proto = proto_file.read_text()
+        proto_file.write_text(original_proto + "// proto schema edit\n")
+        with (
+            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
+            patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
+            self.assertRaises(RuntimeError),
+        ):
+            electron_bindings.check(offline=True)
+        proto_file.write_text(original_proto)
+
+        # Drift C: Mutating the generated `.node` binary fails check.
+        addon_path = self.package / "artifacts/node/trove_ffi_napi_host.node"
+        original_addon = addon_path.read_bytes()
+        addon_path.write_bytes(original_addon + b"tampered")
+        with (
+            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
+            patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
+            self.assertRaises(RuntimeError),
+        ):
+            electron_bindings.check(offline=True)
+        addon_path.write_bytes(original_addon)
+
+        # Drift D: Changed platform/crate sources fail check.
+        drifted_origin = copy.deepcopy(self.origin)
+        drifted_origin["trove_inputs"]["Cargo.toml"] = "0" * 64
+        with (
+            patch.object(electron_bindings, "sources", return_value=drifted_origin),
+            patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
+            self.assertRaises(RuntimeError),
+        ):
+            electron_bindings.check(offline=True)
+
+        # Drift E: Duplicate `.node` binary fails check.
+        extra_addon = self.package / "artifacts/node/extra.node"
+        extra_addon.write_bytes(b"extra")
+        with (
+            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
+            patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
+            self.assertRaises(RuntimeError),
+        ):
+            electron_bindings.check(offline=True)
+        extra_addon.unlink()
+
+        # Drift F: Missing receipt fails check.
+        self.receipt.unlink()
+        with self.assertRaises(RuntimeError):
+            electron_bindings.check(offline=True)
+
+    def test_build_refuses_receipt_when_sources_or_proto_change_during_build(self):
+        fake_generator = self.target / "binding-cache/generator/weft-bindgen"
+        fake_generator.parent.mkdir(parents=True, exist_ok=True)
+        fake_generator.write_text("#!/bin/sh\nexit 0\n")
+        fake_generator.chmod(0o700)
+
+        proto_file = self.root / "proto/trove/management/v1/management.proto"
+
+        def mutate_proto_during_build(argv: list[str], evidence: Path, env: dict[str, str]) -> None:
+            populate_generated_package(self.package)
+            proto_file.write_text(proto_file.read_text() + "// mutated mid-build\n")
+
+        with (
+            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
+            patch.object(electron_bindings, "owned_target", return_value=self.target),
+            patch.object(electron_bindings, "build_generator", return_value=fake_generator),
+            patch.object(electron_bindings, "run_build", side_effect=mutate_proto_during_build),
+            patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
+            self.assertRaises(RuntimeError),
+        ):
+            args = electron_bindings.parse_args(["--offline", "build"])
+            electron_bindings.build(args)
+        self.assertFalse(self.receipt.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

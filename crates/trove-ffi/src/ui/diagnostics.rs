@@ -90,6 +90,8 @@ diagnostics!(
     TroveUiThumbnails,
     TroveUiConnection,
     TroveUiActivity,
+    TroveUiSubscriptions,
+    TroveUiRoutes,
 );
 
 #[uniffi::export]

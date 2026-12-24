@@ -11,14 +11,14 @@ use rust_runtime::{
     BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SharedTask, SyncOutsideWasm,
 };
 use rust_state::{
-    ActorError, Admission, Command, Effect, Engine, Event, EventLog, Pending, RuntimeFeature,
-    Store, TaskId,
+    ActorError, Admission, Command, Effect, Engine, Event, EventLog, Input, Pending,
+    RuntimeFeature, Store, TaskId,
 };
 use serde::Serialize;
 use std::{
     future::Future,
     num::NonZeroUsize,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::watch;
 
@@ -27,6 +27,111 @@ const RECEIPT_CAPACITY: usize = 512;
 
 pub(crate) trait ClosableSession: SendOutsideWasm + SyncOutsideWasm {
     fn close_erased(&self) -> BoxFuture<'_, UiCloseReport>;
+}
+
+/// Observer for host-driven sessions whose work payloads may contain write-only
+/// secrets (subscribe URLs, tokens, import payloads) that must never enter
+/// `Engine`'s external `Pending` book, snapshots, or `facts()` streams.
+pub(super) trait PrivateWorkObserver<W>: SendOutsideWasm + SyncOutsideWasm {
+    fn on_effect_run(&self, id: TaskId, work: &W);
+    /// Returns `true` when `work.cancel_task` should be emitted to `facts()`.
+    fn on_effect_cancel(&self, id: TaskId) -> bool;
+    fn on_received(&self, id: TaskId);
+    fn format_work_fact(&self, id: TaskId, work: &W) -> Option<UiFactEvent>;
+}
+
+trait ViewProjector<V>: SendOutsideWasm {
+    fn project(&self, view: &V) -> Result<String, serde_json::Error>;
+}
+
+impl<V, F> ViewProjector<V> for F
+where
+    F: Fn(&V) -> Result<String, serde_json::Error> + SendOutsideWasm,
+{
+    fn project(&self, view: &V) -> Result<String, serde_json::Error> {
+        self(view)
+    }
+}
+
+struct RepublishState<V> {
+    view: V,
+    sequence: u64,
+    revision: u64,
+    view_revision: u64,
+    generation: fn(&V) -> u64,
+    layout: Layout,
+    serialize: Box<dyn ViewProjector<V>>,
+    views: rows::Sender,
+    facts: EventLog<UiFactEvent>,
+    session: Arc<str>,
+}
+
+impl<V> RepublishState<V> {
+    fn publish_now(&mut self, views: &rows::Sender) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| UiFfiError::Internal {
+                message: "snapshot revision overflow".into(),
+            })?;
+        let json = self
+            .serialize
+            .project(&self.view)
+            .map_err(UiFfiError::serialization)?;
+        let snapshot = UiSnapshotEnvelope {
+            decision_json: None,
+            sequence: self.sequence,
+            revision: self.revision,
+            view_revision: self.view_revision,
+            pending_revision: 0,
+            event_cursor: self.facts.cursor(),
+            generation: (self.generation)(&self.view),
+            json,
+        };
+        let published = Frame::new(
+            snapshot.clone(),
+            self.layout,
+            &self.session,
+            views.borrow().as_deref(),
+        )?;
+        views.send_replace(Some(published));
+        Ok(snapshot)
+    }
+
+    fn publish_if_changed(&mut self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let current = self.views.borrow().clone().ok_or(UiFfiError::Closed)?;
+        let next_json = self
+            .serialize
+            .project(&self.view)
+            .map_err(UiFfiError::serialization)?;
+        if next_json == current.full.json {
+            return Ok(current.full.clone());
+        }
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| UiFfiError::Internal {
+                message: "snapshot revision overflow".into(),
+            })?;
+        let snapshot = UiSnapshotEnvelope {
+            decision_json: None,
+            sequence: self.sequence,
+            revision: self.revision,
+            view_revision: self.view_revision,
+            pending_revision: 0,
+            event_cursor: self.facts.cursor(),
+            generation: (self.generation)(&self.view),
+            json: next_json,
+        };
+        let published = Frame::new(
+            snapshot.clone(),
+            self.layout,
+            &self.session,
+            Some(current.as_ref()),
+        )?;
+        self.views.send_replace(Some(published));
+        Ok(snapshot)
+    }
 }
 
 pub(super) enum Delivery<S: RuntimeFeature> {
@@ -83,6 +188,7 @@ pub(super) struct UiSession<S: RuntimeFeature> {
     views: Views,
     facts: EventLog<UiFactEvent>,
     acknowledged: watch::Sender<()>,
+    republish: Option<Arc<Mutex<RepublishState<S::View>>>>,
     close: Arc<OnceLock<SharedTask<UiCloseReport>>>,
 }
 
@@ -95,6 +201,7 @@ impl<S: RuntimeFeature> Clone for UiSession<S> {
             views: self.views.clone(),
             facts: self.facts.clone(),
             acknowledged: self.acknowledged.clone(),
+            republish: self.republish.clone(),
             close: self.close.clone(),
         }
     }
@@ -284,8 +391,147 @@ where
             views,
             facts,
             acknowledged: watch::channel(()).0,
+            republish: None,
             close: Arc::default(),
         })
+    }
+
+    /// Start a session backed by `Engine` whose host work is privately owned and
+    /// redacted by `observer`. `Engine` never retains work in its external `Pending`
+    /// book, and `facts()`/`snapshot()` only ever receive observer-redacted payloads.
+    pub(super) fn start_private_host<Fut, Ser>(
+        store: Store<S>,
+        generation: fn(&S::View) -> u64,
+        serialize: Ser,
+        layout: Layout,
+        observer: Arc<dyn PrivateWorkObserver<S::Work>>,
+        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
+    ) -> Result<Self, UiFfiError>
+    where
+        S::View: Clone,
+        Ser: Fn(&S::View) -> Result<String, serde_json::Error> + SendOutsideWasm + 'static,
+        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
+    {
+        let uuid = uuid::Uuid::now_v7();
+        let session: Arc<str> = uuid.to_string().into();
+        let owner = uuid.as_u128() as u64;
+        let seq = store.sequence();
+        let builder = Engine::from_store(store)?.mailbox(64);
+        let initial_view = builder.view().clone();
+        let initial = UiSnapshotEnvelope {
+            decision_json: None,
+            sequence: seq,
+            revision: 0,
+            view_revision: 0,
+            pending_revision: 0,
+            event_cursor: 0,
+            generation: generation(&initial_view),
+            json: serialize(&initial_view).map_err(UiFfiError::serialization)?,
+        };
+        let (tx, views) = watch::channel(Some(Frame::new(initial, layout, &session, None)?));
+        let facts = EventLog::new(NonZeroUsize::new(EVENT_CAPACITY).unwrap());
+        let republish = Arc::new(Mutex::new(RepublishState {
+            view: initial_view,
+            sequence: seq,
+            revision: 0,
+            view_revision: 0,
+            generation,
+            layout,
+            serialize: Box::new(serialize),
+            views: tx.clone(),
+            facts: facts.clone(),
+            session: session.clone(),
+        }));
+        let output = Output {
+            views: tx,
+            facts: facts.clone(),
+        };
+        let obs_republish = republish.clone();
+        let engine = builder
+            .observe(move |frame| {
+                let batch = frame.batch;
+                for fact in &batch.step.facts {
+                    let value =
+                        serde_json::to_value(fact).map_err(|_| ActorError::ExecutorStopped)?;
+                    let kind = value
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("fact")
+                        .to_owned();
+                    output.publish_event(kind, value.to_string());
+                }
+                let mut tracker_changed = false;
+                if let Input::Receive { id, .. } = &batch.input
+                    && matches!(batch.step.admission, Admission::Applied | Admission::Stale)
+                {
+                    observer.on_received(*id);
+                    tracker_changed = true;
+                }
+                for effect in &batch.step.effects {
+                    match effect {
+                        Effect::Cancel { id } => {
+                            if observer.on_effect_cancel(*id) {
+                                output.publish_event(
+                                    "work.cancel_task".into(),
+                                    serde_json::json!({
+                                        "task_id": id,
+                                        "reason": "cancelled",
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            tracker_changed = true;
+                        }
+                        Effect::Run { id, work } => {
+                            observer.on_effect_run(*id, work);
+                            if let Some(ev) = observer.format_work_fact(*id, work) {
+                                output.publish_event(ev.kind, ev.json);
+                            }
+                            tracker_changed = true;
+                        }
+                        Effect::Notify { work } => {
+                            if let Some(ev) = observer.format_work_fact(0, work) {
+                                output.publish_event(ev.kind, ev.json);
+                            }
+                        }
+                    }
+                }
+                let mut state = obs_republish.lock().unwrap_or_else(|err| err.into_inner());
+                state.view = batch.view.clone();
+                state.sequence = batch.step.seq;
+                state.view_revision = batch.revision;
+                if batch.changed || tracker_changed {
+                    state
+                        .publish_now(&output.views)
+                        .map_err(|_| ActorError::ExecutorStopped)?;
+                }
+                Ok(())
+            })
+            .start(driver)?;
+        Ok(Self {
+            engine: Arc::new(engine),
+            session,
+            owner,
+            views,
+            facts,
+            acknowledged: watch::channel(()).0,
+            republish: Some(republish),
+            close: Arc::default(),
+        })
+    }
+
+    pub(super) async fn republish_snapshot(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let Some(republish) = self.republish.clone() else {
+            return self.snapshot();
+        };
+        self.engine
+            .request(Command::Inspect, move |_, _| {
+                republish
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .publish_if_changed()
+            })
+            .await?
     }
 
     pub(super) fn set_metrics_enabled(&self, enabled: bool) {

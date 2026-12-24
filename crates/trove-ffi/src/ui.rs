@@ -20,8 +20,10 @@ mod workspace_store;
 pub use adjacent::{AdjacentImageInput, ImageInputReceipt};
 
 use futures::{StreamExt, future::join_all};
-use rust_runtime::{BoxFuture, BoxStream, CancellationToken, TaskHandle};
-use rust_state::{EventLog, Input, Store};
+use rust_runtime::{
+    BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm, TaskHandle,
+};
+use rust_state::{EventLog, Feature, Input, Store, TaskId};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::sync::atomic::AtomicU64;
@@ -33,7 +35,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use trove_core::library::{
     ItemQueryScope, ItemReadVersion, ItemVersion, Library,
     catalog::search::{ResolvedSearchHit, SearchField, SearchHit, SearchKind, SearchMatch},
@@ -53,14 +55,18 @@ use trove_ui::{
     MediaOpenTarget, MediaPaneBinding, MediaSequenceSource, MediaSequenceWindow,
     MediaStageClosePhase, MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent,
     MediaStageReply, MediaStageSession, MediaStageSnapshot, MediaStageWork, OutputLease,
-    PageRequestDirection, PendingSaveAsCommand, PendingSaveAsKey, PlaybackIntent, PlaybackState,
-    ReconcileOutcome, Rect, ResourceBudget, SyncCommitRecord, SyncCommitState, ThumbnailIntent,
-    ThumbnailKey, ThumbnailReply, ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork,
-    UiError, UiErrorCode, VIEW_PAGE_SIZE, ViewEditorIntent, ViewEditorPhase, ViewEditorReply,
-    ViewEditorSession, ViewEditorSnapshot, ViewEditorWork, ViewIntent, ViewReference, ViewReply,
-    ViewSession, ViewSnapshot, ViewThisBatchState, ViewWork, WorkspaceIntent, WorkspaceReply,
-    WorkspaceSession, WorkspaceSnapshot, WorkspaceWork, build_batch_view_context,
-    build_batch_works_view_spec, canonical_category_for_action_key, compute_layout_with_stacks,
+    PageRequestDirection, PaidSyncApplyReceiptState, PaidSyncPreviewState, PendingSaveAsCommand,
+    PendingSaveAsKey, PlaybackIntent, PlaybackState, ProviderGroupState, ReconcileOutcome, Rect,
+    ResourceBudget, RouteCatalogSnapshot, RouteChoiceValue, RouteOps, RouteOpsIntent,
+    RouteOpsReply, RouteOpsSnapshot, RouteOpsWork, RoutePoolDisplay, SubscriptionOps,
+    SubscriptionOpsIntent, SubscriptionOpsReply, SubscriptionOpsSnapshot, SubscriptionOpsWork,
+    SyncCommitRecord, SyncCommitState, ThumbnailIntent, ThumbnailKey, ThumbnailReply,
+    ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork, UiError, UiErrorCode,
+    VIEW_PAGE_SIZE, ViewEditorIntent, ViewEditorPhase, ViewEditorReply, ViewEditorSession,
+    ViewEditorSnapshot, ViewEditorWork, ViewIntent, ViewReference, ViewReply, ViewSession,
+    ViewSnapshot, ViewThisBatchState, ViewWork, WorkspaceIntent, WorkspaceReply, WorkspaceSession,
+    WorkspaceSnapshot, WorkspaceWork, build_batch_view_context, build_batch_works_view_spec,
+    canonical_category_for_action_key, compute_layout_with_stacks,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, CommitSettlementCheck, SyncWatermarkSnapshot,
         check_commit_settled, confirm_remote_watermark_snapshot,
@@ -71,7 +77,9 @@ use trove_ui::{
         query_remote_watermark_confirmation, read_consistent_view_record,
         resolve_media_sequence_for_source, resolve_view_reference,
     },
-    is_uncertain_save_as_error, query_depends_on_rating, random_seed_fingerprint,
+    is_uncertain_save_as_error,
+    management_ops::{routes::RouteOpsExpected, subscriptions::SubscriptionOpsExpected},
+    query_depends_on_rating, random_seed_fingerprint,
 };
 use weft_core::{ConnectError, ErrorCode, client::Client};
 
@@ -81,7 +89,7 @@ use crate::{
 };
 use receipts::{Directives, PendingWorkDirective};
 pub use receipts::{UiTaskRef, UiWorkDisposition, UiWorkResult, UiWorkState};
-use session::{ClosableSession, Delivery, UiSession};
+use session::{ClosableSession, Delivery, PrivateWorkObserver, UiSession};
 
 type ActiveStageMedia = Arc<Mutex<Option<(u64, Arc<TroveLibraryMedia>)>>>;
 
@@ -91,6 +99,8 @@ const MEDIA_STAGE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MEDIA_READ_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded wait for host-owned activity watch stop acknowledgements (`StopWatchJobProgress`).
 const ACTIVITY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded wait for host-owned subscriptions/routes task settlements during `close()`.
+const MANAGEMENT_OPS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Typed FFI error boundary for all `trove-ui` sessions and application factory methods.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -438,6 +448,8 @@ enum ChildTag {
     Thumbnails,
     Connection,
     Activity,
+    Subscriptions,
+    Routes,
     #[cfg(unix)]
     Management,
 }
@@ -458,6 +470,8 @@ struct RegistryState {
     view_editors: Vec<Weak<TroveUiViewEditor>>,
     connections: Vec<Weak<TroveUiConnection>>,
     activities: Vec<Weak<TroveUiActivity>>,
+    subscriptions: Vec<Weak<TroveUiSubscriptions>>,
+    routes: Vec<Weak<TroveUiRoutes>>,
     #[cfg(unix)]
     managements: Vec<Weak<TroveUiManagement>>,
 }
@@ -688,6 +702,47 @@ impl ChildRegistry {
         Ok(())
     }
 
+    fn try_register_subscriptions(
+        &self,
+        subscriptions: &Arc<TroveUiSubscriptions>,
+    ) -> Result<(), UiFfiError> {
+        let erased: Arc<dyn ClosableSession> = subscriptions.clone();
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.closing {
+            state.closing_orphans.push(erased);
+            return Err(UiFfiError::Closed);
+        }
+        state
+            .children
+            .retain(|entry| entry.session.strong_count() > 0);
+        state.subscriptions.retain(|w| w.strong_count() > 0);
+        state.children.push(ChildEntry {
+            tag: ChildTag::Subscriptions,
+            session: Arc::downgrade(&erased),
+        });
+        state.subscriptions.push(Arc::downgrade(subscriptions));
+        Ok(())
+    }
+
+    fn try_register_routes(&self, routes: &Arc<TroveUiRoutes>) -> Result<(), UiFfiError> {
+        let erased: Arc<dyn ClosableSession> = routes.clone();
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.closing {
+            state.closing_orphans.push(erased);
+            return Err(UiFfiError::Closed);
+        }
+        state
+            .children
+            .retain(|entry| entry.session.strong_count() > 0);
+        state.routes.retain(|w| w.strong_count() > 0);
+        state.children.push(ChildEntry {
+            tag: ChildTag::Routes,
+            session: Arc::downgrade(&erased),
+        });
+        state.routes.push(Arc::downgrade(routes));
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn try_register_management(&self, mgmt: &Arc<TroveUiManagement>) -> Result<(), UiFfiError> {
         let erased: Arc<dyn ClosableSession> = mgmt.clone();
@@ -772,6 +827,32 @@ impl ChildRegistry {
             .collect()
     }
 
+    fn live_subscriptions(&self) -> Vec<Arc<TroveUiSubscriptions>> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state
+            .subscriptions
+            .retain(|w| w.upgrade().is_some_and(|s| !s.is_closed()));
+        state
+            .subscriptions
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|s| !s.is_closed())
+            .collect()
+    }
+
+    fn live_routes(&self) -> Vec<Arc<TroveUiRoutes>> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state
+            .routes
+            .retain(|w| w.upgrade().is_some_and(|r| !r.is_closed()));
+        state
+            .routes
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|r| !r.is_closed())
+            .collect()
+    }
+
     #[cfg(unix)]
     fn live_managements(&self) -> Vec<Arc<TroveUiManagement>> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -807,11 +888,24 @@ struct RemoteSyncPeer {
     client: Option<Client>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagementScope {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuthorizedManagementTarget {
+    node_id: String,
+    scope: ManagementScope,
+}
+
 struct AppTargetState {
     library_has_local_mgmt_sock: bool,
     explicit_local_mgmt: Option<bool>,
     explicit_remote_mgmt: Option<bool>,
     explicit_mgmt_node_id: Option<String>,
+    management_authority_epoch: u64,
     #[cfg(unix)]
     live_managements: BTreeMap<u64, LiveManagementRecord>,
     remote_sync: Option<RemoteSyncPeer>,
@@ -820,6 +914,86 @@ struct AppTargetState {
 }
 
 impl AppTargetState {
+    fn bump_management_authority_epoch(&mut self) {
+        self.management_authority_epoch = self.management_authority_epoch.saturating_add(1);
+    }
+
+    fn configured_management_targets(&self, app_node_id: &str) -> Vec<AuthorizedManagementTarget> {
+        let (local_mgmt, remote_mgmt, _) = self.effective_management(app_node_id);
+        if !local_mgmt && !remote_mgmt {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut push_unique = |node_id: String, scope: ManagementScope| {
+            if !node_id.trim().is_empty()
+                && !out
+                    .iter()
+                    .any(|t: &AuthorizedManagementTarget| t.node_id == node_id && t.scope == scope)
+            {
+                out.push(AuthorizedManagementTarget { node_id, scope });
+            }
+        };
+
+        if let Some(explicit) = self
+            .explicit_mgmt_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let scope = match (local_mgmt, remote_mgmt) {
+                (true, false) => ManagementScope::Local,
+                (false, true) => ManagementScope::Remote,
+                (true, true) => {
+                    if explicit == app_node_id {
+                        ManagementScope::Local
+                    } else {
+                        ManagementScope::Remote
+                    }
+                }
+                (false, false) => return Vec::new(),
+            };
+            push_unique(explicit.to_owned(), scope);
+            return out;
+        }
+
+        if local_mgmt {
+            push_unique(app_node_id.to_owned(), ManagementScope::Local);
+            #[cfg(unix)]
+            for record in self.live_managements.values().filter(|r| !r.is_remote) {
+                push_unique(record.node_id.clone(), ManagementScope::Local);
+            }
+        }
+        if remote_mgmt {
+            #[cfg(unix)]
+            for record in self.live_managements.values().filter(|r| r.is_remote) {
+                push_unique(record.node_id.clone(), ManagementScope::Remote);
+            }
+        }
+        out
+    }
+
+    fn authorized_management_targets(&self, app_node_id: &str) -> Vec<AuthorizedManagementTarget> {
+        if self.read_only_ceiling {
+            return Vec::new();
+        }
+        self.configured_management_targets(app_node_id)
+    }
+
+    fn authorize_target(
+        &self,
+        app_node_id: &str,
+        target_node_id: &str,
+    ) -> Option<(ManagementScope, u64)> {
+        let trimmed = target_node_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let targets = self.authorized_management_targets(app_node_id);
+        targets
+            .into_iter()
+            .find(|target| target.node_id == trimmed)
+            .map(|target| (target.scope, self.management_authority_epoch))
+    }
     fn effective_management(&self, app_node_id: &str) -> (bool, bool, Option<String>) {
         #[cfg(unix)]
         let (has_live_local, has_live_remote, latest_live_node) = (
@@ -1356,6 +1530,23 @@ impl AppCoordinator {
             .read_only_ceiling
     }
 
+    fn authorize_target(&self, target_node_id: &str) -> Option<(ManagementScope, u64)> {
+        let state = self
+            .target_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.authorize_target(&self.node_id, target_node_id)
+    }
+
+    fn target_retargeted_away_from(&self, bound_node_id: &str) -> bool {
+        let state = self
+            .target_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let targets = state.configured_management_targets(&self.node_id);
+        !targets.is_empty() && !targets.iter().any(|t| t.node_id == bound_node_id)
+    }
+
     fn can_write_views(&self) -> bool {
         self.target_state
             .lock()
@@ -1470,14 +1661,25 @@ impl AppCoordinator {
             .await;
     }
 
+    async fn broadcast_management_ops_capabilities(&self) {
+        for subscriptions in self.registry.live_subscriptions() {
+            subscriptions.sync_live_capabilities().await;
+        }
+        for routes in self.registry.live_routes() {
+            routes.sync_live_capabilities().await;
+        }
+    }
+
     async fn broadcast_capabilities_and_editors(&self) {
         let capabilities = self.capabilities();
-        let can_control = capabilities.local_management || capabilities.remote_management;
+        let can_control = (capabilities.local_management || capabilities.remote_management)
+            && !self.read_only_ceiling();
         self.broadcast_connection_intent(ConnectionIntent::UpdateCapabilities { capabilities })
             .await;
         for activity in self.registry.live_activities() {
             let _ = activity.set_management_capabilities(can_control).await;
         }
+        self.broadcast_management_ops_capabilities().await;
         self.broadcast_editor_permissions().await;
     }
 
@@ -1659,6 +1861,7 @@ impl TroveUiApp {
                 explicit_local_mgmt: None,
                 explicit_remote_mgmt: None,
                 explicit_mgmt_node_id: None,
+                management_authority_epoch: 1,
                 #[cfg(unix)]
                 live_managements: BTreeMap::new(),
                 remote_sync: None,
@@ -3020,7 +3223,8 @@ impl TroveUiApp {
                 mgmt_node.unwrap_or_else(|| self.node_id.clone())
             });
         let caps = self.coordinator.capabilities();
-        let authorized_control = caps.local_management || caps.remote_management;
+        let authorized_control = (caps.local_management || caps.remote_management)
+            && !self.coordinator.read_only_ceiling();
         let effective_control = can_control_jobs
             .map(|requested| requested && authorized_control)
             .unwrap_or(authorized_control);
@@ -3077,9 +3281,216 @@ impl TroveUiApp {
         )?;
         let handle = Arc::new(TroveUiActivity {
             session,
+            coordinator: self.coordinator.clone(),
             closed_flag: AtomicBool::new(false),
         });
         self.registry.try_register_activity(&handle)?;
+        Ok(handle)
+    }
+
+    /// Open a portable `TroveUiSubscriptions` session (available on BOTH native and
+    /// `wasm32-unknown-unknown`) wrapping Rust's `SubscriptionOps` state machine on `UiSession(Engine)`.
+    ///
+    /// Binds authorization strictly to the resolved target `node_id` and enforces
+    /// `read_only_ceiling` and target-node management authorization fail-closed: if the app is
+    /// read-only or the target node is not authorized, `can_manage` initializes to `false` and
+    /// mutating intents are rejected with `UiFfiError::PermissionDenied`.
+    pub fn open_subscriptions(
+        &self,
+        management_node_id: Option<String>,
+        can_manage_subscriptions: Option<bool>,
+    ) -> Result<Arc<TroveUiSubscriptions>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        if let Some(node) = &management_node_id
+            && node.contains('\0')
+        {
+            return Err(UiFfiError::invalid_input(
+                "management_node_id must not contain NUL",
+            ));
+        }
+        let (bound_node_id, initial_authority) = {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let (_, _, mgmt_node) = state.effective_management(&self.node_id);
+            let node = management_node_id
+                .and_then(|s| {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+                .unwrap_or_else(|| mgmt_node.unwrap_or_else(|| self.node_id.clone()));
+            let authority = state.authorize_target(&self.node_id, &node);
+            (node, authority)
+        };
+        let effective_manage = can_manage_subscriptions
+            .map(|requested| requested && initial_authority.is_some())
+            .unwrap_or(initial_authority.is_some());
+        let bound_authority = Mutex::new(effective_manage.then_some(initial_authority).flatten());
+        let can_manage_flag = Arc::new(AtomicBool::new(effective_manage));
+        let ser_can_manage = can_manage_flag.clone();
+        let work_tracker = Arc::new(HostWorkTracker::<
+            SubscriptionOpsWork,
+            SubscriptionCancelMeta,
+            SubscriptionOpsReply,
+            SubscriptionOpsExpected,
+        >::new(
+            classify_subscription_work, SubscriptionOps::expected
+        ));
+        let ser_tracker = work_tracker.clone();
+        let obs_tracker = work_tracker.clone();
+        let drv_tracker = work_tracker.clone();
+
+        let initial = SubscriptionOps::new(bound_node_id.clone(), self.library.workspace_id());
+        let session = UiSession::start_private_host(
+            Store::new(initial),
+            |_: &SubscriptionOpsSnapshot| 0,
+            move |view| {
+                let directives = ser_tracker.snapshot_entries();
+                serialize_subscriptions_snapshot(
+                    view,
+                    &directives,
+                    ser_can_manage.load(Ordering::Acquire),
+                )
+            },
+            rows::Layout::Plain,
+            Arc::new(TrackerWorkObserver(obs_tracker)),
+            move |id, work, cancel| {
+                // Drop Engine's copy immediately so private payload lives only in HostWorkTracker.
+                drop(work);
+                let rx = drv_tracker.take_reply_rx(id);
+                async move {
+                    let Some(rx) = rx else {
+                        cancel.cancelled().await;
+                        return Err(rust_state::ActorError::Cancelled);
+                    };
+                    match rx.await {
+                        Ok(reply) => Ok(reply),
+                        Err(_) => {
+                            cancel.cancelled().await;
+                            Err(rust_state::ActorError::Cancelled)
+                        }
+                    }
+                }
+            },
+        )?;
+        let handle = Arc::new(TroveUiSubscriptions {
+            session,
+            coordinator: self.coordinator.clone(),
+            bound_node_id,
+            bound_authority,
+            requested_can_manage: can_manage_subscriptions,
+            can_manage: can_manage_flag,
+            revoked_by_retarget: AtomicBool::new(false),
+            work_tracker,
+            closed_flag: Arc::new(AtomicBool::new(false)),
+        });
+        self.registry.try_register_subscriptions(&handle)?;
+        Ok(handle)
+    }
+
+    /// Open a portable `TroveUiRoutes` session (available on BOTH native and
+    /// `wasm32-unknown-unknown`) wrapping Rust's `RouteOps` state machine on `UiSession(Engine)`.
+    ///
+    /// Binds authorization strictly to the resolved target `node_id` and enforces
+    /// `read_only_ceiling` and target-node management authorization fail-closed. Write-only
+    /// subscribe URLs and import payloads are NEVER serialized into observable snapshots or
+    /// `facts()`; authorized hosts claim executable work strictly once via
+    /// `take_pending_work_json()`.
+    pub fn open_routes(
+        &self,
+        management_node_id: Option<String>,
+        can_manage_routes: Option<bool>,
+    ) -> Result<Arc<TroveUiRoutes>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        if let Some(node) = &management_node_id
+            && node.contains('\0')
+        {
+            return Err(UiFfiError::invalid_input(
+                "management_node_id must not contain NUL",
+            ));
+        }
+        let (bound_node_id, initial_authority) = {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let (_, _, mgmt_node) = state.effective_management(&self.node_id);
+            let node = management_node_id
+                .and_then(|s| {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+                .unwrap_or_else(|| mgmt_node.unwrap_or_else(|| self.node_id.clone()));
+            let authority = state.authorize_target(&self.node_id, &node);
+            (node, authority)
+        };
+        let effective_manage = can_manage_routes
+            .map(|requested| requested && initial_authority.is_some())
+            .unwrap_or(initial_authority.is_some());
+        let bound_authority = Mutex::new(effective_manage.then_some(initial_authority).flatten());
+        let can_manage_flag = Arc::new(AtomicBool::new(effective_manage));
+        let ser_can_manage = can_manage_flag.clone();
+        let workspace_id = self.library.workspace_id().to_owned();
+        let ser_workspace_id = workspace_id.clone();
+        let work_tracker = Arc::new(HostWorkTracker::<
+            RouteOpsWork,
+            RouteCancelMeta,
+            RouteOpsReply,
+            RouteOpsExpected,
+        >::new(classify_route_work, RouteOps::expected));
+        let ser_tracker = work_tracker.clone();
+        let obs_tracker = work_tracker.clone();
+        let drv_tracker = work_tracker.clone();
+
+        let initial = RouteOps::for_workspace(bound_node_id.clone(), workspace_id);
+        let session = UiSession::start_private_host(
+            Store::new(initial),
+            |v: &RouteOpsSnapshot| v.catalog.generation,
+            move |view| {
+                let directives = ser_tracker.snapshot_entries();
+                serialize_routes_snapshot(
+                    view,
+                    &ser_workspace_id,
+                    &directives,
+                    ser_can_manage.load(Ordering::Acquire),
+                )
+            },
+            rows::Layout::Plain,
+            Arc::new(TrackerWorkObserver(obs_tracker)),
+            move |id, work, cancel| {
+                // Drop Engine's copy immediately so write-only URLs and import bodies live only in HostWorkTracker.
+                drop(work);
+                let rx = drv_tracker.take_reply_rx(id);
+                async move {
+                    let Some(rx) = rx else {
+                        cancel.cancelled().await;
+                        return Err(rust_state::ActorError::Cancelled);
+                    };
+                    match rx.await {
+                        Ok(reply) => Ok(reply),
+                        Err(_) => {
+                            cancel.cancelled().await;
+                            Err(rust_state::ActorError::Cancelled)
+                        }
+                    }
+                }
+            },
+        )?;
+        let handle = Arc::new(TroveUiRoutes {
+            session,
+            coordinator: self.coordinator.clone(),
+            bound_node_id,
+            bound_authority,
+            requested_can_manage: can_manage_routes,
+            can_manage: can_manage_flag,
+            revoked_by_retarget: AtomicBool::new(false),
+            work_tracker,
+            closed_flag: Arc::new(AtomicBool::new(false)),
+        });
+        self.registry.try_register_routes(&handle)?;
         Ok(handle)
     }
 
@@ -3354,6 +3765,7 @@ impl TroveUiApp {
             } else {
                 None
             };
+            state.bump_management_authority_epoch();
             state.target_status_json(
                 &self.coordinator.node_id,
                 &self.coordinator.workspace_id,
@@ -3379,7 +3791,10 @@ impl TroveUiApp {
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            state.read_only_ceiling = read_only;
+            if state.read_only_ceiling != read_only {
+                state.read_only_ceiling = read_only;
+                state.bump_management_authority_epoch();
+            }
             state.target_status_json(
                 &self.coordinator.node_id,
                 &self.coordinator.workspace_id,
@@ -3395,7 +3810,7 @@ impl TroveUiApp {
                 .dispatch(ActionIntent::SetReadOnlyCeiling { read_only })
                 .await;
         }
-        self.coordinator.broadcast_editor_permissions().await;
+        self.coordinator.broadcast_capabilities_and_editors().await;
         Ok(status_json)
     }
 
@@ -3691,6 +4106,7 @@ impl TroveUiApp {
                     .lock()
                     .unwrap_or_else(|err| err.into_inner());
                 state.live_managements.remove(&handle_id);
+                state.bump_management_authority_epoch();
             }
             if tokio::runtime::Handle::try_current().is_ok() {
                 let broadcast_coord = on_close_coord.clone();
@@ -3731,6 +4147,7 @@ impl TroveUiApp {
                         handle: Arc::downgrade(&handle),
                     },
                 );
+                state.bump_management_authority_epoch();
                 false
             }
         };
@@ -3868,6 +4285,7 @@ impl TroveUiApp {
                     .lock()
                     .unwrap_or_else(|err| err.into_inner());
                 state.live_managements.remove(&handle_id);
+                state.bump_management_authority_epoch();
             }
             if tokio::runtime::Handle::try_current().is_ok() {
                 let broadcast_coord = on_close_coord.clone();
@@ -3904,6 +4322,7 @@ impl TroveUiApp {
                         handle: Arc::downgrade(&handle),
                     },
                 );
+                state.bump_management_authority_epoch();
                 false
             }
         };
@@ -4727,8 +5146,16 @@ impl TroveUiView {
                 return Err(UiFfiError::invalid_json(orig_err));
             }
         };
-        let intent = trove_ui::driver::prepare_view_intent(intent);
-        match &intent {
+        let mut intent = trove_ui::driver::prepare_view_intent(intent);
+        match &mut intent {
+            ViewIntent::SetReadOnlyCeiling { read_only } => {
+                *read_only = *read_only || self.coordinator.read_only_ceiling();
+            }
+            ViewIntent::SetWriteAuthorization { can_write_views } => {
+                *can_write_views = *can_write_views
+                    && self.coordinator.can_write_views()
+                    && !self.coordinator.read_only_ceiling();
+            }
             ViewIntent::ChangeQuery { spec, .. }
             | ViewIntent::SaveDefinition { spec }
             | ViewIntent::DefinitionRefreshed { spec, .. }
@@ -4823,23 +5250,32 @@ impl TroveUiView {
     }
 
     /// Enforce or lift a read-only ceiling on this `ViewSession` (blocks `"view.rerandomize"`
-    /// before emitting any durable write work).
+    /// before emitting any durable write work). Cannot lower an active app-level read-only ceiling.
     pub async fn set_read_only_ceiling(
         &self,
         read_only: bool,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let effective = read_only || self.coordinator.read_only_ceiling();
         self.session
-            .dispatch(ViewIntent::SetReadOnlyCeiling { read_only })
+            .dispatch(ViewIntent::SetReadOnlyCeiling {
+                read_only: effective,
+            })
             .await
     }
 
     /// Update whether this `ViewSession` holds view-definition write authorization.
+    /// Cannot escalate above app-level `can_write_views` or active `read_only_ceiling`.
     pub async fn set_write_authorization(
         &self,
         can_write_views: bool,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let effective = can_write_views
+            && self.coordinator.can_write_views()
+            && !self.coordinator.read_only_ceiling();
         self.session
-            .dispatch(ViewIntent::SetWriteAuthorization { can_write_views })
+            .dispatch(ViewIntent::SetWriteAuthorization {
+                can_write_views: effective,
+            })
             .await
     }
 
@@ -4984,8 +5420,57 @@ impl TroveUiActionCenter {
         &self,
         intent_json: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let intent: ActionIntent =
+        let mut intent: ActionIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        match &mut intent {
+            ActionIntent::SetReadOnlyCeiling { read_only } => {
+                *read_only = *read_only || self.coordinator.read_only_ceiling();
+            }
+            ActionIntent::RateWork { .. } | ActionIntent::DispatchUndo { .. }
+                if self.coordinator.read_only_ceiling() =>
+            {
+                return Err(UiFfiError::PermissionDenied {
+                    message: "cannot execute mutating action while app read-only ceiling is active"
+                        .into(),
+                });
+            }
+            ActionIntent::Dispatch {
+                category,
+                action_key,
+                ..
+            } => {
+                if self.coordinator.read_only_ceiling() && category.is_write() {
+                    return Err(UiFfiError::PermissionDenied {
+                        message: format!(
+                            "cannot execute mutating action `{action_key}` while app read-only ceiling is active"
+                        ),
+                    });
+                }
+                if matches!(
+                    action_key.as_str(),
+                    "view.save" | "view.write" | "view.delete" | "view.rerandomize"
+                ) && !self.coordinator.can_write_views()
+                {
+                    return Err(UiFfiError::PermissionDenied {
+                        message: format!("app does not allow view write action `{action_key}`"),
+                    });
+                }
+                if matches!(
+                    category,
+                    ActionCategory::ConfigManage | ActionCategory::TaskControl
+                ) {
+                    let caps = self.coordinator.capabilities();
+                    if !caps.local_management && !caps.remote_management {
+                        return Err(UiFfiError::PermissionDenied {
+                            message: format!(
+                                "management authorization is required for action `{action_key}`"
+                            ),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
         self.session.dispatch(intent).await
     }
 
@@ -6002,8 +6487,17 @@ impl TroveUiConnection {
         &self,
         intent_json: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let intent: ConnectionIntent =
+        let mut intent: ConnectionIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        if let ConnectionIntent::UpdateCapabilities { capabilities } = &mut intent {
+            let ceiling = self.coordinator.capabilities();
+            capabilities.local_library = capabilities.local_library && ceiling.local_library;
+            capabilities.local_management =
+                capabilities.local_management && ceiling.local_management;
+            capabilities.remote_media = capabilities.remote_media && ceiling.remote_media;
+            capabilities.remote_management =
+                capabilities.remote_management && ceiling.remote_management;
+        }
         let confirm_info = match &intent {
             ConnectionIntent::RecordLocalWrite {
                 commit_id,
@@ -6373,12 +6867,20 @@ fn serialize_activity_snapshot(
 #[derive(uniffi::Object)]
 pub struct TroveUiActivity {
     session: UiSession<ActivitySession>,
+    coordinator: Arc<AppCoordinator>,
     closed_flag: AtomicBool,
 }
 
 impl TroveUiActivity {
     fn is_closed(&self) -> bool {
         self.closed_flag.load(Ordering::Acquire)
+    }
+
+    fn effective_job_control(&self, requested: bool) -> bool {
+        let caps = self.coordinator.capabilities();
+        let authorized = (caps.local_management || caps.remote_management)
+            && !self.coordinator.read_only_ceiling();
+        requested && authorized
     }
 }
 
@@ -6408,8 +6910,21 @@ impl TroveUiActivity {
         &self,
         intent_json: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let intent: ActivityIntent =
+        let mut intent: ActivityIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        if matches!(intent, ActivityIntent::SetNodeId { .. }) {
+            return Err(UiFfiError::PermissionDenied {
+                message:
+                    "retargeting bound activity node_id via SetNodeId is forbidden; open a new session for the target node"
+                        .into(),
+            });
+        }
+        if let ActivityIntent::SetManagementCapabilities {
+            ref mut can_control_jobs,
+        } = intent
+        {
+            *can_control_jobs = self.effective_job_control(*can_control_jobs);
+        }
         self.session.dispatch(intent).await
     }
 
@@ -6483,8 +6998,11 @@ impl TroveUiActivity {
         &self,
         can_control_jobs: bool,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let effective = self.effective_job_control(can_control_jobs);
         self.session
-            .dispatch(ActivityIntent::SetManagementCapabilities { can_control_jobs })
+            .dispatch(ActivityIntent::SetManagementCapabilities {
+                can_control_jobs: effective,
+            })
             .await
     }
 
@@ -6560,6 +7078,1739 @@ impl ClosableSession for TroveUiActivity {
 }
 
 impl Drop for TroveUiActivity {
+    fn drop(&mut self) {
+        self.closed_flag.store(true, Ordering::Release);
+        self.session.cancel();
+    }
+}
+
+// ============================================================================
+// Host-driven management work tracker (shared by TroveUiSubscriptions & TroveUiRoutes)
+// ============================================================================
+
+/// Wrapper for write-only sensitive host work payloads (`url`, tokens, import bytes)
+/// ensuring `Debug` formatting NEVER leaks raw payload contents into logs or diagnostics.
+struct SensitivePayload<W>(W);
+
+impl<W> std::fmt::Debug for SensitivePayload<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HostWorkState {
+    Queued,
+    Claimed,
+    CancelRequested,
+    InFlightIrreversible,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RedactedPendingWorkEntry {
+    task_id: u64,
+    state: HostWorkState,
+    is_write: bool,
+    irreversible_once_claimed: bool,
+    work: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct ClaimedWorkDirective<W> {
+    task_id: u64,
+    work: W,
+}
+
+struct ClassifiedHostWork<M> {
+    is_write: bool,
+    irreversible_once_claimed: bool,
+    work_tag: String,
+    summary: serde_json::Value,
+    cancel_meta: M,
+}
+
+struct TrackedHostWork<W, M, R, E> {
+    /// Executable payload held ONLY while `Queued`; moved out on claim or dropped on cancel
+    /// so write-only URLs and import payloads never linger in memory or leak to observers.
+    work: Option<SensitivePayload<W>>,
+    summary: serde_json::Value,
+    is_write: bool,
+    irreversible_once_claimed: bool,
+    state: HostWorkState,
+    cancel_notified: bool,
+    cancel_meta: M,
+    expected: E,
+    reply_tx: Option<oneshot::Sender<R>>,
+    reply_rx: Option<oneshot::Receiver<R>>,
+}
+
+impl<W, M, R, E> std::fmt::Debug for TrackedHostWork<W, M, R, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackedHostWork")
+            .field("work", &self.work)
+            .field("summary", &self.summary)
+            .field("is_write", &self.is_write)
+            .field("irreversible_once_claimed", &self.irreversible_once_claimed)
+            .field("state", &self.state)
+            .field("cancel_notified", &self.cancel_notified)
+            .finish()
+    }
+}
+
+struct HostWorkTracker<W, M, R, E> {
+    entries: Mutex<BTreeMap<TaskId, TrackedHostWork<W, M, R, E>>>,
+    completion_waiters: Mutex<BTreeMap<TaskId, oneshot::Sender<()>>>,
+    in_flight_settlements: AtomicUsize,
+    settled_notify: Notify,
+    classify_fn: fn(&W) -> ClassifiedHostWork<M>,
+    expected_fn: fn(&W) -> E,
+}
+
+struct SettlementGuard<'a, W, M, R, E> {
+    tracker: &'a HostWorkTracker<W, M, R, E>,
+}
+
+impl<W, M, R, E> Drop for SettlementGuard<'_, W, M, R, E> {
+    fn drop(&mut self) {
+        if self
+            .tracker
+            .in_flight_settlements
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.tracker.settled_notify.notify_waiters();
+        }
+    }
+}
+
+struct RevokedWorkPlan<M, R> {
+    cancelled_queued_writes: Vec<(TaskId, M, Option<oneshot::Sender<R>>)>,
+    cancel_requested_claimed: Vec<TaskId>,
+    in_flight_irreversible: Vec<TaskId>,
+}
+
+impl<W, M, R, E> HostWorkTracker<W, M, R, E>
+where
+    W: Clone,
+    M: Clone,
+    E: Clone,
+{
+    fn new(classify_fn: fn(&W) -> ClassifiedHostWork<M>, expected_fn: fn(&W) -> E) -> Self {
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+            completion_waiters: Mutex::new(BTreeMap::new()),
+            in_flight_settlements: AtomicUsize::new(0),
+            settled_notify: Notify::new(),
+            classify_fn,
+            expected_fn,
+        }
+    }
+
+    fn enter_settlement(&self) -> SettlementGuard<'_, W, M, R, E> {
+        self.in_flight_settlements.fetch_add(1, Ordering::AcqRel);
+        SettlementGuard { tracker: self }
+    }
+
+    fn on_effect_run(&self, id: TaskId, work: &W) {
+        let classified = (self.classify_fn)(work);
+        let expected = (self.expected_fn)(work);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        entries.insert(
+            id,
+            TrackedHostWork {
+                work: Some(SensitivePayload(work.clone())),
+                summary: classified.summary,
+                is_write: classified.is_write,
+                irreversible_once_claimed: classified.irreversible_once_claimed,
+                state: HostWorkState::Queued,
+                cancel_notified: false,
+                cancel_meta: classified.cancel_meta,
+                expected,
+                reply_tx: Some(reply_tx),
+                reply_rx: Some(reply_rx),
+            },
+        );
+    }
+
+    fn take_reply_rx(&self, id: TaskId) -> Option<oneshot::Receiver<R>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get_mut(&id)
+            .and_then(|entry| entry.reply_rx.take())
+    }
+
+    fn expected_for(&self, id: TaskId) -> Option<E> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&id)
+            .map(|entry| entry.expected.clone())
+    }
+
+    fn take_reply_tx(&self, id: TaskId) -> Option<oneshot::Sender<R>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get_mut(&id)
+            .and_then(|entry| entry.reply_tx.take())
+    }
+
+    fn register_completion_waiter(&self, id: TaskId, done: oneshot::Sender<()>) {
+        self.completion_waiters
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(id, done);
+    }
+
+    fn clear_completion_waiter(&self, id: TaskId) {
+        self.completion_waiters
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&id);
+    }
+
+    fn settle_if_present(&self, id: TaskId) -> bool {
+        let removed = self
+            .entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&id)
+            .is_some();
+        if let Some(done) = self
+            .completion_waiters
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&id)
+        {
+            let _ = done.send(());
+        }
+        if removed {
+            self.settled_notify.notify_waiters();
+        }
+        removed
+    }
+
+    fn on_effect_cancel(&self, id: TaskId) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        let mut should_notify = false;
+        let mut emit_cancel = false;
+        if let Some(entry) = entries.get_mut(&id) {
+            // Drop any unsent reply channel since Engine cancelled its task token.
+            let _ = entry.reply_tx.take();
+            let _ = entry.reply_rx.take();
+            emit_cancel = !entry.cancel_notified;
+            if entry.state == HostWorkState::Queued {
+                entries.remove(&id);
+                should_notify = true;
+            } else {
+                if entry.state == HostWorkState::Claimed {
+                    entry.state = HostWorkState::CancelRequested;
+                }
+                entry.cancel_notified = true;
+            }
+        }
+        drop(entries);
+        if should_notify {
+            self.settled_notify.notify_waiters();
+        }
+        emit_cancel
+    }
+
+    fn on_received(&self, id: TaskId) {
+        let removed = self
+            .entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&id)
+            .is_some();
+        if let Some(done) = self
+            .completion_waiters
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&id)
+        {
+            let _ = done.send(());
+        }
+        if removed {
+            self.settled_notify.notify_waiters();
+        }
+    }
+
+    fn format_work_fact(&self, id: TaskId, work: &W) -> Option<UiFactEvent> {
+        let classified = (self.classify_fn)(work);
+        Some(UiFactEvent {
+            cursor: 0,
+            kind: format!("work.{}", classified.work_tag),
+            json: serde_json::json!({
+                "task_id": id,
+                "work": classified.summary,
+            })
+            .to_string(),
+        })
+    }
+
+    fn snapshot_entries(&self) -> Vec<RedactedPendingWorkEntry> {
+        let entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        entries
+            .iter()
+            .map(|(task_id, entry)| RedactedPendingWorkEntry {
+                task_id: *task_id,
+                state: entry.state,
+                is_write: entry.is_write,
+                irreversible_once_claimed: entry.irreversible_once_claimed,
+                work: entry.summary.clone(),
+            })
+            .collect()
+    }
+
+    fn claim_pending(&self, allow_writes: bool) -> Vec<ClaimedWorkDirective<W>> {
+        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        let mut claimed = Vec::new();
+        for (task_id, entry) in entries.iter_mut() {
+            if entry.state != HostWorkState::Queued {
+                continue;
+            }
+            if entry.is_write && !allow_writes {
+                continue;
+            }
+            if let Some(SensitivePayload(work)) = entry.work.take() {
+                entry.state = HostWorkState::Claimed;
+                claimed.push(ClaimedWorkDirective {
+                    task_id: *task_id,
+                    work,
+                });
+            }
+        }
+        claimed
+    }
+
+    fn revoke_writes(&self) -> RevokedWorkPlan<M, R> {
+        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        let queued_write_ids: Vec<TaskId> = entries
+            .iter()
+            .filter(|(_, e)| e.is_write && e.state == HostWorkState::Queued)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut cancelled_queued_writes = Vec::with_capacity(queued_write_ids.len());
+        for id in queued_write_ids {
+            if let Some(mut entry) = entries.remove(&id) {
+                // Explicitly drop executable payload before returning.
+                let _ = entry.work.take();
+                cancelled_queued_writes.push((id, entry.cancel_meta, entry.reply_tx.take()));
+            }
+        }
+        let mut cancel_requested_claimed = Vec::new();
+        let mut in_flight_irreversible = Vec::new();
+        for (id, entry) in entries.iter_mut() {
+            if !entry.is_write {
+                continue;
+            }
+            if entry.state == HostWorkState::Claimed {
+                if entry.irreversible_once_claimed {
+                    entry.state = HostWorkState::InFlightIrreversible;
+                    in_flight_irreversible.push(*id);
+                } else {
+                    entry.state = HostWorkState::CancelRequested;
+                    if !entry.cancel_notified {
+                        entry.cancel_notified = true;
+                        cancel_requested_claimed.push(*id);
+                    }
+                }
+            }
+        }
+        let notify = !cancelled_queued_writes.is_empty();
+        drop(entries);
+        if notify {
+            self.settled_notify.notify_waiters();
+        }
+        RevokedWorkPlan {
+            cancelled_queued_writes,
+            cancel_requested_claimed,
+            in_flight_irreversible,
+        }
+    }
+
+    fn begin_close_all(&self) -> (Vec<TaskId>, Vec<TaskId>) {
+        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        let queued_ids: Vec<TaskId> = entries
+            .iter()
+            .filter(|(_, e)| e.state == HostWorkState::Queued)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut cancel_to_emit = Vec::new();
+        for id in queued_ids {
+            if let Some(mut entry) = entries.remove(&id) {
+                let _ = entry.work.take();
+                let _ = entry.reply_tx.take();
+                if !entry.cancel_notified {
+                    cancel_to_emit.push(id);
+                }
+            }
+        }
+        let mut remaining_in_flight = Vec::new();
+        for (id, entry) in entries.iter_mut() {
+            if entry.state == HostWorkState::Claimed {
+                entry.state = HostWorkState::CancelRequested;
+            }
+            if !entry.cancel_notified {
+                entry.cancel_notified = true;
+                cancel_to_emit.push(*id);
+            }
+            remaining_in_flight.push(*id);
+        }
+        drop(entries);
+        self.settled_notify.notify_waiters();
+        (cancel_to_emit, remaining_in_flight)
+    }
+
+    fn acknowledge_cancelled(&self, id: TaskId) -> Option<(M, Option<oneshot::Sender<R>>)> {
+        let removed = {
+            let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+            let can_ack = entries
+                .get(&id)
+                .is_some_and(|e| e.state != HostWorkState::Queued);
+            if can_ack {
+                entries
+                    .remove(&id)
+                    .map(|mut e| (e.cancel_meta, e.reply_tx.take()))
+            } else {
+                None
+            }
+        };
+        if removed.is_some() {
+            self.settled_notify.notify_waiters();
+        }
+        removed
+    }
+
+    fn remaining_task_ids(&self) -> Vec<TaskId> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    async fn wait_all_settled(&self) {
+        loop {
+            let notified = self.settled_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+                if entries.is_empty() && self.in_flight_settlements.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    async fn deliver_reply(&self, task_id: TaskId, tx: oneshot::Sender<R>, reply: R) -> bool {
+        let (done_tx, done_rx) = oneshot::channel();
+        self.register_completion_waiter(task_id, done_tx);
+        if tx.send(reply).is_err() {
+            self.clear_completion_waiter(task_id);
+            return false;
+        }
+        done_rx.await.is_ok()
+    }
+}
+
+struct TrackerWorkObserver<W, M, R, E>(Arc<HostWorkTracker<W, M, R, E>>);
+
+impl<W, M, R, E> PrivateWorkObserver<W> for TrackerWorkObserver<W, M, R, E>
+where
+    W: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
+    M: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
+    R: SendOutsideWasm + SyncOutsideWasm + 'static,
+    E: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
+{
+    fn on_effect_run(&self, id: TaskId, work: &W) {
+        self.0.on_effect_run(id, work);
+    }
+
+    fn on_effect_cancel(&self, id: TaskId) -> bool {
+        self.0.on_effect_cancel(id)
+    }
+
+    fn on_received(&self, id: TaskId) {
+        self.0.on_received(id);
+    }
+
+    fn format_work_fact(&self, id: TaskId, work: &W) -> Option<UiFactEvent> {
+        self.0.format_work_fact(id, work)
+    }
+}
+
+// ============================================================================
+// TroveUiSubscriptions (portable across native and wasm32)
+// ============================================================================
+
+#[derive(Clone)]
+enum SubscriptionCancelMeta {
+    RunNow {
+        subscription_id: String,
+        request_id: String,
+    },
+    ApplyPaidSync {
+        command_id: String,
+        provider_id: String,
+    },
+    Provider {
+        provider_id: Option<String>,
+    },
+}
+
+impl SubscriptionCancelMeta {
+    fn into_failed_reply(self, error: UiError) -> SubscriptionOpsReply {
+        match self {
+            Self::RunNow {
+                subscription_id,
+                request_id,
+            } => SubscriptionOpsReply::RunNowFailed {
+                subscription_id,
+                request_id,
+                error,
+            },
+            Self::ApplyPaidSync {
+                command_id,
+                provider_id,
+            } => SubscriptionOpsReply::PaidSyncApplyFailed {
+                command_id,
+                provider_id,
+                error,
+            },
+            Self::Provider { provider_id } => SubscriptionOpsReply::Failed { provider_id, error },
+        }
+    }
+}
+
+fn validate_subscription_reply(
+    expected: &SubscriptionOpsExpected,
+    reply: &SubscriptionOpsReply,
+    bound_node_id: &str,
+) -> bool {
+    use SubscriptionOpsExpected as E;
+    use SubscriptionOpsReply as R;
+    match (expected, reply) {
+        (E::Groups, R::ProviderGroupsLoaded { .. }) => true,
+        (
+            E::GroupPage(p, more),
+            R::GroupPageLoaded {
+                provider_id,
+                append,
+                ..
+            },
+        ) => p == provider_id && more == append,
+        (E::Create(provider), R::SubscriptionUpserted { entry }) => {
+            entry.draft.source_provider == *provider
+        }
+        (E::Update(s), R::SubscriptionUpserted { entry }) => entry.subscription_id == *s,
+        (
+            E::Run(s, r),
+            R::RunNowReceipt {
+                subscription_id,
+                state,
+            },
+        ) => s == subscription_id && state.request_id() == r,
+        (
+            E::Run(s, r),
+            R::RunNowUnknown {
+                subscription_id,
+                request_id,
+            }
+            | R::RunNowFailed {
+                subscription_id,
+                request_id,
+                ..
+            },
+        ) => s == subscription_id && r == request_id,
+        (
+            E::Preview {
+                workspace,
+                provider,
+                account,
+            },
+            R::PaidSyncPreviewLoaded { preview, .. },
+        ) => {
+            preview.workspace_id == *workspace
+                && preview.node_id == bound_node_id
+                && preview.provider == *provider
+                && preview.account_id == *account
+        }
+        (
+            E::Apply {
+                command,
+                preview,
+                expires_at_ms: deadline,
+                rule_version: version,
+                ..
+            },
+            R::PaidSyncExpiredBeforeSend {
+                command_id,
+                preview_id,
+                expires_at_ms,
+                rule_version,
+                sampled_unix_ms,
+            },
+        ) => {
+            command == command_id
+                && preview == preview_id
+                && deadline == expires_at_ms
+                && version == rule_version
+                && sampled_unix_ms.is_none_or(|now| now >= *deadline)
+        }
+        (
+            E::Apply {
+                command,
+                preview,
+                pause_missing,
+                complete,
+                ..
+            },
+            R::PaidSyncApplied { receipt },
+        ) => {
+            receipt.command_id == *command
+                && receipt.preview_id == *preview
+                && receipt.pause_missing == *pause_missing
+                && receipt.complete == *complete
+        }
+        (
+            E::Apply {
+                command, provider, ..
+            },
+            R::PaidSyncApplyFailed {
+                command_id,
+                provider_id,
+                ..
+            },
+        ) => command == command_id && provider == provider_id,
+        (
+            E::Runs(s),
+            R::SubscriptionRunsLoaded {
+                subscription_id, ..
+            },
+        )
+        | (
+            E::Stats(s, _),
+            R::SubscriptionStatsRefreshed {
+                subscription_id, ..
+            },
+        ) => s == subscription_id,
+        (
+            E::Create(p) | E::GroupPage(p, _) | E::Preview { provider: p, .. } | E::Stats(_, p),
+            R::Failed {
+                provider_id: Some(provider_id),
+                ..
+            },
+        ) => p == provider_id,
+        (
+            E::Groups | E::Update(_) | E::Runs(_),
+            R::Failed {
+                provider_id: None, ..
+            },
+        ) => true,
+        _ => false,
+    }
+}
+
+fn classify_subscription_work(
+    work: &SubscriptionOpsWork,
+) -> ClassifiedHostWork<SubscriptionCancelMeta> {
+    let summary = serde_json::to_value(work).unwrap_or(serde_json::Value::Null);
+    let work_tag = summary
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("work")
+        .to_owned();
+    let (is_write, irreversible_once_claimed, cancel_meta) = match work {
+        SubscriptionOpsWork::ListProviderGroups { .. }
+        | SubscriptionOpsWork::ListSubscriptionRuns { .. } => (
+            false,
+            false,
+            SubscriptionCancelMeta::Provider { provider_id: None },
+        ),
+        SubscriptionOpsWork::ListGroupSubscriptions { provider_id, .. }
+        | SubscriptionOpsWork::RefreshSubscriptionStats { provider_id, .. } => (
+            false,
+            false,
+            SubscriptionCancelMeta::Provider {
+                provider_id: Some(provider_id.clone()),
+            },
+        ),
+        SubscriptionOpsWork::PreviewPaidSync { provider_id, .. } => (
+            true,
+            false,
+            SubscriptionCancelMeta::Provider {
+                provider_id: Some(provider_id.clone()),
+            },
+        ),
+        SubscriptionOpsWork::EnsureSubscription { draft, .. } => (
+            true,
+            true,
+            SubscriptionCancelMeta::Provider {
+                provider_id: Some(draft.source_provider.clone()),
+            },
+        ),
+        SubscriptionOpsWork::UpdateSubscription { .. }
+        | SubscriptionOpsWork::SetSubscriptionEnabled { .. } => (
+            true,
+            true,
+            SubscriptionCancelMeta::Provider { provider_id: None },
+        ),
+        SubscriptionOpsWork::RunSubscriptionNow {
+            request_id,
+            subscription_id,
+            query,
+            cancel,
+            ..
+        } => {
+            let is_write = !*query || *cancel;
+            (
+                is_write,
+                is_write,
+                SubscriptionCancelMeta::RunNow {
+                    subscription_id: subscription_id.clone(),
+                    request_id: request_id.clone(),
+                },
+            )
+        }
+        SubscriptionOpsWork::ApplyPaidSync {
+            command_id,
+            provider,
+            ..
+        } => (
+            true,
+            true,
+            SubscriptionCancelMeta::ApplyPaidSync {
+                command_id: command_id.clone(),
+                provider_id: provider.clone(),
+            },
+        ),
+    };
+    ClassifiedHostWork {
+        is_write,
+        irreversible_once_claimed,
+        work_tag,
+        summary,
+        cancel_meta,
+    }
+}
+
+fn is_mutating_subscription_intent(intent: &SubscriptionOpsIntent) -> bool {
+    matches!(
+        intent,
+        SubscriptionOpsIntent::CreateSubscription { .. }
+            | SubscriptionOpsIntent::EditSubscriptionDraft { .. }
+            | SubscriptionOpsIntent::UpdateSubscription { .. }
+            | SubscriptionOpsIntent::ToggleEnabled { .. }
+            | SubscriptionOpsIntent::RunNow { .. }
+            | SubscriptionOpsIntent::WithdrawPendingRunNow { .. }
+            | SubscriptionOpsIntent::RequestPaidSyncPreview { .. }
+            | SubscriptionOpsIntent::ConfirmApplyPaidSync { .. }
+    )
+}
+
+#[derive(Serialize)]
+struct JsonSubscriptionsSnapshot<'a> {
+    node_id: &'a str,
+    workspace_id: &'a str,
+    can_manage: bool,
+    groups: &'a [ProviderGroupState],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_sync_preview: Option<&'a PaidSyncPreviewState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_paid_sync_receipt: Option<&'a PaidSyncApplyReceiptState>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    in_flight_paid_sync_applies: &'a Vec<String>,
+    loading_groups: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<&'a UiError>,
+    closed: bool,
+    pending_work: &'a [RedactedPendingWorkEntry],
+}
+
+fn serialize_subscriptions_snapshot(
+    view: &SubscriptionOpsSnapshot,
+    pending_work: &[RedactedPendingWorkEntry],
+    can_manage: bool,
+) -> Result<String, serde_json::Error> {
+    let json_view = JsonSubscriptionsSnapshot {
+        node_id: &view.node_id,
+        workspace_id: &view.workspace_id,
+        can_manage,
+        groups: &view.groups,
+        paid_sync_preview: view.paid_sync_preview.as_ref(),
+        last_paid_sync_receipt: view.last_paid_sync_receipt.as_ref(),
+        in_flight_paid_sync_applies: &view.in_flight_paid_sync_applies,
+        loading_groups: view.loading_groups,
+        last_error: view.last_error.as_ref(),
+        closed: view.closed,
+        pending_work,
+    };
+    serde_json::to_string(&json_view)
+}
+
+#[derive(uniffi::Object)]
+pub struct TroveUiSubscriptions {
+    session: UiSession<SubscriptionOps>,
+    coordinator: Arc<AppCoordinator>,
+    bound_node_id: String,
+    bound_authority: Mutex<Option<(ManagementScope, u64)>>,
+    requested_can_manage: Option<bool>,
+    can_manage: Arc<AtomicBool>,
+    revoked_by_retarget: AtomicBool,
+    work_tracker: Arc<
+        HostWorkTracker<
+            SubscriptionOpsWork,
+            SubscriptionCancelMeta,
+            SubscriptionOpsReply,
+            SubscriptionOpsExpected,
+        >,
+    >,
+    closed_flag: Arc<AtomicBool>,
+}
+
+impl TroveUiSubscriptions {
+    fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::Acquire)
+    }
+
+    fn can_manage_now(&self) -> bool {
+        if self.is_closed()
+            || self.revoked_by_retarget.load(Ordering::Acquire)
+            || !self.can_manage.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some((live_scope, _)) = self.coordinator.authorize_target(&self.bound_node_id) else {
+            return false;
+        };
+        let bound = self
+            .bound_authority
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        bound.is_none_or(|(bound_scope, _)| bound_scope == live_scope)
+    }
+
+    async fn sync_live_capabilities(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let live_auth = self.coordinator.authorize_target(&self.bound_node_id);
+        let retargeted_away = self
+            .coordinator
+            .target_retargeted_away_from(&self.bound_node_id);
+        let (next, newly_retarget_revoked) = {
+            let mut bound = self
+                .bound_authority
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if self.revoked_by_retarget.load(Ordering::Acquire) {
+                (false, false)
+            } else {
+                let scope_changed = match (*bound, live_auth) {
+                    (Some((prev_scope, _)), Some((next_scope, _))) => prev_scope != next_scope,
+                    _ => false,
+                };
+                if bound.is_some() && (retargeted_away || scope_changed) {
+                    self.revoked_by_retarget.store(true, Ordering::Release);
+                    *bound = None;
+                    (false, true)
+                } else {
+                    let allowed = self
+                        .requested_can_manage
+                        .map(|requested| requested && live_auth.is_some())
+                        .unwrap_or(live_auth.is_some());
+                    if allowed && let Some(auth) = live_auth {
+                        *bound = Some(auth);
+                    }
+                    (allowed, false)
+                }
+            }
+        };
+        let prev = self.can_manage.swap(next, Ordering::AcqRel);
+        if !next {
+            let plan = self.work_tracker.revoke_writes();
+            let reason =
+                if newly_retarget_revoked || self.revoked_by_retarget.load(Ordering::Acquire) {
+                    "target_changed"
+                } else if self.coordinator.read_only_ceiling() {
+                    "read_only_ceiling"
+                } else {
+                    "authorization_revoked"
+                };
+            let facts = self.session.fact_sender();
+            for (task_id, meta, reply_tx) in plan.cancelled_queued_writes {
+                facts.push(UiFactEvent {
+                    cursor: 0,
+                    kind: "work.cancel_task".into(),
+                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
+                });
+                if let Some(tx) = reply_tx {
+                    let reply = meta.into_failed_reply(UiError::permission_denied(format!(
+                        "subscription write task {task_id} cancelled due to {reason}"
+                    )));
+                    let _ = self.work_tracker.deliver_reply(task_id, tx, reply).await;
+                }
+            }
+            for task_id in plan.cancel_requested_claimed {
+                facts.push(UiFactEvent {
+                    cursor: 0,
+                    kind: "work.cancel_task".into(),
+                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
+                });
+            }
+            for task_id in plan.in_flight_irreversible {
+                facts.push(UiFactEvent {
+                    cursor: 0,
+                    kind: "work.in_flight_irreversible".into(),
+                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
+                });
+            }
+            if newly_retarget_revoked {
+                facts.push(UiFactEvent {
+                    cursor: 0,
+                    kind: "authorization_revoked".into(),
+                    json: serde_json::json!({
+                        "node_id": self.bound_node_id,
+                        "reason": reason,
+                    })
+                    .to_string(),
+                });
+            }
+        }
+        if prev != next || newly_retarget_revoked {
+            let _ = self.session.republish_snapshot().await;
+        }
+    }
+
+    async fn emit_close_cancellations_for(
+        session: &UiSession<SubscriptionOps>,
+        work_tracker: &HostWorkTracker<
+            SubscriptionOpsWork,
+            SubscriptionCancelMeta,
+            SubscriptionOpsReply,
+            SubscriptionOpsExpected,
+        >,
+    ) {
+        let already_closed = session.current_view().is_ok_and(|v| v.closed);
+        if !already_closed {
+            let _ = session.cleanup(SubscriptionOpsIntent::Close).await;
+        }
+        let (cancel_to_emit, _) = work_tracker.begin_close_all();
+        let facts = session.fact_sender();
+        for task_id in cancel_to_emit {
+            facts.push(UiFactEvent {
+                cursor: 0,
+                kind: "work.cancel_task".into(),
+                json: serde_json::json!({
+                    "task_id": task_id,
+                    "reason": "session_closing",
+                })
+                .to_string(),
+            });
+        }
+        let _ = session.republish_snapshot().await;
+    }
+}
+
+#[uniffi::export]
+impl TroveUiSubscriptions {
+    pub fn snapshot(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.session.snapshot()
+    }
+
+    pub fn states(&self) -> BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>> {
+        self.session.states()
+    }
+
+    pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts()
+    }
+
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
+    }
+
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let _ = self.session.snapshot()?;
+        let intent: SubscriptionOpsIntent =
+            serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        if matches!(intent, SubscriptionOpsIntent::SetNodeId { .. }) {
+            return Err(UiFfiError::PermissionDenied {
+                message:
+                    "retargeting bound management node_id via SetNodeId is forbidden; open a new session for the target node"
+                        .into(),
+            });
+        }
+        let is_mutating = is_mutating_subscription_intent(&intent);
+        if is_mutating && !self.can_manage_now() {
+            return Err(UiFfiError::PermissionDenied {
+                message: format!(
+                    "subscription mutations on node '{}' require matching management authorization and writable app state",
+                    self.bound_node_id
+                ),
+            });
+        }
+        let envelope = self.session.dispatch(intent).await?;
+        if is_mutating && !self.can_manage_now() {
+            self.sync_live_capabilities().await;
+            return self.session.snapshot();
+        }
+        Ok(envelope)
+    }
+
+    /// Return read-only redacted metadata and lifecycle state for all tracked host tasks
+    /// (`[{"task_id", "state", "is_write", "irreversible_once_claimed", "work"}]`).
+    pub fn pending_work_json(&self) -> Result<String, UiFfiError> {
+        let _ = self.session.snapshot()?;
+        serde_json::to_string(&self.work_tracker.snapshot_entries())
+            .map_err(UiFfiError::serialization)
+    }
+
+    /// Host-execution-only one-shot claim returning queued executable tasks
+    /// (`[{"task_id": u64, "work": SubscriptionOpsWork}]`) strictly once while open and authorized.
+    /// Transitions claimed tasks from `queued` to `claimed` and republishes the snapshot.
+    pub async fn take_pending_work_json(&self) -> Result<String, UiFfiError> {
+        let _ = self.session.snapshot()?;
+        if self.is_closed() {
+            return Ok("[]".into());
+        }
+        let allow_writes = self.can_manage_now();
+        let claimed = self.work_tracker.claim_pending(allow_writes);
+        let json = serde_json::to_string(&claimed).map_err(UiFfiError::serialization)?;
+        if !claimed.is_empty() {
+            let _ = self.session.republish_snapshot().await;
+        }
+        Ok(json)
+    }
+
+    pub async fn complete_work_json(
+        &self,
+        task_id: u64,
+        reply_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let _settle_guard = self.work_tracker.enter_settlement();
+        let _ = self.session.snapshot()?;
+        let reply: SubscriptionOpsReply =
+            serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
+        if let SubscriptionOpsReply::ProviderGroupsLoaded {
+            node_id: Some(ref reply_node),
+            ..
+        } = reply
+        {
+            let trimmed = reply_node.trim();
+            if !trimmed.is_empty() && trimmed != self.bound_node_id {
+                return Err(UiFfiError::PermissionDenied {
+                    message: format!(
+                        "ProviderGroupsLoaded node_id '{trimmed}' does not match bound session node '{}'",
+                        self.bound_node_id
+                    ),
+                });
+            }
+        }
+        if let Some(expected) = self.work_tracker.expected_for(task_id)
+            && !validate_subscription_reply(&expected, &reply, &self.bound_node_id)
+        {
+            return Err(UiFfiError::invalid_input(format!(
+                "reply does not match expected subscription task {task_id}"
+            )));
+        }
+        if let Some(tx) = self.work_tracker.take_reply_tx(task_id) {
+            if self.work_tracker.deliver_reply(task_id, tx, reply).await {
+                return self.session.snapshot();
+            }
+            self.work_tracker.settle_if_present(task_id);
+            return self.session.republish_snapshot().await;
+        }
+        if self.work_tracker.settle_if_present(task_id) {
+            return self.session.republish_snapshot().await;
+        }
+        self.session.snapshot()
+    }
+
+    /// Acknowledge host-side cancellation/abort of a claimed or cancel-requested task,
+    /// marking it terminal and waking any pending `close()` drain.
+    pub async fn acknowledge_task_cancelled(
+        &self,
+        task_id: u64,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let _settle_guard = self.work_tracker.enter_settlement();
+        let _ = self.session.current_view()?;
+        let Some((meta, reply_tx)) = self.work_tracker.acknowledge_cancelled(task_id) else {
+            return Err(UiFfiError::NotFound {
+                message: format!("no active claimed host task {task_id} to acknowledge"),
+            });
+        };
+        if let Some(tx) = reply_tx {
+            let reply = meta.into_failed_reply(UiError::cancelled());
+            let _ = self.work_tracker.deliver_reply(task_id, tx, reply).await;
+        }
+        self.session.republish_snapshot().await
+    }
+
+    /// Begin graceful subscriptions session close, immediately cancelling queued tasks and
+    /// emitting explicit `work.cancel_task` directives for all pending read and write tasks.
+    pub async fn begin_close(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.closed_flag.store(true, Ordering::Release);
+        Self::emit_close_cancellations_for(&self.session, &self.work_tracker).await;
+        self.session.snapshot()
+    }
+
+    /// Gracefully and idempotently close this subscriptions session, emitting explicit
+    /// `work.cancel_task` for all pending tasks and waiting up to `MANAGEMENT_OPS_CLOSE_TIMEOUT`
+    /// for every claimed host task to reach a terminal state. Reports `clean: false` if any
+    /// claimed task remains unsettled.
+    pub async fn close(&self) -> UiCloseReport {
+        self.closed_flag.store(true, Ordering::Release);
+        let session = self.session.clone();
+        let work_tracker = self.work_tracker.clone();
+        let closed_flag = self.closed_flag.clone();
+        self.session
+            .close_once(async move {
+                closed_flag.store(true, Ordering::Release);
+                let mut errors = Vec::new();
+                Self::emit_close_cancellations_for(&session, &work_tracker).await;
+                if !work_tracker.remaining_task_ids().is_empty()
+                    && weft_core::timeout(
+                        MANAGEMENT_OPS_CLOSE_TIMEOUT,
+                        work_tracker.wait_all_settled(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    let remaining = work_tracker.remaining_task_ids();
+                    if !remaining.is_empty() {
+                        errors.push(format!(
+                            "subscriptions close timed out with {} unsettled host task(s): {:?}",
+                            remaining.len(),
+                            remaining
+                        ));
+                    }
+                }
+                let shutdown = session.shutdown().await;
+                errors.extend(shutdown.errors);
+                UiCloseReport {
+                    clean: errors.is_empty(),
+                    errors,
+                }
+            })
+            .await
+    }
+}
+
+impl ClosableSession for TroveUiSubscriptions {
+    fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
+        Box::pin(self.close())
+    }
+}
+
+impl Drop for TroveUiSubscriptions {
+    fn drop(&mut self) {
+        self.closed_flag.store(true, Ordering::Release);
+        self.session.cancel();
+    }
+}
+
+// ============================================================================
+// TroveUiRoutes (portable across native and wasm32)
+// ============================================================================
+
+#[derive(Clone)]
+struct RouteCancelMeta {
+    subscription_id: Option<String>,
+}
+
+impl RouteCancelMeta {
+    fn into_failed_reply(self, error: UiError) -> RouteOpsReply {
+        RouteOpsReply::Failed {
+            subscription_id: self.subscription_id,
+            error,
+        }
+    }
+}
+
+fn validate_route_reply(expected: &RouteOpsExpected, reply: &RouteOpsReply) -> bool {
+    use RouteOpsExpected as E;
+    use RouteOpsReply as R;
+    match (expected, reply) {
+        (E::Catalog, R::RoutesLoaded { .. })
+        | (
+            E::Catalog | E::Provider(_),
+            R::Failed {
+                subscription_id: None,
+                ..
+            },
+        ) => true,
+        (E::Provider(k), R::ProviderRouteOverridePersisted { provider_id, .. }) => k == provider_id,
+        (
+            E::Refresh(key),
+            R::FeedRefreshed { subscription_id }
+            | R::Failed {
+                subscription_id: Some(subscription_id),
+                ..
+            },
+        ) => key == subscription_id,
+        (
+            E::Mutation(k),
+            R::MutationSucceeded { subscription_id }
+            | R::Failed {
+                subscription_id, ..
+            },
+        ) => k == subscription_id,
+        _ => false,
+    }
+}
+
+/// Redacted view of `RouteOpsWork` for observable snapshots and `facts()`.
+/// NEVER exposes raw write-only subscribe URLs, tokens, or import file contents.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RedactedRouteOpsWork<'a> {
+    ListRoutes {
+        node_id: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        workspace_id: &'a str,
+    },
+    PersistProviderRouteOverride {
+        node_id: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        workspace_id: &'a str,
+        provider_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        route: Option<&'a RouteChoiceValue>,
+    },
+    SubscribeFeed {
+        node_id: &'a str,
+        subscription_id: &'a str,
+        first_port: u32,
+        fetch_route: &'a RouteChoiceValue,
+        url_redacted: bool,
+    },
+    ImportFeed {
+        node_id: &'a str,
+        subscription_id: &'a str,
+        first_port: u32,
+        content_bytes: usize,
+        url_redacted: bool,
+    },
+    RefreshFeed {
+        node_id: &'a str,
+        subscription_id: &'a str,
+        fetch_route: &'a RouteChoiceValue,
+    },
+    EnableNode {
+        node_id: &'a str,
+        route_node_id: &'a str,
+        enabled: bool,
+    },
+    PutPool {
+        node_id: &'a str,
+        pool: &'a RoutePoolDisplay,
+    },
+}
+
+fn redact_route_work(work: &RouteOpsWork) -> RedactedRouteOpsWork<'_> {
+    match work {
+        RouteOpsWork::ListRoutes {
+            node_id,
+            workspace_id,
+        } => RedactedRouteOpsWork::ListRoutes {
+            node_id,
+            workspace_id,
+        },
+        RouteOpsWork::PersistProviderRouteOverride {
+            node_id,
+            workspace_id,
+            provider_id,
+            route,
+        } => RedactedRouteOpsWork::PersistProviderRouteOverride {
+            node_id,
+            workspace_id,
+            provider_id,
+            route: route.as_ref(),
+        },
+        RouteOpsWork::SubscribeFeed {
+            node_id,
+            subscription_id,
+            first_port,
+            fetch_route,
+            ..
+        } => RedactedRouteOpsWork::SubscribeFeed {
+            node_id,
+            subscription_id,
+            first_port: *first_port,
+            fetch_route,
+            url_redacted: true,
+        },
+        RouteOpsWork::ImportFeed {
+            node_id,
+            subscription_id,
+            content,
+            first_port,
+            ..
+        } => RedactedRouteOpsWork::ImportFeed {
+            node_id,
+            subscription_id,
+            first_port: *first_port,
+            content_bytes: content.len(),
+            url_redacted: true,
+        },
+        RouteOpsWork::RefreshFeed {
+            node_id,
+            subscription_id,
+            fetch_route,
+        } => RedactedRouteOpsWork::RefreshFeed {
+            node_id,
+            subscription_id,
+            fetch_route,
+        },
+        RouteOpsWork::EnableNode {
+            node_id,
+            route_node_id,
+            enabled,
+        } => RedactedRouteOpsWork::EnableNode {
+            node_id,
+            route_node_id,
+            enabled: *enabled,
+        },
+        RouteOpsWork::PutPool { node_id, pool } => RedactedRouteOpsWork::PutPool { node_id, pool },
+    }
+}
+
+fn classify_route_work(work: &RouteOpsWork) -> ClassifiedHostWork<RouteCancelMeta> {
+    let redacted = redact_route_work(work);
+    let summary = serde_json::to_value(&redacted).unwrap_or(serde_json::Value::Null);
+    let work_tag = summary
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("work")
+        .to_owned();
+    let (is_write, irreversible_once_claimed, subscription_id) = match work {
+        RouteOpsWork::ListRoutes { .. } => (false, false, None),
+        RouteOpsWork::SubscribeFeed {
+            subscription_id, ..
+        }
+        | RouteOpsWork::ImportFeed {
+            subscription_id, ..
+        }
+        | RouteOpsWork::RefreshFeed {
+            subscription_id, ..
+        } => (true, true, Some(subscription_id.clone())),
+        RouteOpsWork::PersistProviderRouteOverride { .. }
+        | RouteOpsWork::EnableNode { .. }
+        | RouteOpsWork::PutPool { .. } => (true, true, None),
+    };
+    ClassifiedHostWork {
+        is_write,
+        irreversible_once_claimed,
+        work_tag,
+        summary,
+        cancel_meta: RouteCancelMeta { subscription_id },
+    }
+}
+
+fn is_mutating_route_intent(intent: &RouteOpsIntent) -> bool {
+    matches!(
+        intent,
+        RouteOpsIntent::SubscribeRouteFeed { .. }
+            | RouteOpsIntent::ImportRouteFeed { .. }
+            | RouteOpsIntent::RefreshRouteFeed { .. }
+            | RouteOpsIntent::EnableRouteNode { .. }
+            | RouteOpsIntent::PutRoutePool { .. }
+            | RouteOpsIntent::SetProviderOverride { .. }
+            | RouteOpsIntent::ClearProviderOverride { .. }
+    )
+}
+
+#[derive(Serialize)]
+struct JsonRoutesSnapshot<'a> {
+    node_id: &'a str,
+    workspace_id: &'a str,
+    can_manage: bool,
+    catalog: &'a RouteCatalogSnapshot,
+    provider_overrides: &'a BTreeMap<String, RouteChoiceValue>,
+    frozen_run_routes: &'a BTreeMap<String, RouteChoiceValue>,
+    frozen_active_routes: &'a BTreeMap<String, RouteChoiceValue>,
+    refreshing_subscriptions: &'a BTreeSet<String>,
+    loading: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<&'a UiError>,
+    closed: bool,
+    pending_work: &'a [RedactedPendingWorkEntry],
+}
+
+fn serialize_routes_snapshot(
+    view: &RouteOpsSnapshot,
+    workspace_id: &str,
+    pending_work: &[RedactedPendingWorkEntry],
+    can_manage: bool,
+) -> Result<String, serde_json::Error> {
+    let json_view = JsonRoutesSnapshot {
+        node_id: &view.node_id,
+        workspace_id,
+        can_manage,
+        catalog: &view.catalog,
+        provider_overrides: &view.provider_overrides,
+        frozen_run_routes: &view.frozen_run_routes,
+        frozen_active_routes: &view.frozen_active_routes,
+        refreshing_subscriptions: &view.refreshing_subscriptions,
+        loading: view.loading,
+        last_error: view.last_error.as_ref(),
+        closed: view.closed,
+        pending_work,
+    };
+    serde_json::to_string(&json_view)
+}
+
+#[derive(uniffi::Object)]
+pub struct TroveUiRoutes {
+    session: UiSession<RouteOps>,
+    coordinator: Arc<AppCoordinator>,
+    bound_node_id: String,
+    bound_authority: Mutex<Option<(ManagementScope, u64)>>,
+    requested_can_manage: Option<bool>,
+    can_manage: Arc<AtomicBool>,
+    revoked_by_retarget: AtomicBool,
+    work_tracker:
+        Arc<HostWorkTracker<RouteOpsWork, RouteCancelMeta, RouteOpsReply, RouteOpsExpected>>,
+    closed_flag: Arc<AtomicBool>,
+}
+
+impl TroveUiRoutes {
+    fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::Acquire)
+    }
+
+    fn can_manage_now(&self) -> bool {
+        if self.is_closed()
+            || self.revoked_by_retarget.load(Ordering::Acquire)
+            || !self.can_manage.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some((live_scope, _)) = self.coordinator.authorize_target(&self.bound_node_id) else {
+            return false;
+        };
+        let bound = self
+            .bound_authority
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        bound.is_none_or(|(bound_scope, _)| bound_scope == live_scope)
+    }
+
+    async fn sync_live_capabilities(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let live_auth = self.coordinator.authorize_target(&self.bound_node_id);
+        let retargeted_away = self
+            .coordinator
+            .target_retargeted_away_from(&self.bound_node_id);
+        let (next, newly_retarget_revoked) = {
+            let mut bound = self
+                .bound_authority
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if self.revoked_by_retarget.load(Ordering::Acquire) {
+                (false, false)
+            } else {
+                let scope_changed = match (*bound, live_auth) {
+                    (Some((prev_scope, _)), Some((next_scope, _))) => prev_scope != next_scope,
+                    _ => false,
+                };
+                if bound.is_some() && (retargeted_away || scope_changed) {
+                    self.revoked_by_retarget.store(true, Ordering::Release);
+                    *bound = None;
+                    (false, true)
+                } else {
+                    let allowed = self
+                        .requested_can_manage
+                        .map(|requested| requested && live_auth.is_some())
+                        .unwrap_or(live_auth.is_some());
+                    if allowed && let Some(auth) = live_auth {
+                        *bound = Some(auth);
+                    }
+                    (allowed, false)
+                }
+            }
+        };
+        let prev = self.can_manage.swap(next, Ordering::AcqRel);
+        if !next {
+            let plan = self.work_tracker.revoke_writes();
+            let reason =
+                if newly_retarget_revoked || self.revoked_by_retarget.load(Ordering::Acquire) {
+                    "target_changed"
+                } else if self.coordinator.read_only_ceiling() {
+                    "read_only_ceiling"
+                } else {
+                    "authorization_revoked"
+                };
+            let facts = self.session.fact_sender();
+            for (task_id, meta, reply_tx) in plan.cancelled_queued_writes {
+                facts.push(UiFactEvent {
+                    cursor: 0,
+                    kind: "work.cancel_task".into(),
+                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
+                });
+                if let Some(tx) = reply_tx {
+                    let reply = meta.into_failed_reply(UiError::permission_denied(format!(
+                        "route write task {task_id} cancelled due to {reason}"
+                    )));
+                    let _ = self.work_tracker.deliver_reply(task_id, tx, reply).await;
+                }
+            }
+            for task_id in plan.cancel_requested_claimed {
+                facts.push(UiFactEvent {
+                    cursor: 0,
+                    kind: "work.cancel_task".into(),
+                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
+                });
+            }
+            for task_id in plan.in_flight_irreversible {
+                facts.push(UiFactEvent {
+                    cursor: 0,
+                    kind: "work.in_flight_irreversible".into(),
+                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
+                });
+            }
+            if newly_retarget_revoked {
+                facts.push(UiFactEvent {
+                    cursor: 0,
+                    kind: "authorization_revoked".into(),
+                    json: serde_json::json!({
+                        "node_id": self.bound_node_id,
+                        "reason": reason,
+                    })
+                    .to_string(),
+                });
+            }
+        }
+        if prev != next || newly_retarget_revoked {
+            let _ = self.session.republish_snapshot().await;
+        }
+    }
+
+    async fn emit_close_cancellations_for(
+        session: &UiSession<RouteOps>,
+        work_tracker: &HostWorkTracker<
+            RouteOpsWork,
+            RouteCancelMeta,
+            RouteOpsReply,
+            RouteOpsExpected,
+        >,
+    ) {
+        let already_closed = session.current_view().is_ok_and(|v| v.closed);
+        if !already_closed {
+            let _ = session.cleanup(RouteOpsIntent::Close).await;
+        }
+        let (cancel_to_emit, _) = work_tracker.begin_close_all();
+        let facts = session.fact_sender();
+        for task_id in cancel_to_emit {
+            facts.push(UiFactEvent {
+                cursor: 0,
+                kind: "work.cancel_task".into(),
+                json: serde_json::json!({
+                    "task_id": task_id,
+                    "reason": "session_closing",
+                })
+                .to_string(),
+            });
+        }
+        let _ = session.republish_snapshot().await;
+    }
+}
+
+#[uniffi::export]
+impl TroveUiRoutes {
+    pub fn snapshot(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.session.snapshot()
+    }
+
+    pub fn states(&self) -> BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>> {
+        self.session.states()
+    }
+
+    pub fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts()
+    }
+
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+        self.session.facts_after(cursor)
+    }
+
+    pub async fn dispatch_json(
+        &self,
+        intent_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let _ = self.session.snapshot()?;
+        let intent: RouteOpsIntent =
+            serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        if matches!(intent, RouteOpsIntent::SetNodeId { .. }) {
+            return Err(UiFfiError::PermissionDenied {
+                message:
+                    "retargeting bound management node_id via SetNodeId is forbidden; open a new session for the target node"
+                        .into(),
+            });
+        }
+        let is_mutating = is_mutating_route_intent(&intent);
+        if is_mutating && !self.can_manage_now() {
+            return Err(UiFfiError::PermissionDenied {
+                message: format!(
+                    "route mutations on node '{}' require matching management authorization and writable app state",
+                    self.bound_node_id
+                ),
+            });
+        }
+        let envelope = self.session.dispatch(intent).await?;
+        if is_mutating && !self.can_manage_now() {
+            self.sync_live_capabilities().await;
+            return self.session.snapshot();
+        }
+        Ok(envelope)
+    }
+
+    /// Return read-only redacted metadata and lifecycle state for all tracked host tasks
+    /// (`[{"task_id", "state", "is_write", "irreversible_once_claimed", "work"}]`).
+    /// Never contains raw subscribe URLs, tokens, or import payloads.
+    pub fn pending_work_json(&self) -> Result<String, UiFfiError> {
+        let _ = self.session.snapshot()?;
+        serde_json::to_string(&self.work_tracker.snapshot_entries())
+            .map_err(UiFfiError::serialization)
+    }
+
+    /// Host-execution-only one-shot claim returning queued executable tasks
+    /// (`[{"task_id": u64, "work": RouteOpsWork}]`) strictly once while open and authorized.
+    /// Moves write-only subscribe URLs and import payloads out of Rust memory on claim.
+    pub async fn take_pending_work_json(&self) -> Result<String, UiFfiError> {
+        let _ = self.session.snapshot()?;
+        if self.is_closed() {
+            return Ok("[]".into());
+        }
+        let allow_writes = self.can_manage_now();
+        let claimed = self.work_tracker.claim_pending(allow_writes);
+        let json = serde_json::to_string(&claimed).map_err(UiFfiError::serialization)?;
+        if !claimed.is_empty() {
+            let _ = self.session.republish_snapshot().await;
+        }
+        Ok(json)
+    }
+
+    pub async fn complete_work_json(
+        &self,
+        task_id: u64,
+        reply_json: String,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let _settle_guard = self.work_tracker.enter_settlement();
+        let _ = self.session.snapshot()?;
+        let reply: RouteOpsReply =
+            serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
+        if let Some(expected) = self.work_tracker.expected_for(task_id)
+            && !validate_route_reply(&expected, &reply)
+        {
+            return Err(UiFfiError::invalid_input(format!(
+                "reply does not match expected route task {task_id}"
+            )));
+        }
+        if let Some(tx) = self.work_tracker.take_reply_tx(task_id) {
+            if self.work_tracker.deliver_reply(task_id, tx, reply).await {
+                return self.session.snapshot();
+            }
+            self.work_tracker.settle_if_present(task_id);
+            return self.session.republish_snapshot().await;
+        }
+        if self.work_tracker.settle_if_present(task_id) {
+            return self.session.republish_snapshot().await;
+        }
+        self.session.snapshot()
+    }
+
+    /// Acknowledge host-side cancellation/abort of a claimed or cancel-requested task,
+    /// marking it terminal and waking any pending `close()` drain.
+    pub async fn acknowledge_task_cancelled(
+        &self,
+        task_id: u64,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let _settle_guard = self.work_tracker.enter_settlement();
+        let _ = self.session.current_view()?;
+        let Some((meta, reply_tx)) = self.work_tracker.acknowledge_cancelled(task_id) else {
+            return Err(UiFfiError::NotFound {
+                message: format!("no active claimed host task {task_id} to acknowledge"),
+            });
+        };
+        if let Some(tx) = reply_tx {
+            let reply = meta.into_failed_reply(UiError::cancelled());
+            let _ = self.work_tracker.deliver_reply(task_id, tx, reply).await;
+        }
+        self.session.republish_snapshot().await
+    }
+
+    /// Begin graceful routes session close, immediately cancelling queued tasks and emitting
+    /// explicit `work.cancel_task` directives for all pending read and write tasks.
+    pub async fn begin_close(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.closed_flag.store(true, Ordering::Release);
+        Self::emit_close_cancellations_for(&self.session, &self.work_tracker).await;
+        self.session.snapshot()
+    }
+
+    /// Gracefully and idempotently close this routes session, emitting explicit
+    /// `work.cancel_task` for all pending tasks (including write tasks) and waiting up to
+    /// `MANAGEMENT_OPS_CLOSE_TIMEOUT` for every claimed host task to settle terminally.
+    /// Reports `clean: false` if any claimed task remains unsettled.
+    pub async fn close(&self) -> UiCloseReport {
+        self.closed_flag.store(true, Ordering::Release);
+        let session = self.session.clone();
+        let work_tracker = self.work_tracker.clone();
+        let closed_flag = self.closed_flag.clone();
+        self.session
+            .close_once(async move {
+                closed_flag.store(true, Ordering::Release);
+                let mut errors = Vec::new();
+                Self::emit_close_cancellations_for(&session, &work_tracker).await;
+                if !work_tracker.remaining_task_ids().is_empty()
+                    && weft_core::timeout(
+                        MANAGEMENT_OPS_CLOSE_TIMEOUT,
+                        work_tracker.wait_all_settled(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    let remaining = work_tracker.remaining_task_ids();
+                    if !remaining.is_empty() {
+                        errors.push(format!(
+                            "routes close timed out with {} unsettled host task(s): {:?}",
+                            remaining.len(),
+                            remaining
+                        ));
+                    }
+                }
+                let shutdown = session.shutdown().await;
+                errors.extend(shutdown.errors);
+                UiCloseReport {
+                    clean: errors.is_empty(),
+                    errors,
+                }
+            })
+            .await
+    }
+}
+
+impl ClosableSession for TroveUiRoutes {
+    fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
+        Box::pin(self.close())
+    }
+}
+
+impl Drop for TroveUiRoutes {
     fn drop(&mut self) {
         self.closed_flag.store(true, Ordering::Release);
         self.session.cancel();
@@ -7250,9 +9501,7 @@ mod unit_tests {
 
         // After B settles and C begins, confirming C with the old snapshot is also rejected.
         ledger.settle_command_id("cmd-b");
-        let _permit_c = cp_c
-            .begin(&ledger, "lib:v1:shared", key_c, cmd_c)
-            .unwrap();
+        let _permit_c = cp_c.begin(&ledger, "lib:v1:shared", key_c, cmd_c).unwrap();
         let token_c = cp_c.current().unwrap().token;
         assert!(matches!(
             cp_c.confirm(&token_c, Some(&fresh)),
@@ -7283,5 +9532,1350 @@ mod unit_tests {
         assert_eq!(parsed["status_filter"].as_str(), Some("failed"));
         assert_eq!(parsed["provider_filter"].as_str(), Some("trove.browser"));
         assert_eq!(parsed["origin_filter"].as_str(), Some("capture"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscriptions_and_routes_sessions_host_driven_lifecycle_and_fail_closed_gating() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("local-lib");
+        let lib =
+            TroveLibrary::initialize_local(root.to_string_lossy().into_owned(), "ws-1".into())
+                .await
+                .expect("initialize_local");
+        let app = TroveUiApp::from_library(lib.clone(), "node-local".into(), None)
+            .expect("TroveUiApp::from_library");
+
+        // 1. A fresh local native library authorizes ONLY its local node (`node-local`);
+        //    explicitly revoking management authorization MUST fail closed (`can_manage == false`)
+        //    for both existing and newly opened sessions (even when caller requests `Some(true)`).
+        let subs_initial = app
+            .open_subscriptions(None, None)
+            .expect("open_subscriptions initial");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&subs_initial.snapshot().unwrap().json)
+                .unwrap()["can_manage"],
+            true
+        );
+        app.set_management_authorization(false, false, None)
+            .await
+            .expect("disable management authorization");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&subs_initial.snapshot().unwrap().json)
+                .unwrap()["can_manage"],
+            false
+        );
+        assert!(subs_initial.close().await.clean);
+
+        let subs = app
+            .open_subscriptions(Some("nas-1".into()), Some(true))
+            .expect("open_subscriptions");
+        let routes = app
+            .open_routes(Some("nas-1".into()), Some(true))
+            .expect("open_routes");
+        let subs_ro_opt_in = app
+            .open_subscriptions(Some("nas-1".into()), Some(false))
+            .expect("open_subscriptions opt-in read-only");
+        let routes_ro_opt_in = app
+            .open_routes(Some("nas-1".into()), Some(false))
+            .expect("open_routes opt-in read-only");
+
+        let subs_snap0: serde_json::Value =
+            serde_json::from_str(&subs.snapshot().unwrap().json).unwrap();
+        assert_eq!(subs_snap0["node_id"], "nas-1");
+        assert_eq!(subs_snap0["workspace_id"], "ws-1");
+        assert_eq!(subs_snap0["can_manage"], false);
+        assert_eq!(subs_snap0["pending_work"], serde_json::json!([]));
+
+        let routes_snap0: serde_json::Value =
+            serde_json::from_str(&routes.snapshot().unwrap().json).unwrap();
+        assert_eq!(routes_snap0["node_id"], "nas-1");
+        assert_eq!(routes_snap0["workspace_id"], "ws-1");
+        assert_eq!(routes_snap0["can_manage"], false);
+        assert_eq!(routes_snap0["pending_work"], serde_json::json!([]));
+
+        // Mutating intents fail closed while unauthorized and emit zero pending work.
+        let toggle_intent = serde_json::to_string(&SubscriptionOpsIntent::ToggleEnabled {
+            command_id: "cmd-toggle-unauth".into(),
+            subscription_id: "sub-1".into(),
+            enabled: false,
+            clear_credential_pause: false,
+        })
+        .unwrap();
+        assert!(matches!(
+            subs.dispatch_json(toggle_intent.clone()).await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert_eq!(subs.pending_work_json().unwrap(), "[]");
+
+        let enable_node_intent = serde_json::to_string(&RouteOpsIntent::EnableRouteNode {
+            node_id: "edge-1".into(),
+            enabled: true,
+        })
+        .unwrap();
+        assert!(matches!(
+            routes.dispatch_json(enable_node_intent.clone()).await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert_eq!(routes.pending_work_json().unwrap(), "[]");
+
+        // 2. Read-only queries work even when `can_manage == false` and complete via `complete_work_json`.
+        let mut sub_facts = subs.facts();
+        let mut route_facts = routes.facts();
+
+        let load_groups_env = subs
+            .dispatch_json(
+                serde_json::to_string(&SubscriptionOpsIntent::LoadProviderGroups).unwrap(),
+            )
+            .await
+            .expect("LoadProviderGroups");
+        let load_groups_snap: serde_json::Value =
+            serde_json::from_str(&load_groups_env.json).unwrap();
+        assert_eq!(load_groups_snap["loading_groups"], true);
+        let sub_pending: Vec<serde_json::Value> =
+            serde_json::from_str(&subs.pending_work_json().unwrap()).unwrap();
+        assert_eq!(sub_pending.len(), 1);
+        assert_eq!(sub_pending[0]["state"], "queued");
+        assert_eq!(sub_pending[0]["work"]["kind"], "list_provider_groups");
+        let sub_claimed: Vec<serde_json::Value> =
+            serde_json::from_str(&subs.take_pending_work_json().await.unwrap()).unwrap();
+        assert_eq!(sub_claimed.len(), 1);
+        assert_eq!(sub_claimed[0]["work"]["kind"], "list_provider_groups");
+        assert_eq!(subs.take_pending_work_json().await.unwrap(), "[]");
+        let sub_load_task_id = sub_claimed[0]["task_id"].as_u64().unwrap();
+
+        let sub_work_fact = sub_facts.next().await.expect("work fact").expect("fact ok");
+        assert_eq!(sub_work_fact.kind, "work.list_provider_groups");
+
+        let groups_loaded = subs
+            .complete_work_json(
+                sub_load_task_id,
+                serde_json::to_string(&SubscriptionOpsReply::ProviderGroupsLoaded {
+                    node_id: Some("nas-1".into()),
+                    groups: vec![ProviderGroupState {
+                        provider_id: "example.provider".into(),
+                        label: "Example Provider".into(),
+                        plugin_available: true,
+                        authorized: true,
+                        unavailable_reason: None,
+                        total_subscription_count: 0,
+                        supports_paid_sync: false,
+                        provider_route_override: None,
+                        route_ready: true,
+                        route_unavailable_reason: None,
+                        accounts: Vec::new(),
+                        manifest_metadata: None,
+                        entries: Vec::new(),
+                        next_cursor: None,
+                        has_more: false,
+                        loading_page: false,
+                    }],
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("complete ProviderGroupsLoaded");
+        let groups_snap: serde_json::Value = serde_json::from_str(&groups_loaded.json).unwrap();
+        assert_eq!(groups_snap["loading_groups"], false);
+        assert_eq!(groups_snap["groups"][0]["provider_id"], "example.provider");
+        assert_eq!(subs.pending_work_json().unwrap(), "[]");
+
+        let load_routes_env = routes
+            .dispatch_json(serde_json::to_string(&RouteOpsIntent::LoadRoutes).unwrap())
+            .await
+            .expect("LoadRoutes");
+        assert_eq!(load_routes_env.generation, 0);
+        let route_pending: Vec<serde_json::Value> =
+            serde_json::from_str(&routes.pending_work_json().unwrap()).unwrap();
+        assert_eq!(route_pending.len(), 1);
+        assert_eq!(route_pending[0]["state"], "queued");
+        assert_eq!(route_pending[0]["work"]["kind"], "list_routes");
+        assert_eq!(route_pending[0]["work"]["workspace_id"], "ws-1");
+        let route_claimed: Vec<serde_json::Value> =
+            serde_json::from_str(&routes.take_pending_work_json().await.unwrap()).unwrap();
+        assert_eq!(route_claimed.len(), 1);
+        assert_eq!(route_claimed[0]["work"]["kind"], "list_routes");
+        let route_load_task_id = route_claimed[0]["task_id"].as_u64().unwrap();
+
+        let route_work_fact = route_facts
+            .next()
+            .await
+            .expect("route work fact")
+            .expect("fact ok");
+        assert_eq!(route_work_fact.kind, "work.list_routes");
+
+        let routes_loaded = routes
+            .complete_work_json(
+                route_load_task_id,
+                serde_json::to_string(&RouteOpsReply::RoutesLoaded {
+                    catalog: RouteCatalogSnapshot {
+                        generation: 7,
+                        direct_enabled: true,
+                        active_leases: 0,
+                        queued_leases: 0,
+                        closed: false,
+                        candidate_pending: false,
+                        failure: None,
+                        subscriptions: Vec::new(),
+                        nodes: vec![trove_ui::RouteNodeDisplay {
+                            id: "edge-1".into(),
+                            name: "Edge 1".into(),
+                            enabled: false,
+                            subscription_id: "feed-1".into(),
+                        }],
+                        pools: Vec::new(),
+                    },
+                    provider_overrides: None,
+                    frozen_active_routes: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("complete RoutesLoaded");
+        assert_eq!(routes_loaded.generation, 7);
+        let routes_snap1: serde_json::Value = serde_json::from_str(&routes_loaded.json).unwrap();
+        assert_eq!(routes_snap1["catalog"]["generation"], 7);
+        assert_eq!(routes.pending_work_json().unwrap(), "[]");
+
+        // 3. Grant management authorization -> live `Some(true)` sessions promote to `can_manage == true`,
+        //    while explicit `Some(false)` read-only opt-in sessions remain `can_manage == false`.
+        app.set_management_authorization(true, false, Some("nas-1".into()))
+            .await
+            .expect("set_management_authorization");
+
+        let subs_snap_auth: serde_json::Value =
+            serde_json::from_str(&subs.snapshot().unwrap().json).unwrap();
+        assert_eq!(subs_snap_auth["can_manage"], true);
+        let routes_snap_auth: serde_json::Value =
+            serde_json::from_str(&routes.snapshot().unwrap().json).unwrap();
+        assert_eq!(routes_snap_auth["can_manage"], true);
+
+        let subs_ro_snap: serde_json::Value =
+            serde_json::from_str(&subs_ro_opt_in.snapshot().unwrap().json).unwrap();
+        assert_eq!(subs_ro_snap["can_manage"], false);
+        let routes_ro_snap: serde_json::Value =
+            serde_json::from_str(&routes_ro_opt_in.snapshot().unwrap().json).unwrap();
+        assert_eq!(routes_ro_snap["can_manage"], false);
+
+        // Authorized mutating intents succeed and emit host directives.
+        subs.dispatch_json(toggle_intent.clone())
+            .await
+            .expect("authorized ToggleEnabled");
+        let sub_mut_pending: Vec<serde_json::Value> =
+            serde_json::from_str(&subs.pending_work_json().unwrap()).unwrap();
+        assert_eq!(sub_mut_pending.len(), 1);
+        assert_eq!(
+            sub_mut_pending[0]["work"]["kind"],
+            "set_subscription_enabled"
+        );
+
+        routes
+            .dispatch_json(enable_node_intent.clone())
+            .await
+            .expect("authorized EnableRouteNode");
+        let route_mut_pending: Vec<serde_json::Value> =
+            serde_json::from_str(&routes.pending_work_json().unwrap()).unwrap();
+        assert_eq!(route_mut_pending.len(), 1);
+        assert_eq!(route_mut_pending[0]["work"]["kind"], "enable_node");
+        let enable_task_id = route_mut_pending[0]["task_id"].as_u64().unwrap();
+
+        routes
+            .complete_work_json(
+                enable_task_id,
+                serde_json::to_string(&RouteOpsReply::MutationSucceeded {
+                    subscription_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("complete MutationSucceeded");
+        let followup_pending: Vec<serde_json::Value> =
+            serde_json::from_str(&routes.pending_work_json().unwrap()).unwrap();
+        assert_eq!(followup_pending.len(), 1);
+        assert_eq!(followup_pending[0]["work"]["kind"], "list_routes");
+
+        // 4. Read-only ceiling immediately downgrades live sessions AND forces new sessions to `can_manage == false`.
+        app.set_read_only_ceiling(true)
+            .await
+            .expect("set_read_only_ceiling(true)");
+        let subs_snap_ro: serde_json::Value =
+            serde_json::from_str(&subs.snapshot().unwrap().json).unwrap();
+        assert_eq!(subs_snap_ro["can_manage"], false);
+        let routes_snap_ro: serde_json::Value =
+            serde_json::from_str(&routes.snapshot().unwrap().json).unwrap();
+        assert_eq!(routes_snap_ro["can_manage"], false);
+
+        assert!(matches!(
+            subs.dispatch_json(toggle_intent).await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            routes.dispatch_json(enable_node_intent).await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+
+        let subs_while_ro = app
+            .open_subscriptions(None, Some(true))
+            .expect("open_subscriptions while read-only");
+        let routes_while_ro = app
+            .open_routes(None, Some(true))
+            .expect("open_routes while read-only");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&subs_while_ro.snapshot().unwrap().json)
+                .unwrap()["can_manage"],
+            false
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&routes_while_ro.snapshot().unwrap().json)
+                .unwrap()["can_manage"],
+            false
+        );
+
+        // 5. `begin_close()` + idempotent `close()` on explicit sessions.
+        let sub_begin = subs.begin_close().await.expect("subs begin_close");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sub_begin.json).unwrap()["closed"],
+            true
+        );
+        let sub_close_1 = subs.close().await;
+        let sub_close_2 = subs.close().await;
+        assert!(sub_close_1.clean);
+        assert_eq!(sub_close_1, sub_close_2);
+        assert!(matches!(subs.snapshot(), Err(UiFfiError::Closed)));
+        assert!(matches!(subs.pending_work_json(), Err(UiFfiError::Closed)));
+        assert!(matches!(
+            subs.take_pending_work_json().await,
+            Err(UiFfiError::Closed)
+        ));
+
+        let route_begin = routes.begin_close().await.expect("routes begin_close");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&route_begin.json).unwrap()["closed"],
+            true
+        );
+        let route_close_1 = routes.close().await;
+        let route_close_2 = routes.close().await;
+        assert!(route_close_1.clean);
+        assert_eq!(route_close_1, route_close_2);
+        assert!(matches!(routes.snapshot(), Err(UiFfiError::Closed)));
+        assert!(matches!(
+            routes.pending_work_json(),
+            Err(UiFfiError::Closed)
+        ));
+        assert!(matches!(
+            routes.take_pending_work_json().await,
+            Err(UiFfiError::Closed)
+        ));
+
+        // 6. `TroveUiApp::close()` automatically drains remaining registered sessions.
+        let app_close = app.close().await;
+        assert!(app_close.clean, "app close must be clean: {app_close:?}");
+        assert!(matches!(subs_ro_opt_in.snapshot(), Err(UiFfiError::Closed)));
+        assert!(matches!(
+            routes_ro_opt_in.snapshot(),
+            Err(UiFfiError::Closed)
+        ));
+        assert!(matches!(subs_while_ro.snapshot(), Err(UiFfiError::Closed)));
+        assert!(matches!(
+            routes_while_ro.snapshot(),
+            Err(UiFfiError::Closed)
+        ));
+        assert!(matches!(
+            app.open_subscriptions(None, None),
+            Err(UiFfiError::Closed)
+        ));
+        assert!(matches!(
+            app.open_routes(None, None),
+            Err(UiFfiError::Closed)
+        ));
+
+        drop(sub_facts);
+        drop(route_facts);
+        let lib_close = lib.close().await;
+        assert_eq!(lib_close.first_error, None);
+    }
+
+    #[cfg(all(unix, feature = "owned-byte-bindings"))]
+    #[tokio::test]
+    async fn media_stage_active_media_supports_owned_byte_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("media-lib");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).expect("staging dir");
+
+        let lib =
+            TroveLibrary::initialize_local(root.to_string_lossy().into_owned(), "ws-m".into())
+                .await
+                .expect("initialize_local");
+        let host = lib.native_host().expect("local library has native host");
+
+        let payload = b"electron-range-streaming-owned-byte-bindings-fixture-0123456789".to_vec();
+        let fixture_path = staging.join("sample.bin");
+        std::fs::write(&fixture_path, &payload).expect("write fixture");
+        let manifest = host
+            .files()
+            .owner()
+            .files()
+            .expect("file store")
+            .import_file(fixture_path)
+            .await
+            .expect("import_file");
+
+        let (core_lib, independent_client) = lib.core_library();
+        let created = core_lib
+            .apply(
+                "unit:owned-bytes:1".into(),
+                None,
+                vec![trove_core::library::ItemMutation::Create {
+                    temp_id: "f".into(),
+                    kind: trove_core::library::ItemContentKind::File,
+                    types: vec![trove_core::library::catalog::FILE_TYPE.to_owned()],
+                    title: "sample.bin".into(),
+                    properties: trove_core::library::ItemProperties::new(),
+                    file: Some(trove_core::library::ItemFile {
+                        hash: manifest.hash.clone(),
+                        size: manifest.size,
+                        media_type: "application/octet-stream".into(),
+                    }),
+                }],
+            )
+            .await
+            .expect("create file item");
+        let file_id = created.created_items["f"].clone();
+        host.files()
+            .owner()
+            .item_mark_local_ready(core_lib.space(), file_id.clone())
+            .await
+            .expect("mark local ready");
+        if let Some(client) = independent_client {
+            client.close().await;
+        }
+
+        let app = TroveUiApp::from_library(lib.clone(), "node-media".into(), None)
+            .expect("TroveUiApp::from_library");
+        let stage = app
+            .open_media_stage("pane-electron-1".into())
+            .expect("open_media_stage");
+        let mut states = stage.states();
+        stage
+            .dispatch_json(
+                serde_json::to_string(&MediaStageIntent::OpenTarget {
+                    target: MediaOpenTarget {
+                        session_id: "sess-owned-bytes".into(),
+                        query_generation: 1,
+                        row_id: file_id.clone(),
+                        work_id: None,
+                        artifact_id: None,
+                        file_id: file_id.clone(),
+                        binding_id: None,
+                        media_kind: MediaItemKind::Other,
+                        title: "sample.bin".into(),
+                        expected_hash: manifest.hash.clone(),
+                        expected_size: manifest.size,
+                        alias_occurrence: None,
+                    },
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("OpenTarget");
+
+        let active = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = states.next().await {
+                let env = item.expect("stage state");
+                let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
+                if val["active_media_generation"].as_u64().is_some()
+                    && let Some(media) = stage.active_media()
+                {
+                    return media;
+                }
+            }
+            panic!("media stage stream ended before active_media became ready");
+        })
+        .await
+        .expect("timed out waiting for active_media");
+
+        let media_session = active.media();
+        let media_gen = media_session.snapshot().generation;
+        let read_task = media_session
+            .read_at(media_gen, 9, 15, crate::WorkPriority::Visible)
+            .expect("read_at");
+        let buf = read_task.wait().await.expect("wait read task");
+        let owned_bytes = buf.copy_bytes().expect("copy_bytes");
+        drop(buf);
+        assert_eq!(owned_bytes, &payload[9..24]);
+
+        drop(states);
+        drop(active);
+        drop(media_session);
+        // Close stage cleanly via UiTaskRef host completions + acknowledgements.
+        let stage_ref = stage.clone();
+        let close_handle = tokio::spawn(async move { stage_ref.close().await });
+        for _ in 0..32 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let Ok(pending_raw) = stage.pending_work_json() else {
+                break;
+            };
+            let pending: Vec<serde_json::Value> = serde_json::from_str(&pending_raw).unwrap();
+            for item in pending {
+                let task: UiTaskRef = UiTaskRef {
+                    session_id: item["session_id"].as_str().unwrap().to_owned(),
+                    generation: item["generation"].as_u64().unwrap(),
+                    task_id: item["task_id"].as_u64().unwrap(),
+                };
+                let kind = item["work"]["kind"].as_str().unwrap_or_default();
+                let reply = match kind {
+                    "stop_audio" => MediaStageReply::AudioStopped { error: None },
+                    "release_surfaces" => MediaStageReply::SurfacesReleased { error: None },
+                    "await_backend_close" => MediaStageReply::BackendClosed {
+                        acknowledged: true,
+                        error: None,
+                    },
+                    _ => continue,
+                };
+                if let Ok(result) = stage
+                    .complete_work_json(task.clone(), serde_json::to_string(&reply).unwrap())
+                    .await
+                {
+                    for unack in result.state.unacknowledged {
+                        let _ = stage.acknowledge_work(unack);
+                    }
+                    let _ = stage.acknowledge_work(task);
+                }
+            }
+        }
+        let stage_report = close_handle.await.unwrap();
+        assert!(
+            stage_report.clean,
+            "stage close report must be clean: {stage_report:?}"
+        );
+        let app_report = app.close().await;
+        assert!(app_report.clean, "app close: {app_report:?}");
+        let lib_close = lib.close().await;
+        assert_eq!(lib_close.first_error, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn routes_write_only_url_and_import_content_never_leak_in_observable_surfaces() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("routes-secret-lib");
+        let lib =
+            TroveLibrary::initialize_local(root.to_string_lossy().into_owned(), "ws-sec".into())
+                .await
+                .expect("initialize_local");
+        let app = TroveUiApp::from_library(lib.clone(), "node-a".into(), None)
+            .expect("TroveUiApp::from_library");
+        let routes = app
+            .open_routes(Some("node-a".into()), Some(true))
+            .expect("open_routes");
+
+        let mut states = routes.states();
+        let mut facts = routes.facts();
+        // Consume initial snapshot from states stream.
+        let _ = states.next().await.expect("initial state").expect("ok");
+
+        let secret_sub_url = "https://secret-feed.example.invalid/sub?token=ultra-secret-url-999";
+        let secret_import_url = "https://secret-import.example.invalid/auth=secret-import-888";
+        let secret_payload = b"SECRET-ROUTE-IMPORT-CONTENT-777".to_vec();
+
+        let env_sub = routes
+            .dispatch_json(
+                serde_json::to_string(&RouteOpsIntent::SubscribeRouteFeed {
+                    subscription_id: "feed-1".into(),
+                    url: secret_sub_url.into(),
+                    first_port: 10800,
+                    fetch_route: RouteChoiceValue::Direct,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("SubscribeRouteFeed");
+        let state_sub = states.next().await.expect("state_sub").expect("ok");
+        let fact_sub = facts.next().await.expect("fact_sub").expect("ok");
+
+        let env_imp = routes
+            .dispatch_json(
+                serde_json::to_string(&RouteOpsIntent::ImportRouteFeed {
+                    subscription_id: "feed-2".into(),
+                    url: secret_import_url.into(),
+                    content: secret_payload.clone(),
+                    first_port: 10900,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("ImportRouteFeed");
+        let state_imp = states.next().await.expect("state_imp").expect("ok");
+        let fact_imp = facts.next().await.expect("fact_imp").expect("ok");
+
+        let snap_now = routes.snapshot().expect("snapshot").json;
+        let pending_summary = routes.pending_work_json().expect("pending_work_json");
+        let debug_dump = format!(
+            "{:?}",
+            *routes
+                .work_tracker
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        );
+
+        // NONE of the observable surfaces or Debug formatting may contain raw subscribe URL,
+        // auth tokens, or import bytes!
+        for surface in [
+            env_sub.json.as_str(),
+            state_sub.json.as_str(),
+            fact_sub.json.as_str(),
+            env_imp.json.as_str(),
+            state_imp.json.as_str(),
+            fact_imp.json.as_str(),
+            snap_now.as_str(),
+            pending_summary.as_str(),
+            debug_dump.as_str(),
+        ] {
+            assert!(
+                !surface.contains("ultra-secret-url-999")
+                    && !surface.contains("secret-feed.example.invalid"),
+                "subscribe URL leaked in observable surface: {surface}"
+            );
+            assert!(
+                !surface.contains("secret-import-888")
+                    && !surface.contains("secret-import.example.invalid"),
+                "import URL leaked in observable surface: {surface}"
+            );
+            assert!(
+                !surface.contains("SECRET-ROUTE-IMPORT-CONTENT-777")
+                    && !surface.contains("[83,69,67,82,69,84"),
+                "import content leaked in observable surface: {surface}"
+            );
+        }
+        assert!(
+            debug_dump.contains("<redacted>"),
+            "Debug representation of private payload must be explicitly redacted"
+        );
+
+        // Redacted metadata IS accurately exposed.
+        let pending_val: Vec<serde_json::Value> = serde_json::from_str(&pending_summary).unwrap();
+        assert_eq!(pending_val.len(), 2);
+        assert_eq!(pending_val[0]["work"]["kind"], "subscribe_feed");
+        assert_eq!(pending_val[0]["work"]["url_redacted"], true);
+        assert_eq!(pending_val[1]["work"]["kind"], "import_feed");
+        assert_eq!(pending_val[1]["work"]["url_redacted"], true);
+        assert_eq!(
+            pending_val[1]["work"]["content_bytes"],
+            secret_payload.len()
+        );
+
+        // Authorized host claims executable payloads strictly ONCE via `take_pending_work_json()`.
+        let claimed: Vec<serde_json::Value> =
+            serde_json::from_str(&routes.take_pending_work_json().await.expect("take work"))
+                .unwrap();
+        assert_eq!(claimed.len(), 2);
+        assert_eq!(claimed[0]["work"]["url"], secret_sub_url);
+        assert_eq!(claimed[1]["work"]["url"], secret_import_url);
+        let claimed_bytes: Vec<u8> =
+            serde_json::from_value(claimed[1]["work"]["content"].clone()).unwrap();
+        assert_eq!(claimed_bytes, secret_payload);
+
+        // Second claim returns empty array (one-shot delivery).
+        assert_eq!(routes.take_pending_work_json().await.unwrap(), "[]");
+
+        // Snapshot after claim shows `state == "claimed"` and STILL zero secrets.
+        let post_claim_snap = routes.snapshot().unwrap().json;
+        assert!(!post_claim_snap.contains("ultra-secret-url-999"));
+        assert!(!post_claim_snap.contains("secret-import-888"));
+        let post_claim_val: serde_json::Value = serde_json::from_str(&post_claim_snap).unwrap();
+        assert_eq!(post_claim_val["pending_work"][0]["state"], "claimed");
+        assert_eq!(post_claim_val["pending_work"][1]["state"], "claimed");
+
+        // Complete both tasks and verify clean close.
+        for item in claimed {
+            let tid = item["task_id"].as_u64().unwrap();
+            let sub_id = item["work"]["subscription_id"].as_str().unwrap().to_owned();
+            routes
+                .complete_work_json(
+                    tid,
+                    serde_json::to_string(&RouteOpsReply::MutationSucceeded {
+                        subscription_id: Some(sub_id),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .expect("complete claimed feed mutation");
+        }
+        drop(states);
+        drop(facts);
+        assert!(routes.close().await.clean);
+        assert!(app.close().await.clean);
+        assert_eq!(lib.close().await.first_error, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn management_authorization_is_target_node_bound_and_blocks_retargeting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("target-bound-lib");
+        let lib =
+            TroveLibrary::initialize_local(root.to_string_lossy().into_owned(), "ws-auth".into())
+                .await
+                .expect("initialize_local");
+        // Local library authorizes ONLY "node-a".
+        let app = TroveUiApp::from_library(lib.clone(), "node-a".into(), None)
+            .expect("TroveUiApp::from_library");
+
+        // (a) Opening sessions targeting unauthorized "node-b" while only "node-a" is authorized
+        //     MUST initialize fail-closed (`can_manage == false`) and reject write intents.
+        let subs_b = app
+            .open_subscriptions(Some("node-b".into()), Some(true))
+            .expect("open_subscriptions node-b");
+        let routes_b = app
+            .open_routes(Some("node-b".into()), Some(true))
+            .expect("open_routes node-b");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&subs_b.snapshot().unwrap().json).unwrap()["can_manage"],
+            false
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&routes_b.snapshot().unwrap().json).unwrap()
+                ["can_manage"],
+            false
+        );
+        let enable_node_json = serde_json::to_string(&RouteOpsIntent::EnableRouteNode {
+            node_id: "edge-1".into(),
+            enabled: true,
+        })
+        .unwrap();
+        let toggle_sub_json = serde_json::to_string(&SubscriptionOpsIntent::ToggleEnabled {
+            command_id: "cmd-b".into(),
+            subscription_id: "sub-1".into(),
+            enabled: false,
+            clear_credential_pause: false,
+        })
+        .unwrap();
+        assert!(matches!(
+            routes_b.dispatch_json(enable_node_json.clone()).await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            subs_b.dispatch_json(toggle_sub_json.clone()).await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert_eq!(routes_b.pending_work_json().unwrap(), "[]");
+        assert_eq!(subs_b.pending_work_json().unwrap(), "[]");
+
+        // Sessions targeting authorized "node-a" succeed.
+        let subs_a = app
+            .open_subscriptions(Some("node-a".into()), Some(true))
+            .expect("open_subscriptions node-a");
+        let routes_a = app
+            .open_routes(Some("node-a".into()), Some(true))
+            .expect("open_routes node-a");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&subs_a.snapshot().unwrap().json).unwrap()["can_manage"],
+            true
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&routes_a.snapshot().unwrap().json).unwrap()
+                ["can_manage"],
+            true
+        );
+
+        // (b) External `SetNodeId` retargeting MUST fail closed on both sessions.
+        assert!(matches!(
+            subs_a
+                .dispatch_json(
+                    serde_json::to_string(&SubscriptionOpsIntent::SetNodeId {
+                        node_id: "node-b".into(),
+                    })
+                    .unwrap(),
+                )
+                .await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            routes_a
+                .dispatch_json(
+                    serde_json::to_string(&RouteOpsIntent::SetNodeId {
+                        node_id: "node-b".into(),
+                    })
+                    .unwrap(),
+                )
+                .await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&subs_a.snapshot().unwrap().json).unwrap()["node_id"],
+            "node-a"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&routes_a.snapshot().unwrap().json).unwrap()
+                ["node_id"],
+            "node-a"
+        );
+
+        // Host reply `ProviderGroupsLoaded` with mismatched node_id MUST also be rejected.
+        subs_a
+            .dispatch_json(
+                serde_json::to_string(&SubscriptionOpsIntent::LoadProviderGroups).unwrap(),
+            )
+            .await
+            .expect("LoadProviderGroups");
+        let claimed_load: Vec<serde_json::Value> =
+            serde_json::from_str(&subs_a.take_pending_work_json().await.unwrap()).unwrap();
+        let load_tid = claimed_load[0]["task_id"].as_u64().unwrap();
+        assert!(matches!(
+            subs_a
+                .complete_work_json(
+                    load_tid,
+                    serde_json::to_string(&SubscriptionOpsReply::ProviderGroupsLoaded {
+                        node_id: Some("node-b".into()),
+                        groups: Vec::new(),
+                    })
+                    .unwrap(),
+                )
+                .await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        subs_a
+            .complete_work_json(
+                load_tid,
+                serde_json::to_string(&SubscriptionOpsReply::ProviderGroupsLoaded {
+                    node_id: Some("node-a".into()),
+                    groups: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("matching node_id completes cleanly");
+
+        // (c) Switching authorized target from "node-a" to "node-b" IMMEDIATELY revokes old session A
+        //     and emits `authorization_revoked` fact, while newly opened session B is authorized!
+        let mut facts_a = routes_a.facts();
+        app.set_management_authorization(false, true, Some("node-b".into()))
+            .await
+            .expect("switch management target to node-b");
+
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&subs_a.snapshot().unwrap().json).unwrap()["can_manage"],
+            false
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&routes_a.snapshot().unwrap().json).unwrap()
+                ["can_manage"],
+            false
+        );
+        let revoked_fact = facts_a.next().await.expect("revoked fact").expect("ok");
+        assert_eq!(revoked_fact.kind, "authorization_revoked");
+        assert!(matches!(
+            routes_a.dispatch_json(enable_node_json.clone()).await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            subs_a.dispatch_json(toggle_sub_json.clone()).await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+
+        // Fresh session targeting "node-b" is authorized now!
+        let routes_b2 = app
+            .open_routes(Some("node-b".into()), Some(true))
+            .expect("open_routes node-b after switch");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&routes_b2.snapshot().unwrap().json).unwrap()
+                ["can_manage"],
+            true
+        );
+
+        // Switching back to "node-a" does NOT silently resurrect retarget-revoked old session A.
+        app.set_management_authorization(true, false, Some("node-a".into()))
+            .await
+            .expect("switch back to node-a");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&routes_a.snapshot().unwrap().json).unwrap()
+                ["can_manage"],
+            false
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&routes_b2.snapshot().unwrap().json).unwrap()
+                ["can_manage"],
+            false
+        );
+        // Fresh session for "node-a" is authorized.
+        let routes_a2 = app
+            .open_routes(Some("node-a".into()), Some(true))
+            .expect("fresh routes_a2");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&routes_a2.snapshot().unwrap().json).unwrap()
+                ["can_manage"],
+            true
+        );
+
+        drop(facts_a);
+        assert!(app.close().await.clean);
+        assert_eq!(lib.close().await.first_error, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revocation_and_close_cancel_pending_writes_and_enforce_honest_drain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("revoke-close-lib");
+        let lib =
+            TroveLibrary::initialize_local(root.to_string_lossy().into_owned(), "ws-drain".into())
+                .await
+                .expect("initialize_local");
+        let app = TroveUiApp::from_library(lib.clone(), "node-a".into(), None)
+            .expect("TroveUiApp::from_library");
+
+        // 1. Queued (unclaimed) write tasks are immediately cancelled on revocation/read-only ceiling,
+        //    cannot be claimed via `take_pending_work_json()`, and emit `work.cancel_task`.
+        let subs = app
+            .open_subscriptions(Some("node-a".into()), Some(true))
+            .expect("open subs");
+        let routes = app
+            .open_routes(Some("node-a".into()), Some(true))
+            .expect("open routes");
+        let mut sub_facts = subs.facts();
+        let mut route_facts = routes.facts();
+
+        subs.dispatch_json(
+            serde_json::to_string(&SubscriptionOpsIntent::ToggleEnabled {
+                command_id: "cmd-q1".into(),
+                subscription_id: "sub-q1".into(),
+                enabled: false,
+                clear_credential_pause: false,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("enqueue ToggleEnabled");
+        let sub_enq_fact = sub_facts.next().await.unwrap().unwrap();
+        assert_eq!(sub_enq_fact.kind, "work.set_subscription_enabled");
+        let sub_q_tid =
+            serde_json::from_str::<serde_json::Value>(&sub_enq_fact.json).unwrap()["task_id"]
+                .as_u64()
+                .unwrap();
+
+        routes
+            .dispatch_json(
+                serde_json::to_string(&RouteOpsIntent::SubscribeRouteFeed {
+                    subscription_id: "feed-q1".into(),
+                    url: "https://secret.example.invalid/token=must-wipe".into(),
+                    first_port: 11000,
+                    fetch_route: RouteChoiceValue::Direct,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("enqueue SubscribeRouteFeed");
+        let route_enq_fact = route_facts.next().await.unwrap().unwrap();
+        assert_eq!(route_enq_fact.kind, "work.subscribe_feed");
+        let route_q_tid = serde_json::from_str::<serde_json::Value>(&route_enq_fact.json).unwrap()
+            ["task_id"]
+            .as_u64()
+            .unwrap();
+
+        // Enable read-only ceiling BEFORE host claims either write task!
+        app.set_read_only_ceiling(true)
+            .await
+            .expect("set_read_only_ceiling(true)");
+
+        // Unclaimed write tasks MUST NOT be claimable anymore!
+        assert_eq!(subs.take_pending_work_json().await.unwrap(), "[]");
+        assert_eq!(routes.take_pending_work_json().await.unwrap(), "[]");
+        assert_eq!(subs.pending_work_json().unwrap(), "[]");
+        assert_eq!(routes.pending_work_json().unwrap(), "[]");
+
+        let sub_cancel_fact = sub_facts.next().await.unwrap().unwrap();
+        assert_eq!(sub_cancel_fact.kind, "work.cancel_task");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sub_cancel_fact.json).unwrap()["task_id"],
+            sub_q_tid
+        );
+
+        let route_cancel_fact = route_facts.next().await.unwrap().unwrap();
+        assert_eq!(route_cancel_fact.kind, "work.cancel_task");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&route_cancel_fact.json).unwrap()["task_id"],
+            route_q_tid
+        );
+
+        // 2. Claimed irreversible writes are explicitly tracked as `in_flight_irreversible` on
+        //    revocation (NOT silently dropped), and `close()` emits `work.cancel_task` for ALL
+        //    pending write tasks and refuses `clean: true` until terminal settlement!
+        app.set_read_only_ceiling(false)
+            .await
+            .expect("lift read-only ceiling");
+
+        // 2a. Unsettled claimed write task on Routes causes `close()` to report `clean: false`.
+        let routes_stuck = app
+            .open_routes(Some("node-a".into()), Some(true))
+            .expect("open routes_stuck");
+        let mut stuck_facts = routes_stuck.facts();
+        routes_stuck
+            .dispatch_json(
+                serde_json::to_string(&RouteOpsIntent::EnableRouteNode {
+                    node_id: "edge-stuck".into(),
+                    enabled: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("EnableRouteNode stuck");
+        let _ = stuck_facts.next().await.unwrap().unwrap();
+        let claimed_stuck: Vec<serde_json::Value> =
+            serde_json::from_str(&routes_stuck.take_pending_work_json().await.unwrap()).unwrap();
+        assert_eq!(claimed_stuck.len(), 1);
+        let stuck_tid = claimed_stuck[0]["task_id"].as_u64().unwrap();
+
+        // Trigger read-only ceiling while claimed write is in-flight -> tracked as `in_flight_irreversible`!
+        app.set_read_only_ceiling(true)
+            .await
+            .expect("revoke during claimed write");
+        let irrev_fact = stuck_facts.next().await.unwrap().unwrap();
+        assert_eq!(irrev_fact.kind, "work.in_flight_irreversible");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&irrev_fact.json).unwrap()["task_id"],
+            stuck_tid
+        );
+        let stuck_pending: Vec<serde_json::Value> =
+            serde_json::from_str(&routes_stuck.pending_work_json().unwrap()).unwrap();
+        assert_eq!(stuck_pending.len(), 1);
+        assert_eq!(stuck_pending[0]["state"], "in_flight_irreversible");
+
+        // Closing WITHOUT settling the claimed write task MUST emit `work.cancel_task` AND report `clean: false`!
+        let stuck_close = routes_stuck.close().await;
+        assert!(
+            !stuck_close.clean,
+            "unsettled claimed write task MUST NOT report clean: {stuck_close:?}"
+        );
+        assert!(
+            stuck_close
+                .errors
+                .iter()
+                .any(|e| e.contains("unsettled host task")),
+            "expected explicit unsettled host task error, got {stuck_close:?}"
+        );
+        let mut saw_stuck_cancel = false;
+        while let Ok(Some(Ok(ev))) =
+            tokio::time::timeout(Duration::from_millis(100), stuck_facts.next()).await
+        {
+            if ev.kind == "work.cancel_task"
+                && serde_json::from_str::<serde_json::Value>(&ev.json).unwrap()["task_id"]
+                    == stuck_tid
+            {
+                saw_stuck_cancel = true;
+                break;
+            }
+        }
+        assert!(
+            saw_stuck_cancel,
+            "routes close MUST emit explicit work.cancel_task for claimed write task {stuck_tid}"
+        );
+        drop(stuck_facts);
+        drop(routes_stuck);
+
+        // 2b. Claimed write task on Routes settled via `acknowledge_task_cancelled` after `begin_close()` -> `clean: true`!
+        app.set_read_only_ceiling(false)
+            .await
+            .expect("lift read-only ceiling again");
+        let routes_clean = app
+            .open_routes(Some("node-a".into()), Some(true))
+            .expect("open routes_clean");
+        let mut clean_route_facts = routes_clean.facts();
+        routes_clean
+            .dispatch_json(
+                serde_json::to_string(&RouteOpsIntent::EnableRouteNode {
+                    node_id: "edge-clean".into(),
+                    enabled: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("EnableRouteNode clean");
+        let _ = clean_route_facts.next().await.unwrap().unwrap();
+        let claimed_clean: Vec<serde_json::Value> =
+            serde_json::from_str(&routes_clean.take_pending_work_json().await.unwrap()).unwrap();
+        let clean_tid = claimed_clean[0]["task_id"].as_u64().unwrap();
+
+        routes_clean.begin_close().await.expect("begin_close");
+        let mut saw_write_cancel = false;
+        while let Ok(Some(Ok(ev))) =
+            tokio::time::timeout(Duration::from_millis(100), clean_route_facts.next()).await
+        {
+            if ev.kind == "work.cancel_task"
+                && serde_json::from_str::<serde_json::Value>(&ev.json).unwrap()["task_id"]
+                    == clean_tid
+            {
+                saw_write_cancel = true;
+                break;
+            }
+        }
+        assert!(
+            saw_write_cancel,
+            "begin_close MUST emit explicit work.cancel_task for claimed write tasks"
+        );
+
+        let routes_for_ack = routes_clean.clone();
+        let ack_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            routes_for_ack
+                .acknowledge_task_cancelled(clean_tid)
+                .await
+                .expect("acknowledge_task_cancelled");
+        });
+        let clean_report = routes_clean.close().await;
+        ack_handle.await.unwrap();
+        assert!(
+            clean_report.clean,
+            "settled routes close must be clean: {clean_report:?}"
+        );
+        drop(clean_route_facts);
+
+        // 2c. Claimed write task on Subscriptions settled via `complete_work_json` during `close()` -> `clean: true`!
+        let subs_clean = app
+            .open_subscriptions(Some("node-a".into()), Some(true))
+            .expect("open subs_clean");
+        let mut clean_sub_facts = subs_clean.facts();
+        subs_clean
+            .dispatch_json(
+                serde_json::to_string(&SubscriptionOpsIntent::ToggleEnabled {
+                    command_id: "cmd-close-settle".into(),
+                    subscription_id: "sub-close".into(),
+                    enabled: true,
+                    clear_credential_pause: false,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("ToggleEnabled clean");
+        let _ = clean_sub_facts.next().await.unwrap().unwrap();
+        let claimed_sub: Vec<serde_json::Value> =
+            serde_json::from_str(&subs_clean.take_pending_work_json().await.unwrap()).unwrap();
+        let sub_clean_tid = claimed_sub[0]["task_id"].as_u64().unwrap();
+
+        subs_clean.begin_close().await.expect("subs begin_close");
+        let mut saw_sub_cancel = false;
+        while let Ok(Some(Ok(ev))) =
+            tokio::time::timeout(Duration::from_millis(100), clean_sub_facts.next()).await
+        {
+            if ev.kind == "work.cancel_task"
+                && serde_json::from_str::<serde_json::Value>(&ev.json).unwrap()["task_id"]
+                    == sub_clean_tid
+            {
+                saw_sub_cancel = true;
+                break;
+            }
+        }
+        assert!(
+            saw_sub_cancel,
+            "subs begin_close MUST emit explicit work.cancel_task for claimed write tasks"
+        );
+
+        let subs_for_settle = subs_clean.clone();
+        let settle_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            subs_for_settle
+                .complete_work_json(
+                    sub_clean_tid,
+                    serde_json::to_string(&SubscriptionOpsReply::Failed {
+                        provider_id: None,
+                        error: UiError::cancelled(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .expect("complete_work_json during close");
+        });
+        let sub_clean_report = subs_clean.close().await;
+        settle_handle.await.unwrap();
+        assert!(
+            sub_clean_report.clean,
+            "settled subscriptions close must be clean: {sub_clean_report:?}"
+        );
+
+        drop(clean_sub_facts);
+        drop(sub_facts);
+        drop(route_facts);
+        assert!(subs.close().await.clean);
+        assert!(routes.close().await.clean);
+        assert!(app.close().await.clean);
+        assert_eq!(lib.close().await.first_error, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn view_action_center_and_activity_dispatch_json_cannot_escalate_above_app_ceiling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("ceiling-lib");
+        let lib =
+            TroveLibrary::initialize_local(root.to_string_lossy().into_owned(), "ws-ro".into())
+                .await
+                .expect("initialize_local");
+        let app = TroveUiApp::from_library(lib.clone(), "node-ro".into(), None)
+            .expect("TroveUiApp::from_library");
+
+        // Enforce strict app-level read-only ceiling and disable management authorization.
+        app.set_read_only_ceiling(true)
+            .await
+            .expect("set_read_only_ceiling(true)");
+        app.set_management_authorization(false, false, None)
+            .await
+            .expect("disable management");
+
+        let spec = app_builtin_views_with_refs(
+            &AppBuiltinMountRefs::default(),
+            CANONICAL_BUILTIN_SIMILAR_SEED.into(),
+        )
+        .into_iter()
+        .find(|preset| preset.id == "recent_imports")
+        .expect("recent_imports builtin preset")
+        .spec;
+        let view = app
+            .open_view(
+                "pane-ro".into(),
+                "recent_imports".into(),
+                Some(serde_json::to_string(&spec).unwrap()),
+            )
+            .await
+            .expect("open_view");
+        let ac = app.open_action_center().expect("open_action_center");
+        let activity = app.open_activity(None, Some(true)).expect("open_activity");
+        let conn = app.open_connection().expect("open_connection");
+
+        // 1. View dispatch_json & direct setters MUST NOT clear read_only_ceiling or grant write auth.
+        let view_after_clear = view
+            .dispatch_json(
+                serde_json::to_string(&ViewIntent::SetReadOnlyCeiling { read_only: false })
+                    .unwrap(),
+            )
+            .await
+            .expect("dispatch SetReadOnlyCeiling(false)");
+        let view_snap: serde_json::Value = serde_json::from_str(&view_after_clear.json).unwrap();
+        assert_eq!(view_snap["read_only_ceiling"], true);
+
+        let view_after_write = view
+            .dispatch_json(
+                serde_json::to_string(&ViewIntent::SetWriteAuthorization {
+                    can_write_views: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("dispatch SetWriteAuthorization(true)");
+        let view_snap2: serde_json::Value = serde_json::from_str(&view_after_write.json).unwrap();
+        assert_eq!(view_snap2["capabilities"]["can_edit_view"], false);
+        assert_eq!(view_snap2["capabilities"]["can_rate"], false);
+        assert_eq!(view_snap2["capabilities"]["can_rerandomize"], false);
+
+        let view_direct_clear = view
+            .set_read_only_ceiling(false)
+            .await
+            .expect("set_read_only_ceiling(false)");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&view_direct_clear.json).unwrap()["read_only_ceiling"],
+            true
+        );
+
+        // 2. ActionCenter dispatch_json MUST NOT clear read_only_ceiling and MUST reject writes.
+        let ac_after_clear = ac
+            .dispatch_json(
+                serde_json::to_string(&ActionIntent::SetReadOnlyCeiling { read_only: false })
+                    .unwrap(),
+            )
+            .await
+            .expect("dispatch ActionIntent::SetReadOnlyCeiling(false)");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&ac_after_clear.json).unwrap()["read_only_ceiling"],
+            true
+        );
+        let rate_err = ac
+            .dispatch_json(
+                serde_json::to_string(&ActionIntent::RateWork {
+                    command_id: "cmd-rate-blocked".into(),
+                    work_id: "work-1".into(),
+                    binding_id: None,
+                    expected_version: None,
+                    previous_rating100: None,
+                    input: trove_ui::WorkRatingInput::Clear,
+                    active_filter_may_exclude: false,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect_err("RateWork must fail closed under app read-only ceiling");
+        assert!(matches!(rate_err, UiFfiError::PermissionDenied { .. }));
+
+        // 3. Activity dispatch_json MUST NOT escalate can_control_jobs or retarget node_id.
+        let act_after_escalate = activity
+            .dispatch_json(
+                serde_json::to_string(&ActivityIntent::SetManagementCapabilities {
+                    can_control_jobs: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("dispatch SetManagementCapabilities(true)");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&act_after_escalate.json).unwrap()["can_control_jobs"],
+            false
+        );
+        let retarget_err = activity
+            .dispatch_json(
+                serde_json::to_string(&ActivityIntent::SetNodeId {
+                    node_id: "spoofed-node".into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect_err("ActivityIntent::SetNodeId must be forbidden");
+        assert!(matches!(retarget_err, UiFfiError::PermissionDenied { .. }));
+
+        // 4. Connection UpdateCapabilities MUST clamp management escalation to false.
+        let conn_after_escalate = conn
+            .dispatch_json(
+                serde_json::to_string(&ConnectionIntent::UpdateCapabilities {
+                    capabilities: Capabilities {
+                        local_library: true,
+                        local_management: true,
+                        remote_media: true,
+                        remote_management: true,
+                        search_ready: true,
+                    },
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("dispatch UpdateCapabilities");
+        let conn_snap: serde_json::Value = serde_json::from_str(&conn_after_escalate.json).unwrap();
+        assert_eq!(conn_snap["capabilities"]["local_management"], false);
+        assert_eq!(conn_snap["capabilities"]["remote_management"], false);
+
+        // 5. Even after lifting read_only_ceiling, app.set_write_authorization(false) still clamps view.
+        app.set_read_only_ceiling(false)
+            .await
+            .expect("lift read-only ceiling");
+        app.set_write_authorization(false)
+            .await
+            .expect("disable view writes");
+        let view_clamped_write = view
+            .dispatch_json(
+                serde_json::to_string(&ViewIntent::SetWriteAuthorization {
+                    can_write_views: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("clamped SetWriteAuthorization(true)");
+        let clamped_snap: serde_json::Value =
+            serde_json::from_str(&view_clamped_write.json).unwrap();
+        assert_eq!(clamped_snap["capabilities"]["can_edit_view"], false);
+        assert_eq!(clamped_snap["capabilities"]["can_rerandomize"], false);
+
+        assert!(conn.close().await.clean);
+        assert!(activity.close().await.clean);
+        assert!(ac.close().await.clean);
+        assert!(view.close().await.clean);
+        assert!(app.close().await.clean);
+        assert_eq!(lib.close().await.first_error, None);
     }
 }
