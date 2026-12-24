@@ -1894,13 +1894,200 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
     expect(loadedKeys).toEqual(["recent_imports"]);
     expect(harness.logs.viewIntents.some(([, i]) => i.kind === "set_list_column_preferences")).toBe(true);
 
-    // Sink 2: Double-clicking a row routes through Rust `openMediaFromView`
-    const firstRow = activeMount.container.querySelector('[data-row-key="r1"]') as HTMLElement | null;
-    if (firstRow) {
-      fireEvent(firstRow, "dblclick");
-      await flushMicrotasks();
-      expect(openedFromView).toEqual([["tab-split", "pane-view", "r1"]]);
-      expect(savedPrefs).toBeDefined();
-    }
+    // Sink 2 + P0-1: Double-clicking a row routes through Rust `openMediaFromView`
+    // and NEVER triggers a redundant `openMediaSequenceFromView` call!
+    const firstRow = activeMount.container.querySelector('[data-row-id="r1"]') as HTMLElement | null;
+    expect(firstRow).not.toBeNull();
+    fireEvent(firstRow!, "dblclick");
+    await flushMicrotasks();
+    expect(openedFromView).toEqual([["tab-split", "pane-view", "r1"]]);
+    expect(harness.logs.openedMediaSequences).toEqual([]);
+    expect(savedPrefs).toBeDefined();
+  });
+
+  it("P1-2: ViewBrowserPanel List layout fires onVisibleRangeChange even when onViewportAnchorChange is omitted", async () => {
+    const visibleRanges: Array<[number, number]> = [];
+    const snap: ViewSessionSnapshot = {
+      session_id: "vs-range",
+      view_id: "recent_imports",
+      title: "Range Test",
+      source_kind: "works",
+      generation: 1,
+      revision: 1,
+      phase: { phase: "ready" },
+      capabilities: {
+        can_search: true,
+        can_rate: true,
+        can_edit_view: true,
+        can_rerandomize: false,
+        supported_layouts: ["list"],
+      },
+      layout: "list",
+      sections: [],
+      rows: Array.from({ length: 12 }, (_, idx) => ({
+        row_id: `r-${idx}`,
+        work_id: `w-${idx}`,
+        title: `Row ${idx}`,
+        subtitle: null,
+        rating100: null,
+        badges: [],
+        fields: [],
+        actions: [],
+      })),
+      selection: null,
+      anchor: null,
+      has_previous: false,
+      has_next: false,
+      resident_page_count: 1,
+      total_rows: 12,
+      pending_actions: [],
+      search: { is_active: false, input_expanded: false, query_text: "", readiness: "ready" },
+      column_navigator: null,
+      list_columns: {
+        is_compact: false,
+        show_sticky_header: true,
+        available_width: 800,
+        min_wide_width: 500,
+        visible_columns: [
+          {
+            field_key: "work.title",
+            label: "Title",
+            width: 300,
+            min_width: 160,
+            sortable: true,
+            compact_priority: 0,
+          },
+        ],
+        overflow_to_inspector: [],
+      },
+    };
+
+    activeMount = mountReact(
+      <ViewBrowserPanel
+        snapshot={snap}
+        onIntent={() => {}}
+        onVisibleRangeChange={(start, end) => visibleRanges.push([start, end])}
+      />,
+    );
+    activeMount.flushAnimationFrames();
+    await flushMicrotasks();
+
+    expect(visibleRanges.length).toBeGreaterThan(0);
+    expect(visibleRanges[0]![0]).toBe(0);
+    expect(visibleRanges[0]![1]).toBeGreaterThan(0);
+  });
+
+  it("P1-3: WorkspaceShell compact-mode column resize & reorder retains overflowed/hidden columns when saving preferences", async () => {
+    const savedPrefs: Array<{ viewKey: string; columns: readonly { field_key: string; width: number }[] }> = [];
+    const fullPersistedColumns = [
+      {
+        field_key: "work.title",
+        label: "Title",
+        width: 260,
+        min_width: 160,
+        sortable: true,
+        compact_priority: 0,
+      },
+      {
+        field_key: "work.rating",
+        label: "Rating",
+        width: 110,
+        min_width: 80,
+        sortable: true,
+        compact_priority: 1,
+      },
+      {
+        field_key: "work.size",
+        label: "Size",
+        width: 120,
+        min_width: 80,
+        sortable: true,
+        compact_priority: 2,
+      },
+      {
+        field_key: "work.imported_at",
+        label: "Imported",
+        width: 150,
+        min_width: 90,
+        sortable: true,
+        compact_priority: 3,
+      },
+    ];
+
+    // Simulate compact viewport where ONLY title + rating are in `visible_columns`
+    // while `work.size` and `work.imported_at` overflowed to Inspector!
+    const harness = makeShellHarness({
+      focusedPaneId: "pane-view",
+      viewRows: [
+        {
+          row_id: "r1",
+          work_id: "w1",
+          title: "Compact Row One",
+        },
+      ],
+      viewOverrides: {
+        list_columns: {
+          is_compact: true,
+          show_sticky_header: true,
+          available_width: 400,
+          min_wide_width: 640,
+          visible_columns: fullPersistedColumns.slice(0, 2),
+          overflow_to_inspector: ["work.size", "work.imported_at"],
+        },
+      },
+      loadListColumnPreferences: async () => ({
+        columns: fullPersistedColumns,
+      }),
+      saveListColumnPreferences: async (viewKey, prefs) => {
+        savedPrefs.push({
+          viewKey,
+          columns: prefs.columns.map((c) => ({ field_key: c.field_key, width: c.width })),
+        });
+      },
+    });
+
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={harness.client}
+        renderMediaSurface={(ctx) => <div>{ctx.target.title}</div>}
+      />,
+    );
+    await flushMicrotasks();
+
+    // 1. Resize `work.title` by +60px in compact mode -> MUST save ALL 4 columns (preserving overflowed size & imported_at)!
+    const resizeHandle = activeMount.container.querySelector('[data-resize-handle="work.title"]');
+    expect(resizeHandle).not.toBeNull();
+    fireEvent(resizeHandle!, "pointerdown", { clientX: 100, pointerId: 1 });
+    fireEvent(resizeHandle!, "pointermove", { clientX: 160, pointerId: 1 });
+    fireEvent(resizeHandle!, "pointerup", { clientX: 160, pointerId: 1 });
+    await flushMicrotasks();
+
+    expect(savedPrefs.length).toBeGreaterThanOrEqual(1);
+    const afterResize = savedPrefs[savedPrefs.length - 1]!;
+    expect(afterResize.viewKey).toBe("recent_imports");
+    expect(afterResize.columns).toEqual([
+      { field_key: "work.title", width: 320 },
+      { field_key: "work.rating", width: 110 },
+      { field_key: "work.size", width: 120 },
+      { field_key: "work.imported_at", width: 150 },
+    ]);
+
+    // 2. Reorder visible columns (swap index 0 <-> 1) in compact mode -> MUST preserve overflowed columns too!
+    const col0 = activeMount.container.querySelector('[data-column-key="work.title"]');
+    const col1 = activeMount.container.querySelector('[data-column-key="work.rating"]');
+    expect(col0).not.toBeNull();
+    expect(col1).not.toBeNull();
+    fireEvent(col0!, "pointerdown", { clientX: 50 });
+    fireEvent(col0!, "pointermove", { clientX: 120 });
+    fireEvent(col1!, "pointerup", { clientX: 120 });
+    await flushMicrotasks();
+
+    const afterReorder = savedPrefs[savedPrefs.length - 1]!;
+    expect(afterReorder.columns.map((c) => c.field_key)).toEqual([
+      "work.rating",
+      "work.title",
+      "work.size",
+      "work.imported_at",
+    ]);
   });
 });

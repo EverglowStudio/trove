@@ -334,14 +334,20 @@ function createMockFfiHarness(options = {}) {
     return session;
   }
 
-  function makePortableManagementSession(label, nodeId, workspaceId, transportCallback = null) {
-    const kind = transportCallback ? transportCallback.transportKind() : "host_claim";
+  function makePortableManagementSession(label, nodeId, workspaceId, transportCallback = null, explicitKind = null) {
+    const kind = explicitKind ?? (transportCallback ? transportCallback.transportKind() : "host_claim");
     const dispatched = { subscriptions: [], routes: [], activity: [] };
     const queues = { subscriptions: [], routes: [], activity: [] };
     const streams = {
       subscriptions: createMockUniFfiStream(),
       routes: createMockUniFfiStream(),
       activity: createMockUniFfiStream(),
+    };
+    const statesStream = createMockUniFfiStream();
+    const origStatesCancel = statesStream.cancel.bind(statesStream);
+    statesStream.cancel = () => {
+      eventsLog.push(`cancel:portableManagement:states(${label})`);
+      origStatesCancel();
     };
     const completed = { subscriptions: [], routes: [], activity: [] };
     const cancelled = { subscriptions: [], routes: [], activity: [] };
@@ -373,6 +379,7 @@ function createMockFfiHarness(options = {}) {
     const mgmt = acquire(
       {
         snapshotJson,
+        statesJson: () => statesStream,
         transportKind: () => kind,
         pendingUpdatesJson: (domain) => streams[domain],
         pendingMetaJson: (domain) => JSON.stringify({ domain, queued: queues[domain].length }),
@@ -470,9 +477,17 @@ function createMockFfiHarness(options = {}) {
         },
         async close() {
           state.closed = true;
+          statesStream.close();
           for (const s of Object.values(streams)) s.close();
           eventsLog.push(`close:TroveUiPortableManagement(${label})`);
           return { clean: true, errors: [] };
+        },
+        __pushAsyncState(patch) {
+          if (patch.subscriptions) state.subscriptions = { ...state.subscriptions, ...patch.subscriptions };
+          if (patch.routes) state.routes = { ...state.routes, ...patch.routes };
+          if (patch.activity) state.activity = { ...state.activity, ...patch.activity };
+          if (patch.route_generation !== undefined) state.route_generation = patch.route_generation;
+          statesStream.push(snapshotJson());
         },
         __dispatched: dispatched,
         __getState: () => ({ completed, cancelled, activityAcked, revoked, kind }),
@@ -484,6 +499,17 @@ function createMockFfiHarness(options = {}) {
   }
 
   function makeStorageBackedCommandJournal(port) {
+    const preparedTickets = new Map();
+    const sameKey = (a, b) =>
+      a.workspace_id === b.workspace_id && (a.source_item_id ?? null) === (b.source_item_id ?? null);
+    const loadSaveAsEnvelope = (libId) => {
+      const raw = port.load("save_as_ledger", libId);
+      if (!raw) {
+        return { raw: null, env: { version: 1, library_identity: libId, entries: [] } };
+      }
+      return { raw, env: JSON.parse(raw) };
+    };
+
     return acquire(
       {
         loadOrdinaryJson(wsId) {
@@ -506,6 +532,7 @@ function createMockFfiHarness(options = {}) {
           return JSON.stringify(updated);
         },
         removeOrdinaryCommands(wsId, commandIds) {
+          eventsLog.push(`journal:removeOrdinary:${commandIds.join(",")}`);
           const set = new Set(commandIds);
           const list = JSON.parse(port.load("ordinary_commands", wsId) ?? "[]");
           const kept = list.filter((e) => !set.has(e.command_id));
@@ -513,6 +540,7 @@ function createMockFfiHarness(options = {}) {
           return list.length - kept.length;
         },
         syncFromActionSnapshotJson(wsId, snapJson) {
+          eventsLog.push(`journal:syncFromActionSnapshot:${wsId}`);
           const snap = JSON.parse(snapJson);
           const list = JSON.parse(port.load("ordinary_commands", wsId) ?? "[]");
           const kept = list.filter((e) => {
@@ -524,50 +552,296 @@ function createMockFfiHarness(options = {}) {
           port.save("ordinary_commands", wsId, kept.length > 0 ? JSON.stringify(kept) : null);
           return JSON.stringify(kept);
         },
+        loadSaveAsLedgerJson(libId) {
+          return port.load("save_as_ledger", libId);
+        },
         prepareSaveAsCheckpointJson(libId, token, keyJson, cmdJson) {
-          const expected = port.load("save_as_ledger", libId);
-          const current = expected ? JSON.parse(expected) : { version: 1, library_identity: libId, entries: [] };
+          const { raw: expected, env: current } = loadSaveAsEnvelope(libId);
           const key = JSON.parse(keyJson);
           const command = JSON.parse(cmdJson);
-          const filtered = current.entries.filter((e) => e.command?.command_id !== command.command_id);
-          filtered.push({ key, command, token });
-          const next = JSON.stringify({ ...current, entries: filtered });
-          return JSON.stringify({ library_identity: libId, expected, next, command_id: command.command_id });
+          // Real Step 1 Rust contract: reject BOTH occupied PendingSaveAsKey AND duplicate command_id!
+          if (current.entries.some((entry) => sameKey(Array.isArray(entry) ? entry[0] : entry.key, key))) {
+            const err = new Error(`Conflict: occupied PendingSaveAsKey for ${key.workspace_id}`);
+            err.variant = "Conflict";
+            throw err;
+          }
+          if (current.entries.some((entry) => (Array.isArray(entry) ? entry[1] : entry.command)?.command_id === command.command_id)) {
+            const err = new Error(`Conflict: duplicate Save-As command_id ${command.command_id}`);
+            err.variant = "Conflict";
+            throw err;
+          }
+          const nextEntries = [...current.entries, [key, command]];
+          const next = JSON.stringify({ ...current, entries: nextEntries });
+          preparedTickets.set(token, { library_identity: libId, expected, next });
+          return JSON.stringify({ token, library_identity: libId, key, command });
+        },
+        commitSaveAsCheckpointToken(token) {
+          const prepared = preparedTickets.get(token);
+          if (!prepared) throw new Error(`Unknown Save-As checkpoint token ${token}`);
+          preparedTickets.delete(token);
+          const ok = port.compareAndSwap("save_as_ledger", prepared.library_identity, prepared.expected, prepared.next);
+          if (!ok) throw new Error("Conflict: Save-As CAS mismatch");
         },
         commitSaveAsCheckpointJson(ticketJson) {
           const ticket = JSON.parse(ticketJson);
-          const ok = port.compareAndSwap("save_as_ledger", ticket.library_identity, ticket.expected, ticket.next);
-          if (!ok) throw new Error("Conflict: Save-As CAS mismatch");
+          this.commitSaveAsCheckpointToken(ticket.token);
+        },
+        settleSaveAsCommand(libId, workspaceId, sourceItemId, commandId) {
+          eventsLog.push(`journal:settleSaveAs:${commandId}`);
+          const { raw: expected, env: current } = loadSaveAsEnvelope(libId);
+          const targetKey = { workspace_id: workspaceId, source_item_id: sourceItemId ?? null };
+          const kept = current.entries.filter((entry) => {
+            const k = Array.isArray(entry) ? entry[0] : entry.key;
+            const c = Array.isArray(entry) ? entry[1] : entry.command;
+            return !(sameKey(k, targetKey) && c?.command_id === commandId);
+          });
+          if (kept.length === current.entries.length) return false;
+          const next = kept.length > 0 ? JSON.stringify({ ...current, entries: kept }) : null;
+          return port.compareAndSwap("save_as_ledger", libId, expected, next);
         },
         findSaveAsByCommandIdJson(libId, commandId) {
-          const raw = port.load("save_as_ledger", libId);
+          const { raw, env } = loadSaveAsEnvelope(libId);
           if (!raw) return null;
-          const env = JSON.parse(raw);
-          const found = env.entries.find((e) => e.command?.command_id === commandId);
-          return found ? JSON.stringify({ key: found.key, command: found.command }) : null;
+          const found = env.entries.find((entry) => (Array.isArray(entry) ? entry[1] : entry.command)?.command_id === commandId);
+          if (!found) return null;
+          return JSON.stringify(
+            Array.isArray(found)
+              ? { key: found[0], command: found[1] }
+              : { key: found.key, command: found.command },
+          );
         },
         loadColumnPreferencesJson(scopeKey) {
-          return port.load("column_prefs", scopeKey);
+          return port.load("list_column_preferences", scopeKey);
         },
         saveColumnPreferencesJson(scopeKey, prefsJson) {
-          port.save("column_prefs", scopeKey, prefsJson);
+          port.save("list_column_preferences", scopeKey, prefsJson);
         },
       },
       "TroveUiCommandJournal",
     );
   }
 
-  function makeCoordinatorHandle() {
+  function makeCoordinatorHandle(workspaceId = "ws-coord") {
     const coordCalls = [];
+    const wsStream = createMockUniFfiStream();
+    const connStream = createMockUniFfiStream();
+    const acStream = createMockUniFfiStream();
+    const thumbsStream = createMockUniFfiStream();
+    const thumbsPendingStream = createMockUniFfiStream();
+    const viewStreams = new Map();
+    const mediaStreams = new Map();
+    const inspStreams = new Map();
+    const activeViewPanes = new Set();
+    const activeMediaPanes = new Set();
+    const activeInspectorPanes = new Set();
+    const mediaStates = new Map();
+
+    let wsState = {
+      workspace_id: workspaceId,
+      active_tab_id: "tab-1",
+      active_fixed_entry: null,
+      focused_pane_id: "pane-1",
+      active_audio_pane_id: null,
+      icon_only_tabs: [],
+      normal_tabs: ["tab-1"],
+      unpinned_tabs: [],
+      fixed_bottom: [],
+      tabs: {
+        "tab-1": {
+          tab_id: "tab-1",
+          title: "Recent",
+          pin_state: "normal",
+          kind: { kind: "independent", view_id: "recent_imports" },
+          root: {
+            node: "leaf",
+            pane_id: "pane-1",
+            kind: { kind: "view", session_id: "vs-1", context: { view_id: "recent_imports", layout: "list" } },
+          },
+        },
+      },
+      closed: false,
+    };
+    const connState = { phase: "connected", workspace_id: workspaceId, closed: false };
+    let acState = { commands: {}, active_by_entity: {}, unresolved_count: 0, closed: false };
+    const thumbPendingWork = [
+      {
+        session_id: "coord-thumbs-sess",
+        generation: 1,
+        task_id: 501,
+        work: {
+          kind: "evict_cache_entry",
+          key: { file_hash: "stale-h-coord", derivation_kind: "image_preview", pixel_tier: "small" },
+        },
+      },
+    ];
+    let thumbState = { viewport_id: "coord", generation: 1, ready_leases: [], pending_work: thumbPendingWork };
+
     const coord = acquire(
       {
+        snapshotJson: () =>
+          JSON.stringify({
+            active_view_pane_ids: Array.from(activeViewPanes),
+            active_media_pane_ids: Array.from(activeMediaPanes),
+            active_inspector_pane_ids: Array.from(activeInspectorPanes),
+            closed: false,
+          }),
+        workspaceSnapshotJson: () => JSON.stringify(wsState),
+        workspaceStatesJson: () => wsStream,
+        async dispatchWorkspaceJson(intentJson) {
+          const intent = JSON.parse(intentJson);
+          if (intent.kind === "close_pane" && intent.pane_id && mediaStates.has(intent.pane_id)) {
+            wsState = {
+              ...wsState,
+              tabs: {
+                "tab-1": {
+                  ...wsState.tabs["tab-1"],
+                  root: {
+                    node: "leaf",
+                    pane_id: "pane-1",
+                    kind: { kind: "view", session_id: "vs-1", context: { view_id: "recent_imports", layout: "list" } },
+                  },
+                },
+              },
+            };
+            wsStream.push(JSON.stringify(wsState));
+          }
+          return JSON.stringify(wsState);
+        },
+        connectionSnapshotJson: () => JSON.stringify(connState),
+        connectionStatesJson: () => connStream,
+        async dispatchConnectionJson() {
+          return JSON.stringify(connState);
+        },
+        actionCenterSnapshotJson: () => JSON.stringify(acState),
+        actionCenterStatesJson: () => acStream,
+        async dispatchActionJson(intentJson) {
+          const intent = JSON.parse(intentJson);
+          const cid = intent.command_id ?? intent.new_command_id ?? "cmd-coord";
+          acState = {
+            ...acState,
+            commands: { ...acState.commands, [cid]: { command_id: cid, status: { status: "pending" } } },
+          };
+          acStream.push(JSON.stringify(acState));
+          return JSON.stringify(acState);
+        },
+        thumbnailsSnapshotJson: () => JSON.stringify(thumbState),
+        thumbnailsStatesJson: () => thumbsStream,
+        thumbnailsPendingWorkJson: () => JSON.stringify(thumbPendingWork),
+        thumbnailsPendingUpdatesJson: () => thumbsPendingStream,
+        async completeThumbnailWorkJson(taskRef, _replyJson) {
+          if (taskRef.sessionId !== "coord-thumbs-sess") {
+            throw new Error(`Cross-session thumbnail complete: got ${taskRef.sessionId}`);
+          }
+          const idx = thumbPendingWork.findIndex((w) => BigInt(w.task_id) === BigInt(taskRef.taskId));
+          if (idx !== -1) thumbPendingWork.splice(idx, 1);
+          thumbState = { ...thumbState, generation: thumbState.generation + 1, pending_work: [...thumbPendingWork] };
+          return JSON.stringify(thumbState);
+        },
+        acknowledgeThumbnailBatch(tasks) {
+          for (const t of tasks) {
+            if (t.sessionId !== "coord-thumbs-sess") {
+              throw new Error(`Cross-session thumbnail ack: got ${t.sessionId}`);
+            }
+          }
+          coordCalls.push({ op: "acknowledge_thumbnail_batch", count: tasks.length, sessionIds: tasks.map((t) => t.sessionId) });
+          return tasks.length;
+        },
+        viewSnapshotJson: (paneId) =>
+          JSON.stringify({ session_id: "vs-1", pane_id: paneId, view_id: "recent_imports", phase: { phase: "ready" }, rows: [] }),
+        viewStatesJson: (paneId) => {
+          if (!viewStreams.has(paneId)) viewStreams.set(paneId, createMockUniFfiStream());
+          return viewStreams.get(paneId);
+        },
+        async dispatchViewJson(paneId) {
+          return JSON.stringify({ session_id: "vs-1", pane_id: paneId, phase: { phase: "ready" }, rows: [] });
+        },
+        mediaStageSnapshotJson: (paneId) =>
+          JSON.stringify(mediaStates.get(paneId) ?? { pane_id: paneId, phase: { phase: "empty" }, current_target: null }),
+        mediaStageStatesJson: (paneId) => {
+          if (!mediaStreams.has(paneId)) mediaStreams.set(paneId, createMockUniFfiStream());
+          return mediaStreams.get(paneId);
+        },
+        async dispatchMediaStageJson(paneId) {
+          return JSON.stringify(mediaStates.get(paneId) ?? { pane_id: paneId });
+        },
+        mediaStagePendingWorkJson: () => "[]",
+        async completeMediaStageWorkJson(paneId) {
+          return JSON.stringify(mediaStates.get(paneId) ?? { pane_id: paneId });
+        },
+        acknowledgeMediaStageWork: () => true,
+        inspectorSnapshotJson: () => JSON.stringify({ phase: { phase: "empty" }, target: null }),
+        inspectorStatesJson: (paneId) => {
+          if (!inspStreams.has(paneId)) inspStreams.set(paneId, createMockUniFfiStream());
+          return inspStreams.get(paneId);
+        },
+        async dispatchInspectorJson() {
+          return JSON.stringify({ phase: { phase: "empty" }, target: null });
+        },
         async reconcilePanesJson() {
           coordCalls.push({ op: "reconcile_panes" });
-          return JSON.stringify({ opened_views: ["pane-1"], opened_media: [], opened_inspectors: [], closed_panes: [] });
+          const desiredViews = new Set();
+          const desiredMedia = new Set();
+          const walk = (node) => {
+            if (!node) return;
+            if (node.node === "leaf") {
+              if (node.kind?.kind === "view") desiredViews.add(node.pane_id);
+              else if (node.kind?.kind === "media") desiredMedia.add(node.pane_id);
+            } else {
+              walk(node.first);
+              walk(node.second);
+            }
+          };
+          for (const tab of Object.values(wsState.tabs)) walk(tab.root);
+          const spawnedViews = [...desiredViews].filter((id) => !activeViewPanes.has(id));
+          const retiredViews = [...activeViewPanes].filter((id) => !desiredViews.has(id));
+          const spawnedMedia = [...desiredMedia].filter((id) => !activeMediaPanes.has(id));
+          const retiredMedia = [...activeMediaPanes].filter((id) => !desiredMedia.has(id));
+          const spawnedInsp = [...desiredViews].filter((id) => !activeInspectorPanes.has(id));
+          const retiredInsp = [...activeInspectorPanes].filter((id) => !desiredViews.has(id));
+          for (const id of spawnedViews) activeViewPanes.add(id);
+          for (const id of retiredViews) activeViewPanes.delete(id);
+          for (const id of spawnedMedia) activeMediaPanes.add(id);
+          for (const id of retiredMedia) activeMediaPanes.delete(id);
+          for (const id of spawnedInsp) activeInspectorPanes.add(id);
+          for (const id of retiredInsp) activeInspectorPanes.delete(id);
+          return JSON.stringify({
+            spawned_view_panes: spawnedViews,
+            spawned_media_panes: spawnedMedia,
+            spawned_inspector_panes: spawnedInsp,
+            retired_view_panes: retiredViews,
+            retired_media_panes: retiredMedia,
+            retired_inspector_panes: retiredInsp,
+            retirement_errors: [],
+          });
         },
         async openMediaFromViewJson(tabId, viewPaneId, targetJson) {
-          coordCalls.push({ op: "open_media_from_view", tabId, viewPaneId, target: JSON.parse(targetJson) });
-          return `media-${viewPaneId}`;
+          const target = JSON.parse(targetJson);
+          const mediaPaneId = `media-${viewPaneId}`;
+          coordCalls.push({ op: "open_media_from_view", tabId, viewPaneId, target });
+          mediaStates.set(mediaPaneId, {
+            pane_id: mediaPaneId,
+            phase: { phase: "ready" },
+            current_target: target,
+            effective_muted: false,
+            audio_owner: true,
+          });
+          wsState = {
+            ...wsState,
+            tabs: {
+              "tab-1": {
+                ...wsState.tabs["tab-1"],
+                root: {
+                  node: "split",
+                  split_id: "sp-m",
+                  axis: "horizontal",
+                  ratio: 0.5,
+                  first: wsState.tabs["tab-1"].root,
+                  second: { node: "leaf", pane_id: mediaPaneId, kind: { kind: "media", position_ms: 0 } },
+                },
+              },
+            },
+          };
+          return mediaPaneId;
         },
         ["resolve_work_rating_context_json"](workId) {
           coordCalls.push({ op: "rating_context", workId });
@@ -585,15 +859,23 @@ function createMockFfiHarness(options = {}) {
             pixelTier: JSON.parse(tierJson),
           });
         },
-        acknowledgeThumbnailBatch(tasks) {
-          coordCalls.push({ op: "acknowledge_thumbnail_batch", count: tasks.length });
-          return tasks.length;
-        },
         async close() {
+          wsStream.close();
+          connStream.close();
+          acStream.close();
+          thumbsStream.close();
+          thumbsPendingStream.close();
+          for (const s of viewStreams.values()) s.close();
+          for (const s of mediaStreams.values()) s.close();
+          for (const s of inspStreams.values()) s.close();
           eventsLog.push("close:TroveUiCoordinatorHandle");
           return { clean: true, errors: [] };
         },
         __calls: coordCalls,
+        __pushActionState(nextAc) {
+          acState = nextAc;
+          acStream.push(JSON.stringify(acState));
+        },
       },
       "TroveUiCoordinatorHandle",
     );
@@ -681,23 +963,28 @@ function createMockFfiHarness(options = {}) {
             attachedPort = port;
             eventsLog.push("attachStoragePort");
           },
+          openCommandJournal(_storePath) {
+            if (!attachedPort) throw new Error("attachStoragePort must be called before openCommandJournal(null)");
+            eventsLog.push("openCommandJournal");
+            return makeStorageBackedCommandJournal(attachedPort);
+          },
           openCommandJournalWithPort(port) {
             attachedPort = port;
             eventsLog.push("openCommandJournalWithPort");
             return makeStorageBackedCommandJournal(port);
           },
           loadListColumnPreferencesJson(scopeKey) {
-            return attachedPort ? attachedPort.load("column_prefs", scopeKey) : null;
+            return attachedPort ? attachedPort.load("list_column_preferences", scopeKey) : null;
           },
           saveListColumnPreferencesJson(scopeKey, prefsJson) {
             if (!attachedPort) throw new Error("storage port not attached");
-            attachedPort.save("column_prefs", scopeKey, prefsJson);
+            attachedPort.save("list_column_preferences", scopeKey, prefsJson);
           },
           ...(enableCoordinator
             ? {
                 openCoordinator(_persistedJson, _storePath) {
                   eventsLog.push("open:coordinator");
-                  return makeCoordinatorHandle();
+                  return makeCoordinatorHandle(workspaceId);
                 },
               }
             : {}),
@@ -862,6 +1149,14 @@ function createMockFfiHarness(options = {}) {
                 },
               },
             );
+          },
+          openPortableManagementUnix(managementSock, wsId) {
+            eventsLog.push(`openPortableManagementUnix:${managementSock}:${wsId}`);
+            return makePortableManagementSession(`unix_native:${wsId}`, nodeId, wsId, null, "unix_uds");
+          },
+          async openPortableManagementPairedLibrary(mgmtNodeId, _pairedLib, _mgmtToken, wsId) {
+            eventsLog.push(`openPortableManagementPairedLibrary:${mgmtNodeId}:${wsId}`);
+            return makePortableManagementSession(`paired_native:${mgmtNodeId}`, mgmtNodeId, wsId, null, "https_connect");
           },
           openPortableManagement(mgmtNodeId) {
             eventsLog.push(`openPortableManagement:${mgmtNodeId ?? nodeId}`);
@@ -1332,7 +1627,7 @@ describe("bindings-loader & preload sandbox verification", () => {
     await exposedApi.reconcilePanes();
     await exposedApi.reportPaneThumbnailRange({ paneId: "p1", visibleStart: 0, visibleEnd: 10 });
     await exposedApi.loadListColumnPreferences({ viewKey: "recent_imports" });
-    await exposedApi.saveListColumnPreferences({ viewKey: "recent_imports", prefs: { widths: {}, hidden: [] } });
+    await exposedApi.saveListColumnPreferences({ viewKey: "recent_imports", prefs: { columns: [] } });
     await exposedApi.requestThumbnail({ viewportId: "vp", generation: 1, visible: [] });
     await exposedApi.listPendingSaveAs();
     await exposedApi.recordPendingSaveAs({ id: "sa-1" });
@@ -3553,6 +3848,20 @@ describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal r
     expect(host.getStats().coordinatorAttached).toBe(true);
     expect(host.getStats().commandJournalAttached).toBe(true);
 
+    // P0-1: ZERO duplicate standalone sessions opened when `openCoordinator` is attached!
+    expect(harness.eventsLog).not.toContain("open:workspace");
+    expect(harness.eventsLog).not.toContain("open:connection");
+    expect(harness.eventsLog).not.toContain("open:actionCenter");
+    expect(harness.eventsLog).not.toContain("open:thumbnails");
+    expect(harness.eventsLog).not.toContain("open:inspector");
+    // P0-5: Shared UiStoragePort attached BEFORE `openCommandJournal(null)`!
+    expect(harness.eventsLog).toContain("attachStoragePort");
+    expect(harness.eventsLog).toContain("openCommandJournal");
+
+    // Initial connect already spawned view pane-1 ("vs-1") and drained same-session coordinator thumbnail batch!
+    expect(host.getSnapshot("view", "vs-1")).not.toBeNull();
+    expect(harness.sessions.coordinator.__calls.some((c) => c.op === "acknowledge_thumbnail_batch")).toBe(true);
+
     // 1. Work rating context lookup delegates strictly to Rust coordinator
     expect(host.lookupWorkRatingContext({ workId: "work-42" })).toEqual({
       work_id: "work-42",
@@ -3562,10 +3871,10 @@ describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal r
     });
     expect(host.lookupWorkRatingContext({ workId: "work-missing" })).toBeNull();
 
-    // 2. View -> Workspace -> MediaStage opening & pane reconciliation
+    // 2. View -> Workspace -> MediaStage opening & pane reconciliation (real PaneReconcileSummary!)
     const mediaPaneId = await host.openMediaFromView({
       tabId: "tab-1",
-      viewPaneId: "pane-view-1",
+      viewPaneId: "pane-1",
       target: {
         session_id: "vs-1",
         query_generation: 1,
@@ -3577,13 +3886,16 @@ describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal r
         media_kind: "video",
       },
     });
-    expect(mediaPaneId).toBe("media-pane-view-1");
+    expect(mediaPaneId).toBe("media-pane-1");
+    expect(JSON.parse(host.getSnapshot("mediaStage", "media-pane-1").payloadJson).current_target.row_id).toBe("r-1");
     const rec = await host.reconcilePanes();
-    expect(rec.opened_views).toEqual(["pane-1"]);
+    expect(Array.isArray(rec.spawned_view_panes)).toBe(true);
+    expect(Array.isArray(rec.retirement_errors)).toBe(true);
+    expect(rec.retirement_errors).toEqual([]);
 
     // 3. Multi-pane thumbnail range report
     await host.reportPaneThumbnailRange({
-      paneId: "pane-view-1",
+      paneId: "pane-1",
       visibleStart: 10,
       visibleEnd: 30,
       prefetchPad: 6,
@@ -3591,15 +3903,22 @@ describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal r
       pixelTier: "small",
     });
 
-    // 4. List column preferences persist through atomic file-backed UiStoragePort across restart!
+    // 4. List column preferences (real `{ columns: ListColumnSpec[] }` under `"list_column_preferences"`) persist across restart!
+    const canonicalPrefs = {
+      columns: [
+        { field_key: "work.title", label: "Title", width: 340, min_width: 160, sortable: true, compact_priority: 0 },
+        { field_key: "work.size", label: "Size", width: 120, min_width: 80, sortable: true, compact_priority: 2 },
+      ],
+    };
     host.saveListColumnPreferences({
       viewKey: "recent_imports",
-      prefs: { widths: { "work.title": 340 }, hidden: ["work.size"] },
+      prefs: canonicalPrefs,
     });
-    expect(host.loadListColumnPreferences({ viewKey: "recent_imports" })).toEqual({
-      widths: { "work.title": 340 },
-      hidden: ["work.size"],
-    });
+    expect(host.loadListColumnPreferences({ viewKey: "recent_imports" })).toEqual(canonicalPrefs);
+
+    // Pane retirement via coordinator workspace close_pane
+    await host.dispatch({ domain: "workspace", intent: { kind: "close_pane", pane_id: "media-pane-1" } });
+    expect(host.getSnapshot("mediaStage", "media-pane-1")).toBeNull();
 
     const report1 = await host.close();
     expect(report1.clean).toBe(true);
@@ -3620,10 +3939,7 @@ describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal r
       workspaceId: "ws-coord",
       nodeId: "node-coord",
     });
-    expect(host2.loadListColumnPreferences({ viewKey: "recent_imports" })).toEqual({
-      widths: { "work.title": 340 },
-      hidden: ["work.size"],
-    });
+    expect(host2.loadListColumnPreferences({ viewKey: "recent_imports" })).toEqual(canonicalPrefs);
     const report2 = await host2.close();
     expect(report2.clean).toBe(true);
     expect(harness2.handleStats().liveCount).toBe(0);
@@ -3808,5 +4124,306 @@ describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal r
     const close2 = await host2.close();
     expect(close2.clean).toBe(true);
     expect(harness2.handleStats().liveCount).toBe(0);
+  });
+
+  test("P0-2: Electron production daemon & paired management wire openPortableManagementUnix / openPortableManagementPairedLibrary and pump portable.statesJson() cancelled before close", async () => {
+    const harness = createMockFfiHarness();
+    const mp = createMediaProtocolController({ releaseReference: harness.bindings.releaseReference });
+    const tracker = createBatchTracker();
+
+    // Production configuration: NO custom managementWorkExecutor or managementTransport override!
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol: mp,
+      cacheRoot: tempRoot,
+      onSnapshotBatch: tracker.onSnapshotBatch,
+      coalesceMs: 0,
+    });
+
+    const conn = await host.connect({
+      mode: "daemon",
+      platformSock: "/tmp/platform.sock",
+      managementSock: "/tmp/mgmt-prod.sock",
+      workspaceId: "ws-prod-mgmt",
+      nodeId: "node-prod",
+    });
+    expect(conn.portableManagementAttached).toBe(true);
+    expect(harness.eventsLog).toContain("openPortableManagementUnix:/tmp/mgmt-prod.sock:ws-prod-mgmt");
+
+    // Push async transport update over `portable.statesJson()` -> MUST publish to subscriptions/routes/activity!
+    const mgmtUnix = harness.sessions.portableManagement;
+    mgmtUnix.__pushAsyncState({
+      route_generation: 2,
+      subscriptions: { groups: [{ provider_id: "unix.async.provider" }] },
+      routes: { pools: [{ id: "unix-async-pool" }] },
+      activity: { jobs: [{ run_command_id: "unix-async-job" }] },
+    });
+    await tracker.waitFor(
+      (batches) =>
+        batches.some((b) =>
+          b.updates.some((u) => u.domain === "subscriptions" && u.payloadJson.includes("unix.async.provider")),
+        ),
+    );
+    expect(JSON.parse(host.getSnapshot("routes", "default").payloadJson).pools[0].id).toBe("unix-async-pool");
+    expect(JSON.parse(host.getSnapshot("activity", "default").payloadJson).jobs[0].run_command_id).toBe("unix-async-job");
+
+    // Paired management in production (no custom override) wires `openPortableManagementPairedLibrary`!
+    const paired = await host.attachPairedManagement({
+      nodeId: "nas-prod-1",
+      platformSock: "/tmp/platform.sock",
+      workspaceId: "ws-prod-mgmt",
+      pairingId: "pair-prod-1",
+      managementToken: "prod-mgmt-token",
+    });
+    expect(paired.portableManagementAttached).toBe(true);
+    expect(harness.eventsLog).toContain("openPortableManagementPairedLibrary:nas-prod-1:ws-prod-mgmt");
+    // Previous Unix portable states stream MUST be cancelled BEFORE closing the Unix handle!
+    const cancelUnixIdx = harness.eventsLog.indexOf("cancel:portableManagement:states(unix_native:ws-prod-mgmt)");
+    const closeUnixIdx = harness.eventsLog.indexOf("close:TroveUiPortableManagement(unix_native:ws-prod-mgmt)");
+    expect(cancelUnixIdx).toBeGreaterThanOrEqual(0);
+    expect(closeUnixIdx).toBeGreaterThan(cancelUnixIdx);
+
+    // Async update from paired portable handle also streams via `statesJson()`!
+    const mgmtPaired = harness.sessions.portableManagement;
+    mgmtPaired.__pushAsyncState({
+      route_generation: 3,
+      routes: { pools: [{ id: "paired-async-pool" }] },
+    });
+    await tracker.waitFor(
+      (batches) =>
+        batches.some((b) =>
+          b.updates.some((u) => u.domain === "routes" && u.payloadJson.includes("paired-async-pool")),
+        ),
+    );
+
+    const closeReport = await host.close();
+    expect(closeReport.clean).toBe(true);
+    const cancelPairedIdx = harness.eventsLog.indexOf("cancel:portableManagement:states(paired_native:nas-prod-1)");
+    const closePairedIdx = harness.eventsLog.indexOf("close:TroveUiPortableManagement(paired_native:nas-prod-1)");
+    expect(cancelPairedIdx).toBeGreaterThanOrEqual(0);
+    expect(closePairedIdx).toBeGreaterThan(cancelPairedIdx);
+    expect(harness.handleStats().liveCount).toBe(0);
+  });
+
+  test("P0-3 & P0-5: Save-As reconcile reuses durable entry without Conflict & settles via settleSaveAsCommand; async ActionCenter stream settles journal and non-transport rejection removes command", async () => {
+    const libraryIdentity = "lib:v1:p03-p05";
+    const connectCfg = {
+      mode: "openExisting",
+      root: "/tmp/lib-p03-p05",
+      workspaceId: "ws-p03-p05",
+      nodeId: "node-p03-p05",
+    };
+
+    const makeHarness = (settleOnReconcile = false) => {
+      const h = createMockFfiHarness({ libraryIdentity });
+      const origFromLib = h.bindings.trove_ffi.TroveUiApp.fromLibrary;
+      h.bindings.trove_ffi.TroveUiApp.fromLibrary = (lib, nodeId, cmdPath) => {
+        const app = origFromLib(lib, nodeId, cmdPath);
+        let exportedLedger = JSON.stringify({
+          version: 1,
+          library_identity: libraryIdentity,
+          workspace_id: "ws-p03-p05",
+          entries: [],
+        });
+        app.exportPendingSaveAsLedgerJson = () => exportedLedger;
+        app.restorePendingSaveAsLedgerJson = (raw) => {
+          exportedLedger = raw;
+          h.eventsLog.push("restorePendingSaveAsLedgerJson");
+        };
+
+        const origOpenAc = app.openActionCenter.bind(app);
+        app.openActionCenter = () => {
+          const ac = origOpenAc();
+          ac.dispatchJson = async (intentJson) => {
+            const parsed = JSON.parse(intentJson);
+            if (parsed.command_id === "cmd-perm-denied") {
+              const err = new Error("read-only permission denied");
+              err.variant = "PermissionDenied";
+              throw err;
+            }
+            if (parsed.command_id === "cmd-transport-fail") {
+              const err = new Error("connection reset by peer");
+              err.variant = "Unavailable";
+              throw err;
+            }
+            return {
+              revision: 2n,
+              generation: 0n,
+              json: JSON.stringify({
+                commands: {
+                  [parsed.command_id]: { command_id: parsed.command_id, status: { status: "pending" } },
+                },
+              }),
+            };
+          };
+          return ac;
+        };
+
+        const origOpenEd = app.openViewEditor.bind(app);
+        app.openViewEditor = async (existingViewId, canPublish) => {
+          const ed = await origOpenEd(existingViewId, canPublish);
+          let activeCp = null;
+          ed.dispatchJson = async (intentJson) => {
+            const parsed = JSON.parse(intentJson);
+            if (parsed.kind === "save_as") {
+              exportedLedger = JSON.stringify({
+                version: 1,
+                library_identity: libraryIdentity,
+                workspace_id: "ws-p03-p05",
+                entries: [
+                  [
+                    { workspace_id: "ws-p03-p05", source_item_id: existingViewId },
+                    {
+                      command_id: parsed.command_id,
+                      source_item_id: existingViewId,
+                      new_name: parsed.new_name,
+                      awaiting_reconcile: true,
+                    },
+                  ],
+                ],
+              });
+              activeCp = { token: "tok-p03-1", commandId: parsed.command_id, libraryIdentity };
+            } else if (parsed.kind === "reconcile_pending_save_as" && settleOnReconcile) {
+              // Rust emits a checkpoint during reconcile with the SAME (key, command_id),
+              // then clears exportedLedger once `confirmSaveAsCheckpoint` commits!
+              activeCp = { token: "tok-p03-reconcile", commandId: "cmd-sa-p03", libraryIdentity };
+            }
+            return { revision: 3n, generation: 0n, json: JSON.stringify({ phase: "editing" }) };
+          };
+          ed.saveAsCheckpoint = () => activeCp;
+          ed.confirmSaveAsCheckpoint = (tok, raw) => {
+            if (!activeCp || tok !== activeCp.token || !raw) return false;
+            const wasReconcile = tok === "tok-p03-reconcile";
+            activeCp = null;
+            if (wasReconcile && settleOnReconcile) {
+              exportedLedger = JSON.stringify({
+                version: 1,
+                library_identity: libraryIdentity,
+                workspace_id: "ws-p03-p05",
+                entries: [],
+              });
+            }
+            return true;
+          };
+          return ed;
+        };
+        return app;
+      };
+      return h;
+    };
+
+    // Session 1:
+    // (a) Non-transport `PermissionDenied` rejection -> MUST remove command (NOT mark unknown!)
+    // (b) Transport `Unavailable` rejection -> MUST mark pending command unknown!
+    // (c) Async `ActionCenter` stream snapshot transitioning a pending command -> `succeeded` MUST settle journal!
+    // (d) Save-As checkpoint commits durably!
+    const h1 = makeHarness(false);
+    const mp1 = createMediaProtocolController({ releaseReference: h1.bindings.releaseReference });
+    const tracker1 = createBatchTracker();
+    const host1 = createElectronRustHost({
+      bindings: h1.bindings,
+      mediaProtocol: mp1,
+      cacheRoot: tempRoot,
+      onSnapshotBatch: tracker1.onSnapshotBatch,
+      coalesceMs: 0,
+    });
+    await host1.connect(connectCfg);
+
+    // Dispatch pending command that will settle ASYNCHRONOUSLY via states() stream!
+    await host1.dispatch({
+      domain: "actionCenter",
+      intent: {
+        kind: "rate_work",
+        command_id: "cmd-async-settled",
+        work_id: "work-1",
+        expected_version: [{ peer_id: "1", counter: 1 }],
+        input: { kind: "stars", stars: 5 },
+      },
+    });
+    expect(host1.listPendingOrdinaryCommands().map((e) => e.command_id)).toContain("cmd-async-settled");
+
+    // Push async ActionCenter stream update settling `cmd-async-settled` -> `succeeded`!
+    h1.sessions.actionCenter.__pushState(
+      JSON.stringify({
+        commands: {
+          "cmd-async-settled": { command_id: "cmd-async-settled", status: { status: "succeeded" } },
+        },
+      }),
+      0,
+      5,
+    );
+    await tracker1.waitFor(
+      (batches) =>
+        batches.some((b) =>
+          b.updates.some((u) => u.domain === "actionCenter" && u.payloadJson.includes('"succeeded"')),
+        ),
+    );
+    expect(host1.listPendingOrdinaryCommands().map((e) => e.command_id)).not.toContain("cmd-async-settled");
+
+    // Definitive non-transport `PermissionDenied` rejection -> removed immediately via `removeOrdinaryCommands`!
+    await expect(
+      host1.dispatch({
+        domain: "actionCenter",
+        intent: {
+          kind: "rate_work",
+          command_id: "cmd-perm-denied",
+          work_id: "work-2",
+          expected_version: [{ peer_id: "1", counter: 1 }],
+          input: { kind: "stars", stars: 4 },
+        },
+      }),
+    ).rejects.toThrow("permission denied");
+    expect(h1.eventsLog).toContain("journal:removeOrdinary:cmd-perm-denied");
+    expect(host1.listPendingOrdinaryCommands().map((e) => e.command_id)).not.toContain("cmd-perm-denied");
+
+    // Uncertain transport failure -> retained and marked `unknown_awaiting_reconcile`!
+    await expect(
+      host1.dispatch({
+        domain: "actionCenter",
+        intent: {
+          kind: "rate_work",
+          command_id: "cmd-transport-fail",
+          work_id: "work-3",
+          expected_version: [{ peer_id: "1", counter: 1 }],
+          input: { kind: "stars", stars: 3 },
+        },
+      }),
+    ).rejects.toThrow("connection reset");
+    expect(host1.listPendingOrdinaryCommands()).toEqual([
+      expect.objectContaining({ command_id: "cmd-transport-fail", status: "unknown_awaiting_reconcile" }),
+    ]);
+
+    // Save-As commits durably via opaque ticket + commitSaveAsCheckpointToken!
+    await host1.openViewEditor({ existingViewId: "recent_imports" });
+    await host1.dispatch({
+      domain: "viewEditor",
+      intent: { kind: "save_as", command_id: "cmd-sa-p03", new_name: "Reconcile Me" },
+    });
+    expect(host1.findPendingSaveAsByCommandId("cmd-sa-p03")?.command?.new_name).toBe("Reconcile Me");
+
+    const close1 = await host1.close();
+    expect(close1.clean).toBe(true);
+    expect(h1.handleStats().liveCount).toBe(0);
+
+    // Session 2 (fresh restart): reconcile Save-As MUST reuse existing durable record WITHOUT
+    // hitting `Conflict`, and MUST call `settleSaveAsCommand` to remove it when settled!
+    const h2 = makeHarness(true);
+    const mp2 = createMediaProtocolController({ releaseReference: h2.bindings.releaseReference });
+    const host2 = createElectronRustHost({
+      bindings: h2.bindings,
+      mediaProtocol: mp2,
+      cacheRoot: tempRoot,
+    });
+    await host2.connect(connectCfg);
+    expect(host2.findPendingSaveAsByCommandId("cmd-sa-p03")?.command?.command_id).toBe("cmd-sa-p03");
+
+    await host2.openViewEditor({ existingViewId: "recent_imports" });
+    await host2.reconcilePendingSaveAs();
+    expect(h2.eventsLog).toContain("journal:settleSaveAs:cmd-sa-p03");
+    expect(host2.findPendingSaveAsByCommandId("cmd-sa-p03")).toBeNull();
+
+    const close2 = await host2.close();
+    expect(close2.clean).toBe(true);
+    expect(h2.handleStats().liveCount).toBe(0);
   });
 });

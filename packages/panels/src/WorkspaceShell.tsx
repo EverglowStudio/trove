@@ -42,6 +42,8 @@ import type {
   InspectorTarget,
   ItemVersion,
   LayoutChrome,
+  ListColumnSpec,
+  ListColumnsLayoutSnapshot,
   MediaOpenTarget,
   MediaPaneBinding,
   MediaPaneState,
@@ -406,6 +408,103 @@ interface WorkspaceViewPaneProps {
   readonly renderInspectorThumbnail?: (detail: InspectorDetail) => ReactNode;
 }
 
+/**
+ * Merge visible list column edits (width / order) into the full column preference list
+ * so compact mode never permanently deletes overflowed/hidden columns (P1-3).
+ */
+function mergeFullListColumnPreferences(
+  baseColumns: readonly ListColumnSpec[],
+  latestLayout: ListColumnsLayoutSnapshot | null | undefined,
+  edit?: {
+    readonly intent:
+      | { readonly kind: "resize_list_column"; readonly field_key: string; readonly width: number }
+      | { readonly kind: "reorder_list_column"; readonly from_index: number; readonly to_index: number };
+    readonly preEditVisibleKeys: readonly string[];
+  },
+): readonly ListColumnSpec[] | null {
+  const rawVisible = latestLayout?.visible_columns ?? [];
+  const overflowKeys = latestLayout?.overflow_to_inspector ?? [];
+  if (rawVisible.length === 0) return null;
+
+  let visible: ListColumnSpec[] = rawVisible.map((c) => ({ ...c }));
+  if (edit?.intent.kind === "resize_list_column") {
+    const { field_key, width } = edit.intent;
+    visible = visible.map((c) =>
+      c.field_key === field_key
+        ? { ...c, width: Math.max(c.min_width, Math.round(width)) }
+        : c,
+    );
+  } else if (edit?.intent.kind === "reorder_list_column") {
+    const { from_index, to_index } = edit.intent;
+    const latestKeys = visible.map((c) => c.field_key);
+    const alreadyReordered =
+      latestKeys.length === edit.preEditVisibleKeys.length &&
+      latestKeys.some((k, idx) => k !== edit.preEditVisibleKeys[idx]);
+    if (
+      !alreadyReordered &&
+      from_index >= 0 &&
+      from_index < visible.length &&
+      to_index >= 0 &&
+      to_index < visible.length &&
+      from_index !== to_index
+    ) {
+      const [moved] = visible.splice(from_index, 1);
+      if (moved) {
+        visible.splice(to_index, 0, moved);
+      }
+    }
+  }
+
+  let merged: ListColumnSpec[];
+  if (baseColumns.length === 0) {
+    merged = [...visible];
+  } else {
+    const visibleKeySet = new Set(visible.map((c) => c.field_key));
+    const emittedKeys = new Set<string>();
+    let visibleIdx = 0;
+    merged = [];
+    for (const col of baseColumns) {
+      if (visibleKeySet.has(col.field_key)) {
+        const nextVisible = visible[visibleIdx++];
+        if (nextVisible) {
+          merged.push(nextVisible);
+          emittedKeys.add(nextVisible.field_key);
+        }
+      } else {
+        merged.push(col);
+        emittedKeys.add(col.field_key);
+      }
+    }
+    while (visibleIdx < visible.length) {
+      const extra = visible[visibleIdx++];
+      if (extra && !emittedKeys.has(extra.field_key)) {
+        merged.push(extra);
+        emittedKeys.add(extra.field_key);
+      }
+    }
+  }
+
+  if (edit?.intent.kind === "resize_list_column") {
+    const { field_key, width } = edit.intent;
+    merged = merged.map((c) =>
+      c.field_key === field_key
+        ? { ...c, width: Math.max(c.min_width, Math.round(width)) }
+        : c,
+    );
+  }
+
+  // Never overwrite persisted column preferences with a truncated list that omits overflowed columns.
+  if (overflowKeys.length > 0) {
+    const mergedKeys = new Set(merged.map((c) => c.field_key));
+    for (const key of overflowKeys) {
+      if (!mergedKeys.has(key)) {
+        return null;
+      }
+    }
+  }
+  return merged;
+}
+
 function WorkspaceViewPane({
   client,
   tabId,
@@ -487,22 +586,43 @@ function WorkspaceViewPane({
   }, [client, paneId, selectedRow]);
 
   const loadedColumnPrefsKeyRef = useRef<string | null>(null);
+  const loadedColumnPrefsPromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const fullColumnsRef = useRef<readonly ListColumnSpec[]>([]);
+  const fullColumnsViewIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (fullColumnsViewIdRef.current !== viewSnapshot.view_id) {
+      fullColumnsViewIdRef.current = viewSnapshot.view_id;
+      fullColumnsRef.current = [];
+    }
+    const layout = viewSnapshot.list_columns;
+    if (!layout || layout.visible_columns.length === 0) return;
+    if (!layout.is_compact && (layout.overflow_to_inspector?.length ?? 0) === 0) {
+      fullColumnsRef.current = layout.visible_columns;
+    } else if (fullColumnsRef.current.length > 0) {
+      const merged = mergeFullListColumnPreferences(fullColumnsRef.current, layout);
+      if (merged) fullColumnsRef.current = merged;
+    }
+  }, [viewSnapshot.list_columns, viewSnapshot.view_id]);
+
   useEffect(() => {
     if (!client.loadListColumnPreferences || !viewSnapshot.view_id) return;
     const prefsKey = `${viewSnapshot.view_id}:${viewState.session_id}`;
     if (loadedColumnPrefsKeyRef.current === prefsKey) return;
     loadedColumnPrefsKeyRef.current = prefsKey;
     let cancelled = false;
-    void client
+    const loadOp = client
       .loadListColumnPreferences(viewSnapshot.view_id)
       .then((prefs) => {
         if (cancelled || !prefs || prefs.columns.length === 0) return;
+        fullColumnsRef.current = prefs.columns;
         return client.dispatchView(viewState.session_id, {
           kind: "set_list_column_preferences",
           prefs,
         });
       })
       .catch(() => {});
+    loadedColumnPrefsPromiseRef.current = loadOp;
     return () => {
       cancelled = true;
     };
@@ -530,15 +650,10 @@ function WorkspaceViewPane({
           : null;
 
       // Sink 2: Route `View -> Workspace -> MediaStage` atomically via Rust coordinator when available!
+      // Coordinator owns Workspace + MediaStage directly — do NOT call standalone openMediaSequenceFromView.
       if (resolvedTarget && client.openMediaFromView) {
         const openedPaneId = await client.openMediaFromView(tabId, paneId, resolvedTarget);
         if (openedPaneId) {
-          await client.openMediaSequenceFromView(
-            openedPaneId,
-            viewState.session_id,
-            row.row_id,
-            null,
-          );
           return;
         }
       }
@@ -626,20 +741,31 @@ function WorkspaceViewPane({
             : {})}
           {...(renderRowThumbnail ? { renderRowThumbnail } : {})}
           onIntent={(intent) => {
+            const preEditVisibleKeys =
+              intent.kind === "resize_list_column" || intent.kind === "reorder_list_column"
+                ? (client.getViewStore(viewState.session_id).getSnapshot().list_columns?.visible_columns ?? []).map(
+                    (c) => c.field_key,
+                  )
+                : [];
             const dispatched = client.dispatchView(viewState.session_id, intent);
             if (
               (intent.kind === "resize_list_column" || intent.kind === "reorder_list_column") &&
               client.saveListColumnPreferences &&
               viewSnapshot.view_id
             ) {
-              void dispatched
+              void Promise.all([dispatched, loadedColumnPrefsPromiseRef.current])
                 .then(() => {
-                  const latestCols =
-                    client.getViewStore(viewState.session_id).getSnapshot().list_columns
-                      ?.visible_columns ?? [];
-                  if (latestCols.length > 0) {
+                  const latestLayout =
+                    client.getViewStore(viewState.session_id).getSnapshot().list_columns;
+                  const merged = mergeFullListColumnPreferences(
+                    fullColumnsRef.current,
+                    latestLayout,
+                    { intent, preEditVisibleKeys },
+                  );
+                  if (merged && merged.length > 0) {
+                    fullColumnsRef.current = merged;
                     return client.saveListColumnPreferences!(viewSnapshot.view_id, {
-                      columns: latestCols,
+                      columns: merged,
                     });
                   }
                   return undefined;

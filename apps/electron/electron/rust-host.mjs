@@ -41,6 +41,7 @@ import {
   createSnapshotBatch,
   createSnapshotCursor,
   normalizeHandleId,
+  normalizeIntentTag,
   serializeHostError,
   snapshotKey,
   toSafeUint,
@@ -142,6 +143,200 @@ function safeJsonParse(raw) {
   } catch {
     return null;
   }
+}
+
+const DEFINITIVE_NON_TRANSPORT_ERROR_CODES = new Set([
+  "permission_denied",
+  "invalid_argument",
+  "invalid_input",
+  "conflict",
+  "version_changed",
+  "not_found",
+  "failed_precondition",
+  "unsupported",
+]);
+
+function isDefinitiveNonTransportError(error) {
+  if (!error || typeof error !== "object") return false;
+  const raw =
+    (typeof error.code === "string" && error.code) ||
+    (typeof error.variant === "string" && error.variant) ||
+    (typeof error.errorName === "string" && error.errorName) ||
+    "";
+  const normalized = normalizeIntentTag(raw);
+  return DEFINITIVE_NON_TRANSPORT_ERROR_CODES.has(normalized);
+}
+
+function parseSaveAsLedgerEntries(rawJson) {
+  const parsed = safeJsonParse(rawJson);
+  if (!parsed || !Array.isArray(parsed.entries)) return [];
+  const out = [];
+  for (const item of parsed.entries) {
+    let rawKey = null;
+    let rawCmd = null;
+    if (Array.isArray(item) && item.length === 2) {
+      rawKey = item[0];
+      rawCmd = item[1];
+    } else if (item && typeof item === "object") {
+      if (item.key && item.command) {
+        rawKey = item.key;
+        rawCmd = item.command;
+      } else if (typeof item.command_id === "string") {
+        rawKey = {
+          workspace_id:
+            typeof item.workspace_id === "string"
+              ? item.workspace_id
+              : typeof parsed.workspace_id === "string"
+                ? parsed.workspace_id
+                : "",
+          source_item_id: typeof item.source_item_id === "string" ? item.source_item_id : null,
+        };
+        rawCmd = item;
+      }
+    }
+    if (
+      rawKey &&
+      typeof rawKey.workspace_id === "string" &&
+      rawCmd &&
+      typeof rawCmd.command_id === "string" &&
+      rawCmd.command_id.length > 0
+    ) {
+      out.push({
+        key: {
+          workspace_id: rawKey.workspace_id,
+          source_item_id: typeof rawKey.source_item_id === "string" ? rawKey.source_item_id : null,
+        },
+        command: rawCmd,
+      });
+    }
+  }
+  return out;
+}
+
+function createEmptyAsyncStream() {
+  return {
+    cancel() {},
+    [Symbol.asyncIterator]() {
+      return {
+        next: () => Promise.resolve({ value: undefined, done: true }),
+      };
+    },
+  };
+}
+
+function extractJsonGeneration(rawJson) {
+  const parsed = safeJsonParse(rawJson);
+  if (!parsed || typeof parsed !== "object") return 0n;
+  const raw = parsed.generation ?? parsed.route_generation ?? parsed.media_generation ?? 0;
+  try {
+    return typeof raw === "bigint" ? raw : BigInt(Number(raw) || 0);
+  } catch {
+    return 0n;
+  }
+}
+
+function wrapCoordinatorJsonStream(rawStream, nextRev) {
+  if (!rawStream || typeof rawStream[Symbol.asyncIterator] !== "function") {
+    return createEmptyAsyncStream();
+  }
+  return {
+    cancel: () => rawStream.cancel?.(),
+    [Symbol.asyncIterator]() {
+      const inner = rawStream[Symbol.asyncIterator]();
+      return {
+        async next() {
+          const item = await inner.next();
+          if (item.done) return { value: undefined, done: true };
+          const json = typeof item.value === "string" ? item.value : JSON.stringify(item.value);
+          return {
+            value: {
+              revision: nextRev(),
+              generation: extractJsonGeneration(json),
+              json,
+            },
+            done: false,
+          };
+        },
+        return: () =>
+          inner.return
+            ? inner.return().then(() => ({ value: undefined, done: true }))
+            : Promise.resolve({ value: undefined, done: true }),
+      };
+    },
+  };
+}
+
+function collectWorkspacePanes(node, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (node.node === "leaf") {
+    out.push({ pane_id: node.pane_id, kind: node.kind });
+    return out;
+  }
+  collectWorkspacePanes(node.first, out);
+  collectWorkspacePanes(node.second, out);
+  return out;
+}
+
+function computeFallbackWorkspaceLayout(ws, bounds, chromeJson) {
+  const chrome = safeJsonParse(chromeJson) ?? {
+    toolbar_height: 36,
+    search_collapse_width: 460,
+    column_ancestor_collapse_width: 560,
+  };
+  const activeTab = ws?.tabs?.[ws.active_tab_id] ?? Object.values(ws?.tabs ?? {})[0];
+  if (!activeTab) {
+    return {
+      content_bounds: bounds,
+      panes: {},
+      dividers: [],
+      degradation: {
+        any_search_collapsed: false,
+        any_list_columns_collapsed: false,
+        any_ancestor_columns_collapsed: false,
+        stacked_subtrees: [],
+      },
+    };
+  }
+  const panes = collectWorkspacePanes(activeTab.root);
+  const paneMap = {};
+  const count = Math.max(1, panes.length);
+  const widthEach = Math.max(1, bounds.width / count);
+  const toolbarHeight = Number(chrome.toolbar_height ?? 36);
+  const searchCollapse = Number(chrome.search_collapse_width ?? 460);
+  const colCollapse = Number(chrome.column_ancestor_collapse_width ?? 560);
+  panes.forEach((pane, idx) => {
+    const isMax = Boolean(activeTab.maximized_pane_id);
+    const hidden = isMax && activeTab.maximized_pane_id !== pane.pane_id;
+    const frame = isMax
+      ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
+      : { x: bounds.x + idx * widthEach, y: bounds.y, width: widthEach, height: bounds.height };
+    const contentFrame =
+      pane.kind?.kind === "view"
+        ? { x: frame.x, y: frame.y + toolbarHeight, width: frame.width, height: Math.max(0, frame.height - toolbarHeight) }
+        : frame;
+    paneMap[pane.pane_id] = {
+      pane_id: pane.pane_id,
+      frame,
+      content_frame: contentFrame,
+      degradation: {
+        collapsed_search_and_secondary_tools: frame.width < searchCollapse,
+        collapsed_secondary_list_columns: frame.width < 520,
+        collapsed_distant_ancestor_columns: frame.width < colCollapse,
+        stacked_hidden: hidden,
+      },
+    };
+  });
+  return {
+    content_bounds: bounds,
+    panes: paneMap,
+    dividers: [],
+    degradation: {
+      any_search_collapsed: false,
+      any_list_columns_collapsed: false,
+      any_ancestor_columns_collapsed: false,
+      stacked_subtrees: [],
+    },
+  };
 }
 
 /**
@@ -414,6 +609,11 @@ export function createElectronRustHost({
   let pairedManagementLibrary = null;
   let uiApp = null;
   let coordinatorHandle = null;
+  let coordThumbPendingStream = null;
+  let coordThumbPendingPump = Promise.resolve();
+  let coordReconcileQueue = Promise.resolve();
+  const coordViewPaneBySessionId = new Map();
+  const coordViewSessionByPaneId = new Map();
   let commandJournalHandle = null;
   let storagePort = null;
   let pendingSaveAsLedger = null;
@@ -673,7 +873,28 @@ export function createElectronRustHost({
     } else {
       scheduleFlush();
     }
+    if (domain === "actionCenter") {
+      syncActionSnapshotToCommandJournal(envelope.json);
+    }
     return fullCursor;
+  }
+
+  /**
+   * P0-5: Synchronize EVERY accepted `actionCenter` snapshot (from async stream pumps,
+   * coordinator streams, dispatch, and dispatchViewRowAction) into `TroveUiCommandJournal`
+   * so settled commands never remain stuck in the durable journal across restarts.
+   */
+  function syncActionSnapshotToCommandJournal(snapshotJson) {
+    if (!commandJournalHandle || !currentConnectionMeta?.workspaceId || typeof snapshotJson !== "string") {
+      return;
+    }
+    const syncFn = getRustFfiMethod(commandJournalHandle, "sync_from_action_snapshot_json");
+    if (!syncFn) return;
+    try {
+      syncFn(currentConnectionMeta.workspaceId, snapshotJson);
+    } catch {
+      // Best-effort snapshot sync
+    }
   }
 
   function publishAppSnapshot(targetStatusJson, { flushImmediately = false } = {}) {
@@ -1068,9 +1289,10 @@ export function createElectronRustHost({
             }
           }
           if (batchAckTasks.length > 0) {
-            const batchAck =
-              getRustFfiMethod(coordinatorHandle, "acknowledge_thumbnail_batch") ??
-              getRustFfiMethod(thumbs, "acknowledge_work_batch");
+            // P0-1: NEVER cross-acknowledge a standalone thumbnails handle's UiTaskRef on coordinatorHandle!
+            const batchAck = slot.isCoordinatorFacade
+              ? getRustFfiMethod(coordinatorHandle, "acknowledge_thumbnail_batch")
+              : getRustFfiMethod(thumbs, "acknowledge_work_batch");
             try { batchAck?.(batchAckTasks); } catch {}
           }
         } while (
@@ -1170,7 +1392,38 @@ export function createElectronRustHost({
   }
 
   /**
-   * Persist Rust's canonical verbatim `exportPendingSaveAsLedgerJson()` wire JSON (P1-5).
+   * P0-3: Settle any Save-As commands in Rust `TroveUiCommandJournal` that are no longer
+   * present in `uiApp.exportPendingSaveAsLedgerJson()` (settled or definitively rejected).
+   */
+  function settleCommandJournalSaveAsFromExported(exportedJson) {
+    if (!commandJournalHandle || !uiApp || typeof exportedJson !== "string") return;
+    const idFn = getRustFfiMethod(uiApp, "save_as_library_identity");
+    const loadFn = getRustFfiMethod(commandJournalHandle, "load_save_as_ledger_json");
+    const settleFn = getRustFfiMethod(commandJournalHandle, "settle_save_as_command");
+    if (!idFn || !loadFn || !settleFn) return;
+    const identity = idFn();
+    if (!identity) return;
+    try {
+      const liveIds = new Set(parseSaveAsLedgerEntries(exportedJson).map((e) => e.command.command_id));
+      const persisted = parseSaveAsLedgerEntries(loadFn(identity));
+      for (const entry of persisted) {
+        if (!liveIds.has(entry.command.command_id)) {
+          settleFn(
+            identity,
+            entry.key.workspace_id,
+            entry.key.source_item_id,
+            entry.command.command_id,
+          );
+        }
+      }
+    } catch {
+      // Best-effort settlement mirror
+    }
+  }
+
+  /**
+   * Persist Rust's canonical verbatim `exportPendingSaveAsLedgerJson()` wire JSON (P1-5)
+   * and settle completed/rejected Save-As entries in `TroveUiCommandJournal` (P0-3).
    * Never overwrites a quarantined/mismatched file if initial restore failed closed.
    */
   async function syncViewEditorSaveAsLedger() {
@@ -1183,6 +1436,7 @@ export function createElectronRustHost({
     try {
       const exported = uiApp.exportPendingSaveAsLedgerJson();
       await pendingSaveAsLedger.writeCanonical(exported);
+      settleCommandJournalSaveAsFromExported(exported);
     } catch (error) {
       emitHostError(error, { phase: "syncPendingSaveAsLedger" });
     }
@@ -1262,53 +1516,59 @@ export function createElectronRustHost({
         }
       }
       const exported = uiApp.exportPendingSaveAsLedgerJson();
+      const parsedEntries = parseSaveAsLedgerEntries(exported);
       const parsedLedger = safeJsonParse(exported);
-      const ledgerEntries = Array.isArray(parsedLedger?.entries) ? parsedLedger.entries : null;
-      if (
-        ledgerEntries !== null &&
-        !ledgerEntries.some(
-          (entry) =>
-            entry?.command?.command_id === checkpoint.commandId ||
-            entry?.command_id === checkpoint.commandId,
-        )
-      ) {
+      const hasEntriesArray = Array.isArray(parsedLedger?.entries);
+      const matchedEntry = parsedEntries.find(
+        (entry) => entry.command.command_id === checkpoint.commandId,
+      );
+      if (hasEntriesArray && !matchedEntry) {
         throw makeHostError(
           "LEDGER_COMMIT_FAILED",
           `Exported Save-As ledger is missing checkpoint commandId (${checkpoint.commandId})`,
         );
       }
       await pendingSaveAsLedger.writeCanonical(exported);
-      // Mirror Save-As checkpoint atomically into Rust `TroveUiCommandJournal` when attached (Sink 10a).
+      // Mirror Save-As checkpoint atomically into Rust `TroveUiCommandJournal` when attached (Sink 10a + P0-3).
       if (commandJournalHandle && currentConnectionMeta?.workspaceId) {
+        const findFn = getRustFfiMethod(commandJournalHandle, "find_save_as_by_command_id_json");
         const prepareFn = getRustFfiMethod(commandJournalHandle, "prepare_save_as_checkpoint_json");
+        const commitTokenFn = getRustFfiMethod(commandJournalHandle, "commit_save_as_checkpoint_token");
         const commitFn = getRustFfiMethod(commandJournalHandle, "commit_save_as_checkpoint_json");
-        const matchedEntry = Array.isArray(ledgerEntries)
-          ? ledgerEntries.find(
-              (entry) =>
-                entry?.command?.command_id === checkpoint.commandId ||
-                entry?.command_id === checkpoint.commandId,
-            )
-          : null;
-        if (prepareFn && commitFn && matchedEntry) {
-          const key = matchedEntry.key ?? {
-            workspace_id: currentConnectionMeta.workspaceId,
-            source_item_id: matchedEntry.source_item_id ?? null,
+        if (prepareFn && (commitTokenFn || commitFn) && matchedEntry) {
+          const key = {
+            workspace_id: matchedEntry.key.workspace_id || currentConnectionMeta.workspaceId,
+            source_item_id: matchedEntry.key.source_item_id ?? null,
           };
-          const command = matchedEntry.command ?? {
-            command_id: checkpoint.commandId,
-            source_item_id: key.source_item_id ?? null,
-            new_name: matchedEntry.new_name ?? "",
-            spec: matchedEntry.spec ?? {},
-            awaiting_reconcile: true,
-            reason: matchedEntry.reason ?? null,
-          };
-          const ticketJson = prepareFn(
-            checkpoint.libraryIdentity,
-            checkpoint.token,
-            JSON.stringify(key),
-            JSON.stringify(command),
-          );
-          commitFn(ticketJson);
+          const command = matchedEntry.command;
+
+          // P0-3: On reconciliation, check `find_save_as_by_command_id_json` first; reuse an exact
+          // already-durable `(key, commandId)` record instead of re-preparing and hitting `Conflict`!
+          let alreadyRecorded = false;
+          if (findFn) {
+            const existingRaw = findFn(checkpoint.libraryIdentity, checkpoint.commandId);
+            const existing = safeJsonParse(existingRaw);
+            if (
+              existing?.command?.command_id === checkpoint.commandId &&
+              existing?.key?.workspace_id === key.workspace_id &&
+              (existing?.key?.source_item_id ?? null) === key.source_item_id
+            ) {
+              alreadyRecorded = true;
+            }
+          }
+          if (!alreadyRecorded) {
+            const ticketJson = prepareFn(
+              checkpoint.libraryIdentity,
+              checkpoint.token,
+              JSON.stringify(key),
+              JSON.stringify(command),
+            );
+            if (commitTokenFn) {
+              commitTokenFn(checkpoint.token);
+            } else {
+              commitFn(ticketJson);
+            }
+          }
         }
       }
       if (slot.closed || !isHostOpen()) {
@@ -1318,6 +1578,13 @@ export function createElectronRustHost({
       if (!confirmed) {
         throw makeHostError("LEDGER_COMMIT_FAILED", "Save-As checkpoint confirmation rejected");
       }
+      // P0-3: Re-read exported ledger post-confirmation so any immediately settled/rejected
+      // Save-As command is removed from `TroveUiCommandJournal` via `settle_save_as_command`!
+      const postConfirmExported = uiApp.exportPendingSaveAsLedgerJson();
+      if (postConfirmExported !== exported) {
+        await pendingSaveAsLedger.writeCanonical(postConfirmExported);
+      }
+      settleCommandJournalSaveAsFromExported(postConfirmExported);
     } catch (error) {
       rejectCheckpoint();
       throw error;
@@ -1587,6 +1854,37 @@ export function createElectronRustHost({
       publishPortableManagementSnapshotJson(slot, snapFn());
     }
 
+    // P0-2: Subscribe to `handle.states_json()` across ALL transport kinds (`unix_uds`,
+    // `https_connect`, `host_claim`) so async transport completions & progress updates stream
+    // continuously into `subscriptions`, `routes`, and `activity` UI domains, and cancel +
+    // await this pump during `closePortableManagementSlot` BEFORE `handle.close()`.
+    const statesFn = getRustFfiMethod(handle, "states_json");
+    if (statesFn) {
+      try {
+        const statesStream = statesFn();
+        if (statesStream && typeof statesStream[Symbol.asyncIterator] === "function") {
+          portableUpdateStreams.set("__states__", statesStream);
+          const statesPump = (async () => {
+            try {
+              for await (const rawSnap of statesStream) {
+                if (slot.stopping || slot.closed) break;
+                if (typeof rawSnap === "string") {
+                  publishPortableManagementSnapshotJson(slot, rawSnap);
+                }
+              }
+            } catch (error) {
+              if (!slot.stopping && isHostOpen() && !isUniffiCancelledError(error, UniffiErrorCtor)) {
+                emitHostError(error, { domain: "management", phase: "managementStream", sensitive: true });
+              }
+            }
+          })();
+          portableUpdatePumps.push(statesPump);
+        }
+      } catch {
+        // Ignore if mock does not implement statesJson
+      }
+    }
+
     // Subscribe to decoupled R3 redacted `pending_updates_json(domain)` streams when in host-claim mode.
     const updatesFn = getRustFfiMethod(handle, "pending_updates_json");
     const transportKindFn = getRustFfiMethod(handle, "transport_kind");
@@ -1777,13 +2075,16 @@ export function createElectronRustHost({
     }
   }
 
-  function createSessionSlot(domain, handleId, handle) {
-    trackHandle(handle);
+  function createSessionSlot(domain, handleId, handle, { isCoordinatorFacade = false } = {}) {
+    if (!isCoordinatorFacade) {
+      trackHandle(handle);
+    }
     return {
       sessionInstanceId: nextSessionInstanceId++,
       domain,
       handleId,
       handle,
+      isCoordinatorFacade,
       usesRowStream: false,
       rowReader: null,
       lastAcceptedRevision: -1,
@@ -1838,6 +2139,27 @@ export function createElectronRustHost({
 
   async function closeSessionSlot(slot, errors) {
     if (!slot || slot.closed) return;
+
+    if (slot.isCoordinatorFacade) {
+      slot.closed = true;
+      slot.stopping = true;
+      slot.workConsumerStopped = true;
+      if (slot.domain === "mediaStage") {
+        slot.boundMedia = null;
+        await mediaProtocol.unregisterPane(slot.handleId).catch(() => {});
+      }
+      await Promise.allSettled([
+        slot.mediaWorkDrainPromise,
+        slot.thumbWorkDrainPromise,
+        slot.workspaceWorkDrainPromise,
+      ]);
+      await Promise.allSettled([
+        Promise.resolve().then(() => slot.statesStream?.cancel?.()),
+        Promise.resolve().then(() => slot.factsStream?.cancel?.()),
+      ]);
+      await Promise.allSettled([slot.statesPump, slot.factsPump]);
+      return;
+    }
 
     if (
       slot.domain === "mediaStage" ||
@@ -2000,6 +2322,339 @@ export function createElectronRustHost({
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Single-Owner `TroveUiCoordinatorHandle` Facades & Pane Stream Sync (P0-1)
+  // ---------------------------------------------------------------------------
+
+  function createCoordinatorSingletonFacade(coord, domain) {
+    let rev = 1n;
+    const nextRev = () => ++rev;
+    if (domain === "workspace") {
+      const snapFn = getRustFfiMethod(coord, "workspace_snapshot_json");
+      const statesFn = getRustFfiMethod(coord, "workspace_states_json");
+      const dispatchFn = getRustFfiMethod(coord, "dispatch_workspace_json");
+      const computeFn = getRustFfiMethod(coord, "compute_layout_json");
+      const readJson = () => snapFn?.() ?? "{}";
+      return {
+        snapshot: () => {
+          const json = readJson();
+          return { revision: rev, generation: extractJsonGeneration(json), json };
+        },
+        states: () => wrapCoordinatorJsonStream(statesFn?.(), nextRev),
+        async dispatchJson(intentJson) {
+          const json = dispatchFn ? await dispatchFn(intentJson) : readJson();
+          return { revision: nextRev(), generation: extractJsonGeneration(json), json };
+        },
+        ...(computeFn ? { computeLayoutJson: (...args) => computeFn(...args) } : {}),
+      };
+    }
+    if (domain === "connection") {
+      const snapFn = getRustFfiMethod(coord, "connection_snapshot_json");
+      const statesFn = getRustFfiMethod(coord, "connection_states_json");
+      const dispatchFn = getRustFfiMethod(coord, "dispatch_connection_json");
+      const readJson = () => snapFn?.() ?? "{}";
+      return {
+        snapshot: () => {
+          const json = readJson();
+          return { revision: rev, generation: extractJsonGeneration(json), json };
+        },
+        states: () => wrapCoordinatorJsonStream(statesFn?.(), nextRev),
+        async dispatchJson(intentJson) {
+          const json = dispatchFn ? await dispatchFn(intentJson) : readJson();
+          return { revision: nextRev(), generation: extractJsonGeneration(json), json };
+        },
+      };
+    }
+    if (domain === "actionCenter") {
+      const snapFn = getRustFfiMethod(coord, "action_center_snapshot_json");
+      const statesFn = getRustFfiMethod(coord, "action_center_states_json");
+      const dispatchFn = getRustFfiMethod(coord, "dispatch_action_json");
+      const readJson = () => snapFn?.() ?? '{"commands":{},"active_by_entity":{},"unresolved_count":0,"closed":false}';
+      return {
+        snapshot: () => {
+          const json = readJson();
+          return { revision: rev, generation: extractJsonGeneration(json), json };
+        },
+        states: () => wrapCoordinatorJsonStream(statesFn?.(), nextRev),
+        async dispatchJson(intentJson) {
+          const json = dispatchFn ? await dispatchFn(intentJson) : readJson();
+          return { revision: nextRev(), generation: extractJsonGeneration(json), json };
+        },
+      };
+    }
+    if (domain === "thumbnails") {
+      const snapFn = getRustFfiMethod(coord, "thumbnails_snapshot_json");
+      const statesFn = getRustFfiMethod(coord, "thumbnails_states_json");
+      const dispatchFn = getRustFfiMethod(coord, "dispatch_thumbnails_json");
+      const pendingFn = getRustFfiMethod(coord, "thumbnails_pending_work_json");
+      const completeFn = getRustFfiMethod(coord, "complete_thumbnail_work_json");
+      const ackBatchFn = getRustFfiMethod(coord, "acknowledge_thumbnail_batch");
+      if (!snapFn && !pendingFn && !completeFn) return null;
+      const readJson = () => snapFn?.() ?? '{"ready_leases":[],"pending_work":[]}';
+      return {
+        snapshot: () => {
+          const json = readJson();
+          return { revision: rev, generation: extractJsonGeneration(json), json };
+        },
+        states: () => wrapCoordinatorJsonStream(statesFn?.(), nextRev),
+        async dispatchJson(intentJson) {
+          const json = dispatchFn ? await dispatchFn(intentJson) : readJson();
+          return { revision: nextRev(), generation: extractJsonGeneration(json), json };
+        },
+        pendingWorkJson: () => pendingFn?.() ?? "[]",
+        async completeWorkJson(taskRef, replyJson) {
+          const ref =
+            typeof taskRef === "bigint"
+              ? { sessionId: "", generation: 0n, taskId: taskRef }
+              : taskRef;
+          const json = completeFn ? await completeFn(ref, replyJson) : readJson();
+          const env = { revision: nextRev(), generation: extractJsonGeneration(json), json };
+          return { disposition: "Accepted", state: { snapshot: env, unacknowledged: [] } };
+        },
+        acknowledgeWork(taskRef) {
+          if (!ackBatchFn) return true;
+          return Number(ackBatchFn([taskRef]) ?? 0) > 0;
+        },
+        acknowledgeWorkBatch(tasks) {
+          return ackBatchFn ? Number(ackBatchFn(tasks) ?? 0) : 0;
+        },
+      };
+    }
+    return null;
+  }
+
+  function createCoordinatorPaneFacade(coord, domain, paneId) {
+    let rev = 1n;
+    const nextRev = () => ++rev;
+    if (domain === "view") {
+      const snapFn = getRustFfiMethod(coord, "view_snapshot_json");
+      const statesFn = getRustFfiMethod(coord, "view_states_json");
+      const rowUpdatesFn = getRustFfiMethod(coord, "view_row_updates");
+      const dispatchFn = getRustFfiMethod(coord, "dispatch_view_json");
+      const readJson = () => snapFn?.(paneId) ?? "{}";
+      return {
+        snapshot: () => {
+          const json = readJson();
+          return { revision: rev, generation: extractJsonGeneration(json), json };
+        },
+        ...(rowUpdatesFn ? { rowUpdates: () => rowUpdatesFn(paneId) } : {}),
+        states: () => wrapCoordinatorJsonStream(statesFn?.(paneId), nextRev),
+        async dispatchJson(intentJson) {
+          const json = dispatchFn ? await dispatchFn(paneId, intentJson) : readJson();
+          return { revision: nextRev(), generation: extractJsonGeneration(json), json };
+        },
+      };
+    }
+    if (domain === "mediaStage") {
+      const snapFn = getRustFfiMethod(coord, "media_stage_snapshot_json");
+      const statesFn = getRustFfiMethod(coord, "media_stage_states_json");
+      const dispatchFn = getRustFfiMethod(coord, "dispatch_media_stage_json");
+      const activeMediaFn = getRustFfiMethod(coord, "active_media_for_pane");
+      const pendingFn = getRustFfiMethod(coord, "media_stage_pending_work_json");
+      const completeFn = getRustFfiMethod(coord, "complete_media_stage_work_json");
+      const ackFn = getRustFfiMethod(coord, "acknowledge_media_stage_work");
+      const readJson = () => snapFn?.(paneId) ?? "{}";
+      return {
+        snapshot: () => {
+          const json = readJson();
+          return { revision: rev, generation: extractJsonGeneration(json), json };
+        },
+        states: () => wrapCoordinatorJsonStream(statesFn?.(paneId), nextRev),
+        async dispatchJson(intentJson) {
+          const json = dispatchFn ? await dispatchFn(paneId, intentJson) : readJson();
+          return { revision: nextRev(), generation: extractJsonGeneration(json), json };
+        },
+        activeMedia: () => activeMediaFn?.(paneId) ?? null,
+        pendingWorkJson: () => pendingFn?.(paneId) ?? "[]",
+        async completeWorkJson(taskRef, replyJson) {
+          const ref =
+            typeof taskRef === "bigint"
+              ? { sessionId: "", generation: 0n, taskId: taskRef }
+              : taskRef;
+          const json = completeFn ? await completeFn(paneId, ref, replyJson) : readJson();
+          const env = { revision: nextRev(), generation: extractJsonGeneration(json), json };
+          return { disposition: "Accepted", state: { snapshot: env, unacknowledged: [] } };
+        },
+        acknowledgeWork(taskRef) {
+          return ackFn ? Boolean(ackFn(paneId, taskRef)) : true;
+        },
+      };
+    }
+    if (domain === "inspector") {
+      const snapFn = getRustFfiMethod(coord, "inspector_snapshot_json");
+      const statesFn = getRustFfiMethod(coord, "inspector_states_json");
+      const dispatchFn = getRustFfiMethod(coord, "dispatch_inspector_json");
+      const readJson = () => snapFn?.(paneId) ?? "{}";
+      return {
+        snapshot: () => {
+          const json = readJson();
+          return { revision: rev, generation: extractJsonGeneration(json), json };
+        },
+        states: () => wrapCoordinatorJsonStream(statesFn?.(paneId), nextRev),
+        async dispatchJson(intentJson) {
+          const json = dispatchFn ? await dispatchFn(paneId, intentJson) : readJson();
+          return { revision: nextRev(), generation: extractJsonGeneration(json), json };
+        },
+      };
+    }
+    return null;
+  }
+
+  function refreshCoordinatorPaneMappings(ws) {
+    coordViewPaneBySessionId.clear();
+    coordViewSessionByPaneId.clear();
+    if (!ws || typeof ws !== "object" || !ws.tabs || typeof ws.tabs !== "object") return;
+    for (const tab of Object.values(ws.tabs)) {
+      for (const pane of collectWorkspacePanes(tab?.root)) {
+        if (pane.kind?.kind === "view") {
+          const sid = pane.kind.session_id || pane.pane_id;
+          coordViewPaneBySessionId.set(sid, pane.pane_id);
+          coordViewSessionByPaneId.set(pane.pane_id, sid);
+        }
+      }
+    }
+  }
+
+  function resolveCoordinatorViewSlot(handleId) {
+    const direct = views.get(handleId);
+    if (direct) return direct;
+    const mappedSid = coordViewSessionByPaneId.get(handleId);
+    if (mappedSid && views.has(mappedSid)) return views.get(mappedSid);
+    return null;
+  }
+
+  function syncCoordinatorPanes() {
+    const run = coordReconcileQueue.then(async () => {
+      const coord = coordinatorHandle;
+      if (!isHostOpen() || !coord) return null;
+      const reconcileFn = getRustFfiMethod(coord, "reconcile_panes_json");
+      if (!reconcileFn) return null;
+      const summary = safeJsonParse(await reconcileFn());
+      if (!isHostOpen() || coordinatorHandle !== coord || !summary) return summary;
+
+      if (Array.isArray(summary.retirement_errors) && summary.retirement_errors.length > 0) {
+        emitHostError(
+          makeHostError("PANE_RETIREMENT_ERROR", summary.retirement_errors.join("; ")),
+          { phase: "reconcilePanes" },
+        );
+      }
+
+      // Retire closed coordinator panes cleanly BEFORE refreshing mappings (ws snapshot
+      // already removed retired panes, so old `coordViewSessionByPaneId` is needed here!).
+      for (const paneId of summary.retired_view_panes ?? []) {
+        const sid = coordViewSessionByPaneId.get(paneId) ?? paneId;
+        const slot = views.get(sid) ?? views.get(paneId);
+        if (slot) {
+          views.delete(slot.handleId);
+          await closeSessionSlot(slot, []);
+          const key = snapshotKey("view", slot.handleId);
+          latestSnapshots.delete(key);
+          lastSignatureByKey.delete(key);
+          pendingUpdates.delete(key);
+        }
+      }
+      for (const paneId of summary.retired_media_panes ?? []) {
+        const slot = mediaStages.get(paneId);
+        if (slot) {
+          mediaStages.delete(paneId);
+          await closeSessionSlot(slot, []);
+          const key = snapshotKey("mediaStage", paneId);
+          latestSnapshots.delete(key);
+          lastSignatureByKey.delete(key);
+          pendingUpdates.delete(key);
+        }
+      }
+      for (const paneId of summary.retired_inspector_panes ?? []) {
+        const slot = inspectors.get(paneId);
+        if (slot) {
+          inspectors.delete(paneId);
+          await closeSessionSlot(slot, []);
+          const key = snapshotKey("inspector", paneId);
+          latestSnapshots.delete(key);
+          lastSignatureByKey.delete(key);
+          pendingUpdates.delete(key);
+        }
+      }
+
+      const wsSnapFn = getRustFfiMethod(coord, "workspace_snapshot_json");
+      const wsJson = wsSnapFn?.() ?? latestSnapshots.get(snapshotKey("workspace", DEFAULT_SINGLETON_HANDLE_ID))?.payloadJson;
+      const wsParsed = safeJsonParse(wsJson);
+      if (wsParsed) refreshCoordinatorPaneMappings(wsParsed);
+
+      const activeViewPanes = new Set(summary.spawned_view_panes ?? []);
+      const activeMediaPanes = new Set(summary.spawned_media_panes ?? []);
+      const activeInspectorPanes = new Set(summary.spawned_inspector_panes ?? []);
+      const coordSnapFn = getRustFfiMethod(coord, "snapshot_json");
+      if (coordSnapFn) {
+        const topo = safeJsonParse(coordSnapFn());
+        for (const pid of topo?.active_view_pane_ids ?? []) activeViewPanes.add(pid);
+        for (const pid of topo?.active_media_pane_ids ?? []) activeMediaPanes.add(pid);
+        for (const pid of topo?.active_inspector_pane_ids ?? []) activeInspectorPanes.add(pid);
+      }
+
+      const hasViewSnap = Boolean(getRustFfiMethod(coord, "view_snapshot_json"));
+      if (hasViewSnap) {
+        for (const paneId of activeViewPanes) {
+          let sid = coordViewSessionByPaneId.get(paneId) ?? paneId;
+          const rawSnap = getRustFfiMethod(coord, "view_snapshot_json")(paneId);
+          const parsedView = safeJsonParse(rawSnap);
+          if (typeof parsedView?.session_id === "string" && parsedView.session_id.length > 0) {
+            sid = parsedView.session_id;
+            coordViewSessionByPaneId.set(paneId, sid);
+            coordViewPaneBySessionId.set(sid, paneId);
+          }
+          if (!views.has(sid)) {
+            const facade = createCoordinatorPaneFacade(coord, "view", paneId);
+            const slot = createSessionSlot("view", sid, facade, { isCoordinatorFacade: true });
+            views.set(sid, slot);
+            activateSessionSlot(slot);
+            if (parsedView?.phase?.phase === "idle") {
+              try {
+                const env = await facade.dispatchJson(
+                  JSON.stringify({ kind: "request_page", direction: { direction: "initial" } }),
+                );
+                if (isHostOpen() && !slot.closed && isSlotEnvelopeCurrent(slot, "view", sid, env)) {
+                  enqueueSnapshot("view", sid, env, { slot });
+                }
+              } catch {}
+            }
+          }
+        }
+      }
+
+      const hasMediaSnap = Boolean(getRustFfiMethod(coord, "media_stage_snapshot_json"));
+      if (hasMediaSnap) {
+        for (const paneId of activeMediaPanes) {
+          if (!mediaStages.has(paneId)) {
+            const facade = createCoordinatorPaneFacade(coord, "mediaStage", paneId);
+            const slot = createSessionSlot("mediaStage", paneId, facade, { isCoordinatorFacade: true });
+            mediaStages.set(paneId, slot);
+            activateSessionSlot(slot);
+          }
+        }
+      }
+
+      const hasInspSnap = Boolean(getRustFfiMethod(coord, "inspector_snapshot_json"));
+      if (hasInspSnap) {
+        for (const paneId of activeInspectorPanes) {
+          if (!inspectors.has(paneId)) {
+            const facade = createCoordinatorPaneFacade(coord, "inspector", paneId);
+            const slot = createSessionSlot("inspector", paneId, facade, { isCoordinatorFacade: true });
+            inspectors.set(paneId, slot);
+            activateSessionSlot(slot);
+          }
+        }
+      }
+
+      return summary;
+    });
+    coordReconcileQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   async function teardownConnection({ flushBeforeTeardown = true, finalClose = false } = {}) {
     lifecycleState = "closing";
     const errors = [];
@@ -2042,18 +2697,20 @@ export function createElectronRustHost({
     await drainInFlightThumbnailTasks();
     const unsettledTasks = await drainInFlightManagementTasks(errors);
 
-    // 3. Close multi-pane child sessions first (MediaStage keeps work consumer alive during close!).
-    for (const [paneId, slot] of Array.from(views.entries())) {
-      views.delete(paneId);
-      await closeSessionSlot(slot, errors);
-    }
-    for (const [paneId, slot] of Array.from(mediaStages.entries())) {
-      mediaStages.delete(paneId);
-      await closeSessionSlot(slot, errors);
-    }
-    for (const [paneId, slot] of Array.from(inspectors.entries())) {
-      inspectors.delete(paneId);
-      await closeSessionSlot(slot, errors);
+    // 3. Close standalone multi-pane child sessions first (MediaStage keeps work consumer alive during close!).
+    if (!coordinatorHandle) {
+      for (const [paneId, slot] of Array.from(views.entries())) {
+        views.delete(paneId);
+        await closeSessionSlot(slot, errors);
+      }
+      for (const [paneId, slot] of Array.from(mediaStages.entries())) {
+        mediaStages.delete(paneId);
+        await closeSessionSlot(slot, errors);
+      }
+      for (const [paneId, slot] of Array.from(inspectors.entries())) {
+        inspectors.delete(paneId);
+        await closeSessionSlot(slot, errors);
+      }
     }
 
     // 4. Close unified Rust TroveUiPortableManagement via R2 CloseBarrier.
@@ -2063,13 +2720,21 @@ export function createElectronRustHost({
       await closePortableManagementSlot(mgmt, errors);
     }
 
-    // 4b. Close unified Rust TroveUiCoordinatorHandle via R2 CloseBarrier.
+    // 4b. Close unified Rust TroveUiCoordinatorHandle via R2 CloseBarrier while keeping
+    //     coordinator media-stage & thumbnail close-drain consumers alive!
     if (coordinatorHandle) {
       const coord = coordinatorHandle;
       coordinatorHandle = null;
+      for (const slot of mediaStages.values()) slot.closing = true;
+      const thumbSlot = singletons.get("thumbnails");
+      if (thumbSlot?.isCoordinatorFacade) thumbSlot.closing = true;
+
       try {
         if (typeof coord.close === "function") {
-          const report = await coord.close();
+          const closeOp = coord.close();
+          for (const slot of mediaStages.values()) triggerMediaStageWorkDrain(slot);
+          if (thumbSlot?.isCoordinatorFacade) triggerThumbnailWorkDrain(thumbSlot, { closing: true });
+          const report = await closeOp;
           if (report && report.clean === false && Array.isArray(report.errors)) {
             for (const msg of report.errors) {
               errors.push(`coordinator: ${msg}`);
@@ -2079,6 +2744,34 @@ export function createElectronRustHost({
       } catch (error) {
         errors.push(`coordinator.close(): ${error?.message ?? String(error)}`);
       } finally {
+        if (coordThumbPendingStream) {
+          try {
+            await coordThumbPendingStream.cancel?.();
+          } catch {}
+          coordThumbPendingStream = null;
+        }
+        await coordThumbPendingPump.catch(() => {});
+        coordThumbPendingPump = Promise.resolve();
+        for (const [paneId, slot] of Array.from(views.entries())) {
+          views.delete(paneId);
+          await closeSessionSlot(slot, errors);
+        }
+        for (const [paneId, slot] of Array.from(mediaStages.entries())) {
+          mediaStages.delete(paneId);
+          await closeSessionSlot(slot, errors);
+        }
+        for (const [paneId, slot] of Array.from(inspectors.entries())) {
+          inspectors.delete(paneId);
+          await closeSessionSlot(slot, errors);
+        }
+        for (const [domain, slot] of Array.from(singletons.entries())) {
+          if (slot.isCoordinatorFacade) {
+            singletons.delete(domain);
+            await closeSessionSlot(slot, errors);
+          }
+        }
+        coordViewPaneBySessionId.clear();
+        coordViewSessionByPaneId.clear();
         releaseTrackedHandle(coord);
       }
     }
@@ -2304,19 +2997,64 @@ export function createElectronRustHost({
           }
         }
 
-        // Wire atomic durable file-backed `UiStoragePort` into Rust `TroveUiApp` & `TroveUiCommandJournal` (Sinks 9b & 10a).
+        // P0-5: Wire ONE authoritative atomic file-backed `UiStoragePort` into `TroveUiApp`
+        // BEFORE opening `TroveUiCommandJournal`, `Coordinator`, or `ActionCenter` so all
+        // three share the exact same persisted store across restarts!
         storagePort = createAtomicFileUiStoragePort({ rootDir: cacheRoot, libraryKey });
         const attachPortFn = getRustFfiMethod(uiApp, "attach_storage_port");
         if (attachPortFn) {
           attachPortFn(storagePort);
         }
-        const openJournalWithPort = getRustFfiMethod(uiApp, "open_command_journal_with_port");
         const openJournalNative = getRustFfiMethod(uiApp, "open_command_journal");
-        if (openJournalWithPort) {
+        const openJournalWithPort = getRustFfiMethod(uiApp, "open_command_journal_with_port");
+        if (attachPortFn && openJournalNative) {
+          commandJournalHandle = trackHandle(openJournalNative(null));
+        } else if (openJournalWithPort) {
           commandJournalHandle = trackHandle(openJournalWithPort(storagePort));
         } else if (openJournalNative) {
           commandJournalHandle = trackHandle(openJournalNative(persistencePaths.journalDir));
         }
+
+        // P0-3: When legacy canonical ledger file is absent, restore pending Save-As entries
+        // from Rust `TroveUiCommandJournal.load_save_as_ledger_json`!
+        if (
+          !saveAsLedgerRestoreFailed &&
+          !ledgerState.exists &&
+          commandJournalHandle &&
+          typeof uiApp.saveAsLibraryIdentity === "function" &&
+          typeof uiApp.restorePendingSaveAsLedgerJson === "function"
+        ) {
+          const loadSaveAsFn = getRustFfiMethod(commandJournalHandle, "load_save_as_ledger_json");
+          const identity = uiApp.saveAsLibraryIdentity();
+          if (loadSaveAsFn && identity) {
+            try {
+              const journalEntries = parseSaveAsLedgerEntries(loadSaveAsFn(identity)).filter(
+                (e) => e.key.workspace_id === config.workspaceId,
+              );
+              if (journalEntries.length > 0) {
+                uiApp.restorePendingSaveAsLedgerJson(
+                  JSON.stringify({
+                    version: 1,
+                    revision: 0,
+                    library_identity: identity,
+                    workspace_id: config.workspaceId,
+                    entries: journalEntries.map((e) => ({ key: e.key, command: e.command, seq: 0 })),
+                  }),
+                );
+              }
+            } catch {
+              saveAsLedgerRestoreFailed = true;
+              emitHostError(
+                makeHostError(
+                  "LEDGER_RESTORE_FAILED",
+                  "Failed restoring Save-As ledger from command journal.",
+                ),
+                { phase: "restorePendingSaveAsLedger" },
+              );
+            }
+          }
+        }
+
         // Mark any previously persisted unresolved ordinary commands unknown on host restart so
         // reconciliation by original `command_id` runs before new writes!
         if (commandJournalHandle) {
@@ -2336,49 +3074,79 @@ export function createElectronRustHost({
         // Transition to open right before activating streams & consumers so initial work drains cleanly.
         lifecycleState = "open";
 
-        // Sink 1-5, 8, 9a: Open unified Rust `TroveUiCoordinatorHandle` when exported by bindings.
+        // P0-1: Single-owner `TroveUiCoordinatorHandle` when exported by bindings!
+        // NEVER open duplicate standalone workspace/connection/actionCenter/thumbnails/inspector sessions.
         const openCoordFn = getRustFfiMethod(uiApp, "open_coordinator");
         if (openCoordFn) {
           coordinatorHandle = trackHandle(
             openCoordFn(persistedWorkspaceJson, persistencePaths.workspaceStorePath),
           );
-          const coordReconcile = getRustFfiMethod(coordinatorHandle, "reconcile_panes_json");
-          if (coordReconcile) {
-            await coordReconcile();
+          for (const domain of ["workspace", "connection", "actionCenter", "thumbnails"]) {
+            const facade = createCoordinatorSingletonFacade(coordinatorHandle, domain);
+            if (facade) {
+              const slot = createSessionSlot(domain, DEFAULT_SINGLETON_HANDLE_ID, facade, {
+                isCoordinatorFacade: true,
+              });
+              singletons.set(domain, slot);
+              activateSessionSlot(slot);
+            }
           }
-        }
-
-        const workspaceHandle =
-          typeof uiApp.openWorkspaceWithStore === "function"
-            ? uiApp.openWorkspaceWithStore(
-                persistedWorkspaceJson,
-                persistencePaths.workspaceStorePath,
-              )
-            : typeof uiApp.openWorkspace === "function"
-              ? uiApp.openWorkspace(persistedWorkspaceJson)
-              : null;
-        if (workspaceHandle) {
-          const slot = createSessionSlot("workspace", DEFAULT_SINGLETON_HANDLE_ID, workspaceHandle);
-          singletons.set("workspace", slot);
-          activateSessionSlot(slot);
-        }
-
-        for (const [domain, method] of [
-          ["inspector", "openInspector"],
-          ["actionCenter", "openActionCenter"],
-          ["connection", "openConnection"],
-          ["thumbnails", "openThumbnails"],
-        ]) {
-          if (typeof uiApp[method] === "function") {
-            const slot = createSessionSlot(domain, DEFAULT_SINGLETON_HANDLE_ID, uiApp[method]());
-            singletons.set(domain, slot);
+          const thumbUpdatesFn = getRustFfiMethod(coordinatorHandle, "thumbnails_pending_updates_json");
+          const thumbSlot = singletons.get("thumbnails");
+          if (thumbUpdatesFn && thumbSlot) {
+            try {
+              const stream = thumbUpdatesFn();
+              if (stream && typeof stream[Symbol.asyncIterator] === "function") {
+                coordThumbPendingStream = stream;
+                coordThumbPendingPump = (async () => {
+                  try {
+                    for await (const _ev of stream) {
+                      if (!isHostOpen() || thumbSlot.closed || thumbSlot.stopping) break;
+                      triggerThumbnailWorkDrain(thumbSlot);
+                    }
+                  } catch {
+                    // Ignore cancellation on teardown
+                  }
+                })();
+              }
+            } catch {}
+          }
+          await syncCoordinatorPanes();
+        } else {
+          // Legacy standalone fallback ONLY when `openCoordinator` is absent (never mixed!).
+          const workspaceHandle =
+            typeof uiApp.openWorkspaceWithStore === "function"
+              ? uiApp.openWorkspaceWithStore(
+                  persistedWorkspaceJson,
+                  persistencePaths.workspaceStorePath,
+                )
+              : typeof uiApp.openWorkspace === "function"
+                ? uiApp.openWorkspace(persistedWorkspaceJson)
+                : null;
+          if (workspaceHandle) {
+            const slot = createSessionSlot("workspace", DEFAULT_SINGLETON_HANDLE_ID, workspaceHandle);
+            singletons.set("workspace", slot);
             activateSessionSlot(slot);
           }
+
+          for (const [domain, method] of [
+            ["inspector", "openInspector"],
+            ["actionCenter", "openActionCenter"],
+            ["connection", "openConnection"],
+            ["thumbnails", "openThumbnails"],
+          ]) {
+            if (typeof uiApp[method] === "function") {
+              const slot = createSessionSlot(domain, DEFAULT_SINGLETON_HANDLE_ID, uiApp[method]());
+              singletons.set(domain, slot);
+              activateSessionSlot(slot);
+            }
+          }
         }
 
-        // Sink 10b (ZERO Unix dual-track): Wire unified Rust `TroveUiPortableManagement` via
-        // platform `UiManagementTransportCallback` (UDS / HTTPS) or R3 host-claim mode; fail
-        // closed in standalone local mode when no management transport/executor is configured.
+        // Sink 10b + P0-2: Wire unified Rust `TroveUiPortableManagement` via native Rust UDS
+        // (`open_portable_management_unix`) in production daemon mode when no custom transport/executor
+        // override is provided, or via `open_portable_management_with_transport` / R3 host-claim mode.
+        const openPortableUnix = getRustFfiMethod(uiApp, "open_portable_management_unix");
         const openPortableWithTransport = getRustFfiMethod(
           uiApp,
           "open_portable_management_with_transport",
@@ -2389,10 +3157,13 @@ export function createElectronRustHost({
           typeof config.managementSock === "string" &&
           config.managementSock.length > 0 &&
           hostPolicy.localManagement !== false;
-        const hasExecutor =
+        const hasCustomOverride =
           typeof managementWorkExecutor === "function" || managementTransport !== null;
 
-        if ((hasUnixSock || hasExecutor) && (openPortableWithTransport || openPortableHostClaim)) {
+        if (hasUnixSock && !hasCustomOverride && openPortableUnix) {
+          const mgmtHandle = openPortableUnix(config.managementSock, config.workspaceId);
+          await attachPortableManagementHandle(mgmtHandle, `unix_uds:${config.workspaceId}`);
+        } else if ((hasUnixSock || hasCustomOverride) && (openPortableWithTransport || openPortableHostClaim)) {
           const transportKind = hasUnixSock ? "unix_uds" : "host_claim";
           const callback =
             transportKind === "unix_uds" || managementTransport !== null
@@ -2585,31 +3356,45 @@ export function createElectronRustHost({
 
       let mgmtHandle = null;
       try {
+        const hasCustomOverride =
+          typeof managementWorkExecutor === "function" || managementTransport !== null;
+        const openPortablePairedLibrary = getRustFfiMethod(
+          uiApp,
+          "open_portable_management_paired_library",
+        );
         const openPortableWithTransport = getRustFfiMethod(
           uiApp,
           "open_portable_management_with_transport",
         );
         const openPortableHostClaim = getRustFfiMethod(uiApp, "open_portable_management");
-        const transportCallback = buildElectronManagementTransportCallback("https_connect", {
-          nodeId,
-          workspaceId,
-          managementToken,
-          pairedLibrary: lib,
-        });
-        if (transportCallback && openPortableWithTransport) {
-          mgmtHandle = openPortableWithTransport(nodeId, transportCallback);
+
+        // P0-2: In production Electron (no custom test override), wire paired management
+        // directly to Rust's native `open_portable_management_paired_library`!
+        if (!hasCustomOverride && openPortablePairedLibrary) {
+          mgmtHandle = await openPortablePairedLibrary(nodeId, lib, managementToken, workspaceId);
           await attachPortableManagementHandle(mgmtHandle, `https_connect:${nodeId}`);
-        } else if (openPortableHostClaim) {
-          mgmtHandle = openPortableHostClaim(nodeId);
-          await attachPortableManagementHandle(mgmtHandle, `paired:${nodeId}`);
-        } else if (openPortableWithTransport) {
-          mgmtHandle = openPortableWithTransport(nodeId, {
-            transportKind: () => "https_connect",
-            executeJson: async () => {
-              throw makeHostError("UNAVAILABLE", "Paired management transport executor not configured");
-            },
+        } else {
+          const transportCallback = buildElectronManagementTransportCallback("https_connect", {
+            nodeId,
+            workspaceId,
+            managementToken,
+            pairedLibrary: lib,
           });
-          await attachPortableManagementHandle(mgmtHandle, `https_connect:${nodeId}`);
+          if (transportCallback && openPortableWithTransport) {
+            mgmtHandle = openPortableWithTransport(nodeId, transportCallback);
+            await attachPortableManagementHandle(mgmtHandle, `https_connect:${nodeId}`);
+          } else if (openPortableHostClaim) {
+            mgmtHandle = openPortableHostClaim(nodeId);
+            await attachPortableManagementHandle(mgmtHandle, `paired:${nodeId}`);
+          } else if (openPortableWithTransport) {
+            mgmtHandle = openPortableWithTransport(nodeId, {
+              transportKind: () => "https_connect",
+              executeJson: async () => {
+                throw makeHostError("UNAVAILABLE", "Paired management transport executor not configured");
+              },
+            });
+            await attachPortableManagementHandle(mgmtHandle, `https_connect:${nodeId}`);
+          }
         }
         pairedManagementLibrary = lib;
       } catch (error) {
@@ -2769,21 +3554,41 @@ export function createElectronRustHost({
     if (!wsSlot || wsSlot.closed) {
       throw makeHostError("SESSION_NOT_OPEN", "Workspace session is not open");
     }
-    if (typeof wsSlot.handle.computeLayoutJson !== "function") {
-      throw makeHostError("UNSUPPORTED", "Workspace handle does not support computeLayoutJson");
+    if (typeof wsSlot.handle.computeLayoutJson === "function") {
+      const rawLayout = wsSlot.handle.computeLayoutJson(bounds.width, bounds.height, chromeJson);
+      const parsed = safeJsonParse(rawLayout);
+      if (!parsed || typeof parsed !== "object") {
+        throw makeHostError("INTERNAL", "Workspace computeLayoutJson returned invalid JSON");
+      }
+      return parsed;
     }
-    const rawLayout = wsSlot.handle.computeLayoutJson(bounds.width, bounds.height, chromeJson);
-    const parsed = safeJsonParse(rawLayout);
-    if (!parsed || typeof parsed !== "object") {
-      throw makeHostError("INTERNAL", "Workspace computeLayoutJson returned invalid JSON");
+    if (coordinatorHandle) {
+      const wsCursor = latestSnapshots.get(snapshotKey("workspace", DEFAULT_SINGLETON_HANDLE_ID));
+      const wsSnap = safeJsonParse(wsCursor?.payloadJson) ?? safeJsonParse(wsSlot.handle.snapshot?.()?.json);
+      return computeFallbackWorkspaceLayout(wsSnap, bounds, chromeJson);
     }
-    return parsed;
+    throw makeHostError("UNSUPPORTED", "Workspace handle does not support computeLayoutJson");
   }
 
   function openBatchView(rawRequest) {
     return serializeLifecycle(async () => {
       assertOpenAndConnected();
       const request = validateOpenBatchViewRequest(rawRequest);
+      if (coordinatorHandle) {
+        await syncCoordinatorPanes();
+        const slot = resolveCoordinatorViewSlot(request.paneId);
+        if (slot && !slot.closed) {
+          const env = await slot.handle.dispatchJson(
+            JSON.stringify({ kind: "set_batch_context", context: safeJsonParse(request.batchContextJson) }),
+          );
+          if (isHostOpen() && !slot.closed && isSlotEnvelopeCurrent(slot, "view", slot.handleId, env)) {
+            enqueueSnapshot("view", slot.handleId, env, { slot, flushImmediately: true });
+          }
+          return latestSnapshots.get(snapshotKey("view", slot.handleId)) ?? null;
+        }
+        flushSnapshots();
+        return latestSnapshots.get(snapshotKey("view", request.paneId)) ?? null;
+      }
       if (views.has(request.paneId)) {
         const prev = views.get(request.paneId);
         views.delete(request.paneId);
@@ -2824,7 +3629,7 @@ export function createElectronRustHost({
   async function setViewportAnchor(rawRequest) {
     assertOpenAndConnected();
     const request = validateSetViewportAnchorRequest(rawRequest);
-    const slot = views.get(request.paneId);
+    const slot = coordinatorHandle ? resolveCoordinatorViewSlot(request.paneId) : views.get(request.paneId);
     if (!slot || slot.closed) {
       throw makeHostError("SESSION_NOT_OPEN", `View session "${request.paneId}" is not open`);
     }
@@ -2838,20 +3643,21 @@ export function createElectronRustHost({
           )
         : await slot.handle.dispatchJson(
             JSON.stringify({
-              kind: "set_visible",
+              kind: "set_viewport_anchor",
               first_visible_row_id: request.firstVisibleRowId,
               visible_row_ids: request.visibleRowIds,
+              pixel_offset: request.pixelOffset,
             }),
           );
     if (
       !isHostOpen() ||
       slot.closed ||
-      views.get(request.paneId)?.sessionInstanceId !== instanceId ||
-      !isSlotEnvelopeCurrent(slot, "view", request.paneId, envelope)
+      views.get(slot.handleId)?.sessionInstanceId !== instanceId ||
+      !isSlotEnvelopeCurrent(slot, "view", slot.handleId, envelope)
     ) {
-      return latestSnapshots.get(snapshotKey("view", request.paneId)) ?? null;
+      return latestSnapshots.get(snapshotKey("view", slot.handleId)) ?? null;
     }
-    return enqueueSnapshot("view", request.paneId, envelope, {
+    return enqueueSnapshot("view", slot.handleId, envelope, {
       slot,
       flushImmediately: false,
     });
@@ -2860,7 +3666,7 @@ export function createElectronRustHost({
   async function reloadViewDefinition(rawRequest) {
     assertOpenAndConnected();
     const request = validateReloadViewDefinitionRequest(rawRequest);
-    const slot = views.get(request.paneId);
+    const slot = coordinatorHandle ? resolveCoordinatorViewSlot(request.paneId) : views.get(request.paneId);
     if (!slot || slot.closed) {
       throw makeHostError("SESSION_NOT_OPEN", `View session "${request.paneId}" is not open`);
     }
@@ -2888,12 +3694,12 @@ export function createElectronRustHost({
     if (
       !isHostOpen() ||
       slot.closed ||
-      views.get(request.paneId)?.sessionInstanceId !== instanceId ||
-      !isSlotEnvelopeCurrent(slot, "view", request.paneId, envelope)
+      views.get(slot.handleId)?.sessionInstanceId !== instanceId ||
+      !isSlotEnvelopeCurrent(slot, "view", slot.handleId, envelope)
     ) {
-      return latestSnapshots.get(snapshotKey("view", request.paneId)) ?? null;
+      return latestSnapshots.get(snapshotKey("view", slot.handleId)) ?? null;
     }
-    return enqueueSnapshot("view", request.paneId, envelope, {
+    return enqueueSnapshot("view", slot.handleId, envelope, {
       slot,
       flushImmediately: true,
     });
@@ -2902,13 +3708,28 @@ export function createElectronRustHost({
   async function dispatchViewRowAction(rawRequest) {
     assertOpenAndConnected();
     const request = validateDispatchViewRowActionRequest(rawRequest);
-    const viewSlot = views.get(request.paneId);
+    const viewSlot = coordinatorHandle ? resolveCoordinatorViewSlot(request.paneId) : views.get(request.paneId);
     if (!viewSlot || viewSlot.closed) {
       throw makeHostError("SESSION_NOT_OPEN", `View session "${request.paneId}" is not open`);
     }
     const actionSlot = singletons.get("actionCenter");
     if (!actionSlot || actionSlot.closed) {
       throw makeHostError("SESSION_NOT_OPEN", "ActionCenter session is not open");
+    }
+    if (coordinatorHandle) {
+      const viewEnv = await viewSlot.handle.dispatchJson(
+        JSON.stringify({
+          kind: "run_action",
+          action_key: request.actionKey,
+          row_id: request.rowId,
+          command_id: request.commandId,
+          ...(request.payloadJson ? { payload: safeJsonParse(request.payloadJson) } : {}),
+        }),
+      );
+      if (isHostOpen() && !viewSlot.closed && isSlotEnvelopeCurrent(viewSlot, "view", viewSlot.handleId, viewEnv)) {
+        enqueueSnapshot("view", viewSlot.handleId, viewEnv, { slot: viewSlot, flushImmediately: true });
+      }
+      return latestSnapshots.get(snapshotKey("actionCenter", DEFAULT_SINGLETON_HANDLE_ID)) ?? null;
     }
     const actionInstanceId = actionSlot.sessionInstanceId;
     // Use the UI-presented `UiRowActionTarget` verbatim (NEVER fabricate from
@@ -2956,6 +3777,45 @@ export function createElectronRustHost({
   async function openMediaSequenceFromView(rawRequest) {
     assertOpenAndConnected();
     const request = validateOpenMediaSequenceFromViewRequest(rawRequest);
+    if (coordinatorHandle) {
+      await syncCoordinatorPanes();
+      const stageSlot = mediaStages.get(request.paneId);
+      if (stageSlot && !stageSlot.closed) {
+        const snap = stageSlot.handle.snapshot();
+        const parsedStage = safeJsonParse(snap?.json);
+        if (parsedStage?.current_target) {
+          const mediaStream = syncMediaStageProtocolBinding(stageSlot, snap);
+          const cursor = enqueueSnapshot("mediaStage", request.paneId, snap, {
+            slot: stageSlot,
+            mediaStream,
+            flushImmediately: true,
+          });
+          triggerMediaStageWorkDrain(stageSlot);
+          return cursor;
+        }
+        const viewSlot = resolveCoordinatorViewSlot(request.viewPaneId);
+        const viewSnap = safeJsonParse(
+          latestSnapshots.get(snapshotKey("view", viewSlot?.handleId ?? request.viewPaneId))?.payloadJson ??
+            viewSlot?.handle.snapshot?.()?.json,
+        );
+        if (viewSnap?.resolved_media && typeof viewSnap.resolved_media === "object") {
+          const env = await stageSlot.handle.dispatchJson(
+            JSON.stringify({ kind: "open_target", target: viewSnap.resolved_media }),
+          );
+          if (isHostOpen() && !stageSlot.closed && isSlotEnvelopeCurrent(stageSlot, "mediaStage", request.paneId, env)) {
+            const mediaStream = syncMediaStageProtocolBinding(stageSlot, env);
+            const cursor = enqueueSnapshot("mediaStage", request.paneId, env, {
+              slot: stageSlot,
+              mediaStream,
+              flushImmediately: true,
+            });
+            triggerMediaStageWorkDrain(stageSlot);
+            return cursor;
+          }
+        }
+      }
+      return latestSnapshots.get(snapshotKey("mediaStage", request.paneId)) ?? null;
+    }
     const viewSlot = views.get(request.viewPaneId);
     if (!viewSlot || viewSlot.closed) {
       throw makeHostError("SESSION_NOT_OPEN", `View session "${request.viewPaneId}" is not open`);
@@ -3017,10 +3877,29 @@ export function createElectronRustHost({
       return null;
     }
     const mediaPaneId = await openFn(request.tabId, request.viewPaneId, request.targetJson);
-    const reconcileFn = getRustFfiMethod(coordinatorHandle, "reconcile_panes_json");
-    if (reconcileFn) {
-      await reconcileFn();
+    await syncCoordinatorPanes();
+    const wsSlot = singletons.get("workspace");
+    if (wsSlot && !wsSlot.closed && isHostOpen()) {
+      const wsSnap = wsSlot.handle.snapshot();
+      if (wsSnap && isSlotEnvelopeCurrent(wsSlot, "workspace", DEFAULT_SINGLETON_HANDLE_ID, wsSnap)) {
+        enqueueSnapshot("workspace", DEFAULT_SINGLETON_HANDLE_ID, wsSnap, { slot: wsSlot });
+      }
     }
+    if (mediaPaneId && isHostOpen()) {
+      const stageSlot = mediaStages.get(mediaPaneId);
+      if (stageSlot && !stageSlot.closed) {
+        const stageSnap = stageSlot.handle.snapshot();
+        if (stageSnap && isSlotEnvelopeCurrent(stageSlot, "mediaStage", mediaPaneId, stageSnap)) {
+          const mediaStream = syncMediaStageProtocolBinding(stageSlot, stageSnap);
+          enqueueSnapshot("mediaStage", mediaPaneId, stageSnap, {
+            slot: stageSlot,
+            mediaStream,
+          });
+          triggerMediaStageWorkDrain(stageSlot);
+        }
+      }
+    }
+    flushSnapshots();
     return mediaPaneId ?? null;
   }
 
@@ -3041,14 +3920,14 @@ export function createElectronRustHost({
 
   /**
    * Sink 1: Reconcile child pane `SessionGroup`s directly via Rust
-   * `TroveUiCoordinatorHandle.reconcile_panes_json`.
+   * `TroveUiCoordinatorHandle.reconcile_panes_json` and attach/detach live streams.
    */
   async function reconcilePanes() {
     assertOpenAndConnected();
-    const reconcileFn = getRustFfiMethod(coordinatorHandle, "reconcile_panes_json");
-    if (!reconcileFn) return null;
-    const raw = await reconcileFn();
-    return safeJsonParse(raw);
+    if (!coordinatorHandle) return null;
+    const summary = await syncCoordinatorPanes();
+    flushSnapshots();
+    return summary;
   }
 
   /**
@@ -3205,6 +4084,16 @@ export function createElectronRustHost({
       assertOpenAndConnected();
       // Validate paneId (<= 256 chars, non-empty, no control chars) BEFORE calling Rust FFI!
       const request = validateOpenPaneSessionRequest(rawRequest);
+      // P0-1: When coordinator owns pane lifecycle, NEVER open duplicate standalone sessions!
+      if (coordinatorHandle) {
+        await syncCoordinatorPanes();
+        flushSnapshots();
+        const targetId =
+          request.domain === "view"
+            ? (resolveCoordinatorViewSlot(request.paneId)?.handleId ?? request.paneId)
+            : request.paneId;
+        return latestSnapshots.get(snapshotKey(request.domain, targetId)) ?? null;
+      }
       const map =
         request.domain === "view"
           ? views
@@ -3307,6 +4196,17 @@ export function createElectronRustHost({
     return serializeLifecycle(async () => {
       assertOpenAndConnected();
       const request = validateClosePaneSessionRequest(rawRequest);
+      if (coordinatorHandle) {
+        await syncCoordinatorPanes();
+        flushSnapshots();
+        return {
+          closed: true,
+          paneId: request.paneId,
+          domain: request.domain,
+          clean: true,
+          errors: [],
+        };
+      }
       const map =
         request.domain === "view"
           ? views
@@ -3392,6 +4292,7 @@ export function createElectronRustHost({
     }
 
     if (
+      !coordinatorHandle &&
       request.domain === "inspector" &&
       request.handleId !== DEFAULT_SINGLETON_HANDLE_ID &&
       !inspectors.has(request.handleId)
@@ -3399,13 +4300,17 @@ export function createElectronRustHost({
       await openPaneSession({ domain: "inspector", paneId: request.handleId });
     }
 
-    const slot = getActiveSlot(request.domain, request.handleId);
+    const slot =
+      coordinatorHandle && request.domain === "view"
+        ? resolveCoordinatorViewSlot(request.handleId)
+        : getActiveSlot(request.domain, request.handleId);
     if (!slot || slot.closed) {
       throw makeHostError(
         "SESSION_NOT_OPEN",
         `Session "${request.domain}" (${request.handleId}) is not open`,
       );
     }
+    const effectiveHandleId = slot.handleId;
     const instanceId = slot.sessionInstanceId;
     let envelope;
     if (request.domain === "actionCenter" && commandJournalHandle && currentConnectionMeta?.workspaceId) {
@@ -3413,7 +4318,7 @@ export function createElectronRustHost({
       const parsedIntent = safeJsonParse(request.intentJson);
       const ordinaryEntry = buildOrdinaryJournalEntryFromIntent(wsId, parsedIntent, clock());
       const recordFn = getRustFfiMethod(commandJournalHandle, "record_ordinary_pending_json");
-      const syncFn = getRustFfiMethod(commandJournalHandle, "sync_from_action_snapshot_json");
+      const removeFn = getRustFfiMethod(commandJournalHandle, "remove_ordinary_commands");
       const markUnknownFn = getRustFfiMethod(commandJournalHandle, "mark_all_ordinary_unknown_json");
       if (ordinaryEntry && recordFn) {
         recordFn(JSON.stringify(ordinaryEntry));
@@ -3421,21 +4326,27 @@ export function createElectronRustHost({
       try {
         envelope = await slot.handle.dispatchJson(request.intentJson);
       } catch (error) {
-        if (ordinaryEntry && markUnknownFn) {
-          try {
-            markUnknownFn(wsId);
-          } catch {
-            // Preserve primary dispatch error
+        // P0-5: Remove definitive non-transport rejections (`permission_denied`,
+        // `invalid_argument`, `conflict`, etc.); mark unknown ONLY on uncertain/transport failures!
+        if (ordinaryEntry) {
+          if (isDefinitiveNonTransportError(error) && removeFn) {
+            try {
+              removeFn(wsId, [ordinaryEntry.command_id]);
+            } catch {
+              // Preserve primary dispatch error
+            }
+          } else if (markUnknownFn) {
+            try {
+              markUnknownFn(wsId);
+            } catch {
+              // Preserve primary dispatch error
+            }
           }
         }
         throw error;
       }
-      if (envelope?.json && syncFn) {
-        try {
-          syncFn(wsId, envelope.json);
-        } catch {
-          // Best-effort snapshot sync
-        }
+      if (envelope?.json) {
+        syncActionSnapshotToCommandJournal(envelope.json);
       }
     } else if (request.domain === "viewEditor") {
       const parsedIntent = safeJsonParse(request.intentJson);
@@ -3463,10 +4374,12 @@ export function createElectronRustHost({
     if (
       !isHostOpen() ||
       slot.closed ||
-      getActiveSlot(request.domain, request.handleId)?.sessionInstanceId !== instanceId ||
-      !isSlotEnvelopeCurrent(slot, request.domain, request.handleId, envelope)
+      (coordinatorHandle && request.domain === "view"
+        ? resolveCoordinatorViewSlot(request.handleId)
+        : getActiveSlot(request.domain, request.handleId))?.sessionInstanceId !== instanceId ||
+      !isSlotEnvelopeCurrent(slot, request.domain, effectiveHandleId, envelope)
     ) {
-      return latestSnapshots.get(snapshotKey(request.domain, request.handleId)) ?? null;
+      return latestSnapshots.get(snapshotKey(request.domain, effectiveHandleId)) ?? null;
     }
 
     let mediaStream;
@@ -3477,7 +4390,7 @@ export function createElectronRustHost({
       thumbnailUrls = currentThumbnailUrlsSnapshot();
     }
 
-    const cursor = enqueueSnapshot(request.domain, request.handleId, envelope, {
+    const cursor = enqueueSnapshot(request.domain, effectiveHandleId, envelope, {
       slot,
       mediaStream,
       thumbnailUrls,
@@ -3486,7 +4399,14 @@ export function createElectronRustHost({
 
     if (request.domain === "mediaStage") triggerMediaStageWorkDrain(slot);
     else if (request.domain === "thumbnails") triggerThumbnailWorkDrain(slot);
-    else if (request.domain === "workspace") triggerWorkspaceWorkDrain(slot);
+    else if (request.domain === "workspace") {
+      if (coordinatorHandle) {
+        await syncCoordinatorPanes();
+        if (request.flushImmediately) flushSnapshots();
+      } else {
+        triggerWorkspaceWorkDrain(slot);
+      }
+    }
 
     return cursor;
   }
@@ -3494,7 +4414,15 @@ export function createElectronRustHost({
   function getSnapshot(domain, handleId) {
     assertUiDomain(domain);
     const key = snapshotKey(domain, handleId);
-    return latestSnapshots.get(key) ?? null;
+    const direct = latestSnapshots.get(key);
+    if (direct) return direct;
+    if (coordinatorHandle && domain === "view" && typeof handleId === "string") {
+      const resolved = resolveCoordinatorViewSlot(handleId);
+      if (resolved) {
+        return latestSnapshots.get(snapshotKey("view", resolved.handleId)) ?? null;
+      }
+    }
+    return null;
   }
 
   function getCapabilities() {

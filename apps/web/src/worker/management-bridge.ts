@@ -180,6 +180,7 @@ export type PortableManagementDomain = "subscriptions" | "routes" | "activity";
 /** UniFFI handle mirroring Rust `TroveUiPortableManagement`. */
 export interface WorkerPortableManagementHandle {
   readonly snapshotJson: () => string;
+  readonly statesJson?: () => WorkerAsyncStream<string>;
   readonly transportKind: () => string;
   readonly dispatchSubscriptionsJson: (intentJson: string) => Promise<string>;
   readonly dispatchRoutesJson: (intentJson: string) => Promise<string>;
@@ -1377,6 +1378,36 @@ export function createWebManagementOpsExecutor(
     if (closing) return;
     portableHandle = handle;
     portableHooks = hooks;
+
+    // P0-2: Subscribe to `handle.statesJson()` for ALL transport kinds (`web_worker_bridge`
+    // AND `host_claim`) so async transport completions and live progress streams publish
+    // continuously to subscriptions, routes, and activity UI domains, and are deterministically
+    // cancelled + awaited during `close()` BEFORE `handle.close()`.
+    if (typeof handle.statesJson === "function") {
+      try {
+        const statesStream = handle.statesJson();
+        activeStreams.add(statesStream);
+        void track(
+          inFlightTasks,
+          (async () => {
+            try {
+              for await (const rawSnap of statesStream) {
+                if (closing || portableHandle !== handle) break;
+                if (typeof rawSnap === "string") {
+                  portableHooks?.onSnapshotJson(rawSnap);
+                }
+              }
+            } catch {
+            } finally {
+              activeStreams.delete(statesStream);
+            }
+          })(),
+        );
+      } catch {
+        // Ignore if mock does not support statesJson()
+      }
+    }
+
     if (handle.transportKind() !== "host_claim" || !handle.pendingUpdatesJson) return;
     for (const domain of ["subscriptions", "routes"] as const) {
       const stream = handle.pendingUpdatesJson(domain);

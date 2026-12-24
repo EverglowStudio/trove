@@ -17,7 +17,7 @@ var __toESM = (mod, isNodeMode, target) => {
       return cached;
   }
   target = mod != null ? __create(__getProtoOf(mod)) : {};
-  const to = isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target;
+  const to = isNodeMode || !mod || !mod.__esModule || !__hasOwnProp.call(mod, "default") ? __defProp(target, "default", { value: mod, enumerable: true }) : target;
   if (mod && typeof mod === "object" || typeof mod === "function") {
     for (let key of __getOwnPropNames(mod))
       if (!__hasOwnProp.call(to, key))
@@ -31,24 +31,30 @@ var __toESM = (mod, isNodeMode, target) => {
   return to;
 };
 var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
-var __returnValue = (v) => v;
-function __exportSetter(name, newValue) {
-  this[name] = __returnValue.bind(null, newValue);
-}
-var __export = (target, all) => {
-  for (var name in all)
+var __esm = (fn, res, err) => () => {
+  if (fn)
+    try {
+      res = fn(fn = 0);
+    } catch (e) {
+      err = [e];
+    }
+  if (err)
+    throw err[0];
+  return res;
+};
+var __exportCjs = (target, getters, setters) => {
+  for (var name in getters)
     __defProp(target, name, {
-      get: all[name],
+      get: getters[name],
+      set: setters[name],
       enumerable: true,
-      configurable: true,
-      set: __exportSetter.bind(all, name)
+      configurable: true
     });
 };
-var __esm = (fn, res) => () => (fn && (res = fn(fn = 0)), res);
 
-// ../../node_modules/.bun/react@18.3.1/node_modules/react/cjs/react.production.min.js
+// node_modules/.bun/react@18.3.1/node_modules/react/cjs/react.production.min.js
 var exports_react_production_min = {};
-__export(exports_react_production_min, {
+__exportCjs(exports_react_production_min, {
   Children: () => $Children,
   Component: () => $Component,
   Fragment: () => $Fragment,
@@ -85,6 +91,43 @@ __export(exports_react_production_min, {
   useSyncExternalStore: () => $useSyncExternalStore,
   useTransition: () => $useTransition,
   version: () => $version
+}, {
+  Children: (value) => $Children = value,
+  Component: (value) => $Component = value,
+  Fragment: (value) => $Fragment = value,
+  Profiler: (value) => $Profiler = value,
+  PureComponent: (value) => $PureComponent = value,
+  StrictMode: (value) => $StrictMode = value,
+  Suspense: (value) => $Suspense = value,
+  __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED: (value) => $__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED = value,
+  act: (value) => $act = value,
+  cloneElement: (value) => $cloneElement = value,
+  createContext: (value) => $createContext = value,
+  createElement: (value) => $createElement = value,
+  createFactory: (value) => $createFactory = value,
+  createRef: (value) => $createRef = value,
+  forwardRef: (value) => $forwardRef = value,
+  isValidElement: (value) => $isValidElement = value,
+  lazy: (value) => $lazy = value,
+  memo: (value) => $memo = value,
+  startTransition: (value) => $startTransition = value,
+  unstable_act: (value) => $unstable_act = value,
+  useCallback: (value) => $useCallback = value,
+  useContext: (value) => $useContext = value,
+  useDebugValue: (value) => $useDebugValue = value,
+  useDeferredValue: (value) => $useDeferredValue = value,
+  useEffect: (value) => $useEffect = value,
+  useId: (value) => $useId = value,
+  useImperativeHandle: (value) => $useImperativeHandle = value,
+  useInsertionEffect: (value) => $useInsertionEffect = value,
+  useLayoutEffect: (value) => $useLayoutEffect = value,
+  useMemo: (value) => $useMemo = value,
+  useReducer: (value) => $useReducer = value,
+  useRef: (value) => $useRef = value,
+  useState: (value) => $useState = value,
+  useSyncExternalStore: (value) => $useSyncExternalStore = value,
+  useTransition: (value) => $useTransition = value,
+  version: (value) => $version = value
 });
 function A(a) {
   if (a === null || typeof a !== "object")
@@ -131,8 +174,8 @@ function O(a) {
 }
 function escape(a) {
   var b = { "=": "=0", ":": "=2" };
-  return "$" + a.replace(/[=:]/g, function(a2) {
-    return b[a2];
+  return "$" + a.replace(/[=:]/g, function(a) {
+    return b[a];
   });
 }
 function Q(a, b) {
@@ -159,8 +202,8 @@ function R(a, b, e, d, c) {
         }
     }
   if (h)
-    return h = a, c = c(h), a = d === "" ? "." + Q(h, 0) : d, I(c) ? (e = "", a != null && (e = a.replace(P, "$&/") + "/"), R(c, b, e, "", function(a2) {
-      return a2;
+    return h = a, c = c(h), a = d === "" ? "." + Q(h, 0) : d, I(c) ? (e = "", a != null && (e = a.replace(P, "$&/") + "/"), R(c, b, e, "", function(a) {
+      return a;
     })) : c != null && (O(c) && (c = N(c, e + (!c.key || h && h.key === c.key ? "" : ("" + c.key).replace(P, "$&/") + "/") + a)), b.push(c)), 1;
   h = 0;
   d = d === "" ? "." : d + ":";
@@ -181,8 +224,8 @@ function S(a, b, e) {
   if (a == null)
     return a;
   var d = [], c = 0;
-  R(a, d, "", "", function(a2) {
-    return b.call(e, a2, c++);
+  R(a, d, "", "", function(a) {
+    return b.call(e, a, c++);
   });
   return d;
 }
@@ -190,12 +233,12 @@ function T(a) {
   if (a._status === -1) {
     var b = a._result;
     b = b();
-    b.then(function(b2) {
+    b.then(function(b) {
       if (a._status === 0 || a._status === -1)
-        a._status = 1, a._result = b2;
-    }, function(b2) {
+        a._status = 1, a._result = b;
+    }, function(b) {
       if (a._status === 0 || a._status === -1)
-        a._status = 2, a._result = b2;
+        a._status = 2, a._result = b;
     });
     a._status === -1 && (a._status = 0, a._result = b);
   }
@@ -209,7 +252,7 @@ function X() {
 var l, n, p, q, r, t, u, v, w, x, y, z, B, C, D, H, I, J, K, L, P, U, V, W, $Children, $Component, $Fragment, $Profiler, $PureComponent, $StrictMode, $Suspense, $__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED, $act, $cloneElement = function(a, b, e) {
   if (a === null || a === undefined)
     throw Error("React.cloneElement(...): The argument must be a React element, but you passed " + a + ".");
-  var d = C({}, a.props), c = a.key, k = a.ref, h = a._owner;
+  var d = C({}, a.props), { key: c, ref: k, _owner: h } = a;
   if (b != null) {
     b.ref !== undefined && (k = b.ref, h = K.current);
     b.key !== undefined && (c = "" + b.key);
@@ -332,8 +375,8 @@ var init_react_production_min = __esm(() => {
     });
     return b;
   }, toArray: function(a) {
-    return S(a, function(a2) {
-      return a2;
+    return S(a, function(a) {
+      return a;
     }) || [];
   }, only: function(a) {
     if (!O(a))
@@ -353,7 +396,7 @@ var init_react_production_min = __esm(() => {
   $unstable_act = X;
 });
 
-// ../../apps/web/node_modules/react/index.js
+// apps/web/node_modules/react/index.js
 var require_react = __commonJS(function(exports, module) {
   init_react_production_min();
   if (true) {
@@ -361,7 +404,7 @@ var require_react = __commonJS(function(exports, module) {
   }
 });
 
-// ../../node_modules/.bun/scheduler@0.23.2/node_modules/scheduler/cjs/scheduler.production.min.js
+// node_modules/.bun/scheduler@0.23.2/node_modules/scheduler/cjs/scheduler.production.min.js
 var require_scheduler_production_min = __commonJS(function(exports) {
   function f(a, b) {
     var c = a.length;
@@ -385,12 +428,12 @@ var require_scheduler_production_min = __commonJS(function(exports) {
     if (c !== b) {
       a[0] = c;
       a:
-        for (var d = 0, e = a.length, w2 = e >>> 1;d < w2; ) {
-          var m = 2 * (d + 1) - 1, C2 = a[m], n2 = m + 1, x2 = a[n2];
-          if (0 > g(C2, c))
-            n2 < e && 0 > g(x2, C2) ? (a[d] = x2, a[n2] = c, d = n2) : (a[d] = C2, a[m] = c, d = m);
-          else if (n2 < e && 0 > g(x2, c))
-            a[d] = x2, a[n2] = c, d = n2;
+        for (var d = 0, e = a.length, w = e >>> 1;d < w; ) {
+          var m = 2 * (d + 1) - 1, C = a[m], n = m + 1, x = a[n];
+          if (0 > g(C, c))
+            n < e && 0 > g(x, C) ? (a[d] = x, a[n] = c, d = n) : (a[d] = C, a[m] = c, d = m);
+          else if (n < e && 0 > g(x, c))
+            a[d] = x, a[n] = c, d = n;
           else
             break a;
         }
@@ -402,129 +445,129 @@ var require_scheduler_production_min = __commonJS(function(exports) {
     return c !== 0 ? c : a.id - b.id;
   }
   if (typeof performance === "object" && typeof performance.now === "function") {
-    l2 = performance;
+    l = performance;
     exports.unstable_now = function() {
-      return l2.now();
+      return l.now();
     };
   } else {
-    p2 = Date, q2 = p2.now();
+    p = Date, q = p.now();
     exports.unstable_now = function() {
-      return p2.now() - q2;
+      return p.now() - q;
     };
   }
-  var l2;
-  var p2;
-  var q2;
-  var r2 = [];
-  var t2 = [];
-  var u2 = 1;
-  var v2 = null;
-  var y2 = 3;
-  var z2 = false;
-  var A2 = false;
-  var B2 = false;
-  var D2 = typeof setTimeout === "function" ? setTimeout : null;
-  var E2 = typeof clearTimeout === "function" ? clearTimeout : null;
-  var F2 = typeof setImmediate !== "undefined" ? setImmediate : null;
+  var l;
+  var p;
+  var q;
+  var r = [];
+  var t = [];
+  var u = 1;
+  var v = null;
+  var y = 3;
+  var z = false;
+  var A = false;
+  var B = false;
+  var D = typeof setTimeout === "function" ? setTimeout : null;
+  var E = typeof clearTimeout === "function" ? clearTimeout : null;
+  var F = typeof setImmediate !== "undefined" ? setImmediate : null;
   typeof navigator !== "undefined" && navigator.scheduling !== undefined && navigator.scheduling.isInputPending !== undefined && navigator.scheduling.isInputPending.bind(navigator.scheduling);
-  function G2(a) {
-    for (var b = h(t2);b !== null; ) {
+  function G(a) {
+    for (var b = h(t);b !== null; ) {
       if (b.callback === null)
-        k(t2);
+        k(t);
       else if (b.startTime <= a)
-        k(t2), b.sortIndex = b.expirationTime, f(r2, b);
+        k(t), b.sortIndex = b.expirationTime, f(r, b);
       else
         break;
-      b = h(t2);
+      b = h(t);
     }
   }
-  function H2(a) {
-    B2 = false;
-    G2(a);
-    if (!A2)
-      if (h(r2) !== null)
-        A2 = true, I2(J2);
+  function H(a) {
+    B = false;
+    G(a);
+    if (!A)
+      if (h(r) !== null)
+        A = true, I(J);
       else {
-        var b = h(t2);
-        b !== null && K2(H2, b.startTime - a);
+        var b = h(t);
+        b !== null && K(H, b.startTime - a);
       }
   }
-  function J2(a, b) {
-    A2 = false;
-    B2 && (B2 = false, E2(L2), L2 = -1);
-    z2 = true;
-    var c = y2;
+  function J(a, b) {
+    A = false;
+    B && (B = false, E(L), L = -1);
+    z = true;
+    var c = y;
     try {
-      G2(b);
-      for (v2 = h(r2);v2 !== null && (!(v2.expirationTime > b) || a && !M2()); ) {
-        var d = v2.callback;
+      G(b);
+      for (v = h(r);v !== null && (!(v.expirationTime > b) || a && !M()); ) {
+        var d = v.callback;
         if (typeof d === "function") {
-          v2.callback = null;
-          y2 = v2.priorityLevel;
-          var e = d(v2.expirationTime <= b);
+          v.callback = null;
+          y = v.priorityLevel;
+          var e = d(v.expirationTime <= b);
           b = exports.unstable_now();
-          typeof e === "function" ? v2.callback = e : v2 === h(r2) && k(r2);
-          G2(b);
+          typeof e === "function" ? v.callback = e : v === h(r) && k(r);
+          G(b);
         } else
-          k(r2);
-        v2 = h(r2);
+          k(r);
+        v = h(r);
       }
-      if (v2 !== null)
-        var w2 = true;
+      if (v !== null)
+        var w = true;
       else {
-        var m = h(t2);
-        m !== null && K2(H2, m.startTime - b);
-        w2 = false;
+        var m = h(t);
+        m !== null && K(H, m.startTime - b);
+        w = false;
       }
-      return w2;
+      return w;
     } finally {
-      v2 = null, y2 = c, z2 = false;
+      v = null, y = c, z = false;
     }
   }
-  var N2 = false;
-  var O2 = null;
-  var L2 = -1;
-  var P2 = 5;
-  var Q2 = -1;
-  function M2() {
-    return exports.unstable_now() - Q2 < P2 ? false : true;
+  var N = false;
+  var O = null;
+  var L = -1;
+  var P = 5;
+  var Q = -1;
+  function M() {
+    return exports.unstable_now() - Q < P ? false : true;
   }
-  function R2() {
-    if (O2 !== null) {
+  function R() {
+    if (O !== null) {
       var a = exports.unstable_now();
-      Q2 = a;
+      Q = a;
       var b = true;
       try {
-        b = O2(true, a);
+        b = O(true, a);
       } finally {
-        b ? S2() : (N2 = false, O2 = null);
+        b ? S() : (N = false, O = null);
       }
     } else
-      N2 = false;
+      N = false;
   }
-  var S2;
-  if (typeof F2 === "function")
-    S2 = function() {
-      F2(R2);
+  var S;
+  if (typeof F === "function")
+    S = function() {
+      F(R);
     };
   else if (typeof MessageChannel !== "undefined") {
-    T2 = new MessageChannel, U2 = T2.port2;
-    T2.port1.onmessage = R2;
-    S2 = function() {
-      U2.postMessage(null);
+    T = new MessageChannel, U = T.port2;
+    T.port1.onmessage = R;
+    S = function() {
+      U.postMessage(null);
     };
   } else
-    S2 = function() {
-      D2(R2, 0);
+    S = function() {
+      D(R, 0);
     };
-  var T2;
-  var U2;
-  function I2(a) {
-    O2 = a;
-    N2 || (N2 = true, S2());
+  var T;
+  var U;
+  function I(a) {
+    O = a;
+    N || (N = true, S());
   }
-  function K2(a, b) {
-    L2 = D2(function() {
+  function K(a, b) {
+    L = D(function() {
       a(exports.unstable_now());
     }, b);
   }
@@ -538,33 +581,33 @@ var require_scheduler_production_min = __commonJS(function(exports) {
     a.callback = null;
   };
   exports.unstable_continueExecution = function() {
-    A2 || z2 || (A2 = true, I2(J2));
+    A || z || (A = true, I(J));
   };
   exports.unstable_forceFrameRate = function(a) {
-    0 > a || 125 < a ? console.error("forceFrameRate takes a positive int between 0 and 125, forcing frame rates higher than 125 fps is not supported") : P2 = 0 < a ? Math.floor(1000 / a) : 5;
+    0 > a || 125 < a ? console.error("forceFrameRate takes a positive int between 0 and 125, forcing frame rates higher than 125 fps is not supported") : P = 0 < a ? Math.floor(1000 / a) : 5;
   };
   exports.unstable_getCurrentPriorityLevel = function() {
-    return y2;
+    return y;
   };
   exports.unstable_getFirstCallbackNode = function() {
-    return h(r2);
+    return h(r);
   };
   exports.unstable_next = function(a) {
-    switch (y2) {
+    switch (y) {
       case 1:
       case 2:
       case 3:
         var b = 3;
         break;
       default:
-        b = y2;
+        b = y;
     }
-    var c = y2;
-    y2 = b;
+    var c = y;
+    y = b;
     try {
       return a();
     } finally {
-      y2 = c;
+      y = c;
     }
   };
   exports.unstable_pauseExecution = function() {};
@@ -580,12 +623,12 @@ var require_scheduler_production_min = __commonJS(function(exports) {
       default:
         a = 3;
     }
-    var c = y2;
-    y2 = a;
+    var c = y;
+    y = a;
     try {
       return b();
     } finally {
-      y2 = c;
+      y = c;
     }
   };
   exports.unstable_scheduleCallback = function(a, b, c) {
@@ -608,26 +651,26 @@ var require_scheduler_production_min = __commonJS(function(exports) {
         e = 5000;
     }
     e = c + e;
-    a = { id: u2++, callback: b, priorityLevel: a, startTime: c, expirationTime: e, sortIndex: -1 };
-    c > d ? (a.sortIndex = c, f(t2, a), h(r2) === null && a === h(t2) && (B2 ? (E2(L2), L2 = -1) : B2 = true, K2(H2, c - d))) : (a.sortIndex = e, f(r2, a), A2 || z2 || (A2 = true, I2(J2)));
+    a = { id: u++, callback: b, priorityLevel: a, startTime: c, expirationTime: e, sortIndex: -1 };
+    c > d ? (a.sortIndex = c, f(t, a), h(r) === null && a === h(t) && (B ? (E(L), L = -1) : B = true, K(H, c - d))) : (a.sortIndex = e, f(r, a), A || z || (A = true, I(J)));
     return a;
   };
-  exports.unstable_shouldYield = M2;
+  exports.unstable_shouldYield = M;
   exports.unstable_wrapCallback = function(a) {
-    var b = y2;
+    var b = y;
     return function() {
-      var c = y2;
-      y2 = b;
+      var c = y;
+      y = b;
       try {
         return a.apply(this, arguments);
       } finally {
-        y2 = c;
+        y = c;
       }
     };
   };
 });
 
-// ../../node_modules/.bun/scheduler@0.23.2/node_modules/scheduler/index.js
+// node_modules/.bun/scheduler@0.23.2/node_modules/scheduler/index.js
 var require_scheduler = __commonJS(function(exports, module) {
   var scheduler_production_min = __toESM(require_scheduler_production_min());
   if (true) {
@@ -635,9 +678,9 @@ var require_scheduler = __commonJS(function(exports, module) {
   }
 });
 
-// ../../node_modules/.bun/react-dom@18.3.1+f4eacebf2041cd4f/node_modules/react-dom/cjs/react-dom.production.min.js
+// node_modules/.bun/react-dom@18.3.1+f4eacebf2041cd4f/node_modules/react-dom/cjs/react-dom.production.min.js
 var exports_react_dom_production_min = {};
-__export(exports_react_dom_production_min, {
+__exportCjs(exports_react_dom_production_min, {
   __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED: () => $__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED2,
   createPortal: () => $createPortal,
   createRoot: () => $createRoot,
@@ -650,6 +693,19 @@ __export(exports_react_dom_production_min, {
   unstable_batchedUpdates: () => $unstable_batchedUpdates,
   unstable_renderSubtreeIntoContainer: () => $unstable_renderSubtreeIntoContainer,
   version: () => $version2
+}, {
+  __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED: (value2) => $__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED2 = value2,
+  createPortal: (value2) => $createPortal = value2,
+  createRoot: (value2) => $createRoot = value2,
+  findDOMNode: (value2) => $findDOMNode = value2,
+  flushSync: (value2) => $flushSync = value2,
+  hydrate: (value2) => $hydrate = value2,
+  hydrateRoot: (value2) => $hydrateRoot = value2,
+  render: (value2) => $render = value2,
+  unmountComponentAtNode: (value2) => $unmountComponentAtNode = value2,
+  unstable_batchedUpdates: (value2) => $unstable_batchedUpdates = value2,
+  unstable_renderSubtreeIntoContainer: (value2) => $unstable_renderSubtreeIntoContainer = value2,
+  version: (value2) => $version2 = value2
 });
 function p2(a) {
   for (var b = "https://reactjs.org/docs/error-decoder.html?invariant=" + a, c = 1;c < arguments.length; c++)
@@ -761,29 +817,29 @@ function Oa(a, b) {
       } }), typeof Reflect === "object" && Reflect.construct) {
         try {
           Reflect.construct(b, []);
-        } catch (l2) {
-          var d = l2;
+        } catch (l) {
+          var d = l;
         }
         Reflect.construct(a, [], b);
       } else {
         try {
           b.call();
-        } catch (l2) {
-          d = l2;
+        } catch (l) {
+          d = l;
         }
         a.call(b.prototype);
       }
     else {
       try {
         throw Error();
-      } catch (l2) {
-        d = l2;
+      } catch (l) {
+        d = l;
       }
       a();
     }
-  } catch (l2) {
-    if (l2 && d && typeof l2.stack === "string") {
-      for (var e = l2.stack.split(`
+  } catch (l) {
+    if (l && d && typeof l.stack === "string") {
+      for (var e = l.stack.split(`
 `), f = d.stack.split(`
 `), g = e.length - 1, h = f.length - 1;1 <= g && 0 <= h && e[g] !== f[h]; )
         h--;
@@ -947,15 +1003,15 @@ function Ua(a) {
     var { get: e, set: f } = c;
     Object.defineProperty(a, b, { configurable: true, get: function() {
       return e.call(this);
-    }, set: function(a2) {
-      d = "" + a2;
-      f.call(this, a2);
+    }, set: function(a) {
+      d = "" + a;
+      f.call(this, a);
     } });
     Object.defineProperty(a, b, { enumerable: c.enumerable });
     return { getValue: function() {
       return d;
-    }, setValue: function(a2) {
-      d = "" + a2;
+    }, setValue: function(a) {
+      d = "" + a;
     }, stopTracking: function() {
       a._valueTracker = null;
       delete a[b];
@@ -1231,9 +1287,9 @@ function Kb(a, b) {
   return c;
 }
 function Nb(a, b, c, d, e, f, g, h, k) {
-  var l2 = Array.prototype.slice.call(arguments, 3);
+  var l = Array.prototype.slice.call(arguments, 3);
   try {
-    b.apply(c, l2);
+    b.apply(c, l);
   } catch (m) {
     this.onError(m);
   }
@@ -1247,12 +1303,12 @@ function Ub(a, b, c, d, e, f, g, h, k) {
   Tb.apply(this, arguments);
   if (Ob) {
     if (Ob) {
-      var l2 = Pb;
+      var l = Pb;
       Ob = false;
       Pb = null;
     } else
       throw Error(p2(198));
-    Qb || (Qb = true, Rb = l2);
+    Qb || (Qb = true, Rb = l);
   }
 }
 function Vb(a) {
@@ -1657,8 +1713,8 @@ function ad(a, b) {
   a.blockedOn === b && (a.blockedOn = null, Jc || (Jc = true, ca.unstable_scheduleCallback(ca.unstable_NormalPriority, $c)));
 }
 function bd(a) {
-  function b(b2) {
-    return ad(b2, a);
+  function b(b) {
+    return ad(b, a);
   }
   if (0 < Kc.length) {
     ad(Kc[0], a);
@@ -1854,26 +1910,26 @@ function qd() {
   return false;
 }
 function rd(a) {
-  function b(b2, d, e, f, g) {
-    this._reactName = b2;
+  function b(b, d, e, f, g) {
+    this._reactName = b;
     this._targetInst = e;
     this.type = d;
     this.nativeEvent = f;
     this.target = g;
     this.currentTarget = null;
     for (var c in a)
-      a.hasOwnProperty(c) && (b2 = a[c], this[c] = b2 ? b2(f) : f[c]);
+      a.hasOwnProperty(c) && (b = a[c], this[c] = b ? b(f) : f[c]);
     this.isDefaultPrevented = (f.defaultPrevented != null ? f.defaultPrevented : f.returnValue === false) ? pd : qd;
     this.isPropagationStopped = qd;
     return this;
   }
   A2(b.prototype, { preventDefault: function() {
     this.defaultPrevented = true;
-    var a2 = this.nativeEvent;
-    a2 && (a2.preventDefault ? a2.preventDefault() : typeof a2.returnValue !== "unknown" && (a2.returnValue = false), this.isDefaultPrevented = pd);
+    var a = this.nativeEvent;
+    a && (a.preventDefault ? a.preventDefault() : typeof a.returnValue !== "unknown" && (a.returnValue = false), this.isDefaultPrevented = pd);
   }, stopPropagation: function() {
-    var a2 = this.nativeEvent;
-    a2 && (a2.stopPropagation ? a2.stopPropagation() : typeof a2.cancelBubble !== "unknown" && (a2.cancelBubble = true), this.isPropagationStopped = pd);
+    var a = this.nativeEvent;
+    a && (a.stopPropagation ? a.stopPropagation() : typeof a.cancelBubble !== "unknown" && (a.cancelBubble = true), this.isPropagationStopped = pd);
   }, persist: function() {}, isPersistent: pd });
   return b;
 }
@@ -2030,7 +2086,7 @@ function Ke(a, b) {
   }
 }
 function Le(a, b) {
-  return a && b ? a === b ? true : a && a.nodeType === 3 ? false : b && b.nodeType === 3 ? Le(a, b.parentNode) : ("contains" in a) ? a.contains(b) : a.compareDocumentPosition ? !!(a.compareDocumentPosition(b) & 16) : false : false;
+  return a && b ? a === b ? true : a && a.nodeType === 3 ? false : b && b.nodeType === 3 ? Le(a, b.parentNode) : "contains" in a ? a.contains(b) : a.compareDocumentPosition ? !!(a.compareDocumentPosition(b) & 16) : false : false;
 }
 function Me() {
   for (var a = window, b = Xa();b instanceof a.HTMLIFrameElement; ) {
@@ -2116,22 +2172,22 @@ function se(a, b) {
       var f = undefined;
       if (b)
         for (var g = d.length - 1;0 <= g; g--) {
-          var h = d[g], k = h.instance, l2 = h.currentTarget;
+          var h = d[g], k = h.instance, l = h.currentTarget;
           h = h.listener;
           if (k !== f && e.isPropagationStopped())
             break a;
-          nf(e, h, l2);
+          nf(e, h, l);
           f = k;
         }
       else
         for (g = 0;g < d.length; g++) {
           h = d[g];
           k = h.instance;
-          l2 = h.currentTarget;
+          l = h.currentTarget;
           h = h.listener;
           if (k !== f && e.isPropagationStopped())
             break a;
-          nf(e, h, l2);
+          nf(e, h, l);
           f = k;
         }
     }
@@ -2153,8 +2209,8 @@ function qf(a, b, c) {
 function sf(a) {
   if (!a[rf]) {
     a[rf] = true;
-    da.forEach(function(b2) {
-      b2 !== "selectionchange" && (mf.has(b2) || qf(b2, false, a), qf(b2, true, a));
+    da.forEach(function(b) {
+      b !== "selectionchange" && (mf.has(b) || qf(b, false, a), qf(b, true, a));
     });
     var b = a.nodeType === 9 ? a : a.ownerDocument;
     b === null || b[rf] || (b[rf] = true, qf("selectionchange", false, b));
@@ -2212,30 +2268,30 @@ function hd(a, b, c, d, e) {
         d = d.return;
       }
   Jb(function() {
-    var d2 = f, e2 = xb(c), g2 = [];
+    var d = f, e = xb(c), g = [];
     a: {
-      var h2 = df.get(a);
-      if (h2 !== undefined) {
-        var k2 = td, n2 = a;
+      var h = df.get(a);
+      if (h !== undefined) {
+        var k = td, n = a;
         switch (a) {
           case "keypress":
             if (od(c) === 0)
               break a;
           case "keydown":
           case "keyup":
-            k2 = Rd;
+            k = Rd;
             break;
           case "focusin":
-            n2 = "focus";
-            k2 = Fd;
+            n = "focus";
+            k = Fd;
             break;
           case "focusout":
-            n2 = "blur";
-            k2 = Fd;
+            n = "blur";
+            k = Fd;
             break;
           case "beforeblur":
           case "afterblur":
-            k2 = Fd;
+            k = Fd;
             break;
           case "click":
             if (c.button === 2)
@@ -2248,7 +2304,7 @@ function hd(a, b, c, d, e) {
           case "mouseout":
           case "mouseover":
           case "contextmenu":
-            k2 = Bd;
+            k = Bd;
             break;
           case "drag":
           case "dragend":
@@ -2258,32 +2314,32 @@ function hd(a, b, c, d, e) {
           case "dragover":
           case "dragstart":
           case "drop":
-            k2 = Dd;
+            k = Dd;
             break;
           case "touchcancel":
           case "touchend":
           case "touchmove":
           case "touchstart":
-            k2 = Vd;
+            k = Vd;
             break;
           case $e:
           case af:
           case bf:
-            k2 = Hd;
+            k = Hd;
             break;
           case cf:
-            k2 = Xd;
+            k = Xd;
             break;
           case "scroll":
-            k2 = vd;
+            k = vd;
             break;
           case "wheel":
-            k2 = Zd;
+            k = Zd;
             break;
           case "copy":
           case "cut":
           case "paste":
-            k2 = Jd;
+            k = Jd;
             break;
           case "gotpointercapture":
           case "lostpointercapture":
@@ -2293,84 +2349,84 @@ function hd(a, b, c, d, e) {
           case "pointerout":
           case "pointerover":
           case "pointerup":
-            k2 = Td;
+            k = Td;
         }
-        var t2 = (b & 4) !== 0, J2 = !t2 && a === "scroll", x2 = t2 ? h2 !== null ? h2 + "Capture" : null : h2;
-        t2 = [];
-        for (var w2 = d2, u2;w2 !== null; ) {
-          u2 = w2;
-          var F2 = u2.stateNode;
-          u2.tag === 5 && F2 !== null && (u2 = F2, x2 !== null && (F2 = Kb(w2, x2), F2 != null && t2.push(tf(w2, F2, u2))));
-          if (J2)
+        var t = (b & 4) !== 0, J = !t && a === "scroll", x = t ? h !== null ? h + "Capture" : null : h;
+        t = [];
+        for (var w = d, u;w !== null; ) {
+          u = w;
+          var F = u.stateNode;
+          u.tag === 5 && F !== null && (u = F, x !== null && (F = Kb(w, x), F != null && t.push(tf(w, F, u))));
+          if (J)
             break;
-          w2 = w2.return;
+          w = w.return;
         }
-        0 < t2.length && (h2 = new k2(h2, n2, null, c, e2), g2.push({ event: h2, listeners: t2 }));
+        0 < t.length && (h = new k(h, n, null, c, e), g.push({ event: h, listeners: t }));
       }
     }
     if ((b & 7) === 0) {
       a: {
-        h2 = a === "mouseover" || a === "pointerover";
-        k2 = a === "mouseout" || a === "pointerout";
-        if (h2 && c !== wb && (n2 = c.relatedTarget || c.fromElement) && (Wc(n2) || n2[uf]))
+        h = a === "mouseover" || a === "pointerover";
+        k = a === "mouseout" || a === "pointerout";
+        if (h && c !== wb && (n = c.relatedTarget || c.fromElement) && (Wc(n) || n[uf]))
           break a;
-        if (k2 || h2) {
-          h2 = e2.window === e2 ? e2 : (h2 = e2.ownerDocument) ? h2.defaultView || h2.parentWindow : window;
-          if (k2) {
-            if (n2 = c.relatedTarget || c.toElement, k2 = d2, n2 = n2 ? Wc(n2) : null, n2 !== null && (J2 = Vb(n2), n2 !== J2 || n2.tag !== 5 && n2.tag !== 6))
-              n2 = null;
+        if (k || h) {
+          h = e.window === e ? e : (h = e.ownerDocument) ? h.defaultView || h.parentWindow : window;
+          if (k) {
+            if (n = c.relatedTarget || c.toElement, k = d, n = n ? Wc(n) : null, n !== null && (J = Vb(n), n !== J || n.tag !== 5 && n.tag !== 6))
+              n = null;
           } else
-            k2 = null, n2 = d2;
-          if (k2 !== n2) {
-            t2 = Bd;
-            F2 = "onMouseLeave";
-            x2 = "onMouseEnter";
-            w2 = "mouse";
+            k = null, n = d;
+          if (k !== n) {
+            t = Bd;
+            F = "onMouseLeave";
+            x = "onMouseEnter";
+            w = "mouse";
             if (a === "pointerout" || a === "pointerover")
-              t2 = Td, F2 = "onPointerLeave", x2 = "onPointerEnter", w2 = "pointer";
-            J2 = k2 == null ? h2 : ue(k2);
-            u2 = n2 == null ? h2 : ue(n2);
-            h2 = new t2(F2, w2 + "leave", k2, c, e2);
-            h2.target = J2;
-            h2.relatedTarget = u2;
-            F2 = null;
-            Wc(e2) === d2 && (t2 = new t2(x2, w2 + "enter", n2, c, e2), t2.target = u2, t2.relatedTarget = J2, F2 = t2);
-            J2 = F2;
-            if (k2 && n2)
+              t = Td, F = "onPointerLeave", x = "onPointerEnter", w = "pointer";
+            J = k == null ? h : ue(k);
+            u = n == null ? h : ue(n);
+            h = new t(F, w + "leave", k, c, e);
+            h.target = J;
+            h.relatedTarget = u;
+            F = null;
+            Wc(e) === d && (t = new t(x, w + "enter", n, c, e), t.target = u, t.relatedTarget = J, F = t);
+            J = F;
+            if (k && n)
               b: {
-                t2 = k2;
-                x2 = n2;
-                w2 = 0;
-                for (u2 = t2;u2; u2 = vf(u2))
-                  w2++;
-                u2 = 0;
-                for (F2 = x2;F2; F2 = vf(F2))
-                  u2++;
-                for (;0 < w2 - u2; )
-                  t2 = vf(t2), w2--;
-                for (;0 < u2 - w2; )
-                  x2 = vf(x2), u2--;
-                for (;w2--; ) {
-                  if (t2 === x2 || x2 !== null && t2 === x2.alternate)
+                t = k;
+                x = n;
+                w = 0;
+                for (u = t;u; u = vf(u))
+                  w++;
+                u = 0;
+                for (F = x;F; F = vf(F))
+                  u++;
+                for (;0 < w - u; )
+                  t = vf(t), w--;
+                for (;0 < u - w; )
+                  x = vf(x), u--;
+                for (;w--; ) {
+                  if (t === x || x !== null && t === x.alternate)
                     break b;
-                  t2 = vf(t2);
-                  x2 = vf(x2);
+                  t = vf(t);
+                  x = vf(x);
                 }
-                t2 = null;
+                t = null;
               }
             else
-              t2 = null;
-            k2 !== null && wf(g2, h2, k2, t2, false);
-            n2 !== null && J2 !== null && wf(g2, J2, n2, t2, true);
+              t = null;
+            k !== null && wf(g, h, k, t, false);
+            n !== null && J !== null && wf(g, J, n, t, true);
           }
         }
       }
       a: {
-        h2 = d2 ? ue(d2) : window;
-        k2 = h2.nodeName && h2.nodeName.toLowerCase();
-        if (k2 === "select" || k2 === "input" && h2.type === "file")
+        h = d ? ue(d) : window;
+        k = h.nodeName && h.nodeName.toLowerCase();
+        if (k === "select" || k === "input" && h.type === "file")
           var na = ve;
-        else if (me(h2))
+        else if (me(h))
           if (we)
             na = Fe;
           else {
@@ -2378,19 +2434,19 @@ function hd(a, b, c, d, e) {
             var xa = Ce;
           }
         else
-          (k2 = h2.nodeName) && k2.toLowerCase() === "input" && (h2.type === "checkbox" || h2.type === "radio") && (na = Ee);
-        if (na && (na = na(a, d2))) {
-          ne(g2, na, c, e2);
+          (k = h.nodeName) && k.toLowerCase() === "input" && (h.type === "checkbox" || h.type === "radio") && (na = Ee);
+        if (na && (na = na(a, d))) {
+          ne(g, na, c, e);
           break a;
         }
-        xa && xa(a, h2, d2);
-        a === "focusout" && (xa = h2._wrapperState) && xa.controlled && h2.type === "number" && cb(h2, "number", h2.value);
+        xa && xa(a, h, d);
+        a === "focusout" && (xa = h._wrapperState) && xa.controlled && h.type === "number" && cb(h, "number", h.value);
       }
-      xa = d2 ? ue(d2) : window;
+      xa = d ? ue(d) : window;
       switch (a) {
         case "focusin":
           if (me(xa) || xa.contentEditable === "true")
-            Qe = xa, Re = d2, Se = null;
+            Qe = xa, Re = d, Se = null;
           break;
         case "focusout":
           Se = Re = Qe = null;
@@ -2402,14 +2458,14 @@ function hd(a, b, c, d, e) {
         case "mouseup":
         case "dragend":
           Te = false;
-          Ue(g2, c, e2);
+          Ue(g, c, e);
           break;
         case "selectionchange":
           if (Pe)
             break;
         case "keydown":
         case "keyup":
-          Ue(g2, c, e2);
+          Ue(g, c, e);
       }
       var $a;
       if (ae)
@@ -2429,11 +2485,11 @@ function hd(a, b, c, d, e) {
         }
       else
         ie ? ge(a, c) && (ba = "onCompositionEnd") : a === "keydown" && c.keyCode === 229 && (ba = "onCompositionStart");
-      ba && (de && c.locale !== "ko" && (ie || ba !== "onCompositionStart" ? ba === "onCompositionEnd" && ie && ($a = nd()) : (kd = e2, ld = ("value" in kd) ? kd.value : kd.textContent, ie = true)), xa = oe(d2, ba), 0 < xa.length && (ba = new Ld(ba, a, null, c, e2), g2.push({ event: ba, listeners: xa }), $a ? ba.data = $a : ($a = he(c), $a !== null && (ba.data = $a))));
+      ba && (de && c.locale !== "ko" && (ie || ba !== "onCompositionStart" ? ba === "onCompositionEnd" && ie && ($a = nd()) : (kd = e, ld = ("value" in kd) ? kd.value : kd.textContent, ie = true)), xa = oe(d, ba), 0 < xa.length && (ba = new Ld(ba, a, null, c, e), g.push({ event: ba, listeners: xa }), $a ? ba.data = $a : ($a = he(c), $a !== null && (ba.data = $a))));
       if ($a = ce ? je(a, c) : ke(a, c))
-        d2 = oe(d2, "onBeforeInput"), 0 < d2.length && (e2 = new Ld("onBeforeInput", "beforeinput", null, c, e2), g2.push({ event: e2, listeners: d2 }), e2.data = $a);
+        d = oe(d, "onBeforeInput"), 0 < d.length && (e = new Ld("onBeforeInput", "beforeinput", null, c, e), g.push({ event: e, listeners: d }), e.data = $a);
     }
-    se(g2, b);
+    se(g, b);
   });
 }
 function tf(a, b, c) {
@@ -2457,10 +2513,10 @@ function vf(a) {
 }
 function wf(a, b, c, d, e) {
   for (var f = b._reactName, g = [];c !== null && c !== d; ) {
-    var h = c, k = h.alternate, l2 = h.stateNode;
+    var h = c, k = h.alternate, l = h.stateNode;
     if (k !== null && k === d)
       break;
-    h.tag === 5 && l2 !== null && (h = l2, e ? (k = Kb(c, f), k != null && g.unshift(tf(c, k, h))) : e || (k = Kb(c, f), k != null && g.push(tf(c, k, h))));
+    h.tag === 5 && l !== null && (h = l, e ? (k = Kb(c, f), k != null && g.unshift(tf(c, k, h))) : e || (k = Kb(c, f), k != null && g.push(tf(c, k, h))));
     c = c.return;
   }
   g.length !== 0 && a.push({ event: b, listeners: g });
@@ -2811,9 +2867,9 @@ function Lg(a, b, c) {
       var e = d, f = "" + a;
       if (b !== null && b.ref !== null && typeof b.ref === "function" && b.ref._stringRef === f)
         return b.ref;
-      b = function(a2) {
-        var b2 = e.refs;
-        a2 === null ? delete b2[f] : b2[f] = a2;
+      b = function(a) {
+        var b = e.refs;
+        a === null ? delete b[f] : b[f] = a;
       };
       b._stringRef = f;
       return b;
@@ -2834,268 +2890,268 @@ function Ng(a) {
   return b(a._payload);
 }
 function Og(a) {
-  function b(b2, c2) {
+  function b(b, c) {
     if (a) {
-      var d2 = b2.deletions;
-      d2 === null ? (b2.deletions = [c2], b2.flags |= 16) : d2.push(c2);
+      var d = b.deletions;
+      d === null ? (b.deletions = [c], b.flags |= 16) : d.push(c);
     }
   }
-  function c(c2, d2) {
+  function c(c, d) {
     if (!a)
       return null;
-    for (;d2 !== null; )
-      b(c2, d2), d2 = d2.sibling;
+    for (;d !== null; )
+      b(c, d), d = d.sibling;
     return null;
   }
-  function d(a2, b2) {
-    for (a2 = new Map;b2 !== null; )
-      b2.key !== null ? a2.set(b2.key, b2) : a2.set(b2.index, b2), b2 = b2.sibling;
-    return a2;
+  function d(a, b) {
+    for (a = new Map;b !== null; )
+      b.key !== null ? a.set(b.key, b) : a.set(b.index, b), b = b.sibling;
+    return a;
   }
-  function e(a2, b2) {
-    a2 = Pg(a2, b2);
-    a2.index = 0;
-    a2.sibling = null;
-    return a2;
+  function e(a, b) {
+    a = Pg(a, b);
+    a.index = 0;
+    a.sibling = null;
+    return a;
   }
-  function f(b2, c2, d2) {
-    b2.index = d2;
+  function f(b, c, d) {
+    b.index = d;
     if (!a)
-      return b2.flags |= 1048576, c2;
-    d2 = b2.alternate;
-    if (d2 !== null)
-      return d2 = d2.index, d2 < c2 ? (b2.flags |= 2, c2) : d2;
-    b2.flags |= 2;
-    return c2;
+      return b.flags |= 1048576, c;
+    d = b.alternate;
+    if (d !== null)
+      return d = d.index, d < c ? (b.flags |= 2, c) : d;
+    b.flags |= 2;
+    return c;
   }
-  function g(b2) {
-    a && b2.alternate === null && (b2.flags |= 2);
-    return b2;
+  function g(b) {
+    a && b.alternate === null && (b.flags |= 2);
+    return b;
   }
-  function h(a2, b2, c2, d2) {
-    if (b2 === null || b2.tag !== 6)
-      return b2 = Qg(c2, a2.mode, d2), b2.return = a2, b2;
-    b2 = e(b2, c2);
-    b2.return = a2;
-    return b2;
+  function h(a, b, c, d) {
+    if (b === null || b.tag !== 6)
+      return b = Qg(c, a.mode, d), b.return = a, b;
+    b = e(b, c);
+    b.return = a;
+    return b;
   }
-  function k(a2, b2, c2, d2) {
-    var f2 = c2.type;
-    if (f2 === ya)
-      return m(a2, b2, c2.props.children, d2, c2.key);
-    if (b2 !== null && (b2.elementType === f2 || typeof f2 === "object" && f2 !== null && f2.$$typeof === Ha && Ng(f2) === b2.type))
-      return d2 = e(b2, c2.props), d2.ref = Lg(a2, b2, c2), d2.return = a2, d2;
-    d2 = Rg(c2.type, c2.key, c2.props, null, a2.mode, d2);
-    d2.ref = Lg(a2, b2, c2);
-    d2.return = a2;
-    return d2;
+  function k(a, b, c, d) {
+    var f = c.type;
+    if (f === ya)
+      return m(a, b, c.props.children, d, c.key);
+    if (b !== null && (b.elementType === f || typeof f === "object" && f !== null && f.$$typeof === Ha && Ng(f) === b.type))
+      return d = e(b, c.props), d.ref = Lg(a, b, c), d.return = a, d;
+    d = Rg(c.type, c.key, c.props, null, a.mode, d);
+    d.ref = Lg(a, b, c);
+    d.return = a;
+    return d;
   }
-  function l2(a2, b2, c2, d2) {
-    if (b2 === null || b2.tag !== 4 || b2.stateNode.containerInfo !== c2.containerInfo || b2.stateNode.implementation !== c2.implementation)
-      return b2 = Sg(c2, a2.mode, d2), b2.return = a2, b2;
-    b2 = e(b2, c2.children || []);
-    b2.return = a2;
-    return b2;
+  function l(a, b, c, d) {
+    if (b === null || b.tag !== 4 || b.stateNode.containerInfo !== c.containerInfo || b.stateNode.implementation !== c.implementation)
+      return b = Sg(c, a.mode, d), b.return = a, b;
+    b = e(b, c.children || []);
+    b.return = a;
+    return b;
   }
-  function m(a2, b2, c2, d2, f2) {
-    if (b2 === null || b2.tag !== 7)
-      return b2 = Tg(c2, a2.mode, d2, f2), b2.return = a2, b2;
-    b2 = e(b2, c2);
-    b2.return = a2;
-    return b2;
+  function m(a, b, c, d, f) {
+    if (b === null || b.tag !== 7)
+      return b = Tg(c, a.mode, d, f), b.return = a, b;
+    b = e(b, c);
+    b.return = a;
+    return b;
   }
-  function q2(a2, b2, c2) {
-    if (typeof b2 === "string" && b2 !== "" || typeof b2 === "number")
-      return b2 = Qg("" + b2, a2.mode, c2), b2.return = a2, b2;
-    if (typeof b2 === "object" && b2 !== null) {
-      switch (b2.$$typeof) {
+  function q(a, b, c) {
+    if (typeof b === "string" && b !== "" || typeof b === "number")
+      return b = Qg("" + b, a.mode, c), b.return = a, b;
+    if (typeof b === "object" && b !== null) {
+      switch (b.$$typeof) {
         case va:
-          return c2 = Rg(b2.type, b2.key, b2.props, null, a2.mode, c2), c2.ref = Lg(a2, null, b2), c2.return = a2, c2;
+          return c = Rg(b.type, b.key, b.props, null, a.mode, c), c.ref = Lg(a, null, b), c.return = a, c;
         case wa:
-          return b2 = Sg(b2, a2.mode, c2), b2.return = a2, b2;
+          return b = Sg(b, a.mode, c), b.return = a, b;
         case Ha:
-          var d2 = b2._init;
-          return q2(a2, d2(b2._payload), c2);
+          var d = b._init;
+          return q(a, d(b._payload), c);
       }
-      if (eb(b2) || Ka(b2))
-        return b2 = Tg(b2, a2.mode, c2, null), b2.return = a2, b2;
-      Mg(a2, b2);
+      if (eb(b) || Ka(b))
+        return b = Tg(b, a.mode, c, null), b.return = a, b;
+      Mg(a, b);
     }
     return null;
   }
-  function r2(a2, b2, c2, d2) {
-    var e2 = b2 !== null ? b2.key : null;
-    if (typeof c2 === "string" && c2 !== "" || typeof c2 === "number")
-      return e2 !== null ? null : h(a2, b2, "" + c2, d2);
-    if (typeof c2 === "object" && c2 !== null) {
-      switch (c2.$$typeof) {
+  function r(a, b, c, d) {
+    var e = b !== null ? b.key : null;
+    if (typeof c === "string" && c !== "" || typeof c === "number")
+      return e !== null ? null : h(a, b, "" + c, d);
+    if (typeof c === "object" && c !== null) {
+      switch (c.$$typeof) {
         case va:
-          return c2.key === e2 ? k(a2, b2, c2, d2) : null;
+          return c.key === e ? k(a, b, c, d) : null;
         case wa:
-          return c2.key === e2 ? l2(a2, b2, c2, d2) : null;
+          return c.key === e ? l(a, b, c, d) : null;
         case Ha:
-          return e2 = c2._init, r2(a2, b2, e2(c2._payload), d2);
+          return e = c._init, r(a, b, e(c._payload), d);
       }
-      if (eb(c2) || Ka(c2))
-        return e2 !== null ? null : m(a2, b2, c2, d2, null);
-      Mg(a2, c2);
+      if (eb(c) || Ka(c))
+        return e !== null ? null : m(a, b, c, d, null);
+      Mg(a, c);
     }
     return null;
   }
-  function y2(a2, b2, c2, d2, e2) {
-    if (typeof d2 === "string" && d2 !== "" || typeof d2 === "number")
-      return a2 = a2.get(c2) || null, h(b2, a2, "" + d2, e2);
-    if (typeof d2 === "object" && d2 !== null) {
-      switch (d2.$$typeof) {
+  function y(a, b, c, d, e) {
+    if (typeof d === "string" && d !== "" || typeof d === "number")
+      return a = a.get(c) || null, h(b, a, "" + d, e);
+    if (typeof d === "object" && d !== null) {
+      switch (d.$$typeof) {
         case va:
-          return a2 = a2.get(d2.key === null ? c2 : d2.key) || null, k(b2, a2, d2, e2);
+          return a = a.get(d.key === null ? c : d.key) || null, k(b, a, d, e);
         case wa:
-          return a2 = a2.get(d2.key === null ? c2 : d2.key) || null, l2(b2, a2, d2, e2);
+          return a = a.get(d.key === null ? c : d.key) || null, l(b, a, d, e);
         case Ha:
-          var f2 = d2._init;
-          return y2(a2, b2, c2, f2(d2._payload), e2);
+          var f = d._init;
+          return y(a, b, c, f(d._payload), e);
       }
-      if (eb(d2) || Ka(d2))
-        return a2 = a2.get(c2) || null, m(b2, a2, d2, e2, null);
-      Mg(b2, d2);
+      if (eb(d) || Ka(d))
+        return a = a.get(c) || null, m(b, a, d, e, null);
+      Mg(b, d);
     }
     return null;
   }
-  function n2(e2, g2, h2, k2) {
-    for (var l3 = null, m2 = null, u2 = g2, w2 = g2 = 0, x2 = null;u2 !== null && w2 < h2.length; w2++) {
-      u2.index > w2 ? (x2 = u2, u2 = null) : x2 = u2.sibling;
-      var n3 = r2(e2, u2, h2[w2], k2);
-      if (n3 === null) {
-        u2 === null && (u2 = x2);
+  function n(e, g, h, k) {
+    for (var l = null, m = null, u = g, w = g = 0, x = null;u !== null && w < h.length; w++) {
+      u.index > w ? (x = u, u = null) : x = u.sibling;
+      var n = r(e, u, h[w], k);
+      if (n === null) {
+        u === null && (u = x);
         break;
       }
-      a && u2 && n3.alternate === null && b(e2, u2);
-      g2 = f(n3, g2, w2);
-      m2 === null ? l3 = n3 : m2.sibling = n3;
-      m2 = n3;
-      u2 = x2;
+      a && u && n.alternate === null && b(e, u);
+      g = f(n, g, w);
+      m === null ? l = n : m.sibling = n;
+      m = n;
+      u = x;
     }
-    if (w2 === h2.length)
-      return c(e2, u2), I2 && tg(e2, w2), l3;
-    if (u2 === null) {
-      for (;w2 < h2.length; w2++)
-        u2 = q2(e2, h2[w2], k2), u2 !== null && (g2 = f(u2, g2, w2), m2 === null ? l3 = u2 : m2.sibling = u2, m2 = u2);
-      I2 && tg(e2, w2);
-      return l3;
+    if (w === h.length)
+      return c(e, u), I2 && tg(e, w), l;
+    if (u === null) {
+      for (;w < h.length; w++)
+        u = q(e, h[w], k), u !== null && (g = f(u, g, w), m === null ? l = u : m.sibling = u, m = u);
+      I2 && tg(e, w);
+      return l;
     }
-    for (u2 = d(e2, u2);w2 < h2.length; w2++)
-      x2 = y2(u2, e2, w2, h2[w2], k2), x2 !== null && (a && x2.alternate !== null && u2.delete(x2.key === null ? w2 : x2.key), g2 = f(x2, g2, w2), m2 === null ? l3 = x2 : m2.sibling = x2, m2 = x2);
-    a && u2.forEach(function(a2) {
-      return b(e2, a2);
+    for (u = d(e, u);w < h.length; w++)
+      x = y(u, e, w, h[w], k), x !== null && (a && x.alternate !== null && u.delete(x.key === null ? w : x.key), g = f(x, g, w), m === null ? l = x : m.sibling = x, m = x);
+    a && u.forEach(function(a) {
+      return b(e, a);
     });
-    I2 && tg(e2, w2);
-    return l3;
+    I2 && tg(e, w);
+    return l;
   }
-  function t2(e2, g2, h2, k2) {
-    var l3 = Ka(h2);
-    if (typeof l3 !== "function")
+  function t(e, g, h, k) {
+    var l = Ka(h);
+    if (typeof l !== "function")
       throw Error(p2(150));
-    h2 = l3.call(h2);
-    if (h2 == null)
+    h = l.call(h);
+    if (h == null)
       throw Error(p2(151));
-    for (var u2 = l3 = null, m2 = g2, w2 = g2 = 0, x2 = null, n3 = h2.next();m2 !== null && !n3.done; w2++, n3 = h2.next()) {
-      m2.index > w2 ? (x2 = m2, m2 = null) : x2 = m2.sibling;
-      var t3 = r2(e2, m2, n3.value, k2);
-      if (t3 === null) {
-        m2 === null && (m2 = x2);
+    for (var u = l = null, m = g, w = g = 0, x = null, n = h.next();m !== null && !n.done; w++, n = h.next()) {
+      m.index > w ? (x = m, m = null) : x = m.sibling;
+      var t = r(e, m, n.value, k);
+      if (t === null) {
+        m === null && (m = x);
         break;
       }
-      a && m2 && t3.alternate === null && b(e2, m2);
-      g2 = f(t3, g2, w2);
-      u2 === null ? l3 = t3 : u2.sibling = t3;
-      u2 = t3;
-      m2 = x2;
+      a && m && t.alternate === null && b(e, m);
+      g = f(t, g, w);
+      u === null ? l = t : u.sibling = t;
+      u = t;
+      m = x;
     }
-    if (n3.done)
-      return c(e2, m2), I2 && tg(e2, w2), l3;
-    if (m2 === null) {
-      for (;!n3.done; w2++, n3 = h2.next())
-        n3 = q2(e2, n3.value, k2), n3 !== null && (g2 = f(n3, g2, w2), u2 === null ? l3 = n3 : u2.sibling = n3, u2 = n3);
-      I2 && tg(e2, w2);
-      return l3;
+    if (n.done)
+      return c(e, m), I2 && tg(e, w), l;
+    if (m === null) {
+      for (;!n.done; w++, n = h.next())
+        n = q(e, n.value, k), n !== null && (g = f(n, g, w), u === null ? l = n : u.sibling = n, u = n);
+      I2 && tg(e, w);
+      return l;
     }
-    for (m2 = d(e2, m2);!n3.done; w2++, n3 = h2.next())
-      n3 = y2(m2, e2, w2, n3.value, k2), n3 !== null && (a && n3.alternate !== null && m2.delete(n3.key === null ? w2 : n3.key), g2 = f(n3, g2, w2), u2 === null ? l3 = n3 : u2.sibling = n3, u2 = n3);
-    a && m2.forEach(function(a2) {
-      return b(e2, a2);
+    for (m = d(e, m);!n.done; w++, n = h.next())
+      n = y(m, e, w, n.value, k), n !== null && (a && n.alternate !== null && m.delete(n.key === null ? w : n.key), g = f(n, g, w), u === null ? l = n : u.sibling = n, u = n);
+    a && m.forEach(function(a) {
+      return b(e, a);
     });
-    I2 && tg(e2, w2);
-    return l3;
+    I2 && tg(e, w);
+    return l;
   }
-  function J2(a2, d2, f2, h2) {
-    typeof f2 === "object" && f2 !== null && f2.type === ya && f2.key === null && (f2 = f2.props.children);
-    if (typeof f2 === "object" && f2 !== null) {
-      switch (f2.$$typeof) {
+  function J(a, d, f, h) {
+    typeof f === "object" && f !== null && f.type === ya && f.key === null && (f = f.props.children);
+    if (typeof f === "object" && f !== null) {
+      switch (f.$$typeof) {
         case va:
           a: {
-            for (var k2 = f2.key, l3 = d2;l3 !== null; ) {
-              if (l3.key === k2) {
-                k2 = f2.type;
-                if (k2 === ya) {
-                  if (l3.tag === 7) {
-                    c(a2, l3.sibling);
-                    d2 = e(l3, f2.props.children);
-                    d2.return = a2;
-                    a2 = d2;
+            for (var k = f.key, l = d;l !== null; ) {
+              if (l.key === k) {
+                k = f.type;
+                if (k === ya) {
+                  if (l.tag === 7) {
+                    c(a, l.sibling);
+                    d = e(l, f.props.children);
+                    d.return = a;
+                    a = d;
                     break a;
                   }
-                } else if (l3.elementType === k2 || typeof k2 === "object" && k2 !== null && k2.$$typeof === Ha && Ng(k2) === l3.type) {
-                  c(a2, l3.sibling);
-                  d2 = e(l3, f2.props);
-                  d2.ref = Lg(a2, l3, f2);
-                  d2.return = a2;
-                  a2 = d2;
+                } else if (l.elementType === k || typeof k === "object" && k !== null && k.$$typeof === Ha && Ng(k) === l.type) {
+                  c(a, l.sibling);
+                  d = e(l, f.props);
+                  d.ref = Lg(a, l, f);
+                  d.return = a;
+                  a = d;
                   break a;
                 }
-                c(a2, l3);
+                c(a, l);
                 break;
               } else
-                b(a2, l3);
-              l3 = l3.sibling;
+                b(a, l);
+              l = l.sibling;
             }
-            f2.type === ya ? (d2 = Tg(f2.props.children, a2.mode, h2, f2.key), d2.return = a2, a2 = d2) : (h2 = Rg(f2.type, f2.key, f2.props, null, a2.mode, h2), h2.ref = Lg(a2, d2, f2), h2.return = a2, a2 = h2);
+            f.type === ya ? (d = Tg(f.props.children, a.mode, h, f.key), d.return = a, a = d) : (h = Rg(f.type, f.key, f.props, null, a.mode, h), h.ref = Lg(a, d, f), h.return = a, a = h);
           }
-          return g(a2);
+          return g(a);
         case wa:
           a: {
-            for (l3 = f2.key;d2 !== null; ) {
-              if (d2.key === l3)
-                if (d2.tag === 4 && d2.stateNode.containerInfo === f2.containerInfo && d2.stateNode.implementation === f2.implementation) {
-                  c(a2, d2.sibling);
-                  d2 = e(d2, f2.children || []);
-                  d2.return = a2;
-                  a2 = d2;
+            for (l = f.key;d !== null; ) {
+              if (d.key === l)
+                if (d.tag === 4 && d.stateNode.containerInfo === f.containerInfo && d.stateNode.implementation === f.implementation) {
+                  c(a, d.sibling);
+                  d = e(d, f.children || []);
+                  d.return = a;
+                  a = d;
                   break a;
                 } else {
-                  c(a2, d2);
+                  c(a, d);
                   break;
                 }
               else
-                b(a2, d2);
-              d2 = d2.sibling;
+                b(a, d);
+              d = d.sibling;
             }
-            d2 = Sg(f2, a2.mode, h2);
-            d2.return = a2;
-            a2 = d2;
+            d = Sg(f, a.mode, h);
+            d.return = a;
+            a = d;
           }
-          return g(a2);
+          return g(a);
         case Ha:
-          return l3 = f2._init, J2(a2, d2, l3(f2._payload), h2);
+          return l = f._init, J(a, d, l(f._payload), h);
       }
-      if (eb(f2))
-        return n2(a2, d2, f2, h2);
-      if (Ka(f2))
-        return t2(a2, d2, f2, h2);
-      Mg(a2, f2);
+      if (eb(f))
+        return n(a, d, f, h);
+      if (Ka(f))
+        return t(a, d, f, h);
+      Mg(a, f);
     }
-    return typeof f2 === "string" && f2 !== "" || typeof f2 === "number" ? (f2 = "" + f2, d2 !== null && d2.tag === 6 ? (c(a2, d2.sibling), d2 = e(d2, f2), d2.return = a2, a2 = d2) : (c(a2, d2), d2 = Qg(f2, a2.mode, h2), d2.return = a2, a2 = d2), g(a2)) : c(a2, d2);
+    return typeof f === "string" && f !== "" || typeof f === "number" ? (f = "" + f, d !== null && d.tag === 6 ? (c(a, d.sibling), d = e(d, f), d.return = a, a = d) : (c(a, d), d = Qg(f, a.mode, h), d.return = a, a = d), g(a)) : c(a, d);
   }
-  return J2;
+  return J;
 }
 function $g() {
   Zg = Yg = Xg = null;
@@ -3187,7 +3243,7 @@ function oh(a, b, c) {
   }
 }
 function ph(a, b) {
-  var { updateQueue: c, alternate: d } = a;
+  var c = a.updateQueue, d = a.alternate;
   if (d !== null && (d = d.updateQueue, c === d)) {
     var e = null, f = null;
     c = c.firstBaseUpdate;
@@ -3211,26 +3267,26 @@ function ph(a, b) {
 function qh(a, b, c, d) {
   var e = a.updateQueue;
   jh = false;
-  var { firstBaseUpdate: f, lastBaseUpdate: g } = e, h = e.shared.pending;
+  var f = e.firstBaseUpdate, g = e.lastBaseUpdate, h = e.shared.pending;
   if (h !== null) {
     e.shared.pending = null;
-    var k = h, l2 = k.next;
+    var k = h, l = k.next;
     k.next = null;
-    g === null ? f = l2 : g.next = l2;
+    g === null ? f = l : g.next = l;
     g = k;
     var m = a.alternate;
-    m !== null && (m = m.updateQueue, h = m.lastBaseUpdate, h !== g && (h === null ? m.firstBaseUpdate = l2 : h.next = l2, m.lastBaseUpdate = k));
+    m !== null && (m = m.updateQueue, h = m.lastBaseUpdate, h !== g && (h === null ? m.firstBaseUpdate = l : h.next = l, m.lastBaseUpdate = k));
   }
   if (f !== null) {
-    var q2 = e.baseState;
+    var q = e.baseState;
     g = 0;
-    m = l2 = k = null;
+    m = l = k = null;
     h = f;
     do {
-      var { lane: r2, eventTime: y2 } = h;
-      if ((d & r2) === r2) {
+      var r = h.lane, y = h.eventTime;
+      if ((d & r) === r) {
         m !== null && (m = m.next = {
-          eventTime: y2,
+          eventTime: y,
           lane: 0,
           tag: h.tag,
           payload: h.payload,
@@ -3238,44 +3294,44 @@ function qh(a, b, c, d) {
           next: null
         });
         a: {
-          var n2 = a, t2 = h;
-          r2 = b;
-          y2 = c;
-          switch (t2.tag) {
+          var n = a, t = h;
+          r = b;
+          y = c;
+          switch (t.tag) {
             case 1:
-              n2 = t2.payload;
-              if (typeof n2 === "function") {
-                q2 = n2.call(y2, q2, r2);
+              n = t.payload;
+              if (typeof n === "function") {
+                q = n.call(y, q, r);
                 break a;
               }
-              q2 = n2;
+              q = n;
               break a;
             case 3:
-              n2.flags = n2.flags & -65537 | 128;
+              n.flags = n.flags & -65537 | 128;
             case 0:
-              n2 = t2.payload;
-              r2 = typeof n2 === "function" ? n2.call(y2, q2, r2) : n2;
-              if (r2 === null || r2 === undefined)
+              n = t.payload;
+              r = typeof n === "function" ? n.call(y, q, r) : n;
+              if (r === null || r === undefined)
                 break a;
-              q2 = A2({}, q2, r2);
+              q = A2({}, q, r);
               break a;
             case 2:
               jh = true;
           }
         }
-        h.callback !== null && h.lane !== 0 && (a.flags |= 64, r2 = e.effects, r2 === null ? e.effects = [h] : r2.push(h));
+        h.callback !== null && h.lane !== 0 && (a.flags |= 64, r = e.effects, r === null ? e.effects = [h] : r.push(h));
       } else
-        y2 = { eventTime: y2, lane: r2, tag: h.tag, payload: h.payload, callback: h.callback, next: null }, m === null ? (l2 = m = y2, k = q2) : m = m.next = y2, g |= r2;
+        y = { eventTime: y, lane: r, tag: h.tag, payload: h.payload, callback: h.callback, next: null }, m === null ? (l = m = y, k = q) : m = m.next = y, g |= r;
       h = h.next;
       if (h === null)
         if (h = e.shared.pending, h === null)
           break;
         else
-          r2 = h, h = r2.next, r2.next = null, e.lastBaseUpdate = r2, e.shared.pending = null;
+          r = h, h = r.next, r.next = null, e.lastBaseUpdate = r, e.shared.pending = null;
     } while (1);
-    m === null && (k = q2);
+    m === null && (k = q);
     e.baseState = k;
-    e.firstBaseUpdate = l2;
+    e.firstBaseUpdate = l;
     e.lastBaseUpdate = m;
     b = e.shared.interleaved;
     if (b !== null) {
@@ -3287,7 +3343,7 @@ function qh(a, b, c, d) {
       f === null && (e.shared.lanes = 0);
     rh |= g;
     a.lanes = g;
-    a.memoizedState = q2;
+    a.memoizedState = q;
   }
 }
 function sh(a, b, c) {
@@ -3462,25 +3518,25 @@ function Wh(a) {
   if (e !== null) {
     f = e.next;
     d = d.baseState;
-    var h = g = null, k = null, l2 = f;
+    var h = g = null, k = null, l = f;
     do {
-      var m = l2.lane;
+      var m = l.lane;
       if ((Hh & m) === m)
-        k !== null && (k = k.next = { lane: 0, action: l2.action, hasEagerState: l2.hasEagerState, eagerState: l2.eagerState, next: null }), d = l2.hasEagerState ? l2.eagerState : a(d, l2.action);
+        k !== null && (k = k.next = { lane: 0, action: l.action, hasEagerState: l.hasEagerState, eagerState: l.eagerState, next: null }), d = l.hasEagerState ? l.eagerState : a(d, l.action);
       else {
-        var q2 = {
+        var q = {
           lane: m,
-          action: l2.action,
-          hasEagerState: l2.hasEagerState,
-          eagerState: l2.eagerState,
+          action: l.action,
+          hasEagerState: l.hasEagerState,
+          eagerState: l.eagerState,
           next: null
         };
-        k === null ? (h = k = q2, g = d) : k = k.next = q2;
+        k === null ? (h = k = q, g = d) : k = k.next = q;
         M2.lanes |= m;
         rh |= m;
       }
-      l2 = l2.next;
-    } while (l2 !== null && l2 !== f);
+      l = l.next;
+    } while (l !== null && l !== f);
     k === null ? g = d : k.next = h;
     He(d, b.memoizedState) || (dh = true);
     b.memoizedState = d;
@@ -3695,7 +3751,7 @@ function ii(a, b, c) {
           b.interleaved = e;
           return;
         }
-      } catch (l2) {} finally {}
+      } catch (l) {} finally {}
     c = hh(a, b, e, d);
     c !== null && (e = R2(), gi(c, a, d, e), Bi(c, b, d));
   }
@@ -3826,8 +3882,8 @@ function Qi(a, b, c) {
   f !== null && typeof f.componentDidCatch === "function" && (c.callback = function() {
     Li(a, b);
     typeof d !== "function" && (Ri === null ? Ri = new Set([this]) : Ri.add(this));
-    var c2 = b.stack;
-    this.componentDidCatch(b.value, { componentStack: c2 !== null ? c2 : "" });
+    var c = b.stack;
+    this.componentDidCatch(b.value, { componentStack: c !== null ? c : "" });
   });
   return c;
 }
@@ -3958,34 +4014,34 @@ function hj(a, b, c, d, e) {
   else if (a === null) {
     var { stateNode: g, memoizedProps: h } = b;
     g.props = h;
-    var k = g.context, l2 = c.contextType;
-    typeof l2 === "object" && l2 !== null ? l2 = eh(l2) : (l2 = Zf(c) ? Xf : H2.current, l2 = Yf(b, l2));
-    var m = c.getDerivedStateFromProps, q2 = typeof m === "function" || typeof g.getSnapshotBeforeUpdate === "function";
-    q2 || typeof g.UNSAFE_componentWillReceiveProps !== "function" && typeof g.componentWillReceiveProps !== "function" || (h !== d || k !== l2) && Hi(b, g, d, l2);
+    var k = g.context, l = c.contextType;
+    typeof l === "object" && l !== null ? l = eh(l) : (l = Zf(c) ? Xf : H2.current, l = Yf(b, l));
+    var m = c.getDerivedStateFromProps, q = typeof m === "function" || typeof g.getSnapshotBeforeUpdate === "function";
+    q || typeof g.UNSAFE_componentWillReceiveProps !== "function" && typeof g.componentWillReceiveProps !== "function" || (h !== d || k !== l) && Hi(b, g, d, l);
     jh = false;
-    var r2 = b.memoizedState;
-    g.state = r2;
+    var r = b.memoizedState;
+    g.state = r;
     qh(b, d, g, e);
     k = b.memoizedState;
-    h !== d || r2 !== k || Wf.current || jh ? (typeof m === "function" && (Di(b, c, m, d), k = b.memoizedState), (h = jh || Fi(b, c, h, d, r2, k, l2)) ? (q2 || typeof g.UNSAFE_componentWillMount !== "function" && typeof g.componentWillMount !== "function" || (typeof g.componentWillMount === "function" && g.componentWillMount(), typeof g.UNSAFE_componentWillMount === "function" && g.UNSAFE_componentWillMount()), typeof g.componentDidMount === "function" && (b.flags |= 4194308)) : (typeof g.componentDidMount === "function" && (b.flags |= 4194308), b.memoizedProps = d, b.memoizedState = k), g.props = d, g.state = k, g.context = l2, d = h) : (typeof g.componentDidMount === "function" && (b.flags |= 4194308), d = false);
+    h !== d || r !== k || Wf.current || jh ? (typeof m === "function" && (Di(b, c, m, d), k = b.memoizedState), (h = jh || Fi(b, c, h, d, r, k, l)) ? (q || typeof g.UNSAFE_componentWillMount !== "function" && typeof g.componentWillMount !== "function" || (typeof g.componentWillMount === "function" && g.componentWillMount(), typeof g.UNSAFE_componentWillMount === "function" && g.UNSAFE_componentWillMount()), typeof g.componentDidMount === "function" && (b.flags |= 4194308)) : (typeof g.componentDidMount === "function" && (b.flags |= 4194308), b.memoizedProps = d, b.memoizedState = k), g.props = d, g.state = k, g.context = l, d = h) : (typeof g.componentDidMount === "function" && (b.flags |= 4194308), d = false);
   } else {
     g = b.stateNode;
     lh(a, b);
     h = b.memoizedProps;
-    l2 = b.type === b.elementType ? h : Ci(b.type, h);
-    g.props = l2;
-    q2 = b.pendingProps;
-    r2 = g.context;
+    l = b.type === b.elementType ? h : Ci(b.type, h);
+    g.props = l;
+    q = b.pendingProps;
+    r = g.context;
     k = c.contextType;
     typeof k === "object" && k !== null ? k = eh(k) : (k = Zf(c) ? Xf : H2.current, k = Yf(b, k));
-    var y2 = c.getDerivedStateFromProps;
-    (m = typeof y2 === "function" || typeof g.getSnapshotBeforeUpdate === "function") || typeof g.UNSAFE_componentWillReceiveProps !== "function" && typeof g.componentWillReceiveProps !== "function" || (h !== q2 || r2 !== k) && Hi(b, g, d, k);
+    var y = c.getDerivedStateFromProps;
+    (m = typeof y === "function" || typeof g.getSnapshotBeforeUpdate === "function") || typeof g.UNSAFE_componentWillReceiveProps !== "function" && typeof g.componentWillReceiveProps !== "function" || (h !== q || r !== k) && Hi(b, g, d, k);
     jh = false;
-    r2 = b.memoizedState;
-    g.state = r2;
+    r = b.memoizedState;
+    g.state = r;
     qh(b, d, g, e);
-    var n2 = b.memoizedState;
-    h !== q2 || r2 !== n2 || Wf.current || jh ? (typeof y2 === "function" && (Di(b, c, y2, d), n2 = b.memoizedState), (l2 = jh || Fi(b, c, l2, d, r2, n2, k) || false) ? (m || typeof g.UNSAFE_componentWillUpdate !== "function" && typeof g.componentWillUpdate !== "function" || (typeof g.componentWillUpdate === "function" && g.componentWillUpdate(d, n2, k), typeof g.UNSAFE_componentWillUpdate === "function" && g.UNSAFE_componentWillUpdate(d, n2, k)), typeof g.componentDidUpdate === "function" && (b.flags |= 4), typeof g.getSnapshotBeforeUpdate === "function" && (b.flags |= 1024)) : (typeof g.componentDidUpdate !== "function" || h === a.memoizedProps && r2 === a.memoizedState || (b.flags |= 4), typeof g.getSnapshotBeforeUpdate !== "function" || h === a.memoizedProps && r2 === a.memoizedState || (b.flags |= 1024), b.memoizedProps = d, b.memoizedState = n2), g.props = d, g.state = n2, g.context = k, d = l2) : (typeof g.componentDidUpdate !== "function" || h === a.memoizedProps && r2 === a.memoizedState || (b.flags |= 4), typeof g.getSnapshotBeforeUpdate !== "function" || h === a.memoizedProps && r2 === a.memoizedState || (b.flags |= 1024), d = false);
+    var n = b.memoizedState;
+    h !== q || r !== n || Wf.current || jh ? (typeof y === "function" && (Di(b, c, y, d), n = b.memoizedState), (l = jh || Fi(b, c, l, d, r, n, k) || false) ? (m || typeof g.UNSAFE_componentWillUpdate !== "function" && typeof g.componentWillUpdate !== "function" || (typeof g.componentWillUpdate === "function" && g.componentWillUpdate(d, n, k), typeof g.UNSAFE_componentWillUpdate === "function" && g.UNSAFE_componentWillUpdate(d, n, k)), typeof g.componentDidUpdate === "function" && (b.flags |= 4), typeof g.getSnapshotBeforeUpdate === "function" && (b.flags |= 1024)) : (typeof g.componentDidUpdate !== "function" || h === a.memoizedProps && r === a.memoizedState || (b.flags |= 4), typeof g.getSnapshotBeforeUpdate !== "function" || h === a.memoizedProps && r === a.memoizedState || (b.flags |= 1024), b.memoizedProps = d, b.memoizedState = n), g.props = d, g.state = n, g.context = k, d = l) : (typeof g.componentDidUpdate !== "function" || h === a.memoizedProps && r === a.memoizedState || (b.flags |= 4), typeof g.getSnapshotBeforeUpdate !== "function" || h === a.memoizedProps && r === a.memoizedState || (b.flags |= 1024), d = false);
   }
   return jj(a, b, c, d, f, e);
 }
@@ -4468,7 +4524,7 @@ function Ej(a, b, c) {
         } else {
           g = e.nodeType === 9 ? e : e.ownerDocument;
           a === "http://www.w3.org/1999/xhtml" && (a = kb(c));
-          a === "http://www.w3.org/1999/xhtml" ? c === "script" ? (a = g.createElement("div"), a.innerHTML = "<script></script>", a = a.removeChild(a.firstChild)) : typeof d.is === "string" ? a = g.createElement(c, { is: d.is }) : (a = g.createElement(c), c === "select" && (g = a, d.multiple ? g.multiple = true : d.size && (g.size = d.size))) : a = g.createElementNS(a, c);
+          a === "http://www.w3.org/1999/xhtml" ? c === "script" ? (a = g.createElement("div"), a.innerHTML = "<script><\/script>", a = a.removeChild(a.firstChild)) : typeof d.is === "string" ? a = g.createElement(c, { is: d.is }) : (a = g.createElement(c), c === "select" && (g = a, d.multiple ? g.multiple = true : d.size && (g.size = d.size))) : a = g.createElementNS(a, c);
           a[Of] = b;
           a[Pf] = d;
           zj(a, b, false, false);
@@ -4759,37 +4815,37 @@ function Oj(a, b) {
         var d = c.getSelection && c.getSelection();
         if (d && d.rangeCount !== 0) {
           c = d.anchorNode;
-          var { anchorOffset: e, focusNode: f } = d;
+          var e = d.anchorOffset, f = d.focusNode;
           d = d.focusOffset;
           try {
             c.nodeType, f.nodeType;
-          } catch (F2) {
+          } catch (F) {
             c = null;
             break a;
           }
-          var g = 0, h = -1, k = -1, l2 = 0, m = 0, q2 = a, r2 = null;
+          var g = 0, h = -1, k = -1, l = 0, m = 0, q = a, r = null;
           b:
             for (;; ) {
-              for (var y2;; ) {
-                q2 !== c || e !== 0 && q2.nodeType !== 3 || (h = g + e);
-                q2 !== f || d !== 0 && q2.nodeType !== 3 || (k = g + d);
-                q2.nodeType === 3 && (g += q2.nodeValue.length);
-                if ((y2 = q2.firstChild) === null)
+              for (var y;; ) {
+                q !== c || e !== 0 && q.nodeType !== 3 || (h = g + e);
+                q !== f || d !== 0 && q.nodeType !== 3 || (k = g + d);
+                q.nodeType === 3 && (g += q.nodeValue.length);
+                if ((y = q.firstChild) === null)
                   break;
-                r2 = q2;
-                q2 = y2;
+                r = q;
+                q = y;
               }
               for (;; ) {
-                if (q2 === a)
+                if (q === a)
                   break b;
-                r2 === c && ++l2 === e && (h = g);
-                r2 === f && ++m === d && (k = g);
-                if ((y2 = q2.nextSibling) !== null)
+                r === c && ++l === e && (h = g);
+                r === f && ++m === d && (k = g);
+                if ((y = q.nextSibling) !== null)
                   break;
-                q2 = r2;
-                r2 = q2.parentNode;
+                q = r;
+                r = q.parentNode;
               }
-              q2 = y2;
+              q = y;
             }
           c = h === -1 || k === -1 ? null : { start: h, end: k };
         } else
@@ -4807,7 +4863,7 @@ function Oj(a, b) {
       for (;V2 !== null; ) {
         b = V2;
         try {
-          var n2 = b.alternate;
+          var n = b.alternate;
           if ((b.flags & 1024) !== 0)
             switch (b.tag) {
               case 0:
@@ -4815,14 +4871,14 @@ function Oj(a, b) {
               case 15:
                 break;
               case 1:
-                if (n2 !== null) {
-                  var { memoizedProps: t2, memoizedState: J2 } = n2, x2 = b.stateNode, w2 = x2.getSnapshotBeforeUpdate(b.elementType === b.type ? t2 : Ci(b.type, t2), J2);
-                  x2.__reactInternalSnapshotBeforeUpdate = w2;
+                if (n !== null) {
+                  var t = n.memoizedProps, J = n.memoizedState, x = b.stateNode, w = x.getSnapshotBeforeUpdate(b.elementType === b.type ? t : Ci(b.type, t), J);
+                  x.__reactInternalSnapshotBeforeUpdate = w;
                 }
                 break;
               case 3:
-                var u2 = b.stateNode.containerInfo;
-                u2.nodeType === 1 ? u2.textContent = "" : u2.nodeType === 9 && u2.documentElement && u2.removeChild(u2.documentElement);
+                var u = b.stateNode.containerInfo;
+                u.nodeType === 1 ? u.textContent = "" : u.nodeType === 9 && u.documentElement && u.removeChild(u.documentElement);
                 break;
               case 5:
               case 6:
@@ -4832,8 +4888,8 @@ function Oj(a, b) {
               default:
                 throw Error(p2(163));
             }
-        } catch (F2) {
-          W2(b, b.return, F2);
+        } catch (F) {
+          W2(b, b.return, F);
         }
         a = b.sibling;
         if (a !== null) {
@@ -4843,9 +4899,9 @@ function Oj(a, b) {
         }
         V2 = b.return;
       }
-  n2 = Nj;
+  n = Nj;
   Nj = false;
-  return n2;
+  return n;
 }
 function Pj(a, b, c) {
   var d = b.updateQueue;
@@ -5018,9 +5074,9 @@ function ak(a) {
     a.updateQueue = null;
     var c = a.stateNode;
     c === null && (c = a.stateNode = new Kj);
-    b.forEach(function(b2) {
-      var d = bk.bind(null, a, b2);
-      c.has(b2) || (c.add(b2), b2.then(d, d));
+    b.forEach(function(b) {
+      var d = bk.bind(null, a, b);
+      c.has(b) || (c.add(b), b.then(d, d));
     });
   }
 }
@@ -5057,8 +5113,8 @@ function ck(a, b) {
         var k = e.alternate;
         k !== null && (k.return = null);
         e.return = null;
-      } catch (l2) {
-        W2(e, b, l2);
+      } catch (l) {
+        W2(e, b, l);
       }
     }
   if (b.subtreeFlags & 12854)
@@ -5077,13 +5133,13 @@ function dk(a, b) {
       if (d & 4) {
         try {
           Pj(3, a, a.return), Qj(3, a);
-        } catch (t2) {
-          W2(a, a.return, t2);
+        } catch (t) {
+          W2(a, a.return, t);
         }
         try {
           Pj(5, a, a.return);
-        } catch (t2) {
-          W2(a, a.return, t2);
+        } catch (t) {
+          W2(a, a.return, t);
         }
       }
       break;
@@ -5100,21 +5156,21 @@ function dk(a, b) {
         var e = a.stateNode;
         try {
           ob(e, "");
-        } catch (t2) {
-          W2(a, a.return, t2);
+        } catch (t) {
+          W2(a, a.return, t);
         }
       }
       if (d & 4 && (e = a.stateNode, e != null)) {
-        var f = a.memoizedProps, g = c !== null ? c.memoizedProps : f, h = a.type, k = a.updateQueue;
+        var f = a.memoizedProps, g = c !== null ? c.memoizedProps : f, { type: h, updateQueue: k } = a;
         a.updateQueue = null;
         if (k !== null)
           try {
             h === "input" && f.type === "radio" && f.name != null && ab(e, f);
             vb(h, g);
-            var l2 = vb(h, f);
+            var l = vb(h, f);
             for (g = 0;g < k.length; g += 2) {
-              var m = k[g], q2 = k[g + 1];
-              m === "style" ? sb(e, q2) : m === "dangerouslySetInnerHTML" ? nb(e, q2) : m === "children" ? ob(e, q2) : ta(e, m, q2, l2);
+              var m = k[g], q = k[g + 1];
+              m === "style" ? sb(e, q) : m === "dangerouslySetInnerHTML" ? nb(e, q) : m === "children" ? ob(e, q) : ta(e, m, q, l);
             }
             switch (h) {
               case "input":
@@ -5124,14 +5180,14 @@ function dk(a, b) {
                 ib(e, f);
                 break;
               case "select":
-                var r2 = e._wrapperState.wasMultiple;
+                var r = e._wrapperState.wasMultiple;
                 e._wrapperState.wasMultiple = !!f.multiple;
-                var y2 = f.value;
-                y2 != null ? fb(e, !!f.multiple, y2, false) : r2 !== !!f.multiple && (f.defaultValue != null ? fb(e, !!f.multiple, f.defaultValue, true) : fb(e, !!f.multiple, f.multiple ? [] : "", false));
+                var y = f.value;
+                y != null ? fb(e, !!f.multiple, y, false) : r !== !!f.multiple && (f.defaultValue != null ? fb(e, !!f.multiple, f.defaultValue, true) : fb(e, !!f.multiple, f.multiple ? [] : "", false));
             }
             e[Pf] = f;
-          } catch (t2) {
-            W2(a, a.return, t2);
+          } catch (t) {
+            W2(a, a.return, t);
           }
       }
       break;
@@ -5145,8 +5201,8 @@ function dk(a, b) {
         f = a.memoizedProps;
         try {
           e.nodeValue = f;
-        } catch (t2) {
-          W2(a, a.return, t2);
+        } catch (t) {
+          W2(a, a.return, t);
         }
       }
       break;
@@ -5156,8 +5212,8 @@ function dk(a, b) {
       if (d & 4 && c !== null && c.memoizedState.isDehydrated)
         try {
           bd(b.containerInfo);
-        } catch (t2) {
-          W2(a, a.return, t2);
+        } catch (t) {
+          W2(a, a.return, t);
         }
       break;
     case 4:
@@ -5173,82 +5229,82 @@ function dk(a, b) {
       break;
     case 22:
       m = c !== null && c.memoizedState !== null;
-      a.mode & 1 ? (U2 = (l2 = U2) || m, ck(b, a), U2 = l2) : ck(b, a);
+      a.mode & 1 ? (U2 = (l = U2) || m, ck(b, a), U2 = l) : ck(b, a);
       ek(a);
       if (d & 8192) {
-        l2 = a.memoizedState !== null;
-        if ((a.stateNode.isHidden = l2) && !m && (a.mode & 1) !== 0)
+        l = a.memoizedState !== null;
+        if ((a.stateNode.isHidden = l) && !m && (a.mode & 1) !== 0)
           for (V2 = a, m = a.child;m !== null; ) {
-            for (q2 = V2 = m;V2 !== null; ) {
-              r2 = V2;
-              y2 = r2.child;
-              switch (r2.tag) {
+            for (q = V2 = m;V2 !== null; ) {
+              r = V2;
+              y = r.child;
+              switch (r.tag) {
                 case 0:
                 case 11:
                 case 14:
                 case 15:
-                  Pj(4, r2, r2.return);
+                  Pj(4, r, r.return);
                   break;
                 case 1:
-                  Lj(r2, r2.return);
-                  var n2 = r2.stateNode;
-                  if (typeof n2.componentWillUnmount === "function") {
-                    d = r2;
-                    c = r2.return;
+                  Lj(r, r.return);
+                  var n = r.stateNode;
+                  if (typeof n.componentWillUnmount === "function") {
+                    d = r;
+                    c = r.return;
                     try {
-                      b = d, n2.props = b.memoizedProps, n2.state = b.memoizedState, n2.componentWillUnmount();
-                    } catch (t2) {
-                      W2(d, c, t2);
+                      b = d, n.props = b.memoizedProps, n.state = b.memoizedState, n.componentWillUnmount();
+                    } catch (t) {
+                      W2(d, c, t);
                     }
                   }
                   break;
                 case 5:
-                  Lj(r2, r2.return);
+                  Lj(r, r.return);
                   break;
                 case 22:
-                  if (r2.memoizedState !== null) {
-                    gk(q2);
+                  if (r.memoizedState !== null) {
+                    gk(q);
                     continue;
                   }
               }
-              y2 !== null ? (y2.return = r2, V2 = y2) : gk(q2);
+              y !== null ? (y.return = r, V2 = y) : gk(q);
             }
             m = m.sibling;
           }
         a:
-          for (m = null, q2 = a;; ) {
-            if (q2.tag === 5) {
+          for (m = null, q = a;; ) {
+            if (q.tag === 5) {
               if (m === null) {
-                m = q2;
+                m = q;
                 try {
-                  e = q2.stateNode, l2 ? (f = e.style, typeof f.setProperty === "function" ? f.setProperty("display", "none", "important") : f.display = "none") : (h = q2.stateNode, k = q2.memoizedProps.style, g = k !== undefined && k !== null && k.hasOwnProperty("display") ? k.display : null, h.style.display = rb("display", g));
-                } catch (t2) {
-                  W2(a, a.return, t2);
+                  e = q.stateNode, l ? (f = e.style, typeof f.setProperty === "function" ? f.setProperty("display", "none", "important") : f.display = "none") : (h = q.stateNode, k = q.memoizedProps.style, g = k !== undefined && k !== null && k.hasOwnProperty("display") ? k.display : null, h.style.display = rb("display", g));
+                } catch (t) {
+                  W2(a, a.return, t);
                 }
               }
-            } else if (q2.tag === 6) {
+            } else if (q.tag === 6) {
               if (m === null)
                 try {
-                  q2.stateNode.nodeValue = l2 ? "" : q2.memoizedProps;
-                } catch (t2) {
-                  W2(a, a.return, t2);
+                  q.stateNode.nodeValue = l ? "" : q.memoizedProps;
+                } catch (t) {
+                  W2(a, a.return, t);
                 }
-            } else if ((q2.tag !== 22 && q2.tag !== 23 || q2.memoizedState === null || q2 === a) && q2.child !== null) {
-              q2.child.return = q2;
-              q2 = q2.child;
+            } else if ((q.tag !== 22 && q.tag !== 23 || q.memoizedState === null || q === a) && q.child !== null) {
+              q.child.return = q;
+              q = q.child;
               continue;
             }
-            if (q2 === a)
+            if (q === a)
               break a;
-            for (;q2.sibling === null; ) {
-              if (q2.return === null || q2.return === a)
+            for (;q.sibling === null; ) {
+              if (q.return === null || q.return === a)
                 break a;
-              m === q2 && (m = null);
-              q2 = q2.return;
+              m === q && (m = null);
+              q = q.return;
             }
-            m === q2 && (m = null);
-            q2.sibling.return = q2.return;
-            q2 = q2.sibling;
+            m === q && (m = null);
+            q.sibling.return = q.return;
+            q = q.sibling;
           }
       }
       break;
@@ -5311,16 +5367,16 @@ function ik(a, b, c) {
       if (!g) {
         var h = e.alternate, k = h !== null && h.memoizedState !== null || U2;
         h = Jj;
-        var l2 = U2;
+        var l = U2;
         Jj = g;
-        if ((U2 = k) && !l2)
+        if ((U2 = k) && !l)
           for (V2 = e;V2 !== null; )
             g = V2, k = g.child, g.tag === 22 && g.memoizedState !== null ? jk(e) : k !== null ? (k.return = g, V2 = k) : jk(e);
         for (;f !== null; )
           V2 = f, ik(f, b, c), f = f.sibling;
         V2 = e;
         Jj = h;
-        U2 = l2;
+        U2 = l;
       }
       kk(a, b, c);
     } else
@@ -5392,12 +5448,12 @@ function kk(a) {
               break;
             case 13:
               if (b.memoizedState === null) {
-                var l2 = b.alternate;
-                if (l2 !== null) {
-                  var m = l2.memoizedState;
+                var l = b.alternate;
+                if (l !== null) {
+                  var m = l.memoizedState;
                   if (m !== null) {
-                    var q2 = m.dehydrated;
-                    q2 !== null && bd(q2);
+                    var q = m.dehydrated;
+                    q !== null && bd(q);
                   }
                 }
               }
@@ -5413,8 +5469,8 @@ function kk(a) {
               throw Error(p2(163));
           }
         U2 || b.flags & 512 && Rj(b);
-      } catch (r2) {
-        W2(b, b.return, r2);
+      } catch (r) {
+        W2(b, b.return, r);
       }
     }
     if (b === a) {
@@ -5856,39 +5912,39 @@ function Mk(a, b) {
         b = Z;
         h.flags |= 32768;
         if (k !== null && typeof k === "object" && typeof k.then === "function") {
-          var l2 = k, m = h, q2 = m.tag;
-          if ((m.mode & 1) === 0 && (q2 === 0 || q2 === 11 || q2 === 15)) {
-            var r2 = m.alternate;
-            r2 ? (m.updateQueue = r2.updateQueue, m.memoizedState = r2.memoizedState, m.lanes = r2.lanes) : (m.updateQueue = null, m.memoizedState = null);
+          var l = k, m = h, q = m.tag;
+          if ((m.mode & 1) === 0 && (q === 0 || q === 11 || q === 15)) {
+            var r = m.alternate;
+            r ? (m.updateQueue = r.updateQueue, m.memoizedState = r.memoizedState, m.lanes = r.lanes) : (m.updateQueue = null, m.memoizedState = null);
           }
-          var y2 = Ui(g);
-          if (y2 !== null) {
-            y2.flags &= -257;
-            Vi(y2, g, h, f, b);
-            y2.mode & 1 && Si(f, l2, b);
-            b = y2;
-            k = l2;
-            var n2 = b.updateQueue;
-            if (n2 === null) {
-              var t2 = new Set;
-              t2.add(k);
-              b.updateQueue = t2;
+          var y = Ui(g);
+          if (y !== null) {
+            y.flags &= -257;
+            Vi(y, g, h, f, b);
+            y.mode & 1 && Si(f, l, b);
+            b = y;
+            k = l;
+            var n = b.updateQueue;
+            if (n === null) {
+              var t = new Set;
+              t.add(k);
+              b.updateQueue = t;
             } else
-              n2.add(k);
+              n.add(k);
             break a;
           } else {
             if ((b & 1) === 0) {
-              Si(f, l2, b);
+              Si(f, l, b);
               tj();
               break a;
             }
             k = Error(p2(426));
           }
         } else if (I2 && h.mode & 1) {
-          var J2 = Ui(g);
-          if (J2 !== null) {
-            (J2.flags & 65536) === 0 && (J2.flags |= 256);
-            Vi(J2, g, h, f, b);
+          var J = Ui(g);
+          if (J !== null) {
+            (J.flags & 65536) === 0 && (J.flags |= 256);
+            Vi(J, g, h, f, b);
             Jg(Ji(k, h));
             break a;
           }
@@ -5903,18 +5959,18 @@ function Mk(a, b) {
               f.flags |= 65536;
               b &= -b;
               f.lanes |= b;
-              var x2 = Ni(f, k, b);
-              ph(f, x2);
+              var x = Ni(f, k, b);
+              ph(f, x);
               break a;
             case 1:
               h = k;
-              var { type: w2, stateNode: u2 } = f;
-              if ((f.flags & 128) === 0 && (typeof w2.getDerivedStateFromError === "function" || u2 !== null && typeof u2.componentDidCatch === "function" && (Ri === null || !Ri.has(u2)))) {
+              var w = f.type, u = f.stateNode;
+              if ((f.flags & 128) === 0 && (typeof w.getDerivedStateFromError === "function" || u !== null && typeof u.componentDidCatch === "function" && (Ri === null || !Ri.has(u)))) {
                 f.flags |= 65536;
                 b &= -b;
                 f.lanes |= b;
-                var F2 = Qi(f, h, b);
-                ph(f, F2);
+                var F = Qi(f, h, b);
+                ph(f, F);
                 break a;
               }
           }
@@ -6103,8 +6159,8 @@ function Hk() {
             var h = f.deletions;
             if (h !== null) {
               for (var k = 0;k < h.length; k++) {
-                var l2 = h[k];
-                for (V2 = l2;V2 !== null; ) {
+                var l = h[k];
+                for (V2 = l;V2 !== null; ) {
                   var m = V2;
                   switch (m.tag) {
                     case 0:
@@ -6112,37 +6168,37 @@ function Hk() {
                     case 15:
                       Pj(8, m, f);
                   }
-                  var q2 = m.child;
-                  if (q2 !== null)
-                    q2.return = m, V2 = q2;
+                  var q = m.child;
+                  if (q !== null)
+                    q.return = m, V2 = q;
                   else
                     for (;V2 !== null; ) {
                       m = V2;
-                      var { sibling: r2, return: y2 } = m;
+                      var r = m.sibling, y = m.return;
                       Sj(m);
-                      if (m === l2) {
+                      if (m === l) {
                         V2 = null;
                         break;
                       }
-                      if (r2 !== null) {
-                        r2.return = y2;
-                        V2 = r2;
+                      if (r !== null) {
+                        r.return = y;
+                        V2 = r;
                         break;
                       }
-                      V2 = y2;
+                      V2 = y;
                     }
                 }
               }
-              var n2 = f.alternate;
-              if (n2 !== null) {
-                var t2 = n2.child;
-                if (t2 !== null) {
-                  n2.child = null;
+              var n = f.alternate;
+              if (n !== null) {
+                var t = n.child;
+                if (t !== null) {
+                  n.child = null;
                   do {
-                    var J2 = t2.sibling;
-                    t2.sibling = null;
-                    t2 = J2;
-                  } while (t2 !== null);
+                    var J = t.sibling;
+                    t.sibling = null;
+                    t = J;
+                  } while (t !== null);
                 }
               }
               V2 = f;
@@ -6161,24 +6217,24 @@ function Hk() {
                     case 15:
                       Pj(9, f, f.return);
                   }
-                var x2 = f.sibling;
-                if (x2 !== null) {
-                  x2.return = f.return;
-                  V2 = x2;
+                var x = f.sibling;
+                if (x !== null) {
+                  x.return = f.return;
+                  V2 = x;
                   break b;
                 }
                 V2 = f.return;
               }
         }
-        var w2 = a.current;
-        for (V2 = w2;V2 !== null; ) {
+        var w = a.current;
+        for (V2 = w;V2 !== null; ) {
           g = V2;
-          var u2 = g.child;
-          if ((g.subtreeFlags & 2064) !== 0 && u2 !== null)
-            u2.return = g, V2 = u2;
+          var u = g.child;
+          if ((g.subtreeFlags & 2064) !== 0 && u !== null)
+            u.return = g, V2 = u;
           else
             b:
-              for (g = w2;V2 !== null; ) {
+              for (g = w;V2 !== null; ) {
                 h = V2;
                 if ((h.flags & 2048) !== 0)
                   try {
@@ -6195,10 +6251,10 @@ function Hk() {
                   V2 = null;
                   break b;
                 }
-                var F2 = h.sibling;
-                if (F2 !== null) {
-                  F2.return = h.return;
-                  V2 = F2;
+                var F = h.sibling;
+                if (F !== null) {
+                  F.return = h.return;
+                  V2 = F;
                   break b;
                 }
                 V2 = h.return;
@@ -6540,8 +6596,8 @@ function ql(a, b, c, d, e) {
     if (typeof d === "function") {
       var f = d;
       d = function() {
-        var a2 = gl(g);
-        f.call(a2);
+        var a = gl(g);
+        f.call(a);
       };
     }
     var g = el(b, d, a, 0, null, false, false, "", pl);
@@ -6556,8 +6612,8 @@ function ql(a, b, c, d, e) {
   if (typeof d === "function") {
     var h = d;
     d = function() {
-      var a2 = gl(k);
-      h.call(a2);
+      var a = gl(k);
+      h.call(a);
     };
   }
   var k = bl(a, 0, false, null, null, false, false, "", pl);
@@ -6576,8 +6632,8 @@ function rl(a, b, c, d, e) {
     if (typeof e === "function") {
       var h = e;
       e = function() {
-        var a2 = gl(g);
-        h.call(a2);
+        var a = gl(g);
+        h.call(a);
       };
     }
     fl(b, g, a, e);
@@ -6585,7 +6641,7 @@ function rl(a, b, c, d, e) {
     g = ql(c, b, a, e, d);
   return gl(g);
 }
-var aa, ca, da, ea, ia, ja, ka, la, ma, z2, ra, ua, va, wa, ya, za, Aa, Ba, Ca, Da, Ea, Fa, Ga, Ha, Ia, Ja, A2, La, Na = false, eb, mb, nb, pb, qb, tb, wb = null, yb = null, zb = null, Ab = null, Ib = false, Lb = false, Mb, Ob = false, Pb = null, Qb = false, Rb = null, Sb, ac, bc, cc, dc, B2, ec, fc, gc, hc, ic, jc, kc = null, lc = null, oc, pc, qc, rc = 64, sc = 4194304, C2 = 0, Ec, Fc, Gc, Hc, Ic, Jc = false, Kc, Lc = null, Mc = null, Nc = null, Oc, Pc, Qc, Rc, cd, dd = true, id = null, kd = null, ld = null, md = null, sd, td, ud, vd, wd, xd, yd, Ad, Bd, Cd, Dd, Ed, Fd, Gd, Hd, Id, Jd, Kd, Ld, Md, Nd, Od, Qd, Rd, Sd, Td, Ud, Vd, Wd, Xd, Yd, Zd, $d, ae, be = null, ce, de, ee, fe = false, ie = false, le, pe = null, qe = null, we = false, xe, ye, ze, He, Pe, Qe = null, Re = null, Se = null, Te = false, We, Xe, Ye, $e, af, bf, cf, df, ef, hf, jf, kf, gf, lf, mf, rf, xf, yf, Cf = null, Df = null, Ff, Gf, Hf, Jf, Nf, Of, Pf, uf, of, Qf, Rf, Sf, Tf = -1, Vf, H2, Wf, Xf, eg = null, fg = false, gg = false, kg, lg = 0, mg = null, ng = 0, og, pg = 0, qg = null, rg = 1, sg = "", xg = null, yg = null, I2 = false, zg = null, Kg, Ug, Vg, Wg, Xg = null, Yg = null, Zg = null, fh = null, jh = false, th, uh, vh, wh, L2, Dh, Fh, Gh, Hh = 0, M2 = null, N2 = null, O2 = null, Ih = false, Jh = false, Kh = 0, Lh = 0, Rh, Oh, Ph, Qh, Ei, Mi, Wi, dh = false, mj, zj, Aj, Bj, Cj, Jj = false, U2 = false, Kj, V2 = null, Nj = false, X2 = null, Xj = false, lk, mk, nk, ok, K2 = 0, Q2 = null, Y = null, Z = 0, fj = 0, ej, T2 = 0, pk = null, rh = 0, qk = 0, rk = 0, sk = null, tk = null, fk = 0, Gj = Infinity, uk = null, Oi = false, Pi = null, Ri = null, vk = false, wk = null, xk = 0, yk = 0, zk = null, Ak = -1, Bk = 0, Vk, kl, sl, tl, ul, vl, $__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED2, $createPortal = function(a, b) {
+var aa, ca, da, ea, ia, ja, ka, la, ma, z2, ra, ua, va, wa, ya, za, Aa, Ba, Ca, Da, Ea, Fa, Ga, Ha, Ia, Ja, A2, La, Na, eb, mb, nb, pb, qb, tb, wb, yb, zb, Ab, Ib, Lb, Mb, Ob, Pb, Qb, Rb, Sb, ac, bc, cc, dc, B2, ec, fc, gc, hc, ic, jc, kc, lc, oc, pc, qc, rc, sc, C2, Ec, Fc, Gc, Hc, Ic, Jc, Kc, Lc, Mc, Nc, Oc, Pc, Qc, Rc, cd, dd, id, kd, ld, md, sd, td, ud, vd, wd, xd, yd, Ad, Bd, Cd, Dd, Ed, Fd, Gd, Hd, Id, Jd, Kd, Ld, Md, Nd, Od, Qd, Rd, Sd, Td, Ud, Vd, Wd, Xd, Yd, Zd, $d, ae, be, ce, de, ee, fe, ie, le, pe, qe, we, xe, ye, ze, He, Pe, Qe, Re, Se, Te, We, Xe, Ye, $e, af, bf, cf, df, ef, hf, jf, kf, gf, lf, mf, rf, xf, yf, Cf, Df, Ff, Gf, Hf, Jf, Nf, Of, Pf, uf, of, Qf, Rf, Sf, Tf, Vf, H2, Wf, Xf, eg, fg, gg, kg, lg, mg, ng, og, pg, qg, rg, sg, xg, yg, I2, zg, Kg, Ug, Vg, Wg, Xg, Yg, Zg, fh, jh, th, uh, vh, wh, L2, Dh, Fh, Gh, Hh, M2, N2, O2, Ih, Jh, Kh, Lh, Rh, Oh, Ph, Qh, Ei, Mi, Wi, dh, mj, zj, Aj, Bj, Cj, Jj, U2, Kj, V2, Nj, X2, Xj, lk, mk, nk, ok, K2, Q2, Y, Z, fj, ej, T2, pk, rh, qk, rk, sk, tk, fk, Gj, uk, Oi, Pi, Ri, vk, wk, xk, yk, zk, Ak, Bk, Vk, kl, sl, tl, ul, vl, $__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED2, $createPortal = function(a, b) {
   var c = 2 < arguments.length && arguments[2] !== undefined ? arguments[2] : null;
   if (!nl(b))
     throw Error(p2(200));
@@ -6653,8 +6709,8 @@ var aa, ca, da, ea, ia, ja, ka, la, ma, z2, ra, ua, va, wa, ya, za, Aa, Ba, Ca, 
   return rl(a, b, c, false, d);
 }, $version2 = "18.3.1-next-f1338f8080-20240426";
 var init_react_dom_production_min = __esm(() => {
-  aa = __toESM(require_react(), 1);
-  ca = __toESM(require_scheduler(), 1);
+  aa = __toESM(require_react());
+  ca = __toESM(require_scheduler());
   da = new Set;
   ea = {};
   ia = !(typeof window === "undefined" || typeof window.document === "undefined" || typeof window.document.createElement === "undefined");
@@ -6732,6 +6788,7 @@ var init_react_dom_production_min = __esm(() => {
   Symbol.for("react.tracing_marker");
   Ja = Symbol.iterator;
   A2 = Object.assign;
+  Na = false;
   eb = Array.isArray;
   nb = function(a) {
     return typeof MSApp !== "undefined" && MSApp.execUnsafeLocalFunction ? function(b, c, d, e) {
@@ -6804,6 +6861,12 @@ var init_react_dom_production_min = __esm(() => {
     });
   });
   tb = A2({ menuitem: true }, { area: true, base: true, br: true, col: true, embed: true, hr: true, img: true, input: true, keygen: true, link: true, meta: true, param: true, source: true, track: true, wbr: true });
+  wb = null;
+  yb = null;
+  zb = null;
+  Ab = null;
+  Ib = false;
+  Lb = false;
   if (ia)
     try {
       Mb = {};
@@ -6815,6 +6878,10 @@ var init_react_dom_production_min = __esm(() => {
     } catch (a) {
       Lb = false;
     }
+  Ob = false;
+  Pb = null;
+  Qb = false;
+  Rb = null;
   Sb = { onError: function(a) {
     Ob = true;
     Pb = a;
@@ -6830,15 +6897,29 @@ var init_react_dom_production_min = __esm(() => {
   hc = ca.unstable_NormalPriority;
   ic = ca.unstable_LowPriority;
   jc = ca.unstable_IdlePriority;
+  kc = null;
+  lc = null;
   oc = Math.clz32 ? Math.clz32 : nc;
   pc = Math.log;
   qc = Math.LN2;
+  rc = 64;
+  sc = 4194304;
+  C2 = 0;
+  Jc = false;
   Kc = [];
+  Lc = null;
+  Mc = null;
+  Nc = null;
   Oc = new Map;
   Pc = new Map;
   Qc = [];
   Rc = "mousedown mouseup touchcancel touchend touchstart auxclick dblclick pointercancel pointerdown pointerup dragend dragstart drop compositionend compositionstart keydown keypress keyup input textInput copy cut paste click change contextmenu reset submit".split(" ");
   cd = ua.ReactCurrentBatchConfig;
+  dd = true;
+  id = null;
+  kd = null;
+  ld = null;
+  md = null;
   sd = { eventPhase: 0, bubbles: 0, cancelable: 0, timeStamp: function(a) {
     return a.timeStamp || Date.now();
   }, defaultPrevented: 0, isTrusted: 0 };
@@ -6944,10 +7025,10 @@ var init_react_dom_production_min = __esm(() => {
   Xd = rd(Wd);
   Yd = A2({}, Ad, {
     deltaX: function(a) {
-      return "deltaX" in a ? a.deltaX : ("wheelDeltaX" in a) ? -a.wheelDeltaX : 0;
+      return "deltaX" in a ? a.deltaX : "wheelDeltaX" in a ? -a.wheelDeltaX : 0;
     },
     deltaY: function(a) {
-      return "deltaY" in a ? a.deltaY : ("wheelDeltaY" in a) ? -a.wheelDeltaY : ("wheelDelta" in a) ? -a.wheelDelta : 0;
+      return "deltaY" in a ? a.deltaY : "wheelDeltaY" in a ? -a.wheelDeltaY : "wheelDelta" in a ? -a.wheelDelta : 0;
     },
     deltaZ: 0,
     deltaMode: 0
@@ -6955,11 +7036,17 @@ var init_react_dom_production_min = __esm(() => {
   Zd = rd(Yd);
   $d = [9, 13, 27, 32];
   ae = ia && "CompositionEvent" in window;
+  be = null;
   ia && "documentMode" in document && (be = document.documentMode);
   ce = ia && "TextEvent" in window && !be;
   de = ia && (!ae || be && 8 < be && 11 >= be);
   ee = String.fromCharCode(32);
+  fe = false;
+  ie = false;
   le = { color: true, date: true, datetime: true, "datetime-local": true, email: true, month: true, number: true, password: true, range: true, search: true, tel: true, text: true, time: true, url: true, week: true };
+  pe = null;
+  qe = null;
+  we = false;
   if (ia) {
     if (ia) {
       ye = "oninput" in document;
@@ -6975,6 +7062,10 @@ var init_react_dom_production_min = __esm(() => {
   }
   He = typeof Object.is === "function" ? Object.is : Ge;
   Pe = ia && "documentMode" in document && 11 >= document.documentMode;
+  Qe = null;
+  Re = null;
+  Se = null;
+  Te = false;
   We = { animationend: Ve("Animation", "AnimationEnd"), animationiteration: Ve("Animation", "AnimationIteration"), animationstart: Ve("Animation", "AnimationStart"), transitionend: Ve("Transition", "TransitionEnd") };
   Xe = {};
   Ye = {};
@@ -7011,6 +7102,8 @@ var init_react_dom_production_min = __esm(() => {
   rf = "_reactListening" + Math.random().toString(36).slice(2);
   xf = /\r\n?/g;
   yf = /\u0000|\uFFFD/g;
+  Cf = null;
+  Df = null;
   Ff = typeof setTimeout === "function" ? setTimeout : undefined;
   Gf = typeof clearTimeout === "function" ? clearTimeout : undefined;
   Hf = typeof Promise === "function" ? Promise : undefined;
@@ -7025,16 +7118,36 @@ var init_react_dom_production_min = __esm(() => {
   Qf = "__reactListeners$" + Nf;
   Rf = "__reactHandles$" + Nf;
   Sf = [];
+  Tf = -1;
   Vf = {};
   H2 = Uf(Vf);
   Wf = Uf(false);
   Xf = Vf;
+  eg = null;
+  fg = false;
+  gg = false;
   kg = [];
+  lg = 0;
+  mg = null;
+  ng = 0;
   og = [];
+  pg = 0;
+  qg = null;
+  rg = 1;
+  sg = "";
+  xg = null;
+  yg = null;
+  I2 = false;
+  zg = null;
   Kg = ua.ReactCurrentBatchConfig;
   Ug = Og(true);
   Vg = Og(false);
   Wg = Uf(null);
+  Xg = null;
+  Yg = null;
+  Zg = null;
+  fh = null;
+  jh = false;
   th = {};
   uh = Uf(th);
   vh = Uf(th);
@@ -7043,6 +7156,14 @@ var init_react_dom_production_min = __esm(() => {
   Dh = [];
   Fh = ua.ReactCurrentDispatcher;
   Gh = ua.ReactCurrentBatchConfig;
+  Hh = 0;
+  M2 = null;
+  N2 = null;
+  O2 = null;
+  Ih = false;
+  Jh = false;
+  Kh = 0;
+  Lh = 0;
   Rh = { readContext: eh, useCallback: P2, useContext: P2, useEffect: P2, useImperativeHandle: P2, useInsertionEffect: P2, useLayoutEffect: P2, useMemo: P2, useReducer: P2, useRef: P2, useState: P2, useDebugValue: P2, useDeferredValue: P2, useTransition: P2, useMutableSource: P2, useSyncExternalStore: P2, useId: P2, unstable_isNewReconciler: false };
   Oh = { readContext: eh, useCallback: function(a, b) {
     Th().memoizedState = [a, b === undefined ? null : b];
@@ -7176,6 +7297,7 @@ var init_react_dom_production_min = __esm(() => {
   } };
   Mi = typeof WeakMap === "function" ? WeakMap : Map;
   Wi = ua.ReactCurrentOwner;
+  dh = false;
   mj = { dehydrated: null, treeContext: null, retryLane: 0 };
   zj = function(a, b) {
     for (var c = b.child;c !== null; ) {
@@ -7226,44 +7348,75 @@ var init_react_dom_production_min = __esm(() => {
       ub(c, d);
       var g;
       c = null;
-      for (l2 in e)
-        if (!d.hasOwnProperty(l2) && e.hasOwnProperty(l2) && e[l2] != null)
-          if (l2 === "style") {
-            var h = e[l2];
+      for (l in e)
+        if (!d.hasOwnProperty(l) && e.hasOwnProperty(l) && e[l] != null)
+          if (l === "style") {
+            var h = e[l];
             for (g in h)
               h.hasOwnProperty(g) && (c || (c = {}), c[g] = "");
           } else
-            l2 !== "dangerouslySetInnerHTML" && l2 !== "children" && l2 !== "suppressContentEditableWarning" && l2 !== "suppressHydrationWarning" && l2 !== "autoFocus" && (ea.hasOwnProperty(l2) ? f || (f = []) : (f = f || []).push(l2, null));
-      for (l2 in d) {
-        var k = d[l2];
-        h = e != null ? e[l2] : undefined;
-        if (d.hasOwnProperty(l2) && k !== h && (k != null || h != null))
-          if (l2 === "style")
+            l !== "dangerouslySetInnerHTML" && l !== "children" && l !== "suppressContentEditableWarning" && l !== "suppressHydrationWarning" && l !== "autoFocus" && (ea.hasOwnProperty(l) ? f || (f = []) : (f = f || []).push(l, null));
+      for (l in d) {
+        var k = d[l];
+        h = e != null ? e[l] : undefined;
+        if (d.hasOwnProperty(l) && k !== h && (k != null || h != null))
+          if (l === "style")
             if (h) {
               for (g in h)
                 !h.hasOwnProperty(g) || k && k.hasOwnProperty(g) || (c || (c = {}), c[g] = "");
               for (g in k)
                 k.hasOwnProperty(g) && h[g] !== k[g] && (c || (c = {}), c[g] = k[g]);
             } else
-              c || (f || (f = []), f.push(l2, c)), c = k;
+              c || (f || (f = []), f.push(l, c)), c = k;
           else
-            l2 === "dangerouslySetInnerHTML" ? (k = k ? k.__html : undefined, h = h ? h.__html : undefined, k != null && h !== k && (f = f || []).push(l2, k)) : l2 === "children" ? typeof k !== "string" && typeof k !== "number" || (f = f || []).push(l2, "" + k) : l2 !== "suppressContentEditableWarning" && l2 !== "suppressHydrationWarning" && (ea.hasOwnProperty(l2) ? (k != null && l2 === "onScroll" && D2("scroll", a), f || h === k || (f = [])) : (f = f || []).push(l2, k));
+            l === "dangerouslySetInnerHTML" ? (k = k ? k.__html : undefined, h = h ? h.__html : undefined, k != null && h !== k && (f = f || []).push(l, k)) : l === "children" ? typeof k !== "string" && typeof k !== "number" || (f = f || []).push(l, "" + k) : l !== "suppressContentEditableWarning" && l !== "suppressHydrationWarning" && (ea.hasOwnProperty(l) ? (k != null && l === "onScroll" && D2("scroll", a), f || h === k || (f = [])) : (f = f || []).push(l, k));
       }
       c && (f = f || []).push("style", c);
-      var l2 = f;
-      if (b.updateQueue = l2)
+      var l = f;
+      if (b.updateQueue = l)
         b.flags |= 4;
     }
   };
   Cj = function(a, b, c, d) {
     c !== d && (b.flags |= 4);
   };
+  Jj = false;
+  U2 = false;
   Kj = typeof WeakSet === "function" ? WeakSet : Set;
+  V2 = null;
+  Nj = false;
+  X2 = null;
+  Xj = false;
   lk = Math.ceil;
   mk = ua.ReactCurrentDispatcher;
   nk = ua.ReactCurrentOwner;
   ok = ua.ReactCurrentBatchConfig;
+  K2 = 0;
+  Q2 = null;
+  Y = null;
+  Z = 0;
+  fj = 0;
   ej = Uf(0);
+  T2 = 0;
+  pk = null;
+  rh = 0;
+  qk = 0;
+  rk = 0;
+  sk = null;
+  tk = null;
+  fk = 0;
+  Gj = Infinity;
+  uk = null;
+  Oi = false;
+  Pi = null;
+  Ri = null;
+  vk = false;
+  wk = null;
+  xk = 0;
+  yk = 0;
+  zk = null;
+  Ak = -1;
+  Bk = 0;
   Vk = function(a, b, c) {
     if (a !== null)
       if (a.memoizedProps !== b.pendingProps || Wf.current)
@@ -7394,12 +7547,12 @@ var init_react_dom_production_min = __esm(() => {
                       if (f.tag === 1) {
                         k = mh(-1, c & -c);
                         k.tag = 2;
-                        var l2 = f.updateQueue;
-                        if (l2 !== null) {
-                          l2 = l2.shared;
-                          var m = l2.pending;
+                        var l = f.updateQueue;
+                        if (l !== null) {
+                          l = l.shared;
+                          var m = l.pending;
                           m === null ? k.next = k : (k.next = m.next, m.next = k);
-                          l2.pending = k;
+                          l.pending = k;
                         }
                       }
                       f.lanes |= c;
@@ -7502,10 +7655,10 @@ var init_react_dom_production_min = __esm(() => {
         break;
       case 13:
         Rk(function() {
-          var b2 = ih(a, 1);
-          if (b2 !== null) {
-            var c2 = R2();
-            gi(b2, a, 1, c2);
+          var b = ih(a, 1);
+          if (b !== null) {
+            var c = R2();
+            gi(b, a, 1, c);
           }
         }), il(a, 1);
     }
@@ -7588,7 +7741,7 @@ var init_react_dom_production_min = __esm(() => {
   $unstable_batchedUpdates = Qk;
 });
 
-// ../../apps/web/node_modules/react-dom/index.js
+// apps/web/node_modules/react-dom/index.js
 var require_react_dom = __commonJS(function(exports, module) {
   init_react_dom_production_min();
   function checkDCE() {
@@ -7608,7 +7761,7 @@ var require_react_dom = __commonJS(function(exports, module) {
   }
 });
 
-// ../../apps/web/node_modules/react-dom/client.js
+// apps/web/node_modules/react-dom/client.js
 var require_client = __commonJS(function(exports) {
   var m = __toESM(require_react_dom());
   if (true) {
@@ -7618,12 +7771,16 @@ var require_client = __commonJS(function(exports) {
   var i;
 });
 
-// ../../node_modules/.bun/react@18.3.1/node_modules/react/cjs/react-jsx-runtime.production.min.js
+// node_modules/.bun/react@18.3.1/node_modules/react/cjs/react-jsx-runtime.production.min.js
 var exports_react_jsx_runtime_production_min = {};
-__export(exports_react_jsx_runtime_production_min, {
+__exportCjs(exports_react_jsx_runtime_production_min, {
   Fragment: () => $Fragment2,
   jsx: () => $jsx,
   jsxs: () => $jsxs
+}, {
+  Fragment: (value3) => $Fragment2 = value3,
+  jsx: (value3) => $jsx = value3,
+  jsxs: (value3) => $jsxs = value3
 });
 function q2(c, a, g) {
   var b, d = {}, e = null, h = null;
@@ -7639,7 +7796,7 @@ function q2(c, a, g) {
 }
 var f, k, l2, m, n2, p3, $Fragment2, $jsx, $jsxs;
 var init_react_jsx_runtime_production_min = __esm(() => {
-  f = __toESM(require_react(), 1);
+  f = __toESM(require_react());
   k = Symbol.for("react.element");
   l2 = Symbol.for("react.fragment");
   m = Object.prototype.hasOwnProperty;
@@ -7650,7 +7807,7 @@ var init_react_jsx_runtime_production_min = __esm(() => {
   $jsxs = q2;
 });
 
-// ../../apps/web/node_modules/react/jsx-runtime.js
+// apps/web/node_modules/react/jsx-runtime.js
 var require_jsx_runtime = __commonJS(function(exports, module) {
   init_react_jsx_runtime_production_min();
   if (true) {
@@ -7658,12 +7815,12 @@ var require_jsx_runtime = __commonJS(function(exports, module) {
   }
 });
 
-// panel-app.tsx
+// browser-helper/extension/panel-app.tsx
 var import_react17 = __toESM(require_react(), 1);
 var import_react_dom = __toESM(require_react_dom(), 1);
 var import_client = __toESM(require_client(), 1);
 
-// ../../packages/components/src/store.ts
+// packages/components/src/store.ts
 var import_react = __toESM(require_react(), 1);
 function useSnapshotStore(adapter) {
   const subscribe = import_react.useCallback((onStoreChange) => adapter.subscribe(onStoreChange), [adapter]);
@@ -7708,7 +7865,7 @@ function createMemoryStoreAdapter(initial) {
     listenerCount: () => listeners.size
   };
 }
-// ../../packages/components/src/StatusBadge.tsx
+// packages/components/src/StatusBadge.tsx
 var jsx_runtime = __toESM(require_jsx_runtime(), 1);
 var STATUS_DESCRIPTORS = {
   LocalSaved: { label: "Saved locally", tone: "neutral" },
@@ -7937,7 +8094,7 @@ function EmptyState({
     ]
   });
 }
-// ../../packages/components/src/RatingControl.tsx
+// packages/components/src/RatingControl.tsx
 var import_react2 = __toESM(require_react(), 1);
 var jsx_runtime2 = __toESM(require_jsx_runtime(), 1);
 function describeRating100(rating100) {
@@ -8111,7 +8268,7 @@ function RatingControl({
     ]
   });
 }
-// ../../packages/components/src/ProgressRow.tsx
+// packages/components/src/ProgressRow.tsx
 var import_react3 = __toESM(require_react(), 1);
 var jsx_runtime3 = __toESM(require_jsx_runtime(), 1);
 var ETA_BLOCKING_REASONS = new Set([
@@ -8660,19 +8817,19 @@ function ProgressRow({
     ]
   });
 }
-// ../../packages/components/src/LayoutPrimitives.tsx
+// packages/components/src/LayoutPrimitives.tsx
 var import_react4 = __toESM(require_react(), 1);
 var jsx_runtime4 = __toESM(require_jsx_runtime(), 1);
 function isEditableEventTarget(target) {
   if (!target || typeof target !== "object")
     return false;
-  const el2 = target;
-  const tag = el2.tagName?.toUpperCase();
+  const el = target;
+  const tag = el.tagName?.toUpperCase();
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")
     return true;
-  if (el2.isContentEditable)
+  if (el.isContentEditable)
     return true;
-  if (el2.getAttribute?.("contenteditable") === "true")
+  if (el.getAttribute?.("contenteditable") === "true")
     return true;
   return false;
 }
@@ -8834,7 +8991,7 @@ function VirtualListHeader({
     })
   });
 }
-// ../../packages/components/src/VirtualizedList.tsx
+// packages/components/src/VirtualizedList.tsx
 var import_react5 = __toESM(require_react(), 1);
 var jsx_runtime5 = __toESM(require_jsx_runtime(), 1);
 var DEFAULT_ROW_HEIGHT = 40;
@@ -8924,28 +9081,28 @@ function buildVirtualListLayout({
 }
 function findFirstEntryAfter(entries, offset) {
   let lo = 0;
-  let hi2 = entries.length;
-  while (lo < hi2) {
-    const mid = lo + hi2 >>> 1;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = lo + hi >>> 1;
     const entry = entries[mid];
     if (entry.top + entry.height <= offset) {
       lo = mid + 1;
     } else {
-      hi2 = mid;
+      hi = mid;
     }
   }
   return lo;
 }
 function findFirstEntryAtOrAfter(entries, offset) {
   let lo = 0;
-  let hi2 = entries.length;
-  while (lo < hi2) {
-    const mid = lo + hi2 >>> 1;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = lo + hi >>> 1;
     const entry = entries[mid];
     if (entry.top < offset) {
       lo = mid + 1;
     } else {
-      hi2 = mid;
+      hi = mid;
     }
   }
   return lo;
@@ -9219,13 +9376,13 @@ function VirtualizedList({
   const lastKey = itemKeys.length > 0 ? itemKeys[itemKeys.length - 1] ?? null : null;
   const windowBoundaryIdentity = `${String(generation)}:${firstKey ?? ""}:${lastKey ?? ""}`;
   import_react5.useEffect(() => {
-    const el2 = scrollContainerRef.current;
-    if (!el2)
+    const el = scrollContainerRef.current;
+    if (!el)
       return;
     const measure = () => {
-      if (el2.clientHeight > 0 && el2.clientHeight !== viewportHeightRef.current) {
-        viewportHeightRef.current = el2.clientHeight;
-        setViewportHeight(el2.clientHeight);
+      if (el.clientHeight > 0 && el.clientHeight !== viewportHeightRef.current) {
+        viewportHeightRef.current = el.clientHeight;
+        setViewportHeight(el.clientHeight);
       }
     };
     measure();
@@ -9234,13 +9391,13 @@ function VirtualizedList({
     }
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
-      const nextHeight = entry?.contentRect?.height ?? el2.clientHeight;
+      const nextHeight = entry?.contentRect?.height ?? el.clientHeight;
       if (nextHeight > 0 && nextHeight !== viewportHeightRef.current) {
         viewportHeightRef.current = nextHeight;
         setViewportHeight(nextHeight);
       }
     });
-    observer.observe(el2);
+    observer.observe(el);
     return () => {
       observer.disconnect();
     };
@@ -9280,9 +9437,9 @@ function VirtualizedList({
     };
   }, [stickyHeader, stickyHeaderHeight]);
   import_react5.useLayoutEffect(() => {
-    const el2 = scrollContainerRef.current;
+    const el = scrollContainerRef.current;
     let appliedScrollTop = null;
-    const liveContainerHeight = el2 && el2.clientHeight > 0 ? el2.clientHeight : viewportHeightRef.current;
+    const liveContainerHeight = el && el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current;
     const liveEffectiveViewport = Math.max(0, liveContainerHeight - effectiveStickyHeight);
     const maxScrollTop = Math.max(0, layout.totalHeight - liveEffectiveViewport);
     if (restoreAnchor && restoreAnchor.token !== lastAppliedRestoreTokenRef.current) {
@@ -9318,11 +9475,11 @@ function VirtualizedList({
     if (appliedScrollTop !== null) {
       suppressAutoPaginationRef.current = true;
       let actualScrollTop = appliedScrollTop;
-      if (el2) {
-        if (el2.scrollTop !== appliedScrollTop) {
-          el2.scrollTop = appliedScrollTop;
+      if (el) {
+        if (el.scrollTop !== appliedScrollTop) {
+          el.scrollTop = appliedScrollTop;
         }
-        actualScrollTop = Math.max(0, Math.min(el2.scrollTop, maxScrollTop));
+        actualScrollTop = Math.max(0, Math.min(el.scrollTop, maxScrollTop));
       }
       scrollTopRef.current = actualScrollTop;
       setScrollTop(actualScrollTop);
@@ -9650,7 +9807,7 @@ function VirtualizedList({
     ]
   });
 }
-// ../../packages/components/src/VirtualizedGrid.tsx
+// packages/components/src/VirtualizedGrid.tsx
 var import_react6 = __toESM(require_react(), 1);
 var jsx_runtime6 = __toESM(require_jsx_runtime(), 1);
 var DEFAULT_TILE_WIDTH = 180;
@@ -9974,11 +10131,11 @@ function VirtualizedGrid({
   const lastKey = itemKeys.length > 0 ? itemKeys[itemKeys.length - 1] ?? null : null;
   const windowBoundaryIdentity = `${String(generation)}:${firstKey ?? ""}:${lastKey ?? ""}`;
   import_react6.useEffect(() => {
-    const el2 = scrollContainerRef.current;
-    if (!el2)
+    const el = scrollContainerRef.current;
+    if (!el)
       return;
-    const updateSize = (w2, h) => {
-      const nextWidth = w2 > 0 ? w2 : containerSizeRef.current.width;
+    const updateSize = (w, h) => {
+      const nextWidth = w > 0 ? w : containerSizeRef.current.width;
       const nextHeight = h > 0 ? h : containerSizeRef.current.height;
       if (nextWidth !== containerSizeRef.current.width || nextHeight !== containerSizeRef.current.height) {
         const next = { width: nextWidth, height: nextHeight };
@@ -9986,23 +10143,23 @@ function VirtualizedGrid({
         setContainerSize(next);
       }
     };
-    updateSize(el2.clientWidth, el2.clientHeight);
+    updateSize(el.clientWidth, el.clientHeight);
     if (typeof ResizeObserver === "undefined") {
       return;
     }
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
-      updateSize(entry?.contentRect?.width ?? el2.clientWidth, entry?.contentRect?.height ?? el2.clientHeight);
+      updateSize(entry?.contentRect?.width ?? el.clientWidth, entry?.contentRect?.height ?? el.clientHeight);
     });
-    observer.observe(el2);
+    observer.observe(el);
     return () => {
       observer.disconnect();
     };
   }, []);
   import_react6.useLayoutEffect(() => {
-    const el2 = scrollContainerRef.current;
+    const el = scrollContainerRef.current;
     let appliedScrollTop = null;
-    const liveViewportHeight = el2 && el2.clientHeight > 0 ? el2.clientHeight : containerSizeRef.current.height;
+    const liveViewportHeight = el && el.clientHeight > 0 ? el.clientHeight : containerSizeRef.current.height;
     const maxScrollTop = Math.max(0, metrics.totalHeight - liveViewportHeight);
     const prev = prevStateRef.current;
     if (prev && prev.generation !== generation) {
@@ -10075,11 +10232,11 @@ function VirtualizedGrid({
     if (appliedScrollTop !== null) {
       suppressAutoPaginationRef.current = true;
       let actualScrollTop = appliedScrollTop;
-      if (el2) {
-        if (el2.scrollTop !== appliedScrollTop) {
-          el2.scrollTop = appliedScrollTop;
+      if (el) {
+        if (el.scrollTop !== appliedScrollTop) {
+          el.scrollTop = appliedScrollTop;
         }
-        actualScrollTop = Math.max(0, Math.min(el2.scrollTop, maxScrollTop));
+        actualScrollTop = Math.max(0, Math.min(el.scrollTop, maxScrollTop));
       }
       scrollTopRef.current = actualScrollTop;
       setScrollTop(actualScrollTop);
@@ -10332,8 +10489,8 @@ function VirtualizedGrid({
       continue;
     const row = Math.floor(idx / metrics.columnCount);
     const col = idx % metrics.columnCount;
-    const x2 = metrics.padding + col * (metrics.tileWidth + metrics.gap);
-    const y2 = metrics.padding + row * metrics.rowPitch;
+    const x = metrics.padding + col * (metrics.tileWidth + metrics.gap);
+    const y = metrics.padding + row * metrics.rowPitch;
     const isSelected = selectedKey === key;
     renderedTiles.push(/* @__PURE__ */ jsx_runtime6.jsx("div", {
       role: "option",
@@ -10347,7 +10504,7 @@ function VirtualizedGrid({
       style: {
         width: `${metrics.tileWidth}px`,
         height: `${metrics.tileHeight}px`,
-        transform: `translate3d(${x2}px, ${y2}px, 0)`
+        transform: `translate3d(${x}px, ${y}px, 0)`
       },
       onClick: () => onSelectKey?.(key, item, idx),
       onDoubleClick: () => onActivateKey?.(key, item, idx),
@@ -10382,11 +10539,11 @@ function VirtualizedGrid({
     })
   });
 }
-// ../../packages/components/src/SplitPaneTree.tsx
+// packages/components/src/SplitPaneTree.tsx
 var import_react7 = __toESM(require_react(), 1);
-// ../../packages/components/src/SidebarNav.tsx
+// packages/components/src/SidebarNav.tsx
 var import_react8 = __toESM(require_react(), 1);
-// ../../packages/panels/src/types.ts
+// packages/panels/src/types.ts
 var MAX_U64 = 18446744073709551615n;
 function normalizePeerId(peerId) {
   if (typeof peerId === "string") {
@@ -10458,7 +10615,7 @@ function normalizeUndoToken(token) {
     confirmed_version: normalizeItemVersion(token.confirmed_version)
   };
 }
-// ../../packages/panels/src/format.ts
+// packages/panels/src/format.ts
 function generateUuidV7() {
   const bytes = new Uint8Array(16);
   const cryptoObj = typeof globalThis !== "undefined" && "crypto" in globalThis ? globalThis.crypto : undefined;
@@ -10484,7 +10641,7 @@ function generateUuidV7() {
   }
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
-// ../../packages/panels/src/BatchSummaryCard.tsx
+// packages/panels/src/BatchSummaryCard.tsx
 var jsx_runtime7 = __toESM(require_jsx_runtime(), 1);
 function resolveDistinctBatchFileCount(batch) {
   return batch.has_authoritative_summary ? Math.max(batch.imported_file_total, batch.imported_file_ids.length) : batch.imported_file_ids.length;
@@ -10785,10 +10942,10 @@ function BatchSummaryCard({
     ]
   });
 }
-// ../../packages/panels/src/ViewBrowserPanel.tsx
+// packages/panels/src/ViewBrowserPanel.tsx
 var import_react10 = __toESM(require_react(), 1);
 
-// ../../packages/panels/src/useSnapshotInput.ts
+// packages/panels/src/useSnapshotInput.ts
 var import_react9 = __toESM(require_react(), 1);
 var NOOP_UNSUBSCRIBE = () => {};
 var NOOP_SUBSCRIBE = () => NOOP_UNSUBSCRIBE;
@@ -10803,7 +10960,7 @@ function useSnapshotInput(input) {
   return useSnapshotStore(adapter);
 }
 
-// ../../packages/panels/src/ViewBrowserPanel.tsx
+// packages/panels/src/ViewBrowserPanel.tsx
 var jsx_runtime8 = __toESM(require_jsx_runtime(), 1);
 var READ_NAV_ACTION_KEYS = new Set([
   "item.open",
@@ -11271,7 +11428,7 @@ function ViewBrowserPanel(props) {
       return [];
     if (presentationFieldKeys.size === 0) {
       if (snapshot.source_kind === "works" && !allowsWorkSource) {
-        return fields.filter((f2) => f2.key !== "work.source" && f2.key !== "work.sourceProvider");
+        return fields.filter((f) => f.key !== "work.source" && f.key !== "work.sourceProvider");
       }
       return fields;
     }
@@ -11885,7 +12042,7 @@ function ViewBrowserPanel(props) {
         loading: phase.phase === "loading",
         onReachEnd: handleReachEnd,
         onReachStart: handleReachStart,
-        ...onViewportAnchorChange ? { onViewportChange: handleViewportChange } : {},
+        ...onViewportAnchorChange || onVisibleRangeChange ? { onViewportChange: handleViewportChange } : {},
         restoreAnchor: effectiveRestoreAnchor,
         selectedKey: snapshot.selection ?? null,
         onSelectKey: (rowId) => onIntent({ kind: "select", row_id: rowId }),
@@ -12193,7 +12350,7 @@ function ViewBrowserPanel(props) {
     ]
   });
 }
-// ../../packages/panels/src/InspectorPanel.tsx
+// packages/panels/src/InspectorPanel.tsx
 var jsx_runtime9 = __toESM(require_jsx_runtime(), 1);
 function resolveInspectorUndoBlockState(commands, readOnly, undoInFlightOverride) {
   if (undoInFlightOverride === true)
@@ -12589,7 +12746,7 @@ function InspectorPanel(props) {
     ]
   });
 }
-// ../../packages/panels/src/ActionBarPanel.tsx
+// packages/panels/src/ActionBarPanel.tsx
 var jsx_runtime10 = __toESM(require_jsx_runtime(), 1);
 function resolveUndoBlockState(commands, readOnlyCeiling, undoInFlightOverride) {
   if (undoInFlightOverride === true)
@@ -12800,7 +12957,7 @@ function ActionBarPanel(props) {
     ]
   });
 }
-// ../../packages/panels/src/ViewEditorPanel.tsx
+// packages/panels/src/ViewEditorPanel.tsx
 var import_react11 = __toESM(require_react(), 1);
 var jsx_runtime11 = __toESM(require_jsx_runtime(), 1);
 var DEFAULT_SOURCES = [
@@ -13126,16 +13283,16 @@ function ViewEditorPanel(props) {
                 "aria-label": "Minimum stars",
                 value: minStarsDraft,
                 onChange: (e) => setMinStarsDraft(Number(e.target.value)),
-                children: [1, 2, 3, 4, 5].map((n3) => /* @__PURE__ */ jsx_runtime11.jsxs("option", {
-                  value: n3,
+                children: [1, 2, 3, 4, 5].map((n) => /* @__PURE__ */ jsx_runtime11.jsxs("option", {
+                  value: n,
                   children: [
                     "At least ",
-                    n3,
+                    n,
                     "★ (≥",
-                    n3 * 20,
+                    n * 20,
                     ")"
                   ]
-                }, n3))
+                }, n))
               }),
               /* @__PURE__ */ jsx_runtime11.jsx("button", {
                 type: "button",
@@ -13214,15 +13371,15 @@ function ViewEditorPanel(props) {
                 "aria-label": "Add group field",
                 value: newGroupField,
                 onChange: (e) => setNewGroupField(e.target.value),
-                children: availableFields.map((f2) => /* @__PURE__ */ jsx_runtime11.jsxs("option", {
-                  value: f2.key,
+                children: availableFields.map((f) => /* @__PURE__ */ jsx_runtime11.jsxs("option", {
+                  value: f.key,
                   children: [
-                    f2.label,
+                    f.label,
                     " (",
-                    f2.key,
+                    f.key,
                     ")"
                   ]
-                }, f2.key))
+                }, f.key))
               }),
               /* @__PURE__ */ jsx_runtime11.jsx("button", {
                 type: "button",
@@ -13241,7 +13398,7 @@ function ViewEditorPanel(props) {
             children: "Scoped ordering"
           }),
           orders.map((order, idx) => {
-            const desc = orderTargets.find((t2) => t2.order_index === idx);
+            const desc = orderTargets.find((t) => t.order_index === idx);
             const invalidScope = invalidatedOrderIndices.includes(idx);
             const scopeLabel = order.scope.length === 0 ? "Root []" : `[${order.scope.join(" → ")}]`;
             const targetLabel = desc ? desc.sorts_group_field ? `Sorts group: ${desc.sorts_group_field}` : "Sorts rows" : "Sorts rows";
@@ -13327,10 +13484,10 @@ function ViewEditorPanel(props) {
                 "aria-label": "Order field",
                 value: newOrderField,
                 onChange: (e) => setNewOrderField(e.target.value),
-                children: availableFields.map((f2) => /* @__PURE__ */ jsx_runtime11.jsx("option", {
-                  value: f2.key,
-                  children: f2.label
-                }, f2.key))
+                children: availableFields.map((f) => /* @__PURE__ */ jsx_runtime11.jsx("option", {
+                  value: f.key,
+                  children: f.label
+                }, f.key))
               }),
               /* @__PURE__ */ jsx_runtime11.jsxs("select", {
                 className: "trove-select",
@@ -13433,22 +13590,22 @@ function ViewEditorPanel(props) {
                 value: newPresentationField,
                 "data-testid": "editor-add-field-select",
                 onChange: (e) => setNewPresentationField(e.target.value),
-                children: availableFields.map((f2) => /* @__PURE__ */ jsx_runtime11.jsxs("option", {
-                  value: f2.key,
+                children: availableFields.map((f) => /* @__PURE__ */ jsx_runtime11.jsxs("option", {
+                  value: f.key,
                   children: [
-                    f2.label,
+                    f.label,
                     " (",
-                    f2.key,
+                    f.key,
                     ")"
                   ]
-                }, f2.key))
+                }, f.key))
               }),
               /* @__PURE__ */ jsx_runtime11.jsx("button", {
                 type: "button",
                 className: "trove-btn",
                 "data-testid": "editor-add-field-button",
                 onClick: () => {
-                  const chosen = availableFields.find((f2) => f2.key === newPresentationField);
+                  const chosen = availableFields.find((f) => f.key === newPresentationField);
                   if (!chosen)
                     return;
                   onIntent({
@@ -13798,7 +13955,7 @@ function ViewEditorPanel(props) {
     ]
   });
 }
-// ../../packages/panels/src/JobsActivityPanel.tsx
+// packages/panels/src/JobsActivityPanel.tsx
 var jsx_runtime12 = __toESM(require_jsx_runtime(), 1);
 function mapStageMeter(meter) {
   return {
@@ -13851,7 +14008,7 @@ function resolveJobActionFlag(primary, alias) {
 function jobRowToProgressSnapshot(job, canControlJobs = true, controlDisabledReason, hasRetryHandler = true) {
   const targets = Object.values(job.targets).map(mapJobTarget);
   const primaryUnit = job.progress.stage_meters[0]?.unit ?? "bytes";
-  const itemsStage = job.progress.stage_meters.find((m2) => m2.unit === "items");
+  const itemsStage = job.progress.stage_meters.find((m) => m.unit === "items");
   const supportsPause = resolveJobActionFlag(job.supports_pause, job.can_pause);
   const supportsResume = resolveJobActionFlag(job.supports_resume, job.can_resume);
   const supportsCancel = resolveJobActionFlag(job.supports_cancel, job.can_cancel);
@@ -14132,15 +14289,15 @@ function JobsActivityPanel(props) {
     ]
   });
 }
-// ../../packages/panels/src/SubscriptionsPanel.tsx
+// packages/panels/src/SubscriptionsPanel.tsx
 var import_react12 = __toESM(require_react(), 1);
-// ../../packages/panels/src/RoutesPanel.tsx
+// packages/panels/src/RoutesPanel.tsx
 var import_react13 = __toESM(require_react(), 1);
-// ../../packages/panels/src/MediaStagePanel.tsx
+// packages/panels/src/MediaStagePanel.tsx
 var import_react14 = __toESM(require_react(), 1);
-// ../../packages/panels/src/WorkspaceShell.tsx
+// packages/panels/src/WorkspaceShell.tsx
 var import_react15 = __toESM(require_react(), 1);
-// ../../packages/panels/src/RatingWorkspacePanel.tsx
+// packages/panels/src/RatingWorkspacePanel.tsx
 var import_react16 = __toESM(require_react(), 1);
 var jsx_runtime13 = __toESM(require_jsx_runtime(), 1);
 function isStoreAdapter(value) {
@@ -14309,13 +14466,3920 @@ function RatingWorkspacePanel({
     ]
   });
 }
-// panel-app.tsx
+// browser-helper/extension/uuidv7.js
+function uuidv7() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const view = new DataView(bytes.buffer);
+  const milliseconds = Date.now();
+  view.setUint32(0, Math.floor(milliseconds / 65536));
+  view.setUint16(4, milliseconds % 65536);
+  view.setUint8(6, view.getUint8(6) & 15 | 112);
+  view.setUint8(8, view.getUint8(8) & 63 | 128);
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// browser-helper/extension/panel-bridge.js
+var PANEL_SYNC_PORT_NAME = "trove-panel-sync";
+var MAX_PENDING_UI_RECEIPTS = 64;
+var MAX_TERMINAL_JOB_CACHE = 256;
+var MAX_BRIDGE_JOB_TARGETS = 64;
+var TARGET_KEY_HEX_RE = /^[0-9a-f]{64}$/;
+var MAX_RETIRED_OBSERVATION_IDS = 64;
+var JOB_OBSERVATION_GUARDS = new WeakMap;
+var TARGET_OBSERVATION_GUARDS = new WeakMap;
+var JOB_PAGINATION_STATES = new WeakMap;
+function isValidTargetKeyCursor(value) {
+  return typeof value === "string" && TARGET_KEY_HEX_RE.test(value);
+}
+function freezeSortedTargetsMap(mapObj) {
+  const keys = Object.keys(mapObj);
+  keys.sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  const sorted = {};
+  for (const key of keys) {
+    sorted[key] = mapObj[key];
+  }
+  return Object.freeze(sorted);
+}
+var NATIVE_ACTION_REQUIRED_CAPABILITY = Object.freeze({
+  query_library_works: "library_panel",
+  set_work_rating: "library_panel",
+  clear_work_rating: "library_panel",
+  get_command_receipt: "command_receipts",
+  get_job_results: "job_results",
+  recheck_batch_visibility: "job_results"
+});
+function formatJobTargetKey(nodeId, runCommandId) {
+  return `${String(nodeId ?? "")}::${String(runCommandId ?? "")}`;
+}
+function formatJobIdentityKey({
+  node_id = "local",
+  workspace_id = "default",
+  namespace = "import",
+  run_command_id = ""
+} = {}) {
+  return `${String(node_id || "local")}::${String(workspace_id || "default")}::${String(namespace || "import")}::${String(run_command_id ?? "")}`;
+}
+function resolveNativeRpcCapabilities(state, helloCapabilities = null) {
+  const sources = [
+    state?.connection?.capabilities,
+    state?.capabilities,
+    helloCapabilities
+  ];
+  const resolveFlag = (flag) => {
+    for (const src of sources) {
+      if (src && typeof src === "object" && Object.hasOwn(src, flag) && typeof src[flag] === "boolean") {
+        return src[flag] === true;
+      }
+    }
+    return false;
+  };
+  return Object.freeze({
+    library_panel: resolveFlag("library_panel"),
+    command_receipts: resolveFlag("command_receipts"),
+    job_results: resolveFlag("job_results")
+  });
+}
+var TERMINAL_JOB_STATES = new Set(["completed", "succeeded", "failed", "cancelled"]);
+var ACTIVE_JOB_STATES = new Set(["pending", "running", "draining"]);
+var VALID_TOTAL_KINDS = new Set(["unknown", "exact", "estimated"]);
+var VALID_ETA_KINDS = new Set([
+  "exact",
+  "estimated",
+  "unknown",
+  "estimating",
+  "stalled",
+  "paused",
+  "queued",
+  "backoff",
+  "disconnected",
+  "reused",
+  "done"
+]);
+var VALID_WAITING_REASONS = new Set([
+  "none",
+  "queued",
+  "paused",
+  "backoff",
+  "stalled",
+  "reused",
+  "disconnected",
+  "estimating"
+]);
+var VALID_RATING_FILTERS = new Set(["all", "unrated", "rated", "min_4_stars"]);
+var TRANSPORT_UNCERTAIN_CODES = new Set([
+  "host_unavailable",
+  "node_offline",
+  "unconfirmed",
+  "deadline_exceeded",
+  "channel_closed",
+  "outcome_unknown",
+  "unavailable"
+]);
+function createSnapshotStore(initial) {
+  let current = initial;
+  const listeners = new Set;
+  const emit = () => {
+    for (const listener of Array.from(listeners)) {
+      listener();
+    }
+  };
+  return {
+    getSnapshot: () => current,
+    getServerSnapshot: () => current,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      let active = true;
+      return () => {
+        if (!active)
+          return;
+        active = false;
+        listeners.delete(listener);
+      };
+    },
+    setSnapshot: (next) => {
+      if (Object.is(current, next))
+        return;
+      current = next;
+      emit();
+    },
+    updateSnapshot: (updater) => {
+      const next = updater(current);
+      if (Object.is(current, next))
+        return;
+      current = next;
+      emit();
+    },
+    listenerCount: () => listeners.size
+  };
+}
+function normalizeVersionFrontier(version) {
+  if (!Array.isArray(version) || version.length === 0)
+    return [];
+  const normalized = [];
+  for (const entry of version) {
+    if (!entry || typeof entry !== "object")
+      continue;
+    const rawPeer = entry.peer_id;
+    let peerId;
+    if (typeof rawPeer === "string" && /^\d+$/.test(rawPeer)) {
+      peerId = rawPeer;
+    } else if (typeof rawPeer === "bigint" && rawPeer >= 0n) {
+      peerId = rawPeer.toString(10);
+    } else if (typeof rawPeer === "number" && Number.isSafeInteger(rawPeer) && rawPeer >= 0) {
+      peerId = String(rawPeer);
+    } else {
+      continue;
+    }
+    const counter = Number.isSafeInteger(entry.counter) && entry.counter >= 0 ? entry.counter : 0;
+    normalized.push(Object.freeze({ peer_id: peerId, counter }));
+  }
+  return Object.freeze(normalized);
+}
+function versionFrontierToMap(version) {
+  const normalized = normalizeVersionFrontier(version);
+  const map = new Map;
+  for (const entry of normalized) {
+    const prev = map.get(entry.peer_id) ?? -1;
+    if (entry.counter > prev) {
+      map.set(entry.peer_id, entry.counter);
+    }
+  }
+  return map;
+}
+function versionFrontiersEqual(a, b) {
+  const mapA = versionFrontierToMap(a);
+  const mapB = versionFrontierToMap(b);
+  if (mapA.size !== mapB.size)
+    return false;
+  for (const [peer, counter] of mapA.entries()) {
+    if (mapB.get(peer) !== counter)
+      return false;
+  }
+  return true;
+}
+function versionFrontierStrictlyDominates(candidate, current) {
+  const candMap = versionFrontierToMap(candidate);
+  if (candMap.size === 0)
+    return false;
+  const currMap = versionFrontierToMap(current);
+  for (const [peer, currCounter] of currMap.entries()) {
+    const candCounter = candMap.get(peer);
+    if (candCounter === undefined || candCounter < currCounter) {
+      return false;
+    }
+  }
+  for (const [peer, candCounter] of candMap.entries()) {
+    const currCounter = currMap.get(peer);
+    if (currCounter === undefined ? candCounter > 0 : candCounter > currCounter) {
+      return true;
+    }
+  }
+  return false;
+}
+function finiteNonNegative(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+function firstSafeInteger(...values) {
+  for (const value of values) {
+    if (Number.isSafeInteger(value))
+      return value;
+  }
+  return null;
+}
+function normalizeJobState(rawState) {
+  switch (rawState) {
+    case "pending":
+      return "pending";
+    case "running":
+      return "running";
+    case "draining":
+      return "draining";
+    case "paused":
+      return "paused";
+    case "completed":
+    case "succeeded":
+      return "succeeded";
+    case "cancelled":
+      return "cancelled";
+    case "failed":
+      return "failed";
+    default:
+      return "unobserved";
+  }
+}
+function isTerminalState(state) {
+  return TERMINAL_JOB_STATES.has(state);
+}
+function normalizeRawEtaKind(rawEtaKind) {
+  return typeof rawEtaKind === "string" && VALID_ETA_KINDS.has(rawEtaKind) ? rawEtaKind : null;
+}
+function normalizeWaitingReason(rawReason, rawEtaKind, state, stale, disconnected) {
+  if (isTerminalState(state))
+    return "none";
+  if (disconnected)
+    return "disconnected";
+  if (typeof rawReason === "string" && VALID_WAITING_REASONS.has(rawReason) && rawReason !== "none") {
+    if (stale && rawReason !== "disconnected")
+      return "disconnected";
+    return rawReason;
+  }
+  if (stale)
+    return "disconnected";
+  const etaKind = normalizeRawEtaKind(rawEtaKind);
+  if (etaKind && VALID_WAITING_REASONS.has(etaKind) && etaKind !== "none") {
+    return etaKind;
+  }
+  if (typeof rawReason === "string" && VALID_WAITING_REASONS.has(rawReason)) {
+    return rawReason;
+  }
+  if (state === "paused")
+    return "paused";
+  if (state === "pending")
+    return "queued";
+  return "none";
+}
+function normalizeEtaKind(rawEtaKind, { state, waitingReason, stale, disconnected, totalKind, etaSeconds }) {
+  const validRaw = normalizeRawEtaKind(rawEtaKind);
+  if (isTerminalState(state)) {
+    if (state === "succeeded" || validRaw === "done")
+      return "done";
+    return "unknown";
+  }
+  if (disconnected || stale || waitingReason === "disconnected") {
+    return "disconnected";
+  }
+  if (validRaw) {
+    return validRaw;
+  }
+  if (waitingReason === "stalled")
+    return "stalled";
+  if (waitingReason === "paused" || state === "paused")
+    return "paused";
+  if (waitingReason === "queued" || state === "pending")
+    return "queued";
+  if (waitingReason === "backoff")
+    return "backoff";
+  if (waitingReason === "reused")
+    return "reused";
+  if (waitingReason === "estimating")
+    return "estimating";
+  if (etaSeconds !== null && etaSeconds !== undefined) {
+    return totalKind === "estimated" ? "estimated" : "exact";
+  }
+  return "unknown";
+}
+function isRateStopped({ stale, disconnected, terminal, waitingReason, etaKind }) {
+  return Boolean(stale || disconnected || terminal || waitingReason === "disconnected" || waitingReason === "paused" || waitingReason === "queued" || waitingReason === "backoff" || waitingReason === "reused" || etaKind === "disconnected" || etaKind === "paused" || etaKind === "queued" || etaKind === "backoff" || etaKind === "reused" || etaKind === "done");
+}
+function isEtaStopped({ stopRate, waitingReason, etaKind }) {
+  return Boolean(stopRate || waitingReason === "stalled" || waitingReason === "estimating" || etaKind === "stalled" || etaKind === "estimating" || etaKind === "unknown");
+}
+function normalizeTotalKind(rawKind, total, estimatedFlag) {
+  if (typeof rawKind === "string" && VALID_TOTAL_KINDS.has(rawKind)) {
+    return rawKind;
+  }
+  if (total === null || total === undefined)
+    return "unknown";
+  return estimatedFlag ? "estimated" : "exact";
+}
+function isTargetExplicitlyNonTerminal(status) {
+  return status === "running" || status === "draining" || status === "pending" || status === "paused";
+}
+function isTargetTerminal(target) {
+  if (!target || typeof target !== "object")
+    return false;
+  const status = normalizeJobState(target.status);
+  if (isTerminalState(status))
+    return true;
+  if (isTargetExplicitlyNonTerminal(status))
+    return false;
+  return target.eta_kind === "done" || target.phase === "done" || target.phase === "failed" || target.phase === "cancelled";
+}
+function isTargetQueued(target) {
+  if (!target || typeof target !== "object")
+    return false;
+  const status = normalizeJobState(target.status);
+  return status === "pending" || target.phase === "queued" || target.waiting_reason === "queued" || target.eta_kind === "queued";
+}
+function isTargetActive(target) {
+  return Boolean(target && typeof target === "object" && !isTargetTerminal(target) && !isTargetQueued(target));
+}
+function emptyObservationGuard() {
+  return {
+    active: null,
+    retiredIds: new Set,
+    retiredOrder: [],
+    idBindings: new Map
+  };
+}
+function cloneObservationGuard(guard) {
+  if (!guard)
+    return emptyObservationGuard();
+  return {
+    active: guard.active ? { ...guard.active } : null,
+    retiredIds: new Set(guard.retiredIds),
+    retiredOrder: [...guard.retiredOrder],
+    idBindings: new Map(Array.from(guard.idBindings.entries(), ([k, v]) => [k, { ...v }]))
+  };
+}
+function seedObservationGuardFromWatermark(watermark) {
+  const guard = emptyObservationGuard();
+  if (!watermark || typeof watermark !== "object")
+    return guard;
+  const hasLive = Number.isSafeInteger(watermark.sequence) && watermark.sequence > 0 || typeof watermark.observation_id === "string" && watermark.observation_id.length > 0 || Number.isSafeInteger(watermark.generation) && watermark.generation > 1 || Number.isSafeInteger(watermark.attempt) && watermark.attempt > 1;
+  if (!hasLive)
+    return guard;
+  const active = {
+    attempt: Number.isSafeInteger(watermark.attempt) && watermark.attempt > 0 ? watermark.attempt : 1,
+    generation: Number.isSafeInteger(watermark.generation) && watermark.generation > 0 ? watermark.generation : 1,
+    sequence: Number.isSafeInteger(watermark.sequence) && watermark.sequence >= 0 ? watermark.sequence : 0,
+    stage_instance: Number.isSafeInteger(watermark.stage_instance) ? watermark.stage_instance : 0,
+    observation_id: typeof watermark.observation_id === "string" ? watermark.observation_id : ""
+  };
+  guard.active = active;
+  if (active.observation_id) {
+    guard.idBindings.set(active.observation_id, {
+      generation: active.generation,
+      attempt: active.attempt
+    });
+  }
+  return guard;
+}
+function getJobObservationGuard(row) {
+  if (!row || typeof row !== "object")
+    return emptyObservationGuard();
+  const existing = JOB_OBSERVATION_GUARDS.get(row);
+  if (existing)
+    return existing;
+  return seedObservationGuardFromWatermark(row.progress?.watermark);
+}
+function copyJobObservationGuard(fromRow, toRow) {
+  if (!fromRow || !toRow || fromRow === toRow)
+    return toRow;
+  const guard = JOB_OBSERVATION_GUARDS.get(fromRow);
+  if (guard) {
+    JOB_OBSERVATION_GUARDS.set(toRow, guard);
+  }
+  return toRow;
+}
+function copyJobMeta(fromRow, toRow) {
+  if (!fromRow || !toRow || fromRow === toRow)
+    return toRow;
+  copyJobObservationGuard(fromRow, toRow);
+  const pagination = JOB_PAGINATION_STATES.get(fromRow);
+  if (pagination) {
+    JOB_PAGINATION_STATES.set(toRow, pagination);
+  }
+  return toRow;
+}
+function getTargetObservationGuard(target) {
+  if (!target || typeof target !== "object")
+    return emptyObservationGuard();
+  const existing = TARGET_OBSERVATION_GUARDS.get(target);
+  if (existing)
+    return existing;
+  return seedObservationGuardFromWatermark(target.watermark);
+}
+function copyTargetObservationGuard(fromTarget, toTarget) {
+  if (!fromTarget || !toTarget || fromTarget === toTarget)
+    return toTarget;
+  const guard = TARGET_OBSERVATION_GUARDS.get(fromTarget);
+  if (guard) {
+    TARGET_OBSERVATION_GUARDS.set(toTarget, guard);
+  }
+  return toTarget;
+}
+function retireObservationId(guard, obsId) {
+  if (!obsId || guard.retiredIds.has(obsId))
+    return;
+  guard.retiredIds.add(obsId);
+  guard.retiredOrder.push(obsId);
+  while (guard.retiredOrder.length > MAX_RETIRED_OBSERVATION_IDS) {
+    const evicted = guard.retiredOrder.shift();
+    if (evicted !== undefined) {
+      guard.retiredIds.delete(evicted);
+      guard.idBindings.delete(evicted);
+    }
+  }
+}
+function bindObservationId(guard, obsId, generation, attempt) {
+  if (!obsId || guard.idBindings.has(obsId))
+    return;
+  guard.idBindings.set(obsId, { generation, attempt });
+}
+function evaluateObservationWatermark(prevGuard, incoming) {
+  const nextGuard = cloneObservationGuard(prevGuard);
+  const obsId = typeof incoming?.observation_id === "string" ? incoming.observation_id : "";
+  if (obsId && nextGuard.retiredIds.has(obsId)) {
+    return { accepted: false, guard: prevGuard };
+  }
+  if (obsId && nextGuard.idBindings.has(obsId)) {
+    const bound = nextGuard.idBindings.get(obsId);
+    if (bound.generation !== incoming.generation || bound.attempt !== incoming.attempt) {
+      return { accepted: false, guard: prevGuard };
+    }
+  }
+  const current = nextGuard.active;
+  if (current) {
+    if (incoming.generation < current.generation) {
+      return { accepted: false, guard: prevGuard };
+    }
+    if (incoming.generation > current.generation) {
+      if (current.observation_id && current.observation_id !== obsId) {
+        retireObservationId(nextGuard, current.observation_id);
+      }
+      bindObservationId(nextGuard, obsId, incoming.generation, incoming.attempt);
+      nextGuard.active = { ...incoming, observation_id: obsId };
+      return { accepted: true, guard: nextGuard };
+    }
+    if (incoming.attempt > 0 && incoming.attempt < current.attempt) {
+      return { accepted: false, guard: prevGuard };
+    }
+    if (incoming.attempt > current.attempt) {
+      if (current.observation_id && current.observation_id !== obsId) {
+        retireObservationId(nextGuard, current.observation_id);
+      }
+      bindObservationId(nextGuard, obsId, incoming.generation, incoming.attempt);
+      nextGuard.active = { ...incoming, observation_id: obsId };
+      return { accepted: true, guard: nextGuard };
+    }
+    if (obsId === current.observation_id) {
+      if (incoming.sequence < current.sequence) {
+        return { accepted: false, guard: prevGuard };
+      }
+      nextGuard.active = { ...incoming, observation_id: obsId };
+      return { accepted: true, guard: nextGuard };
+    }
+    if (!obsId && current.observation_id) {
+      return { accepted: false, guard: prevGuard };
+    }
+    if (current.observation_id) {
+      retireObservationId(nextGuard, current.observation_id);
+    }
+    bindObservationId(nextGuard, obsId, incoming.generation, incoming.attempt);
+    nextGuard.active = { ...incoming, observation_id: obsId };
+    return { accepted: true, guard: nextGuard };
+  }
+  bindObservationId(nextGuard, obsId, incoming.generation, incoming.attempt);
+  nextGuard.active = { ...incoming, observation_id: obsId };
+  return { accepted: true, guard: nextGuard };
+}
+function markStageMeterStale(meter, reason) {
+  const etaKind = reason === "disconnected" ? "disconnected" : normalizeRawEtaKind(reason) ?? "disconnected";
+  return Object.freeze({
+    ...meter,
+    waiting_reason: reason,
+    eta_kind: etaKind,
+    rate_per_sec: null,
+    eta_seconds: null
+  });
+}
+function markTargetStale(target, reason) {
+  if (isTargetTerminal(target)) {
+    return target;
+  }
+  const etaKind = reason === "disconnected" ? "disconnected" : normalizeRawEtaKind(reason) ?? "disconnected";
+  const stageMeters = Array.isArray(target.stage_meters) ? target.stage_meters.map((m) => markStageMeterStale(m, reason)) : [];
+  const nextTarget = Object.freeze({
+    ...target,
+    observation_stale: true,
+    waiting_reason: reason,
+    eta_kind: etaKind,
+    rate_per_sec: null,
+    eta_seconds: null,
+    stage_meters: Object.freeze(stageMeters)
+  });
+  return copyTargetObservationGuard(target, nextTarget);
+}
+function reconcileStageMeterTerminal(meter, terminalState) {
+  const isSuccess = terminalState === "succeeded";
+  const total = finiteNonNegative(meter?.total);
+  const completed = isSuccess && total !== null ? Math.max(finiteNonNegative(meter?.completed) ?? 0, total) : finiteNonNegative(meter?.completed) ?? 0;
+  const totalKind = meter?.total_kind ?? "unknown";
+  return Object.freeze({
+    ...meter,
+    completed,
+    percent: totalKind === "unknown" ? null : isSuccess ? 100 : finiteNonNegative(meter?.percent),
+    rate_per_sec: null,
+    eta_seconds: null,
+    eta_kind: isSuccess ? "done" : "unknown",
+    waiting_reason: "none"
+  });
+}
+function reconcileTargetToTerminal(target, terminalState = "succeeded") {
+  const resolvedState = isTerminalState(terminalState) ? terminalState : "succeeded";
+  const isSuccess = resolvedState === "succeeded";
+  const total = finiteNonNegative(target?.total);
+  const completed = isSuccess && total !== null ? Math.max(finiteNonNegative(target?.completed) ?? 0, total) : finiteNonNegative(target?.completed) ?? 0;
+  const totalKind = target?.total_kind ?? "unknown";
+  const stageMeters = Array.isArray(target?.stage_meters) ? target.stage_meters.map((m) => reconcileStageMeterTerminal(m, resolvedState)) : [];
+  const nextTarget = Object.freeze({
+    ...target,
+    status: resolvedState,
+    phase: isSuccess ? "done" : resolvedState,
+    completed,
+    percent: totalKind === "unknown" ? null : isSuccess ? 100 : finiteNonNegative(target?.percent),
+    rate_per_sec: null,
+    eta_seconds: null,
+    eta_kind: isSuccess ? "done" : "unknown",
+    waiting_reason: "none",
+    sealed: Boolean(target?.sealed),
+    observation_stale: false,
+    stage_meters: Object.freeze(stageMeters)
+  });
+  return copyTargetObservationGuard(target, nextTarget);
+}
+function reconcileDepartedActiveTarget(target) {
+  const stageMeters = Array.isArray(target?.stage_meters) ? target.stage_meters.map((m) => Object.freeze({
+    ...m,
+    rate_per_sec: null,
+    eta_seconds: null,
+    eta_kind: "unknown",
+    waiting_reason: "none"
+  })) : [];
+  const nextTarget = Object.freeze({
+    ...target,
+    status: "unobserved",
+    rate_per_sec: null,
+    eta_seconds: null,
+    eta_kind: "unknown",
+    waiting_reason: "none",
+    observation_stale: false,
+    stage_meters: Object.freeze(stageMeters)
+  });
+  return copyTargetObservationGuard(target, nextTarget);
+}
+function reconcileTargetToPaused(target, stale) {
+  const waitingReason = stale ? "disconnected" : "paused";
+  const etaKind = stale ? "disconnected" : "paused";
+  const stageMeters = Array.isArray(target?.stage_meters) ? target.stage_meters.map((m) => Object.freeze({
+    ...m,
+    rate_per_sec: null,
+    eta_seconds: null,
+    eta_kind: etaKind,
+    waiting_reason: waitingReason
+  })) : [];
+  const nextTarget = Object.freeze({
+    ...target,
+    status: "paused",
+    phase: target?.phase === "queued" ? "queued" : "paused",
+    rate_per_sec: null,
+    eta_seconds: null,
+    eta_kind: etaKind,
+    waiting_reason: waitingReason,
+    observation_stale: Boolean(stale),
+    stage_meters: Object.freeze(stageMeters)
+  });
+  return copyTargetObservationGuard(target, nextTarget);
+}
+function reconcileTargetToStalled(target, zeroRate = null) {
+  const stageMeters = Array.isArray(target?.stage_meters) ? target.stage_meters.map((m) => Object.freeze({
+    ...m,
+    rate_per_sec: zeroRate,
+    eta_seconds: null,
+    eta_kind: "stalled",
+    waiting_reason: "stalled"
+  })) : [];
+  const nextTarget = Object.freeze({
+    ...target,
+    rate_per_sec: zeroRate,
+    eta_seconds: null,
+    eta_kind: "stalled",
+    waiting_reason: "stalled",
+    observation_stale: false,
+    stage_meters: Object.freeze(stageMeters)
+  });
+  return copyTargetObservationGuard(target, nextTarget);
+}
+function markBridgeStateJobsStale(state, reason = "disconnected", atMs = Date.now()) {
+  const base = state && typeof state === "object" ? state : {};
+  const rawJobs = Array.isArray(base.jobs) ? base.jobs : [];
+  const staleEtaKind = reason === "disconnected" ? "disconnected" : normalizeRawEtaKind(reason) ?? "disconnected";
+  const nextJobs = rawJobs.map((job) => {
+    if (!job || typeof job !== "object")
+      return job;
+    const stateValue = normalizeJobState(job.state ?? job.progress?.state);
+    if (isTerminalState(stateValue))
+      return job;
+    const rawProgress = job.progress && typeof job.progress === "object" ? job.progress : {};
+    const stageMeters = Array.isArray(rawProgress.stage_meters) ? rawProgress.stage_meters.map((m) => markStageMeterStale(m, reason)) : undefined;
+    let targets = job.targets;
+    if (Array.isArray(job.targets)) {
+      targets = job.targets.map((t) => t && typeof t === "object" ? markTargetStale(t, reason) : t);
+    } else if (job.targets && typeof job.targets === "object") {
+      targets = Object.fromEntries(Object.entries(job.targets).map(([k, t]) => [
+        k,
+        t && typeof t === "object" ? markTargetStale(t, reason) : t
+      ]));
+    }
+    return {
+      ...job,
+      observation_stale: true,
+      waiting_reason: reason,
+      speed_bps: null,
+      rate_per_sec: null,
+      eta_seconds: null,
+      eta_kind: staleEtaKind,
+      ...targets !== undefined ? { targets } : {},
+      progress: {
+        ...rawProgress,
+        observation_stale: true,
+        waiting_reason: reason,
+        rate_per_sec: null,
+        eta_seconds: null,
+        eta_kind: staleEtaKind,
+        ...stageMeters !== undefined ? { stage_meters: stageMeters } : {}
+      }
+    };
+  });
+  return {
+    ...base,
+    host_connected: false,
+    observation_stale: true,
+    disconnected_at_ms: atMs,
+    ...base.connection && typeof base.connection === "object" ? { connection: { ...base.connection, phase: "offline" } } : {},
+    jobs: nextJobs
+  };
+}
+function projectStageMeter(rawMeter, { stale, disconnected, terminal, parentState = "running" }) {
+  const total = finiteNonNegative(rawMeter?.total);
+  const totalKind = normalizeTotalKind(rawMeter?.total_kind, total, Boolean(rawMeter?.estimated));
+  const rawEtaKind = normalizeRawEtaKind(rawMeter?.eta_kind);
+  const effectiveState = terminal ? parentState : "running";
+  const meterDisconnected = !terminal && (disconnected || rawEtaKind === "disconnected" || rawMeter?.waiting_reason === "disconnected");
+  const meterStale = !terminal && (stale || meterDisconnected);
+  const waitingReason = normalizeWaitingReason(rawMeter?.waiting_reason, rawEtaKind, effectiveState, meterStale, meterDisconnected);
+  const stopRate = isRateStopped({
+    stale: meterStale,
+    disconnected: meterDisconnected,
+    terminal,
+    waitingReason,
+    etaKind: rawEtaKind
+  });
+  const stopEta = isEtaStopped({
+    stopRate,
+    waitingReason,
+    etaKind: rawEtaKind
+  });
+  const ratePerSec = stopRate ? null : finiteNonNegative(rawMeter?.rate_per_sec);
+  const etaSeconds = stopEta ? null : finiteNonNegative(rawMeter?.eta_seconds);
+  const etaKind = normalizeEtaKind(rawEtaKind, {
+    state: effectiveState,
+    waitingReason,
+    stale: meterStale,
+    disconnected: meterDisconnected,
+    totalKind,
+    etaSeconds
+  });
+  return Object.freeze({
+    phase: typeof rawMeter?.phase === "string" && rawMeter.phase ? rawMeter.phase : "transfer",
+    unit: typeof rawMeter?.unit === "string" && rawMeter.unit ? rawMeter.unit : "bytes",
+    stage_instance: Number.isSafeInteger(rawMeter?.stage_instance) ? rawMeter.stage_instance : 0,
+    completed: finiteNonNegative(rawMeter?.completed) ?? 0,
+    total,
+    total_kind: totalKind,
+    percent: totalKind === "unknown" ? null : finiteNonNegative(rawMeter?.percent),
+    rate_per_sec: ratePerSec,
+    eta_seconds: etaSeconds,
+    eta_kind: etaKind,
+    eta_basis: typeof rawMeter?.eta_basis === "string" && rawMeter.eta_basis ? rawMeter.eta_basis : "stage",
+    waiting_reason: waitingReason,
+    bytes_retried: finiteNonNegative(rawMeter?.bytes_retried) ?? 0
+  });
+}
+function projectTargetRow(rawTarget, fallbackKey, {
+  parentStale,
+  disconnected,
+  parentTerminal,
+  parentState = "running",
+  fallbackAttempt = 1,
+  fallbackGeneration = 1
+}) {
+  const targetKey = typeof rawTarget?.target_key === "string" && rawTarget.target_key ? rawTarget.target_key : fallbackKey;
+  const total = finiteNonNegative(rawTarget?.total ?? rawTarget?.bytes_total);
+  const totalKind = normalizeTotalKind(rawTarget?.total_kind, total, Boolean(rawTarget?.estimated));
+  const rawEtaKind = normalizeRawEtaKind(rawTarget?.eta_kind);
+  const rawStatus = normalizeJobState(rawTarget?.status);
+  const explicitlyNonTerminal = isTargetExplicitlyNonTerminal(rawStatus);
+  const targetTerminal = parentTerminal || isTerminalState(rawStatus) || !explicitlyNonTerminal && (rawEtaKind === "done" || rawTarget?.phase === "done" || rawTarget?.phase === "failed" || rawTarget?.phase === "cancelled");
+  let targetStatus;
+  if (targetTerminal) {
+    if (isTerminalState(rawStatus)) {
+      targetStatus = rawStatus;
+    } else if (rawTarget?.phase === "failed" || rawTarget?.failure_label) {
+      targetStatus = "failed";
+    } else if (rawTarget?.phase === "cancelled") {
+      targetStatus = "cancelled";
+    } else if (parentTerminal && isTerminalState(parentState)) {
+      targetStatus = parentState;
+    } else {
+      targetStatus = "succeeded";
+    }
+  } else if (rawStatus !== "unobserved") {
+    targetStatus = rawStatus;
+  } else if (rawTarget?.phase === "queued" || rawTarget?.waiting_reason === "queued" || rawEtaKind === "queued") {
+    targetStatus = "pending";
+  } else if (rawTarget?.phase === "paused" || rawTarget?.waiting_reason === "paused" || rawEtaKind === "paused") {
+    targetStatus = "paused";
+  } else {
+    targetStatus = parentState === "paused" ? "paused" : "running";
+  }
+  const targetDisconnected = !targetTerminal && (disconnected || rawEtaKind === "disconnected" || rawTarget?.waiting_reason === "disconnected");
+  const effectiveStale = !targetTerminal && (parentStale || targetDisconnected || Boolean(rawTarget?.observation_stale));
+  const waitingReason = normalizeWaitingReason(rawTarget?.waiting_reason, rawEtaKind, targetStatus, effectiveStale, targetDisconnected);
+  const stopRate = isRateStopped({
+    stale: effectiveStale,
+    disconnected: targetDisconnected,
+    terminal: targetTerminal,
+    waitingReason,
+    etaKind: rawEtaKind
+  });
+  const stopEta = isEtaStopped({
+    stopRate,
+    waitingReason,
+    etaKind: rawEtaKind
+  });
+  const ratePerSec = stopRate ? null : finiteNonNegative(rawTarget?.rate_per_sec ?? rawTarget?.speed_bps);
+  const etaSeconds = stopEta ? null : finiteNonNegative(rawTarget?.eta_seconds);
+  const etaKind = normalizeEtaKind(rawEtaKind, {
+    state: targetStatus,
+    waitingReason,
+    stale: effectiveStale,
+    disconnected: targetDisconnected,
+    totalKind,
+    etaSeconds
+  });
+  const rawMeters = Array.isArray(rawTarget?.stage_meters) ? rawTarget.stage_meters : [];
+  const rawWatermark = rawTarget?.watermark && typeof rawTarget.watermark === "object" ? rawTarget.watermark : {};
+  const targetStageInstance = Number.isSafeInteger(rawTarget?.stage_instance) ? rawTarget.stage_instance : Number.isSafeInteger(rawWatermark.stage_instance) ? rawWatermark.stage_instance : 0;
+  const watermarkStageInstance = Number.isSafeInteger(rawWatermark.stage_instance) && rawWatermark.stage_instance > 0 ? rawWatermark.stage_instance : targetStageInstance;
+  const rawPhase = typeof rawTarget?.phase === "string" && rawTarget.phase ? rawTarget.phase : "";
+  let phase;
+  if (targetTerminal) {
+    if (rawPhase === "done" || rawPhase === "failed" || rawPhase === "cancelled") {
+      phase = rawPhase;
+    } else {
+      phase = targetStatus === "succeeded" ? "done" : targetStatus;
+    }
+  } else {
+    phase = rawPhase || (targetStatus === "pending" ? "queued" : targetStatus === "paused" ? "paused" : "transfer");
+  }
+  const rawPercent = totalKind === "unknown" ? null : finiteNonNegative(rawTarget?.percent);
+  const percent = totalKind === "unknown" ? null : rawPercent !== null ? rawPercent : targetStatus === "succeeded" ? 100 : null;
+  return Object.freeze({
+    target_key: targetKey,
+    name: typeof rawTarget?.name === "string" && rawTarget.name ? rawTarget.name : targetKey,
+    media_kind: typeof rawTarget?.media_kind === "string" && rawTarget.media_kind ? rawTarget.media_kind : "other",
+    directory: Boolean(rawTarget?.directory),
+    stage_instance: targetStageInstance,
+    status: targetStatus,
+    watermark: Object.freeze({
+      attempt: Number.isSafeInteger(rawWatermark.attempt) && rawWatermark.attempt > 0 ? rawWatermark.attempt : fallbackAttempt,
+      generation: Number.isSafeInteger(rawWatermark.generation) && rawWatermark.generation > 0 ? rawWatermark.generation : fallbackGeneration,
+      sequence: Number.isSafeInteger(rawWatermark.sequence) ? rawWatermark.sequence : 0,
+      stage_instance: watermarkStageInstance,
+      observation_id: typeof rawWatermark.observation_id === "string" ? rawWatermark.observation_id : ""
+    }),
+    phase,
+    unit: typeof rawTarget?.unit === "string" && rawTarget.unit ? rawTarget.unit : "bytes",
+    completed: finiteNonNegative(rawTarget?.completed ?? rawTarget?.bytes_done) ?? 0,
+    total,
+    total_kind: totalKind,
+    percent,
+    rate_per_sec: ratePerSec,
+    eta_seconds: etaSeconds,
+    eta_kind: etaKind,
+    eta_basis: typeof rawTarget?.eta_basis === "string" && rawTarget.eta_basis ? rawTarget.eta_basis : "target",
+    waiting_reason: waitingReason,
+    bytes_retried: finiteNonNegative(rawTarget?.bytes_retried) ?? 0,
+    sealed: Boolean(rawTarget?.sealed),
+    projected: Boolean(rawTarget?.projected),
+    excluded: Boolean(rawTarget?.excluded),
+    observation_stale: effectiveStale,
+    failure_label: typeof rawTarget?.failure_label === "string" ? rawTarget.failure_label : null,
+    stage_meters: Object.freeze(rawMeters.map((m) => projectStageMeter(m, {
+      stale: effectiveStale,
+      disconnected: targetDisconnected,
+      terminal: targetTerminal,
+      parentState: targetStatus
+    })))
+  });
+}
+function projectBridgeJobToJobRowState(rawJob, {
+  disconnected = false,
+  workspaceId = "default",
+  previousRow = null,
+  authoritativeReset = false,
+  resetTargetPagination = false
+} = {}) {
+  const runCommandId = String(rawJob.run_command_id ?? rawJob.command_id ?? "");
+  const nodeId = String(rawJob.node_id ?? "local");
+  const rawProgress = rawJob.progress && typeof rawJob.progress === "object" ? rawJob.progress : {};
+  const state = normalizeJobState(rawJob.state ?? rawProgress.state);
+  const terminal = isTerminalState(state);
+  const prevWm = !authoritativeReset ? previousRow?.progress?.watermark ?? null : null;
+  const prevJobGuard = !authoritativeReset && previousRow ? getJobObservationGuard(previousRow) : emptyObservationGuard();
+  const rawWm = rawProgress.watermark && typeof rawProgress.watermark === "object" ? rawProgress.watermark : {};
+  const rawAttempt = firstSafeInteger(rawWm.attempt, rawProgress.attempt, rawJob.attempt);
+  const hasExplicitAttempt = rawAttempt !== null && rawAttempt > 0;
+  const rawGeneration = firstSafeInteger(rawWm.generation, rawProgress.generation, rawProgress.observation_generation, rawJob.generation, rawJob.observation_generation);
+  const hasLiveGeneration = rawGeneration !== null && rawGeneration > 0;
+  const rawSequence = firstSafeInteger(rawWm.sequence, rawProgress.sequence, rawJob.sequence);
+  const hasLiveSequence = rawSequence !== null;
+  const stageInstance = firstSafeInteger(rawWm.stage_instance, rawProgress.stage_instance, rawJob.stage_instance) ?? 0;
+  const observationId = typeof rawWm.observation_id === "string" && rawWm.observation_id ? rawWm.observation_id : typeof rawProgress.observation_id === "string" ? rawProgress.observation_id : "";
+  const hasLiveObservationId = observationId.length > 0;
+  const effectiveAttempt = hasExplicitAttempt ? rawAttempt : prevWm?.attempt ?? 1;
+  if (!authoritativeReset && !disconnected && previousRow && prevWm && isTerminalState(previousRow.progress.state) && !terminal && effectiveAttempt <= prevWm.attempt) {
+    return previousRow;
+  }
+  if (!authoritativeReset && !disconnected && previousRow && hasLiveObservationId && prevJobGuard.retiredIds.has(observationId)) {
+    return previousRow;
+  }
+  const prevState = previousRow?.progress?.state ?? null;
+  const isDurableStateTransition = Boolean(previousRow && (!isTerminalState(prevState) && terminal || !isTerminalState(prevState) && state === "paused" || prevState === "paused" && (state === "running" || state === "pending" || state === "draining")));
+  const isDurableNewerAttempt = Boolean(previousRow && prevWm && hasExplicitAttempt && rawAttempt > prevWm.attempt && !hasLiveSequence && !hasLiveGeneration);
+  const durableLifecycleTransition = Boolean(previousRow && prevWm && (isDurableStateTransition || isDurableNewerAttempt) && effectiveAttempt >= prevWm.attempt && (!hasLiveGeneration || rawGeneration >= prevWm.generation) && (!hasLiveGeneration && !hasLiveSequence || !hasLiveSequence && hasLiveGeneration && rawGeneration >= prevWm.generation || !hasLiveGeneration && !hasLiveObservationId && (terminal || state === "paused")));
+  const boundForObs = hasLiveObservationId ? prevJobGuard.idBindings.get(observationId) ?? null : null;
+  const effectiveGeneration = hasLiveGeneration ? rawGeneration : (durableLifecycleTransition || disconnected) && prevWm ? prevWm.generation : boundForObs ? boundForObs.generation : 1;
+  const effectiveSequence = hasLiveSequence ? rawSequence : (durableLifecycleTransition || disconnected) && prevWm ? prevWm.sequence : 0;
+  const incomingWatermark = {
+    attempt: effectiveAttempt,
+    generation: effectiveGeneration,
+    sequence: effectiveSequence,
+    stage_instance: stageInstance || ((durableLifecycleTransition || disconnected) && prevWm ? prevWm.stage_instance : 0),
+    observation_id: observationId || ((durableLifecycleTransition || disconnected) && prevWm ? prevWm.observation_id : "")
+  };
+  let nextJobGuard = prevJobGuard;
+  let watermark;
+  if (authoritativeReset || !previousRow) {
+    const hasAnyLive = hasLiveSequence || hasLiveGeneration || hasLiveObservationId;
+    if (hasAnyLive) {
+      const evaluated = evaluateObservationWatermark(emptyObservationGuard(), incomingWatermark);
+      nextJobGuard = evaluated.guard;
+    } else {
+      nextJobGuard = emptyObservationGuard();
+    }
+    watermark = Object.freeze(incomingWatermark);
+  } else if (disconnected) {
+    const mergedWm = {
+      attempt: prevWm ? Math.max(incomingWatermark.attempt, prevWm.attempt) : incomingWatermark.attempt,
+      generation: prevWm ? Math.max(incomingWatermark.generation, prevWm.generation) : incomingWatermark.generation,
+      sequence: prevWm && incomingWatermark.generation <= prevWm.generation ? Math.max(incomingWatermark.sequence, prevWm.sequence) : incomingWatermark.sequence,
+      stage_instance: incomingWatermark.stage_instance || (prevWm?.stage_instance ?? 0),
+      observation_id: incomingWatermark.observation_id || (prevWm?.observation_id ?? "")
+    };
+    nextJobGuard = cloneObservationGuard(prevJobGuard);
+    watermark = Object.freeze(mergedWm);
+  } else if (durableLifecycleTransition) {
+    nextJobGuard = cloneObservationGuard(prevJobGuard);
+    if (prevWm && effectiveAttempt > prevWm.attempt) {
+      if (nextJobGuard.active?.observation_id) {
+        retireObservationId(nextJobGuard, nextJobGuard.active.observation_id);
+      }
+      nextJobGuard.active = null;
+      watermark = Object.freeze({
+        attempt: effectiveAttempt,
+        generation: effectiveGeneration,
+        sequence: hasLiveSequence ? rawSequence : 0,
+        stage_instance: stageInstance,
+        observation_id: observationId
+      });
+      if (hasLiveObservationId) {
+        bindObservationId(nextJobGuard, observationId, watermark.generation, watermark.attempt);
+        nextJobGuard.active = { ...watermark };
+      }
+    } else {
+      watermark = Object.freeze({
+        attempt: effectiveAttempt,
+        generation: effectiveGeneration,
+        sequence: prevWm ? Math.max(rawSequence ?? 0, prevWm.sequence) : rawSequence ?? 0,
+        stage_instance: stageInstance || (prevWm?.stage_instance ?? 0),
+        observation_id: observationId || (prevWm?.observation_id ?? "")
+      });
+      if (nextJobGuard.active || watermark.sequence > 0 || watermark.observation_id || watermark.generation > 1) {
+        nextJobGuard.active = { ...watermark };
+      }
+    }
+  } else {
+    const evaluated = evaluateObservationWatermark(prevJobGuard, incomingWatermark);
+    if (!evaluated.accepted) {
+      return previousRow;
+    }
+    nextJobGuard = evaluated.guard;
+    watermark = Object.freeze(incomingWatermark);
+  }
+  const rawEtaKind = normalizeRawEtaKind(rawProgress.eta_kind ?? rawJob.eta_kind);
+  const rawWaitingReason = rawProgress.waiting_reason ?? rawJob.waiting_reason;
+  const wireDisconnected = !terminal && (disconnected || rawEtaKind === "disconnected" || rawWaitingReason === "disconnected");
+  const observationStale = !terminal && (wireDisconnected || Boolean(rawJob.observation_stale) || Boolean(rawProgress.observation_stale));
+  const waitingReason = normalizeWaitingReason(rawWaitingReason, rawEtaKind, state, observationStale, wireDisconnected);
+  const stopRate = isRateStopped({
+    stale: observationStale,
+    disconnected: wireDisconnected,
+    terminal,
+    waitingReason,
+    etaKind: rawEtaKind
+  });
+  const stopEta = isEtaStopped({
+    stopRate,
+    waitingReason,
+    etaKind: rawEtaKind
+  });
+  const completed = finiteNonNegative(rawProgress.completed ?? rawJob.bytes_done) ?? 0;
+  const total = finiteNonNegative(rawProgress.total ?? rawJob.bytes_total);
+  const totalKind = normalizeTotalKind(rawProgress.total_kind ?? rawJob.total_kind, total, Boolean(rawProgress.estimated));
+  const rawDisplayPercent = totalKind === "unknown" && state !== "succeeded" ? null : finiteNonNegative(rawProgress.display_percent ?? rawJob.display_percent ?? rawJob.percent ?? rawProgress.exact_percent ?? rawJob.exact_percent);
+  const rawExactPercent = totalKind === "unknown" && state !== "succeeded" ? null : finiteNonNegative(rawProgress.exact_percent ?? rawJob.exact_percent ?? rawJob.percent);
+  const clampedDisplayPercent = rawDisplayPercent === null ? null : state === "succeeded" ? Math.min(100, Math.floor(rawDisplayPercent)) : Math.min(99, Math.floor(rawDisplayPercent));
+  const ratePerSec = stopRate ? null : finiteNonNegative(rawProgress.rate_per_sec ?? rawJob.rate_per_sec ?? rawJob.speed_bps);
+  const etaSeconds = stopEta ? null : finiteNonNegative(rawProgress.eta_seconds ?? rawJob.eta_seconds);
+  const etaKind = normalizeEtaKind(rawEtaKind, {
+    state,
+    waitingReason,
+    stale: observationStale,
+    disconnected: wireDisconnected,
+    totalKind,
+    etaSeconds
+  });
+  let stageMeters;
+  if (Array.isArray(rawProgress.stage_meters) && rawProgress.stage_meters.length > 0) {
+    stageMeters = rawProgress.stage_meters.map((m) => projectStageMeter(m, {
+      stale: observationStale,
+      disconnected: wireDisconnected,
+      terminal,
+      parentState: state
+    }));
+  } else {
+    stageMeters = [];
+    if (finiteNonNegative(rawProgress.source_bytes) !== null) {
+      const sourceTotal = finiteNonNegative(rawProgress.source_total);
+      stageMeters.push(projectStageMeter({
+        phase: "source_download",
+        unit: "bytes",
+        stage_instance: stageInstance,
+        completed: rawProgress.source_bytes,
+        total: sourceTotal,
+        total_kind: normalizeTotalKind(null, sourceTotal, Boolean(rawProgress.source_estimated)),
+        rate_per_sec: ratePerSec,
+        eta_seconds: null,
+        eta_kind: etaKind,
+        eta_basis: "source_download",
+        waiting_reason: waitingReason,
+        bytes_retried: finiteNonNegative(rawProgress.source_bytes_retried) ?? 0
+      }, { stale: observationStale, disconnected: wireDisconnected, terminal, parentState: state }));
+    }
+    if (rawJob.phase && rawJob.phase !== "source_download") {
+      stageMeters.push(projectStageMeter({
+        phase: rawJob.phase,
+        unit: typeof rawJob.unit === "string" ? rawJob.unit : "bytes",
+        stage_instance: stageInstance,
+        completed,
+        total,
+        total_kind: totalKind,
+        percent: rawExactPercent,
+        rate_per_sec: finiteNonNegative(rawProgress.source_bytes) !== null ? null : ratePerSec,
+        eta_seconds: etaSeconds,
+        eta_kind: etaKind,
+        eta_basis: typeof rawProgress.eta_basis === "string" && rawProgress.eta_basis ? rawProgress.eta_basis : "overall",
+        waiting_reason: waitingReason,
+        bytes_retried: finiteNonNegative(rawProgress.bytes_retried ?? rawJob.bytes_retried) ?? 0
+      }, { stale: observationStale, disconnected: wireDisconnected, terminal, parentState: state }));
+    }
+  }
+  const incomingTargets = new Map;
+  const rawTargets = rawJob.targets;
+  const prevTargets = previousRow?.targets && typeof previousRow.targets === "object" ? previousRow.targets : null;
+  const sameAttemptAsPrevious = Boolean(previousRow && !authoritativeReset && watermark.attempt === previousRow.progress.watermark.attempt);
+  const registerIncomingTarget = (rawTarget, fallbackKey) => {
+    if (!rawTarget || typeof rawTarget !== "object")
+      return;
+    const targetKey = typeof rawTarget.target_key === "string" && rawTarget.target_key ? rawTarget.target_key : fallbackKey;
+    const prevTarget = sameAttemptAsPrevious ? prevTargets?.[targetKey] ?? null : null;
+    const prevTargetGuard = prevTarget ? getTargetObservationGuard(prevTarget) : emptyObservationGuard();
+    const rawTargetWm = rawTarget.watermark && typeof rawTarget.watermark === "object" ? rawTarget.watermark : null;
+    const rawTargetAttempt = firstSafeInteger(rawTargetWm?.attempt);
+    const hasTargetAttempt = rawTargetAttempt !== null && rawTargetAttempt > 0;
+    const rawTargetGeneration = firstSafeInteger(rawTargetWm?.generation);
+    const hasTargetGeneration = rawTargetGeneration !== null && rawTargetGeneration > 0;
+    const rawTargetSequence = firstSafeInteger(rawTargetWm?.sequence);
+    const hasTargetSequence = rawTargetSequence !== null;
+    const targetObsId = typeof rawTargetWm?.observation_id === "string" ? rawTargetWm.observation_id : "";
+    const hasTargetObsId = targetObsId.length > 0;
+    const hasTargetLiveWatermark = Boolean(hasTargetGeneration || hasTargetSequence || hasTargetObsId);
+    const boundTargetObs = hasTargetObsId ? prevTargetGuard.idBindings.get(targetObsId) ?? null : null;
+    let projected = projectTargetRow(rawTarget, fallbackKey, {
+      parentStale: observationStale,
+      disconnected: wireDisconnected,
+      parentTerminal: terminal,
+      parentState: state,
+      fallbackAttempt: prevTarget?.watermark?.attempt ?? watermark.attempt,
+      fallbackGeneration: boundTargetObs ? boundTargetObs.generation : 1
+    });
+    if (prevTarget) {
+      const nextName = projected.name === projected.target_key && prevTarget.name !== prevTarget.target_key ? prevTarget.name : projected.name;
+      const nextMediaKind = projected.media_kind === "other" && prevTarget.media_kind !== "other" ? prevTarget.media_kind : projected.media_kind;
+      if (nextName !== projected.name || nextMediaKind !== projected.media_kind) {
+        projected = Object.freeze({
+          ...projected,
+          name: nextName,
+          media_kind: nextMediaKind
+        });
+      }
+    }
+    if (prevTarget && !disconnected) {
+      if (isTargetTerminal(prevTarget) && !isTargetTerminal(projected)) {
+        incomingTargets.set(projected.target_key, prevTarget);
+        return;
+      }
+      if (hasTargetObsId && prevTargetGuard.retiredIds.has(targetObsId)) {
+        incomingTargets.set(projected.target_key, prevTarget);
+        return;
+      }
+      const targetDurableTransition = Boolean(!isTargetTerminal(prevTarget) && isTargetTerminal(projected) || prevTarget.status !== "paused" && projected.status === "paused" || prevTarget.status === "paused" && isTargetExplicitlyNonTerminal(projected.status) && projected.status !== "paused");
+      const allowTargetDurableWithoutLiveGen = Boolean(targetDurableTransition && (!hasTargetGeneration || rawTargetGeneration >= prevTarget.watermark.generation) && (!hasTargetLiveWatermark || !hasTargetGeneration && !hasTargetObsId));
+      if (allowTargetDurableWithoutLiveGen) {
+        const preservedWm = Object.freeze({
+          attempt: hasTargetAttempt ? rawTargetAttempt : prevTarget.watermark.attempt,
+          generation: hasTargetGeneration ? rawTargetGeneration : prevTarget.watermark.generation,
+          sequence: Math.max(rawTargetSequence ?? 0, prevTarget.watermark.sequence),
+          stage_instance: projected.watermark.stage_instance || prevTarget.watermark.stage_instance,
+          observation_id: targetObsId || prevTarget.watermark.observation_id
+        });
+        projected = Object.freeze({ ...projected, watermark: preservedWm });
+        const nextTargetGuard = cloneObservationGuard(prevTargetGuard);
+        if (nextTargetGuard.active || preservedWm.sequence > 0 || preservedWm.observation_id || preservedWm.generation > 1) {
+          nextTargetGuard.active = { ...preservedWm };
+        }
+        TARGET_OBSERVATION_GUARDS.set(projected, nextTargetGuard);
+        incomingTargets.set(projected.target_key, projected);
+        return;
+      }
+      if (hasTargetLiveWatermark) {
+        const evaluated = evaluateObservationWatermark(prevTargetGuard, projected.watermark);
+        if (!evaluated.accepted) {
+          incomingTargets.set(projected.target_key, prevTarget);
+          return;
+        }
+        TARGET_OBSERVATION_GUARDS.set(projected, evaluated.guard);
+        incomingTargets.set(projected.target_key, projected);
+        return;
+      }
+      if (prevTargetGuard.active) {
+        projected = Object.freeze({ ...projected, watermark: prevTarget.watermark });
+        TARGET_OBSERVATION_GUARDS.set(projected, cloneObservationGuard(prevTargetGuard));
+      } else {
+        copyTargetObservationGuard(prevTarget, projected);
+      }
+      incomingTargets.set(projected.target_key, projected);
+      return;
+    }
+    if (disconnected && prevTarget) {
+      if (!hasTargetLiveWatermark && prevTarget.watermark) {
+        projected = Object.freeze({ ...projected, watermark: prevTarget.watermark });
+      }
+      TARGET_OBSERVATION_GUARDS.set(projected, cloneObservationGuard(prevTargetGuard));
+    } else if (hasTargetLiveWatermark) {
+      const evaluated = evaluateObservationWatermark(emptyObservationGuard(), projected.watermark);
+      TARGET_OBSERVATION_GUARDS.set(projected, evaluated.guard);
+    }
+    incomingTargets.set(projected.target_key, projected);
+  };
+  if (Array.isArray(rawTargets)) {
+    for (let i = 0;i < rawTargets.length; i += 1) {
+      registerIncomingTarget(rawTargets[i], `target-${i}`);
+    }
+  } else if (rawTargets && typeof rawTargets === "object") {
+    for (const [key, target] of Object.entries(rawTargets)) {
+      registerIncomingTarget(target, key);
+    }
+  }
+  const hasIncomingTargets = incomingTargets.size > 0;
+  const targetsDone = Number.isSafeInteger(rawProgress.targets_done) ? rawProgress.targets_done : Number.isSafeInteger(rawJob.items_done) ? rawJob.items_done : 0;
+  const targetsFinal = Boolean(rawProgress.targets_final !== undefined ? rawProgress.targets_final : terminal);
+  const prevTargetsDone = previousRow?.progress?.targets_done ?? 0;
+  const shouldResetPagination = Boolean(authoritativeReset || resetTargetPagination);
+  const targetsMap = {};
+  if (!shouldResetPagination && sameAttemptAsPrevious && prevTargets && Object.keys(prevTargets).length > 0) {
+    for (const [key, prevTarget] of Object.entries(prevTargets)) {
+      if (incomingTargets.has(key)) {
+        targetsMap[key] = incomingTargets.get(key);
+        continue;
+      }
+      if (isTargetTerminal(prevTarget)) {
+        targetsMap[key] = prevTarget;
+      } else if (terminal) {
+        targetsMap[key] = reconcileTargetToTerminal(prevTarget, state);
+      } else if (state === "paused") {
+        targetsMap[key] = reconcileTargetToPaused(prevTarget, observationStale);
+      } else if (observationStale) {
+        targetsMap[key] = markTargetStale(prevTarget, waitingReason);
+      } else if (hasIncomingTargets) {
+        if (isTargetQueued(prevTarget)) {
+          targetsMap[key] = prevTarget.status === "paused" ? copyTargetObservationGuard(prevTarget, Object.freeze({
+            ...prevTarget,
+            status: "pending",
+            phase: "queued",
+            rate_per_sec: null,
+            eta_seconds: null,
+            eta_kind: "queued",
+            waiting_reason: "queued",
+            observation_stale: false
+          })) : prevTarget;
+        } else {
+          targetsMap[key] = reconcileDepartedActiveTarget(prevTarget);
+        }
+      } else if (targetsDone > prevTargetsDone && isTargetActive(prevTarget)) {
+        targetsMap[key] = reconcileDepartedActiveTarget(prevTarget);
+      } else if (waitingReason === "stalled" && isTargetActive(prevTarget)) {
+        targetsMap[key] = reconcileTargetToStalled(prevTarget, ratePerSec === 0 ? 0 : null);
+      } else {
+        targetsMap[key] = prevTarget;
+      }
+    }
+    for (const [key, target] of incomingTargets.entries()) {
+      if (!Object.hasOwn(targetsMap, key)) {
+        targetsMap[key] = target;
+      }
+    }
+  } else {
+    for (const [key, target] of incomingTargets.entries()) {
+      targetsMap[key] = target;
+    }
+  }
+  const loadedTargetCount = Object.keys(targetsMap).length;
+  const effectiveTargetsKnown = Number.isSafeInteger(rawProgress.targets_known) ? rawProgress.targets_known : Number.isSafeInteger(rawJob.targets_total) ? rawJob.targets_total : Number.isSafeInteger(rawJob.items_total) ? rawJob.items_total : loadedTargetCount;
+  const prevPagination = !shouldResetPagination && sameAttemptAsPrevious && previousRow ? JOB_PAGINATION_STATES.get(previousRow) ?? null : null;
+  const rawNextCursor = typeof rawJob.next_target_cursor === "string" && rawJob.next_target_cursor ? rawJob.next_target_cursor : null;
+  const rawHasMore = Boolean(rawJob.has_more_targets);
+  let nextTargetCursor = rawNextCursor;
+  let hasMoreTargets = rawHasMore;
+  let nextPagination = null;
+  if (prevPagination && prevPagination.paginated) {
+    const targetsGrew = prevPagination.targetsKnown !== null && effectiveTargetsKnown > prevPagination.targetsKnown;
+    const moreExistThanLoaded = prevPagination.exhausted && effectiveTargetsKnown > loadedTargetCount;
+    if (targetsGrew || moreExistThanLoaded) {
+      hasMoreTargets = true;
+      nextTargetCursor = null;
+      nextPagination = Object.freeze({
+        paginated: true,
+        exhausted: false,
+        cursor: null,
+        targetsKnown: effectiveTargetsKnown,
+        attempt: watermark.attempt
+      });
+    } else if (prevPagination.exhausted) {
+      hasMoreTargets = false;
+      nextTargetCursor = null;
+      nextPagination = prevPagination;
+    } else {
+      hasMoreTargets = true;
+      nextTargetCursor = prevPagination.cursor;
+      nextPagination = prevPagination;
+    }
+  }
+  const resolveCapability = (canFlag, supportsFlag) => {
+    const hasCan = typeof canFlag === "boolean";
+    const hasSupports = typeof supportsFlag === "boolean";
+    if (hasCan && hasSupports)
+      return canFlag && supportsFlag;
+    if (hasCan)
+      return canFlag;
+    if (hasSupports)
+      return supportsFlag;
+    return false;
+  };
+  const replacedByCommandId = typeof rawJob.replaced_by_command_id === "string" && rawJob.replaced_by_command_id ? rawJob.replaced_by_command_id : null;
+  const replacesCommandId = typeof rawJob.replaces_command_id === "string" && rawJob.replaces_command_id ? rawJob.replaces_command_id : null;
+  const supportsPause = !terminal && (state === "pending" || state === "running" || state === "draining") && resolveCapability(rawJob.can_pause, rawJob.supports_pause);
+  const supportsResume = !terminal && state === "paused" && resolveCapability(rawJob.can_resume, rawJob.supports_resume);
+  const supportsCancel = !terminal && resolveCapability(rawJob.can_cancel, rawJob.supports_cancel);
+  const supportsRetry = !replacedByCommandId && resolveCapability(rawJob.can_retry, rawJob.supports_retry);
+  const phase = typeof rawProgress.phase === "string" && rawProgress.phase ? rawProgress.phase : typeof rawJob.phase === "string" && rawJob.phase ? rawJob.phase : state;
+  const rawOrigin = typeof rawJob.origin === "string" ? rawJob.origin : null;
+  const origin = rawOrigin === "capture" || rawOrigin === "subscription" || rawOrigin === "source" ? rawOrigin : previousRow && typeof previousRow.origin === "string" ? previousRow.origin : null;
+  const resultRow = Object.freeze({
+    run_command_id: runCommandId,
+    namespace: typeof rawJob.namespace === "string" && rawJob.namespace ? rawJob.namespace : "import",
+    workspace_id: typeof rawJob.workspace_id === "string" && rawJob.workspace_id ? rawJob.workspace_id : workspaceId,
+    node_id: nodeId,
+    name: typeof rawJob.name === "string" && rawJob.name ? rawJob.name : typeof rawJob.title === "string" && rawJob.title ? rawJob.title : runCommandId,
+    provider_id: typeof rawJob.provider_id === "string" && rawJob.provider_id ? rawJob.provider_id : typeof rawJob.provider === "string" && rawJob.provider ? rawJob.provider : "trove.browser",
+    ...origin ? { origin } : {},
+    durable_revision: Number.isSafeInteger(rawJob.durable_revision) ? rawJob.durable_revision : null,
+    progress: Object.freeze({
+      watermark,
+      stage_instance: stageInstance,
+      observation_status: terminal ? "completed" : observationStale ? "inactive_unobserved" : "live",
+      state,
+      phase,
+      completed,
+      total,
+      total_kind: totalKind,
+      exact_percent: rawExactPercent,
+      display_percent: clampedDisplayPercent,
+      bytes_retried: finiteNonNegative(rawProgress.bytes_retried ?? rawJob.bytes_retried) ?? 0,
+      rate_per_sec: ratePerSec,
+      eta_seconds: etaSeconds,
+      eta_kind: etaKind,
+      eta_basis: typeof rawProgress.eta_basis === "string" && rawProgress.eta_basis ? rawProgress.eta_basis : "overall",
+      waiting_reason: waitingReason,
+      observation_stale: observationStale,
+      targets_known: effectiveTargetsKnown,
+      targets_done: targetsDone,
+      targets_final: targetsFinal,
+      last_sample_at_ms: finiteNonNegative(rawProgress.last_sample_at_ms ?? rawJob.updated_at_ms) ?? 0,
+      stage_meters: Object.freeze(stageMeters)
+    }),
+    expanded: previousRow ? Boolean(previousRow.expanded) : Boolean(rawJob.expanded),
+    targets: freezeSortedTargetsMap(targetsMap),
+    next_target_cursor: nextTargetCursor,
+    has_more_targets: hasMoreTargets,
+    supports_pause: supportsPause,
+    supports_resume: supportsResume,
+    supports_cancel: supportsCancel,
+    supports_retry: supportsRetry,
+    can_pause: supportsPause,
+    can_resume: supportsResume,
+    can_cancel: supportsCancel,
+    can_retry: supportsRetry,
+    replaced_by_command_id: replacedByCommandId,
+    replaces_command_id: replacesCommandId,
+    local_date_type_path: typeof rawJob.local_date_type_path === "string" ? rawJob.local_date_type_path : null,
+    error_code: typeof rawJob.error_code === "string" ? rawJob.error_code : null,
+    error_id: typeof rawProgress.error_id === "string" ? rawProgress.error_id : typeof rawJob.error_id === "string" ? rawJob.error_id : null
+  });
+  JOB_OBSERVATION_GUARDS.set(resultRow, nextJobGuard);
+  if (nextPagination) {
+    JOB_PAGINATION_STATES.set(resultRow, nextPagination);
+  }
+  return resultRow;
+}
+function mergeJobTargetsPage(currentJob, pageTargets, { hasMoreTargets = false, nextTargetCursor = null } = {}) {
+  const parentTerminal = isTerminalState(currentJob.progress.state);
+  const parentStale = Boolean(currentJob.progress.observation_stale);
+  const parentState = currentJob.progress.state;
+  const fallbackAttempt = currentJob.progress.watermark?.attempt ?? 1;
+  const fallbackGeneration = currentJob.progress.watermark?.generation ?? 1;
+  const nextTargets = { ...currentJob.targets ?? {} };
+  const projectedPage = [];
+  for (const rawTarget of Array.isArray(pageTargets) ? pageTargets : []) {
+    if (!rawTarget || typeof rawTarget !== "object")
+      continue;
+    const targetKey = typeof rawTarget.target_key === "string" ? rawTarget.target_key : "";
+    if (!targetKey)
+      continue;
+    const existing = nextTargets[targetKey] ?? null;
+    const prevTargetGuard = existing ? getTargetObservationGuard(existing) : emptyObservationGuard();
+    const rawTargetWm = rawTarget.watermark && typeof rawTarget.watermark === "object" ? rawTarget.watermark : null;
+    const rawTargetGeneration = firstSafeInteger(rawTargetWm?.generation);
+    const hasTargetGeneration = rawTargetGeneration !== null && rawTargetGeneration > 0;
+    const rawTargetSequence = firstSafeInteger(rawTargetWm?.sequence);
+    const hasTargetSequence = rawTargetSequence !== null;
+    const targetObsId = typeof rawTargetWm?.observation_id === "string" ? rawTargetWm.observation_id : "";
+    const hasTargetObsId = targetObsId.length > 0;
+    const hasTargetLiveWatermark = Boolean(hasTargetGeneration || hasTargetSequence || hasTargetObsId);
+    const boundTargetObs = hasTargetObsId ? prevTargetGuard.idBindings.get(targetObsId) ?? null : null;
+    let projected = projectTargetRow(rawTarget, targetKey, {
+      parentStale,
+      disconnected: false,
+      parentTerminal,
+      parentState,
+      fallbackAttempt: existing?.watermark?.attempt ?? fallbackAttempt,
+      fallbackGeneration: boundTargetObs ? boundTargetObs.generation : fallbackGeneration
+    });
+    if (!existing) {
+      if (hasTargetLiveWatermark) {
+        const evaluated = evaluateObservationWatermark(emptyObservationGuard(), projected.watermark);
+        TARGET_OBSERVATION_GUARDS.set(projected, evaluated.guard);
+      }
+      nextTargets[targetKey] = projected;
+      projectedPage.push(projected);
+      continue;
+    }
+    const preserveLiveWithDurableMeta = () => {
+      const nextName = existing.name === existing.target_key && projected.name !== projected.target_key ? projected.name : existing.name;
+      const nextMediaKind = existing.media_kind === "other" && projected.media_kind !== "other" ? projected.media_kind : existing.media_kind;
+      const nextDirectory = Boolean(existing.directory || projected.directory);
+      if (nextName === existing.name && nextMediaKind === existing.media_kind && nextDirectory === existing.directory) {
+        return existing;
+      }
+      const patched = Object.freeze({
+        ...existing,
+        name: nextName,
+        media_kind: nextMediaKind,
+        directory: nextDirectory
+      });
+      return copyTargetObservationGuard(existing, patched);
+    };
+    if (isTargetTerminal(existing) && !isTargetTerminal(projected)) {
+      const kept = preserveLiveWithDurableMeta();
+      nextTargets[targetKey] = kept;
+      projectedPage.push(kept);
+      continue;
+    }
+    if (isTargetTerminal(projected)) {
+      if (hasTargetObsId && prevTargetGuard.retiredIds.has(targetObsId)) {
+        const kept = preserveLiveWithDurableMeta();
+        nextTargets[targetKey] = kept;
+        projectedPage.push(kept);
+        continue;
+      }
+      if (!hasTargetLiveWatermark && existing.watermark) {
+        projected = Object.freeze({ ...projected, watermark: existing.watermark });
+      }
+      TARGET_OBSERVATION_GUARDS.set(projected, cloneObservationGuard(prevTargetGuard));
+      nextTargets[targetKey] = projected;
+      projectedPage.push(projected);
+      continue;
+    }
+    if (hasTargetLiveWatermark) {
+      if (hasTargetObsId && prevTargetGuard.retiredIds.has(targetObsId)) {
+        const kept = preserveLiveWithDurableMeta();
+        nextTargets[targetKey] = kept;
+        projectedPage.push(kept);
+        continue;
+      }
+      const evaluated = evaluateObservationWatermark(prevTargetGuard, projected.watermark);
+      if (!evaluated.accepted) {
+        const kept = preserveLiveWithDurableMeta();
+        nextTargets[targetKey] = kept;
+        projectedPage.push(kept);
+        continue;
+      }
+      if (projected.name === projected.target_key && existing.name !== existing.target_key) {
+        projected = Object.freeze({ ...projected, name: existing.name });
+      }
+      TARGET_OBSERVATION_GUARDS.set(projected, evaluated.guard);
+      nextTargets[targetKey] = projected;
+      projectedPage.push(projected);
+      continue;
+    }
+    const existingHasLiveActive = isTargetActive(existing) && !existing.observation_stale && (existing.rate_per_sec !== null || Array.isArray(existing.stage_meters) && existing.stage_meters.some((m) => m.rate_per_sec !== null) || prevTargetGuard.active !== null);
+    if (existingHasLiveActive) {
+      const kept = preserveLiveWithDurableMeta();
+      nextTargets[targetKey] = kept;
+      projectedPage.push(kept);
+      continue;
+    }
+    if (prevTargetGuard.active) {
+      projected = Object.freeze({ ...projected, watermark: existing.watermark });
+      TARGET_OBSERVATION_GUARDS.set(projected, cloneObservationGuard(prevTargetGuard));
+    } else {
+      copyTargetObservationGuard(existing, projected);
+    }
+    nextTargets[targetKey] = projected;
+    projectedPage.push(projected);
+  }
+  const sortedTargets = freezeSortedTargetsMap(nextTargets);
+  const effectiveHasMore = Boolean(hasMoreTargets);
+  const effectiveCursor = effectiveHasMore && typeof nextTargetCursor === "string" && nextTargetCursor ? nextTargetCursor : null;
+  const mergedCount = Object.keys(sortedTargets).length;
+  const knownAtPage = Number.isSafeInteger(currentJob.progress.targets_known) ? Math.max(currentJob.progress.targets_known, mergedCount) : mergedCount;
+  const updatedJob = Object.freeze({
+    ...currentJob,
+    targets: sortedTargets,
+    has_more_targets: effectiveHasMore,
+    next_target_cursor: effectiveCursor
+  });
+  copyJobObservationGuard(currentJob, updatedJob);
+  JOB_PAGINATION_STATES.set(updatedJob, Object.freeze({
+    paginated: true,
+    exhausted: !effectiveHasMore,
+    cursor: effectiveCursor,
+    targetsKnown: knownAtPage,
+    attempt: fallbackAttempt
+  }));
+  return { updatedJob, projectedPage };
+}
+function projectBatchSummaryToViewThisBatch(rawBatch, fallbackRunCommandId = "") {
+  if (!rawBatch || typeof rawBatch !== "object")
+    return null;
+  const importedFileIds = [...new Set(Array.isArray(rawBatch.imported_file_ids) ? rawBatch.imported_file_ids.filter((id) => typeof id === "string" && id.length > 0) : [])];
+  const importedWorkIds = [...new Set(Array.isArray(rawBatch.imported_work_ids) ? rawBatch.imported_work_ids.filter((id) => typeof id === "string" && id.length > 0) : [])];
+  const missingMappingTargets = Array.isArray(rawBatch.missing_mapping_targets) ? rawBatch.missing_mapping_targets.filter((id) => typeof id === "string") : [];
+  const unownedFileIds = Array.isArray(rawBatch.unowned_file_ids) ? rawBatch.unowned_file_ids.filter((id) => typeof id === "string") : [];
+  const syncLagFileIds = Array.isArray(rawBatch.sync_lag_file_ids) ? rawBatch.sync_lag_file_ids.filter((id) => typeof id === "string") : [];
+  const coverage = typeof rawBatch.coverage === "string" ? rawBatch.coverage : "complete";
+  const addedProjected = finiteNonNegative(rawBatch.added_projected_files) ?? 0;
+  const updatedProjected = finiteNonNegative(rawBatch.updated_projected_files) ?? 0;
+  const importedFileTotal = finiteNonNegative(rawBatch.imported_file_total) ?? importedFileIds.length;
+  const importedWorkTotal = finiteNonNegative(rawBatch.imported_work_total) ?? importedWorkIds.length;
+  let status = typeof rawBatch.status === "string" ? rawBatch.status : null;
+  if (!status) {
+    if (coverage === "expired" || coverage === "evicted")
+      status = "results_expired";
+    else if (syncLagFileIds.length > 0)
+      status = "sync_lag";
+    else if (missingMappingTargets.length > 0)
+      status = "missing_mapping";
+    else if (unownedFileIds.length > 0 && importedWorkIds.length === 0)
+      status = "unowned";
+    else if (importedFileTotal === 0 && importedWorkTotal === 0)
+      status = "empty";
+    else
+      status = "ready";
+  }
+  return Object.freeze({
+    run_command_id: String(rawBatch.run_command_id ?? fallbackRunCommandId),
+    coverage,
+    status,
+    processed_count: finiteNonNegative(rawBatch.processed_count) ?? 0,
+    added_projected_files: addedProjected,
+    updated_projected_files: updatedProjected,
+    unchanged_count: finiteNonNegative(rawBatch.unchanged_count) ?? 0,
+    confirmed_skip_count: finiteNonNegative(rawBatch.confirmed_skip_count) ?? 0,
+    skipped_count: finiteNonNegative(rawBatch.skipped_count) ?? 0,
+    failed_count: finiteNonNegative(rawBatch.failed_count) ?? 0,
+    quarantined_count: finiteNonNegative(rawBatch.quarantined_count) ?? 0,
+    directory_count: finiteNonNegative(rawBatch.directory_count) ?? 0,
+    total_targets: finiteNonNegative(rawBatch.total_targets) ?? 0,
+    imported_file_total: importedFileTotal,
+    imported_work_total: importedWorkTotal,
+    has_authoritative_summary: Boolean(rawBatch.has_authoritative_summary ?? true),
+    imported_file_ids: Object.freeze(importedFileIds),
+    imported_work_ids: Object.freeze(importedWorkIds),
+    missing_mapping_targets: Object.freeze(missingMappingTargets),
+    unowned_file_ids: Object.freeze(unownedFileIds),
+    sync_lag_file_ids: Object.freeze(syncLagFileIds),
+    next_cursor: typeof rawBatch.next_cursor === "string" ? rawBatch.next_cursor : null,
+    has_more: Boolean(rawBatch.has_more)
+  });
+}
+function resolvePrimaryNode(bridgeState) {
+  const nodes = Array.isArray(bridgeState?.nodes) ? bridgeState.nodes : [];
+  const preferred = bridgeState?.preferences?.capture_target_node_id;
+  return nodes.find((n) => n.node_id === preferred) ?? nodes.find((n) => n.online) ?? nodes[0] ?? null;
+}
+function projectBridgeStateToConnectionSnapshot(payload, previous = null) {
+  const state = payload?.state && typeof payload.state === "object" ? payload.state : {};
+  const primaryNode = resolvePrimaryNode(state);
+  const rawConn = state.connection && typeof state.connection === "object" ? state.connection : null;
+  const connected = Boolean(payload?.connected) && state.host_connected !== false;
+  const connecting = Boolean(payload?.connecting) && !connected;
+  let phase;
+  if (typeof rawConn?.phase === "string" && connected) {
+    phase = rawConn.phase;
+  } else if (typeof rawConn?.phase === "string" && ["unauthorized", "daemon_unavailable", "offline", "reconnecting"].includes(rawConn.phase)) {
+    phase = rawConn.phase;
+  } else if (connected) {
+    phase = "connected";
+  } else if (connecting) {
+    phase = "reconnecting";
+  } else if (payload?.reason === "daemon_unavailable") {
+    phase = "daemon_unavailable";
+  } else if (payload?.reason === "unauthorized") {
+    phase = "unauthorized";
+  } else {
+    phase = "offline";
+  }
+  const nodes = Array.isArray(state.nodes) ? state.nodes : [];
+  const hasRemoteOnline = nodes.some((n) => n.kind === "remote" && n.online);
+  const hasLocalOnline = nodes.some((n) => n.kind === "local" && n.online);
+  const rawCaps = rawConn?.capabilities && typeof rawConn.capabilities === "object" ? rawConn.capabilities : null;
+  const nativeRpcCaps = resolveNativeRpcCapabilities(state, payload?.native_capabilities ?? payload?.capabilities ?? null);
+  const readOnly = Boolean(rawConn?.read_only || state.library?.read_only);
+  const capabilities = Object.freeze({
+    local_library: rawCaps?.local_library !== undefined ? Boolean(rawCaps.local_library) && connected && phase === "connected" && !readOnly : connected && phase === "connected" && !readOnly && (hasLocalOnline || nodes.length > 0),
+    local_management: rawCaps?.local_management !== undefined ? Boolean(rawCaps.local_management) && connected && phase === "connected" : connected && phase === "connected" && (hasLocalOnline || nodes.length > 0),
+    remote_media: rawCaps?.remote_media !== undefined ? Boolean(rawCaps.remote_media) && connected && phase === "connected" : connected && phase === "connected" && hasRemoteOnline,
+    remote_management: rawCaps?.remote_management !== undefined ? Boolean(rawCaps.remote_management) && connected && phase === "connected" : connected && phase === "connected" && hasRemoteOnline,
+    search_ready: rawCaps?.search_ready !== undefined ? Boolean(rawCaps.search_ready) && nativeRpcCaps.library_panel && connected && phase === "connected" : nativeRpcCaps.library_panel && connected && phase === "connected",
+    library_panel: nativeRpcCaps.library_panel && connected && phase === "connected",
+    command_receipts: nativeRpcCaps.command_receipts && connected && phase === "connected",
+    job_results: nativeRpcCaps.job_results && connected && phase === "connected"
+  });
+  const routeGeneration = Number.isSafeInteger(payload?.route_generation) ? payload.route_generation : Number.isSafeInteger(rawConn?.route_generation) ? rawConn.route_generation : previous?.route_generation ?? 1;
+  const reconcilingCommands = Array.isArray(payload?.pending_receipts) ? payload.pending_receipts.filter((r) => r?.status?.status === "unknown_awaiting_reconcile").map((r) => r.command_id) : previous?.reconciling_commands ?? [];
+  return Object.freeze({
+    node_id: String(rawConn?.node_id ?? primaryNode?.node_id ?? previous?.node_id ?? "local"),
+    workspace_id: String(rawConn?.workspace_id ?? state.workspace_id ?? previous?.workspace_id ?? "default"),
+    route_generation: routeGeneration,
+    phase,
+    capabilities,
+    remote_confirmed_watermark: rawConn?.remote_confirmed_watermark ?? previous?.remote_confirmed_watermark ?? null,
+    sync_commits: rawConn?.sync_commits && typeof rawConn.sync_commits === "object" ? Object.freeze({ ...rawConn.sync_commits }) : previous?.sync_commits ?? Object.freeze({}),
+    reconciling_commands: Object.freeze(reconcilingCommands),
+    last_error: payload?.last_error ?? rawConn?.last_error ?? null,
+    closed: false
+  });
+}
+function describeHostCapabilities(connection, { readOnly = false } = {}) {
+  const phase = connection?.phase ?? "offline";
+  const caps = connection?.capabilities ?? {
+    local_library: false,
+    local_management: false,
+    remote_media: false,
+    remote_management: false,
+    search_ready: false,
+    library_panel: false,
+    command_receipts: false,
+    job_results: false
+  };
+  let canQueryLibrary = true;
+  let libraryDisabledReason = null;
+  if (phase === "unauthorized") {
+    canQueryLibrary = false;
+    libraryDisabledReason = "Unauthorized — grant workspace access in Trove to browse library";
+  } else if (phase === "daemon_unavailable") {
+    canQueryLibrary = false;
+    libraryDisabledReason = "Trove local daemon is unavailable — start Trove to browse library";
+  } else if (phase !== "connected") {
+    canQueryLibrary = false;
+    libraryDisabledReason = "Disconnected from Trove native host — reconnect to browse library";
+  } else if (caps.library_panel !== true) {
+    canQueryLibrary = false;
+    libraryDisabledReason = "Library rating via Native Messaging requires a host version supporting library_panel";
+  }
+  let canWriteRating = true;
+  let writeDisabledReason = null;
+  if (phase === "unauthorized") {
+    canWriteRating = false;
+    writeDisabledReason = "Unauthorized — grant workspace access in Trove to rate works";
+  } else if (phase === "daemon_unavailable") {
+    canWriteRating = false;
+    writeDisabledReason = "Trove local daemon is unavailable — start Trove to rate works";
+  } else if (phase !== "connected") {
+    canWriteRating = false;
+    writeDisabledReason = "Disconnected from Trove native host — reconnect to rate works";
+  } else if (caps.library_panel !== true) {
+    canWriteRating = false;
+    writeDisabledReason = "Library rating via Native Messaging requires a host version supporting library_panel";
+  } else if (readOnly || !caps.local_library) {
+    canWriteRating = false;
+    writeDisabledReason = "Read-only connection — rating writes are disabled";
+  }
+  let canControlJobs = true;
+  let controlDisabledReason = null;
+  if (phase === "unauthorized") {
+    canControlJobs = false;
+    controlDisabledReason = "Unauthorized — management access is required to control jobs";
+  } else if (phase === "daemon_unavailable") {
+    canControlJobs = false;
+    controlDisabledReason = "Trove local daemon is unavailable";
+  } else if (phase !== "connected") {
+    canControlJobs = false;
+    controlDisabledReason = "Disconnected from Trove native host — job controls disabled";
+  } else if (!caps.local_management && !caps.remote_management) {
+    canControlJobs = false;
+    controlDisabledReason = "Host lacks management capability to control jobs";
+  }
+  let canViewJobResults = true;
+  let jobResultsDisabledReason = null;
+  if (phase === "unauthorized") {
+    canViewJobResults = false;
+    jobResultsDisabledReason = "Unauthorized — workspace access is required to view batch results";
+  } else if (phase === "daemon_unavailable") {
+    canViewJobResults = false;
+    jobResultsDisabledReason = "Trove local daemon is unavailable — batch results unavailable";
+  } else if (phase !== "connected") {
+    canViewJobResults = false;
+    jobResultsDisabledReason = "Disconnected from Trove native host — batch results unavailable";
+  } else if (caps.job_results !== true) {
+    canViewJobResults = false;
+    jobResultsDisabledReason = "Batch results via Native Messaging requires a host version supporting job_results";
+  }
+  const canReconcileReceipts = phase === "connected" && caps.command_receipts === true;
+  const commandReceiptsDisabledReason = canReconcileReceipts ? null : phase !== "connected" ? "Disconnected from Trove native host — command receipt queries unavailable" : "Command receipt queries via Native Messaging require a host version supporting command_receipts";
+  return Object.freeze({
+    canQueryLibrary,
+    libraryDisabledReason,
+    canWriteRating,
+    writeDisabledReason,
+    canControlJobs,
+    controlDisabledReason,
+    canViewJobResults,
+    jobResultsDisabledReason,
+    canReconcileReceipts,
+    commandReceiptsDisabledReason
+  });
+}
+function recordTerminalJobInCache(cache, row) {
+  if (!cache || !row || !isTerminalState(row.progress?.state))
+    return;
+  const key = formatJobIdentityKey(row);
+  cache.delete(key);
+  cache.set(key, row);
+  while (cache.size > MAX_TERMINAL_JOB_CACHE) {
+    const oldest = cache.keys().next().value;
+    cache.delete(oldest);
+  }
+}
+function lookupTerminalJobInCache(cache, { node_id, workspace_id, namespace, run_command_id }) {
+  if (!cache || !run_command_id)
+    return null;
+  const exactKey = formatJobIdentityKey({ node_id, workspace_id, namespace, run_command_id });
+  const exact = cache.get(exactKey);
+  if (exact)
+    return exact;
+  for (const row of cache.values()) {
+    if (row.node_id === node_id && row.run_command_id === run_command_id) {
+      if (!workspace_id || row.workspace_id === workspace_id)
+        return row;
+    }
+  }
+  return null;
+}
+function projectBridgeStateToActivitySnapshot(payload, previous = null, { authoritativeReset = false, resetTargetPagination = false, terminalJobCache = null } = {}) {
+  const state = payload?.state && typeof payload.state === "object" ? payload.state : {};
+  const primaryNode = resolvePrimaryNode(state);
+  const disconnected = !Boolean(payload?.connected) || state.host_connected === false || Boolean(payload?.stale);
+  const workspaceId = String(state.workspace_id ?? previous?.workspace_id ?? "default");
+  const nodeId = String(primaryNode?.node_id ?? previous?.node_id ?? "local");
+  const previousById = new Map;
+  const previousByNodeCmd = new Map;
+  for (const row of previous?.jobs ?? []) {
+    previousById.set(formatJobIdentityKey(row), row);
+    previousByNodeCmd.set(formatJobTargetKey(row.node_id, row.run_command_id), row);
+    if (terminalJobCache && isTerminalState(row.progress?.state)) {
+      recordTerminalJobInCache(terminalJobCache, row);
+    }
+  }
+  const projectedJobs = [];
+  const seenKeys = new Set;
+  const seenNodeCmdKeys = new Set;
+  const rawJobs = Array.isArray(state.jobs) ? state.jobs : [];
+  for (const rawJob of rawJobs) {
+    if (!rawJob || typeof rawJob !== "object")
+      continue;
+    const id = String(rawJob.run_command_id ?? rawJob.command_id ?? "");
+    if (!id)
+      continue;
+    const jobNodeId = String(rawJob.node_id ?? nodeId);
+    const jobWorkspaceId = typeof rawJob.workspace_id === "string" && rawJob.workspace_id ? rawJob.workspace_id : workspaceId;
+    const jobNamespace = typeof rawJob.namespace === "string" && rawJob.namespace ? rawJob.namespace : "import";
+    const fullKey = formatJobIdentityKey({
+      node_id: jobNodeId,
+      workspace_id: jobWorkspaceId,
+      namespace: jobNamespace,
+      run_command_id: id
+    });
+    if (seenKeys.has(fullKey))
+      continue;
+    seenKeys.add(fullKey);
+    seenNodeCmdKeys.add(formatJobTargetKey(jobNodeId, id));
+    const projected = projectBridgeJobToJobRowState(rawJob, {
+      disconnected,
+      workspaceId: jobWorkspaceId,
+      previousRow: previousById.get(fullKey) ?? null,
+      authoritativeReset,
+      resetTargetPagination
+    });
+    if (terminalJobCache && isTerminalState(projected.progress.state)) {
+      recordTerminalJobInCache(terminalJobCache, projected);
+    }
+    projectedJobs.push(projected);
+  }
+  const captureBatches = Array.isArray(payload?.capture_batches) ? payload.capture_batches : [];
+  for (const batch of captureBatches) {
+    for (const entry of batch?.entries ?? []) {
+      for (const command of entry?.commands ?? []) {
+        if (!command?.command_id)
+          continue;
+        const targetNodeId = String(batch.target_node_id ?? nodeId);
+        const batchWorkspaceId = typeof batch.workspace_id === "string" && batch.workspace_id ? batch.workspace_id : workspaceId;
+        const batchNamespace = typeof batch.namespace === "string" && batch.namespace ? batch.namespace : "import";
+        const fullKey = formatJobIdentityKey({
+          node_id: targetNodeId,
+          workspace_id: batchWorkspaceId,
+          namespace: batchNamespace,
+          run_command_id: command.command_id
+        });
+        const nodeCmdKey = formatJobTargetKey(targetNodeId, command.command_id);
+        if (seenKeys.has(fullKey) || seenNodeCmdKeys.has(nodeCmdKey))
+          continue;
+        seenKeys.add(fullKey);
+        seenNodeCmdKeys.add(nodeCmdKey);
+        const prevRow = previousById.get(fullKey) ?? previousByNodeCmd.get(nodeCmdKey) ?? null;
+        const cachedTerminal = lookupTerminalJobInCache(terminalJobCache, {
+          node_id: targetNodeId,
+          workspace_id: batchWorkspaceId,
+          namespace: batchNamespace,
+          run_command_id: command.command_id
+        }) ?? (prevRow && isTerminalState(prevRow.progress?.state) ? prevRow : null);
+        if (cachedTerminal) {
+          const taggedTerminal = cachedTerminal.origin === "capture" ? cachedTerminal : Object.freeze({ ...cachedTerminal, origin: "capture" });
+          recordTerminalJobInCache(terminalJobCache, taggedTerminal);
+          projectedJobs.push(taggedTerminal);
+          continue;
+        }
+        const stateTag = command.admission === "rejected" ? "failed" : command.cancellation === "cancelled" ? "cancelled" : "pending";
+        const projected = projectBridgeJobToJobRowState({
+          command_id: command.command_id,
+          node_id: targetNodeId,
+          workspace_id: batchWorkspaceId,
+          namespace: batchNamespace,
+          provider: "trove.browser",
+          title: `Browser import · #${(command.ordinals ?? []).join(",") || "1"}`,
+          origin: "capture",
+          state: stateTag,
+          phase: stateTag === "pending" ? "queued" : stateTag,
+          waiting_reason: disconnected ? "disconnected" : stateTag === "pending" ? "queued" : "none",
+          updated_at_ms: batch.clicked_at_ms ?? 0,
+          error_id: command.error_id ?? null
+        }, {
+          disconnected,
+          workspaceId: batchWorkspaceId,
+          previousRow: prevRow,
+          authoritativeReset
+        });
+        if (terminalJobCache && isTerminalState(projected.progress.state)) {
+          recordTerminalJobInCache(terminalJobCache, projected);
+        }
+        projectedJobs.push(projected);
+      }
+    }
+  }
+  const activeCount = projectedJobs.filter((j) => ACTIVE_JOB_STATES.has(j.progress.state)).length;
+  const hasError = projectedJobs.some((j) => j.progress.state === "failed" || Boolean(j.error_id));
+  let viewThisBatch = previous?.view_this_batch ?? null;
+  if (state.view_this_batch !== undefined) {
+    viewThisBatch = state.view_this_batch ? projectBatchSummaryToViewThisBatch(state.view_this_batch) : null;
+  }
+  return Object.freeze({
+    node_id: nodeId,
+    workspace_id: workspaceId,
+    jobs: Object.freeze(projectedJobs),
+    next_cursor: typeof state.jobs_next_cursor === "string" ? state.jobs_next_cursor : null,
+    has_more: Boolean(state.jobs_has_more),
+    badge: Object.freeze({
+      active_count: activeCount,
+      has_error: hasError
+    }),
+    active_observation_counts: Object.freeze(Object.fromEntries(projectedJobs.filter((j) => !isTerminalState(j.progress.state) && !j.progress.observation_stale).map((j) => [formatJobTargetKey(j.node_id, j.run_command_id), 1]))),
+    view_this_batch: viewThisBatch,
+    loading: false,
+    last_error: payload?.activity_error ?? null,
+    closed: false
+  });
+}
+function sanitizePersistedReceipt(raw) {
+  if (!raw || typeof raw !== "object")
+    return null;
+  if (typeof raw.command_id !== "string" || !raw.command_id || raw.command_id.length > 128)
+    return null;
+  if (typeof raw.action_key !== "string" || !raw.action_key || raw.action_key.length > 128)
+    return null;
+  if (typeof raw.target_entity_id !== "string" || !raw.target_entity_id || raw.target_entity_id.length > 256)
+    return null;
+  const category = ["read_nav", "work_write", "config_manage", "task_control"].includes(raw.category) ? raw.category : "work_write";
+  const rawStatus = raw.status && typeof raw.status === "object" ? raw.status : null;
+  let status;
+  if (rawStatus?.status === "prepared") {
+    status = Object.freeze({ status: "prepared" });
+  } else if (rawStatus?.status === "dispatched") {
+    status = Object.freeze({ status: "dispatched" });
+  } else if (rawStatus?.status === "pending" || rawStatus?.status === "queued") {
+    status = Object.freeze({ status: rawStatus.status });
+  } else if (rawStatus?.status === "unknown_awaiting_reconcile") {
+    status = Object.freeze({
+      status: "unknown_awaiting_reconcile",
+      reason: typeof rawStatus.reason === "string" && rawStatus.reason ? rawStatus.reason : "awaiting_reconcile",
+      ...typeof rawStatus.observed_job_state === "string" && rawStatus.observed_job_state ? { observed_job_state: rawStatus.observed_job_state } : {}
+    });
+  } else {
+    status = Object.freeze({ status: "unknown_awaiting_reconcile", reason: "restored_after_restart" });
+  }
+  const nodeId = typeof raw.node_id === "string" && raw.node_id ? raw.node_id : null;
+  const workspaceId = typeof raw.workspace_id === "string" && raw.workspace_id ? raw.workspace_id : null;
+  const namespace = typeof raw.namespace === "string" && raw.namespace ? raw.namespace : null;
+  const isJobAction = category === "task_control" || raw.action_key.startsWith("job.");
+  const runCommandId = typeof raw.run_command_id === "string" && raw.run_command_id ? raw.run_command_id : isJobAction ? raw.target_entity_id : null;
+  const targetKey = typeof raw.target_key === "string" && raw.target_key ? raw.target_key : isJobAction && nodeId && runCommandId ? formatJobTargetKey(nodeId, runCommandId) : raw.target_entity_id;
+  const rawFrozen = raw.frozen && typeof raw.frozen === "object" ? raw.frozen : {};
+  const frozen = Object.freeze({
+    target_entity_id: raw.target_entity_id,
+    target_key: targetKey,
+    ...isJobAction && nodeId && runCommandId ? {
+      job_identity: Object.freeze({
+        node_id: nodeId,
+        workspace_id: workspaceId ?? "default",
+        namespace: namespace ?? "import",
+        run_command_id: runCommandId
+      })
+    } : {},
+    binding_id: typeof rawFrozen.binding_id === "string" ? rawFrozen.binding_id : null,
+    expected_version: rawFrozen.expected_version != null ? normalizeVersionFrontier(rawFrozen.expected_version) : null,
+    params: rawFrozen.params ?? {},
+    previous_rating100: rawFrozen.previous_rating100 === undefined ? null : rawFrozen.previous_rating100,
+    active_filter_may_exclude: Boolean(rawFrozen.active_filter_may_exclude)
+  });
+  const submittedAt = Number.isSafeInteger(raw.submitted_at_ms) ? raw.submitted_at_ms : Number.isSafeInteger(raw.created_at_ms) ? raw.created_at_ms : 0;
+  const updatedAt = Number.isSafeInteger(raw.updated_at_ms) ? raw.updated_at_ms : submittedAt;
+  return Object.freeze({
+    command_id: raw.command_id,
+    category,
+    action_key: raw.action_key,
+    target_entity_id: raw.target_entity_id,
+    target_key: targetKey,
+    node_id: nodeId,
+    workspace_id: workspaceId,
+    namespace,
+    run_command_id: runCommandId,
+    frozen,
+    idempotent_reconcilable: raw.idempotent_reconcilable !== false,
+    status,
+    submitted_at_ms: submittedAt,
+    created_at_ms: submittedAt,
+    updated_at_ms: updatedAt
+  });
+}
+function normalizeWorkEntry(raw) {
+  if (!raw || typeof raw !== "object")
+    return null;
+  const rowId = String(raw.row_id ?? raw.work_id ?? raw.file_id ?? raw.id ?? "");
+  if (!rowId)
+    return null;
+  const workId = typeof raw.work_id === "string" && raw.work_id ? raw.work_id : null;
+  const rating100 = raw.rating100 === null || raw.rating100 === undefined ? null : Number.isFinite(raw.rating100) ? Math.max(0, Math.min(100, Math.trunc(raw.rating100))) : null;
+  const lockedFields = Array.isArray(raw.locked_fields) ? raw.locked_fields.filter((f) => typeof f === "string") : [];
+  const candidates = Array.isArray(raw.candidates) ? raw.candidates.filter((c) => c && typeof c === "object" && typeof c.work_id === "string").map((c) => Object.freeze({
+    work_id: c.work_id,
+    work_title: String(c.work_title ?? c.work_id),
+    artifact_id: String(c.artifact_id ?? ""),
+    binding_id: String(c.binding_id ?? ""),
+    rating100: c.rating100 === null || c.rating100 === undefined ? null : Math.trunc(c.rating100),
+    expected_version: c.expected_version != null ? normalizeVersionFrontier(c.expected_version) : null
+  })) : [];
+  return Object.freeze({
+    row_id: rowId,
+    item_id: typeof raw.item_id === "string" ? raw.item_id : null,
+    work_id: workId,
+    file_id: typeof raw.file_id === "string" ? raw.file_id : null,
+    title: String(raw.title ?? workId ?? rowId),
+    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : null,
+    source_provider: typeof raw.source_provider === "string" ? raw.source_provider : null,
+    media_count: Number.isSafeInteger(raw.media_count) ? raw.media_count : 1,
+    rating100,
+    locked_fields: Object.freeze(lockedFields),
+    expected_version: raw.expected_version != null ? normalizeVersionFrontier(raw.expected_version) : null,
+    orphan_file: Boolean(raw.orphan_file || !workId && raw.file_id && candidates.length === 0),
+    candidates: Object.freeze(candidates),
+    members: Object.freeze(Array.isArray(raw.members) ? raw.members : []),
+    relations: Object.freeze(Array.isArray(raw.relations) ? raw.relations : []),
+    fields: Object.freeze(Array.isArray(raw.fields) ? raw.fields : []),
+    badges: Object.freeze(Array.isArray(raw.badges) ? raw.badges : [])
+  });
+}
+function matchesRatingFilter(entry, filterMode) {
+  if (!entry)
+    return false;
+  const rating = entry.rating100;
+  switch (filterMode) {
+    case "unrated":
+      return rating === null || rating === undefined;
+    case "rated":
+      return rating !== null && rating !== undefined;
+    case "min_4_stars":
+      return typeof rating === "number" && rating >= 80;
+    case "all":
+    default:
+      return true;
+  }
+}
+function buildViewRow(entry, canWriteRating, writeDisabledReason) {
+  const fields = [];
+  if (entry.rating100 !== null && entry.rating100 !== undefined) {
+    fields.push(Object.freeze({
+      key: "work.rating100",
+      format: "rating",
+      value: Object.freeze({ kind: "rating100", value: entry.rating100 })
+    }));
+  } else {
+    fields.push(Object.freeze({
+      key: "work.rating100",
+      format: "rating",
+      value: Object.freeze({ kind: "empty" })
+    }));
+  }
+  fields.push(Object.freeze({
+    key: "work.mediaCount",
+    format: "number",
+    value: Object.freeze({ kind: "integer", value: entry.media_count })
+  }));
+  for (const extra of entry.fields) {
+    if (extra && extra.key && extra.key !== "work.rating100" && extra.key !== "work.mediaCount") {
+      fields.push(extra);
+    }
+  }
+  const isLocked = entry.locked_fields.includes("rating100");
+  const isAmbiguous = entry.candidates.length > 1;
+  const canRateRow = Boolean(canWriteRating && entry.work_id && !entry.orphan_file && !isAmbiguous && !isLocked);
+  let rowRateDisabledReason = null;
+  if (!canWriteRating)
+    rowRateDisabledReason = writeDisabledReason;
+  else if (isLocked)
+    rowRateDisabledReason = "Rating field is locked";
+  else if (entry.orphan_file)
+    rowRateDisabledReason = "Orphan file has no Work binding";
+  else if (isAmbiguous)
+    rowRateDisabledReason = "Select a specific Work in Inspector before rating";
+  return Object.freeze({
+    row_id: entry.row_id,
+    item_id: entry.item_id,
+    work_id: entry.work_id,
+    title: entry.title,
+    subtitle: entry.subtitle ?? (entry.source_provider ? `${entry.source_provider} · ${entry.media_count} items` : `${entry.media_count} items`),
+    fields: Object.freeze(fields),
+    badges: entry.badges,
+    current_rating100: entry.rating100 ?? null,
+    work_version: entry.expected_version ?? null,
+    available_actions: Object.freeze([
+      Object.freeze({
+        key: "work.rate",
+        scope: "row",
+        enabled: canRateRow,
+        disabled_reason: rowRateDisabledReason,
+        input: "stars"
+      })
+    ])
+  });
+}
+function buildInspectorSnapshot(entry, { generation, chosenWorkByRow, canWriteRating, writeDisabledReason, connectionPhase }) {
+  if (connectionPhase === "unauthorized") {
+    return Object.freeze({
+      generation,
+      phase: Object.freeze({ phase: "permission_denied" }),
+      target: null,
+      detail: null,
+      can_preview: false,
+      can_rate: false,
+      rating_disabled_reason: "Unauthorized"
+    });
+  }
+  if (!entry) {
+    return Object.freeze({
+      generation,
+      phase: Object.freeze({ phase: "empty" }),
+      target: null,
+      detail: null,
+      can_preview: false,
+      can_rate: false,
+      rating_disabled_reason: "no_selection"
+    });
+  }
+  let disambiguation;
+  let effectiveRating100 = entry.rating100;
+  let effectiveExpectedVersion = entry.expected_version;
+  let canRate = true;
+  let ratingDisabledReason = null;
+  if (entry.candidates.length > 1) {
+    const chosenWorkId = chosenWorkByRow.get(entry.row_id) ?? null;
+    const chosenCandidate = chosenWorkId ? entry.candidates.find((c) => c.work_id === chosenWorkId) ?? null : null;
+    disambiguation = Object.freeze({
+      kind: "ambiguous_multi_work",
+      file_id: entry.file_id ?? entry.row_id,
+      candidates: entry.candidates,
+      chosen_work_id: chosenCandidate?.work_id ?? null
+    });
+    if (chosenCandidate) {
+      effectiveRating100 = chosenCandidate.rating100;
+      effectiveExpectedVersion = chosenCandidate.expected_version ?? entry.expected_version;
+    } else {
+      canRate = false;
+      ratingDisabledReason = "select_work_to_disambiguate";
+    }
+  } else if (entry.orphan_file || !entry.work_id) {
+    disambiguation = Object.freeze({
+      kind: "orphan_file",
+      file_id: entry.file_id ?? entry.row_id
+    });
+    canRate = false;
+    ratingDisabledReason = "orphan_file_no_work";
+  } else {
+    disambiguation = Object.freeze({
+      kind: "single_work",
+      work_id: entry.work_id,
+      work_title: entry.title,
+      rating100: entry.rating100
+    });
+  }
+  if (entry.locked_fields.includes("rating100")) {
+    canRate = false;
+    ratingDisabledReason = "rating100_locked";
+  } else if (!canWriteRating) {
+    canRate = false;
+    ratingDisabledReason = writeDisabledReason ?? "Rating unavailable";
+  }
+  return Object.freeze({
+    generation,
+    phase: Object.freeze({ phase: "ready" }),
+    target: Object.freeze({
+      row_id: entry.row_id,
+      item_id: entry.item_id,
+      work_id: disambiguation.kind === "single_work" ? disambiguation.work_id : disambiguation.kind === "ambiguous_multi_work" ? disambiguation.chosen_work_id : null,
+      file_id: entry.file_id
+    }),
+    detail: Object.freeze({
+      title: entry.title,
+      source_provider: entry.source_provider,
+      media_count: entry.media_count,
+      rating100: effectiveRating100,
+      locked_fields: entry.locked_fields,
+      fields: entry.fields,
+      relations: entry.relations,
+      members: entry.members,
+      disambiguation,
+      expected_version: effectiveExpectedVersion
+    }),
+    can_preview: true,
+    can_rate: canRate,
+    rating_disabled_reason: ratingDisabledReason
+  });
+}
+function buildActionCenterSnapshot(pendingMap, settledMap, latestUndo, { readOnlyCeiling = false } = {}) {
+  const commands = {};
+  const activeByEntity = {};
+  let unresolvedCount = 0;
+  for (const [id, rec] of settledMap.entries()) {
+    commands[id] = rec;
+  }
+  for (const [id, rec] of pendingMap.entries()) {
+    commands[id] = rec;
+    const s = rec.status.status;
+    if (s === "prepared" || s === "dispatched" || s === "queued" || s === "pending" || s === "unknown_awaiting_reconcile") {
+      unresolvedCount += 1;
+      if (s !== "prepared") {
+        activeByEntity[rec.target_key ?? rec.target_entity_id] = id;
+      }
+    }
+  }
+  return Object.freeze({
+    commands: Object.freeze(commands),
+    active_by_entity: Object.freeze(activeByEntity),
+    unresolved_count: unresolvedCount,
+    latest_undo: latestUndo ?? null,
+    read_only_ceiling: Boolean(readOnlyCeiling),
+    closed: false
+  });
+}
+function initialConnectionSnapshot() {
+  return Object.freeze({
+    node_id: "local",
+    workspace_id: "default",
+    route_generation: 1,
+    phase: "connecting",
+    capabilities: Object.freeze({
+      local_library: false,
+      local_management: false,
+      remote_media: false,
+      remote_management: false,
+      search_ready: false,
+      library_panel: false,
+      command_receipts: false,
+      job_results: false
+    }),
+    remote_confirmed_watermark: null,
+    sync_commits: Object.freeze({}),
+    reconciling_commands: Object.freeze([]),
+    last_error: null,
+    closed: false
+  });
+}
+function initialActivitySnapshot() {
+  return Object.freeze({
+    node_id: "local",
+    workspace_id: "default",
+    jobs: Object.freeze([]),
+    next_cursor: null,
+    has_more: false,
+    badge: Object.freeze({ active_count: 0, has_error: false }),
+    active_observation_counts: Object.freeze({}),
+    view_this_batch: null,
+    loading: false,
+    last_error: null,
+    closed: false
+  });
+}
+function initialViewSnapshot() {
+  return Object.freeze({
+    session_id: "ext-sidepanel-works",
+    view_id: "recent_imports",
+    title: "Library Works",
+    source_kind: "works",
+    generation: 1,
+    revision: 0,
+    read_version: null,
+    phase: Object.freeze({ phase: "idle" }),
+    capabilities: Object.freeze({
+      can_search: false,
+      can_rate: false,
+      can_edit_view: false,
+      can_rerandomize: false,
+      supported_layouts: Object.freeze(["list", "gallery"])
+    }),
+    read_only_ceiling: true,
+    layout: "list",
+    sections: Object.freeze([]),
+    rows: Object.freeze([]),
+    selection: null,
+    anchor: null,
+    has_previous: false,
+    has_next: false,
+    resident_page_count: 1,
+    total_rows: 0,
+    pending_actions: Object.freeze([]),
+    refresh_notice: null,
+    search: Object.freeze({
+      is_active: false,
+      input_expanded: false,
+      query_text: "",
+      readiness: "ready",
+      restore_context: null
+    }),
+    column_navigator: null,
+    list_columns: Object.freeze({
+      is_compact: true,
+      show_sticky_header: false,
+      available_width: 340,
+      min_wide_width: 600,
+      visible_columns: Object.freeze([]),
+      overflow_to_inspector: Object.freeze([])
+    }),
+    resolved_media: null,
+    media_error: null
+  });
+}
+function initialInspectorSnapshot() {
+  return Object.freeze({
+    generation: 1,
+    phase: Object.freeze({ phase: "empty" }),
+    target: null,
+    detail: null,
+    can_preview: false,
+    can_rate: false,
+    rating_disabled_reason: "no_selection"
+  });
+}
+function initialActionsSnapshot() {
+  return Object.freeze({
+    commands: Object.freeze({}),
+    active_by_entity: Object.freeze({}),
+    unresolved_count: 0,
+    latest_undo: null,
+    read_only_ceiling: true,
+    closed: false
+  });
+}
+function createExtensionPanelBridge({
+  api = globalThis.chrome,
+  isSidePanel = false,
+  createCommandId = uuidv7,
+  now = Date.now,
+  onOpenLibraryTab = null,
+  reconnectBaseDelayMs = 150,
+  reconnectMaxDelayMs = 5000,
+  maxReconnectAttempts = 10
+} = {}) {
+  const connectionStore = createSnapshotStore(initialConnectionSnapshot());
+  const activityStore = createSnapshotStore(initialActivitySnapshot());
+  const viewStore = createSnapshotStore(initialViewSnapshot());
+  const inspectorStore = createSnapshotStore(initialInspectorSnapshot());
+  const actionsStore = createSnapshotStore(initialActionsSnapshot());
+  const metaStore = createSnapshotStore(Object.freeze({
+    isSidePanel: Boolean(isSidePanel),
+    activeRatingFilter: "all",
+    batchFilterWorkIds: null,
+    batchFilterRunCommandId: null,
+    readOnly: false,
+    capabilities: describeHostCapabilities(initialConnectionSnapshot()),
+    lastResyncAtMs: null
+  }));
+  const pendingMirror = new Map;
+  const inFlightLocalCommandIds = new Set;
+  const journal = Object.freeze({
+    get hydrated() {
+      return true;
+    },
+    get size() {
+      return pendingMirror.size;
+    },
+    has(commandId) {
+      return pendingMirror.has(commandId);
+    },
+    get(commandId) {
+      return pendingMirror.get(commandId) ?? null;
+    },
+    values() {
+      return [...pendingMirror.values()];
+    },
+    findActiveByTarget(targetKeyOrEntityId) {
+      if (!targetKeyOrEntityId)
+        return null;
+      for (const rec of pendingMirror.values()) {
+        const s = rec.status?.status;
+        if (s !== "dispatched" && s !== "unknown_awaiting_reconcile" && s !== "pending" && s !== "queued") {
+          continue;
+        }
+        if (rec.target_key === targetKeyOrEntityId)
+          return rec;
+        if (rec.category !== "task_control" && rec.target_entity_id === targetKeyOrEntityId) {
+          return rec;
+        }
+      }
+      return null;
+    }
+  });
+  const settledReceipts = new Map;
+  const terminalJobCache = new Map;
+  const inFlightTargetPageLoads = new Map;
+  let targetPaginationEpoch = 0;
+  let latestUndo = null;
+  let destroyed = false;
+  let panelPort = null;
+  let reconnectTimer = null;
+  let reconnectAttempt = 0;
+  let currentIncarnationId = null;
+  const retiredIncarnations = new Set;
+  let latestRouteGeneration = 0;
+  let lastAppliedRevision = -1;
+  let lastRawPayload = null;
+  let rawWorks = [];
+  let searchReadiness = "ready";
+  let libraryReadOnly = false;
+  let viewLayout = "list";
+  let viewRevision = 0;
+  let viewGeneration = 1;
+  let inspectorGeneration = 1;
+  let selectedRowId = null;
+  let activeRatingFilter = "all";
+  let batchFilterWorkIds = null;
+  let batchFilterRunCommandId = null;
+  let searchState = Object.freeze({
+    is_active: false,
+    input_expanded: false,
+    query_text: "",
+    readiness: "ready",
+    restore_context: null
+  });
+  const chosenWorkByRow = new Map;
+  function clearReconnectTimer() {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+  function schedulePortReconnect() {
+    if (destroyed || panelPort || reconnectTimer !== null)
+      return;
+    if (typeof api?.runtime?.connect !== "function")
+      return;
+    if (reconnectAttempt >= maxReconnectAttempts)
+      return;
+    const delay = Math.min(reconnectMaxDelayMs, Math.max(1, reconnectBaseDelayMs * 2 ** reconnectAttempt));
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!destroyed && !panelPort) {
+        connectSyncPort();
+      }
+    }, delay);
+  }
+  function acceptFrameOrder(frame, { isHandshake = false } = {}) {
+    const incId = typeof frame?.worker_incarnation_id === "string" && frame.worker_incarnation_id ? frame.worker_incarnation_id : null;
+    const routeGen = Number.isSafeInteger(frame?.route_generation) ? frame.route_generation : null;
+    const rev = Number.isSafeInteger(frame?.revision) ? frame.revision : null;
+    if (incId) {
+      if (retiredIncarnations.has(incId)) {
+        return { accepted: false, authoritativeReset: false };
+      }
+      if (currentIncarnationId !== null && incId !== currentIncarnationId) {
+        if (!isHandshake) {
+          return { accepted: false, authoritativeReset: false };
+        }
+        retiredIncarnations.add(currentIncarnationId);
+        while (retiredIncarnations.size > 32) {
+          const oldest = retiredIncarnations.values().next().value;
+          retiredIncarnations.delete(oldest);
+        }
+        currentIncarnationId = incId;
+        latestRouteGeneration = routeGen ?? 1;
+        lastAppliedRevision = rev ?? 0;
+        return { accepted: true, authoritativeReset: true };
+      }
+      if (currentIncarnationId === null) {
+        if (isHandshake) {
+          currentIncarnationId = incId;
+          latestRouteGeneration = routeGen ?? 1;
+          lastAppliedRevision = rev ?? 0;
+          return { accepted: true, authoritativeReset: true };
+        }
+        if (latestRouteGeneration > 0) {
+          return { accepted: false, authoritativeReset: false };
+        }
+        currentIncarnationId = incId;
+        latestRouteGeneration = routeGen ?? 1;
+        lastAppliedRevision = rev ?? 0;
+        return { accepted: true, authoritativeReset: false };
+      }
+      if (routeGen !== null && routeGen < latestRouteGeneration) {
+        return { accepted: false, authoritativeReset: false };
+      }
+      const effectiveGen = routeGen ?? latestRouteGeneration;
+      if (effectiveGen === latestRouteGeneration && rev !== null && rev <= lastAppliedRevision) {
+        return { accepted: false, authoritativeReset: false };
+      }
+      if (effectiveGen > latestRouteGeneration) {
+        latestRouteGeneration = effectiveGen;
+        lastAppliedRevision = rev ?? 0;
+      } else if (rev !== null) {
+        lastAppliedRevision = rev;
+      }
+      return { accepted: true, authoritativeReset: false };
+    }
+    if (routeGen !== null && routeGen < latestRouteGeneration) {
+      return { accepted: false, authoritativeReset: false };
+    }
+    const effectiveGen = routeGen ?? latestRouteGeneration;
+    if (effectiveGen === latestRouteGeneration && rev !== null && rev <= lastAppliedRevision) {
+      return { accepted: false, authoritativeReset: false };
+    }
+    const isInitial = latestRouteGeneration === 0 && lastAppliedRevision < 0;
+    if (effectiveGen > latestRouteGeneration) {
+      latestRouteGeneration = effectiveGen;
+      lastAppliedRevision = rev ?? 0;
+    } else if (rev !== null) {
+      lastAppliedRevision = rev;
+    }
+    return { accepted: true, authoritativeReset: isHandshake && isInitial };
+  }
+  function syncMeta() {
+    const conn = connectionStore.getSnapshot();
+    const capabilities = describeHostCapabilities(conn, { readOnly: libraryReadOnly });
+    const prev = metaStore.getSnapshot();
+    metaStore.setSnapshot(Object.freeze({
+      ...prev,
+      activeRatingFilter,
+      batchFilterWorkIds,
+      batchFilterRunCommandId,
+      readOnly: libraryReadOnly,
+      capabilities
+    }));
+    return capabilities;
+  }
+  function syncActionsStore() {
+    const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+    actionsStore.setSnapshot(buildActionCenterSnapshot(pendingMirror, settledReceipts, latestUndo, {
+      readOnlyCeiling: Boolean(libraryReadOnly || !caps.canWriteRating)
+    }));
+  }
+  function recomputeViewAndInspector() {
+    const conn = connectionStore.getSnapshot();
+    const capabilities = syncMeta();
+    const q = searchState.is_active ? searchState.query_text.trim().toLowerCase() : "";
+    let filtered = rawWorks.filter((entry) => matchesRatingFilter(entry, activeRatingFilter));
+    if (Array.isArray(batchFilterWorkIds)) {
+      const allowed = new Set(batchFilterWorkIds);
+      filtered = filtered.filter((entry) => {
+        if (entry.work_id && allowed.has(entry.work_id))
+          return true;
+        return entry.candidates.some((c) => allowed.has(c.work_id));
+      });
+    }
+    if (q) {
+      filtered = filtered.filter((entry) => {
+        if (entry.title.toLowerCase().includes(q))
+          return true;
+        if (entry.subtitle?.toLowerCase().includes(q))
+          return true;
+        if (entry.source_provider?.toLowerCase().includes(q))
+          return true;
+        if (entry.work_id?.toLowerCase().includes(q))
+          return true;
+        return false;
+      });
+    }
+    const rows = filtered.map((entry) => buildViewRow(entry, capabilities.canWriteRating, capabilities.writeDisabledReason));
+    if (selectedRowId && !rawWorks.some((w) => w.row_id === selectedRowId)) {
+      selectedRowId = rows[0]?.row_id ?? null;
+    }
+    let phase;
+    if (conn.phase === "unauthorized") {
+      phase = Object.freeze({ phase: "permission_denied" });
+    } else if (conn.phase !== "connected" && conn.phase !== "connecting" && rawWorks.length === 0) {
+      phase = Object.freeze({ phase: "disconnected" });
+    } else if (searchState.is_active && searchReadiness === "preparing") {
+      phase = Object.freeze({ phase: "index_preparing" });
+    } else if (searchState.is_active && searchReadiness === "catching_up" && rows.length === 0) {
+      phase = Object.freeze({ phase: "index_catching_up" });
+    } else if (rows.length === 0) {
+      phase = Object.freeze({ phase: "empty" });
+    } else {
+      phase = Object.freeze({ phase: "ready" });
+    }
+    const pendingActionIds = [...pendingMirror.keys()];
+    viewRevision += 1;
+    const title = batchFilterRunCommandId ? `Batch Works (${batchFilterWorkIds?.length ?? 0})` : "Library Works";
+    viewStore.setSnapshot(Object.freeze({
+      session_id: "ext-sidepanel-works",
+      view_id: batchFilterRunCommandId ? `batch:${batchFilterRunCommandId}` : "recent_imports",
+      title,
+      source_kind: "works",
+      generation: viewGeneration,
+      revision: viewRevision,
+      read_version: null,
+      phase,
+      capabilities: Object.freeze({
+        can_search: capabilities.canQueryLibrary && conn.capabilities.search_ready,
+        can_rate: capabilities.canWriteRating,
+        can_edit_view: false,
+        can_rerandomize: false,
+        supported_layouts: Object.freeze(["list", "gallery"])
+      }),
+      read_only_ceiling: Boolean(libraryReadOnly || !capabilities.canWriteRating),
+      layout: viewLayout,
+      sections: Object.freeze([]),
+      rows: Object.freeze(rows),
+      selection: selectedRowId,
+      anchor: selectedRowId ? Object.freeze({ row_id: selectedRowId }) : null,
+      has_previous: false,
+      has_next: false,
+      resident_page_count: 1,
+      total_rows: rows.length,
+      pending_actions: Object.freeze(pendingActionIds),
+      refresh_notice: null,
+      search: Object.freeze({ ...searchState, readiness: searchReadiness }),
+      column_navigator: null,
+      list_columns: Object.freeze({
+        is_compact: true,
+        show_sticky_header: false,
+        available_width: 340,
+        min_wide_width: 600,
+        visible_columns: Object.freeze([]),
+        overflow_to_inspector: Object.freeze([])
+      }),
+      resolved_media: null,
+      media_error: null
+    }));
+    const selectedEntry = selectedRowId ? rawWorks.find((w) => w.row_id === selectedRowId) ?? null : null;
+    inspectorStore.setSnapshot(buildInspectorSnapshot(selectedEntry, {
+      generation: inspectorGeneration,
+      chosenWorkByRow,
+      canWriteRating: capabilities.canWriteRating,
+      writeDisabledReason: capabilities.writeDisabledReason,
+      connectionPhase: conn.phase
+    }));
+  }
+  function shouldApplyRatingVersion(currentVersion, nextVersion, requireStrictDominance) {
+    const currMap = versionFrontierToMap(currentVersion);
+    const nextMap = versionFrontierToMap(nextVersion);
+    if (requireStrictDominance) {
+      return versionFrontierStrictlyDominates(nextVersion, currentVersion);
+    }
+    if (currMap.size > 0 && nextMap.size > 0 && versionFrontierStrictlyDominates(currentVersion, nextVersion)) {
+      return false;
+    }
+    return true;
+  }
+  function applyConfirmedWorkRatingLocally(workId, newRating100, newVersion, { requireStrictDominance = false } = {}) {
+    let changed = false;
+    rawWorks = rawWorks.map((entry) => {
+      if (entry.work_id === workId) {
+        if (!shouldApplyRatingVersion(entry.expected_version, newVersion, requireStrictDominance)) {
+          return entry;
+        }
+        changed = true;
+        return Object.freeze({
+          ...entry,
+          rating100: newRating100,
+          expected_version: newVersion ?? entry.expected_version
+        });
+      }
+      if (entry.candidates.some((c) => c.work_id === workId)) {
+        let candidateChanged = false;
+        const nextCandidates = entry.candidates.map((c) => {
+          if (c.work_id !== workId)
+            return c;
+          const currentCandVersion = c.expected_version ?? entry.expected_version;
+          if (!shouldApplyRatingVersion(currentCandVersion, newVersion, requireStrictDominance)) {
+            return c;
+          }
+          candidateChanged = true;
+          return Object.freeze({
+            ...c,
+            rating100: newRating100,
+            expected_version: newVersion ?? c.expected_version
+          });
+        });
+        if (candidateChanged) {
+          changed = true;
+          return Object.freeze({
+            ...entry,
+            candidates: Object.freeze(nextCandidates)
+          });
+        }
+      }
+      return entry;
+    });
+    if (changed) {
+      recomputeViewAndInspector();
+    }
+    return changed;
+  }
+  function workMatchesConfirmedVersion(workId, confirmedVersion) {
+    const confirmedMap = versionFrontierToMap(confirmedVersion);
+    if (confirmedMap.size === 0)
+      return true;
+    const ctx = findWorkContext(workId);
+    if (!ctx.entry)
+      return true;
+    const currentMap = versionFrontierToMap(ctx.expectedVersion);
+    if (currentMap.size === 0)
+      return true;
+    return versionFrontiersEqual(ctx.expectedVersion, confirmedVersion);
+  }
+  function settleCommandRecord(commandId, statusObj, fallbackRecord = null, { fromAuthoritativeSnapshot = false } = {}) {
+    const existing = pendingMirror.get(commandId) ?? settledReceipts.get(commandId) ?? fallbackRecord;
+    if (!existing)
+      return null;
+    const settled = Object.freeze({
+      ...existing,
+      status: Object.freeze(statusObj),
+      updated_at_ms: now()
+    });
+    settledReceipts.set(commandId, settled);
+    while (settledReceipts.size > MAX_PENDING_UI_RECEIPTS) {
+      const oldest = settledReceipts.keys().next().value;
+      settledReceipts.delete(oldest);
+    }
+    if (statusObj.status === "succeeded" && statusObj.receipt) {
+      const receipt = statusObj.receipt;
+      let appliedLocally = false;
+      if (existing.action_key === "work.rate" || existing.action_key === "work.clearRating" || existing.action_key === "work.undoRating") {
+        const nextRating = receipt.rating_cleared ? null : receipt.new_rating100 !== undefined ? receipt.new_rating100 : null;
+        const nextVersion = receipt.confirmed_version != null ? normalizeVersionFrontier(receipt.confirmed_version) : null;
+        appliedLocally = applyConfirmedWorkRatingLocally(existing.target_entity_id, nextRating, nextVersion, { requireStrictDominance: fromAuthoritativeSnapshot });
+      }
+      if (receipt.undo_token) {
+        const normalizedConfirmed = normalizeVersionFrontier(receipt.undo_token.confirmed_version);
+        const undoMatchesCurrent = !fromAuthoritativeSnapshot || appliedLocally || workMatchesConfirmedVersion(receipt.undo_token.work_id, normalizedConfirmed);
+        if (undoMatchesCurrent) {
+          latestUndo = Object.freeze({
+            ...receipt.undo_token,
+            confirmed_version: normalizedConfirmed
+          });
+        }
+      }
+    }
+    return settled;
+  }
+  function syncPendingMirrorFromPayload(payload, authoritative, { hasAuthoritativeLibraryWorks = false } = {}) {
+    if (Array.isArray(payload.settled_receipts)) {
+      for (const settled of payload.settled_receipts) {
+        if (!settled?.command_id || !settled?.status)
+          continue;
+        pendingMirror.delete(settled.command_id);
+        const existingSettled = settledReceipts.get(settled.command_id);
+        if (existingSettled && existingSettled.status?.status === settled.status?.status) {
+          continue;
+        }
+        settleCommandRecord(settled.command_id, settled.status, settled, {
+          fromAuthoritativeSnapshot: hasAuthoritativeLibraryWorks
+        });
+      }
+    }
+    if (Array.isArray(payload.pending_receipts)) {
+      const serverPendingIds = new Set;
+      for (const pending of payload.pending_receipts) {
+        const sanitized = sanitizePersistedReceipt(pending);
+        if (!sanitized)
+          continue;
+        serverPendingIds.add(sanitized.command_id);
+        pendingMirror.set(sanitized.command_id, sanitized);
+      }
+      if (authoritative || payload.pending_receipts_authoritative === true) {
+        for (const existingId of [...pendingMirror.keys()]) {
+          if (!serverPendingIds.has(existingId)) {
+            pendingMirror.delete(existingId);
+          }
+        }
+      }
+    }
+  }
+  async function markDisconnected(reason = "native_port_disconnected", incomingFrameOrGen = null) {
+    if (incomingFrameOrGen && typeof incomingFrameOrGen === "object") {
+      const order = acceptFrameOrder(incomingFrameOrGen, { isHandshake: false });
+      if (!order.accepted)
+        return false;
+    } else if (Number.isSafeInteger(incomingFrameOrGen)) {
+      if (incomingFrameOrGen < latestRouteGeneration)
+        return false;
+      latestRouteGeneration = incomingFrameOrGen;
+    }
+    const atMs = now();
+    targetPaginationEpoch += 1;
+    inFlightTargetPageLoads.clear();
+    const prevConn = connectionStore.getSnapshot();
+    const effectiveGen = Math.max(latestRouteGeneration, prevConn.route_generation);
+    const baseState = incomingFrameOrGen && typeof incomingFrameOrGen === "object" && incomingFrameOrGen.state ? incomingFrameOrGen.state : lastRawPayload?.state;
+    const staleBridgeState = markBridgeStateJobsStale(baseState, "disconnected", atMs);
+    lastRawPayload = {
+      ...lastRawPayload ?? {},
+      ...incomingFrameOrGen && typeof incomingFrameOrGen === "object" ? incomingFrameOrGen : {},
+      connected: false,
+      connecting: false,
+      stale: true,
+      route_generation: effectiveGen,
+      state: staleBridgeState
+    };
+    const nextConn = projectBridgeStateToConnectionSnapshot(lastRawPayload, prevConn);
+    connectionStore.setSnapshot(nextConn);
+    const nextActivity = projectBridgeStateToActivitySnapshot(lastRawPayload, activityStore.getSnapshot(), { authoritativeReset: false, terminalJobCache });
+    activityStore.setSnapshot(nextActivity);
+    if (incomingFrameOrGen && typeof incomingFrameOrGen === "object") {
+      syncPendingMirrorFromPayload(incomingFrameOrGen, false);
+    }
+    for (const [id, rec] of pendingMirror.entries()) {
+      const s = rec.status.status;
+      if (s === "dispatched" || s === "pending" || s === "queued") {
+        pendingMirror.set(id, Object.freeze({
+          ...rec,
+          status: Object.freeze({ status: "unknown_awaiting_reconcile", reason }),
+          updated_at_ms: atMs
+        }));
+      }
+    }
+    syncActionsStore();
+    recomputeViewAndInspector();
+    return true;
+  }
+  async function applyFullSnapshot(payload, { isHandshake = payload?.type === "panel_handshake" } = {}) {
+    if (!payload || typeof payload !== "object")
+      return false;
+    const prevRouteGen = latestRouteGeneration;
+    const order = acceptFrameOrder(payload, { isHandshake: Boolean(isHandshake) });
+    if (!order.accepted) {
+      return false;
+    }
+    const { authoritativeReset } = order;
+    const routeGenAdvanced = prevRouteGen > 0 && latestRouteGeneration > prevRouteGen;
+    if (isHandshake) {
+      reconnectAttempt = 0;
+      clearReconnectTimer();
+    }
+    lastRawPayload = payload;
+    const state = payload.state && typeof payload.state === "object" ? payload.state : {};
+    let hasAuthoritativeLibraryWorks = false;
+    if (state.library && typeof state.library === "object") {
+      libraryReadOnly = Boolean(state.library.read_only);
+      if (typeof state.library.search_readiness === "string") {
+        searchReadiness = state.library.search_readiness;
+      }
+      if (Array.isArray(state.library.works)) {
+        hasAuthoritativeLibraryWorks = true;
+        rawWorks = state.library.works.map(normalizeWorkEntry).filter(Boolean);
+        if (!selectedRowId && rawWorks.length > 0) {
+          selectedRowId = rawWorks[0].row_id;
+        }
+        if (latestUndo && !workMatchesConfirmedVersion(latestUndo.work_id, latestUndo.confirmed_version)) {
+          latestUndo = null;
+        }
+      }
+    }
+    const prevConn = connectionStore.getSnapshot();
+    const nextConn = projectBridgeStateToConnectionSnapshot(payload, prevConn);
+    connectionStore.setSnapshot(nextConn);
+    const reconnectedFromOffline = !authoritativeReset && nextConn.phase === "connected" && (prevConn.phase === "offline" || prevConn.phase === "reconnecting" || prevConn.phase === "daemon_unavailable" || prevConn.phase === "unauthorized");
+    const resetTargetPagination = Boolean(authoritativeReset || reconnectedFromOffline || routeGenAdvanced && nextConn.phase === "connected");
+    if (resetTargetPagination) {
+      targetPaginationEpoch += 1;
+      inFlightTargetPageLoads.clear();
+    }
+    const nextActivity = projectBridgeStateToActivitySnapshot(payload, activityStore.getSnapshot(), { authoritativeReset, resetTargetPagination, terminalJobCache });
+    activityStore.setSnapshot(nextActivity);
+    syncPendingMirrorFromPayload(payload, authoritativeReset, { hasAuthoritativeLibraryWorks });
+    syncActionsStore();
+    recomputeViewAndInspector();
+    metaStore.updateSnapshot((prev) => Object.freeze({ ...prev, lastResyncAtMs: now() }));
+    return true;
+  }
+  async function sendRuntimeMessage(message) {
+    if (typeof api?.runtime?.sendMessage !== "function")
+      return null;
+    try {
+      return await api.runtime.sendMessage(message);
+    } catch {
+      return null;
+    }
+  }
+  async function resync({ reconnect = true } = {}) {
+    if (!panelPort && !destroyed) {
+      connectSyncPort();
+    }
+    const reply = await sendRuntimeMessage({
+      type: "panel_resync",
+      reconnect
+    });
+    if (reply && reply.ok === true) {
+      await applyFullSnapshot(reply, { isHandshake: reply.type === "panel_handshake" || currentIncarnationId === null });
+      return reply;
+    }
+    const fallback = await sendRuntimeMessage({ type: "bridge_snapshot" });
+    if (fallback && typeof fallback === "object") {
+      await applyFullSnapshot({
+        type: "panel_handshake",
+        ok: true,
+        connected: Boolean(fallback.connected),
+        connecting: Boolean(fallback.connecting),
+        stale: !Boolean(fallback.connected) || fallback.state?.host_connected === false,
+        state: fallback.state ?? { host_connected: false, nodes: [], preferences: {}, jobs: [] },
+        capture_batches: fallback.capture_batches ?? [],
+        relay_imports: fallback.relay_imports ?? [],
+        unconfirmed: fallback.unconfirmed ?? []
+      }, { isHandshake: currentIncarnationId === null });
+      return fallback;
+    }
+    await markDisconnected("panel_resync_failed");
+    return null;
+  }
+  async function reloadConflict(workId = null, commandId = null) {
+    const reply = await resync({ reconnect: true });
+    if (reply && (reply.ok === true || reply.connected === true)) {
+      const dismissedIds = [];
+      for (const [id, rec] of settledReceipts.entries()) {
+        if (rec.status?.status !== "failed")
+          continue;
+        const code = rec.status.error?.code;
+        if (code !== "conflict" && code !== "version_changed")
+          continue;
+        const matchesCommand = typeof commandId === "string" && commandId.length > 0 && id === commandId;
+        const matchesWork = typeof workId === "string" && workId.length > 0 && rec.target_entity_id === workId;
+        const matchesAny = !commandId && !workId;
+        if (matchesCommand || matchesWork || matchesAny) {
+          dismissedIds.push(id);
+        }
+      }
+      if (dismissedIds.length > 0) {
+        for (const id of dismissedIds) {
+          settledReceipts.delete(id);
+          await sendRuntimeMessage({ type: "panel_dismiss_receipt", command_id: id });
+        }
+        syncActionsStore();
+      }
+    }
+    return reply;
+  }
+  async function dispatchPanelCommand({
+    commandId = createCommandId(),
+    category = "work_write",
+    actionKey,
+    targetEntityId,
+    targetKey = null,
+    bindingId = null,
+    expectedVersion = null,
+    previousRating100 = null,
+    params = {},
+    activeFilterMayExclude = false,
+    idempotentReconcilable = true,
+    nativeAction,
+    nodeId = null,
+    workspaceId = null,
+    namespace = null,
+    runCommandId = null
+  }) {
+    const isJobAction = category === "task_control" || typeof actionKey === "string" && actionKey.startsWith("job.");
+    const resolvedRunCommandId = runCommandId ?? (isJobAction ? targetEntityId : null);
+    const resolvedTargetKey = targetKey ?? (isJobAction && nodeId && resolvedRunCommandId ? formatJobTargetKey(nodeId, resolvedRunCommandId) : targetEntityId);
+    if (inFlightLocalCommandIds.has(commandId)) {
+      const existing = pendingMirror.get(commandId) ?? null;
+      return { ok: true, deduplicated: true, command_id: commandId, record: existing };
+    }
+    const existingSettled = settledReceipts.get(commandId);
+    if (existingSettled) {
+      return {
+        ok: existingSettled.status.status === "succeeded",
+        deduplicated: true,
+        command_id: commandId,
+        record: existingSettled
+      };
+    }
+    const existingPending = pendingMirror.get(commandId);
+    if (existingPending && (existingPending.status.status === "dispatched" || existingPending.status.status === "unknown_awaiting_reconcile" || existingPending.status.status === "pending")) {
+      return { ok: true, deduplicated: true, command_id: commandId, record: existingPending };
+    }
+    const existingTarget = journal.findActiveByTarget(resolvedTargetKey);
+    if (existingTarget && existingTarget.command_id !== commandId) {
+      return {
+        ok: false,
+        deduplicated: true,
+        command_id: existingTarget.command_id,
+        record: existingTarget
+      };
+    }
+    const submittedAt = now();
+    const normalizedVersion = expectedVersion != null ? normalizeVersionFrontier(expectedVersion) : null;
+    const optimisticRecord = sanitizePersistedReceipt({
+      command_id: commandId,
+      category,
+      action_key: actionKey,
+      target_entity_id: targetEntityId,
+      target_key: resolvedTargetKey,
+      node_id: nodeId ?? (isJobAction ? null : connectionStore.getSnapshot().node_id),
+      workspace_id: workspaceId ?? connectionStore.getSnapshot().workspace_id,
+      namespace: namespace ?? (isJobAction ? "import" : null),
+      run_command_id: resolvedRunCommandId,
+      frozen: {
+        target_entity_id: targetEntityId,
+        target_key: resolvedTargetKey,
+        binding_id: bindingId,
+        expected_version: normalizedVersion,
+        params,
+        previous_rating100: previousRating100,
+        active_filter_may_exclude: activeFilterMayExclude
+      },
+      idempotent_reconcilable: idempotentReconcilable,
+      status: { status: "prepared" },
+      submitted_at_ms: submittedAt,
+      updated_at_ms: submittedAt
+    });
+    inFlightLocalCommandIds.add(commandId);
+    if (optimisticRecord) {
+      pendingMirror.set(commandId, optimisticRecord);
+      syncActionsStore();
+      recomputeViewAndInspector();
+    }
+    let reply;
+    try {
+      reply = await sendRuntimeMessage({
+        type: "panel_command",
+        command_id: commandId,
+        category,
+        action_key: actionKey,
+        target_entity_id: targetEntityId,
+        target_key: resolvedTargetKey,
+        node_id: optimisticRecord?.node_id ?? nodeId,
+        workspace_id: optimisticRecord?.workspace_id ?? workspaceId,
+        namespace: optimisticRecord?.namespace ?? namespace,
+        run_command_id: resolvedRunCommandId,
+        frozen: optimisticRecord?.frozen ?? {
+          target_entity_id: targetEntityId,
+          target_key: resolvedTargetKey,
+          binding_id: bindingId,
+          expected_version: normalizedVersion,
+          params,
+          previous_rating100: previousRating100,
+          active_filter_may_exclude: activeFilterMayExclude
+        },
+        idempotent_reconcilable: idempotentReconcilable,
+        submitted_at_ms: submittedAt,
+        native_action: nativeAction
+      });
+    } finally {
+      inFlightLocalCommandIds.delete(commandId);
+    }
+    if (reply?.deduplicated === true) {
+      if (reply.record) {
+        const sanitized = sanitizePersistedReceipt(reply.record);
+        if (sanitized)
+          pendingMirror.set(sanitized.command_id, sanitized);
+      }
+      syncActionsStore();
+      recomputeViewAndInspector();
+      return {
+        ok: Boolean(reply.ok),
+        deduplicated: true,
+        command_id: reply.command_id ?? commandId,
+        record: reply.record ?? pendingMirror.get(commandId) ?? optimisticRecord,
+        ...reply.error ? { error: reply.error } : {}
+      };
+    }
+    if (!reply || reply.status === "unknown_awaiting_reconcile" || reply.result?.type === "unconfirmed") {
+      const reason = reply?.reason ?? reply?.result?.code ?? "transport_disconnected";
+      const updated = sanitizePersistedReceipt(reply?.record ?? {
+        ...optimisticRecord ?? {},
+        command_id: commandId,
+        category,
+        action_key: actionKey,
+        target_entity_id: targetEntityId,
+        status: { status: "unknown_awaiting_reconcile", reason },
+        updated_at_ms: now()
+      });
+      if (updated) {
+        pendingMirror.set(commandId, updated);
+      }
+      if (reply?.snapshot) {
+        await applyFullSnapshot(reply.snapshot, { isHandshake: false });
+      } else {
+        syncActionsStore();
+        recomputeViewAndInspector();
+      }
+      return { ok: false, uncertain: true, command_id: commandId, reason, record: updated };
+    }
+    if (reply.status === "succeeded" && reply.receipt) {
+      pendingMirror.delete(commandId);
+      const settled = settleCommandRecord(commandId, { status: "succeeded", receipt: reply.receipt }, reply.record ?? optimisticRecord);
+      if (reply.snapshot) {
+        await applyFullSnapshot(reply.snapshot, { isHandshake: false });
+      } else {
+        syncActionsStore();
+        recomputeViewAndInspector();
+      }
+      return { ok: true, command_id: commandId, record: settled };
+    }
+    if (reply.status === "failed" && reply.error) {
+      pendingMirror.delete(commandId);
+      if (TRANSPORT_UNCERTAIN_CODES.has(reply.error.code) && reply.record?.status?.status === "unknown_awaiting_reconcile") {
+        const updated = sanitizePersistedReceipt(reply.record);
+        if (updated)
+          pendingMirror.set(commandId, updated);
+        syncActionsStore();
+        recomputeViewAndInspector();
+        return { ok: false, uncertain: true, command_id: commandId, error: reply.error, record: updated };
+      }
+      const settled = settleCommandRecord(commandId, { status: "failed", error: reply.error }, reply.record ?? optimisticRecord);
+      if (reply.snapshot) {
+        await applyFullSnapshot(reply.snapshot, { isHandshake: false });
+      } else {
+        syncActionsStore();
+        recomputeViewAndInspector();
+      }
+      return { ok: false, command_id: commandId, error: reply.error, record: settled };
+    }
+    if (reply.result?.type === "job_updated" && reply.result.job) {
+      pendingMirror.delete(commandId);
+      const settled = settleCommandRecord(commandId, {
+        status: "succeeded",
+        receipt: { command_id: commandId, detail: reply.result.job }
+      }, optimisticRecord);
+      syncActionsStore();
+      recomputeViewAndInspector();
+      return { ok: true, command_id: commandId, record: settled };
+    }
+    const unknownCode = reply.result?.code ?? "receipt_unconfirmed";
+    const updated = sanitizePersistedReceipt({
+      ...optimisticRecord ?? {},
+      command_id: commandId,
+      category,
+      action_key: actionKey,
+      target_entity_id: targetEntityId,
+      status: { status: "unknown_awaiting_reconcile", reason: unknownCode },
+      updated_at_ms: now()
+    });
+    if (updated)
+      pendingMirror.set(commandId, updated);
+    syncActionsStore();
+    recomputeViewAndInspector();
+    return { ok: false, uncertain: true, command_id: commandId, reason: unknownCode, record: updated };
+  }
+  function findWorkContext(workId, preferredRowId = null) {
+    if (typeof preferredRowId === "string" && preferredRowId.length > 0) {
+      const preferredEntry = rawWorks.find((entry) => entry.row_id === preferredRowId);
+      if (preferredEntry) {
+        if (preferredEntry.work_id === workId) {
+          return {
+            entry: preferredEntry,
+            rating100: preferredEntry.rating100,
+            expectedVersion: preferredEntry.expected_version,
+            locked: preferredEntry.locked_fields.includes("rating100")
+          };
+        }
+        const preferredCand = preferredEntry.candidates.find((c) => c.work_id === workId);
+        if (preferredCand) {
+          return {
+            entry: preferredEntry,
+            rating100: preferredCand.rating100,
+            expectedVersion: preferredCand.expected_version ?? preferredEntry.expected_version,
+            locked: preferredEntry.locked_fields.includes("rating100")
+          };
+        }
+      }
+    }
+    for (const entry of rawWorks) {
+      if (entry.work_id === workId) {
+        return {
+          entry,
+          rating100: entry.rating100,
+          expectedVersion: entry.expected_version,
+          locked: entry.locked_fields.includes("rating100")
+        };
+      }
+      const cand = entry.candidates.find((c) => c.work_id === workId);
+      if (cand) {
+        return {
+          entry,
+          rating100: cand.rating100,
+          expectedVersion: cand.expected_version ?? entry.expected_version,
+          locked: entry.locked_fields.includes("rating100")
+        };
+      }
+    }
+    return { entry: null, rating100: null, expectedVersion: null, locked: false };
+  }
+  async function rateWork(workId, stars, expectedVersion = undefined, options = {}) {
+    if (!workId || !Number.isInteger(stars) || stars < 1 || stars > 5) {
+      return { ok: false, error: "invalid_rating" };
+    }
+    const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+    if (!caps.canWriteRating) {
+      return { ok: false, error: "capability_disabled", reason: caps.writeDisabledReason };
+    }
+    const opts = options && typeof options === "object" ? options : {};
+    const ctx = findWorkContext(workId, opts.rowId ?? null);
+    if (ctx.locked) {
+      return { ok: false, error: "locked", reason: "Rating field is locked" };
+    }
+    const rating100 = stars * 20;
+    const version = expectedVersion !== undefined && expectedVersion !== null ? expectedVersion : Object.hasOwn(opts, "expectedVersion") && opts.expectedVersion !== undefined ? opts.expectedVersion : ctx.expectedVersion ?? null;
+    const previousRating100 = Object.hasOwn(opts, "previousRating100") && opts.previousRating100 !== undefined ? opts.previousRating100 : ctx.rating100;
+    const filterMayExclude = activeRatingFilter === "unrated" || activeRatingFilter === "min_4_stars" && rating100 < 80;
+    return dispatchPanelCommand({
+      ...opts.commandId ? { commandId: opts.commandId } : {},
+      category: "work_write",
+      actionKey: "work.rate",
+      targetEntityId: workId,
+      expectedVersion: version,
+      previousRating100,
+      params: { kind: "stars", stars, rating100 },
+      activeFilterMayExclude: filterMayExclude,
+      idempotentReconcilable: true,
+      nativeAction: {
+        kind: "set_work_rating",
+        work_id: workId,
+        rating100,
+        expected_version: version != null ? normalizeVersionFrontier(version) : null
+      }
+    });
+  }
+  async function clearWorkRating(workId, expectedVersion = undefined, options = {}) {
+    if (!workId)
+      return { ok: false, error: "invalid_work" };
+    const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+    if (!caps.canWriteRating) {
+      return { ok: false, error: "capability_disabled", reason: caps.writeDisabledReason };
+    }
+    const opts = options && typeof options === "object" ? options : {};
+    const ctx = findWorkContext(workId, opts.rowId ?? null);
+    if (ctx.locked) {
+      return { ok: false, error: "locked", reason: "Rating field is locked" };
+    }
+    const version = expectedVersion !== undefined && expectedVersion !== null ? expectedVersion : Object.hasOwn(opts, "expectedVersion") && opts.expectedVersion !== undefined ? opts.expectedVersion : ctx.expectedVersion ?? null;
+    const previousRating100 = Object.hasOwn(opts, "previousRating100") && opts.previousRating100 !== undefined ? opts.previousRating100 : ctx.rating100;
+    const filterMayExclude = activeRatingFilter === "rated" || activeRatingFilter === "min_4_stars";
+    return dispatchPanelCommand({
+      ...opts.commandId ? { commandId: opts.commandId } : {},
+      category: "work_write",
+      actionKey: "work.clearRating",
+      targetEntityId: workId,
+      expectedVersion: version,
+      previousRating100,
+      params: { kind: "clear" },
+      activeFilterMayExclude: filterMayExclude,
+      idempotentReconcilable: true,
+      nativeAction: {
+        kind: "clear_work_rating",
+        work_id: workId,
+        expected_version: version != null ? normalizeVersionFrontier(version) : null
+      }
+    });
+  }
+  async function undoRating(undoToken, { newCommandId } = {}) {
+    if (!undoToken || typeof undoToken.work_id !== "string") {
+      return { ok: false, error: "invalid_undo_token" };
+    }
+    const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+    if (!caps.canWriteRating) {
+      return { ok: false, error: "capability_disabled", reason: caps.writeDisabledReason };
+    }
+    const confirmedVersion = normalizeVersionFrontier(undoToken.confirmed_version);
+    const restoreRating = undoToken.restore_rating100 === undefined ? null : undoToken.restore_rating100;
+    const isClear = restoreRating === null;
+    const result = await dispatchPanelCommand({
+      commandId: newCommandId ?? createCommandId(),
+      category: "work_write",
+      actionKey: "work.undoRating",
+      targetEntityId: undoToken.work_id,
+      expectedVersion: confirmedVersion,
+      previousRating100: null,
+      params: isClear ? { kind: "clear", original_command_id: undoToken.original_command_id } : { kind: "exact", rating100: restoreRating, original_command_id: undoToken.original_command_id },
+      idempotentReconcilable: true,
+      nativeAction: isClear ? {
+        kind: "clear_work_rating",
+        work_id: undoToken.work_id,
+        expected_version: confirmedVersion,
+        undo_of_command_id: undoToken.original_command_id
+      } : {
+        kind: "set_work_rating",
+        work_id: undoToken.work_id,
+        rating100: restoreRating,
+        expected_version: confirmedVersion,
+        undo_of_command_id: undoToken.original_command_id
+      }
+    });
+    if (result.ok) {
+      latestUndo = null;
+      syncActionsStore();
+    }
+    return result;
+  }
+  function setRatingFilter(nextFilter) {
+    if (!VALID_RATING_FILTERS.has(nextFilter))
+      return;
+    activeRatingFilter = nextFilter;
+    viewGeneration += 1;
+    recomputeViewAndInspector();
+  }
+  function openBatchWorks(workIds, _fileIds = [], batch = null) {
+    batchFilterWorkIds = [...new Set((workIds ?? []).filter((id) => typeof id === "string" && id.length > 0))];
+    batchFilterRunCommandId = batch?.run_command_id ?? "batch";
+    activeRatingFilter = "all";
+    viewGeneration += 1;
+    recomputeViewAndInspector();
+    if (typeof onOpenLibraryTab === "function") {
+      onOpenLibraryTab(batchFilterWorkIds, batch);
+    }
+  }
+  function clearBatchFilter() {
+    batchFilterWorkIds = null;
+    batchFilterRunCommandId = null;
+    viewGeneration += 1;
+    recomputeViewAndInspector();
+  }
+  async function handleViewIntent(intent) {
+    if (!intent || typeof intent !== "object")
+      return;
+    switch (intent.kind) {
+      case "select":
+        selectedRowId = intent.row_id ?? null;
+        inspectorGeneration += 1;
+        recomputeViewAndInspector();
+        break;
+      case "set_layout":
+        if (intent.layout === "list" || intent.layout === "gallery") {
+          viewLayout = intent.layout;
+          recomputeViewAndInspector();
+        }
+        break;
+      case "enter_search": {
+        const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+        if (!caps.canQueryLibrary)
+          return;
+        searchState = Object.freeze({
+          ...searchState,
+          is_active: true,
+          input_expanded: true,
+          restore_context: searchState.restore_context ?? Object.freeze({
+            path: Object.freeze([]),
+            query_override: null,
+            selection: selectedRowId,
+            anchor: selectedRowId ? Object.freeze({ row_id: selectedRowId }) : null,
+            layout: viewLayout
+          })
+        });
+        recomputeViewAndInspector();
+        break;
+      }
+      case "update_search_text":
+        searchState = Object.freeze({
+          ...searchState,
+          is_active: true,
+          query_text: String(intent.text ?? "")
+        });
+        recomputeViewAndInspector();
+        break;
+      case "submit_search": {
+        const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+        viewGeneration += 1;
+        recomputeViewAndInspector();
+        if (!caps.canQueryLibrary) {
+          return { ok: false, error: "capability_disabled", reason: caps.libraryDisabledReason };
+        }
+        const resp = await sendRuntimeMessage({
+          type: "panel_view_query",
+          query_text: searchState.query_text,
+          rating_filter: activeRatingFilter,
+          batch_work_ids: batchFilterWorkIds
+        });
+        if (resp?.ok && resp.snapshot) {
+          await applyFullSnapshot(resp.snapshot, { isHandshake: false });
+        }
+        return resp;
+      }
+      case "collapse_search_input":
+        searchState = Object.freeze({ ...searchState, input_expanded: false });
+        recomputeViewAndInspector();
+        break;
+      case "exit_search": {
+        const restore = searchState.restore_context;
+        searchState = Object.freeze({
+          is_active: false,
+          input_expanded: false,
+          query_text: "",
+          readiness: searchReadiness,
+          restore_context: null
+        });
+        if (restore) {
+          selectedRowId = restore.selection ?? selectedRowId;
+          viewLayout = restore.layout ?? viewLayout;
+        }
+        viewGeneration += 1;
+        recomputeViewAndInspector();
+        break;
+      }
+      case "apply_refresh":
+        await resync({ reconnect: true });
+        break;
+      default:
+        break;
+    }
+  }
+  async function handleInspectorIntent(intent) {
+    if (!intent || typeof intent !== "object")
+      return;
+    switch (intent.kind) {
+      case "select":
+        selectedRowId = intent.target?.row_id ?? null;
+        inspectorGeneration += 1;
+        recomputeViewAndInspector();
+        break;
+      case "clear":
+        selectedRowId = null;
+        inspectorGeneration += 1;
+        recomputeViewAndInspector();
+        break;
+      case "select_disambiguated_work":
+        if (selectedRowId && typeof intent.work_id === "string") {
+          chosenWorkByRow.set(selectedRowId, intent.work_id);
+          inspectorGeneration += 1;
+          recomputeViewAndInspector();
+        }
+        break;
+      case "prepare_write_action": {
+        const snap = inspectorStore.getSnapshot();
+        const workId = snap.target?.work_id ?? null;
+        const version = snap.detail?.expected_version ?? null;
+        const writeOpts = {
+          ...snap.target?.row_id ? { rowId: snap.target.row_id } : {},
+          ...snap.detail && Object.hasOwn(snap.detail, "rating100") && snap.detail.rating100 !== undefined ? { previousRating100: snap.detail.rating100 } : {}
+        };
+        if (!workId)
+          return;
+        if (intent.action_key === "work.rate" && intent.params?.stars) {
+          await rateWork(workId, intent.params.stars, version, writeOpts);
+        } else if (intent.action_key === "work.clearRating") {
+          await clearWorkRating(workId, version, writeOpts);
+        }
+        break;
+      }
+      case "work_rating_updated":
+        applyConfirmedWorkRatingLocally(intent.work_id, intent.new_rating100 ?? null, intent.new_version ?? null);
+        break;
+      default:
+        break;
+    }
+  }
+  async function handleActionIntent(intent) {
+    if (!intent || typeof intent !== "object")
+      return;
+    switch (intent.kind) {
+      case "rate_work": {
+        const rateOpts = {
+          commandId: intent.command_id,
+          ...Object.hasOwn(intent, "previous_rating100") && intent.previous_rating100 !== undefined ? { previousRating100: intent.previous_rating100 } : {}
+        };
+        if (intent.input?.kind === "clear") {
+          await clearWorkRating(intent.work_id, intent.expected_version, rateOpts);
+        } else if (intent.input?.kind === "stars") {
+          await rateWork(intent.work_id, intent.input.stars, intent.expected_version, rateOpts);
+        }
+        break;
+      }
+      case "dispatch_undo":
+        await undoRating(intent.undo_token, { newCommandId: intent.new_command_id });
+        break;
+      case "reconcile_pending":
+        await resync({ reconnect: true });
+        break;
+      case "dismiss_settled":
+        if (typeof intent.command_id === "string") {
+          settledReceipts.delete(intent.command_id);
+          await sendRuntimeMessage({ type: "panel_dismiss_receipt", command_id: intent.command_id });
+          syncActionsStore();
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  function resolveJobFromIntent(current, intent) {
+    const runCommandId = typeof intent?.run_command_id === "string" ? intent.run_command_id : "";
+    if (!runCommandId) {
+      return {
+        ok: false,
+        error: Object.freeze({
+          code: "invalid_argument",
+          message: "Missing run_command_id for job intent",
+          retryable: false
+        })
+      };
+    }
+    const explicitNodeId = typeof intent.node_id === "string" && intent.node_id ? intent.node_id : null;
+    const explicitWorkspaceId = typeof intent.workspace_id === "string" && intent.workspace_id ? intent.workspace_id : null;
+    const explicitNamespace = typeof intent.namespace === "string" && intent.namespace ? intent.namespace : null;
+    if (explicitNodeId) {
+      const exact = current.jobs.find((j) => j.run_command_id === runCommandId && j.node_id === explicitNodeId && (!explicitWorkspaceId || j.workspace_id === explicitWorkspaceId) && (!explicitNamespace || j.namespace === explicitNamespace)) ?? current.jobs.find((j) => j.run_command_id === runCommandId && j.node_id === explicitNodeId);
+      if (exact) {
+        return {
+          ok: true,
+          matchedRow: exact,
+          job: {
+            node_id: exact.node_id,
+            workspace_id: explicitWorkspaceId ?? exact.workspace_id,
+            namespace: explicitNamespace ?? exact.namespace,
+            run_command_id: exact.run_command_id
+          }
+        };
+      }
+      return {
+        ok: true,
+        matchedRow: null,
+        job: {
+          node_id: explicitNodeId,
+          workspace_id: explicitWorkspaceId ?? current.workspace_id,
+          namespace: explicitNamespace ?? "import",
+          run_command_id: runCommandId
+        }
+      };
+    }
+    const matches = current.jobs.filter((j) => j.run_command_id === runCommandId);
+    const matchingNodes = new Set(matches.map((j) => j.node_id));
+    if (matchingNodes.size > 1) {
+      return {
+        ok: false,
+        error: Object.freeze({
+          code: "ambiguous_job_target",
+          message: `Ambiguous job target for ${runCommandId}: reported by multiple nodes (${[...matchingNodes].join(", ")}); specify node_id explicitly`,
+          retryable: false
+        })
+      };
+    }
+    if (matches.length === 1) {
+      const only = matches[0];
+      return {
+        ok: true,
+        matchedRow: only,
+        job: {
+          node_id: only.node_id,
+          workspace_id: explicitWorkspaceId ?? only.workspace_id,
+          namespace: explicitNamespace ?? only.namespace,
+          run_command_id: only.run_command_id
+        }
+      };
+    }
+    return {
+      ok: false,
+      error: Object.freeze({
+        code: "not_found",
+        message: `Job ${runCommandId} not found in current activity snapshot`,
+        retryable: false
+      })
+    };
+  }
+  async function executeJobControlAction(jobAction, targetSpec) {
+    const current = activityStore.getSnapshot();
+    const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+    if (!caps.canControlJobs) {
+      return { ok: false, error: "capability_disabled", reason: caps.controlDisabledReason };
+    }
+    const resolved = resolveJobFromIntent(current, targetSpec);
+    if (!resolved.ok) {
+      activityStore.setSnapshot(Object.freeze({ ...current, last_error: resolved.error }));
+      return { ok: false, error: resolved.error };
+    }
+    const targetJob = resolved.job;
+    if (resolved.matchedRow) {
+      if (jobAction === "pause" && !resolved.matchedRow.supports_pause) {
+        return {
+          ok: false,
+          error: "capability_disabled",
+          reason: "Pause is not supported for this job"
+        };
+      }
+      if (jobAction === "resume" && !resolved.matchedRow.supports_resume) {
+        return {
+          ok: false,
+          error: "capability_disabled",
+          reason: "Resume is not supported for this job"
+        };
+      }
+      if (jobAction === "cancel" && !resolved.matchedRow.supports_cancel) {
+        return {
+          ok: false,
+          error: "capability_disabled",
+          reason: "Cancel is not supported for this job"
+        };
+      }
+      if (jobAction === "retry" && !resolved.matchedRow.supports_retry) {
+        return {
+          ok: false,
+          error: "capability_disabled",
+          reason: "Retry is not supported for this job"
+        };
+      }
+    }
+    return dispatchPanelCommand({
+      ...typeof targetSpec?.command_id === "string" && targetSpec.command_id ? { commandId: targetSpec.command_id } : {},
+      category: "task_control",
+      actionKey: `job.${jobAction}`,
+      targetEntityId: targetJob.run_command_id,
+      targetKey: formatJobTargetKey(targetJob.node_id, targetJob.run_command_id),
+      nodeId: targetJob.node_id,
+      workspaceId: targetJob.workspace_id,
+      namespace: targetJob.namespace,
+      runCommandId: targetJob.run_command_id,
+      params: {
+        job_action: jobAction,
+        job_identity: targetJob
+      },
+      idempotentReconcilable: true,
+      nativeAction: {
+        kind: "job_action",
+        node_id: targetJob.node_id,
+        command_id: targetJob.run_command_id,
+        job_action: jobAction
+      }
+    });
+  }
+  async function controlJob(jobAction, jobIdentity, { commandId } = {}) {
+    if (!["pause", "resume", "cancel", "retry"].includes(jobAction)) {
+      return { ok: false, error: { code: "invalid_argument", message: `Unsupported job action "${jobAction}"`, retryable: false } };
+    }
+    return executeJobControlAction(jobAction, {
+      ...typeof jobIdentity === "string" ? { run_command_id: jobIdentity } : jobIdentity ?? {},
+      ...commandId ? { command_id: commandId } : {}
+    });
+  }
+  async function handleActivityIntent(intent) {
+    if (!intent || typeof intent !== "object")
+      return { ok: false, error: "invalid_intent" };
+    const current = activityStore.getSnapshot();
+    switch (intent.kind) {
+      case "load_jobs":
+        return resync({ reconnect: true });
+      case "set_job_expanded": {
+        const hasNode = typeof intent.node_id === "string" && intent.node_id.length > 0;
+        const hasWorkspace = typeof intent.workspace_id === "string" && intent.workspace_id.length > 0;
+        const hasNamespace = typeof intent.namespace === "string" && intent.namespace.length > 0;
+        const nextJobs = current.jobs.map((job) => {
+          const idMatches = job.run_command_id === intent.run_command_id && (!hasNode || job.node_id === intent.node_id) && (!hasWorkspace || job.workspace_id === intent.workspace_id) && (!hasNamespace || job.namespace === intent.namespace);
+          return idMatches ? copyJobMeta(job, Object.freeze({ ...job, expanded: Boolean(intent.expanded) })) : job;
+        });
+        activityStore.setSnapshot(Object.freeze({ ...current, jobs: Object.freeze(nextJobs) }));
+        return { ok: true };
+      }
+      case "load_more_targets": {
+        const resolved = resolveJobFromIntent(current, intent);
+        if (!resolved.ok) {
+          activityStore.setSnapshot(Object.freeze({ ...current, last_error: resolved.error }));
+          return { ok: false, error: resolved.error };
+        }
+        if (!resolved.matchedRow) {
+          const error = Object.freeze({
+            code: "not_found",
+            message: `Job ${resolved.job.run_command_id} not found on node ${resolved.job.node_id}`,
+            retryable: false
+          });
+          activityStore.setSnapshot(Object.freeze({ ...current, last_error: error }));
+          return { ok: false, error };
+        }
+        const row = resolved.matchedRow;
+        const targetJob = resolved.job;
+        if (!row.has_more_targets) {
+          return {
+            ok: true,
+            node_id: targetJob.node_id,
+            run_command_id: targetJob.run_command_id,
+            targets: [],
+            has_more_targets: false,
+            next_target_cursor: null,
+            total_loaded: Object.keys(row.targets ?? {}).length
+          };
+        }
+        const rawCursor = intent.cursor !== undefined ? intent.cursor : row.next_target_cursor;
+        const cursor = rawCursor === null || rawCursor === undefined || rawCursor === "" ? null : rawCursor;
+        if (cursor !== null && !isValidTargetKeyCursor(cursor)) {
+          const error = Object.freeze({
+            code: "invalid_argument",
+            message: "Invalid next_target_cursor: expected 64-char lowercase hex target key",
+            retryable: false
+          });
+          activityStore.setSnapshot(Object.freeze({ ...current, last_error: error }));
+          return { ok: false, error };
+        }
+        let limit = null;
+        if (intent.limit !== undefined && intent.limit !== null) {
+          if (!Number.isSafeInteger(intent.limit) || intent.limit < 1 || intent.limit > MAX_BRIDGE_JOB_TARGETS) {
+            const error = Object.freeze({
+              code: "invalid_argument",
+              message: `Invalid target page limit: expected integer 1..=${MAX_BRIDGE_JOB_TARGETS}`,
+              retryable: false
+            });
+            activityStore.setSnapshot(Object.freeze({ ...current, last_error: error }));
+            return { ok: false, error };
+          }
+          limit = intent.limit;
+        }
+        if (connectionStore.getSnapshot().phase !== "connected") {
+          const error = Object.freeze({
+            code: "unavailable",
+            message: "Disconnected from Trove native host",
+            retryable: true
+          });
+          return { ok: false, error };
+        }
+        const dedupKey = `${targetJob.node_id}\x00${targetJob.run_command_id}\x00${cursor ?? ""}`;
+        const existingInFlight = inFlightTargetPageLoads.get(dedupKey);
+        if (existingInFlight) {
+          return existingInFlight.then((res) => ({ ...res, deduplicated: true }));
+        }
+        const startEpoch = targetPaginationEpoch;
+        const startAttempt = row.progress.watermark.attempt;
+        const startTargetsKnown = row.progress.targets_known;
+        const identityKey = formatJobIdentityKey(targetJob);
+        const fetchPromise = (async () => {
+          const reply = await sendRuntimeMessage({
+            type: "bridge_rpc",
+            action: {
+              kind: "load_job_targets",
+              node_id: targetJob.node_id,
+              command_id: targetJob.run_command_id,
+              ...cursor !== null ? { cursor } : {},
+              ...limit !== null ? { limit } : {}
+            }
+          });
+          if (destroyed || targetPaginationEpoch !== startEpoch) {
+            return {
+              ok: false,
+              stale: true,
+              error: Object.freeze({
+                code: "cancelled",
+                message: "Target page invalidated by disconnect or reconnect",
+                retryable: true
+              })
+            };
+          }
+          const result = reply?.result;
+          if (!result || typeof result !== "object") {
+            const error = Object.freeze({
+              code: "unavailable",
+              message: "Failed to load job targets from native host",
+              retryable: true
+            });
+            activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+            return { ok: false, error };
+          }
+          if (result.type === "error") {
+            const code = typeof result.code === "string" ? result.code : "unavailable";
+            const error = Object.freeze({
+              code,
+              message: typeof result.message === "string" && result.message ? result.message : `Failed to load job targets (${code})`,
+              retryable: TRANSPORT_UNCERTAIN_CODES.has(code)
+            });
+            activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+            return { ok: false, error };
+          }
+          if (result.type !== "job_targets_page" || result.node_id !== targetJob.node_id || result.command_id !== targetJob.run_command_id || !Array.isArray(result.targets) || result.targets.length > MAX_BRIDGE_JOB_TARGETS || typeof result.has_more_targets !== "boolean") {
+            const error = Object.freeze({
+              code: "invalid_response",
+              message: "Invalid job_targets_page response from native host",
+              retryable: false
+            });
+            activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+            return { ok: false, error };
+          }
+          let prevKey = cursor;
+          for (const item of result.targets) {
+            if (!item || typeof item !== "object" || !isValidTargetKeyCursor(item.target_key)) {
+              const error = Object.freeze({
+                code: "invalid_response",
+                message: "Invalid target_key in job_targets_page response",
+                retryable: false
+              });
+              activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+              return { ok: false, error };
+            }
+            if (prevKey !== null && item.target_key <= prevKey) {
+              const error = Object.freeze({
+                code: "invalid_response",
+                message: "Out-of-order or duplicate target_key in job_targets_page response",
+                retryable: false
+              });
+              activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+              return { ok: false, error };
+            }
+            prevKey = item.target_key;
+          }
+          const pageNextCursor = result.next_target_cursor ?? null;
+          if (result.has_more_targets) {
+            if (result.targets.length === 0 || !isValidTargetKeyCursor(pageNextCursor) || pageNextCursor !== result.targets[result.targets.length - 1].target_key) {
+              const error = Object.freeze({
+                code: "invalid_response",
+                message: "Missing or inconsistent next_target_cursor in job_targets_page response",
+                retryable: false
+              });
+              activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+              return { ok: false, error };
+            }
+          } else if (pageNextCursor !== null) {
+            const error = Object.freeze({
+              code: "invalid_response",
+              message: "Unexpected next_target_cursor on final job_targets_page response",
+              retryable: false
+            });
+            activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+            return { ok: false, error };
+          }
+          const latestSnapshot = activityStore.getSnapshot();
+          const jobIdx = latestSnapshot.jobs.findIndex((j) => formatJobIdentityKey(j) === identityKey);
+          if (jobIdx < 0) {
+            return {
+              ok: false,
+              stale: true,
+              error: Object.freeze({
+                code: "not_found",
+                message: `Job ${targetJob.run_command_id} no longer present`,
+                retryable: false
+              })
+            };
+          }
+          const latestJob = latestSnapshot.jobs[jobIdx];
+          if (latestJob.progress.watermark.attempt !== startAttempt) {
+            return {
+              ok: false,
+              stale: true,
+              error: Object.freeze({
+                code: "stale_attempt",
+                message: "Job attempt advanced while loading targets",
+                retryable: true
+              })
+            };
+          }
+          const latestPagination = JOB_PAGINATION_STATES.get(latestJob) ?? null;
+          const growthResetDuringFetch = latestJob.progress.targets_known > startTargetsKnown || latestPagination !== null && latestPagination.cursor !== cursor;
+          const { updatedJob, projectedPage } = mergeJobTargetsPage(latestJob, result.targets, {
+            hasMoreTargets: growthResetDuringFetch ? true : result.has_more_targets,
+            nextTargetCursor: growthResetDuringFetch ? null : pageNextCursor
+          });
+          const nextJobs = latestSnapshot.jobs.slice();
+          nextJobs[jobIdx] = updatedJob;
+          activityStore.setSnapshot(Object.freeze({
+            ...latestSnapshot,
+            jobs: Object.freeze(nextJobs),
+            last_error: null
+          }));
+          return {
+            ok: true,
+            node_id: targetJob.node_id,
+            run_command_id: targetJob.run_command_id,
+            targets: projectedPage,
+            has_more_targets: updatedJob.has_more_targets,
+            next_target_cursor: updatedJob.next_target_cursor,
+            total_loaded: Object.keys(updatedJob.targets).length
+          };
+        })();
+        inFlightTargetPageLoads.set(dedupKey, fetchPromise);
+        fetchPromise.finally(() => {
+          if (inFlightTargetPageLoads.get(dedupKey) === fetchPromise) {
+            inFlightTargetPageLoads.delete(dedupKey);
+          }
+        });
+        return fetchPromise;
+      }
+      case "pause_job":
+        return executeJobControlAction("pause", intent);
+      case "resume_job":
+        return executeJobControlAction("resume", intent);
+      case "cancel_job":
+        return executeJobControlAction("cancel", intent);
+      case "open_view_this_batch": {
+        const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+        if (!caps.canViewJobResults) {
+          return { ok: false, error: "capability_disabled", reason: caps.jobResultsDisabledReason };
+        }
+        const resolved = resolveJobFromIntent(current, intent);
+        if (!resolved.ok) {
+          activityStore.setSnapshot(Object.freeze({ ...current, last_error: resolved.error }));
+          return { ok: false, error: resolved.error };
+        }
+        const targetJob = resolved.job;
+        const rawJob = (lastRawPayload?.state?.jobs ?? []).find((j) => (j.run_command_id ?? j.command_id) === targetJob.run_command_id && (!j.node_id || j.node_id === targetJob.node_id));
+        const inlineBatch = rawJob?.batch_summary ?? rawJob?.view_this_batch ?? null;
+        if (inlineBatch) {
+          const projected = projectBatchSummaryToViewThisBatch(inlineBatch, targetJob.run_command_id);
+          activityStore.setSnapshot(Object.freeze({ ...current, view_this_batch: projected }));
+          return { ok: true, batch: projected };
+        }
+        const reply = await sendRuntimeMessage({
+          type: "bridge_rpc",
+          action: {
+            kind: "get_job_results",
+            node_id: targetJob.node_id,
+            command_id: targetJob.run_command_id
+          }
+        });
+        if (reply?.result?.batch_summary || reply?.result?.view_this_batch) {
+          const projected = projectBatchSummaryToViewThisBatch(reply.result.batch_summary ?? reply.result.view_this_batch, targetJob.run_command_id);
+          activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), view_this_batch: projected }));
+          return { ok: true, batch: projected };
+        }
+        return { ok: false, error: reply?.result ?? { code: "unavailable", message: "Batch results unavailable" } };
+      }
+      case "recheck_batch_local_visibility": {
+        const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+        if (!caps.canViewJobResults) {
+          return { ok: false, error: "capability_disabled", reason: caps.jobResultsDisabledReason };
+        }
+        const batch = current.view_this_batch;
+        if (!batch)
+          return { ok: false, error: "no_batch" };
+        const reply = await sendRuntimeMessage({
+          type: "bridge_rpc",
+          action: {
+            kind: "recheck_batch_visibility",
+            run_command_id: batch.run_command_id
+          }
+        });
+        if (reply?.result?.batch_summary || reply?.result?.view_this_batch) {
+          const projected = projectBatchSummaryToViewThisBatch(reply.result.batch_summary ?? reply.result.view_this_batch, batch.run_command_id);
+          activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), view_this_batch: projected }));
+          return { ok: true, batch: projected };
+        }
+        await resync({ reconnect: true });
+        return { ok: true };
+      }
+      case "close_view_this_batch":
+        activityStore.setSnapshot(Object.freeze({ ...current, view_this_batch: null }));
+        return { ok: true };
+      default:
+        return { ok: false, error: "unknown_intent" };
+    }
+  }
+  const onRuntimeMessage = (message) => {
+    if (destroyed || !message || typeof message !== "object")
+      return;
+    if (message.type === "panel_disconnect") {
+      markDisconnected(message.reason ?? "native_port_disconnected", message);
+      return;
+    }
+    if (message.type === "panel_handshake") {
+      applyFullSnapshot(message, { isHandshake: true });
+      return;
+    }
+    if (message.type === "panel_snapshot" || message.type === "panel_full_snapshot") {
+      applyFullSnapshot(message, { isHandshake: false });
+      return;
+    }
+    if (message.type === "bridge_state_push") {
+      if (!message.connected || message.state?.host_connected === false) {
+        markDisconnected("bridge_disconnected", message);
+      } else {
+        applyFullSnapshot({
+          ok: true,
+          worker_incarnation_id: message.worker_incarnation_id,
+          route_generation: message.route_generation,
+          revision: message.revision,
+          connected: Boolean(message.connected),
+          connecting: Boolean(message.connecting),
+          stale: Boolean(message.stale),
+          native_capabilities: message.native_capabilities,
+          state: message.state,
+          capture_batches: message.capture_batches ?? [],
+          relay_imports: message.relay_imports ?? [],
+          unconfirmed: message.unconfirmed ?? [],
+          pending_receipts: message.pending_receipts,
+          settled_receipts: message.settled_receipts
+        }, { isHandshake: false });
+      }
+    }
+  };
+  function connectSyncPort() {
+    if (destroyed || typeof api?.runtime?.connect !== "function")
+      return;
+    clearReconnectTimer();
+    try {
+      const port = api.runtime.connect({ name: PANEL_SYNC_PORT_NAME });
+      panelPort = port;
+      port.onMessage?.addListener?.((frame) => {
+        if (destroyed || port !== panelPort)
+          return;
+        if (frame?.type === "panel_disconnect") {
+          markDisconnected(frame.reason ?? "native_port_disconnected", frame);
+        } else if (frame?.type === "panel_handshake") {
+          applyFullSnapshot(frame, { isHandshake: true });
+        } else if (frame?.type === "panel_snapshot" || frame?.type === "panel_full_snapshot") {
+          applyFullSnapshot(frame, { isHandshake: false });
+        }
+      });
+      port.onDisconnect?.addListener?.(() => {
+        if (port !== panelPort)
+          return;
+        panelPort = null;
+        if (!destroyed) {
+          markDisconnected("service_worker_disconnected");
+          schedulePortReconnect();
+        }
+      });
+    } catch {
+      panelPort = null;
+      schedulePortReconnect();
+    }
+  }
+  api?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
+  connectSyncPort();
+  function destroy() {
+    if (destroyed)
+      return;
+    destroyed = true;
+    clearReconnectTimer();
+    api?.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+    if (panelPort) {
+      const port = panelPort;
+      panelPort = null;
+      try {
+        port.disconnect?.();
+      } catch {}
+    }
+  }
+  return {
+    stores: Object.freeze({
+      connection: connectionStore,
+      activity: activityStore,
+      view: viewStore,
+      inspector: inspectorStore,
+      actions: actionsStore,
+      meta: metaStore
+    }),
+    journal,
+    getSyncState: () => Object.freeze({
+      worker_incarnation_id: currentIncarnationId,
+      route_generation: latestRouteGeneration,
+      revision: lastAppliedRevision,
+      port_connected: Boolean(panelPort),
+      reconnect_attempts: reconnectAttempt
+    }),
+    resync,
+    reloadConflict,
+    reconnectPort: connectSyncPort,
+    markDisconnected,
+    applyFullSnapshot,
+    dispatchPanelCommand,
+    controlJob,
+    rateWork,
+    clearWorkRating,
+    undoRating,
+    setRatingFilter,
+    openBatchWorks,
+    clearBatchFilter,
+    handleViewIntent,
+    handleInspectorIntent,
+    handleActionIntent,
+    handleActivityIntent,
+    destroy
+  };
+}
+
+// browser-helper/extension/panel-app.tsx
 var jsx_runtime14 = __toESM(require_jsx_runtime(), 1);
-import {
-  createExtensionPanelBridge,
-  describeHostCapabilities,
-  formatJobIdentityKey
-} from "./panel-bridge.js";
 var FILTER_OPTIONS2 = [
   { id: "all", label: "All" },
   { id: "unrated", label: "Unrated" },
@@ -14928,8 +18992,8 @@ function mountExtensionSharedPanels({
     onOpenLibraryTab: openLibraryTab
   });
   const roots = [];
-  const mountInto = (id2, element) => {
-    const container = doc?.getElementById?.(id2);
+  const mountInto = (id, element) => {
+    const container = doc?.getElementById?.(id);
     if (!container)
       return;
     const root = import_client.createRoot(container);

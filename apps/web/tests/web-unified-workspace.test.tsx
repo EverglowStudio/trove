@@ -355,21 +355,15 @@ function makeFullAppleParityBackend(options: {
           };
           return trackHandle(makeMockSession(initial, (_i, s) => s).handle);
         },
-        openCoordinator: () =>
-          trackHandle({
-            reconcilePanesJson: async () =>
-              JSON.stringify({ opened_views: [], opened_media: [], opened_inspectors: [], closed_panes: [] }),
-            ["resolve_work_rating_context_json"]: (workId: string) =>
-              workId === "work-3"
-                ? JSON.stringify({
-                    work_id: "work-3",
-                    expected_version: [{ peer_id: U64_MAX_STR, counter: 33 }],
-                    previous_rating100: 100,
-                    binding_id: "bind-work-3",
-                  })
-                : null,
-            close: async () => ({ clean: true, errors: [] }),
-          }),
+        ["resolve_work_rating_context_json"]: (workId: string) =>
+          workId === "work-3"
+            ? JSON.stringify({
+                work_id: "work-3",
+                expected_version: [{ peer_id: U64_MAX_STR, counter: 33 }],
+                previous_rating100: 100,
+                binding_id: "bind-work-3",
+              })
+            : null,
         openWorkspace: () => {
           const initialWs: WorkspaceSnapshot = {
             workspace_id: wsId,
@@ -1701,23 +1695,33 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
       expect(muteIdx).toBeGreaterThanOrEqual(0);
       expect(unmuteIdx).toBeGreaterThan(muteIdx);
 
-      // Manual `user_muted: true` on pane-2 ALWAYS overrides `isActiveAudio: true`!
+      // Manual `user_muted: true` on pane-2 ALWAYS overrides `isActiveAudio: true` — even if
+      // `snapshot.effective_muted` is explicitly `false` (P1-4)!
       render.rerender(
         <div>
           <MediaStagePanel
-            snapshot={pane1ExplicitZero}
+            snapshot={makeStageSnap("media-pane-1", {
+              effective_muted: false,
+              user_muted: false,
+              audio_owner: true,
+            })}
             isActiveAudio={false}
             renderMediaSurface={renderMediaSurface}
             onIntent={(intent) => dispatchedPane1.push(intent)}
           />
           <MediaStagePanel
-            snapshot={makeStageSnap("media-pane-2", { user_muted: true })}
+            snapshot={makeStageSnap("media-pane-2", {
+              effective_muted: false,
+              user_muted: true,
+              audio_owner: true,
+            })}
             isActiveAudio={true}
             renderMediaSurface={renderMediaSurface}
             onIntent={(intent) => dispatchedPane2.push(intent)}
           />
         </div>,
       );
+      expect(video1.muted).toBe(true);
       expect(video2.muted).toBe(true);
 
       // Unmount triggers clean pause, mute, unregister, and `onSurfaceRetired`!

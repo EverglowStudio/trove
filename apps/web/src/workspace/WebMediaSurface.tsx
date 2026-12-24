@@ -609,8 +609,9 @@ export function WebMediaSurface({
   //    `effective_muted` & `audio_owner` (`active_audio_pane_id`), muting outgoing panes first.
   useEffect(() => {
     if (!isTimeBasedMedia) return;
-    const rustMuted = snapshot.effective_muted ?? effectiveMuted;
-    const rustAudioOwner = snapshot.audio_owner ?? isActiveAudio;
+    const rustMuted =
+      effectiveMuted || snapshot.effective_muted === true || snapshot.user_muted || !isActiveAudio;
+    const rustAudioOwner = (snapshot.audio_owner ?? isActiveAudio) && isActiveAudio;
     audioRegistry.syncAudio(paneId, {
       isActiveAudio: rustAudioOwner && !rustMuted,
       userMuted: rustMuted,

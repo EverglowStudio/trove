@@ -53,10 +53,15 @@ export const browserLedgerStorage: LedgerStorage = {
 const unavailable = () => ({ code: "unavailable", message: "Save-As ledger unavailable or invalid. Reopen the library." });
 
 export interface SaveAsJournalMirror {
+  restoreFromJournal?(libraryIdentity: string): Promise<string | null>;
   prepareAndCommit(
     libraryIdentity: string,
     token: string,
     commandId: string,
+    exportedLedgerJson: string,
+  ): Promise<void>;
+  settleFromExportedLedger?(
+    libraryIdentity: string,
     exportedLedgerJson: string,
   ): Promise<void>;
 }
@@ -79,7 +84,15 @@ export class SaveAsJournal {
       if (!this.identity) throw unavailable();
       this.current = await this.storage.load(this.identity);
       if (!active()) throw unavailable();
-      if (this.current !== null) this.app.restorePendingSaveAsLedgerJson(this.current);
+      if (this.current !== null) {
+        this.app.restorePendingSaveAsLedgerJson(this.current);
+      } else if (this.mirror?.restoreFromJournal) {
+        const fromJournal = await this.mirror.restoreFromJournal(this.identity);
+        if (!active()) throw unavailable();
+        if (fromJournal !== null) {
+          this.app.restorePendingSaveAsLedgerJson(fromJournal);
+        }
+      }
       this.restored = true;
     } catch {
       throw unavailable();
@@ -99,13 +112,21 @@ export class SaveAsJournal {
       await this.storage.commit(this.identity, this.current, json);
       this.current = json;
     }
+    if (!checkpoint && this.mirror?.settleFromExportedLedger) {
+      await this.mirror.settleFromExportedLedger(this.identity, json);
+    }
     return json;
   }
 
   flush(): Promise<void> {
     return this.serial(async () => {
-      if (!this.restored || this.current === null) return;
-      try { await this.persist(false); } catch { throw unavailable(); }
+      if (!this.restored) return;
+      if (this.current === null && !this.mirror?.settleFromExportedLedger) return;
+      try {
+        await this.persist(false);
+      } catch {
+        throw unavailable();
+      }
     });
   }
 
@@ -113,8 +134,12 @@ export class SaveAsJournal {
     return this.serial(async () => {
       if (!this.restored || !active()) throw unavailable();
       let response;
+      let dispatchThrew = false;
       try {
         response = await editor.dispatchJson(intent);
+      } catch (err) {
+        dispatchThrew = true;
+        throw err;
       } finally {
         // Even if the return was lost, Rust may already have prepared a write.
         const gate = editor.saveAsCheckpoint();
@@ -130,6 +155,15 @@ export class SaveAsJournal {
           } catch {
             editor.confirmSaveAsCheckpoint(gate.token, null);
             throw unavailable();
+          }
+        }
+        // Reconcile any settled or definitively rejected Save-As entries into Rust command journal.
+        if (!dispatchThrew && active() && this.mirror?.settleFromExportedLedger) {
+          try {
+            const exported = this.app.exportPendingSaveAsLedgerJson();
+            await this.mirror.settleFromExportedLedger(this.identity, exported);
+          } catch {
+            // Preserve primary response if settlement mirror flush fails transiently.
           }
         }
       }

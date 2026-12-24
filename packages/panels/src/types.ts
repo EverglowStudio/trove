@@ -21,7 +21,7 @@ import type {
 } from "@trove/components";
 import type {
   ActionCategory,
-  Badge as GeneratedBadge,
+  Badge,
   BadgeTone,
   BoundaryNotice,
   Capabilities,
@@ -39,16 +39,16 @@ import type {
   ItemVersion,
   JournalCommandStatus,
   LayoutRect,
-  ListColumnPreferences as GeneratedListColumnPreferences,
-  ListColumnSpec as GeneratedListColumnSpec,
-  ListColumnsLayoutSnapshot as GeneratedListColumnsLayoutSnapshot,
+  ListColumnPreferences,
+  ListColumnSpec,
+  ListColumnsLayoutSnapshot,
   ManagementTransportKind,
   ManagementTransportRequest,
   ManagementTransportResponse,
   MediaItemKind,
-  MediaOpenTarget as GeneratedMediaOpenTarget,
-  MediaPaneBinding as GeneratedMediaPaneBinding,
-  MediaRef as GeneratedMediaRef,
+  MediaOpenTarget,
+  MediaPaneBinding,
+  MediaRef,
   MediaStageClosePhase,
   MediaStageCloseReport,
   MediaStageError,
@@ -56,7 +56,7 @@ import type {
   MediaStageSnapshot as GeneratedMediaStageSnapshot,
   OrdinaryJournalEntry,
   OutputLease,
-  PageRequestDirection as GeneratedPageRequestDirection,
+  PageRequestDirection,
   PaneReconcileSummary,
   PeerIdString,
   PendingSaveAsCommand as GeneratedPendingSaveAsCommand,
@@ -89,6 +89,7 @@ import type {
   UiError,
   UiErrorCode,
   UndoToken,
+  ViewAnchor,
   ViewLayout,
   ViewSourceKind,
   WorkRatingContext,
@@ -111,6 +112,7 @@ export type {
 // Re-export all 74 single-source Rust-generated schema types from `./generated-types.ts`.
 export type {
   ActionCategory,
+  Badge,
   BadgeTone,
   BoundaryNotice,
   Capabilities,
@@ -123,31 +125,30 @@ export type {
   DropEdge,
   FrozenActionTarget,
   FrozenWriteTarget,
-  GeneratedBadge,
-  GeneratedListColumnPreferences,
-  GeneratedListColumnSpec,
-  GeneratedListColumnsLayoutSnapshot,
-  GeneratedMediaOpenTarget,
-  GeneratedMediaPaneBinding,
-  GeneratedMediaRef,
   GeneratedMediaStageSnapshot,
-  GeneratedPageRequestDirection,
   GeneratedPendingSaveAsCommand,
   ItemPeerVersion,
   ItemReadVersion,
   ItemVersion,
   JournalCommandStatus,
   LayoutRect,
+  ListColumnPreferences,
+  ListColumnSpec,
+  ListColumnsLayoutSnapshot,
   ManagementTransportKind,
   ManagementTransportRequest,
   ManagementTransportResponse,
   MediaItemKind,
+  MediaOpenTarget,
+  MediaPaneBinding,
+  MediaRef,
   MediaStageClosePhase,
   MediaStageCloseReport,
   MediaStageError,
   MediaStageErrorKind,
   OrdinaryJournalEntry,
   OutputLease,
+  PageRequestDirection,
   PaneReconcileSummary,
   PeerIdString,
   PendingSaveAsKey,
@@ -179,6 +180,7 @@ export type {
   UiError,
   UiErrorCode,
   UndoToken,
+  ViewAnchor,
   ViewLayout,
   ViewSourceKind,
   WorkRatingContext,
@@ -512,16 +514,6 @@ export interface RowFieldValue {
   readonly value: FieldDisplayValue;
 }
 
-export interface Badge extends GeneratedBadge {
-  readonly key: string;
-}
-
-export interface MediaRef extends GeneratedMediaRef {
-  readonly media_type: string;
-  readonly width?: number | null;
-  readonly height?: number | null;
-}
-
 export interface RowBinding {
   readonly artifact_id?: string | null;
   readonly binding_id?: string | null;
@@ -581,15 +573,6 @@ export interface BatchViewOpenContext {
   readonly has_pending_sync?: boolean;
 }
 
-export interface ListColumnPreferences {
-  readonly columns: readonly ListColumnSpec[];
-}
-
-export interface ViewAnchor {
-  readonly row_id: string;
-  readonly last_known_keys?: readonly unknown[] | null;
-}
-
 export interface SearchRestoreContext {
   readonly path: readonly string[];
   readonly query_override: AppViewQuery | null;
@@ -606,29 +589,12 @@ export interface SearchUiState {
   readonly restore_context?: SearchRestoreContext | null;
 }
 
-export interface ListColumnSpec {
-  readonly field_key: string;
-  readonly label: string;
-  readonly width: number;
-  readonly min_width: number;
-  readonly sortable: boolean;
-  readonly compact_priority: number;
-}
-
-export interface ListColumnsLayoutSnapshot {
-  readonly is_compact: boolean;
-  readonly show_sticky_header: boolean;
-  readonly available_width: number;
-  readonly min_wide_width: number;
-  readonly visible_columns: readonly ListColumnSpec[];
-  readonly overflow_to_inspector: readonly string[];
-}
-
 export interface ColumnState {
   readonly column_index: number;
   readonly title: string;
   readonly path: readonly string[];
   readonly directory_key?: unknown;
+  readonly directory_identity_key?: string;
   readonly generation: number;
   readonly rows: readonly ViewRow[];
   readonly selection?: string | null;
@@ -691,12 +657,6 @@ export interface ViewSessionSnapshot {
 }
 
 export type ViewSnapshot = ViewSessionSnapshot;
-
-export type PageRequestDirection =
-  | { readonly direction: "initial" }
-  | { readonly direction: "next" }
-  | { readonly direction: "prev" }
-  | { readonly direction: "relocate"; readonly anchor: ViewAnchor };
 
 export type ViewIntent =
   | { readonly kind: "change_query"; readonly spec: ViewSpec; readonly query_override: AppViewQuery | null }
@@ -1719,10 +1679,6 @@ export type ActivityIntent =
 // MediaStageSession (`trove-ui::media_stage` — core DTOs from `./generated-types.ts`)
 // ---------------------------------------------------------------------------
 
-export interface MediaOpenTarget extends Omit<GeneratedMediaOpenTarget, "alias_occurrence"> {
-  readonly alias_occurrence?: string | number | null;
-}
-
 export interface WorkMediaGroup {
   readonly work_id: string;
   readonly title: string;
@@ -1773,7 +1729,6 @@ export interface MediaSequenceWindow {
 export interface MediaStageSnapshot
   extends Omit<
     GeneratedMediaStageSnapshot,
-    | "current_target"
     | "group_index"
     | "member_index"
     | "target_position_ms"
@@ -1784,7 +1739,6 @@ export interface MediaStageSnapshot
     | "has_next_page"
     | "loading_boundary"
   > {
-  readonly current_target?: MediaOpenTarget | null;
   readonly group_index: number | null;
   readonly member_index: number | null;
   readonly target_position_ms?: number;
@@ -1939,11 +1893,6 @@ export interface ViewPaneState {
   readonly search_input_expanded?: boolean;
   readonly list_columns_min_width?: number | null;
   readonly column_depth?: number;
-}
-
-export interface MediaPaneBinding extends Omit<GeneratedMediaPaneBinding, "alias_occurrence"> {
-  readonly row_id: string;
-  readonly alias_occurrence?: string | number | null;
 }
 
 export interface MediaPaneState {

@@ -616,6 +616,7 @@ export function createElectronTroveHostClient(
   const pendingViewOpens = new Map<string, Promise<void>>();
   const pendingMediaStageOpens = new Map<string, Promise<void>>();
   const pendingInspectorOpens = new Map<string, Promise<void>>();
+  let pendingCoordinatorReconcile: Promise<void> | null = null;
 
   function getOrCreateViewAdapter(sessionId: string): WritableStoreAdapter<ViewSessionSnapshot> {
     let adapter = viewAdapters.get(sessionId);
@@ -822,7 +823,9 @@ export function createElectronTroveHostClient(
         if (!stillWanted) {
           openedViewSessions.delete(sessionId);
           cursors.delete(makeCursorKey("view", sessionId));
-          void bridge.closePaneSession({ domain: "view", paneId: sessionId }).catch(() => {});
+          if (!coordinatorAttached) {
+            void bridge.closePaneSession({ domain: "view", paneId: sessionId }).catch(() => {});
+          }
           return;
         }
         openedViewSessions.add(sessionId);
@@ -904,15 +907,31 @@ export function createElectronTroveHostClient(
     return op;
   }
 
+  function triggerCoordinatorReconcile(): Promise<void> {
+    if (!coordinatorAttached || !connected || disposed || typeof bridge.reconcilePanes !== "function") {
+      return Promise.resolve();
+    }
+    const prev = pendingCoordinatorReconcile ?? Promise.resolve();
+    const reconcileEpoch = connectionEpoch;
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        if (disposed || !connected || reconcileEpoch !== connectionEpoch) return;
+        await bridge.reconcilePanes!();
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (pendingCoordinatorReconcile === next) {
+          pendingCoordinatorReconcile = null;
+        }
+      });
+    pendingCoordinatorReconcile = next;
+    return next;
+  }
+
   function reconcileWorkspacePaneSessions(ws: WorkspaceSnapshot): void {
     // P1-2: NEVER reconcile against an unloaded/initial workspace before real workspace hydrates!
     if (!connected || disposed || ws.closed || !workspaceHydrated) return;
-
-    // Sink 1: When Rust TroveUiCoordinatorHandle owns pane reconciliation, trigger Rust directly!
-    if (coordinatorAttached && typeof bridge.reconcilePanes === "function") {
-      void bridge.reconcilePanes().catch(() => {});
-      return;
-    }
 
     const nextDesiredViews = new Map<
       string,
@@ -954,6 +973,45 @@ export function createElectronTroveHostClient(
     for (const pid of nextDesiredMediaStages.keys()) desiredMediaStages.add(pid);
     desiredInspectors.clear();
     for (const pid of nextDesiredViewPaneIds) desiredInspectors.add(pid);
+
+    // P0-1: When Rust TroveUiCoordinatorHandle owns pane reconciliation, mark present panes
+    // ready, prune removed pane cursors locally, and delegate spawn/retire solely to
+    // `bridge.reconcilePanes()` — NEVER calling standalone `openPaneSession` / `closePaneSession`!
+    if (coordinatorAttached && typeof bridge.reconcilePanes === "function") {
+      for (const sid of nextDesiredViews.keys()) openedViewSessions.add(sid);
+      for (const pid of nextDesiredMediaStages.keys()) openedMediaStages.add(pid);
+      for (const pid of nextDesiredViewPaneIds) openedInspectors.add(pid);
+
+      for (const sessionId of Array.from(previouslyObservedWorkspaceViews)) {
+        if (!nextDesiredViews.has(sessionId)) {
+          openedViewSessions.delete(sessionId);
+          cursors.delete(makeCursorKey("view", sessionId));
+        }
+      }
+      for (const paneId of Array.from(previouslyObservedWorkspaceMediaStages)) {
+        if (!nextDesiredMediaStages.has(paneId)) {
+          openedMediaStages.delete(paneId);
+          cursors.delete(makeCursorKey("mediaStage", paneId));
+          updateMediaStreamUrl(paneId, null);
+        }
+      }
+      for (const paneId of Array.from(previouslyObservedWorkspaceInspectors)) {
+        if (!nextDesiredViewPaneIds.has(paneId)) {
+          openedInspectors.delete(paneId);
+          cursors.delete(makeCursorKey("inspector", paneId));
+        }
+      }
+
+      previouslyObservedWorkspaceViews.clear();
+      for (const sid of nextDesiredViews.keys()) previouslyObservedWorkspaceViews.add(sid);
+      previouslyObservedWorkspaceMediaStages.clear();
+      for (const pid of nextDesiredMediaStages.keys()) previouslyObservedWorkspaceMediaStages.add(pid);
+      previouslyObservedWorkspaceInspectors.clear();
+      for (const pid of nextDesiredViewPaneIds) previouslyObservedWorkspaceInspectors.add(pid);
+
+      void triggerCoordinatorReconcile();
+      return;
+    }
 
     // Open newly-present view panes idempotently.
     for (const [sessionId, info] of nextDesiredViews.entries()) {
@@ -1221,6 +1279,7 @@ export function createElectronTroveHostClient(
     pendingViewOpens.clear();
     pendingMediaStageOpens.clear();
     pendingInspectorOpens.clear();
+    pendingCoordinatorReconcile = null;
   }
 
   function resetConnectionState(
@@ -1505,6 +1564,17 @@ export function createElectronTroveHostClient(
     context?: ViewOpenContext,
   ): Promise<void> {
     if (disposed) return;
+    if (coordinatorAttached) {
+      desiredViews.add(sessionId);
+      openedViewSessions.add(sessionId);
+      await triggerCoordinatorReconcile();
+      if (disposed) return;
+      const cursor = await bridge.getSnapshot("view", sessionId).catch(() => null);
+      if (cursor && !disposed) {
+        applySnapshotCursor(cursor);
+      }
+      return;
+    }
     await runTrackedViewOpen(
       sessionId,
       () =>
@@ -1532,6 +1602,15 @@ export function createElectronTroveHostClient(
 
   async function dispatchView(sessionId: string, intent: ViewIntent): Promise<void> {
     if (disposed) return;
+    if (coordinatorAttached) {
+      if (pendingCoordinatorReconcile) {
+        await pendingCoordinatorReconcile;
+      }
+      if (disposed || !connected) return;
+      openedViewSessions.add(sessionId);
+      await dispatchDomain("view", intent, sessionId);
+      return;
+    }
     let inflight = pendingViewOpens.get(sessionId);
     if (!inflight && !openedViewSessions.has(sessionId) && connected) {
       const wsPane = findViewPaneSpecInWorkspace(sessionId);
@@ -1548,11 +1627,19 @@ export function createElectronTroveHostClient(
 
   async function setViewportAnchor(sessionId: string, anchor: ViewportAnchorState): Promise<void> {
     if (disposed) return;
-    const inflight = pendingViewOpens.get(sessionId);
-    if (inflight) {
-      await inflight;
+    if (coordinatorAttached) {
+      if (pendingCoordinatorReconcile) {
+        await pendingCoordinatorReconcile;
+      }
+      if (disposed || !connected) return;
+      openedViewSessions.add(sessionId);
+    } else {
+      const inflight = pendingViewOpens.get(sessionId);
+      if (inflight) {
+        await inflight;
+      }
+      if (disposed || !openedViewSessions.has(sessionId)) return;
     }
-    if (disposed || !openedViewSessions.has(sessionId)) return;
     const cursor = await bridge.setViewportAnchor({
       paneId: sessionId,
       firstVisibleRowId: anchor.first_visible_row_id,
@@ -1624,10 +1711,14 @@ export function createElectronTroveHostClient(
 
   async function dispatchInspector(paneId: string, intent: InspectorIntent): Promise<void> {
     if (disposed) return;
+    if (coordinatorAttached && pendingCoordinatorReconcile) {
+      await pendingCoordinatorReconcile;
+    }
     const inflight = pendingInspectorOpens.get(paneId);
     if (inflight) {
       await inflight;
     }
+    if (disposed) return;
     openedInspectors.add(paneId);
     await dispatchDomain("inspector", intent, paneId);
   }
@@ -1659,7 +1750,11 @@ export function createElectronTroveHostClient(
     target: MediaOpenTarget,
   ): Promise<string | null> {
     if (!connected || disposed || typeof bridge.openMediaFromView !== "function") return null;
-    return bridge.openMediaFromView({ tabId, viewPaneId, target });
+    const mediaPaneId = await bridge.openMediaFromView({ tabId, viewPaneId, target });
+    if (mediaPaneId && !disposed) {
+      openedMediaStages.add(mediaPaneId);
+    }
+    return mediaPaneId;
   }
 
   async function reportPaneThumbnailRange(
@@ -1700,6 +1795,15 @@ export function createElectronTroveHostClient(
 
   async function dispatchMediaStage(paneId: string, intent: MediaStageIntent): Promise<void> {
     if (disposed) return;
+    if (coordinatorAttached) {
+      if (pendingCoordinatorReconcile) {
+        await pendingCoordinatorReconcile;
+      }
+      if (disposed || !connected) return;
+      openedMediaStages.add(paneId);
+      await dispatchDomain("mediaStage", intent, paneId);
+      return;
+    }
     let inflight = pendingMediaStageOpens.get(paneId);
     if (!inflight && !openedMediaStages.has(paneId) && connected) {
       const tabId = findTabIdForPane(paneId);

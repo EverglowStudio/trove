@@ -349,6 +349,8 @@ function makeViewSnap(overrides: Partial<ViewSessionSnapshot> = {}): ViewSession
 
 function createMockDesktopBridge(options: {
   readonly computeLayoutImpl?: (req: { bounds: { width: number; height: number } }) => Promise<ComputedLayout>;
+  readonly coordinatorAttached?: boolean;
+  readonly reconcilePanesImpl?: () => Promise<import("@trove/panels").PaneReconcileSummary>;
 } = {}) {
   const batchListeners = new Set<(batch: DesktopSnapshotBatch) => void>();
   const errorListeners = new Set<(err: DesktopHostError) => void>();
@@ -399,7 +401,7 @@ function createMockDesktopBridge(options: {
     },
     saveAsLedgerRestoreFailed: false,
     portableManagementAttached: connected,
-    coordinatorAttached: false,
+    coordinatorAttached: Boolean(options.coordinatorAttached),
     portableManagementUnbacked: false,
     connection: connected
       ? {
@@ -444,7 +446,7 @@ function createMockDesktopBridge(options: {
         primaryCacheDir: "/tmp/cache",
         readOnlyCeiling: false,
         portableManagementAttached: true,
-        coordinatorAttached: false,
+        coordinatorAttached: Boolean(options.coordinatorAttached),
         saveAsLedgerRestoreFailed: false,
         capabilities: makeCapabilities().capabilities,
         domains: ["workspace", "connection", "actionCenter", "activity", "subscriptions", "routes"],
@@ -654,14 +656,36 @@ function createMockDesktopBridge(options: {
     },
     async reconcilePanes() {
       calls.push({ method: "reconcilePanes" });
-      return { opened_views: [], opened_media: [], opened_inspectors: [], closed_panes: [] };
+      if (options.reconcilePanesImpl) {
+        return options.reconcilePanesImpl();
+      }
+      return {
+        spawned_view_panes: [],
+        spawned_media_panes: [],
+        spawned_inspector_panes: [],
+        retired_view_panes: [],
+        retired_media_panes: [],
+        retired_inspector_panes: [],
+        retirement_errors: [],
+      };
     },
     async reportPaneThumbnailRange(request) {
       calls.push({ method: "reportPaneThumbnailRange", arg: request });
     },
     async loadListColumnPreferences(request) {
       calls.push({ method: "loadListColumnPreferences", arg: request });
-      return { widths: { "work.title": 280 }, hidden: [] };
+      return {
+        columns: [
+          {
+            field_key: "work.title",
+            label: "Title",
+            width: 280,
+            min_width: 140,
+            sortable: true,
+            compact_priority: 0,
+          },
+        ],
+      };
     },
     async saveListColumnPreferences(request) {
       calls.push({ method: "saveListColumnPreferences", arg: request });
@@ -933,8 +957,20 @@ describe("createElectronTroveHostClient", () => {
     await client.reportPaneThumbnailRange!("pane-view-1", 0, 20, 6, "image_preview", "small");
     expect(mock.calls.some((c) => c.method === "reportPaneThumbnailRange")).toBe(true);
     const loadedPrefs = await client.loadListColumnPreferences!("recent_imports");
-    expect(loadedPrefs?.widths["work.title"]).toBe(280);
-    await client.saveListColumnPreferences!("recent_imports", { widths: { "work.title": 320 }, hidden: [] });
+    expect(loadedPrefs?.columns[0]?.field_key).toBe("work.title");
+    expect(loadedPrefs?.columns[0]?.width).toBe(280);
+    await client.saveListColumnPreferences!("recent_imports", {
+      columns: [
+        {
+          field_key: "work.title",
+          label: "Title",
+          width: 320,
+          min_width: 140,
+          sortable: true,
+          compact_priority: 0,
+        },
+      ],
+    });
     expect(mock.calls.some((c) => c.method === "saveListColumnPreferences")).toBe(true);
 
     // Seed presented view row so dispatchViewRowAction forwards the exact UI-presented target!
@@ -2423,6 +2459,134 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
     await Promise.resolve();
 
     expect(store.getSnapshot().rows.map((r) => r.row_id)).toEqual(["r-c", "r-a"]);
+    client.dispose();
+  });
+
+  it("P0-1 coordinatorAttached mode reconciles via bridge.reconcilePanes without standalone openPaneSession/closePaneSession and allows dispatchView/setViewportAnchor/dispatchMediaStage", async () => {
+    let resolveReconcile!: () => void;
+    const reconcileGate = new Promise<void>((r) => {
+      resolveReconcile = r;
+    });
+    let reconcileStarted!: () => void;
+    const reconcileStartedPromise = new Promise<void>((r) => {
+      reconcileStarted = r;
+    });
+
+    const mock = createMockDesktopBridge({
+      coordinatorAttached: true,
+      reconcilePanesImpl: async () => {
+        reconcileStarted();
+        await reconcileGate;
+        return {
+          spawned_view_panes: ["pane-view-coord"],
+          spawned_media_panes: ["pane-media-coord"],
+          spawned_inspector_panes: ["pane-view-coord"],
+          retired_view_panes: [],
+          retired_media_panes: [],
+          retired_inspector_panes: [],
+          retirement_errors: [],
+        };
+      },
+    });
+    const client = createElectronTroveHostClient(mock.bridge);
+    await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-coord-ui" });
+
+    // Deliver a workspace snapshot containing brand-new coordinator-managed panes not in initial `openPanes`!
+    const wsWithCoordPanes: WorkspaceSnapshot = {
+      workspace_id: "ws-coord-ui",
+      active_tab_id: "tab-1",
+      active_fixed_entry: null,
+      focused_pane_id: "pane-view-coord",
+      active_audio_pane_id: "pane-media-coord",
+      icon_only_tabs: [],
+      normal_tabs: ["tab-1"],
+      unpinned_tabs: [],
+      fixed_bottom: [],
+      tabs: {
+        "tab-1": {
+          tab_id: "tab-1",
+          title: "Coord Tab",
+          pin_state: "normal",
+          kind: { kind: "independent", view_id: "recent_imports" },
+          root: {
+            node: "split",
+            split_id: "sp-c",
+            axis: "horizontal",
+            ratio: 0.5,
+            first: {
+              node: "leaf",
+              pane_id: "pane-view-coord",
+              kind: {
+                kind: "view",
+                session_id: "vs-coord-1",
+                context: { view_id: "recent_imports", layout: "list" },
+              },
+            },
+            second: {
+              node: "leaf",
+              pane_id: "pane-media-coord",
+              kind: { kind: "media", position_ms: 0, paused: true, muted: false },
+            },
+          },
+        },
+      },
+      closed: false,
+    };
+
+    mock.emitBatch([
+      {
+        domain: "workspace",
+        handleId: "default",
+        sessionInstanceId: 1,
+        generation: 1,
+        revision: 1,
+        payloadJson: JSON.stringify(wsWithCoordPanes),
+        emittedAtMs: 100,
+      },
+    ]);
+    await reconcileStartedPromise;
+
+    // Issue dispatchView, setViewportAnchor, and dispatchMediaStage while reconcilePanes is in-flight!
+    const pView = client.dispatchView("vs-coord-1", { kind: "select", row_id: "r-99" });
+    const pAnchor = client.setViewportAnchor("vs-coord-1", {
+      first_visible_row_id: "r-99",
+      visible_row_ids: ["r-99"],
+      pixel_offset: 12,
+    });
+    const pMedia = client.dispatchMediaStage("pane-media-coord", { kind: "play" });
+
+    // Unblock reconcilePanes deterministically!
+    resolveReconcile();
+    await Promise.all([pView, pAnchor, pMedia]);
+
+    // ZERO calls to standalone `openPaneSession` or `closePaneSession`!
+    expect(mock.calls.filter((c) => c.method === "openPaneSession")).toEqual([]);
+    expect(mock.calls.filter((c) => c.method === "closePaneSession")).toEqual([]);
+    expect(mock.calls.some((c) => c.method === "reconcilePanes")).toBe(true);
+    expect(
+      mock.calls.some(
+        (c) =>
+          c.method === "dispatch" &&
+          (c.arg as { domain?: string; handleId?: string })?.domain === "view" &&
+          (c.arg as { domain?: string; handleId?: string })?.handleId === "vs-coord-1",
+      ),
+    ).toBe(true);
+    expect(
+      mock.calls.some(
+        (c) =>
+          c.method === "setViewportAnchor" &&
+          (c.arg as { paneId?: string })?.paneId === "vs-coord-1",
+      ),
+    ).toBe(true);
+    expect(
+      mock.calls.some(
+        (c) =>
+          c.method === "dispatch" &&
+          (c.arg as { domain?: string; handleId?: string })?.domain === "mediaStage" &&
+          (c.arg as { domain?: string; handleId?: string })?.handleId === "pane-media-coord",
+      ),
+    ).toBe(true);
+
     client.dispose();
   });
 });

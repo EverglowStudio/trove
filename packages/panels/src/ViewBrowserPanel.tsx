@@ -1247,7 +1247,9 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
           loading={phase.phase === "loading"}
           onReachEnd={handleReachEnd}
           onReachStart={handleReachStart}
-          {...(onViewportAnchorChange ? { onViewportChange: handleViewportChange } : {})}
+          {...(onViewportAnchorChange || onVisibleRangeChange
+            ? { onViewportChange: handleViewportChange }
+            : {})}
           restoreAnchor={effectiveRestoreAnchor}
           selectedKey={snapshot.selection ?? null}
           onSelectKey={(rowId) => onIntent({ kind: "select", row_id: rowId })}

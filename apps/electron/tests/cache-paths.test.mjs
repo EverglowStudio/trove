@@ -303,17 +303,29 @@ describe("createAtomicFileUiStoragePort durable atomic CAS storage for Rust UiSt
 
     // Matching expected succeeds and survives a fresh port instance (restart durability)!
     expect(port1.compareAndSwap("save_as", "lib-1", '{"v":1}', '{"v":2}')).toBe(true);
-    port1.save("column_prefs", "recent_imports", '{"widths":{"title":300}}');
+    const prefsJson = JSON.stringify({
+      columns: [
+        {
+          field_key: "work.title",
+          label: "Title",
+          width: 300,
+          min_width: 160,
+          sortable: true,
+          compact_priority: 0,
+        },
+      ],
+    });
+    port1.save("list_column_preferences", "recent_imports", prefsJson);
 
     const port2 = createAtomicFileUiStoragePort({ rootDir: tempRoot, libraryKey });
     expect(port2.load("save_as", "lib-1")).toBe('{"v":2}');
-    expect(port2.load("column_prefs", "recent_imports")).toBe('{"widths":{"title":300}}');
+    expect(port2.load("list_column_preferences", "recent_imports")).toBe(prefsJson);
 
     // Delete via save(ns, key, null) and CAS(..., null)
     expect(port2.compareAndSwap("save_as", "lib-1", '{"v":2}', null)).toBe(true);
     expect(port2.load("save_as", "lib-1")).toBeNull();
-    port2.save("column_prefs", "recent_imports", null);
-    expect(port2.load("column_prefs", "recent_imports")).toBeNull();
+    port2.save("list_column_preferences", "recent_imports", null);
+    expect(port2.load("list_column_preferences", "recent_imports")).toBeNull();
 
     // Verify path containment & zero leftover .tmp files
     const paths = resolveLibraryPersistencePaths({ rootDir: tempRoot, libraryKey });

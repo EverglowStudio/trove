@@ -20,6 +20,10 @@ import type {
   ListColumnPreferences,
 } from "@trove/panels";
 
+export const JOURNAL_NS_ORDINARY = "ordinary_commands";
+export const JOURNAL_NS_SAVE_AS = "save_as_ledger";
+export const JOURNAL_NS_COLUMN_PREFS = "list_column_preferences";
+
 export interface PersistedCommandEntry {
   readonly command_id: string;
   readonly workspace_id: string;
@@ -82,6 +86,7 @@ export interface RustCommandJournalHandle {
     commandJson: string,
   ) => string;
   readonly commitSaveAsCheckpointJson?: (ticketJson: string) => void;
+  readonly commitSaveAsCheckpointToken?: (token: string) => void;
   readonly settleSaveAsCommand?: (
     libraryIdentity: string,
     workspaceId: string,
@@ -263,6 +268,10 @@ function slotKey(namespace: string, key: string): string {
 /**
  * Production Web `UiStoragePort` backed strictly by single-transaction
  * `{ durability: "strict" }` IndexedDB CAS. NEVER falls back to volatile memory!
+ *
+ * Operations (`hydrate`, `flushDurably`, `compareAndSwapDurably`) are serialized per
+ * `(namespace, key)` slot and track a monotonic per-slot write version so `flushDurably`
+ * ONLY clears `dirty` when no newer synchronous write occurred during the IndexedDB transaction.
  */
 export function createStrictIndexedDbUiStoragePort(
   dbName = "trove-web-command-journal",
@@ -271,8 +280,24 @@ export function createStrictIndexedDbUiStoragePort(
   const mirror = new Map<string, string>();
   const committed = new Map<string, string | null>();
   const dirty = new Set<string>();
+  const writeVersions = new Map<string, number>();
+  const slotQueues = new Map<string, Promise<unknown>>();
 
   const toIdbKey = (namespace: string, key: string): IDBValidKey => [namespace, key];
+
+  const runSlotSerialized = <T>(sk: string, op: () => Promise<T>): Promise<T> => {
+    const prev = slotQueues.get(sk) ?? Promise.resolve();
+    const next = prev.then(op, op);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    slotQueues.set(sk, tail);
+    void tail.finally(() => {
+      if (slotQueues.get(sk) === tail) slotQueues.delete(sk);
+    });
+    return next;
+  };
 
   return {
     load(namespace, key) {
@@ -283,6 +308,7 @@ export function createStrictIndexedDbUiStoragePort(
       if (!committed.has(sk)) committed.set(sk, mirror.get(sk) ?? null);
       if (payload === null) mirror.delete(sk);
       else mirror.set(sk, payload);
+      writeVersions.set(sk, (writeVersions.get(sk) ?? 0) + 1);
       dirty.add(sk);
     },
     compareAndSwap(namespace, key, expected, next) {
@@ -292,53 +318,82 @@ export function createStrictIndexedDbUiStoragePort(
       if (!committed.has(sk)) committed.set(sk, cur);
       if (next === null) mirror.delete(sk);
       else mirror.set(sk, next);
+      writeVersions.set(sk, (writeVersions.get(sk) ?? 0) + 1);
       dirty.add(sk);
       return true;
     },
-    async hydrate(namespace, key) {
-      const res = await idbTransact(toIdbKey(namespace, key), { dbName, storeName, mode: "readonly" });
+    hydrate(namespace, key) {
       const sk = slotKey(namespace, key);
-      if (res.value === null) mirror.delete(sk);
-      else mirror.set(sk, res.value);
-      committed.set(sk, res.value);
-      dirty.delete(sk);
-      return res.value;
-    },
-    async flushDurably(namespace, key) {
-      const sk = slotKey(namespace, key);
-      if (!dirty.has(sk)) return;
-      const expected = committed.has(sk) ? (committed.get(sk) ?? null) : null;
-      const next = mirror.get(sk) ?? null;
-      const res = await idbTransact(toIdbKey(namespace, key), {
-        dbName,
-        storeName,
-        mode: "readwrite",
-        write: (cur) => (cur === expected ? { commit: true, next } : { commit: false, next: cur }),
-      });
-      if (!res.ok) {
-        // Roll back mirror to authoritative durable state on CAS conflict!
-        if (res.value === null) mirror.delete(sk);
-        else mirror.set(sk, res.value);
+      return runSlotSerialized(sk, async () => {
+        const startVersion = writeVersions.get(sk) ?? 0;
+        const wasDirty = dirty.has(sk);
+        const res = await idbTransact(toIdbKey(namespace, key), {
+          dbName,
+          storeName,
+          mode: "readonly",
+        });
         committed.set(sk, res.value);
-        dirty.delete(sk);
-        throw new OpaqueLedgerStorageError("io_error", "IndexedDB CAS conflict during command journal commit");
-      }
-      committed.set(sk, next);
-      dirty.delete(sk);
-    },
-    async compareAndSwapDurably(namespace, key, expected, next) {
-      const sk = slotKey(namespace, key);
-      const res = await idbTransact(toIdbKey(namespace, key), {
-        dbName,
-        storeName,
-        mode: "readwrite",
-        write: (cur) => (cur === expected ? { commit: true, next } : { commit: false, next: cur }),
+        // Never clobber an unflushed write or a synchronous write that raced `hydrate`!
+        if (!wasDirty && (writeVersions.get(sk) ?? 0) === startVersion) {
+          if (res.value === null) mirror.delete(sk);
+          else mirror.set(sk, res.value);
+          dirty.delete(sk);
+          return res.value;
+        }
+        return mirror.get(sk) ?? null;
       });
-      if (res.value === null) mirror.delete(sk);
-      else mirror.set(sk, res.value);
-      committed.set(sk, res.value);
-      dirty.delete(sk);
-      return res.ok;
+    },
+    flushDurably(namespace, key) {
+      const sk = slotKey(namespace, key);
+      return runSlotSerialized(sk, async () => {
+        if (!dirty.has(sk)) return;
+        const snapVersion = writeVersions.get(sk) ?? 0;
+        const expected = committed.has(sk) ? (committed.get(sk) ?? null) : null;
+        const next = mirror.get(sk) ?? null;
+        const res = await idbTransact(toIdbKey(namespace, key), {
+          dbName,
+          storeName,
+          mode: "readwrite",
+          write: (cur) => (cur === expected ? { commit: true, next } : { commit: false, next: cur }),
+        });
+        if (!res.ok) {
+          committed.set(sk, res.value);
+          // Roll back mirror to authoritative durable state on CAS conflict unless a newer write arrived.
+          if ((writeVersions.get(sk) ?? 0) === snapVersion) {
+            if (res.value === null) mirror.delete(sk);
+            else mirror.set(sk, res.value);
+            dirty.delete(sk);
+          }
+          throw new OpaqueLedgerStorageError(
+            "io_error",
+            "IndexedDB CAS conflict during command journal commit",
+          );
+        }
+        committed.set(sk, next);
+        // Only clear `dirty` when no newer synchronous write occurred during the IDB transaction!
+        if ((writeVersions.get(sk) ?? 0) === snapVersion) {
+          dirty.delete(sk);
+        }
+      });
+    },
+    compareAndSwapDurably(namespace, key, expected, next) {
+      const sk = slotKey(namespace, key);
+      return runSlotSerialized(sk, async () => {
+        const startVersion = writeVersions.get(sk) ?? 0;
+        const res = await idbTransact(toIdbKey(namespace, key), {
+          dbName,
+          storeName,
+          mode: "readwrite",
+          write: (cur) => (cur === expected ? { commit: true, next } : { commit: false, next: cur }),
+        });
+        committed.set(sk, res.value);
+        if ((writeVersions.get(sk) ?? 0) === startVersion) {
+          if (res.value === null) mirror.delete(sk);
+          else mirror.set(sk, res.value);
+          dirty.delete(sk);
+        }
+        return res.ok;
+      });
     },
   };
 }
@@ -467,9 +522,9 @@ export class WebCommandJournal {
   markAllUnknown(workspaceId: string): Promise<readonly PersistedCommandEntry[]> {
     return this.runSerialized(workspaceId, async () => {
       if (this.rustHandle && this.rustPort) {
-        await this.rustPort.hydrate("ordinary_commands", workspaceId);
+        await this.rustPort.hydrate(JOURNAL_NS_ORDINARY, workspaceId);
         const updated = parseEntries(this.rustHandle.markAllOrdinaryUnknownJson(workspaceId));
-        await this.rustPort.flushDurably("ordinary_commands", workspaceId);
+        await this.rustPort.flushDurably(JOURNAL_NS_ORDINARY, workspaceId);
         return updated;
       }
       const cur = await this.storage.load(workspaceId);
@@ -480,6 +535,24 @@ export class WebCommandJournal {
       }));
       await this.storage.save(workspaceId, next);
       return next;
+    });
+  }
+
+  /**
+   * Mark unresolved ordinary commands unknown directly on a detached Rust
+   * `TroveUiCommandJournal` handle + `UiStoragePort` (serialized per workspace)
+   * BEFORE the detached handle is released during teardown/reconnect (P0-4).
+   */
+  markAllUnknownWithHandle(
+    workspaceId: string,
+    handle: RustCommandJournalHandle,
+    port: WebUiStoragePort,
+  ): Promise<readonly PersistedCommandEntry[]> {
+    return this.runSerialized(workspaceId, async () => {
+      await port.hydrate(JOURNAL_NS_ORDINARY, workspaceId);
+      const updated = parseEntries(handle.markAllOrdinaryUnknownJson(workspaceId));
+      await port.flushDurably(JOURNAL_NS_ORDINARY, workspaceId);
+      return updated;
     });
   }
 
@@ -548,23 +621,23 @@ export class WebCommandJournal {
 
   async findSaveAsByCommandId(libraryIdentity: string, commandId: string): Promise<unknown | null> {
     if (!this.rustHandle?.findSaveAsByCommandIdJson || !this.rustPort) return null;
-    await this.rustPort.hydrate("save_as_ledger", libraryIdentity);
+    await this.rustPort.hydrate(JOURNAL_NS_SAVE_AS, libraryIdentity);
     const raw = this.rustHandle.findSaveAsByCommandIdJson(libraryIdentity, commandId);
     return raw ? (JSON.parse(raw) as unknown) : null;
   }
 
   async loadColumnPreferences(viewKey: string): Promise<ListColumnPreferences | null> {
     if (!this.rustHandle?.loadColumnPreferencesJson || !this.rustPort) return null;
-    await this.rustPort.hydrate("column_prefs", viewKey);
+    await this.rustPort.hydrate(JOURNAL_NS_COLUMN_PREFS, viewKey);
     const raw = this.rustHandle.loadColumnPreferencesJson(viewKey);
     return raw ? (JSON.parse(raw) as ListColumnPreferences) : null;
   }
 
   async saveColumnPreferences(viewKey: string, prefs: ListColumnPreferences): Promise<void> {
     if (!this.rustHandle?.saveColumnPreferencesJson || !this.rustPort) return;
-    await this.rustPort.hydrate("column_prefs", viewKey);
+    await this.rustPort.hydrate(JOURNAL_NS_COLUMN_PREFS, viewKey);
     this.rustHandle.saveColumnPreferencesJson(viewKey, JSON.stringify(prefs));
-    await this.rustPort.flushDurably("column_prefs", viewKey);
+    await this.rustPort.flushDurably(JOURNAL_NS_COLUMN_PREFS, viewKey);
   }
 }
 
