@@ -17,10 +17,11 @@ use trove_core::library::{
     views::{DirectoryKey, ViewAnchor, ViewLayout, ViewSourceKind},
 };
 use trove_ui::{
-    ActivitySnapshot, ActivityWork, BatchViewOpenContext, ColumnState, JobRowState, JobsBadge,
-    ListColumnsLayoutSnapshot, MediaOpenTarget, RandomOrderRuleDescriptor, RefreshNotice,
-    RouteOpsSnapshot, SearchUiState, SectionSnapshot, SortDirection, SubscriptionOpsSnapshot,
-    UiError, ViewCapabilities, ViewPhase, ViewRow, ViewSnapshot, ViewThisBatchState,
+    ActivitySnapshot, ActivityWork, BatchViewOpenContext, ColumnAnchorRestoreSnapshot, ColumnState,
+    JobRowState, JobsBadge, ListColumnsLayoutSnapshot, MediaOpenTarget, RandomOrderRuleDescriptor,
+    RefreshNotice, RenderedRowGroup, RouteOpsSnapshot, SearchUiState, SectionSnapshot,
+    SortDirection, SubscriptionOpsSnapshot, UiError, ViewCapabilities, ViewPhase, ViewRow,
+    ViewSnapshot, ViewThisBatchState,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -49,6 +50,7 @@ pub struct UiRowRun {
     pub json: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(super) enum Layout {
     Plain,
@@ -743,6 +745,8 @@ struct ViewSnapshotWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     active_sort_direction: Option<SortDirection>,
     sections: &'a [SectionSnapshot],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    rendered_groups: &'a [RenderedRowGroup],
     rows: &'a [ViewRow],
     #[serde(skip_serializing_if = "Option::is_none")]
     selection: Option<&'a str>,
@@ -758,6 +762,8 @@ struct ViewSnapshotWire<'a> {
     search: &'a SearchUiState,
     #[serde(skip_serializing_if = "Option::is_none")]
     column_navigator: Option<ColumnNavigatorWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column_anchor_restore: Option<&'a ColumnAnchorRestoreSnapshot>,
     list_columns: &'a ListColumnsLayoutSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     resolved_media: Option<&'a MediaOpenTarget>,
@@ -815,6 +821,7 @@ fn serialize_view_wire(
         active_sort_field: header.active_sort_field.as_deref(),
         active_sort_direction: header.active_sort_direction,
         sections: &header.sections,
+        rendered_groups: &header.rendered_groups,
         rows: root_rows,
         selection: header.selection.as_deref(),
         anchor: header.anchor.as_ref(),
@@ -826,6 +833,7 @@ fn serialize_view_wire(
         refresh_notice: header.refresh_notice.as_ref(),
         search: &header.search,
         column_navigator,
+        column_anchor_restore: header.column_anchor_restore.as_ref(),
         list_columns: &header.list_columns,
         resolved_media: header.resolved_media.as_ref(),
         media_error: header.media_error.as_ref(),

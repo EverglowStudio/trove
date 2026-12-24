@@ -29,6 +29,7 @@ uuid.workspace = true
 weft-core.workspace = true
 weft-storage.workspace = true
 weft-ui.workspace = true
+rust-state.workspace = true
 futures.workspace = true
 web-time = "1"
 

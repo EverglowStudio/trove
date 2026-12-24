@@ -3,7 +3,7 @@
 //! readiness awareness, multi-mode switching, `ColumnNavigator`, and device-local List columns.
 
 use crate::{
-    error::{MediaItemKind, UiError, UiErrorCode, ViewSessionId},
+    error::{MediaItemKind, UiDebounceDeadline, UiError, UiErrorCode, ViewSessionId},
     media_stage::MediaOpenTarget,
 };
 use rust_state::{Context, Feature, Input, TaskId};
@@ -720,6 +720,203 @@ pub struct SectionSnapshot {
     pub total_items: u64,
 }
 
+/// Pre-computed contiguous row bucket with deduplicated multi-level ancestor
+/// headers (Sink 6). Hosts render `ancestor_headers` + `header` verbatim without
+/// splitting or deduplicating `group_path` in Swift/TS!
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderedRowGroup {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_headers: Vec<SectionSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<SectionSnapshot>,
+    pub flat_row_offset: usize,
+    pub row_count: usize,
+}
+
+/// Pure projection mapping `sections` + `rows` into contiguous [`RenderedRowGroup`]
+/// buckets with deduplicated multi-level `group_path` ancestor headers (Sink 6).
+pub fn compute_rendered_groups(
+    sections: &[SectionSnapshot],
+    rows: &[ViewRow],
+) -> Vec<RenderedRowGroup> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    if sections.is_empty() {
+        return vec![RenderedRowGroup {
+            id: "flat".into(),
+            group_path: Vec::new(),
+            ancestor_headers: Vec::new(),
+            header: None,
+            flat_row_offset: 0,
+            row_count: rows.len(),
+        }];
+    }
+
+    let mut section_by_path: BTreeMap<&[String], &SectionSnapshot> = BTreeMap::new();
+    for sec in sections {
+        section_by_path.insert(sec.path.as_slice(), sec);
+    }
+
+    let any_row_has_group_path = rows.iter().any(|row| !row.group_path.is_empty());
+    if !any_row_has_group_path {
+        let leaf = sections
+            .iter()
+            .find(|s| s.level > 0)
+            .or_else(|| sections.first());
+        let ancestors = if leaf.is_some_and(|s| s.level > 0) {
+            sections
+                .iter()
+                .filter(|s| s.level == 0)
+                .take(1)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let id = leaf
+            .map(|s| s.path.join("/"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "section-0".into());
+        return vec![RenderedRowGroup {
+            id,
+            group_path: leaf.map(|s| s.path.clone()).unwrap_or_default(),
+            ancestor_headers: ancestors,
+            header: leaf.cloned(),
+            flat_row_offset: 0,
+            row_count: rows.len(),
+        }];
+    }
+
+    let mut result = Vec::new();
+    let mut emitted_ancestor_paths: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut idx = 0usize;
+    while idx < rows.len() {
+        let group_path = &rows[idx].group_path;
+        let start_offset = idx;
+        while idx < rows.len() && rows[idx].group_path == *group_path {
+            idx += 1;
+        }
+        let row_count = idx - start_offset;
+
+        let mut ancestor_headers = Vec::new();
+        if group_path.len() > 1 {
+            for prefix_len in 1..group_path.len() {
+                let prefix = &group_path[..prefix_len];
+                let level = prefix_len - 1;
+                if emitted_ancestor_paths.get(&level).map(Vec::as_slice) != Some(prefix)
+                    && let Some(ancestor) = section_by_path.get(prefix)
+                {
+                    ancestor_headers.push((*ancestor).clone());
+                    emitted_ancestor_paths.insert(level, prefix.to_vec());
+                }
+            }
+        }
+
+        let leaf_header = section_by_path
+            .get(group_path.as_slice())
+            .map(|sec| (*sec).clone())
+            .or_else(|| {
+                if group_path.is_empty() {
+                    None
+                } else {
+                    Some(SectionSnapshot {
+                        section_id: group_path.join("/"),
+                        level: group_path.len().saturating_sub(1),
+                        group_field: String::new(),
+                        group_key: group_path.last().cloned().unwrap_or_default(),
+                        label: group_path.last().cloned().unwrap_or_default(),
+                        path: group_path.clone(),
+                        continued_from_previous: false,
+                        total_items: row_count as u64,
+                    })
+                }
+            });
+
+        let id = if group_path.is_empty() {
+            format!("flat-{start_offset}")
+        } else {
+            format!("{}@{start_offset}", group_path.join("/"))
+        };
+        result.push(RenderedRowGroup {
+            id,
+            group_path: group_path.clone(),
+            ancestor_headers,
+            header: leaf_header,
+            flat_row_offset: start_offset,
+            row_count,
+        });
+    }
+    result
+}
+
+/// Maximum automatic continuation paging rounds performed during bounded directory
+/// column-anchor cascade recovery (Sink 7, replacing Swift's 16-round polling loop).
+pub const MAX_COLUMN_ANCHOR_RESTORE_ROUNDS: u8 = 16;
+
+/// Default trailing-edge logical-clock debounce delay (ms) for debounced search typing (R4).
+pub const DEFAULT_SEARCH_DEBOUNCE_MS: u64 = 180;
+
+/// One saved directory column scroll-anchor target submitted for Rust-driven bounded recovery (Sink 7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnAnchorRestoreTarget {
+    pub directory_identity_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_id: Option<String>,
+    #[serde(default)]
+    pub pixel_offset_px: i64,
+}
+
+/// Resolved column anchor emitted by `ViewSession` once the target row has entered
+/// the resident window (or after exhausting pages / hitting `MAX_COLUMN_ANCHOR_RESTORE_ROUNDS`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadyColumnAnchor {
+    pub column_index: usize,
+    pub directory_identity_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_id: Option<String>,
+    #[serde(default)]
+    pub pixel_offset_px: i64,
+    #[serde(default)]
+    pub fallback: bool,
+}
+
+/// Snapshot of bounded directory column-anchor cascade recovery (Sink 7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnAnchorRestoreSnapshot {
+    pub pending_count: usize,
+    pub rounds_used: u8,
+    pub max_rounds: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ready_anchors: Vec<ReadyColumnAnchor>,
+}
+
+/// Deterministic canonical identity key for a Miller column (Sink 7).
+pub fn column_directory_identity_key(col: &ColumnState) -> String {
+    if let Some(dir_key) = &col.directory_key {
+        let mut parts: Vec<String> = Vec::with_capacity(4 + dir_key.groups.len());
+        parts.push(dir_key.library.app_id.clone());
+        parts.push(dir_key.library.workspace_id.clone());
+        parts.push(dir_key.view.clone());
+        parts.push(dir_key.node.clone());
+        for g in &dir_key.groups {
+            parts.push(format!("{g:?}"));
+        }
+        format!("dir:{}", parts.join("/"))
+    } else {
+        format!("path:{}:{}", col.column_index, col.path.join("/"))
+    }
+}
+
 /// Canonical row projection matching §06 `ViewRow`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1082,6 +1279,9 @@ pub struct ViewSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_sort_direction: Option<SortDirection>,
     pub sections: Vec<SectionSnapshot>,
+    /// Pre-computed contiguous row buckets with deduplicated multi-level ancestor headers (Sink 6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rendered_groups: Vec<RenderedRowGroup>,
     pub rows: Vec<ViewRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
@@ -1097,6 +1297,9 @@ pub struct ViewSnapshot {
     pub search: SearchUiState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column_navigator: Option<ColumnNavigatorSnapshot>,
+    /// Bounded directory column-anchor cascade recovery state (Sink 7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_anchor_restore: Option<ColumnAnchorRestoreSnapshot>,
     pub list_columns: ListColumnsLayoutSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_media: Option<MediaOpenTarget>,
@@ -1258,6 +1461,14 @@ pub enum ViewIntent {
     UpdateSearchText {
         text: String,
     },
+    /// Update search query text using R4 logical-clock `DebounceSlot` (cancels superseded timers).
+    UpdateSearchTextDebounced {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delay_ms: Option<u64>,
+    },
+    /// Immediately flush any pending debounced search text into an active `ExecuteSearch`.
+    FlushSearchDebounce,
     SubmitSearch,
     /// Collapse search box on blur while keeping active search query, results, and anchor (B08).
     CollapseSearchInput,
@@ -1276,6 +1487,16 @@ pub enum ViewIntent {
     ColumnRequestPrevPage {
         column_index: usize,
     },
+    /// Begin bounded Rust-driven Miller column scroll-anchor cascade recovery (up to 16 rounds, Sink 7).
+    BeginColumnAnchorRestore {
+        targets: Vec<ColumnAnchorRestoreTarget>,
+    },
+    /// Acknowledge that the host applied a `ReadyColumnAnchor` for `column_index` (Sink 7).
+    AcknowledgeColumnAnchorApplied {
+        column_index: usize,
+    },
+    /// Cancel any in-progress directory column-anchor recovery (Sink 7).
+    CancelColumnAnchorRestore,
     SetAvailableWidth {
         width: f64,
     },
@@ -1523,6 +1744,12 @@ pub enum ViewWork {
         generation: u64,
         draft: Box<ViewSpec>,
     },
+    /// Logical-clock trailing-edge search debounce timer emitted by R4 `DebounceSlot`.
+    SearchDebounceTimer {
+        session_id: ViewSessionId,
+        generation: u64,
+        deadline: UiDebounceDeadline,
+    },
 }
 
 /// Asynchronous replies returned to `ViewSession`.
@@ -1610,6 +1837,10 @@ pub enum ViewReply {
         command_id: String,
         error: UiError,
     },
+    /// Logical-clock debounce timer fired for `SearchDebounceTimer` (R4).
+    SearchDebounceFired {
+        generation: u64,
+    },
 }
 
 /// Business facts emitted by `ViewSession`.
@@ -1687,6 +1918,11 @@ pub enum ViewFact {
         command_id: Option<String>,
         error: UiError,
     },
+    /// Emitted when bounded column-anchor cascade recovery resolves one column (Sink 7).
+    ColumnAnchorReady {
+        session_id: ViewSessionId,
+        anchor: ReadyColumnAnchor,
+    },
     Closed {
         session_id: ViewSessionId,
     },
@@ -1729,6 +1965,14 @@ fn row_anchor(row: &ViewRow) -> ViewAnchor {
         row_id: row.row_id.clone(),
         last_known_keys: (!row.sort_keys.is_empty()).then(|| row.sort_keys.clone()),
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PendingColumnAnchorRestore {
+    targets: BTreeMap<String, ColumnAnchorRestoreTarget>,
+    ready: BTreeMap<usize, ReadyColumnAnchor>,
+    last_requested_by_column: BTreeMap<usize, (u64, String, String, usize)>,
+    rounds_used: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1814,6 +2058,8 @@ pub struct ViewSession {
     media_error: Option<UiError>,
     last_refresh_error: Option<UiError>,
     batch_context: Option<BatchViewOpenContext>,
+    search_debounce: rust_state::DebounceSlot<String>,
+    pending_column_restore: Option<PendingColumnAnchorRestore>,
     closed: bool,
 }
 
@@ -1892,7 +2138,121 @@ impl ViewSession {
             media_error: None,
             last_refresh_error: None,
             batch_context: None,
+            search_debounce: rust_state::DebounceSlot::new(DEFAULT_SEARCH_DEBOUNCE_MS),
+            pending_column_restore: None,
             closed: false,
+        }
+    }
+
+    pub(super) fn evaluate_pending_column_restore(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
+        if self.search.is_active || matches!(self.phase, ViewPhase::Loading) {
+            return;
+        }
+        let Some(nav) = &self.column_navigator else {
+            return;
+        };
+        if nav.columns.iter().any(|c| c.loading) {
+            return;
+        }
+        let Some(mut pending) = self.pending_column_restore.take() else {
+            return;
+        };
+        let mut columns_to_page_forward: Vec<usize> = Vec::new();
+        let mut newly_ready: Vec<ReadyColumnAnchor> = Vec::new();
+
+        for col in &nav.columns {
+            let key = column_directory_identity_key(col);
+            let matched_key = if pending.targets.contains_key(&key) {
+                Some(key.clone())
+            } else {
+                pending
+                    .targets
+                    .iter()
+                    .find(|(_, target)| target.column_index == Some(col.column_index))
+                    .map(|(k, _)| k.clone())
+            };
+            let Some(target_key) = matched_key else {
+                continue;
+            };
+            let saved = pending.targets.get(&target_key).cloned().expect("present");
+            match saved.row_id.as_deref().filter(|id| !id.is_empty()) {
+                None => {
+                    pending.targets.remove(&target_key);
+                    pending.last_requested_by_column.remove(&col.column_index);
+                    let anchor = ReadyColumnAnchor {
+                        column_index: col.column_index,
+                        directory_identity_key: key,
+                        row_id: None,
+                        pixel_offset_px: saved.pixel_offset_px,
+                        fallback: false,
+                    };
+                    pending.ready.insert(col.column_index, anchor.clone());
+                    newly_ready.push(anchor);
+                }
+                Some(target_row_id) => {
+                    if col.rows.iter().any(|r| r.row_id == target_row_id) {
+                        pending.targets.remove(&target_key);
+                        pending.last_requested_by_column.remove(&col.column_index);
+                        let anchor = ReadyColumnAnchor {
+                            column_index: col.column_index,
+                            directory_identity_key: key,
+                            row_id: Some(target_row_id.to_owned()),
+                            pixel_offset_px: saved.pixel_offset_px,
+                            fallback: false,
+                        };
+                        pending.ready.insert(col.column_index, anchor.clone());
+                        newly_ready.push(anchor);
+                    } else if col.has_more && pending.rounds_used < MAX_COLUMN_ANCHOR_RESTORE_ROUNDS
+                    {
+                        let first_id = col
+                            .rows
+                            .first()
+                            .map(|r| r.row_id.clone())
+                            .unwrap_or_default();
+                        let last_id = col
+                            .rows
+                            .last()
+                            .map(|r| r.row_id.clone())
+                            .unwrap_or_default();
+                        let fingerprint = (col.generation, first_id, last_id, col.rows.len());
+                        if pending.last_requested_by_column.get(&col.column_index)
+                            != Some(&fingerprint)
+                        {
+                            pending
+                                .last_requested_by_column
+                                .insert(col.column_index, fingerprint);
+                            pending.rounds_used = pending.rounds_used.saturating_add(1);
+                            columns_to_page_forward.push(col.column_index);
+                        }
+                    } else {
+                        pending.targets.remove(&target_key);
+                        pending.last_requested_by_column.remove(&col.column_index);
+                        let anchor = ReadyColumnAnchor {
+                            column_index: col.column_index,
+                            directory_identity_key: key,
+                            row_id: Some(target_row_id.to_owned()),
+                            pixel_offset_px: saved.pixel_offset_px,
+                            fallback: true,
+                        };
+                        pending.ready.insert(col.column_index, anchor.clone());
+                        newly_ready.push(anchor);
+                    }
+                }
+            }
+        }
+
+        let keep = !pending.targets.is_empty() || !pending.ready.is_empty();
+        if keep {
+            self.pending_column_restore = Some(pending);
+        }
+        for anchor in newly_ready {
+            cx.fact(ViewFact::ColumnAnchorReady {
+                session_id: self.session_id.clone(),
+                anchor,
+            });
+        }
+        for col_idx in columns_to_page_forward {
+            self.request_column_page(&col_idx, cx);
         }
     }
 
@@ -2137,6 +2497,8 @@ impl ViewSession {
         cx.cancel_slot(&mut self.primary_query_slot);
         self.cancel_page_slots(cx);
         cx.cancel_slot(&mut self.preview_slot);
+        self.search_debounce.cancel(cx);
+        self.pending_column_restore = None;
         for (cmd_id, (_, task)) in std::mem::take(&mut self.rerandomize_tasks) {
             cx.cancel(task);
             self.pending_actions.retain(|id| id != &cmd_id);
@@ -2353,6 +2715,7 @@ pub enum ViewExpected {
     Prefetch(u64),
     Media(u64, String),
     Preview(u64),
+    SearchDebounce(u64),
 }
 impl Feature for ViewSession {
     type ExpectedReply = ViewExpected;
@@ -2387,11 +2750,12 @@ impl Feature for ViewSession {
                 generation, row_id, ..
             } => E::Media(*generation, row_id.clone()),
             W::PreviewDefinition { generation, .. } => E::Preview(*generation),
+            W::SearchDebounceTimer { generation, .. } => E::SearchDebounce(*generation),
         }
     }
     fn accepts(
         &self,
-        _id: rust_state::TaskId,
+        id: rust_state::TaskId,
         expected: &Self::ExpectedReply,
         reply: &Self::Reply,
     ) -> bool {
@@ -2480,6 +2844,9 @@ impl Feature for ViewSession {
                     ..
                 },
             ) => g == generation,
+            (E::SearchDebounce(g), R::SearchDebounceFired { generation }) => {
+                g == generation && self.search_debounce.is_active(id)
+            }
             _ => false,
         }
     }
@@ -2585,6 +2952,16 @@ impl Feature for ViewSession {
                 apply_action_caps(insp);
             }
         }
+        let rendered_groups = compute_rendered_groups(&sections, &rows);
+        let column_anchor_restore =
+            self.pending_column_restore
+                .as_ref()
+                .map(|pending| ColumnAnchorRestoreSnapshot {
+                    pending_count: pending.targets.len(),
+                    rounds_used: pending.rounds_used,
+                    max_rounds: MAX_COLUMN_ANCHOR_RESTORE_ROUNDS,
+                    ready_anchors: pending.ready.values().cloned().collect(),
+                });
         ViewSnapshot {
             session_id: self.session_id.clone(),
             view_id: self.view_id.clone(),
@@ -2602,6 +2979,7 @@ impl Feature for ViewSession {
             active_sort_field,
             active_sort_direction,
             sections,
+            rendered_groups,
             rows,
             selection: self.selection.clone(),
             anchor: self.anchor.clone(),
@@ -2613,6 +2991,7 @@ impl Feature for ViewSession {
             refresh_notice: self.refresh_notice.clone(),
             search: self.search.clone(),
             column_navigator,
+            column_anchor_restore,
             list_columns,
             resolved_media: self.resolved_media.clone(),
             media_error: self.media_error.clone(),
@@ -2958,8 +3337,49 @@ impl Feature for ViewSession {
                 }
                 ViewIntent::SetLayout { layout } => self.switch_layout(layout, cx),
                 ViewIntent::EnterSearch => self.enter_search(cx),
-                ViewIntent::UpdateSearchText { text } => self.update_search_text(text, cx),
+                ViewIntent::UpdateSearchText { text } => {
+                    self.search_debounce.cancel(cx);
+                    self.update_search_text(text, cx);
+                }
+                ViewIntent::UpdateSearchTextDebounced { text, delay_ms } => {
+                    if let Some(delay) = delay_ms {
+                        self.search_debounce.set_delay_ms(*delay);
+                    }
+                    if self.search.restore_context.is_none() {
+                        let path = self.current_path();
+                        self.search.restore_context = Some(SearchRestoreContext {
+                            path,
+                            query_override: self.query_override.clone(),
+                            selection: self.selection.clone(),
+                            anchor: self.anchor.clone(),
+                            layout: self.layout,
+                        });
+                        self.cancel_column_tasks(cx);
+                        self.search_saved_column_navigator = self.column_navigator.clone();
+                        self.search_saved_directory_key = self.active_directory_key.clone();
+                    }
+                    self.search.input_expanded = true;
+                    self.search.query_text = text.clone();
+                    self.revision = self.revision.saturating_add(1);
+                    let session_id = self.session_id.clone();
+                    let generation = self.generation;
+                    self.search_debounce.schedule(text.clone(), cx, |deadline| {
+                        ViewWork::SearchDebounceTimer {
+                            session_id,
+                            generation,
+                            deadline: deadline.into(),
+                        }
+                    });
+                }
+                ViewIntent::FlushSearchDebounce => {
+                    if let Some(pending_text) = self.search_debounce.flush(cx) {
+                        self.update_search_text(&pending_text, cx);
+                    }
+                }
                 ViewIntent::SubmitSearch => {
+                    if let Some(pending_text) = self.search_debounce.flush(cx) {
+                        self.search.query_text = pending_text;
+                    }
                     if !self.search.query_text.trim().is_empty() {
                         self.search.is_active = true;
                         self.dispatch_search(None, cx);
@@ -2970,7 +3390,10 @@ impl Feature for ViewSession {
                     self.search.input_expanded = false;
                     self.revision = self.revision.saturating_add(1);
                 }
-                ViewIntent::ExitSearch => self.exit_search(cx),
+                ViewIntent::ExitSearch => {
+                    self.search_debounce.cancel(cx);
+                    self.exit_search(cx);
+                }
                 ViewIntent::ColumnSelectEntry {
                     column_index,
                     row_id,
@@ -2981,6 +3404,40 @@ impl Feature for ViewSession {
                 }
                 ViewIntent::ColumnRequestPrevPage { column_index } => {
                     self.request_prev_column_page(column_index, cx)
+                }
+                ViewIntent::BeginColumnAnchorRestore { targets } => {
+                    let mut map = BTreeMap::new();
+                    for target in targets {
+                        if !target.directory_identity_key.trim().is_empty() {
+                            map.insert(target.directory_identity_key.clone(), target.clone());
+                        }
+                    }
+                    self.pending_column_restore = if map.is_empty() {
+                        None
+                    } else {
+                        Some(PendingColumnAnchorRestore {
+                            targets: map,
+                            ready: BTreeMap::new(),
+                            last_requested_by_column: BTreeMap::new(),
+                            rounds_used: 0,
+                        })
+                    };
+                    self.revision = self.revision.saturating_add(1);
+                    self.evaluate_pending_column_restore(cx);
+                }
+                ViewIntent::AcknowledgeColumnAnchorApplied { column_index } => {
+                    if let Some(pending) = &mut self.pending_column_restore {
+                        pending.ready.remove(column_index);
+                        if pending.targets.is_empty() && pending.ready.is_empty() {
+                            self.pending_column_restore = None;
+                        }
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                }
+                ViewIntent::CancelColumnAnchorRestore => {
+                    if self.pending_column_restore.take().is_some() {
+                        self.revision = self.revision.saturating_add(1);
+                    }
                 }
                 ViewIntent::SetAvailableWidth { width } => {
                     if width.is_finite() && *width > 0.0 {
@@ -3446,6 +3903,8 @@ impl Feature for ViewSession {
                     cx.cancel_slot(&mut self.primary_query_slot);
                     self.cancel_page_slots(cx);
                     cx.cancel_slot(&mut self.preview_slot);
+                    self.search_debounce.cancel(cx);
+                    self.pending_column_restore = None;
                     self.retire_row_scope(cx);
                     for (_, task) in std::mem::take(&mut self.rerandomize_tasks).into_values() {
                         cx.cancel(task);
@@ -3530,6 +3989,19 @@ impl Feature for ViewSession {
                     ViewReply::PreviewCompleted { .. } => {
                         if self.preview_slot == Some(*id) {
                             self.preview_slot = None;
+                        }
+                    }
+                    ViewReply::SearchDebounceFired { .. } => {
+                        let session_id = self.session_id.clone();
+                        let generation = self.generation;
+                        if let Some(text) = self.search_debounce.fire(*id, cx, |deadline| {
+                            ViewWork::SearchDebounceTimer {
+                                session_id,
+                                generation,
+                                deadline: deadline.into(),
+                            }
+                        }) {
+                            self.update_search_text(&text, cx);
                         }
                     }
                     ViewReply::ReRandomized {
@@ -3703,6 +4175,7 @@ mod test_store_tests {
             active_sort_field: Some("work.importDay".into()),
             active_sort_direction: Some(SortDirection::Desc),
             sections: vec![],
+            rendered_groups: vec![],
             rows: vec![],
             selection: None,
             anchor: None,
@@ -3714,6 +4187,7 @@ mod test_store_tests {
             refresh_notice: None,
             search: SearchUiState::default(),
             column_navigator: None,
+            column_anchor_restore: None,
             list_columns: ListColumnPreferences::for_spec(&spec)
                 .layout_for_spec_and_width(&spec, 1000.0),
             resolved_media: None,

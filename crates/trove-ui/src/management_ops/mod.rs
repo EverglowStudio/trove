@@ -1,8 +1,15 @@
 //! Management operations state machines: `SubscriptionOps`, `RouteOps`, and `ActivitySession`.
 
 pub mod activity;
+pub mod portable;
 pub mod routes;
 pub mod subscriptions;
+
+pub use portable::{
+    ManagementTransportExecutor, ManagementTransportKind, ManagementTransportRequest,
+    ManagementTransportResponse, PortableManagementCore, PortableManagementSnapshot,
+    classify_activity_work, classify_route_work, classify_subscription_work,
+};
 
 pub use activity::{
     ActivityFact, ActivityIntent, ActivityMetric, ActivityReply, ActivitySession, ActivitySnapshot,

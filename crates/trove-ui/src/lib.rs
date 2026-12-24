@@ -9,7 +9,9 @@
 #![forbid(unsafe_code)]
 
 pub mod action_center;
+pub mod command_journal;
 pub mod connection;
+pub mod coordinator;
 pub mod driver;
 pub mod error;
 pub mod inspector;
@@ -157,12 +159,28 @@ pub use action_center::{
     WorkRatingInput, canonical_category_for_action_key, is_work_rated, matches_min_stars,
     parse_rating_patch_from_params,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use command_journal::JsonDirJournalStoragePort;
+pub use command_journal::{
+    CommandJournalStoragePort, DualClassCommandJournal, InMemoryJournalStoragePort,
+    JOURNAL_NS_COLUMN_PREFS, JOURNAL_NS_ORDINARY, JOURNAL_NS_SAVE_AS, JournalCommandStatus,
+    OrdinaryJournalEntry, SaveAsCheckpointTicket, SaveAsJournalEnvelope, WorkspaceJournalStore,
+};
 pub use connection::{
     Capabilities, ConnectionFact, ConnectionIntent, ConnectionMetric, ConnectionPhase,
     ConnectionReply, ConnectionSession, ConnectionSnapshot, ConnectionWork, SyncCommitRecord,
     SyncCommitState, TrackedCommand,
 };
-pub use error::{MediaItemKind, PaneId, SplitId, TabId, UiError, UiErrorCode, ViewSessionId};
+pub use coordinator::{
+    CoordinatorSnapshot, DesiredPaneTopology, PaneReconcileSummary, TroveUiCoordinator,
+    WorkRatingContext, action_center_to_inspector_routes, action_center_to_view_routes,
+    build_pane_thumbnail_requests, connection_to_action_center_routes, connection_to_view_routes,
+    desired_pane_topology, frozen_write_to_action_intent, inspector_to_action_center_routes,
+    view_to_media_stage_routes, view_to_workspace_routes,
+};
+pub use error::{
+    MediaItemKind, PaneId, SplitId, TabId, UiDebounceDeadline, UiError, UiErrorCode, ViewSessionId,
+};
 pub use inspector::{
     DisambiguationState, FrozenWriteTarget, InspectorDetail, InspectorFact, InspectorIntent,
     InspectorMemberSummary, InspectorMetric, InspectorPhase, InspectorRelation, InspectorReply,
@@ -173,32 +191,37 @@ pub use management_ops::{
     ActivityWork, BatchResultEntry, BatchResultOutcome, BatchResultsSummary, BatchViewStatus,
     CANONICAL_OBSERVATION_NAMESPACE, EffectiveRouteDisplay, EffectiveRouteSource,
     JobObservationKey, JobProgressView, JobRowState, JobTargetRowState,
-    MAX_WATCH_RECONNECT_ATTEMPTS, OBSERVATION_STALE_AFTER_MS, ObservationLifecycleStatus,
-    ObservationWatermark, ObservedJobState, PaidSyncApplyReceiptState, PaidSyncItemStatus,
-    PaidSyncPreviewItemState, PaidSyncPreviewState, PaidSyncReconcileItemState,
-    PaidSyncReconcileOutcome, ProviderAccountOption, ProviderGroupState, ResultsCoverage,
-    RouteCatalogSnapshot, RouteChoiceValue, RouteNodeDisplay, RouteOps, RouteOpsFact,
-    RouteOpsIntent, RouteOpsMetric, RouteOpsReply, RouteOpsSnapshot, RouteOpsWork,
-    RoutePoolDisplay, RouteSubscriptionDisplay, RunNowState, SettledRunSummary, StageMeterView,
-    SubscriptionLiveProgress, SubscriptionOps, SubscriptionOpsFact, SubscriptionOpsIntent,
-    SubscriptionOpsMetric, SubscriptionOpsReply, SubscriptionOpsSnapshot, SubscriptionOpsWork,
-    SubscriptionRowState, TotalKind, ViewThisBatchState, WaitingReason,
-    mask_route_subscription_label, resolve_effective_route, validate_subscription_draft,
+    MAX_WATCH_RECONNECT_ATTEMPTS, ManagementTransportExecutor, ManagementTransportKind,
+    ManagementTransportRequest, ManagementTransportResponse, OBSERVATION_STALE_AFTER_MS,
+    ObservationLifecycleStatus, ObservationWatermark, ObservedJobState, PaidSyncApplyReceiptState,
+    PaidSyncItemStatus, PaidSyncPreviewItemState, PaidSyncPreviewState, PaidSyncReconcileItemState,
+    PaidSyncReconcileOutcome, PortableManagementCore, PortableManagementSnapshot,
+    ProviderAccountOption, ProviderGroupState, ResultsCoverage, RouteCatalogSnapshot,
+    RouteChoiceValue, RouteNodeDisplay, RouteOps, RouteOpsFact, RouteOpsIntent, RouteOpsMetric,
+    RouteOpsReply, RouteOpsSnapshot, RouteOpsWork, RoutePoolDisplay, RouteSubscriptionDisplay,
+    RunNowState, SettledRunSummary, StageMeterView, SubscriptionLiveProgress, SubscriptionOps,
+    SubscriptionOpsFact, SubscriptionOpsIntent, SubscriptionOpsMetric, SubscriptionOpsReply,
+    SubscriptionOpsSnapshot, SubscriptionOpsWork, SubscriptionRowState, TotalKind,
+    ViewThisBatchState, WaitingReason, classify_activity_work, classify_route_work,
+    classify_subscription_work, mask_route_subscription_label, resolve_effective_route,
+    validate_subscription_draft,
 };
 pub use media_stage::{
-    BoundaryNotice, MediaNavigationStep, MediaOpenTarget, MediaSequence, MediaSequenceSource,
-    MediaSequenceWindow, MediaStageClosePhase, MediaStageCloseReport, MediaStageError,
-    MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageMetric, MediaStageReply,
-    MediaStageSession, MediaStageSnapshot, MediaStageWork, PlaybackIntent, PlaybackState,
-    SequenceContinuationDirection, SimilarClusterMediaGroup, SimilarMediaEntry, WorkMediaGroup,
+    BoundaryNotice, EXPLICIT_SEEK_TOLERANCE_MS, MediaNavigationStep, MediaOpenTarget,
+    MediaSequence, MediaSequenceSource, MediaSequenceWindow, MediaStageClosePhase,
+    MediaStageCloseReport, MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent,
+    MediaStageMetric, MediaStageReply, MediaStageSession, MediaStageSnapshot, MediaStageWork,
+    PlaybackIntent, PlaybackState, RESTORE_POSITION_TOLERANCE_MS, SequenceContinuationDirection,
+    SimilarClusterMediaGroup, SimilarMediaEntry, WorkMediaGroup, reached_explicit_seek_target,
+    reached_restored_position,
 };
 pub use thumbnails::{
     CacheEntry, DEFAULT_CACHE_LOW_WATERMARK_BYTES, DEFAULT_MAX_ACTIVE_PLAYERS,
     DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CONCURRENT_DECODES, DEFAULT_MAX_DECODED_PIXEL_BYTES,
-    DEFAULT_VISIBLE_OUTPUT_LEASES, MAX_RETRYABLE_DECODE_ATTEMPTS, OutputLease, ResourceBudget,
-    ThumbnailDerivationKind, ThumbnailFact, ThumbnailIntent, ThumbnailKey, ThumbnailMetric,
-    ThumbnailPixelTier, ThumbnailPriority, ThumbnailReply, ThumbnailRequest,
-    ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork,
+    DEFAULT_VISIBLE_OUTPUT_LEASES, MAX_RETRYABLE_DECODE_ATTEMPTS, OutputLease,
+    PaneThumbnailViewport, ResourceBudget, ThumbnailDerivationKind, ThumbnailFact, ThumbnailIntent,
+    ThumbnailKey, ThumbnailMetric, ThumbnailPixelTier, ThumbnailPriority, ThumbnailReply,
+    ThumbnailRequest, ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork,
 };
 pub use view_editor::{
     ConflictResolution, EditorCapabilities, EditorPermissions, OrderTargetDescription,
@@ -208,26 +231,30 @@ pub use view_editor::{
     canonical_item_version_digest, describe_order_targets, is_uncertain_save_as_error,
 };
 pub use view_session::{
-    AvailableAction, Badge, BadgeTone, BatchViewOpenContext, BuiltinViewAlias, ColumnNavigator,
-    ColumnNavigatorSnapshot, ColumnSelectOutcome, ColumnState, DirectoryMountContext,
-    FieldDisplayValue, ListColumnPreferences, ListColumnSpec, ListColumnsLayoutSnapshot,
-    MAX_COLUMN_CHECKPOINTS, MAX_RESIDENT_PAGES, MAX_SEARCH_CHECKPOINTS, MediaRef,
-    OpenedColumnRequest, PageRequestDirection, RandomOrderRuleDescriptor, RefreshNotice,
-    ResidentPage, RowBinding, RowFieldValue, SearchReadinessPhase, SearchRestoreContext,
-    SearchUiState, SectionSnapshot, SortDirection, VIEW_PAGE_SIZE, ViewCapabilities, ViewFact,
-    ViewIntent, ViewMetric, ViewPhase, ViewReference, ViewReply, ViewRow, ViewSession,
-    ViewSnapshot, ViewWork, build_batch_view_context, build_batch_works_view_spec,
+    AvailableAction, Badge, BadgeTone, BatchViewOpenContext, BuiltinViewAlias,
+    ColumnAnchorRestoreSnapshot, ColumnAnchorRestoreTarget, ColumnNavigator,
+    ColumnNavigatorSnapshot, ColumnSelectOutcome, ColumnState, DEFAULT_SEARCH_DEBOUNCE_MS,
+    DirectoryMountContext, FieldDisplayValue, ListColumnPreferences, ListColumnSpec,
+    ListColumnsLayoutSnapshot, MAX_COLUMN_ANCHOR_RESTORE_ROUNDS, MAX_COLUMN_CHECKPOINTS,
+    MAX_RESIDENT_PAGES, MAX_SEARCH_CHECKPOINTS, MediaRef, OpenedColumnRequest,
+    PageRequestDirection, RandomOrderRuleDescriptor, ReadyColumnAnchor, RefreshNotice,
+    RenderedRowGroup, ResidentPage, RowBinding, RowFieldValue, SearchReadinessPhase,
+    SearchRestoreContext, SearchUiState, SectionSnapshot, SortDirection, VIEW_PAGE_SIZE,
+    ViewCapabilities, ViewFact, ViewIntent, ViewMetric, ViewPhase, ViewReference, ViewReply,
+    ViewRow, ViewSession, ViewSnapshot, ViewWork, build_batch_view_context,
+    build_batch_works_view_spec, column_directory_identity_key, compute_rendered_groups,
     evaluate_rating_predicate_match, query_depends_on_rating, random_order_rule_key,
     random_order_rules_for_spec, random_seed_fingerprint,
 };
 pub use workspace::{
-    ComputedDivider, ComputedLayout, ComputedPaneLayout, DEFAULT_EQUAL_RATIO,
-    DEFAULT_MIN_MEDIA_WIDTH, DEFAULT_MIN_PANE_HEIGHT, DEFAULT_MIN_VIEW_WIDTH,
-    DEFAULT_VIEW_PLAYER_RATIO, DegradationState, DirectiveKind, DropEdge, FixedBottomEntry,
-    FixedBottomEntryKind, JobsBadge, LayoutChrome, MediaPaneBinding, MediaPaneState, Pane,
-    PaneDegradation, PaneInspectorSelection, PaneKind, PaneNode, Rect, SplitAxis, StackedSubtree,
-    TAB_IMPORTED_FILE, TAB_NATIVE, TAB_RATED, TAB_RECENT_IMPORTS, TAB_SIMILAR, TAB_STASH,
-    TAB_SUBSCRIPTIONS, TabKind, ViewPaneContext, ViewPaneState, WorkspaceFact, WorkspaceIntent,
-    WorkspaceMetric, WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceTab,
-    WorkspaceWork, compute_layout, compute_layout_with_stacks,
+    ComputedDivider, ComputedLayout, ComputedPaneLayout, DEFAULT_DIVIDER_DEBOUNCE_MS,
+    DEFAULT_EQUAL_RATIO, DEFAULT_MIN_MEDIA_WIDTH, DEFAULT_MIN_PANE_HEIGHT, DEFAULT_MIN_VIEW_WIDTH,
+    DEFAULT_VIEW_PLAYER_RATIO, DEFAULT_ZOOM_DEBOUNCE_MS, DegradationState, DirectiveKind, DropEdge,
+    FixedBottomEntry, FixedBottomEntryKind, JobsBadge, LayoutChrome, MediaPaneBinding,
+    MediaPaneState, Pane, PaneDegradation, PaneInspectorSelection, PaneKind, PaneNode, Rect,
+    SplitAxis, StackedSubtree, TAB_IMPORTED_FILE, TAB_NATIVE, TAB_RATED, TAB_RECENT_IMPORTS,
+    TAB_SIMILAR, TAB_STASH, TAB_SUBSCRIPTIONS, TabKind, ViewPaneContext, ViewPaneState,
+    WorkspaceDebounceSlot, WorkspaceFact, WorkspaceIntent, WorkspaceMetric, WorkspaceReply,
+    WorkspaceSession, WorkspaceSnapshot, WorkspaceTab, WorkspaceWork, compute_layout,
+    compute_layout_with_stacks,
 };

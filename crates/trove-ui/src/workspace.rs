@@ -2,7 +2,7 @@
 //! progressive narrow degradation, tab recovery, and dual-playback audio ownership.
 
 use crate::{
-    error::{MediaItemKind, PaneId, SplitId, TabId, UiError, ViewSessionId},
+    error::{MediaItemKind, PaneId, SplitId, TabId, UiDebounceDeadline, UiError, ViewSessionId},
     media_stage::{MediaOpenTarget, MediaStageSnapshot, PlaybackState},
     view_session::{BatchViewOpenContext, ViewReference},
 };
@@ -21,6 +21,18 @@ pub const DEFAULT_MIN_VIEW_WIDTH: f64 = 300.0;
 pub const DEFAULT_MIN_MEDIA_WIDTH: f64 = 360.0;
 /// Default minimum height for any pane in logical points.
 pub const DEFAULT_MIN_PANE_HEIGHT: f64 = 200.0;
+/// Default trailing-edge logical-clock debounce delay (ms) for split divider persistence (R4).
+pub const DEFAULT_DIVIDER_DEBOUNCE_MS: u64 = 250;
+/// Default trailing-edge logical-clock debounce delay (ms) for pane zoom persistence (R4).
+pub const DEFAULT_ZOOM_DEBOUNCE_MS: u64 = 200;
+
+/// Logical-clock debounce slot kind owned by `WorkspaceSession` (R4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceDebounceSlot {
+    Divider,
+    Zoom,
+}
 
 /// Built-in sidebar tab IDs matching §02 & A01 (strictly excluding `_objects` and `date-type`).
 pub const TAB_SUBSCRIPTIONS: &str = "subscriptions";
@@ -1129,6 +1141,9 @@ pub struct WorkspaceSnapshot {
     pub fixed_bottom: Vec<FixedBottomEntry>,
     #[serde(serialize_with = "serialize_committed_tabs")]
     pub tabs: BTreeMap<TabId, WorkspaceTab>,
+    /// Per-pane persisted zoom factors (`0.1..=16.0`) debounced via R4 `DebounceSlot`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pane_zooms: BTreeMap<PaneId, f64>,
     /// Monotonic persisted sequence watermark preventing post-restart tab/pane/split ID collisions (B01/B05/B07).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_seq: Option<u64>,
@@ -1317,6 +1332,23 @@ pub enum WorkspaceIntent {
         ratio: f64,
         commit: bool,
     },
+    /// Preview a split divider resize immediately and debounce durable persistence via R4 `DebounceSlot`.
+    ResizeSplitDebounced {
+        tab_id: TabId,
+        split_id: SplitId,
+        ratio: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delay_ms: Option<u64>,
+    },
+    /// Update a pane's zoom factor immediately and debounce durable persistence via R4 `DebounceSlot`.
+    SetPaneZoomDebounced {
+        pane_id: PaneId,
+        zoom: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delay_ms: Option<u64>,
+    },
+    /// Immediately flush any pending debounced divider/zoom commits into `PersistWorkspace`.
+    FlushDebouncedCommits,
     /// Equalize all splits in a tab to 50/50 while keeping stable `pane_id`s.
     EqualizeSplits { tab_id: TabId },
     /// Maximize one pane without altering the underlying `PaneNode` tree or `pane_id`s.
@@ -1380,6 +1412,11 @@ pub enum WorkspaceWork {
         view_session_ids: Vec<ViewSessionId>,
         media_pane_ids: Vec<PaneId>,
     },
+    /// Logical-clock debounce timer emitted by R4 `DebounceSlot` for divider/zoom commit.
+    DebounceTimer {
+        slot: WorkspaceDebounceSlot,
+        deadline: UiDebounceDeadline,
+    },
 }
 
 /// Replies returned to `WorkspaceSession`.
@@ -1397,6 +1434,10 @@ pub enum WorkspaceReply {
         tab_id: TabId,
     },
     AllSessionsDrained,
+    /// Logical-clock debounce timer fired for `slot` (R4).
+    DebounceTimerFired {
+        slot: WorkspaceDebounceSlot,
+    },
 }
 
 /// Facts emitted by `WorkspaceSession`.
@@ -1464,7 +1505,10 @@ pub struct WorkspaceSession {
     unpinned_tabs: Vec<TabId>,
     jobs_badge: JobsBadge,
     tabs: BTreeMap<TabId, WorkspaceTab>,
+    pane_zooms: BTreeMap<PaneId, f64>,
     split_preview: Option<(TabId, SplitId, f64)>,
+    divider_debounce: rust_state::DebounceSlot<(TabId, SplitId, f64)>,
+    zoom_debounce: rust_state::DebounceSlot<(PaneId, f64)>,
     /// Restored non-zero pause positions awaiting seek settle (`pane_id -> (file_id, position_ms)`),
     /// guarding against transient `0` writes during delayed/failed media open on restart (B05).
     restored_pending_positions: BTreeMap<PaneId, (String, u64)>,
@@ -1586,7 +1630,10 @@ impl WorkspaceSession {
             unpinned_tabs: Vec::new(),
             jobs_badge: JobsBadge::default(),
             tabs: BTreeMap::new(),
+            pane_zooms: BTreeMap::new(),
             split_preview: None,
+            divider_debounce: rust_state::DebounceSlot::new(DEFAULT_DIVIDER_DEBOUNCE_MS),
+            zoom_debounce: rust_state::DebounceSlot::new(DEFAULT_ZOOM_DEBOUNCE_MS),
             restored_pending_positions: BTreeMap::new(),
             next_seq: 1,
             children: WorkspaceChildren::default(),
@@ -1712,7 +1759,10 @@ impl WorkspaceSession {
             unpinned_tabs: recovered.unpinned_tabs,
             jobs_badge,
             tabs: recovered.tabs,
+            pane_zooms: recovered.pane_zooms,
             split_preview: None,
+            divider_debounce: rust_state::DebounceSlot::new(DEFAULT_DIVIDER_DEBOUNCE_MS),
+            zoom_debounce: rust_state::DebounceSlot::new(DEFAULT_ZOOM_DEBOUNCE_MS),
             restored_pending_positions,
             next_seq,
             children: WorkspaceChildren::default(),
@@ -2049,6 +2099,7 @@ impl WorkspaceSession {
                 },
             ],
             tabs: self.tabs.clone(),
+            pane_zooms: self.pane_zooms.clone(),
             next_seq: Some(self.next_seq),
             closed: self.closed,
         }
@@ -2074,7 +2125,8 @@ impl WorkspaceWork {
         Some(match self {
             Self::PersistWorkspace { .. }
             | Self::DrainTabResources { .. }
-            | Self::DrainAllSessions { .. } => return None,
+            | Self::DrainAllSessions { .. }
+            | Self::DebounceTimer { .. } => return None,
             Self::CloneViewSession { to_session_id, .. } => (D::CloneViewSession, to_session_id),
             Self::OpenMediaInPane { pane_id, .. } => (D::OpenMediaInPane, pane_id),
             Self::PauseMediaPane { pane_id } => (D::PauseMediaPane, pane_id),
@@ -2091,6 +2143,7 @@ pub enum WorkspaceExpected {
     Persist,
     Tab(TabId),
     All,
+    Debounce(WorkspaceDebounceSlot),
     Directive(DirectiveKind, String),
 }
 impl Feature for WorkspaceSession {
@@ -2103,6 +2156,7 @@ impl Feature for WorkspaceSession {
             W::PersistWorkspace { .. } => E::Persist,
             W::DrainTabResources { tab_id, .. } => E::Tab(tab_id.clone()),
             W::DrainAllSessions { .. } => E::All,
+            W::DebounceTimer { slot, .. } => E::Debounce(*slot),
             directive => {
                 let (kind, target) = directive
                     .directive()
@@ -2113,7 +2167,7 @@ impl Feature for WorkspaceSession {
     }
     fn accepts(
         &self,
-        _id: rust_state::TaskId,
+        id: rust_state::TaskId,
         expected: &Self::ExpectedReply,
         reply: &Self::Reply,
     ) -> bool {
@@ -2122,6 +2176,13 @@ impl Feature for WorkspaceSession {
         match (expected, reply) {
             (E::Persist, R::Persisted) | (E::All, R::AllSessionsDrained) => true,
             (E::Tab(expected), R::TabDrained { tab_id }) => expected == tab_id,
+            (E::Debounce(expected_slot), R::DebounceTimerFired { slot }) => {
+                expected_slot == slot
+                    && match slot {
+                        WorkspaceDebounceSlot::Divider => self.divider_debounce.is_active(id),
+                        WorkspaceDebounceSlot::Zoom => self.zoom_debounce.is_active(id),
+                    }
+            }
             (E::Directive(k, t), R::DirectiveCompleted { kind, target, .. }) => {
                 k == kind && t == target
             }
@@ -3008,6 +3069,7 @@ impl Feature for WorkspaceSession {
                     }
                     let ratio = ratio.clamp(0.1, 0.9);
                     if *commit {
+                        self.divider_debounce.cancel(cx);
                         self.split_preview = None;
                         *current = ratio;
                         self.persist_snapshot(cx);
@@ -3015,6 +3077,77 @@ impl Feature for WorkspaceSession {
                         // Returning to the committed ratio cancels the drag without saving.
                         self.split_preview =
                             (ratio != *current).then(|| (tab_id.clone(), split_id.clone(), ratio));
+                    }
+                }
+                WorkspaceIntent::ResizeSplitDebounced {
+                    tab_id,
+                    split_id,
+                    ratio,
+                    delay_ms,
+                } => {
+                    if !ratio.is_finite() {
+                        return;
+                    }
+                    let Some(tab) = self.tabs.get_mut(tab_id) else {
+                        return;
+                    };
+                    if tab.root.split_ratio_mut(split_id).is_none() {
+                        return;
+                    }
+                    let clamped = ratio.clamp(0.1, 0.9);
+                    if self.active_tab_id == *tab_id {
+                        self.split_preview = Some((tab_id.clone(), split_id.clone(), clamped));
+                    }
+                    if let Some(delay) = delay_ms {
+                        self.divider_debounce.set_delay_ms(*delay);
+                    }
+                    self.divider_debounce.schedule(
+                        (tab_id.clone(), split_id.clone(), clamped),
+                        cx,
+                        |deadline| WorkspaceWork::DebounceTimer {
+                            slot: WorkspaceDebounceSlot::Divider,
+                            deadline: deadline.into(),
+                        },
+                    );
+                }
+                WorkspaceIntent::SetPaneZoomDebounced {
+                    pane_id,
+                    zoom,
+                    delay_ms,
+                } => {
+                    if !zoom.is_finite() {
+                        return;
+                    }
+                    let clamped = zoom.clamp(0.1, 16.0);
+                    self.pane_zooms.insert(pane_id.clone(), clamped);
+                    if let Some(delay) = delay_ms {
+                        self.zoom_debounce.set_delay_ms(*delay);
+                    }
+                    self.zoom_debounce
+                        .schedule((pane_id.clone(), clamped), cx, |deadline| {
+                            WorkspaceWork::DebounceTimer {
+                                slot: WorkspaceDebounceSlot::Zoom,
+                                deadline: deadline.into(),
+                            }
+                        });
+                }
+                WorkspaceIntent::FlushDebouncedCommits => {
+                    let mut dirty = false;
+                    if let Some((tab_id, split_id, ratio)) = self.divider_debounce.flush(cx) {
+                        self.split_preview = None;
+                        if let Some(tab) = self.tabs.get_mut(&tab_id)
+                            && let Some(current) = tab.root.split_ratio_mut(&split_id)
+                        {
+                            *current = ratio;
+                            dirty = true;
+                        }
+                    }
+                    if let Some((pane_id, zoom)) = self.zoom_debounce.flush(cx) {
+                        self.pane_zooms.insert(pane_id, zoom);
+                        dirty = true;
+                    }
+                    if dirty {
+                        self.persist_snapshot(cx);
                     }
                 }
                 WorkspaceIntent::EqualizeSplits { tab_id } => {
@@ -3135,6 +3268,15 @@ impl Feature for WorkspaceSession {
                     self.persist_snapshot(cx);
                 }
                 WorkspaceIntent::CloseWorkspace => {
+                    if let Some((tab_id, split_id, ratio)) = self.divider_debounce.flush(cx)
+                        && let Some(tab) = self.tabs.get_mut(&tab_id)
+                        && let Some(current) = tab.root.split_ratio_mut(&split_id)
+                    {
+                        *current = ratio;
+                    }
+                    if let Some((pane_id, zoom)) = self.zoom_debounce.flush(cx) {
+                        self.pane_zooms.insert(pane_id, zoom);
+                    }
                     self.split_preview = None;
                     // Save workspace first (with players paused on restart recovery), then drain all child sessions!
                     self.persist_snapshot(cx);
@@ -3182,6 +3324,39 @@ impl Feature for WorkspaceSession {
                         });
                     }
                 }
+                WorkspaceReply::DebounceTimerFired { slot } => match slot {
+                    WorkspaceDebounceSlot::Divider => {
+                        if let Some((tab_id, split_id, ratio)) =
+                            self.divider_debounce.fire(*id, cx, |deadline| {
+                                WorkspaceWork::DebounceTimer {
+                                    slot: WorkspaceDebounceSlot::Divider,
+                                    deadline: deadline.into(),
+                                }
+                            })
+                        {
+                            self.split_preview = None;
+                            if let Some(tab) = self.tabs.get_mut(&tab_id)
+                                && let Some(current) = tab.root.split_ratio_mut(&split_id)
+                            {
+                                *current = ratio;
+                                self.persist_snapshot(cx);
+                            }
+                        }
+                    }
+                    WorkspaceDebounceSlot::Zoom => {
+                        if let Some((pane_id, zoom)) =
+                            self.zoom_debounce.fire(*id, cx, |deadline| {
+                                WorkspaceWork::DebounceTimer {
+                                    slot: WorkspaceDebounceSlot::Zoom,
+                                    deadline: deadline.into(),
+                                }
+                            })
+                        {
+                            self.pane_zooms.insert(pane_id, zoom);
+                            self.persist_snapshot(cx);
+                        }
+                    }
+                },
                 WorkspaceReply::Persisted
                 | WorkspaceReply::TabDrained { .. }
                 | WorkspaceReply::AllSessionsDrained => {}

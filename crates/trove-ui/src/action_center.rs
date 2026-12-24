@@ -14,7 +14,9 @@ use trove_core::library::{ItemVersion, catalog::projection::RatingPatch};
 /// Injectable persistence backend for unresolved UI commands surviving restart (P1-14).
 ///
 /// Portable across native and `wasm32-unknown-unknown` targets.
-pub trait CommandPersistenceStore: Send + Sync + 'static {
+pub trait CommandPersistenceStore:
+    rust_runtime::SendOutsideWasm + rust_runtime::SyncOutsideWasm + 'static
+{
     /// Load all unresolved commands saved before a prior exit or crash.
     fn load_unresolved(&self) -> Result<Vec<PersistedPendingCommand>, UiError>;
 
@@ -406,6 +408,8 @@ pub struct ActionCenterSnapshot {
     pub unresolved_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_undo: Option<UndoToken>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumed_undo_command_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_persist_error: Option<UiError>,
     #[serde(default)]
@@ -571,6 +575,12 @@ pub enum ActionFact {
         command_id: String,
         action_key: String,
         error: UiError,
+    },
+    /// Emitted whenever an undo token's original command ID is consumed so Inspector
+    /// sessions filter it out without client-side undo ID caches (Sink 9).
+    UndoConsumed {
+        original_command_id: String,
+        undo_command_id: String,
     },
     Closed {
         unresolved_commands: Vec<PersistedPendingCommand>,
@@ -980,6 +990,10 @@ impl ActionCenter {
                     {
                         self.latest_undo = None;
                     }
+                    cx.fact(ActionFact::UndoConsumed {
+                        original_command_id: orig_id.clone(),
+                        undo_command_id: command_id.to_owned(),
+                    });
                 }
                 None
             } else {
@@ -1184,6 +1198,7 @@ impl Feature for ActionCenter {
             active_by_entity: self.active_by_entity.clone(),
             unresolved_count,
             latest_undo: self.latest_undo.clone(),
+            consumed_undo_command_ids: self.consumed_undo_tokens.iter().cloned().collect(),
             last_persist_error: self.last_persist_error.clone(),
             read_only_ceiling: self.read_only_ceiling,
             closed: self.closed,

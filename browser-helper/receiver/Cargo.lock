@@ -3423,6 +3423,7 @@ dependencies = [
  "hex",
  "jiff",
  "pinyin-converter",
+ "rust-state",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

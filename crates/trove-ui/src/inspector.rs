@@ -2,11 +2,18 @@
 //! via a replaceable `run_latest` slot, handles multi-Work disambiguation & orphan-file
 //! restrictions, and freezes `(target_id, binding, expected_version)` before write dispatch.
 
-use crate::error::{MediaItemKind, UiError};
-use crate::view_session::RowFieldValue;
+use crate::{
+    action_center::UndoToken,
+    error::{MediaItemKind, UiError},
+    view_session::RowFieldValue,
+};
 use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use trove_core::library::ItemVersion;
+
+/// Maximum bounded consumed-undo command IDs retained per `InspectorSession` (Sink 9).
+pub const MAX_CONSUMED_UNDO_IDS: usize = 512;
 
 /// Candidate Work binding presented when a single File belongs to multiple Works (A04, §03).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +262,12 @@ pub struct InspectorSnapshot {
     pub resolved_artifact_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_binding_id: Option<String>,
+    /// Active undo token for this inspector, strictly filtered against Rust-owned
+    /// consumed undo IDs (eliminating Swift's `consumedUndoOriginalCommandIds`, Sink 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_undo_token: Option<UndoToken>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumed_undo_command_ids: Vec<String>,
 }
 
 /// Intents driving `InspectorSession`.
@@ -280,6 +293,18 @@ pub enum InspectorIntent {
         new_rating100: Option<i64>,
         #[serde(default, with = "crate::item_version_serde::option")]
         new_version: Option<ItemVersion>,
+    },
+    /// Offer an undo token from `ActionCenter`; ignored if already consumed (Sink 9).
+    OfferUndoToken {
+        token: UndoToken,
+    },
+    /// Record an undo token's `original_command_id` as consumed and clear it if active (Sink 9).
+    MarkUndoConsumed {
+        original_command_id: String,
+    },
+    /// Bulk-synchronize consumed undo command IDs from `ActionCenter` (Sink 9).
+    SyncConsumedUndos {
+        original_command_ids: Vec<String>,
     },
     Close,
 }
@@ -335,6 +360,8 @@ pub struct InspectorSession {
     target: Option<InspectorTarget>,
     detail: Option<InspectorDetail>,
     detail_slot: Option<TaskId>,
+    active_undo_token: Option<UndoToken>,
+    consumed_undo_command_ids: VecDeque<String>,
     closed: bool,
 }
 
@@ -345,6 +372,32 @@ impl InspectorSession {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    fn is_undo_consumed(&self, original_command_id: &str) -> bool {
+        self.consumed_undo_command_ids
+            .iter()
+            .any(|id| id == original_command_id)
+    }
+
+    fn record_undo_consumed(&mut self, original_command_id: &str) {
+        let trimmed = original_command_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.is_undo_consumed(trimmed) {
+            if self.consumed_undo_command_ids.len() >= MAX_CONSUMED_UNDO_IDS {
+                self.consumed_undo_command_ids.pop_front();
+            }
+            self.consumed_undo_command_ids.push_back(trimmed.to_owned());
+        }
+        if self
+            .active_undo_token
+            .as_ref()
+            .is_some_and(|tok| tok.original_command_id == trimmed)
+        {
+            self.active_undo_token = None;
+        }
     }
 
     fn detail_matches_selection(&self, detail: &InspectorDetail) -> bool {
@@ -507,6 +560,11 @@ impl Feature for InspectorSession {
             ),
             None => (None, None, None),
         };
+        let active_undo_token = self
+            .active_undo_token
+            .as_ref()
+            .filter(|tok| !self.is_undo_consumed(&tok.original_command_id))
+            .cloned();
         InspectorSnapshot {
             generation: self.generation,
             phase: self.phase.clone(),
@@ -518,6 +576,8 @@ impl Feature for InspectorSession {
             resolved_work_id,
             resolved_artifact_id,
             resolved_binding_id,
+            active_undo_token,
+            consumed_undo_command_ids: self.consumed_undo_command_ids.iter().cloned().collect(),
         }
     }
 
@@ -664,6 +724,23 @@ impl Feature for InspectorSession {
                         }
                     }
                 }
+                InspectorIntent::OfferUndoToken { token } => {
+                    if !self.is_undo_consumed(&token.original_command_id) {
+                        self.active_undo_token = Some(token.clone());
+                    }
+                }
+                InspectorIntent::MarkUndoConsumed {
+                    original_command_id,
+                } => {
+                    self.record_undo_consumed(original_command_id);
+                }
+                InspectorIntent::SyncConsumedUndos {
+                    original_command_ids,
+                } => {
+                    for orig in original_command_ids {
+                        self.record_undo_consumed(orig);
+                    }
+                }
                 InspectorIntent::Close => {
                     self.closed = true;
                     self.phase = InspectorPhase::Closed;
@@ -722,6 +799,8 @@ mod test_store_tests {
             resolved_work_id: None,
             resolved_artifact_id: None,
             resolved_binding_id: None,
+            active_undo_token: None,
+            consumed_undo_command_ids: Vec::new(),
         };
         let mut s = TestStore::new(initial, initial_view);
 

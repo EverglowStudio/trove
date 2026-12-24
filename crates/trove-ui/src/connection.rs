@@ -44,6 +44,43 @@ impl Capabilities {
             search_ready: false,
         }
     }
+
+    pub const fn all() -> Self {
+        Self {
+            local_library: true,
+            local_management: true,
+            remote_media: true,
+            remote_management: true,
+            search_ready: true,
+        }
+    }
+
+    /// Clamp these capabilities against an authoritative node/policy ceiling.
+    pub const fn clamp(self, ceiling: Self) -> Self {
+        Self {
+            local_library: self.local_library && ceiling.local_library,
+            local_management: self.local_management && ceiling.local_management,
+            remote_media: self.remote_media && ceiling.remote_media,
+            remote_management: self.remote_management && ceiling.remote_management,
+            search_ready: self.search_ready && ceiling.search_ready,
+        }
+    }
+
+    /// Encode these capabilities as a `CallScope` capability bitmask for R4 `Calls` revocation.
+    pub const fn bitmask(self) -> u64 {
+        trove_core::scoped_calls::capabilities_bitmask(
+            self.local_library,
+            self.local_management,
+            self.remote_media,
+            self.remote_management,
+            self.search_ready,
+        )
+    }
+
+    /// Bits present in `self` that were revoked in `next`.
+    pub const fn revoked_bits(self, next: Self) -> u64 {
+        self.bitmask() & !next.bitmask()
+    }
 }
 
 /// Distinct local-vs-remote commit durability states (§06).
@@ -115,6 +152,8 @@ pub struct ConnectionSnapshot {
     pub route_generation: u64,
     pub phase: ConnectionPhase,
     pub capabilities: Capabilities,
+    #[serde(default = "Capabilities::all")]
+    pub capability_ceiling: Capabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_confirmed_watermark: Option<String>,
     pub sync_commits: BTreeMap<String, SyncCommitRecord>,
@@ -165,6 +204,8 @@ pub enum ConnectionIntent {
     },
     /// Update granular capabilities without promoting unconfirmed commits.
     UpdateCapabilities { capabilities: Capabilities },
+    /// Clamp active and future capabilities against an authoritative node ceiling (Sink 4).
+    SetCapabilityCeiling { ceiling: Capabilities },
     /// Transport disconnect / offline transition. Bumps `route_generation`, cancels stale reads,
     /// and transitions in-flight commands to reconciliation.
     Disconnect { reason: String },
@@ -253,6 +294,13 @@ pub enum ConnectionFact {
     RemoteWatermarkRejected {
         reason: String,
     },
+    /// Emitted whenever effective (clamped) node capabilities change, including
+    /// capability-mask diffs for R4 `Calls` scoped out-of-lock revocation.
+    CapabilitiesChanged {
+        route_generation: u64,
+        capabilities: Capabilities,
+        revoked_capability_mask: u64,
+    },
 }
 
 /// Allowlisted diagnostic categories for `ConnectionSession`.
@@ -275,6 +323,7 @@ pub struct ConnectionSession {
     route_generation: u64,
     phase: ConnectionPhase,
     capabilities: Capabilities,
+    capability_ceiling: Capabilities,
     remote_confirmed_watermark: Option<String>,
     sync_commits: BTreeMap<String, SyncCommitRecord>,
     in_flight_commands: BTreeMap<String, TrackedCommand>,
@@ -294,6 +343,7 @@ impl ConnectionSession {
             route_generation: 1,
             phase: ConnectionPhase::Connecting,
             capabilities: Capabilities::none(),
+            capability_ceiling: Capabilities::all(),
             remote_confirmed_watermark: None,
             sync_commits: BTreeMap::new(),
             in_flight_commands: BTreeMap::new(),
@@ -316,6 +366,31 @@ impl ConnectionSession {
 
     pub fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    pub fn capability_ceiling(&self) -> Capabilities {
+        self.capability_ceiling
+    }
+
+    fn apply_clamped_capabilities(
+        &mut self,
+        requested: Capabilities,
+        cx: &mut Context<ConnectionWork, ConnectionFact>,
+    ) {
+        let next = if self.phase == ConnectionPhase::Unauthorized {
+            Capabilities::none()
+        } else {
+            requested.clamp(self.capability_ceiling)
+        };
+        let revoked_mask = self.capabilities.revoked_bits(next);
+        if next != self.capabilities {
+            self.capabilities = next;
+            cx.fact(ConnectionFact::CapabilitiesChanged {
+                route_generation: self.route_generation,
+                capabilities: next,
+                revoked_capability_mask: revoked_mask,
+            });
+        }
     }
 
     /// Return all tracked commits that have not yet received remote confirmation
@@ -353,6 +428,7 @@ impl ConnectionSession {
             moved.push(cmd.command_id.clone());
         }
 
+        let prev_caps = self.capabilities;
         if clear_auth_state {
             self.capabilities = Capabilities::none();
             self.remote_confirmed_watermark = None;
@@ -374,6 +450,14 @@ impl ConnectionSession {
                 }
                 _ => {}
             }
+        }
+        let revoked_mask = prev_caps.revoked_bits(self.capabilities);
+        if self.capabilities != prev_caps {
+            cx.fact(ConnectionFact::CapabilitiesChanged {
+                route_generation: self.route_generation,
+                capabilities: self.capabilities,
+                revoked_capability_mask: revoked_mask,
+            });
         }
 
         cx.fact(ConnectionFact::RouteInvalidated {
@@ -530,6 +614,7 @@ impl Feature for ConnectionSession {
             route_generation: self.route_generation,
             phase: self.phase,
             capabilities: self.capabilities,
+            capability_ceiling: self.capability_ceiling,
             remote_confirmed_watermark: self.remote_confirmed_watermark.clone(),
             sync_commits: self.sync_commits.clone(),
             reconciling_commands,
@@ -602,7 +687,8 @@ impl Feature for ConnectionSession {
                     out.push(ConnectionMetric::RemoteWatermarkConfirmed);
                 }
                 ConnectionFact::LocalCommitRecorded { .. }
-                | ConnectionFact::RemoteWatermarkRejected { .. } => {}
+                | ConnectionFact::RemoteWatermarkRejected { .. }
+                | ConnectionFact::CapabilitiesChanged { .. } => {}
             }
         }
         out
@@ -786,9 +872,11 @@ impl Feature for ConnectionSession {
                     }
                 }
                 ConnectionIntent::UpdateCapabilities { capabilities } => {
-                    if self.phase != ConnectionPhase::Unauthorized {
-                        self.capabilities = *capabilities;
-                    }
+                    self.apply_clamped_capabilities(*capabilities, cx);
+                }
+                ConnectionIntent::SetCapabilityCeiling { ceiling } => {
+                    self.capability_ceiling = *ceiling;
+                    self.apply_clamped_capabilities(self.capabilities, cx);
                 }
                 ConnectionIntent::Disconnect { reason } => {
                     self.invalidate_route_inner(
@@ -838,7 +926,7 @@ impl Feature for ConnectionSession {
                     ConnectionReply::RouteVerified { capabilities, .. } => {
                         self.verify_slot = None;
                         self.phase = ConnectionPhase::Connected;
-                        self.capabilities = *capabilities;
+                        self.apply_clamped_capabilities(*capabilities, cx);
                         self.last_error = None;
                         // Connected network alone NEVER promotes LocalSaved/PendingSync to RemoteConfirmed!
                         self.dispatch_reconciliations(cx);

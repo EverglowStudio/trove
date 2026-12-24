@@ -817,6 +817,7 @@ impl ViewSession {
                         };
                     }
                     self.revision = self.revision.saturating_add(1);
+                    self.evaluate_pending_column_restore(cx);
                 }
             }
             ViewReply::ColumnFailed {

@@ -3679,7 +3679,8 @@ mod tests {
             attempt: Some(1),
             ..Default::default()
         });
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None, test_clock()).unwrap();
+        let driver =
+            ManagementOpsDriver::start("node-1", "ws-1", backend, None, test_clock()).unwrap();
         let mut updates = driver.activity_updates();
 
         let key = JobObservationKey {
@@ -4188,8 +4189,14 @@ mod tests {
             });
 
         let backend = Arc::new(raw_backend);
-        let driver =
-            ManagementOpsDriver::start("node-placeholder", "ws-1", backend.clone(), None, test_clock()).unwrap();
+        let driver = ManagementOpsDriver::start(
+            "node-placeholder",
+            "ws-1",
+            backend.clone(),
+            None,
+            test_clock(),
+        )
+        .unwrap();
         let mut sub_updates = driver.subscription_updates();
         let mut route_updates = driver.route_updates();
         let mut act_updates = driver.activity_updates();
@@ -4373,7 +4380,8 @@ mod tests {
         );
 
         let backend = Arc::new(raw_backend);
-        let driver = ManagementOpsDriver::start("node-live-7", "ws-1", backend, None, test_clock()).unwrap();
+        let driver =
+            ManagementOpsDriver::start("node-live-7", "ws-1", backend, None, test_clock()).unwrap();
         let mut sub_updates = driver.subscription_updates();
         let mut act_updates = driver.activity_updates();
 
@@ -4673,7 +4681,8 @@ mod tests {
         );
 
         // 3. Real `resume_job` through `ManagementOpsDriver` transitions paused job to Running!
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None, test_clock()).unwrap();
+        let driver =
+            ManagementOpsDriver::start("node-1", "ws-1", backend, None, test_clock()).unwrap();
         let mut act_updates = driver.activity_updates();
         driver
             .dispatch_activity(ActivityIntent::FocusOrLoadJob {
@@ -4776,7 +4785,9 @@ mod tests {
                 ..Default::default()
             });
         let backend = Arc::new(raw_backend);
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock()).unwrap();
+        let driver =
+            ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock())
+                .unwrap();
         let mut sub_updates = driver.subscription_updates();
 
         driver
@@ -5562,7 +5573,9 @@ mod tests {
             woken_run_id: Mutex::new(None),
             requests_seen: Mutex::new(Vec::new()),
         });
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock()).unwrap();
+        let driver =
+            ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock())
+                .unwrap();
         let mut sub_updates = driver.subscription_updates();
 
         driver
@@ -6077,7 +6090,9 @@ mod tests {
             saw_include_summary: Mutex::new(Vec::new()),
             draft: base_draft.clone(),
         });
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock()).unwrap();
+        let driver =
+            ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock())
+                .unwrap();
         let mut sub_updates = driver.subscription_updates();
 
         driver
@@ -6600,7 +6615,9 @@ mod tests {
             inner: raw_backend,
             target_list_calls: std::sync::atomic::AtomicU32::new(0),
         });
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock()).unwrap();
+        let driver =
+            ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock())
+                .unwrap();
         let mut act_updates = driver.activity_updates();
 
         let obs_key = JobObservationKey {
@@ -6888,7 +6905,8 @@ mod tests {
             inner: raw_backend,
             get_job_calls: get_job_calls.clone(),
         });
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None, test_clock()).unwrap();
+        let driver =
+            ManagementOpsDriver::start("node-1", "ws-1", backend, None, test_clock()).unwrap();
         let mut act_updates = driver.activity_updates();
 
         // 1. Load jobs -> UUID-source non-restartable job MUST report `supports_pause = false, supports_resume = false`!

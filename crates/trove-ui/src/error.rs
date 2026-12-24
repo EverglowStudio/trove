@@ -16,6 +16,36 @@ pub type SplitId = String;
 /// Stable independent view session identifier.
 pub type ViewSessionId = String;
 
+/// Serializable logical-clock debounce deadline bridging R4 `rust_state::DebounceDeadline`
+/// cleanly across JSON work boundaries without requiring `rust-state/serde`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiDebounceDeadline {
+    pub scheduled_at_ms: u64,
+    pub delay_ms: u64,
+    pub deadline_ms: u64,
+}
+
+impl From<rust_state::DebounceDeadline> for UiDebounceDeadline {
+    fn from(value: rust_state::DebounceDeadline) -> Self {
+        Self {
+            scheduled_at_ms: value.scheduled_at_ms,
+            delay_ms: value.delay_ms,
+            deadline_ms: value.deadline_ms,
+        }
+    }
+}
+
+impl UiDebounceDeadline {
+    pub const fn into_debounce_deadline(self) -> rust_state::DebounceDeadline {
+        rust_state::DebounceDeadline {
+            scheduled_at_ms: self.scheduled_at_ms,
+            delay_ms: self.delay_ms,
+            deadline_ms: self.deadline_ms,
+        }
+    }
+}
+
 /// Canonical media category used for playback controls, audio routing, and badges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

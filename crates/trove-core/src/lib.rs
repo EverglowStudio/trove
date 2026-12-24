@@ -1,6 +1,7 @@
 //! Item document sessions backed by the shared Weft runtime.
 
 pub mod library;
+pub mod scoped_calls;
 
 /// Generate a bearer capability with 256 independent bits from the operating system.
 #[cfg(unix)]

@@ -893,6 +893,7 @@ impl ViewSession {
                     ViewPhase::Ready
                 };
                 self.revision = self.revision.saturating_add(1);
+                self.evaluate_pending_column_restore(cx);
             }
             ViewReply::SearchLoaded {
                 generation,
@@ -1015,10 +1016,8 @@ impl ViewSession {
                 }
                 if error.code == UiErrorCode::VersionChanged && self.uses_view_cursor() {
                     let retry = recovery.map(|r| (r.forward, r.attempts + 1)).or_else(|| {
-                        continuation.then_some((
-                            matches!(direction, Some(PageRequestDirection::Next)),
-                            1,
-                        ))
+                        continuation
+                            .then_some((matches!(direction, Some(PageRequestDirection::Next)), 1))
                     });
                     if let Some((forward, attempts)) = retry
                         && self.recover_page(forward, attempts, cx)

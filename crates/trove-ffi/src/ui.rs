@@ -5,10 +5,14 @@
 //! business state, optimistic concurrency, cancellation, persistence, and close drains in Rust.
 
 mod adjacent;
+pub mod coordinator;
 pub mod diagnostics;
 #[cfg(unix)]
 mod management;
+pub mod portable_management;
+pub use coordinator::TroveUiCoordinatorHandle;
 pub use diagnostics::{UiDiagnostics, UiMetric};
+pub use portable_management::{TroveUiPortableManagement, UiManagementTransportCallback};
 // Generated Wasm hosts refer to the defining modules of exported records.
 pub mod receipts;
 pub mod rows;
@@ -16,6 +20,8 @@ pub use rows::{UiRowBatch, UiRowFrame, UiRowRun};
 pub mod save_as;
 pub use save_as::UiSaveAsCheckpoint;
 mod session;
+pub mod storage;
+pub use storage::{TroveUiCommandJournal, UiStoragePort};
 mod workspace_store;
 pub use adjacent::{AdjacentImageInput, ImageInputReceipt};
 
@@ -23,7 +29,10 @@ use futures::{StreamExt, future::join_all};
 use rust_runtime::{
     BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm, TaskHandle,
 };
-use rust_state::{EventLog, Feature, Input, Store, TaskId};
+use rust_state::{
+    ClaimAuthority, ClaimError, Disposition, EventLog, Feature, HostWorkStatus, Input,
+    MonotonicClock, PendingMeta, Store, TaskId, TaskRef, WorkClassification, drive_debounce,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::sync::atomic::AtomicU64;
@@ -35,7 +44,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, watch};
 use trove_core::library::{
     ItemQueryScope, ItemReadVersion, ItemVersion, Library,
     catalog::search::{ResolvedSearchHit, SearchField, SearchHit, SearchKind, SearchMatch},
@@ -51,22 +60,21 @@ use trove_ui::{
     CommandReceipt, ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession,
     ConnectionSnapshot, ConnectionWork, DirectoryMountContext, EditorPermissions,
     InMemoryCommandStore, InspectorIntent, InspectorReply, InspectorSession, InspectorSnapshot,
-    InspectorWork, JobRowState, JobsBadge, LayoutChrome, ListColumnPreferences, MediaItemKind,
-    MediaOpenTarget, MediaPaneBinding, MediaSequenceSource, MediaSequenceWindow,
-    MediaStageClosePhase, MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent,
-    MediaStageReply, MediaStageSession, MediaStageSnapshot, MediaStageWork, OutputLease,
-    PageRequestDirection, PaidSyncApplyReceiptState, PaidSyncPreviewState, PendingSaveAsCommand,
-    PendingSaveAsKey, PlaybackIntent, PlaybackState, ProviderGroupState, ReconcileOutcome, Rect,
-    ResourceBudget, RouteCatalogSnapshot, RouteChoiceValue, RouteOps, RouteOpsIntent,
-    RouteOpsReply, RouteOpsSnapshot, RouteOpsWork, RoutePoolDisplay, SubscriptionOps,
-    SubscriptionOpsIntent, SubscriptionOpsReply, SubscriptionOpsSnapshot, SubscriptionOpsWork,
-    SyncCommitRecord, SyncCommitState, ThumbnailIntent, ThumbnailKey, ThumbnailReply,
-    ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork, UiError, UiErrorCode,
-    VIEW_PAGE_SIZE, ViewEditorIntent, ViewEditorPhase, ViewEditorReply, ViewEditorSession,
-    ViewEditorSnapshot, ViewEditorWork, ViewIntent, ViewReference, ViewReply, ViewSession,
-    ViewSnapshot, ViewThisBatchState, ViewWork, WorkspaceIntent, WorkspaceReply, WorkspaceSession,
-    WorkspaceSnapshot, WorkspaceWork, build_batch_view_context, build_batch_works_view_spec,
-    canonical_category_for_action_key, compute_layout_with_stacks,
+    InspectorWork, LayoutChrome, ListColumnPreferences, MediaItemKind, MediaOpenTarget,
+    MediaPaneBinding, MediaSequenceSource, MediaSequenceWindow, MediaStageClosePhase,
+    MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageReply,
+    MediaStageSession, MediaStageSnapshot, MediaStageWork, OutputLease, PageRequestDirection,
+    PaidSyncApplyReceiptState, PaidSyncPreviewState, PendingSaveAsCommand, PendingSaveAsKey,
+    PlaybackIntent, PlaybackState, ProviderGroupState, ReconcileOutcome, Rect, ResourceBudget,
+    RouteCatalogSnapshot, RouteChoiceValue, RouteOps, RouteOpsIntent, RouteOpsReply,
+    RouteOpsSnapshot, RouteOpsWork, RoutePoolDisplay, SubscriptionOps, SubscriptionOpsIntent,
+    SubscriptionOpsReply, SubscriptionOpsSnapshot, SubscriptionOpsWork, SyncCommitRecord,
+    SyncCommitState, ThumbnailIntent, ThumbnailKey, ThumbnailReply, ThumbnailWindowSession,
+    ThumbnailWindowSnapshot, ThumbnailWork, UiError, UiErrorCode, VIEW_PAGE_SIZE, ViewEditorIntent,
+    ViewEditorPhase, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork,
+    ViewIntent, ViewReference, ViewReply, ViewSession, ViewSnapshot, ViewWork, WorkspaceIntent,
+    WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceWork, build_batch_view_context,
+    build_batch_works_view_spec, canonical_category_for_action_key, compute_layout_with_stacks,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, CommitSettlementCheck, SyncWatermarkSnapshot,
         check_commit_settled, confirm_remote_watermark_snapshot,
@@ -89,7 +97,9 @@ use crate::{
 };
 use receipts::{Directives, PendingWorkDirective};
 pub use receipts::{UiTaskRef, UiWorkDisposition, UiWorkResult, UiWorkState};
-use session::{ClosableSession, Delivery, PrivateWorkObserver, UiSession};
+use session::{ClosableSession, Delivery, UiSession};
+#[cfg(test)]
+use trove_ui::{JobRowState, JobsBadge, ViewThisBatchState};
 
 type ActiveStageMedia = Arc<Mutex<Option<(u64, Arc<TroveLibraryMedia>)>>>;
 
@@ -463,6 +473,8 @@ enum ChildTag {
     Activity,
     Subscriptions,
     Routes,
+    Coordinator,
+    PortableManagement,
     #[cfg(unix)]
     Management,
 }
@@ -1831,6 +1843,7 @@ pub struct TroveUiApp {
     ui_client: Arc<tokio::sync::Mutex<Option<Client>>>,
     node_id: String,
     command_store: Arc<dyn CommandPersistenceStore>,
+    journal: Mutex<trove_ui::DualClassCommandJournal>,
     workspace_files: workspace_store::WorkspaceFiles,
     closed: AtomicBool,
     registry: Arc<ChildRegistry>,
@@ -1903,14 +1916,38 @@ impl TroveUiApp {
         });
 
         #[cfg(not(target_arch = "wasm32"))]
-        let command_store: Arc<dyn CommandPersistenceStore> = match command_store_path {
-            Some(path) => Arc::new(trove_ui::JsonFileCommandStore::new(path)),
-            None => Arc::new(InMemoryCommandStore::default()),
+        let (command_store, journal): (
+            Arc<dyn CommandPersistenceStore>,
+            trove_ui::DualClassCommandJournal,
+        ) = match command_store_path {
+            Some(path) => {
+                let journal_dir = std::path::Path::new(&path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.join(".trove-journal"))
+                    .unwrap_or_else(|| std::path::PathBuf::from(".trove-journal"));
+                (
+                    Arc::new(trove_ui::JsonFileCommandStore::new(path)),
+                    trove_ui::DualClassCommandJournal::new(Arc::new(
+                        trove_ui::JsonDirJournalStoragePort::new(journal_dir),
+                    )),
+                )
+            }
+            None => (
+                Arc::new(InMemoryCommandStore::default()),
+                trove_ui::DualClassCommandJournal::in_memory(),
+            ),
         };
         #[cfg(target_arch = "wasm32")]
-        let command_store: Arc<dyn CommandPersistenceStore> = {
+        let (command_store, journal): (
+            Arc<dyn CommandPersistenceStore>,
+            trove_ui::DualClassCommandJournal,
+        ) = {
             let _ = command_store_path;
-            Arc::new(InMemoryCommandStore::default())
+            (
+                Arc::new(InMemoryCommandStore::default()),
+                trove_ui::DualClassCommandJournal::in_memory(),
+            )
         };
 
         Ok(Arc::new(Self {
@@ -1919,6 +1956,7 @@ impl TroveUiApp {
             ui_client: Arc::new(tokio::sync::Mutex::new(independent_client)),
             node_id: normalized_node,
             command_store,
+            journal: Mutex::new(journal),
             workspace_files: workspace_store::WorkspaceFiles::default(),
             closed: AtomicBool::new(false),
             registry,
@@ -1977,9 +2015,12 @@ impl TroveUiApp {
         let drv_drain_errs = drain_errors.clone();
         let drv_in_flight = in_flight.clone();
         let drv_facts = fact_sink.clone();
+        let ws_clock = MonotonicClock::default();
+        let drv_clock = ws_clock.clone();
 
-        let session = UiSession::start_from_store(
+        let session = UiSession::start_from_store_with_clock(
             Store::new(initial),
+            ws_clock,
             |_: &WorkspaceSnapshot| 0,
             |view, work| {
                 #[derive(Serialize)]
@@ -2000,10 +2041,11 @@ impl TroveUiApp {
                 reply_slots: |_, _| 0,
                 private_slots: |_| 0,
             },
-            move |_id, work, _cancel| {
+            move |_id, work, cancel| {
                 let registry = registry.clone();
                 let store_path = drv_store_path.clone();
                 let writer = writer.clone();
+                let clock = drv_clock.clone();
                 let revision =
                     matches!(work, WorkspaceWork::PersistWorkspace { .. }).then(|| writer.issue());
                 let drain_errs = drv_drain_errs.clone();
@@ -2019,6 +2061,15 @@ impl TroveUiApp {
                 async move {
                     let _op_guard = op_guard;
                     match work {
+                        WorkspaceWork::DebounceTimer { slot, deadline } => {
+                            if drive_debounce(&clock, deadline.into_debounce_deadline(), cancel)
+                                .await
+                            {
+                                Ok(WorkspaceReply::DebounceTimerFired { slot })
+                            } else {
+                                Err(rust_state::ActorError::Cancelled)
+                            }
+                        }
                         WorkspaceWork::PersistWorkspace { snapshot } => {
                             if let (Some(path), Some(revision)) = (store_path, revision)
                                 && let Some(message) =
@@ -3097,7 +3148,7 @@ impl TroveUiApp {
             |v: &ThumbnailWindowSnapshot| v.generation,
             serialize_thumbnail_window_snapshot,
             rows::Layout::Plain,
-            Delivery::Host {
+            Delivery::HostClassified {
                 generation: |work| {
                     Some(match work {
                         ThumbnailWork::DecodeThumbnail { generation, .. } => *generation,
@@ -3105,6 +3156,7 @@ impl TroveUiApp {
                         | ThumbnailWork::EvictCacheEntry { .. } => 1,
                     })
                 },
+                classify: coordinator::classify_thumbnail_work,
                 reserve: ThumbnailWindowSession::handoff_slots,
                 reply_slots: ThumbnailWindowSession::reply_slots,
                 private_slots: |_| 0,
@@ -3115,6 +3167,227 @@ impl TroveUiApp {
         self.registry
             .try_register_sync(ChildTag::Thumbnails, &handle)?;
         Ok(handle)
+    }
+
+    /// Open a unified Rust `TroveUiCoordinatorHandle` (Sinks 1–5, 8, 9a) built on R2
+    /// `SessionGroup` + `CloseBarrier` + declarative `RouteTable` / `Bridge`, R3 thumbnail
+    /// batching, and R4 debounce + out-of-lock `Calls` revocation.
+    pub fn open_coordinator(
+        &self,
+        persisted_workspace_json: Option<String>,
+        workspace_store_path: Option<String>,
+    ) -> Result<Arc<TroveUiCoordinatorHandle>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        if let Some(path) = &workspace_store_path
+            && (path.trim().is_empty() || path.contains('\0'))
+        {
+            return Err(UiFfiError::invalid_input(
+                "workspace_store_path must be a non-empty valid path",
+            ));
+        }
+        let initial_workspace = match persisted_workspace_json {
+            Some(json) => {
+                let snap: WorkspaceSnapshot =
+                    serde_json::from_str(&json).map_err(UiFfiError::invalid_json)?;
+                WorkspaceSession::from_persisted_snapshot(snap)
+            }
+            None => {
+                load_workspace_or_new(self.library.workspace_id(), workspace_store_path.as_deref())?
+            }
+        };
+        let ws_store = self.workspace_files.open(workspace_store_path.as_deref());
+        let handle = TroveUiCoordinatorHandle::start(
+            self.node_id.clone(),
+            self.library.workspace_id().to_owned(),
+            self.core_library.clone(),
+            self.coordinator.clone(),
+            self.command_store.clone(),
+            ws_store,
+            workspace_store_path,
+            initial_workspace,
+        )?;
+        self.registry
+            .try_register_sync(ChildTag::Coordinator, &handle)?;
+        Ok(handle)
+    }
+
+    /// Open a portable management business core in R3 Host-Claim mode (Native + WASM, Sink 10b).
+    pub fn open_portable_management(
+        &self,
+        management_node_id: Option<String>,
+    ) -> Result<Arc<TroveUiPortableManagement>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        if let Some(node) = &management_node_id
+            && node.contains('\0')
+        {
+            return Err(UiFfiError::invalid_input(
+                "management_node_id must not contain NUL",
+            ));
+        }
+        let (bound_node, caps) = {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let (_, _, mgmt_node) = state.effective_management(&self.node_id);
+            let node = management_node_id
+                .and_then(|s| {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+                .unwrap_or_else(|| mgmt_node.unwrap_or_else(|| self.node_id.clone()));
+            let mut caps = state.capabilities(&self.node_id, self.coordinator.library_is_remote);
+            if state.authorize_target(&self.node_id, &node).is_none() {
+                caps.local_management = false;
+                caps.remote_management = false;
+            }
+            (node, caps)
+        };
+        let core = trove_ui::PortableManagementCore::start_host_claim(
+            bound_node,
+            self.library.workspace_id().to_owned(),
+            caps,
+        )?;
+        let handle = TroveUiPortableManagement::from_core(core);
+        self.registry
+            .try_register_sync(ChildTag::PortableManagement, &handle)?;
+        Ok(handle)
+    }
+
+    /// Open a portable management business core driven by a platform transport executor
+    /// callback (`UnixUds` / `HttpsConnect` / `WebWorkerBridge`, Sink 10b).
+    #[uniffi::method(callback(
+        path = "argument[1]",
+        retention = retained,
+        threading = may_cross_thread,
+        reentrancy = allowed
+    ))]
+    pub fn open_portable_management_with_transport(
+        &self,
+        management_node_id: Option<String>,
+        transport: Arc<dyn UiManagementTransportCallback>,
+    ) -> Result<Arc<TroveUiPortableManagement>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        if let Some(node) = &management_node_id
+            && node.contains('\0')
+        {
+            return Err(UiFfiError::invalid_input(
+                "management_node_id must not contain NUL",
+            ));
+        }
+        let (bound_node, caps) = {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let (_, _, mgmt_node) = state.effective_management(&self.node_id);
+            let node = management_node_id
+                .and_then(|s| {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+                .unwrap_or_else(|| mgmt_node.unwrap_or_else(|| self.node_id.clone()));
+            let mut caps = state.capabilities(&self.node_id, self.coordinator.library_is_remote);
+            if state.authorize_target(&self.node_id, &node).is_none() {
+                caps.local_management = false;
+                caps.remote_management = false;
+            }
+            (node, caps)
+        };
+        let executor =
+            Arc::new(portable_management::ForeignManagementTransportExecutor::new(transport));
+        let core = trove_ui::PortableManagementCore::start_with_transport(
+            bound_node,
+            self.library.workspace_id().to_owned(),
+            caps,
+            executor,
+        )?;
+        let handle = TroveUiPortableManagement::from_core(core);
+        self.registry
+            .try_register_sync(ChildTag::PortableManagement, &handle)?;
+        Ok(handle)
+    }
+
+    /// Open a standalone dual-class command journal handle backed by a native directory
+    /// (or in-memory when `storage_dir` is `None` or on WASM, Sink 9b + Sink 10a).
+    pub fn open_command_journal(
+        &self,
+        storage_dir: Option<String>,
+    ) -> Result<Arc<TroveUiCommandJournal>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        let journal = match storage_dir {
+            Some(dir) => storage::make_native_or_memory_journal(Some(&dir))?,
+            None => self
+                .journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        };
+        Ok(TroveUiCommandJournal::from_journal(journal))
+    }
+
+    /// Open a dual-class command journal backed by a foreign [`UiStoragePort`] callback
+    /// (usable by WASM OPFS / IndexedDB or custom Native persistence, Sink 9b + Sink 10a).
+    #[uniffi::method(callback(
+        path = "argument[0]",
+        retention = retained,
+        threading = may_cross_thread,
+        reentrancy = allowed
+    ))]
+    pub fn open_command_journal_with_port(
+        &self,
+        port: Arc<dyn UiStoragePort>,
+    ) -> Result<Arc<TroveUiCommandJournal>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        let adapter = Arc::new(storage::ForeignStoragePortAdapter::new(port));
+        Ok(TroveUiCommandJournal::from_journal(
+            trove_ui::DualClassCommandJournal::new(adapter),
+        ))
+    }
+
+    /// Attach a custom [`UiStoragePort`] to this `TroveUiApp` instance for column preference
+    /// and dual-class journal persistence (Sink 9b + Sink 10a).
+    #[uniffi::method(callback(
+        path = "argument[0]",
+        retention = retained,
+        threading = may_cross_thread,
+        reentrancy = allowed
+    ))]
+    pub fn attach_storage_port(&self, port: Arc<dyn UiStoragePort>) -> Result<(), UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        let adapter = Arc::new(storage::ForeignStoragePortAdapter::new(port));
+        *self.journal.lock().unwrap_or_else(|e| e.into_inner()) =
+            trove_ui::DualClassCommandJournal::new(adapter);
+        Ok(())
+    }
+
+    /// Load normalized `ListColumnPreferences` JSON via Rust's unified storage port (Sink 9b).
+    pub fn load_list_column_preferences_json(
+        &self,
+        view_key: String,
+    ) -> Result<Option<String>, UiFfiError> {
+        let journal = self
+            .journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        storage::load_column_preferences_from_journal(&journal, &view_key)
+    }
+
+    /// Validate and save `ListColumnPreferences` JSON via Rust's unified storage port (Sink 9b).
+    pub fn save_list_column_preferences_json(
+        &self,
+        view_key: String,
+        prefs_json: String,
+    ) -> Result<(), UiFfiError> {
+        let journal = self
+            .journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        storage::save_column_preferences_to_journal(&journal, &view_key, &prefs_json)
     }
 
     /// Open a `ConnectionSession` wired to live route/readiness verification and real CRDT
@@ -3278,8 +3551,9 @@ impl TroveUiApp {
                 let items = directives.items();
                 rows::Frame::from_typed_activity(meta, view.clone(), &items, session_id, old)
             },
-            Delivery::Host {
+            Delivery::HostClassified {
                 generation: activity_host_generation,
+                classify: trove_ui::classify_activity_work,
                 reserve: ActivitySession::host_slots,
                 reply_slots: ActivitySession::reply_slots,
                 private_slots: |_| 0,
@@ -3375,24 +3649,23 @@ impl TroveUiApp {
         let bound_authority = Mutex::new(effective_manage.then_some(initial_authority).flatten());
         let can_manage_flag = Arc::new(AtomicBool::new(effective_manage));
         let ser_can_manage = can_manage_flag.clone();
-        let work_tracker = Arc::new(HostWorkTracker::<
-            SubscriptionOpsWork,
+        let authority = ClaimAuthority::new();
+        authority.set_privileged(effective_manage);
+        let r3_meta = Arc::new(R3PrivateMeta::<
             SubscriptionCancelMeta,
-            SubscriptionOpsReply,
             SubscriptionOpsExpected,
-        >::new(
-            classify_subscription_work, SubscriptionOps::expected
-        ));
-        let ser_tracker = work_tracker.clone();
-        let obs_tracker = work_tracker.clone();
-        let drv_tracker = work_tracker.clone();
+        >::new(authority.clone()));
+        let ser_meta = r3_meta.clone();
+        let obs_meta = r3_meta.clone();
 
         let initial = SubscriptionOps::new(bound_node_id.clone(), self.library.workspace_id());
-        let session = UiSession::start_private_host(
+        let session = UiSession::start_r3_private_host(
             Store::new(initial),
             |_: &SubscriptionOpsSnapshot| 0,
-            move |view| {
-                let directives = ser_tracker.snapshot_entries();
+            r3_classify_subscription_work,
+            authority,
+            move |view, pending| {
+                let directives = ser_meta.redacted_entries(pending);
                 serialize_subscriptions_snapshot(
                     view,
                     &directives,
@@ -3400,32 +3673,16 @@ impl TroveUiApp {
                 )
             },
             rows::Layout::Plain,
-            Arc::new(TrackerWorkObserver(obs_tracker)),
-            move |id, work, cancel| {
-                // Drop Engine's copy immediately so private payload lives only in HostWorkTracker.
-                drop(work);
-                let rx = drv_tracker.take_reply_rx(id);
-                async move {
-                    let Some(rx) = rx else {
-                        cancel.cancelled().await;
-                        return Err(rust_state::ActorError::Cancelled);
-                    };
-                    match rx.await {
-                        Ok(reply) => Ok(reply),
-                        Err(_) => {
-                            cancel.cancelled().await;
-                            Err(rust_state::ActorError::Cancelled)
-                        }
-                    }
-                }
+            move |frame, facts| {
+                obs_meta.observe_commit(frame.pending, facts);
             },
         )?;
         let closed_flag = Arc::new(AtomicBool::new(false));
         let handle_dropped = Arc::new(AtomicBool::new(false));
-        let drain = Arc::new(PrivateHostDrain {
+        let drain = Arc::new(R3PrivateHostDrain {
             label: "subscriptions",
             session: session.clone(),
-            work_tracker: work_tracker.clone(),
+            r3_meta: r3_meta.clone(),
             closed_flag: closed_flag.clone(),
             handle_dropped: handle_dropped.clone(),
             terminal: AtomicBool::new(false),
@@ -3439,7 +3696,7 @@ impl TroveUiApp {
             requested_can_manage: can_manage_subscriptions,
             can_manage: can_manage_flag,
             revoked_by_retarget: AtomicBool::new(false),
-            work_tracker,
+            r3_meta,
             closed_flag,
             drain,
             clock: Arc::new(portable_unix_ms),
@@ -3493,22 +3750,22 @@ impl TroveUiApp {
         let ser_can_manage = can_manage_flag.clone();
         let workspace_id = self.library.workspace_id().to_owned();
         let ser_workspace_id = workspace_id.clone();
-        let work_tracker = Arc::new(HostWorkTracker::<
-            RouteOpsWork,
-            RouteCancelMeta,
-            RouteOpsReply,
-            RouteOpsExpected,
-        >::new(classify_route_work, RouteOps::expected));
-        let ser_tracker = work_tracker.clone();
-        let obs_tracker = work_tracker.clone();
-        let drv_tracker = work_tracker.clone();
+        let authority = ClaimAuthority::new();
+        authority.set_privileged(effective_manage);
+        let r3_meta = Arc::new(R3PrivateMeta::<RouteCancelMeta, RouteOpsExpected>::new(
+            authority.clone(),
+        ));
+        let ser_meta = r3_meta.clone();
+        let obs_meta = r3_meta.clone();
 
         let initial = RouteOps::for_workspace(bound_node_id.clone(), workspace_id);
-        let session = UiSession::start_private_host(
+        let session = UiSession::start_r3_private_host(
             Store::new(initial),
             |v: &RouteOpsSnapshot| v.catalog.generation,
-            move |view| {
-                let directives = ser_tracker.snapshot_entries();
+            r3_classify_route_work,
+            authority,
+            move |view, pending| {
+                let directives = ser_meta.redacted_entries(pending);
                 serialize_routes_snapshot(
                     view,
                     &ser_workspace_id,
@@ -3517,32 +3774,16 @@ impl TroveUiApp {
                 )
             },
             rows::Layout::Plain,
-            Arc::new(TrackerWorkObserver(obs_tracker)),
-            move |id, work, cancel| {
-                // Drop Engine's copy immediately so write-only URLs and import bodies live only in HostWorkTracker.
-                drop(work);
-                let rx = drv_tracker.take_reply_rx(id);
-                async move {
-                    let Some(rx) = rx else {
-                        cancel.cancelled().await;
-                        return Err(rust_state::ActorError::Cancelled);
-                    };
-                    match rx.await {
-                        Ok(reply) => Ok(reply),
-                        Err(_) => {
-                            cancel.cancelled().await;
-                            Err(rust_state::ActorError::Cancelled)
-                        }
-                    }
-                }
+            move |frame, facts| {
+                obs_meta.observe_commit(frame.pending, facts);
             },
         )?;
         let closed_flag = Arc::new(AtomicBool::new(false));
         let handle_dropped = Arc::new(AtomicBool::new(false));
-        let drain = Arc::new(PrivateHostDrain {
+        let drain = Arc::new(R3PrivateHostDrain {
             label: "routes",
             session: session.clone(),
-            work_tracker: work_tracker.clone(),
+            r3_meta: r3_meta.clone(),
             closed_flag: closed_flag.clone(),
             handle_dropped: handle_dropped.clone(),
             terminal: AtomicBool::new(false),
@@ -3556,7 +3797,7 @@ impl TroveUiApp {
             requested_can_manage: can_manage_routes,
             can_manage: can_manage_flag,
             revoked_by_retarget: AtomicBool::new(false),
-            work_tracker,
+            r3_meta,
             closed_flag,
             drain,
         });
@@ -4466,24 +4707,43 @@ impl TroveUiApp {
         let drv_session_id = session_id.clone();
         let drv_view_id = initial_view_id.clone();
 
-        let session = Arc::new(UiSession::start_typed_from_store(
+        let view_clock = MonotonicClock::default();
+        let drv_clock = view_clock.clone();
+
+        let session = Arc::new(UiSession::start_typed_from_store_with_clock(
             Store::new(initial),
+            view_clock,
             |v: &ViewSnapshot| v.generation,
             |meta, view, _directives, session_id, old| {
                 rows::Frame::from_typed_view(meta, view.clone(), session_id, old)
             },
             Delivery::Internal,
-            move |_id, work, _cancel| {
+            move |_id, work, cancel| {
                 let lib = driver_lib.clone();
                 let spec_slot = drv_spec.clone();
                 let mount_slot = drv_mount.clone();
                 let coord = drv_coord.clone();
+                let clock = drv_clock.clone();
                 let src_session_id = drv_session_id.clone();
                 let src_view_id = drv_view_id.clone();
                 if let ViewWork::QueryPage { ref spec, .. } = work {
                     *spec_slot.lock().unwrap_or_else(|err| err.into_inner()) = (**spec).clone();
                 }
                 async move {
+                    if let ViewWork::SearchDebounceTimer {
+                        generation,
+                        deadline,
+                        ..
+                    } = work
+                    {
+                        return if drive_debounce(&clock, deadline.into_debounce_deadline(), cancel)
+                            .await
+                        {
+                            Ok(ViewReply::SearchDebounceFired { generation })
+                        } else {
+                            Err(rust_state::ActorError::Cancelled)
+                        };
+                    }
                     if let Err(error) = coord.verify_library_pairing_ui().await {
                         return Ok(match work {
                             ViewWork::QueryPage {
@@ -4531,6 +4791,7 @@ impl TroveUiApp {
                                 direction: None,
                                 error,
                             },
+                            ViewWork::SearchDebounceTimer { .. } => unreachable!(),
                         });
                     }
                     let reply = execute_view_work(&lib, work).await;
@@ -6406,6 +6667,29 @@ impl TroveUiThumbnails {
     pub fn acknowledge_work(&self, task: UiTaskRef) -> Result<bool, UiFfiError> {
         self.session.acknowledge(task)
     }
+    /// R3 batch receipt acknowledgement: acknowledges multiple thumbnail receipts in one lock.
+    pub fn acknowledge_work_batch(&self, tasks: Vec<UiTaskRef>) -> Result<u32, UiFfiError> {
+        self.session.acknowledge_batch(&tasks)
+    }
+    /// R3 tiered completion: auto-acknowledges `DecodeThumbnail` in one round-trip while
+    /// preserving two-phase receipts for `ReleaseLease` / `EvictCacheEntry`.
+    pub async fn complete_and_acknowledge_work_json(
+        &self,
+        task: UiTaskRef,
+        reply_json: String,
+    ) -> Result<UiWorkResult, UiFfiError> {
+        let reply: ThumbnailReply =
+            serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
+        self.session.receive_and_acknowledge(task, reply).await
+    }
+    /// R3 read-only redacted metadata snapshot for pending thumbnail work.
+    pub fn pending_meta_json(&self) -> Result<String, UiFfiError> {
+        self.session.pending_meta_json()
+    }
+    /// R3 decoupled incremental stream of thumbnail pending-work updates.
+    pub fn pending_updates_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
+        self.session.pending_updates_json()
+    }
 
     pub async fn close(&self) -> UiCloseReport {
         let session = self.session.clone();
@@ -6460,6 +6744,8 @@ struct JsonThumbnailWindowSnapshot<'a> {
     active_players: usize,
     visible_keys: &'a [ThumbnailKey],
     prefetch_keys: &'a [ThumbnailKey],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active_pane_ids: &'a Vec<String>,
     ready_leases: Vec<&'a OutputLease>,
     in_flight_visible: usize,
     in_flight_prefetch: usize,
@@ -6483,6 +6769,7 @@ fn serialize_thumbnail_window_snapshot(
         active_players: view.active_players,
         visible_keys: &view.visible_keys,
         prefetch_keys: &view.prefetch_keys,
+        active_pane_ids: &view.active_pane_ids,
         ready_leases: view.ready_leases.values().collect(),
         in_flight_visible: view.in_flight_visible,
         in_flight_prefetch: view.in_flight_prefetch,
@@ -6895,6 +7182,7 @@ async fn check_local_files_visibility(
     visible_file_to_works
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct JsonActivitySnapshot<'a> {
     node_id: &'a str,
@@ -6923,6 +7211,7 @@ struct JsonActivitySnapshot<'a> {
     pending_work: Vec<PendingWorkDirective<&'a ActivityWork>>,
 }
 
+#[cfg(test)]
 fn serialize_activity_snapshot(
     view: &ActivitySnapshot,
     pending_work: Directives<'_, ActivityWork>,
@@ -7139,6 +7428,29 @@ impl TroveUiActivity {
     }
     pub fn acknowledge_work(&self, task: UiTaskRef) -> Result<bool, UiFfiError> {
         self.session.acknowledge(task)
+    }
+    /// R3 batch receipt acknowledgement for activity host tasks.
+    pub fn acknowledge_work_batch(&self, tasks: Vec<UiTaskRef>) -> Result<u32, UiFfiError> {
+        self.session.acknowledge_batch(&tasks)
+    }
+    /// R3 tiered completion: auto-acknowledges deterministic RPC tasks while preserving
+    /// strict two-phase receipts for `StartWatchJobProgress`.
+    pub async fn complete_and_acknowledge_work_json(
+        &self,
+        task: UiTaskRef,
+        reply_json: String,
+    ) -> Result<UiWorkResult, UiFfiError> {
+        let reply: ActivityReply =
+            serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
+        self.session.receive_and_acknowledge(task, reply).await
+    }
+    /// R3 read-only redacted pending-work metadata snapshot.
+    pub fn pending_meta_json(&self) -> Result<String, UiFfiError> {
+        self.session.pending_meta_json()
+    }
+    /// R3 decoupled incremental pending-work update stream.
+    pub fn pending_updates_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
+        self.session.pending_updates_json()
     }
 
     pub async fn pause_job(
@@ -7383,16 +7695,6 @@ fn sanitize_route_reply(reply: &mut RouteOpsReply) {
     }
 }
 
-/// Wrapper for write-only sensitive host work payloads (`url`, tokens, import bytes)
-/// ensuring `Debug` formatting NEVER leaks raw payload contents into logs or diagnostics.
-struct SensitivePayload<W>(W);
-
-impl<W> std::fmt::Debug for SensitivePayload<W> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum HostWorkState {
@@ -7400,21 +7702,6 @@ enum HostWorkState {
     Claimed,
     CancelRequested,
     InFlightIrreversible,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClaimPermission {
-    Closed,
-    ReadOnly,
-    ReadWrite,
-}
-
-enum ClaimedReplyTake<R> {
-    Ready { tx: oneshot::Sender<R> },
-    SettleOnly,
-    Unclaimed,
-    UnknownOrReplayed,
-    MismatchedReply,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -7440,503 +7727,233 @@ struct ClassifiedHostWork<M> {
     cancel_meta: M,
 }
 
-struct TrackedHostWork<W, M, R, E> {
-    /// Executable payload held ONLY while `Queued`; moved out on claim or dropped on cancel
-    /// so write-only URLs and import payloads never linger in memory or leak to observers.
-    work: Option<SensitivePayload<W>>,
-    summary: serde_json::Value,
-    is_write: bool,
-    irreversible_once_claimed: bool,
-    state: HostWorkState,
-    cancel_notified: bool,
-    completed: bool,
-    cancel_meta: M,
-    expected: E,
-    reply_tx: Option<oneshot::Sender<R>>,
-    reply_rx: Option<oneshot::Receiver<R>>,
+fn parse_redacted_summary(raw: Option<&str>) -> serde_json::Value {
+    raw.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .unwrap_or_else(|| serde_json::json!({ "kind": "work" }))
 }
 
-impl<W, M, R, E> std::fmt::Debug for TrackedHostWork<W, M, R, E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TrackedHostWork")
-            .field("work", &self.work)
-            .field("summary", &self.summary)
-            .field("is_write", &self.is_write)
-            .field("irreversible_once_claimed", &self.irreversible_once_claimed)
-            .field("state", &self.state)
-            .field("cancel_notified", &self.cancel_notified)
-            .finish()
+struct R3PrivateState<M, E> {
+    seen_task_ids: BTreeSet<TaskId>,
+    cancel_notified: BTreeSet<TaskId>,
+    irreversible_revoked: BTreeSet<TaskId>,
+    claimed_meta: BTreeMap<TaskId, (M, E)>,
+}
+
+impl<M, E> Default for R3PrivateState<M, E> {
+    fn default() -> Self {
+        Self {
+            seen_task_ids: BTreeSet::new(),
+            cancel_notified: BTreeSet::new(),
+            irreversible_revoked: BTreeSet::new(),
+            claimed_meta: BTreeMap::new(),
+        }
     }
 }
 
-struct TrackerEntries<W, M, R, E> {
-    closing: bool,
-    map: BTreeMap<TaskId, TrackedHostWork<W, M, R, E>>,
-}
-
-impl<W, M, R, E> std::fmt::Debug for TrackerEntries<W, M, R, E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TrackerEntries")
-            .field("closing", &self.closing)
-            .field("map", &self.map)
-            .finish()
-    }
-}
-
-struct HostWorkTracker<W, M, R, E> {
-    entries: Mutex<TrackerEntries<W, M, R, E>>,
-    completion_waiters: Mutex<BTreeMap<TaskId, oneshot::Sender<()>>>,
+/// Strictly non-secret observer/drain state layered over R3 `rust-state::Engine`'s
+/// private sensitive vault (`Book.vault`), `ClaimAuthority`, `pending_updates()`, and `DrainGate`.
+/// NEVER holds any executable payload or raw secret URL/token/import bytes.
+struct R3PrivateMeta<M, E> {
+    authority: ClaimAuthority,
+    state: Mutex<R3PrivateState<M, E>>,
     in_flight_settlements: AtomicUsize,
     settled_notify: Notify,
-    classify_fn: fn(&W) -> ClassifiedHostWork<M>,
-    expected_fn: fn(&W) -> E,
 }
 
-struct SettlementGuard<'a, W, M, R, E> {
-    tracker: &'a HostWorkTracker<W, M, R, E>,
+struct R3SettlementGuard<'a, M, E> {
+    meta: &'a R3PrivateMeta<M, E>,
 }
 
-impl<W, M, R, E> Drop for SettlementGuard<'_, W, M, R, E> {
+impl<M, E> Drop for R3SettlementGuard<'_, M, E> {
     fn drop(&mut self) {
         if self
-            .tracker
+            .meta
             .in_flight_settlements
             .fetch_sub(1, Ordering::AcqRel)
             == 1
         {
-            self.tracker.settled_notify.notify_waiters();
+            self.meta.settled_notify.notify_waiters();
         }
     }
 }
 
-struct RevokedWorkPlan<M, R> {
-    cancelled_queued_writes: Vec<(TaskId, M, Option<oneshot::Sender<R>>)>,
-    cancel_requested_claimed: Vec<TaskId>,
-    in_flight_irreversible: Vec<TaskId>,
-}
-
-impl<W, M, R, E> HostWorkTracker<W, M, R, E>
-where
-    W: Clone,
-    M: Clone,
-    E: Clone,
-{
-    fn new(classify_fn: fn(&W) -> ClassifiedHostWork<M>, expected_fn: fn(&W) -> E) -> Self {
+impl<M: Clone, E: Clone> R3PrivateMeta<M, E> {
+    fn new(authority: ClaimAuthority) -> Self {
         Self {
-            entries: Mutex::new(TrackerEntries {
-                closing: false,
-                map: BTreeMap::new(),
-            }),
-            completion_waiters: Mutex::new(BTreeMap::new()),
+            authority,
+            state: Mutex::new(R3PrivateState::default()),
             in_flight_settlements: AtomicUsize::new(0),
             settled_notify: Notify::new(),
-            classify_fn,
-            expected_fn,
         }
     }
 
-    fn enter_settlement(&self) -> SettlementGuard<'_, W, M, R, E> {
+    fn enter_settlement(&self) -> R3SettlementGuard<'_, M, E> {
         self.in_flight_settlements.fetch_add(1, Ordering::AcqRel);
-        SettlementGuard { tracker: self }
+        R3SettlementGuard { meta: self }
     }
 
-    fn on_effect_run(&self, id: TaskId, work: &W) {
-        let classified = (self.classify_fn)(work);
-        let expected = (self.expected_fn)(work);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        if entries.closing {
-            return;
-        }
-        entries.map.insert(
-            id,
-            TrackedHostWork {
-                work: Some(SensitivePayload(work.clone())),
-                summary: classified.summary,
-                is_write: classified.is_write,
-                irreversible_once_claimed: classified.irreversible_once_claimed,
-                state: HostWorkState::Queued,
-                cancel_notified: false,
-                completed: false,
-                cancel_meta: classified.cancel_meta,
-                expected,
-                reply_tx: Some(reply_tx),
-                reply_rx: Some(reply_rx),
-            },
-        );
-    }
-
-    fn take_reply_rx(&self, id: TaskId) -> Option<oneshot::Receiver<R>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .map
-            .get_mut(&id)
-            .and_then(|entry| entry.reply_rx.take())
-    }
-
-    /// Atomically verify that `id` is in a claimed lifecycle state (rejecting queued,
-    /// unknown, or replayed completions), validate the reply against `expected`, and
-    /// consume its reply channel.
-    fn take_claimed_reply(
-        &self,
-        id: TaskId,
-        validate: impl FnOnce(&E) -> bool,
-    ) -> ClaimedReplyTake<R> {
-        let mut notify = false;
-        let outcome = {
-            let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-            let Some(entry) = entries.map.get_mut(&id) else {
-                return ClaimedReplyTake::UnknownOrReplayed;
-            };
-            if entry.state == HostWorkState::Queued {
-                return ClaimedReplyTake::Unclaimed;
-            }
-            if entry.completed {
-                return ClaimedReplyTake::UnknownOrReplayed;
-            }
-            if !validate(&entry.expected) {
-                return ClaimedReplyTake::MismatchedReply;
-            }
-            if let Some(tx) = entry.reply_tx.take() {
-                entry.completed = true;
-                ClaimedReplyTake::Ready { tx }
-            } else if matches!(
-                entry.state,
-                HostWorkState::CancelRequested | HostWorkState::InFlightIrreversible
-            ) {
-                entries.map.remove(&id);
-                notify = true;
-                ClaimedReplyTake::SettleOnly
-            } else {
-                ClaimedReplyTake::UnknownOrReplayed
-            }
-        };
-        if notify {
-            self.settled_notify.notify_waiters();
-        }
-        outcome
-    }
-
-    fn register_completion_waiter(&self, id: TaskId, done: oneshot::Sender<()>) {
-        self.completion_waiters
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(id, done);
-    }
-
-    fn clear_completion_waiter(&self, id: TaskId) {
-        self.completion_waiters
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(&id);
-    }
-
-    fn settle_if_present(&self, id: TaskId) -> bool {
-        let removed = self
-            .entries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .map
-            .remove(&id)
-            .is_some();
-        if let Some(done) = self
-            .completion_waiters
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(&id)
+    fn observe_commit(&self, pending: &[PendingMeta], facts: &EventLog<UiFactEvent>) {
+        let active_ids: BTreeSet<TaskId> = pending.iter().map(|m| m.task.id).collect();
+        let mut to_emit: Vec<UiFactEvent> = Vec::new();
         {
-            let _ = done.send(());
-        }
-        if removed {
-            self.settled_notify.notify_waiters();
-        }
-        removed
-    }
-
-    fn on_effect_cancel(&self, id: TaskId) -> bool {
-        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        let mut should_notify = false;
-        let mut emit_cancel = false;
-        if let Some(entry) = entries.map.get_mut(&id) {
-            // Drop any unsent reply channel since Engine cancelled its task token.
-            let _ = entry.reply_tx.take();
-            let _ = entry.reply_rx.take();
-            emit_cancel = !entry.cancel_notified;
-            if entry.state == HostWorkState::Queued {
-                entries.map.remove(&id);
-                should_notify = true;
-            } else {
-                if entry.state == HostWorkState::Claimed {
-                    entry.state = HostWorkState::CancelRequested;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for meta in pending {
+                if state.seen_task_ids.insert(meta.task.id) {
+                    let summary = parse_redacted_summary(meta.kind.as_deref());
+                    let tag = summary
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("work");
+                    to_emit.push(UiFactEvent {
+                        cursor: 0,
+                        kind: format!("work.{tag}"),
+                        json: serde_json::json!({
+                            "task_id": meta.task.id,
+                            "work": summary,
+                        })
+                        .to_string(),
+                    });
                 }
-                entry.cancel_notified = true;
-            }
-        }
-        drop(entries);
-        if should_notify {
-            self.settled_notify.notify_waiters();
-        }
-        emit_cancel
-    }
-
-    /// Remove the received task from `entries` BEFORE snapshot projection so the projected
-    /// snapshot excludes the completed task while including any follow-up `Effect::Run`.
-    /// Waiters are NOT woken here; `after_published` wakes them strictly AFTER publish.
-    fn on_received(&self, id: TaskId) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .map
-            .remove(&id);
-    }
-
-    /// Wake completion and drain waiters STRICTLY AFTER `state.publish_now()` succeeds.
-    fn after_published(&self, received_id: Option<TaskId>) {
-        if let Some(id) = received_id {
-            if let Some(done) = self
-                .completion_waiters
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .remove(&id)
-            {
-                let _ = done.send(());
-            }
-            self.settled_notify.notify_waiters();
-        }
-    }
-
-    fn format_work_fact(&self, id: TaskId, work: &W) -> Option<UiFactEvent> {
-        let classified = (self.classify_fn)(work);
-        Some(UiFactEvent {
-            cursor: 0,
-            kind: format!("work.{}", classified.work_tag),
-            json: serde_json::json!({
-                "task_id": id,
-                "work": classified.summary,
-            })
-            .to_string(),
-        })
-    }
-
-    fn snapshot_entries(&self) -> Vec<RedactedPendingWorkEntry> {
-        let entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        entries
-            .map
-            .iter()
-            .map(|(task_id, entry)| RedactedPendingWorkEntry {
-                task_id: *task_id,
-                state: entry.state,
-                is_write: entry.is_write,
-                irreversible_once_claimed: entry.irreversible_once_claimed,
-                work: entry.summary.clone(),
-            })
-            .collect()
-    }
-
-    /// Linearize closure check, authorization/epoch validation, and one-shot payload
-    /// extraction under a single synchronized lock acquisition.
-    fn claim_pending_authorized(
-        &self,
-        authorize: impl FnOnce() -> ClaimPermission,
-    ) -> Vec<ClaimedWorkDirective<W>> {
-        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        if entries.closing {
-            return Vec::new();
-        }
-        let allow_writes = match authorize() {
-            ClaimPermission::Closed => return Vec::new(),
-            ClaimPermission::ReadOnly => false,
-            ClaimPermission::ReadWrite => true,
-        };
-        let mut claimed = Vec::new();
-        for (task_id, entry) in entries.map.iter_mut() {
-            if entry.state != HostWorkState::Queued {
-                continue;
-            }
-            if entry.is_write && !allow_writes {
-                continue;
-            }
-            if let Some(SensitivePayload(work)) = entry.work.take() {
-                entry.state = HostWorkState::Claimed;
-                claimed.push(ClaimedWorkDirective {
-                    task_id: *task_id,
-                    work,
-                });
-            }
-        }
-        claimed
-    }
-
-    fn revoke_writes(&self) -> RevokedWorkPlan<M, R> {
-        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        let queued_write_ids: Vec<TaskId> = entries
-            .map
-            .iter()
-            .filter(|(_, e)| e.is_write && e.state == HostWorkState::Queued)
-            .map(|(id, _)| *id)
-            .collect();
-        let mut cancelled_queued_writes = Vec::with_capacity(queued_write_ids.len());
-        for id in queued_write_ids {
-            if let Some(mut entry) = entries.map.remove(&id) {
-                // Explicitly drop executable payload before returning.
-                let _ = entry.work.take();
-                cancelled_queued_writes.push((id, entry.cancel_meta, entry.reply_tx.take()));
-            }
-        }
-        let mut cancel_requested_claimed = Vec::new();
-        let mut in_flight_irreversible = Vec::new();
-        for (id, entry) in entries.map.iter_mut() {
-            if !entry.is_write {
-                continue;
-            }
-            if entry.state == HostWorkState::Claimed {
-                if entry.irreversible_once_claimed {
-                    entry.state = HostWorkState::InFlightIrreversible;
-                    in_flight_irreversible.push(*id);
-                } else {
-                    entry.state = HostWorkState::CancelRequested;
-                    if !entry.cancel_notified {
-                        entry.cancel_notified = true;
-                        cancel_requested_claimed.push(*id);
-                    }
+                if meta.status == HostWorkStatus::CancelRequested
+                    && state.cancel_notified.insert(meta.task.id)
+                {
+                    to_emit.push(UiFactEvent {
+                        cursor: 0,
+                        kind: "work.cancel_task".into(),
+                        json: serde_json::json!({
+                            "task_id": meta.task.id,
+                            "reason": "cancelled",
+                        })
+                        .to_string(),
+                    });
                 }
             }
+            state.seen_task_ids.retain(|id| active_ids.contains(id));
+            state.cancel_notified.retain(|id| active_ids.contains(id));
+            state
+                .irreversible_revoked
+                .retain(|id| active_ids.contains(id));
+            state.claimed_meta.retain(|id, _| active_ids.contains(id));
         }
-        let notify = !cancelled_queued_writes.is_empty();
-        drop(entries);
-        if notify {
-            self.settled_notify.notify_waiters();
+        for ev in to_emit {
+            facts.push(ev);
         }
-        RevokedWorkPlan {
-            cancelled_queued_writes,
-            cancel_requested_claimed,
-            in_flight_irreversible,
-        }
-    }
-
-    fn begin_close_all(&self) -> (Vec<TaskId>, Vec<TaskId>) {
-        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        entries.closing = true;
-        let queued_ids: Vec<TaskId> = entries
-            .map
-            .iter()
-            .filter(|(_, e)| e.state == HostWorkState::Queued)
-            .map(|(id, _)| *id)
-            .collect();
-        let mut cancel_to_emit = Vec::new();
-        for id in queued_ids {
-            if let Some(mut entry) = entries.map.remove(&id) {
-                let _ = entry.work.take();
-                let _ = entry.reply_tx.take();
-                if !entry.cancel_notified {
-                    cancel_to_emit.push(id);
-                }
-            }
-        }
-        let mut remaining_in_flight = Vec::new();
-        for (id, entry) in entries.map.iter_mut() {
-            if entry.state == HostWorkState::Claimed {
-                entry.state = HostWorkState::CancelRequested;
-            }
-            if !entry.cancel_notified {
-                entry.cancel_notified = true;
-                cancel_to_emit.push(*id);
-            }
-            remaining_in_flight.push(*id);
-        }
-        drop(entries);
         self.settled_notify.notify_waiters();
-        (cancel_to_emit, remaining_in_flight)
     }
 
-    fn acknowledge_cancelled(&self, id: TaskId) -> Option<(M, Option<oneshot::Sender<R>>)> {
-        let removed = {
-            let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-            let can_ack = entries
-                .map
-                .get(&id)
-                .is_some_and(|e| e.state != HostWorkState::Queued);
-            if can_ack {
-                entries
-                    .map
-                    .remove(&id)
-                    .map(|mut e| (e.cancel_meta, e.reply_tx.take()))
-            } else {
-                None
-            }
-        };
-        if removed.is_some() {
-            self.settled_notify.notify_waiters();
-        }
-        removed
-    }
-
-    fn remaining_task_ids(&self) -> Vec<TaskId> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .map
-            .keys()
-            .copied()
+    fn redacted_entries(&self, pending: &[PendingMeta]) -> Vec<RedactedPendingWorkEntry> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        pending
+            .iter()
+            .map(|meta| {
+                let ui_state = match meta.status {
+                    HostWorkStatus::Queued => HostWorkState::Queued,
+                    HostWorkStatus::CancelRequested => HostWorkState::CancelRequested,
+                    HostWorkStatus::Claimed => {
+                        if state.irreversible_revoked.contains(&meta.task.id) {
+                            HostWorkState::InFlightIrreversible
+                        } else {
+                            HostWorkState::Claimed
+                        }
+                    }
+                };
+                RedactedPendingWorkEntry {
+                    task_id: meta.task.id,
+                    state: ui_state,
+                    is_write: meta.privileged,
+                    irreversible_once_claimed: meta.irreversible_once_claimed,
+                    work: parse_redacted_summary(meta.kind.as_deref()),
+                }
+            })
             .collect()
     }
 
-    fn is_fully_settled(&self) -> bool {
-        let entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        entries.map.is_empty() && self.in_flight_settlements.load(Ordering::Acquire) == 0
+    fn record_claimed_meta(&self, id: TaskId, cancel_meta: M, expected: E) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claimed_meta
+            .insert(id, (cancel_meta, expected));
     }
 
-    async fn wait_settled_or_handle_dropped(&self, handle_dropped: &AtomicBool) {
+    fn get_claimed_meta(&self, id: TaskId) -> Option<(M, E)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claimed_meta
+            .get(&id)
+            .cloned()
+    }
+
+    fn mark_cancel_notified(&self, id: TaskId) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_notified
+            .insert(id)
+    }
+
+    fn mark_irreversible_revoked(&self, id: TaskId) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .irreversible_revoked
+            .insert(id)
+    }
+
+    fn clear_task(&self, id: TaskId) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.seen_task_ids.remove(&id);
+            state.cancel_notified.remove(&id);
+            state.irreversible_revoked.remove(&id);
+            state.claimed_meta.remove(&id);
+        }
+        self.settled_notify.notify_waiters();
+    }
+
+    async fn wait_settled_or_handle_dropped<F: rust_state::RuntimeFeature + 'static>(
+        &self,
+        session: &UiSession<F>,
+        handle_dropped: &AtomicBool,
+    ) where
+        F::Fact: Serialize,
+        F::Work: Clone + Serialize + SyncOutsideWasm,
+        F::Reply: Clone + PartialEq + SyncOutsideWasm,
+    {
         loop {
             let notified = self.settled_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-                let in_flight = self.in_flight_settlements.load(Ordering::Acquire);
-                if in_flight == 0
-                    && (entries.map.is_empty() || handle_dropped.load(Ordering::Acquire))
-                {
-                    return;
-                }
+            let in_flight = self.in_flight_settlements.load(Ordering::Acquire);
+            let remaining = session.unacknowledged_cancellations_raw();
+            if in_flight == 0 && (remaining.is_empty() || handle_dropped.load(Ordering::Acquire)) {
+                return;
             }
             notified.await;
         }
     }
-
-    async fn deliver_reply(&self, task_id: TaskId, tx: oneshot::Sender<R>, reply: R) -> bool {
-        let (done_tx, done_rx) = oneshot::channel();
-        self.register_completion_waiter(task_id, done_tx);
-        if tx.send(reply).is_err() {
-            self.clear_completion_waiter(task_id);
-            return false;
-        }
-        done_rx.await.is_ok()
-    }
 }
 
-/// Independently owned drain handle retained in `ChildRegistry` until terminal settlement
+/// Independently owned R3 drain handle retained in `ChildRegistry` until terminal settlement
 /// so dropping a `TroveUiSubscriptions` or `TroveUiRoutes` handle with claimed work
 /// CANNOT bypass application close drain or abandon unsettled host tasks.
-struct PrivateHostDrain<F, W, M, R, E>
+struct R3PrivateHostDrain<F, M, E>
 where
     F: rust_state::RuntimeFeature + 'static,
-    W: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
     M: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
-    R: SendOutsideWasm + SyncOutsideWasm + 'static,
     E: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
 {
     label: &'static str,
     session: UiSession<F>,
-    work_tracker: Arc<HostWorkTracker<W, M, R, E>>,
+    r3_meta: Arc<R3PrivateMeta<M, E>>,
     closed_flag: Arc<AtomicBool>,
     handle_dropped: Arc<AtomicBool>,
     terminal: AtomicBool,
     close_intent: fn() -> F::Intent,
 }
 
-impl<F, W, M, R, E> PrivateHostDrain<F, W, M, R, E>
+impl<F, M, E> R3PrivateHostDrain<F, M, E>
 where
     F: rust_state::RuntimeFeature + 'static,
     F::Intent: SendOutsideWasm + 'static,
@@ -7944,31 +7961,32 @@ where
     F::Fact: Serialize,
     F::Work: Clone + Serialize + SyncOutsideWasm,
     F::Reply: Clone + PartialEq + SyncOutsideWasm,
-    W: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
     M: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
-    R: SendOutsideWasm + SyncOutsideWasm + 'static,
     E: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
 {
     async fn emit_close_cancellations(&self, is_view_closed: impl FnOnce(&F::View) -> bool) {
+        let pending_before = self.session.pending_meta_raw().entries;
+        let _ = self.session.begin_close_raw();
+        let facts = self.session.fact_sender();
+        for meta in &pending_before {
+            if self.r3_meta.mark_cancel_notified(meta.task.id) {
+                facts.push(UiFactEvent {
+                    cursor: 0,
+                    kind: "work.cancel_task".into(),
+                    json: serde_json::json!({
+                        "task_id": meta.task.id,
+                        "reason": "session_closing",
+                    })
+                    .to_string(),
+                });
+            }
+        }
         let already_closed = self
             .session
             .current_view()
             .is_ok_and(|v| is_view_closed(&v));
         if !already_closed {
             let _ = self.session.cleanup((self.close_intent)()).await;
-        }
-        let (cancel_to_emit, _) = self.work_tracker.begin_close_all();
-        let facts = self.session.fact_sender();
-        for task_id in cancel_to_emit {
-            facts.push(UiFactEvent {
-                cursor: 0,
-                kind: "work.cancel_task".into(),
-                json: serde_json::json!({
-                    "task_id": task_id,
-                    "reason": "session_closing",
-                })
-                .to_string(),
-            });
         }
         let _ = self.session.republish_snapshot().await;
     }
@@ -7977,7 +7995,7 @@ where
         self.closed_flag.store(true, Ordering::Release);
         let label = self.label;
         let session = self.session.clone();
-        let work_tracker = self.work_tracker.clone();
+        let r3_meta = self.r3_meta.clone();
         let closed_flag = self.closed_flag.clone();
         let handle_dropped = self.handle_dropped.clone();
         let close_intent = self.close_intent;
@@ -7986,58 +8004,88 @@ where
             .close_once(async move {
                 closed_flag.store(true, Ordering::Release);
                 let mut errors = Vec::new();
+                let pending_before = session.pending_meta_raw().entries;
+                let close_handle = session.begin_close_raw();
+                let facts = session.fact_sender();
+                for meta in &pending_before {
+                    if r3_meta.mark_cancel_notified(meta.task.id) {
+                        facts.push(UiFactEvent {
+                            cursor: 0,
+                            kind: "work.cancel_task".into(),
+                            json: serde_json::json!({
+                                "task_id": meta.task.id,
+                                "reason": "session_closing",
+                            })
+                            .to_string(),
+                        });
+                    }
+                }
                 let already_closed = session.current_view().is_ok_and(|v| is_view_closed(&v));
                 if !already_closed {
                     let _ = session.cleanup(close_intent()).await;
                 }
-                let (cancel_to_emit, _) = work_tracker.begin_close_all();
-                let facts = session.fact_sender();
-                for task_id in cancel_to_emit {
-                    facts.push(UiFactEvent {
-                        cursor: 0,
-                        kind: "work.cancel_task".into(),
-                        json: serde_json::json!({
-                            "task_id": task_id,
-                            "reason": "session_closing",
-                        })
-                        .to_string(),
-                    });
-                }
                 let _ = session.republish_snapshot().await;
 
                 // Retain the session and acknowledgement channel until ALL claimed tasks
-                // and in-flight settlements complete. Never abandon live claimed work on a
-                // wall-clock timeout. Only if the last public handle was dropped while
-                // claimed tasks remained (making acknowledgement impossible) do we surface
-                // an explicit non-clean error after in-flight settlements drain.
+                // settle via complete_work_json or acknowledge_task_cancelled (backed by
+                // R3 Engine::DrainGate). Only if the last public handle was dropped while
+                // claimed tasks remained do we surface an explicit non-clean error and
+                // force-cancel the R3 DrainGate.
+                let mut forced_due_to_drop = false;
                 loop {
-                    if work_tracker.is_fully_settled() {
+                    if session.unacknowledged_cancellations_raw().is_empty()
+                        && r3_meta.in_flight_settlements.load(Ordering::Acquire) == 0
+                    {
                         break;
                     }
                     let _ = weft_core::timeout(
                         MANAGEMENT_OPS_CLOSE_TIMEOUT,
-                        work_tracker.wait_settled_or_handle_dropped(&handle_dropped),
+                        r3_meta.wait_settled_or_handle_dropped(&session, &handle_dropped),
                     )
                     .await;
-                    if work_tracker.is_fully_settled() {
+                    if session.unacknowledged_cancellations_raw().is_empty()
+                        && r3_meta.in_flight_settlements.load(Ordering::Acquire) == 0
+                    {
                         break;
                     }
                     if handle_dropped.load(Ordering::Acquire)
-                        && work_tracker.in_flight_settlements.load(Ordering::Acquire) == 0
+                        && r3_meta.in_flight_settlements.load(Ordering::Acquire) == 0
                     {
-                        let remaining = work_tracker.remaining_task_ids();
+                        let remaining: Vec<TaskId> = session
+                            .unacknowledged_cancellations_raw()
+                            .into_iter()
+                            .map(|t| t.id)
+                            .collect();
                         if !remaining.is_empty() {
                             errors.push(format!(
                                 "{label} handle dropped with {} unsettled claimed host task(s): {:?}",
                                 remaining.len(),
                                 remaining
                             ));
+                            forced_due_to_drop = true;
+                            session.force_cancel_raw();
                         }
                         break;
                     }
                 }
-                let shutdown = session.shutdown().await;
-                errors.extend(shutdown.errors);
+                let report = close_handle.wait().await;
+                if !forced_due_to_drop {
+                    if let Some(fault) = report.first_failure {
+                        errors.push(format!("executor input failed: {:?}", fault.failure));
+                    }
+                    if let Err(e) = report.outcome {
+                        errors.push(e.to_string());
+                    }
+                    for (n, kind) in [
+                        (report.outstanding, "outstanding work"),
+                        (report.draining, "draining work"),
+                        (report.unacknowledged, "unacknowledged receipts"),
+                    ] {
+                        if n != 0 {
+                            errors.push(format!("{n} {kind}"));
+                        }
+                    }
+                }
                 UiCloseReport {
                     clean: errors.is_empty(),
                     errors,
@@ -8051,31 +8099,28 @@ where
     fn on_handle_drop(&self) {
         self.closed_flag.store(true, Ordering::Release);
         self.handle_dropped.store(true, Ordering::Release);
-        let (cancel_to_emit, _) = self.work_tracker.begin_close_all();
+        let pending_before = self.session.pending_meta_raw().entries;
+        let _ = self.session.begin_close_raw();
         let facts = self.session.fact_sender();
-        for task_id in cancel_to_emit {
-            facts.push(UiFactEvent {
-                cursor: 0,
-                kind: "work.cancel_task".into(),
-                json: serde_json::json!({
-                    "task_id": task_id,
-                    "reason": "session_dropped",
-                })
-                .to_string(),
-            });
+        for meta in &pending_before {
+            if self.r3_meta.mark_cancel_notified(meta.task.id) {
+                facts.push(UiFactEvent {
+                    cursor: 0,
+                    kind: "work.cancel_task".into(),
+                    json: serde_json::json!({
+                        "task_id": meta.task.id,
+                        "reason": "session_dropped",
+                    })
+                    .to_string(),
+                });
+            }
         }
-        self.work_tracker.settled_notify.notify_waiters();
+        self.r3_meta.settled_notify.notify_waiters();
     }
 }
 
 impl ClosableSession
-    for PrivateHostDrain<
-        SubscriptionOps,
-        SubscriptionOpsWork,
-        SubscriptionCancelMeta,
-        SubscriptionOpsReply,
-        SubscriptionOpsExpected,
-    >
+    for R3PrivateHostDrain<SubscriptionOps, SubscriptionCancelMeta, SubscriptionOpsExpected>
 {
     fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
         Box::pin(self.close_with(|v| v.closed))
@@ -8083,62 +8128,22 @@ impl ClosableSession
 }
 
 impl RetainedDrain
-    for PrivateHostDrain<
-        SubscriptionOps,
-        SubscriptionOpsWork,
-        SubscriptionCancelMeta,
-        SubscriptionOpsReply,
-        SubscriptionOpsExpected,
-    >
+    for R3PrivateHostDrain<SubscriptionOps, SubscriptionCancelMeta, SubscriptionOpsExpected>
 {
     fn is_terminal(&self) -> bool {
         self.terminal.load(Ordering::Acquire)
     }
 }
 
-impl ClosableSession
-    for PrivateHostDrain<RouteOps, RouteOpsWork, RouteCancelMeta, RouteOpsReply, RouteOpsExpected>
-{
+impl ClosableSession for R3PrivateHostDrain<RouteOps, RouteCancelMeta, RouteOpsExpected> {
     fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
         Box::pin(self.close_with(|v| v.closed))
     }
 }
 
-impl RetainedDrain
-    for PrivateHostDrain<RouteOps, RouteOpsWork, RouteCancelMeta, RouteOpsReply, RouteOpsExpected>
-{
+impl RetainedDrain for R3PrivateHostDrain<RouteOps, RouteCancelMeta, RouteOpsExpected> {
     fn is_terminal(&self) -> bool {
         self.terminal.load(Ordering::Acquire)
-    }
-}
-
-struct TrackerWorkObserver<W, M, R, E>(Arc<HostWorkTracker<W, M, R, E>>);
-
-impl<W, M, R, E> PrivateWorkObserver<W> for TrackerWorkObserver<W, M, R, E>
-where
-    W: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
-    M: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
-    R: SendOutsideWasm + SyncOutsideWasm + 'static,
-    E: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
-{
-    fn on_effect_run(&self, id: TaskId, work: &W) {
-        self.0.on_effect_run(id, work);
-    }
-
-    fn on_effect_cancel(&self, id: TaskId) -> bool {
-        self.0.on_effect_cancel(id)
-    }
-
-    fn on_received(&self, id: TaskId) {
-        self.0.on_received(id);
-    }
-
-    fn after_published(&self, received_id: Option<TaskId>) {
-        self.0.after_published(received_id);
-    }
-
-    fn format_work_fact(&self, id: TaskId, work: &W) -> Option<UiFactEvent> {
-        self.0.format_work_fact(id, work)
     }
 }
 
@@ -8667,6 +8672,58 @@ fn serialize_subscriptions_snapshot(
     serde_json::to_string(&json_view)
 }
 
+fn r3_classify_subscription_work(work: &SubscriptionOpsWork) -> WorkClassification {
+    let classified = classify_subscription_work(work);
+    let kind = serde_json::to_string(&classified.summary)
+        .unwrap_or_else(|_| format!(r#"{{"kind":"{}"}}"#, classified.work_tag));
+    WorkClassification {
+        sensitive: true,
+        kind: Some(kind),
+        privileged: classified.is_write,
+        irreversible_once_claimed: classified.irreversible_once_claimed,
+        requires_two_phase_ack: false,
+    }
+}
+
+fn subscription_cancel_meta_from_summary(summary: &serde_json::Value) -> SubscriptionCancelMeta {
+    match summary.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+        "run_subscription_now" => SubscriptionCancelMeta::RunNow {
+            subscription_id: summary
+                .get("subscription_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
+            request_id: summary
+                .get("request_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
+        },
+        "apply_paid_sync" => SubscriptionCancelMeta::ApplyPaidSync {
+            command_id: summary
+                .get("command_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
+            provider_id: summary
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
+        },
+        "list_group_subscriptions"
+        | "ensure_subscription"
+        | "preview_paid_sync"
+        | "refresh_subscription_stats" => SubscriptionCancelMeta::Provider {
+            provider_id: summary
+                .get("provider_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+        },
+        _ => SubscriptionCancelMeta::Provider { provider_id: None },
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct TroveUiSubscriptions {
     session: UiSession<SubscriptionOps>,
@@ -8676,24 +8733,10 @@ pub struct TroveUiSubscriptions {
     requested_can_manage: Option<bool>,
     can_manage: Arc<AtomicBool>,
     revoked_by_retarget: AtomicBool,
-    work_tracker: Arc<
-        HostWorkTracker<
-            SubscriptionOpsWork,
-            SubscriptionCancelMeta,
-            SubscriptionOpsReply,
-            SubscriptionOpsExpected,
-        >,
-    >,
+    r3_meta: Arc<R3PrivateMeta<SubscriptionCancelMeta, SubscriptionOpsExpected>>,
     closed_flag: Arc<AtomicBool>,
-    drain: Arc<
-        PrivateHostDrain<
-            SubscriptionOps,
-            SubscriptionOpsWork,
-            SubscriptionCancelMeta,
-            SubscriptionOpsReply,
-            SubscriptionOpsExpected,
-        >,
-    >,
+    drain:
+        Arc<R3PrivateHostDrain<SubscriptionOps, SubscriptionCancelMeta, SubscriptionOpsExpected>>,
     clock: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 
@@ -8723,14 +8766,11 @@ impl TroveUiSubscriptions {
         bound_scope == live_scope && bound_epoch == live_epoch
     }
 
-    fn claim_permission_now(&self) -> ClaimPermission {
-        if self.is_closed() {
-            return ClaimPermission::Closed;
-        }
-        if self.can_manage_now() {
-            ClaimPermission::ReadWrite
-        } else {
-            ClaimPermission::ReadOnly
+    fn task_ref(&self, task_id: u64) -> TaskRef {
+        TaskRef {
+            session: self.session.owner_id(),
+            generation: 1,
+            id: task_id,
         }
     }
 
@@ -8770,9 +8810,10 @@ impl TroveUiSubscriptions {
                 }
             }
         };
+        self.r3_meta.authority.set_privileged(next);
         let prev = self.can_manage.swap(next, Ordering::AcqRel);
+        let mut revoked_any = false;
         if !next {
-            let plan = self.work_tracker.revoke_writes();
             let reason =
                 if newly_retarget_revoked || self.revoked_by_retarget.load(Ordering::Acquire) {
                     "target_changed"
@@ -8782,32 +8823,67 @@ impl TroveUiSubscriptions {
                     "authorization_revoked"
                 };
             let facts = self.session.fact_sender();
-            for (task_id, meta, reply_tx) in plan.cancelled_queued_writes {
-                facts.push(UiFactEvent {
-                    cursor: 0,
-                    kind: "work.cancel_task".into(),
-                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
-                });
-                if let Some(tx) = reply_tx {
-                    let reply = meta.into_failed_reply(UiError::permission_denied(format!(
-                        "subscription write task {task_id} cancelled due to {reason}"
-                    )));
-                    let _ = self.work_tracker.deliver_reply(task_id, tx, reply).await;
+            let pending = self.session.pending_meta_raw().entries;
+            for meta in pending {
+                if !meta.privileged {
+                    continue;
                 }
-            }
-            for task_id in plan.cancel_requested_claimed {
-                facts.push(UiFactEvent {
-                    cursor: 0,
-                    kind: "work.cancel_task".into(),
-                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
-                });
-            }
-            for task_id in plan.in_flight_irreversible {
-                facts.push(UiFactEvent {
-                    cursor: 0,
-                    kind: "work.in_flight_irreversible".into(),
-                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
-                });
+                match meta.status {
+                    HostWorkStatus::Queued => {
+                        let summary = parse_redacted_summary(meta.kind.as_deref());
+                        let cancel_meta = subscription_cancel_meta_from_summary(&summary);
+                        if self.r3_meta.mark_cancel_notified(meta.task.id) {
+                            facts.push(UiFactEvent {
+                                cursor: 0,
+                                kind: "work.cancel_task".into(),
+                                json: serde_json::json!({
+                                    "task_id": meta.task.id,
+                                    "reason": reason,
+                                })
+                                .to_string(),
+                            });
+                        }
+                        let reply =
+                            cancel_meta.into_failed_reply(UiError::permission_denied(format!(
+                                "subscription write task {} cancelled due to {reason}",
+                                meta.task.id
+                            )));
+                        let _ = self
+                            .session
+                            .complete_and_acknowledge_raw(meta.task, reply)
+                            .await;
+                        self.r3_meta.clear_task(meta.task.id);
+                        revoked_any = true;
+                    }
+                    HostWorkStatus::Claimed => {
+                        if meta.irreversible_once_claimed {
+                            if self.r3_meta.mark_irreversible_revoked(meta.task.id) {
+                                facts.push(UiFactEvent {
+                                    cursor: 0,
+                                    kind: "work.in_flight_irreversible".into(),
+                                    json: serde_json::json!({
+                                        "task_id": meta.task.id,
+                                        "reason": reason,
+                                    })
+                                    .to_string(),
+                                });
+                                revoked_any = true;
+                            }
+                        } else if self.r3_meta.mark_cancel_notified(meta.task.id) {
+                            facts.push(UiFactEvent {
+                                cursor: 0,
+                                kind: "work.cancel_task".into(),
+                                json: serde_json::json!({
+                                    "task_id": meta.task.id,
+                                    "reason": reason,
+                                })
+                                .to_string(),
+                            });
+                            revoked_any = true;
+                        }
+                    }
+                    HostWorkStatus::CancelRequested => {}
+                }
             }
             if newly_retarget_revoked {
                 facts.push(UiFactEvent {
@@ -8821,7 +8897,7 @@ impl TroveUiSubscriptions {
                 });
             }
         }
-        if prev != next || newly_retarget_revoked {
+        if prev != next || newly_retarget_revoked || revoked_any {
             let _ = self.session.republish_snapshot().await;
         }
     }
@@ -8843,6 +8919,11 @@ impl TroveUiSubscriptions {
 
     pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts_after(cursor)
+    }
+
+    /// R3 decoupled redacted pending-work update stream (never contains sensitive payloads).
+    pub fn pending_updates_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
+        self.session.pending_updates_json()
     }
 
     pub async fn dispatch_json(
@@ -8907,36 +8988,51 @@ impl TroveUiSubscriptions {
     /// (`[{"task_id", "state", "is_write", "irreversible_once_claimed", "work"}]`).
     pub fn pending_work_json(&self) -> Result<String, UiFfiError> {
         let _ = self.session.snapshot()?;
-        serde_json::to_string(&self.work_tracker.snapshot_entries())
+        let pending = self.session.pending_meta_raw().entries;
+        serde_json::to_string(&self.r3_meta.redacted_entries(&pending))
             .map_err(UiFfiError::serialization)
     }
 
-    /// Host-execution-only one-shot claim returning queued executable tasks
-    /// (`[{"task_id": u64, "work": SubscriptionOpsWork}]`) strictly once while open and authorized.
-    /// Transitions claimed tasks from `queued` to `claimed` and republishes the snapshot.
+    /// Host-execution-only one-shot claim backed by R3 `Engine::claim_ready` + `ClaimAuthority`
+    /// returning queued executable tasks (`[{"task_id": u64, "work": SubscriptionOpsWork}]`)
+    /// strictly once while open and authorized.
     pub async fn take_pending_work_json(&self) -> Result<String, UiFfiError> {
         let _ = self.session.snapshot()?;
-        let claimed = self
-            .work_tracker
-            .claim_pending_authorized(|| self.claim_permission_now());
+        if self.is_closed() {
+            return Ok("[]".into());
+        }
+        let allow_writes = self.can_manage_now();
+        self.r3_meta.authority.set_privileged(allow_writes);
+        let token = if allow_writes {
+            self.r3_meta.authority.privileged_token()
+        } else {
+            self.r3_meta.authority.token()
+        };
+        let claimed = match self.session.claim_ready(&token) {
+            Ok(list) => list,
+            Err(ClaimError::Closed | ClaimError::Unauthorized) => return Ok("[]".into()),
+            Err(_) => return Ok("[]".into()),
+        };
         if claimed.is_empty() {
             return Ok("[]".into());
         }
         let mut executable = Vec::with_capacity(claimed.len());
         let mut expired_applies = Vec::new();
         for item in claimed {
+            let task = item.task;
+            let work = item.into_payload();
             if let SubscriptionOpsWork::ApplyPaidSync {
                 expires_at_ms,
                 ref command_id,
                 ref preview_id,
                 rule_version,
                 ..
-            } = item.work
+            } = work
             {
                 let now = (self.clock)();
                 if now.is_none_or(|ms| ms >= expires_at_ms) {
                     expired_applies.push((
-                        item.task_id,
+                        task,
                         SubscriptionOpsReply::PaidSyncExpiredBeforeSend {
                             command_id: command_id.clone(),
                             preview_id: preview_id.clone(),
@@ -8948,16 +9044,20 @@ impl TroveUiSubscriptions {
                     continue;
                 }
             }
-            executable.push(item);
+            let classified = classify_subscription_work(&work);
+            let expected = SubscriptionOps::expected(&work);
+            self.r3_meta
+                .record_claimed_meta(task.id, classified.cancel_meta, expected);
+            executable.push(ClaimedWorkDirective {
+                task_id: task.id,
+                work,
+            });
         }
         if !expired_applies.is_empty() {
-            let _settle_guard = self.work_tracker.enter_settlement();
-            for (task_id, reply) in expired_applies {
-                if let ClaimedReplyTake::Ready { tx } =
-                    self.work_tracker.take_claimed_reply(task_id, |_| true)
-                {
-                    let _ = self.work_tracker.deliver_reply(task_id, tx, reply).await;
-                }
+            let _settle_guard = self.r3_meta.enter_settlement();
+            for (task, reply) in expired_applies {
+                let _ = self.session.complete_and_acknowledge_raw(task, reply).await;
+                self.r3_meta.clear_task(task.id);
             }
         }
         let json = serde_json::to_string(&executable).map_err(UiFfiError::serialization)?;
@@ -8972,7 +9072,7 @@ impl TroveUiSubscriptions {
         task_id: u64,
         reply_json: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let _settle_guard = self.work_tracker.enter_settlement();
+        let _settle_guard = self.r3_meta.enter_settlement();
         let _ = self.session.snapshot()?;
         let mut reply: SubscriptionOpsReply = serde_json::from_str(&reply_json)
             .map_err(|err| UiFfiError::redacted_invalid_json("subscription reply", &err))?;
@@ -9003,31 +9103,44 @@ impl TroveUiSubscriptions {
                 });
             }
         }
-        let bound_node_id = &self.bound_node_id;
-        match self.work_tracker.take_claimed_reply(task_id, |expected| {
-            validate_subscription_reply(expected, &reply, bound_node_id)
-        }) {
-            ClaimedReplyTake::Ready { tx } => {
-                if self.work_tracker.deliver_reply(task_id, tx, reply).await {
-                    return self.session.snapshot();
-                }
-                self.work_tracker.settle_if_present(task_id);
-                self.session.republish_snapshot().await
-            }
-            ClaimedReplyTake::SettleOnly => self.session.republish_snapshot().await,
-            ClaimedReplyTake::Unclaimed => Err(UiFfiError::PermissionDenied {
-                message: format!(
-                    "cannot complete unclaimed subscription host task {task_id}; claim via take_pending_work_json first"
-                ),
-            }),
-            ClaimedReplyTake::UnknownOrReplayed => Err(UiFfiError::NotFound {
+        let task = self.task_ref(task_id);
+        match self.session.host_work_status_raw(task) {
+            None => Err(UiFfiError::NotFound {
                 message: format!(
                     "no active claimed subscription host task {task_id} awaiting completion"
                 ),
             }),
-            ClaimedReplyTake::MismatchedReply => Err(UiFfiError::invalid_input(format!(
-                "reply does not match expected subscription task {task_id}"
-            ))),
+            Some(HostWorkStatus::Queued) => Err(UiFfiError::PermissionDenied {
+                message: format!(
+                    "cannot complete unclaimed subscription host task {task_id}; claim via take_pending_work_json first"
+                ),
+            }),
+            Some(HostWorkStatus::Claimed | HostWorkStatus::CancelRequested) => {
+                let Some((_, expected)) = self.r3_meta.get_claimed_meta(task_id) else {
+                    return Err(UiFfiError::NotFound {
+                        message: format!(
+                            "no active claimed subscription host task {task_id} awaiting completion"
+                        ),
+                    });
+                };
+                if !validate_subscription_reply(&expected, &reply, &self.bound_node_id) {
+                    return Err(UiFfiError::invalid_input(format!(
+                        "reply does not match expected subscription task {task_id}"
+                    )));
+                }
+                if self.session.disposition_raw(task) == Disposition::Outstanding {
+                    let _ = self
+                        .session
+                        .complete_and_acknowledge_raw(task, reply)
+                        .await?;
+                    self.r3_meta.clear_task(task_id);
+                    return self.session.snapshot();
+                }
+                // Task was already retired in Store by Close while CancelRequested in R3 Book.
+                let _ = self.session.acknowledge_cancelled_raw(task);
+                self.r3_meta.clear_task(task_id);
+                self.session.republish_snapshot().await
+            }
         }
     }
 
@@ -9037,16 +9150,76 @@ impl TroveUiSubscriptions {
         &self,
         task_id: u64,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let _settle_guard = self.work_tracker.enter_settlement();
+        let _settle_guard = self.r3_meta.enter_settlement();
         let _ = self.session.current_view()?;
-        let Some((meta, reply_tx)) = self.work_tracker.acknowledge_cancelled(task_id) else {
-            return Err(UiFfiError::NotFound {
-                message: format!("no active claimed host task {task_id} to acknowledge"),
-            });
-        };
-        if let Some(tx) = reply_tx {
-            let reply = meta.into_failed_reply(UiError::cancelled());
-            let _ = self.work_tracker.deliver_reply(task_id, tx, reply).await;
+        let task = self.task_ref(task_id);
+        match self.session.host_work_status_raw(task) {
+            None | Some(HostWorkStatus::Queued) => {
+                return Err(UiFfiError::NotFound {
+                    message: format!("no active claimed host task {task_id} to acknowledge"),
+                });
+            }
+            Some(HostWorkStatus::CancelRequested)
+                if self.session.disposition_raw(task) == Disposition::Retired =>
+            {
+                let _ = self.session.acknowledge_cancelled_raw(task);
+            }
+            Some(HostWorkStatus::Claimed | HostWorkStatus::CancelRequested) => {
+                let cancel_meta = self
+                    .r3_meta
+                    .get_claimed_meta(task_id)
+                    .map(|(m, _)| m)
+                    .unwrap_or(SubscriptionCancelMeta::Provider { provider_id: None });
+                let reply = cancel_meta.into_failed_reply(UiError::cancelled());
+                if self.session.disposition_raw(task) == Disposition::Outstanding {
+                    let _ = self.session.complete_and_acknowledge_raw(task, reply).await;
+                } else {
+                    let _ = self.session.acknowledge_cancelled_raw(task);
+                }
+            }
+        }
+        self.r3_meta.clear_task(task_id);
+        self.session.republish_snapshot().await
+    }
+
+    /// R3 batch cancellation acknowledgement for multiple claimed/cancel-requested tasks.
+    pub async fn acknowledge_cancelled_batch(
+        &self,
+        task_ids: Vec<u64>,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let _settle_guard = self.r3_meta.enter_settlement();
+        let _ = self.session.current_view()?;
+        let mut retired_tasks = Vec::new();
+        let mut outstanding_tasks = Vec::new();
+        for task_id in task_ids {
+            let task = self.task_ref(task_id);
+            match self.session.host_work_status_raw(task) {
+                Some(HostWorkStatus::CancelRequested)
+                    if self.session.disposition_raw(task) == Disposition::Retired =>
+                {
+                    retired_tasks.push(task);
+                }
+                Some(HostWorkStatus::Claimed | HostWorkStatus::CancelRequested) => {
+                    outstanding_tasks.push(task);
+                }
+                _ => {}
+            }
+        }
+        if !retired_tasks.is_empty() {
+            let _ = self.session.acknowledge_cancelled_batch_raw(&retired_tasks);
+            for task in retired_tasks {
+                self.r3_meta.clear_task(task.id);
+            }
+        }
+        for task in outstanding_tasks {
+            let cancel_meta = self
+                .r3_meta
+                .get_claimed_meta(task.id)
+                .map(|(m, _)| m)
+                .unwrap_or(SubscriptionCancelMeta::Provider { provider_id: None });
+            let reply = cancel_meta.into_failed_reply(UiError::cancelled());
+            let _ = self.session.complete_and_acknowledge_raw(task, reply).await;
+            self.r3_meta.clear_task(task.id);
         }
         self.session.republish_snapshot().await
     }
@@ -9076,7 +9249,9 @@ impl ClosableSession for TroveUiSubscriptions {
 impl Drop for TroveUiSubscriptions {
     fn drop(&mut self) {
         self.drain.on_handle_drop();
-        if self.work_tracker.is_fully_settled() {
+        if self.session.unacknowledged_cancellations_raw().is_empty()
+            && self.r3_meta.in_flight_settlements.load(Ordering::Acquire) == 0
+        {
             let drain = self.drain.clone();
             let _ = rust_runtime::spawn(async move {
                 let _ = drain.close_with(|v| v.closed).await;
@@ -9336,6 +9511,30 @@ fn serialize_routes_snapshot(
     serde_json::to_string(&json_view)
 }
 
+fn r3_classify_route_work(work: &RouteOpsWork) -> WorkClassification {
+    let classified = classify_route_work(work);
+    let kind = serde_json::to_string(&classified.summary)
+        .unwrap_or_else(|_| format!(r#"{{"kind":"{}"}}"#, classified.work_tag));
+    WorkClassification {
+        sensitive: true,
+        kind: Some(kind),
+        privileged: classified.is_write,
+        irreversible_once_claimed: classified.irreversible_once_claimed,
+        requires_two_phase_ack: false,
+    }
+}
+
+fn route_cancel_meta_from_summary(summary: &serde_json::Value) -> RouteCancelMeta {
+    let subscription_id = match summary.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+        "subscribe_feed" | "import_feed" | "refresh_feed" => summary
+            .get("subscription_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        _ => None,
+    };
+    RouteCancelMeta { subscription_id }
+}
+
 #[derive(uniffi::Object)]
 pub struct TroveUiRoutes {
     session: UiSession<RouteOps>,
@@ -9345,12 +9544,9 @@ pub struct TroveUiRoutes {
     requested_can_manage: Option<bool>,
     can_manage: Arc<AtomicBool>,
     revoked_by_retarget: AtomicBool,
-    work_tracker:
-        Arc<HostWorkTracker<RouteOpsWork, RouteCancelMeta, RouteOpsReply, RouteOpsExpected>>,
+    r3_meta: Arc<R3PrivateMeta<RouteCancelMeta, RouteOpsExpected>>,
     closed_flag: Arc<AtomicBool>,
-    drain: Arc<
-        PrivateHostDrain<RouteOps, RouteOpsWork, RouteCancelMeta, RouteOpsReply, RouteOpsExpected>,
-    >,
+    drain: Arc<R3PrivateHostDrain<RouteOps, RouteCancelMeta, RouteOpsExpected>>,
 }
 
 impl TroveUiRoutes {
@@ -9379,14 +9575,11 @@ impl TroveUiRoutes {
         bound_scope == live_scope && bound_epoch == live_epoch
     }
 
-    fn claim_permission_now(&self) -> ClaimPermission {
-        if self.is_closed() {
-            return ClaimPermission::Closed;
-        }
-        if self.can_manage_now() {
-            ClaimPermission::ReadWrite
-        } else {
-            ClaimPermission::ReadOnly
+    fn task_ref(&self, task_id: u64) -> TaskRef {
+        TaskRef {
+            session: self.session.owner_id(),
+            generation: 1,
+            id: task_id,
         }
     }
 
@@ -9426,9 +9619,10 @@ impl TroveUiRoutes {
                 }
             }
         };
+        self.r3_meta.authority.set_privileged(next);
         let prev = self.can_manage.swap(next, Ordering::AcqRel);
+        let mut revoked_any = false;
         if !next {
-            let plan = self.work_tracker.revoke_writes();
             let reason =
                 if newly_retarget_revoked || self.revoked_by_retarget.load(Ordering::Acquire) {
                     "target_changed"
@@ -9438,32 +9632,67 @@ impl TroveUiRoutes {
                     "authorization_revoked"
                 };
             let facts = self.session.fact_sender();
-            for (task_id, meta, reply_tx) in plan.cancelled_queued_writes {
-                facts.push(UiFactEvent {
-                    cursor: 0,
-                    kind: "work.cancel_task".into(),
-                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
-                });
-                if let Some(tx) = reply_tx {
-                    let reply = meta.into_failed_reply(UiError::permission_denied(format!(
-                        "route write task {task_id} cancelled due to {reason}"
-                    )));
-                    let _ = self.work_tracker.deliver_reply(task_id, tx, reply).await;
+            let pending = self.session.pending_meta_raw().entries;
+            for meta in pending {
+                if !meta.privileged {
+                    continue;
                 }
-            }
-            for task_id in plan.cancel_requested_claimed {
-                facts.push(UiFactEvent {
-                    cursor: 0,
-                    kind: "work.cancel_task".into(),
-                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
-                });
-            }
-            for task_id in plan.in_flight_irreversible {
-                facts.push(UiFactEvent {
-                    cursor: 0,
-                    kind: "work.in_flight_irreversible".into(),
-                    json: serde_json::json!({ "task_id": task_id, "reason": reason }).to_string(),
-                });
+                match meta.status {
+                    HostWorkStatus::Queued => {
+                        let summary = parse_redacted_summary(meta.kind.as_deref());
+                        let cancel_meta = route_cancel_meta_from_summary(&summary);
+                        if self.r3_meta.mark_cancel_notified(meta.task.id) {
+                            facts.push(UiFactEvent {
+                                cursor: 0,
+                                kind: "work.cancel_task".into(),
+                                json: serde_json::json!({
+                                    "task_id": meta.task.id,
+                                    "reason": reason,
+                                })
+                                .to_string(),
+                            });
+                        }
+                        let reply =
+                            cancel_meta.into_failed_reply(UiError::permission_denied(format!(
+                                "route write task {} cancelled due to {reason}",
+                                meta.task.id
+                            )));
+                        let _ = self
+                            .session
+                            .complete_and_acknowledge_raw(meta.task, reply)
+                            .await;
+                        self.r3_meta.clear_task(meta.task.id);
+                        revoked_any = true;
+                    }
+                    HostWorkStatus::Claimed => {
+                        if meta.irreversible_once_claimed {
+                            if self.r3_meta.mark_irreversible_revoked(meta.task.id) {
+                                facts.push(UiFactEvent {
+                                    cursor: 0,
+                                    kind: "work.in_flight_irreversible".into(),
+                                    json: serde_json::json!({
+                                        "task_id": meta.task.id,
+                                        "reason": reason,
+                                    })
+                                    .to_string(),
+                                });
+                                revoked_any = true;
+                            }
+                        } else if self.r3_meta.mark_cancel_notified(meta.task.id) {
+                            facts.push(UiFactEvent {
+                                cursor: 0,
+                                kind: "work.cancel_task".into(),
+                                json: serde_json::json!({
+                                    "task_id": meta.task.id,
+                                    "reason": reason,
+                                })
+                                .to_string(),
+                            });
+                            revoked_any = true;
+                        }
+                    }
+                    HostWorkStatus::CancelRequested => {}
+                }
             }
             if newly_retarget_revoked {
                 facts.push(UiFactEvent {
@@ -9477,7 +9706,7 @@ impl TroveUiRoutes {
                 });
             }
         }
-        if prev != next || newly_retarget_revoked {
+        if prev != next || newly_retarget_revoked || revoked_any {
             let _ = self.session.republish_snapshot().await;
         }
     }
@@ -9499,6 +9728,11 @@ impl TroveUiRoutes {
 
     pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.session.facts_after(cursor)
+    }
+
+    /// R3 decoupled redacted pending-work update stream (never contains sensitive payloads).
+    pub fn pending_updates_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
+        self.session.pending_updates_json()
     }
 
     pub async fn dispatch_json(
@@ -9537,20 +9771,50 @@ impl TroveUiRoutes {
     /// Never contains raw subscribe URLs, tokens, or import payloads.
     pub fn pending_work_json(&self) -> Result<String, UiFfiError> {
         let _ = self.session.snapshot()?;
-        serde_json::to_string(&self.work_tracker.snapshot_entries())
+        let pending = self.session.pending_meta_raw().entries;
+        serde_json::to_string(&self.r3_meta.redacted_entries(&pending))
             .map_err(UiFfiError::serialization)
     }
 
-    /// Host-execution-only one-shot claim returning queued executable tasks
-    /// (`[{"task_id": u64, "work": RouteOpsWork}]`) strictly once while open and authorized.
-    /// Moves write-only subscribe URLs and import payloads out of Rust memory on claim.
+    /// Host-execution-only one-shot claim backed by R3 `Engine::claim_ready` + `ClaimAuthority`
+    /// returning queued executable tasks (`[{"task_id": u64, "work": RouteOpsWork}]`)
+    /// strictly once while open and authorized. Moves write-only subscribe URLs and import
+    /// payloads out of `rust-state`'s private vault on claim.
     pub async fn take_pending_work_json(&self) -> Result<String, UiFfiError> {
         let _ = self.session.snapshot()?;
-        let claimed = self
-            .work_tracker
-            .claim_pending_authorized(|| self.claim_permission_now());
-        let json = serde_json::to_string(&claimed).map_err(UiFfiError::serialization)?;
-        if !claimed.is_empty() {
+        if self.is_closed() {
+            return Ok("[]".into());
+        }
+        let allow_writes = self.can_manage_now();
+        self.r3_meta.authority.set_privileged(allow_writes);
+        let token = if allow_writes {
+            self.r3_meta.authority.privileged_token()
+        } else {
+            self.r3_meta.authority.token()
+        };
+        let claimed = match self.session.claim_ready(&token) {
+            Ok(list) => list,
+            Err(ClaimError::Closed | ClaimError::Unauthorized) => return Ok("[]".into()),
+            Err(_) => return Ok("[]".into()),
+        };
+        if claimed.is_empty() {
+            return Ok("[]".into());
+        }
+        let mut executable = Vec::with_capacity(claimed.len());
+        for item in claimed {
+            let task = item.task;
+            let work = item.into_payload();
+            let classified = classify_route_work(&work);
+            let expected = RouteOps::expected(&work);
+            self.r3_meta
+                .record_claimed_meta(task.id, classified.cancel_meta, expected);
+            executable.push(ClaimedWorkDirective {
+                task_id: task.id,
+                work,
+            });
+        }
+        let json = serde_json::to_string(&executable).map_err(UiFfiError::serialization)?;
+        if !executable.is_empty() {
             let _ = self.session.republish_snapshot().await;
         }
         Ok(json)
@@ -9561,34 +9825,46 @@ impl TroveUiRoutes {
         task_id: u64,
         reply_json: String,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let _settle_guard = self.work_tracker.enter_settlement();
+        let _settle_guard = self.r3_meta.enter_settlement();
         let _ = self.session.snapshot()?;
         let mut reply: RouteOpsReply = serde_json::from_str(&reply_json)
             .map_err(|err| UiFfiError::redacted_invalid_json("route reply", &err))?;
         sanitize_route_reply(&mut reply);
-        match self
-            .work_tracker
-            .take_claimed_reply(task_id, |expected| validate_route_reply(expected, &reply))
-        {
-            ClaimedReplyTake::Ready { tx } => {
-                if self.work_tracker.deliver_reply(task_id, tx, reply).await {
-                    return self.session.snapshot();
-                }
-                self.work_tracker.settle_if_present(task_id);
-                self.session.republish_snapshot().await
-            }
-            ClaimedReplyTake::SettleOnly => self.session.republish_snapshot().await,
-            ClaimedReplyTake::Unclaimed => Err(UiFfiError::PermissionDenied {
+        let task = self.task_ref(task_id);
+        match self.session.host_work_status_raw(task) {
+            None => Err(UiFfiError::NotFound {
+                message: format!("no active claimed route host task {task_id} awaiting completion"),
+            }),
+            Some(HostWorkStatus::Queued) => Err(UiFfiError::PermissionDenied {
                 message: format!(
                     "cannot complete unclaimed route host task {task_id}; claim via take_pending_work_json first"
                 ),
             }),
-            ClaimedReplyTake::UnknownOrReplayed => Err(UiFfiError::NotFound {
-                message: format!("no active claimed route host task {task_id} awaiting completion"),
-            }),
-            ClaimedReplyTake::MismatchedReply => Err(UiFfiError::invalid_input(format!(
-                "reply does not match expected route task {task_id}"
-            ))),
+            Some(HostWorkStatus::Claimed | HostWorkStatus::CancelRequested) => {
+                let Some((_, expected)) = self.r3_meta.get_claimed_meta(task_id) else {
+                    return Err(UiFfiError::NotFound {
+                        message: format!(
+                            "no active claimed route host task {task_id} awaiting completion"
+                        ),
+                    });
+                };
+                if !validate_route_reply(&expected, &reply) {
+                    return Err(UiFfiError::invalid_input(format!(
+                        "reply does not match expected route task {task_id}"
+                    )));
+                }
+                if self.session.disposition_raw(task) == Disposition::Outstanding {
+                    let _ = self
+                        .session
+                        .complete_and_acknowledge_raw(task, reply)
+                        .await?;
+                    self.r3_meta.clear_task(task_id);
+                    return self.session.snapshot();
+                }
+                let _ = self.session.acknowledge_cancelled_raw(task);
+                self.r3_meta.clear_task(task_id);
+                self.session.republish_snapshot().await
+            }
         }
     }
 
@@ -9598,16 +9874,80 @@ impl TroveUiRoutes {
         &self,
         task_id: u64,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let _settle_guard = self.work_tracker.enter_settlement();
+        let _settle_guard = self.r3_meta.enter_settlement();
         let _ = self.session.current_view()?;
-        let Some((meta, reply_tx)) = self.work_tracker.acknowledge_cancelled(task_id) else {
-            return Err(UiFfiError::NotFound {
-                message: format!("no active claimed host task {task_id} to acknowledge"),
-            });
-        };
-        if let Some(tx) = reply_tx {
-            let reply = meta.into_failed_reply(UiError::cancelled());
-            let _ = self.work_tracker.deliver_reply(task_id, tx, reply).await;
+        let task = self.task_ref(task_id);
+        match self.session.host_work_status_raw(task) {
+            None | Some(HostWorkStatus::Queued) => {
+                return Err(UiFfiError::NotFound {
+                    message: format!("no active claimed host task {task_id} to acknowledge"),
+                });
+            }
+            Some(HostWorkStatus::CancelRequested)
+                if self.session.disposition_raw(task) == Disposition::Retired =>
+            {
+                let _ = self.session.acknowledge_cancelled_raw(task);
+            }
+            Some(HostWorkStatus::Claimed | HostWorkStatus::CancelRequested) => {
+                let cancel_meta = self
+                    .r3_meta
+                    .get_claimed_meta(task_id)
+                    .map(|(m, _)| m)
+                    .unwrap_or(RouteCancelMeta {
+                        subscription_id: None,
+                    });
+                let reply = cancel_meta.into_failed_reply(UiError::cancelled());
+                if self.session.disposition_raw(task) == Disposition::Outstanding {
+                    let _ = self.session.complete_and_acknowledge_raw(task, reply).await;
+                } else {
+                    let _ = self.session.acknowledge_cancelled_raw(task);
+                }
+            }
+        }
+        self.r3_meta.clear_task(task_id);
+        self.session.republish_snapshot().await
+    }
+
+    /// R3 batch cancellation acknowledgement for multiple claimed/cancel-requested tasks.
+    pub async fn acknowledge_cancelled_batch(
+        &self,
+        task_ids: Vec<u64>,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let _settle_guard = self.r3_meta.enter_settlement();
+        let _ = self.session.current_view()?;
+        let mut retired_tasks = Vec::new();
+        let mut outstanding_tasks = Vec::new();
+        for task_id in task_ids {
+            let task = self.task_ref(task_id);
+            match self.session.host_work_status_raw(task) {
+                Some(HostWorkStatus::CancelRequested)
+                    if self.session.disposition_raw(task) == Disposition::Retired =>
+                {
+                    retired_tasks.push(task);
+                }
+                Some(HostWorkStatus::Claimed | HostWorkStatus::CancelRequested) => {
+                    outstanding_tasks.push(task);
+                }
+                _ => {}
+            }
+        }
+        if !retired_tasks.is_empty() {
+            let _ = self.session.acknowledge_cancelled_batch_raw(&retired_tasks);
+            for task in retired_tasks {
+                self.r3_meta.clear_task(task.id);
+            }
+        }
+        for task in outstanding_tasks {
+            let cancel_meta = self
+                .r3_meta
+                .get_claimed_meta(task.id)
+                .map(|(m, _)| m)
+                .unwrap_or(RouteCancelMeta {
+                    subscription_id: None,
+                });
+            let reply = cancel_meta.into_failed_reply(UiError::cancelled());
+            let _ = self.session.complete_and_acknowledge_raw(task, reply).await;
+            self.r3_meta.clear_task(task.id);
         }
         self.session.republish_snapshot().await
     }
@@ -9637,7 +9977,9 @@ impl ClosableSession for TroveUiRoutes {
 impl Drop for TroveUiRoutes {
     fn drop(&mut self) {
         self.drain.on_handle_drop();
-        if self.work_tracker.is_fully_settled() {
+        if self.session.unacknowledged_cancellations_raw().is_empty()
+            && self.r3_meta.in_flight_settlements.load(Ordering::Acquire) == 0
+        {
             let drain = self.drain.clone();
             let _ = rust_runtime::spawn(async move {
                 let _ = drain.close_with(|v| v.closed).await;
@@ -10954,13 +11296,12 @@ mod unit_tests {
         let snap_now = routes.snapshot().expect("snapshot").json;
         let pending_summary = routes.pending_work_json().expect("pending_work_json");
         let debug_dump = format!(
-            "{:?}",
-            *routes
-                .work_tracker
-                .entries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            "{:?} {:?}",
+            routes.session.pending_meta_raw(),
+            routes.r3_meta.authority.token(),
         );
+        // R3 private vault guarantees Engine::pending().work is completely empty for sensitive work!
+        assert_eq!(routes.session.pending_work_json().unwrap(), "[]");
 
         // NONE of the observable surfaces or Debug formatting may contain raw subscribe URL,
         // auth tokens, or import bytes!
@@ -11898,7 +12239,7 @@ mod unit_tests {
             requested_can_manage: subs_base.requested_can_manage,
             can_manage: subs_base.can_manage.clone(),
             revoked_by_retarget: AtomicBool::new(false),
-            work_tracker: subs_base.work_tracker.clone(),
+            r3_meta: subs_base.r3_meta.clone(),
             closed_flag: subs_base.closed_flag.clone(),
             drain: subs_base.drain.clone(),
             clock: {
@@ -12123,6 +12464,448 @@ mod unit_tests {
                 .any(|e| e.contains("unsettled claimed host task")),
             "expected explicit unsettled claimed host task error, got {app_report:?}"
         );
+        assert_eq!(lib.close().await.first_error, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave3a_coordinator_journal_column_prefs_portable_management_and_r3_r4_end_to_end() {
+        use std::sync::Mutex as StdMutex;
+        use trove_ui::{
+            ActionCategory, FrozenActionTarget, JournalCommandStatus, ListColumnPreferences,
+            ManagementTransportRequest, ManagementTransportResponse, OrdinaryJournalEntry,
+            PendingSaveAsCommand, PendingSaveAsKey, WorkspaceIntent,
+        };
+
+        struct FakeForeignStorage {
+            slots: StdMutex<BTreeMap<(String, String), String>>,
+        }
+        impl UiStoragePort for FakeForeignStorage {
+            fn load(&self, namespace: String, key: String) -> Result<Option<String>, UiFfiError> {
+                Ok(self.slots.lock().unwrap().get(&(namespace, key)).cloned())
+            }
+            fn save(
+                &self,
+                namespace: String,
+                key: String,
+                payload: Option<String>,
+            ) -> Result<(), UiFfiError> {
+                let mut guard = self.slots.lock().unwrap();
+                match payload.filter(|s| !s.is_empty()) {
+                    Some(v) => {
+                        guard.insert((namespace, key), v);
+                    }
+                    None => {
+                        guard.remove(&(namespace, key));
+                    }
+                }
+                Ok(())
+            }
+            fn compare_and_swap(
+                &self,
+                namespace: String,
+                key: String,
+                expected: Option<String>,
+                next: Option<String>,
+            ) -> Result<bool, UiFfiError> {
+                let mut guard = self.slots.lock().unwrap();
+                let cur = guard.get(&(namespace.clone(), key.clone())).cloned();
+                let exp = expected.filter(|s| !s.is_empty());
+                if cur != exp {
+                    return Ok(false);
+                }
+                match next.filter(|s| !s.is_empty()) {
+                    Some(v) => {
+                        guard.insert((namespace, key), v);
+                    }
+                    None => {
+                        guard.remove(&(namespace, key));
+                    }
+                }
+                Ok(true)
+            }
+        }
+
+        struct FakeTransport;
+        impl UiManagementTransportCallback for FakeTransport {
+            fn transport_kind(&self) -> String {
+                "web_worker_bridge".into()
+            }
+            fn execute_json(
+                &self,
+                request_json: String,
+                _cancellation: Arc<crate::MediaReadCancellation>,
+            ) -> BoxFuture<'_, Result<String, UiFfiError>> {
+                Box::pin(async move {
+                    let req: ManagementTransportRequest =
+                        serde_json::from_str(&request_json).map_err(UiFfiError::invalid_json)?;
+                    let resp = match req {
+                        ManagementTransportRequest::Subscription { .. } => {
+                            ManagementTransportResponse::Subscription {
+                                reply: Box::new(SubscriptionOpsReply::ProviderGroupsLoaded {
+                                    node_id: Some("node-w3a".into()),
+                                    groups: Vec::new(),
+                                }),
+                            }
+                        }
+                        ManagementTransportRequest::Route { .. } => {
+                            ManagementTransportResponse::Route {
+                                reply: Box::new(RouteOpsReply::RoutesLoaded {
+                                    catalog: RouteCatalogSnapshot::default(),
+                                    provider_overrides: Some(BTreeMap::new()),
+                                    frozen_active_routes: Some(BTreeMap::new()),
+                                }),
+                            }
+                        }
+                        ManagementTransportRequest::Activity { .. } => {
+                            ManagementTransportResponse::Activity {
+                                reply: Box::new(ActivityReply::JobsLoaded {
+                                    jobs: Vec::new(),
+                                    next_cursor: None,
+                                    append: false,
+                                }),
+                            }
+                        }
+                    };
+                    serde_json::to_string(&resp).map_err(UiFfiError::serialization)
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("w3a-lib");
+        let lib =
+            TroveLibrary::initialize_local(root.to_string_lossy().into_owned(), "ws-w3a".into())
+                .await
+                .expect("initialize_local");
+        let app = TroveUiApp::from_library(lib.clone(), "node-w3a".into(), None)
+            .expect("TroveUiApp::from_library");
+        app.set_management_authorization(true, false, Some("node-w3a".into()))
+            .await
+            .expect("set_management_authorization");
+
+        // 1. Unified foreign UiStoragePort -> Sink 9b column preferences + Sink 10a dual-class journal
+        let port = Arc::new(FakeForeignStorage {
+            slots: StdMutex::new(BTreeMap::new()),
+        });
+        app.attach_storage_port(port.clone())
+            .expect("attach_storage_port");
+        let mut prefs = ListColumnPreferences::default();
+        prefs.columns[0].width = 320.0;
+        app.save_list_column_preferences_json(
+            "view:recent_imports".into(),
+            serde_json::to_string(&prefs).unwrap(),
+        )
+        .expect("save column prefs");
+        let loaded_prefs_json = app
+            .load_list_column_preferences_json("view:recent_imports".into())
+            .expect("load column prefs")
+            .expect("some prefs");
+        let loaded_prefs: ListColumnPreferences = serde_json::from_str(&loaded_prefs_json).unwrap();
+        assert_eq!(loaded_prefs.columns[0].width, 320.0);
+
+        let journal = app
+            .open_command_journal_with_port(port.clone())
+            .expect("open_command_journal_with_port");
+        let ordinary_entry = OrdinaryJournalEntry {
+            command_id: "cmd-rate-99".into(),
+            workspace_id: "ws-w3a".into(),
+            category: ActionCategory::WorkWrite,
+            action_key: "work.rate".into(),
+            target_entity_id: "work-1".into(),
+            frozen: FrozenActionTarget {
+                target_entity_id: "work-1".into(),
+                binding_id: None,
+                expected_version: Some(vec![trove_core::ItemPeerVersion {
+                    peer_id: u64::MAX,
+                    counter: 3,
+                }]),
+                params: serde_json::json!({ "stars": 5 }),
+                previous_rating100: None,
+                active_filter_may_exclude: false,
+            },
+            idempotent_reconcilable: true,
+            created_at_ms: 1000,
+            status: JournalCommandStatus::Pending,
+            replay_intent: None,
+        };
+        journal
+            .record_ordinary_pending_json(serde_json::to_string(&ordinary_entry).unwrap())
+            .expect("record ordinary pending");
+        assert!(matches!(
+            journal.record_ordinary_pending_json(serde_json::to_string(&ordinary_entry).unwrap()),
+            Err(UiFfiError::Conflict { .. })
+        ));
+        let unknown_json = journal
+            .mark_all_ordinary_unknown_json("ws-w3a".into())
+            .expect("mark unknown");
+        assert!(unknown_json.contains("unknown_awaiting_reconcile"));
+        assert!(unknown_json.contains(&u64::MAX.to_string()));
+        assert_eq!(
+            journal
+                .remove_ordinary_commands("ws-w3a".into(), vec!["cmd-rate-99".into()])
+                .expect("remove ordinary"),
+            1
+        );
+
+        let save_key = PendingSaveAsKey::new("ws-w3a", Some("view-orig".into()));
+        let spec = app_builtin_views_with_refs(
+            &AppBuiltinMountRefs::default(),
+            CANONICAL_BUILTIN_SIMILAR_SEED.into(),
+        )
+        .into_iter()
+        .next()
+        .unwrap()
+        .spec;
+        let save_cmd = PendingSaveAsCommand {
+            command_id: "cmd-save-as-77".into(),
+            source_item_id: Some("view-orig".into()),
+            new_name: "Saved Copy".into(),
+            spec,
+            awaiting_reconcile: false,
+            reason: None,
+        };
+        let ticket_json = journal
+            .prepare_save_as_checkpoint_json(
+                "lib-w3a".into(),
+                "tok-1".into(),
+                serde_json::to_string(&save_key).unwrap(),
+                serde_json::to_string(&save_cmd).unwrap(),
+            )
+            .expect("prepare save-as checkpoint");
+        journal
+            .commit_save_as_checkpoint_json(ticket_json)
+            .expect("commit save-as checkpoint");
+        let recovered = journal
+            .find_save_as_by_command_id_json("lib-w3a".into(), "cmd-save-as-77".into())
+            .expect("find save-as")
+            .expect("recovered entry");
+        assert!(recovered.contains("cmd-save-as-77"));
+        assert!(
+            journal
+                .settle_save_as_command(
+                    "lib-w3a".into(),
+                    "ws-w3a".into(),
+                    Some("view-orig".into()),
+                    "cmd-save-as-77".into()
+                )
+                .expect("settle save-as")
+        );
+
+        // 2. TroveUiCoordinatorHandle (Sinks 1–5, 8, 9a + R2 CloseBarrier + R3 thumbnails)
+        let coord = app.open_coordinator(None, None).expect("open_coordinator");
+        let reconcile_json = coord.reconcile_panes_json().await.expect("reconcile_panes");
+        let reconcile_val: serde_json::Value = serde_json::from_str(&reconcile_json).unwrap();
+        assert!(
+            !reconcile_val["spawned_view_panes"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let coord_snap: serde_json::Value =
+            serde_json::from_str(&coord.snapshot_json().expect("coord snapshot")).unwrap();
+        let active_pane = coord_snap["active_view_pane_ids"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        coord
+            .report_pane_thumbnail_range(
+                active_pane.clone(),
+                0,
+                4,
+                2,
+                serde_json::to_string(&trove_ui::ThumbnailDerivationKind::VideoPoster).unwrap(),
+                serde_json::to_string(&trove_ui::ThumbnailPixelTier::Small).unwrap(),
+            )
+            .await
+            .expect("report_pane_thumbnail_range");
+        assert_eq!(coord.revoke_scoped_source("acct-1".into()).unwrap(), 0);
+        let coord_close = coord.close().await;
+        assert!(
+            coord_close.clean,
+            "coordinator close failed: {coord_close:?}"
+        );
+
+        // 3. TroveUiPortableManagement: BOTH R3 host-claim mode AND transport callback mode
+        let pm_claim = app
+            .open_portable_management(Some("node-w3a".into()))
+            .expect("open_portable_management");
+        assert_eq!(pm_claim.transport_kind(), "host_claim");
+        let mut pm_updates = pm_claim.pending_updates_json("routes".into());
+        pm_claim
+            .dispatch_routes_json(
+                serde_json::to_string(&RouteOpsIntent::SubscribeRouteFeed {
+                    subscription_id: "feed-pm".into(),
+                    url: "https://secret.example.invalid/tok=pm-secret".into(),
+                    first_port: 12000,
+                    fetch_route: RouteChoiceValue::Direct,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("dispatch routes");
+        let upd_ev = pm_updates.next().await.unwrap().expect("pending_update ok");
+        assert!(
+            !upd_ev.contains("pm-secret"),
+            "R3 pending_updates leaked secret: {upd_ev}"
+        );
+        let claimed_routes = pm_claim
+            .claim_ready_json("routes".into())
+            .expect("claim routes");
+        assert!(claimed_routes.contains("pm-secret"));
+        let claimed_arr: Vec<serde_json::Value> = serde_json::from_str(&claimed_routes).unwrap();
+        let tid = claimed_arr[0]["task_id"].as_u64().unwrap();
+        pm_claim
+            .complete_work_json(
+                "routes".into(),
+                tid,
+                serde_json::to_string(&RouteOpsReply::MutationSucceeded {
+                    subscription_id: Some("feed-pm".into()),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("complete claimed route");
+        drop(pm_updates);
+        assert!(pm_claim.close().await.clean);
+
+        let pm_transport = app
+            .open_portable_management_with_transport(
+                Some("node-w3a".into()),
+                Arc::new(FakeTransport),
+            )
+            .expect("open_portable_management_with_transport");
+        assert_eq!(pm_transport.transport_kind(), "web_worker_bridge");
+        pm_transport
+            .dispatch_routes_json(serde_json::to_string(&RouteOpsIntent::LoadRoutes).unwrap())
+            .await
+            .expect("transport LoadRoutes");
+        assert!(pm_transport.close().await.clean);
+
+        // 4. R3 Thumbnails tiered complete_and_acknowledge + batch ack & R4 Workspace debounce
+        let thumbs = app.open_thumbnails().expect("open_thumbnails");
+        let mut thumb_updates = thumbs.pending_updates_json();
+        thumbs
+            .dispatch_json(
+                serde_json::to_string(&ThumbnailIntent::SetViewport {
+                    viewport_id: "default".into(),
+                    generation: 1,
+                    visible: vec![trove_ui::ThumbnailRequest {
+                        key: ThumbnailKey {
+                            file_hash: "h1".into(),
+                            derivation_kind: trove_ui::ThumbnailDerivationKind::VideoPoster,
+                            pixel_tier: trove_ui::ThumbnailPixelTier::Small,
+                        },
+                        file_id: "f1".into(),
+                        expected_size: 100,
+                    }],
+                    prefetch: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("SetViewport");
+        let _ = thumb_updates
+            .next()
+            .await
+            .unwrap()
+            .expect("thumb update ok");
+        let pending_t: Vec<serde_json::Value> =
+            serde_json::from_str(&thumbs.pending_work_json().unwrap()).unwrap();
+        assert_eq!(pending_t.len(), 1);
+        let task_ref = UiTaskRef {
+            session_id: pending_t[0]["session_id"].as_str().unwrap().into(),
+            generation: pending_t[0]["generation"].as_u64().unwrap(),
+            task_id: pending_t[0]["task_id"].as_u64().unwrap(),
+        };
+        let auto_res = thumbs
+            .complete_and_acknowledge_work_json(
+                task_ref,
+                serde_json::to_string(&ThumbnailReply::Decoded {
+                    generation: 1,
+                    key: ThumbnailKey {
+                        file_hash: "h1".into(),
+                        derivation_kind: trove_ui::ThumbnailDerivationKind::VideoPoster,
+                        pixel_tier: trove_ui::ThumbnailPixelTier::Small,
+                    },
+                    lease_id: "lease-1".into(),
+                    decoded_bytes: 1024,
+                    cache_bytes: 512,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("complete_and_acknowledge DecodeThumbnail");
+        assert!(
+            auto_res.state.unacknowledged.is_empty(),
+            "non-lease DecodeThumbnail must auto-acknowledge in one round-trip"
+        );
+        // Now clear viewport to trigger `ReleaseLease` (`requires_two_phase_ack: true`),
+        // proving R3 tiered completion preserves two-phase receipt until `acknowledge_work_batch`!
+        thumbs
+            .dispatch_json(
+                serde_json::to_string(&ThumbnailIntent::SetViewport {
+                    viewport_id: "default".into(),
+                    generation: 2,
+                    visible: Vec::new(),
+                    prefetch: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("clear viewport");
+        let pending_rel: Vec<serde_json::Value> =
+            serde_json::from_str(&thumbs.pending_work_json().unwrap()).unwrap();
+        assert_eq!(pending_rel.len(), 1);
+        let rel_task = UiTaskRef {
+            session_id: pending_rel[0]["session_id"].as_str().unwrap().into(),
+            generation: pending_rel[0]["generation"].as_u64().unwrap(),
+            task_id: pending_rel[0]["task_id"].as_u64().unwrap(),
+        };
+        let lease_res = thumbs
+            .complete_and_acknowledge_work_json(
+                rel_task.clone(),
+                serde_json::to_string(&ThumbnailReply::LeaseReleased {
+                    lease_id: "lease-1".into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("complete ReleaseLease");
+        assert_eq!(
+            lease_res.state.unacknowledged,
+            vec![rel_task.clone()],
+            "two-phase lease task MUST remain unacknowledged until explicit acknowledge_work_batch"
+        );
+        assert_eq!(
+            thumbs
+                .acknowledge_work_batch(vec![rel_task])
+                .expect("acknowledge_work_batch"),
+            1
+        );
+        drop(thumb_updates);
+        let thumb_close = thumbs.close().await;
+        assert!(thumb_close.clean, "thumbs close failed: {thumb_close:?}");
+
+        let ws = app.open_workspace(None).expect("open_workspace");
+        ws.dispatch_json(
+            serde_json::to_string(&WorkspaceIntent::SetPaneZoomDebounced {
+                pane_id: "pane-1".into(),
+                zoom: 1.5,
+                delay_ms: Some(200),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("SetPaneZoomDebounced");
+        let flushed = ws
+            .dispatch_json(serde_json::to_string(&WorkspaceIntent::FlushDebouncedCommits).unwrap())
+            .await
+            .expect("FlushDebouncedCommits");
+        assert!(flushed.json.contains("\"pane-1\":1.5"));
+        assert!(ws.close().await.clean);
+
+        assert!(app.close().await.clean);
         assert_eq!(lib.close().await.first_error, None);
     }
 }

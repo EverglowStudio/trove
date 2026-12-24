@@ -4764,6 +4764,7 @@ async fn zero_counter_and_empty_versions_rejected_from_remote_watermark_confirma
         phase: ConnectionPhase::Connected,
         route_generation: 1,
         capabilities: Capabilities::none(),
+        capability_ceiling: Capabilities::all(),
         reconciling_commands: Default::default(),
         sync_commits: Default::default(),
         remote_confirmed_watermark: None,

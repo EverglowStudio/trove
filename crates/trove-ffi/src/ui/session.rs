@@ -11,8 +11,10 @@ use rust_runtime::{
     BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SharedTask, SyncOutsideWasm,
 };
 use rust_state::{
-    ActorError, Admission, Command, Effect, Engine, Event, EventLog, Input, Pending,
-    RuntimeFeature, Store, TaskId,
+    ActorError, Admission, ClaimAuthority, ClaimError, ClaimToken, ClaimedTask, CloseHandle,
+    Command, Decision, Disposition, Effect, Engine, Event, EventLog, HostWorkStatus,
+    MonotonicClock, Pending, PendingEvent, PendingMeta, PendingRemoval, PendingSnapshot,
+    PendingUpdate, RedactedPublication, RuntimeFeature, Store, TaskId, TaskRef, WorkClassification,
 };
 use serde::Serialize;
 use std::{
@@ -29,43 +31,189 @@ pub(crate) trait ClosableSession: SendOutsideWasm + SyncOutsideWasm {
     fn close_erased(&self) -> BoxFuture<'_, UiCloseReport>;
 }
 
-/// Observer for host-driven sessions whose work payloads may contain write-only
-/// secrets (subscribe URLs, tokens, import payloads) that must never enter
-/// `Engine`'s external `Pending` book, snapshots, or `facts()` streams.
-pub(super) trait PrivateWorkObserver<W>: SendOutsideWasm + SyncOutsideWasm {
-    fn on_effect_run(&self, id: TaskId, work: &W);
-    /// Returns `true` when `work.cancel_task` should be emitted to `facts()`.
-    fn on_effect_cancel(&self, id: TaskId) -> bool;
-    /// Updates tracker entries BEFORE snapshot projection so the new snapshot
-    /// omits the received task while including any follow-up `Effect::Run`.
-    fn on_received(&self, id: TaskId);
-    /// Signals completion waiters STRICTLY AFTER the updated snapshot and any
-    /// follow-up effects have been published.
-    fn after_published(&self, received_id: Option<TaskId>);
-    fn format_work_fact(&self, id: TaskId, work: &W) -> Option<UiFactEvent>;
+/// Serializable wire mirror of R3 `rust_state::HostWorkStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PendingWorkStatusWire {
+    Queued,
+    Claimed,
+    CancelRequested,
 }
 
-trait ViewProjector<V>: SendOutsideWasm {
-    fn project(&self, view: &V) -> Result<String, serde_json::Error>;
+impl From<HostWorkStatus> for PendingWorkStatusWire {
+    fn from(status: HostWorkStatus) -> Self {
+        match status {
+            HostWorkStatus::Queued => Self::Queued,
+            HostWorkStatus::Claimed => Self::Claimed,
+            HostWorkStatus::CancelRequested => Self::CancelRequested,
+        }
+    }
 }
 
-impl<V, F> ViewProjector<V> for F
+/// Serializable wire mirror of R3 `rust_state::PendingMeta` (never carries raw secrets).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct PendingWorkMetaWire {
+    pub task: UiTaskRef,
+    pub status: PendingWorkStatusWire,
+    pub sensitive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub privileged: bool,
+    pub irreversible_once_claimed: bool,
+    pub requires_two_phase_ack: bool,
+}
+
+impl PendingWorkMetaWire {
+    pub(super) fn from_meta(session: &str, meta: &PendingMeta) -> Self {
+        // When a private session stores allowlisted JSON in `meta.kind`, extract only its
+        // low-cardinality `kind` tag for the decoupled R3 metadata stream.
+        let safe_kind = meta.kind.as_deref().map(|raw| {
+            if raw.starts_with('{') {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
+                    .unwrap_or_else(|| "work".to_owned())
+            } else {
+                raw.to_owned()
+            }
+        });
+        Self {
+            task: UiTaskRef::new(session, meta.task),
+            status: meta.status.into(),
+            sensitive: meta.sensitive,
+            kind: safe_kind,
+            privileged: meta.privileged,
+            irreversible_once_claimed: meta.irreversible_once_claimed,
+            requires_two_phase_ack: meta.requires_two_phase_ack,
+        }
+    }
+}
+
+/// Serializable wire mirror of R3 `rust_state::PendingSnapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct PendingWorkSnapshotWire {
+    pub revision: u64,
+    pub cursor: u64,
+    pub entries: Vec<PendingWorkMetaWire>,
+}
+
+impl PendingWorkSnapshotWire {
+    pub(super) fn from_snapshot(session: &str, snap: &PendingSnapshot) -> Self {
+        Self {
+            revision: snap.revision,
+            cursor: snap.cursor,
+            entries: snap
+                .entries
+                .iter()
+                .map(|m| PendingWorkMetaWire::from_meta(session, m))
+                .collect(),
+        }
+    }
+}
+
+/// Serializable wire mirror of R3 `rust_state::PendingRemoval`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PendingWorkRemovalWire {
+    Completed,
+    CancelledUnclaimed,
+    CancelledAcknowledged,
+}
+
+impl From<PendingRemoval> for PendingWorkRemovalWire {
+    fn from(reason: PendingRemoval) -> Self {
+        match reason {
+            PendingRemoval::Completed => Self::Completed,
+            PendingRemoval::CancelledUnclaimed => Self::CancelledUnclaimed,
+            PendingRemoval::CancelledAcknowledged => Self::CancelledAcknowledged,
+        }
+    }
+}
+
+/// Serializable wire mirror of R3 `rust_state::PendingEvent`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub(super) enum PendingWorkEventWire {
+    Added {
+        meta: PendingWorkMetaWire,
+    },
+    Updated {
+        meta: PendingWorkMetaWire,
+    },
+    Removed {
+        task: UiTaskRef,
+        reason: PendingWorkRemovalWire,
+    },
+}
+
+/// Serializable wire mirror of R3 `rust_state::PendingUpdate` / `Event::Gap`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum PendingWorkUpdateWire {
+    Update {
+        cursor: u64,
+        revision: u64,
+        events: Vec<PendingWorkEventWire>,
+    },
+    DeliveryGap {
+        after: u64,
+        through: u64,
+    },
+}
+
+pub(super) fn format_pending_update_event(
+    session: &str,
+    event: Event<PendingUpdate>,
+) -> Result<String, UiFfiError> {
+    let wire = match event {
+        Event::Item { cursor, value } => PendingWorkUpdateWire::Update {
+            cursor,
+            revision: value.revision,
+            events: value
+                .events
+                .into_iter()
+                .map(|ev| match ev {
+                    PendingEvent::Added(meta) => PendingWorkEventWire::Added {
+                        meta: PendingWorkMetaWire::from_meta(session, &meta),
+                    },
+                    PendingEvent::Updated(meta) => PendingWorkEventWire::Updated {
+                        meta: PendingWorkMetaWire::from_meta(session, &meta),
+                    },
+                    PendingEvent::Removed { task, reason } => PendingWorkEventWire::Removed {
+                        task: UiTaskRef::new(session, task),
+                        reason: reason.into(),
+                    },
+                })
+                .collect(),
+        },
+        Event::Gap { after, through } => PendingWorkUpdateWire::DeliveryGap { after, through },
+    };
+    serde_json::to_string(&wire).map_err(UiFfiError::serialization)
+}
+
+trait RedactedViewProjector<V>: SendOutsideWasm {
+    fn project(&self, view: &V, pending: &[PendingMeta]) -> Result<String, serde_json::Error>;
+}
+
+impl<V, F> RedactedViewProjector<V> for F
 where
-    F: Fn(&V) -> Result<String, serde_json::Error> + SendOutsideWasm,
+    F: Fn(&V, &[PendingMeta]) -> Result<String, serde_json::Error> + SendOutsideWasm,
 {
-    fn project(&self, view: &V) -> Result<String, serde_json::Error> {
-        self(view)
+    fn project(&self, view: &V, pending: &[PendingMeta]) -> Result<String, serde_json::Error> {
+        self(view, pending)
     }
 }
 
 struct RepublishState<V> {
     view: V,
+    pending: Vec<PendingMeta>,
     sequence: u64,
     revision: u64,
     view_revision: u64,
+    pending_revision: u64,
     generation: fn(&V) -> u64,
     layout: Layout,
-    serialize: Box<dyn ViewProjector<V>>,
+    serialize: Box<dyn RedactedViewProjector<V>>,
     views: rows::Sender,
     facts: EventLog<UiFactEvent>,
     session: Arc<str>,
@@ -81,14 +229,14 @@ impl<V> RepublishState<V> {
             })?;
         let json = self
             .serialize
-            .project(&self.view)
+            .project(&self.view, &self.pending)
             .map_err(UiFfiError::serialization)?;
         let snapshot = UiSnapshotEnvelope {
             decision_json: None,
             sequence: self.sequence,
             revision: self.revision,
             view_revision: self.view_revision,
-            pending_revision: 0,
+            pending_revision: self.pending_revision,
             event_cursor: self.facts.cursor(),
             generation: (self.generation)(&self.view),
             json,
@@ -103,12 +251,17 @@ impl<V> RepublishState<V> {
         Ok(snapshot)
     }
 
-    fn publish_if_changed(&mut self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    fn publish_if_changed(
+        &mut self,
+        fresh_pending: PendingSnapshot,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let current = self.views.borrow().clone().ok_or(UiFfiError::Closed)?;
         let current_full = current.full_envelope();
+        self.pending = fresh_pending.entries;
+        self.pending_revision = fresh_pending.revision;
         let next_json = self
             .serialize
-            .project(&self.view)
+            .project(&self.view, &self.pending)
             .map_err(UiFfiError::serialization)?;
         if next_json == current_full.json {
             return Ok(current_full);
@@ -124,7 +277,7 @@ impl<V> RepublishState<V> {
             sequence: self.sequence,
             revision: self.revision,
             view_revision: self.view_revision,
-            pending_revision: 0,
+            pending_revision: self.pending_revision,
             event_cursor: self.facts.cursor(),
             generation: (self.generation)(&self.view),
             json: next_json,
@@ -144,6 +297,13 @@ pub(super) enum Delivery<S: RuntimeFeature> {
     Internal,
     Host {
         generation: fn(&S::Work) -> Option<u64>,
+        reserve: fn(&S, &S::Intent) -> usize,
+        reply_slots: fn(&S, &S::Reply) -> usize,
+        private_slots: fn(&S::Work) -> usize,
+    },
+    HostClassified {
+        generation: fn(&S::Work) -> Option<u64>,
+        classify: fn(&S::Work) -> WorkClassification,
         reserve: fn(&S, &S::Intent) -> usize,
         reply_slots: fn(&S, &S::Reply) -> usize,
         private_slots: fn(&S::Work) -> usize,
@@ -254,8 +414,36 @@ where
             + 'static,
         Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
     {
-        Self::start_from_store_with_notify(
+        Self::start_from_store_with_clock_and_notify(
             store,
+            MonotonicClock::default(),
+            generation,
+            serialize,
+            layout,
+            delivery,
+            |_| {},
+            driver,
+        )
+    }
+
+    pub(super) fn start_from_store_with_clock<Fut, Ser>(
+        store: Store<S>,
+        clock: MonotonicClock,
+        generation: fn(&S::View) -> u64,
+        serialize: Ser,
+        layout: Layout,
+        delivery: Delivery<S>,
+        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
+    ) -> Result<Self, UiFfiError>
+    where
+        Ser: Fn(&S::View, Directives<'_, S::Work>) -> Result<String, serde_json::Error>
+            + SendOutsideWasm
+            + 'static,
+        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
+    {
+        Self::start_from_store_with_clock_and_notify(
+            store,
+            clock,
             generation,
             serialize,
             layout,
@@ -267,6 +455,36 @@ where
 
     pub(super) fn start_from_store_with_notify<Fut, Ser, Notify>(
         store: Store<S>,
+        generation: fn(&S::View) -> u64,
+        serialize: Ser,
+        layout: Layout,
+        delivery: Delivery<S>,
+        on_notify: Notify,
+        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
+    ) -> Result<Self, UiFfiError>
+    where
+        Ser: Fn(&S::View, Directives<'_, S::Work>) -> Result<String, serde_json::Error>
+            + SendOutsideWasm
+            + 'static,
+        Notify: FnMut(&S::Work) + SendOutsideWasm + 'static,
+        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
+    {
+        Self::start_from_store_with_clock_and_notify(
+            store,
+            MonotonicClock::default(),
+            generation,
+            serialize,
+            layout,
+            delivery,
+            on_notify,
+            driver,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_from_store_with_clock_and_notify<Fut, Ser, Notify>(
+        store: Store<S>,
+        clock: MonotonicClock,
         generation: fn(&S::View) -> u64,
         serialize: Ser,
         layout: Layout,
@@ -285,7 +503,7 @@ where
         let session: Arc<str> = uuid.to_string().into();
         let owner = uuid.as_u128() as u64;
         let seq = store.sequence();
-        let mut builder = Engine::from_store(store)?.mailbox(64);
+        let mut builder = Engine::from_store(store)?.mailbox(64).clock(clock);
         let view = builder.view();
         let initial = UiSnapshotEnvelope {
             decision_json: None,
@@ -304,22 +522,43 @@ where
             )
             .map_err(UiFfiError::serialization)?,
         };
-        let is_host = matches!(delivery, Delivery::Host { .. });
-        if let Delivery::Host {
-            generation,
-            reserve,
-            reply_slots,
-            private_slots,
-        } = delivery
-        {
-            builder = builder
-                .external(
-                    owner,
-                    generation,
-                    NonZeroUsize::new(RECEIPT_CAPACITY).unwrap(),
-                )
-                .reserve_host(reserve)
-                .reserve_followups(reply_slots, private_slots);
+        let is_host = !matches!(delivery, Delivery::Internal);
+        match delivery {
+            Delivery::Internal => {}
+            Delivery::Host {
+                generation,
+                reserve,
+                reply_slots,
+                private_slots,
+            } => {
+                builder = builder
+                    .external(
+                        owner,
+                        generation,
+                        NonZeroUsize::new(RECEIPT_CAPACITY).unwrap(),
+                    )
+                    .pending_log(NonZeroUsize::new(EVENT_CAPACITY).unwrap())
+                    .reserve_host(reserve)
+                    .reserve_followups(reply_slots, private_slots);
+            }
+            Delivery::HostClassified {
+                generation,
+                classify,
+                reserve,
+                reply_slots,
+                private_slots,
+            } => {
+                builder = builder
+                    .external(
+                        owner,
+                        generation,
+                        NonZeroUsize::new(RECEIPT_CAPACITY).unwrap(),
+                    )
+                    .classify_host_work(classify)
+                    .pending_log(NonZeroUsize::new(EVENT_CAPACITY).unwrap())
+                    .reserve_host(reserve)
+                    .reserve_followups(reply_slots, private_slots);
+            }
         }
         let (tx, views) = watch::channel(Some(Frame::new(initial, layout, &session, None)?));
         let facts = EventLog::new(NonZeroUsize::new(EVENT_CAPACITY).unwrap());
@@ -423,11 +662,41 @@ where
             + 'static,
         Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
     {
+        Self::start_typed_from_store_with_clock(
+            store,
+            MonotonicClock::default(),
+            generation,
+            build_frame,
+            delivery,
+            driver,
+        )
+    }
+
+    pub(super) fn start_typed_from_store_with_clock<Fut, Build>(
+        store: Store<S>,
+        clock: MonotonicClock,
+        generation: fn(&S::View) -> u64,
+        build_frame: Build,
+        delivery: Delivery<S>,
+        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
+    ) -> Result<Self, UiFfiError>
+    where
+        Build: Fn(
+                FrameMeta,
+                &S::View,
+                Directives<'_, S::Work>,
+                &str,
+                Option<&Frame>,
+            ) -> Result<Arc<Frame>, UiFfiError>
+            + SendOutsideWasm
+            + 'static,
+        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
+    {
         let uuid = uuid::Uuid::now_v7();
         let session: Arc<str> = uuid.to_string().into();
         let owner = uuid.as_u128() as u64;
         let seq = store.sequence();
-        let mut builder = Engine::from_store(store)?.mailbox(64);
+        let mut builder = Engine::from_store(store)?.mailbox(64).clock(clock);
         let initial_meta = FrameMeta {
             sequence: seq,
             revision: 0,
@@ -446,22 +715,43 @@ where
             &session,
             None,
         )?;
-        let is_host = matches!(delivery, Delivery::Host { .. });
-        if let Delivery::Host {
-            generation,
-            reserve,
-            reply_slots,
-            private_slots,
-        } = delivery
-        {
-            builder = builder
-                .external(
-                    owner,
-                    generation,
-                    NonZeroUsize::new(RECEIPT_CAPACITY).unwrap(),
-                )
-                .reserve_host(reserve)
-                .reserve_followups(reply_slots, private_slots);
+        let is_host = !matches!(delivery, Delivery::Internal);
+        match delivery {
+            Delivery::Internal => {}
+            Delivery::Host {
+                generation,
+                reserve,
+                reply_slots,
+                private_slots,
+            } => {
+                builder = builder
+                    .external(
+                        owner,
+                        generation,
+                        NonZeroUsize::new(RECEIPT_CAPACITY).unwrap(),
+                    )
+                    .pending_log(NonZeroUsize::new(EVENT_CAPACITY).unwrap())
+                    .reserve_host(reserve)
+                    .reserve_followups(reply_slots, private_slots);
+            }
+            Delivery::HostClassified {
+                generation,
+                classify,
+                reserve,
+                reply_slots,
+                private_slots,
+            } => {
+                builder = builder
+                    .external(
+                        owner,
+                        generation,
+                        NonZeroUsize::new(RECEIPT_CAPACITY).unwrap(),
+                    )
+                    .classify_host_work(classify)
+                    .pending_log(NonZeroUsize::new(EVENT_CAPACITY).unwrap())
+                    .reserve_host(reserve)
+                    .reserve_followups(reply_slots, private_slots);
+            }
         }
         let (tx, views) = watch::channel(Some(initial_frame));
         let facts = EventLog::new(NonZeroUsize::new(EVENT_CAPACITY).unwrap());
@@ -541,27 +831,39 @@ where
         })
     }
 
-    /// Start a session backed by `Engine` whose host work is privately owned and
-    /// redacted by `observer`. `Engine` never retains work in its external `Pending`
-    /// book, and `facts()`/`snapshot()` only ever receive observer-redacted payloads.
-    pub(super) fn start_private_host<Fut, Ser>(
+    /// Start an R3-converged sensitive host session backed directly by `rust-state`'s
+    /// `Engine::external` + `classify_host_work` + `claim_authority` + `pending_log` +
+    /// `observe_redacted`. Sensitive payloads live exclusively inside `rust-state`'s
+    /// private vault, never enter `Pending::work` or `observe`, and are retrievable
+    /// strictly once via authorized `claim_ready`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_r3_private_host<Ser, Obs>(
         store: Store<S>,
         generation: fn(&S::View) -> u64,
+        classify: fn(&S::Work) -> WorkClassification,
+        authority: ClaimAuthority,
         serialize: Ser,
         layout: Layout,
-        observer: Arc<dyn PrivateWorkObserver<S::Work>>,
-        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
+        mut on_redacted_commit: Obs,
     ) -> Result<Self, UiFfiError>
     where
         S::View: Clone,
-        Ser: Fn(&S::View) -> Result<String, serde_json::Error> + SendOutsideWasm + 'static,
-        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
+        Ser: Fn(&S::View, &[PendingMeta]) -> Result<String, serde_json::Error>
+            + SendOutsideWasm
+            + 'static,
+        Obs: FnMut(&RedactedPublication<'_, S>, &EventLog<UiFactEvent>) + SendOutsideWasm + 'static,
     {
         let uuid = uuid::Uuid::now_v7();
         let session: Arc<str> = uuid.to_string().into();
         let owner = uuid.as_u128() as u64;
         let seq = store.sequence();
-        let builder = Engine::from_store(store)?.mailbox(64);
+        let capacity = NonZeroUsize::new(RECEIPT_CAPACITY).unwrap();
+        let builder = Engine::from_store(store)?
+            .mailbox(64)
+            .external(owner, |_| Some(1), capacity)
+            .classify_host_work(classify)
+            .claim_authority(authority)
+            .pending_log(NonZeroUsize::new(EVENT_CAPACITY).unwrap());
         let initial_view = builder.view().clone();
         let initial = UiSnapshotEnvelope {
             decision_json: None,
@@ -571,15 +873,17 @@ where
             pending_revision: 0,
             event_cursor: 0,
             generation: generation(&initial_view),
-            json: serialize(&initial_view).map_err(UiFfiError::serialization)?,
+            json: serialize(&initial_view, &[]).map_err(UiFfiError::serialization)?,
         };
         let (tx, views) = watch::channel(Some(Frame::new(initial, layout, &session, None)?));
         let facts = EventLog::new(NonZeroUsize::new(EVENT_CAPACITY).unwrap());
         let republish = Arc::new(Mutex::new(RepublishState {
             view: initial_view,
+            pending: Vec::new(),
             sequence: seq,
             revision: 0,
             view_revision: 0,
+            pending_revision: 0,
             generation,
             layout,
             serialize: Box::new(serialize),
@@ -593,9 +897,8 @@ where
         };
         let obs_republish = republish.clone();
         let engine = builder
-            .observe(move |frame| {
-                let batch = frame.batch;
-                for fact in &batch.step.facts {
+            .observe_redacted(move |frame| {
+                for fact in frame.facts {
                     let value =
                         serde_json::to_value(fact).map_err(|_| ActorError::ExecutorStopped)?;
                     let kind = value
@@ -605,59 +908,23 @@ where
                         .to_owned();
                     output.publish_event(kind, value.to_string());
                 }
-                let mut tracker_changed = false;
-                let mut received_id = None;
-                if let Input::Receive { id, .. } = &batch.input
-                    && matches!(batch.step.admission, Admission::Applied | Admission::Stale)
-                {
-                    observer.on_received(*id);
-                    received_id = Some(*id);
-                    tracker_changed = true;
-                }
-                for effect in &batch.step.effects {
-                    match effect {
-                        Effect::Cancel { id } => {
-                            if observer.on_effect_cancel(*id) {
-                                output.publish_event(
-                                    "work.cancel_task".into(),
-                                    serde_json::json!({
-                                        "task_id": id,
-                                        "reason": "cancelled",
-                                    })
-                                    .to_string(),
-                                );
-                            }
-                            tracker_changed = true;
-                        }
-                        Effect::Run { id, work } => {
-                            observer.on_effect_run(*id, work);
-                            if let Some(ev) = observer.format_work_fact(*id, work) {
-                                output.publish_event(ev.kind, ev.json);
-                            }
-                            tracker_changed = true;
-                        }
-                        Effect::Notify { work } => {
-                            if let Some(ev) = observer.format_work_fact(0, work) {
-                                output.publish_event(ev.kind, ev.json);
-                            }
-                        }
-                    }
-                }
+                on_redacted_commit(&frame, &output.facts);
                 {
                     let mut state = obs_republish.lock().unwrap_or_else(|err| err.into_inner());
-                    state.view = batch.view.clone();
-                    state.sequence = batch.step.seq;
-                    state.view_revision = batch.revision;
-                    if batch.changed || tracker_changed {
+                    state.view = frame.view.clone();
+                    state.pending = frame.pending.to_vec();
+                    state.sequence = frame.sequence;
+                    state.view_revision = frame.revision;
+                    state.pending_revision = frame.pending_revision;
+                    if frame.changed || frame.pending_changed {
                         state
                             .publish_now(&output.views)
                             .map_err(|_| ActorError::ExecutorStopped)?;
                     }
                 }
-                observer.after_published(received_id);
                 Ok(())
             })
-            .start(driver)?;
+            .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })?;
         Ok(Self {
             engine: Arc::new(engine),
             session,
@@ -674,14 +941,19 @@ where
         let Some(republish) = self.republish.clone() else {
             return self.snapshot();
         };
+        let fresh_pending = self.engine.pending_meta();
         self.engine
             .request(Command::Inspect, move |_, _| {
                 republish
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
-                    .publish_if_changed()
+                    .publish_if_changed(fresh_pending)
             })
             .await?
+    }
+
+    pub(super) fn owner_id(&self) -> u64 {
+        self.owner
     }
 
     pub(super) fn set_metrics_enabled(&self, enabled: bool) {
@@ -757,6 +1029,75 @@ where
     }
     pub(super) fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.facts_after(self.facts.cursor())
+    }
+
+    // ---- R3 Redacted Pending Metadata, Decoupled Updates & Batch Ack ----
+
+    pub(super) fn pending_meta_raw(&self) -> PendingSnapshot {
+        self.engine.pending_meta()
+    }
+
+    pub(super) fn pending_meta_json(&self) -> Result<String, UiFfiError> {
+        let _ = self.snapshot()?;
+        let snap = self.engine.pending_meta();
+        let wire = PendingWorkSnapshotWire::from_snapshot(&self.session, &snap);
+        serde_json::to_string(&wire).map_err(UiFfiError::serialization)
+    }
+
+    pub(super) fn pending_updates_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
+        let session = self.session.clone();
+        let owner = Arc::downgrade(&self.engine);
+        Box::pin(self.engine.pending_updates().map(move |event| {
+            if matches!(event, Event::Gap { .. })
+                && let Some(engine) = owner.upgrade()
+            {
+                engine.delivery_gap(false);
+            }
+            format_pending_update_event(&session, event)
+        }))
+    }
+
+    pub(super) fn claim_ready(
+        &self,
+        auth: &ClaimToken,
+    ) -> Result<Vec<ClaimedTask<S::Work>>, ClaimError> {
+        self.engine.claim_ready(auth)
+    }
+
+    pub(super) fn host_work_status_raw(&self, task: TaskRef) -> Option<HostWorkStatus> {
+        self.engine.host_work_status(task)
+    }
+
+    pub(super) fn disposition_raw(&self, task: TaskRef) -> Disposition {
+        self.engine.disposition(task)
+    }
+
+    pub(super) fn unacknowledged_cancellations_raw(&self) -> Vec<TaskRef> {
+        self.engine.unacknowledged_cancellations()
+    }
+
+    pub(super) fn acknowledge_cancelled_raw(&self, task: TaskRef) -> bool {
+        self.engine.acknowledge_cancelled(task)
+    }
+
+    pub(super) fn acknowledge_cancelled_batch_raw(&self, tasks: &[TaskRef]) -> usize {
+        self.engine.acknowledge_cancelled_batch(tasks)
+    }
+
+    pub(super) async fn complete_and_acknowledge_raw(
+        &self,
+        task: TaskRef,
+        reply: S::Reply,
+    ) -> Result<Decision<S::Fact>, ActorError> {
+        self.engine.complete_and_acknowledge(task, reply).await
+    }
+
+    pub(super) fn begin_close_raw(&self) -> CloseHandle {
+        self.engine.begin_close()
+    }
+
+    pub(super) fn force_cancel_raw(&self) {
+        self.engine.cancel();
     }
 
     async fn request(
@@ -842,6 +1183,35 @@ where
         })?;
         Ok(UiWorkResult { disposition, state })
     }
+    /// R3 tiered completion: completes and auto-acknowledges non-lease host tasks in one
+    /// round-trip while preserving strict two-phase receipts for `requires_two_phase_ack` tasks.
+    pub(super) async fn receive_and_acknowledge(
+        &self,
+        task: UiTaskRef,
+        reply: S::Reply,
+    ) -> Result<UiWorkResult, UiFfiError> {
+        let id = task.resolve(&self.session, self.owner)?;
+        let decision = match self.engine.complete_and_acknowledge(id, reply).await {
+            Ok(decision) => decision,
+            Err(ActorError::Cancelled)
+                if self.close.get().is_some()
+                    && self.engine.disposition(id) == rust_state::Disposition::Retired =>
+            {
+                return Err(UiFfiError::Closed);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let disposition =
+            decision
+                .disposition
+                .map(Into::into)
+                .ok_or_else(|| UiFfiError::Internal {
+                    message: "missing host disposition".into(),
+                })?;
+        let mut state = self.reconcile().await?;
+        state.snapshot.respond(&decision)?;
+        Ok(UiWorkResult { disposition, state })
+    }
     pub(super) async fn reconcile(&self) -> Result<UiWorkState, UiFfiError> {
         Ok(self.request(Command::Inspect).await?.0)
     }
@@ -859,6 +1229,17 @@ where
             self.acknowledged.send_replace(());
         }
         Ok(removed)
+    }
+    pub(super) fn acknowledge_batch(&self, tasks: &[UiTaskRef]) -> Result<u32, UiFfiError> {
+        let mut resolved = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            resolved.push(task.resolve(&self.session, self.owner)?);
+        }
+        let acked = self.engine.acknowledge_batch(&resolved);
+        if acked > 0 {
+            self.acknowledged.send_replace(());
+        }
+        Ok(u32::try_from(acked).unwrap_or(u32::MAX))
     }
     pub(super) fn pending_work_json(&self) -> Result<String, UiFfiError> {
         let pending = self.engine.pending();

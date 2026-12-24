@@ -4078,6 +4078,16 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                 },
             }
         }
+        ViewWork::SearchDebounceTimer {
+            generation,
+            deadline,
+            ..
+        } => {
+            if deadline.delay_ms > 0 {
+                rust_runtime::sleep(std::time::Duration::from_millis(deadline.delay_ms)).await;
+            }
+            ViewReply::SearchDebounceFired { generation }
+        }
     }
 }
 

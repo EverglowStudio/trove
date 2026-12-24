@@ -4655,6 +4655,7 @@ dependencies = [
  "hex",
  "jiff",
  "pinyin-converter",
+ "rust-state",
  "serde",
  "serde_json",
  "tempfile",

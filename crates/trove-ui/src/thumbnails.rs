@@ -5,10 +5,20 @@
 //! (cancel prefetch -> evict off-screen leases -> reclaim rebuildable cache) while ALWAYS
 //! protecting foreground heavy media players (`max_active_players = 2`).
 
-use crate::error::UiError;
+use crate::error::{PaneId, UiError};
 use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Per-pane thumbnail viewport slice aggregated deterministically by `ThumbnailWindowSession` (Sink 5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneThumbnailViewport {
+    pub pane_id: PaneId,
+    pub generation: u64,
+    pub visible: Vec<ThumbnailRequest>,
+    pub prefetch: Vec<ThumbnailRequest>,
+}
 
 /// Default maximum protected foreground heavy media players (§07).
 pub const DEFAULT_MAX_ACTIVE_PLAYERS: usize = 2;
@@ -136,6 +146,8 @@ pub struct ThumbnailWindowSnapshot {
     pub active_players: usize,
     pub visible_keys: Vec<ThumbnailKey>,
     pub prefetch_keys: Vec<ThumbnailKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_pane_ids: Vec<PaneId>,
     pub ready_leases: BTreeMap<ThumbnailKey, OutputLease>,
     pub in_flight_visible: usize,
     pub in_flight_prefetch: usize,
@@ -156,6 +168,18 @@ pub enum ThumbnailIntent {
         generation: u64,
         visible: Vec<ThumbnailRequest>,
         prefetch: Vec<ThumbnailRequest>,
+    },
+    /// Report a single pane's visible + prefetch slice for multi-pane Rust aggregation (Sink 5).
+    /// Each pane reports ONLY its own visible range; Rust deterministically merges across panes.
+    SetPaneViewport {
+        pane_id: PaneId,
+        generation: u64,
+        visible: Vec<ThumbnailRequest>,
+        prefetch: Vec<ThumbnailRequest>,
+    },
+    /// Remove a closed or hidden pane's viewport slice and recompute the aggregated window.
+    RemovePaneViewport {
+        pane_id: PaneId,
     },
     /// Update count of active foreground heavy media players (capped to `budget.max_active_players`).
     SetActivePlayers {
@@ -260,6 +284,7 @@ pub struct ThumbnailWindowSession {
     generation: u64,
     budget: ResourceBudget,
     active_players: usize,
+    pane_viewports: BTreeMap<PaneId, PaneThumbnailViewport>,
     visible_order: Vec<ThumbnailRequest>,
     prefetch_order: Vec<ThumbnailRequest>,
     visible_set: BTreeSet<ThumbnailKey>,
@@ -293,7 +318,10 @@ impl ThumbnailWindowSession {
     pub fn handoff_slots(&self, intent: &ThumbnailIntent) -> usize {
         let burst = self.host_slots(intent);
         let budget = match intent {
-            ThumbnailIntent::SetViewport { .. } | ThumbnailIntent::RetryFailed => &self.budget,
+            ThumbnailIntent::SetViewport { .. }
+            | ThumbnailIntent::SetPaneViewport { .. }
+            | ThumbnailIntent::RemovePaneViewport { .. }
+            | ThumbnailIntent::RetryFailed => &self.budget,
             ThumbnailIntent::UpdateBudget { budget } => budget,
             _ => return burst,
         };
@@ -346,9 +374,10 @@ impl ThumbnailWindowSession {
         };
         match intent {
             ThumbnailIntent::SetActivePlayers { .. } => 0,
-            ThumbnailIntent::SetViewport { .. } | ThumbnailIntent::RetryFailed => {
-                leases.saturating_add(decodes(&self.budget))
-            }
+            ThumbnailIntent::SetViewport { .. }
+            | ThumbnailIntent::SetPaneViewport { .. }
+            | ThumbnailIntent::RemovePaneViewport { .. }
+            | ThumbnailIntent::RetryFailed => leases.saturating_add(decodes(&self.budget)),
             ThumbnailIntent::InvalidateHashes { .. } | ThumbnailIntent::ApplyBudgetPressure => {
                 leases.saturating_add(cache)
             }
@@ -388,6 +417,7 @@ impl ThumbnailWindowSession {
             generation: 0,
             budget,
             active_players: 0,
+            pane_viewports: BTreeMap::new(),
             visible_order: Vec::new(),
             prefetch_order: Vec::new(),
             visible_set: BTreeSet::new(),
@@ -416,6 +446,95 @@ impl ThumbnailWindowSession {
 
     pub fn active_players(&self) -> usize {
         self.active_players
+    }
+
+    fn apply_merged_viewport(
+        &mut self,
+        viewport_changed: bool,
+        generation_changed: bool,
+        new_visible_order: Vec<ThumbnailRequest>,
+        new_visible_set: BTreeSet<ThumbnailKey>,
+        new_prefetch_order: Vec<ThumbnailRequest>,
+        new_prefetch_set: BTreeSet<ThumbnailKey>,
+        cx: &mut Context<ThumbnailWork, ThumbnailFact>,
+    ) {
+        if generation_changed {
+            self.failed_keys.clear();
+            self.retry_counts.clear();
+            self.evicted_prefetch_keys.clear();
+            self.prefetch_suspended = false;
+        }
+        self.visible_order = new_visible_order;
+        self.visible_set = new_visible_set;
+        self.prefetch_order = new_prefetch_order;
+        self.prefetch_set = new_prefetch_set;
+
+        // Cancel any in-flight decode not wanted by the new viewport (and ALL on empty visible!).
+        let obsolete_keys: Vec<ThumbnailKey> = self
+            .in_flight
+            .keys()
+            .filter(|k| {
+                viewport_changed
+                    || self.visible_set.is_empty()
+                    || (!self.visible_set.contains(*k) && !self.prefetch_set.contains(*k))
+            })
+            .cloned()
+            .collect();
+        for key in obsolete_keys {
+            if let Some(dec) = self.in_flight.remove(&key) {
+                cx.cancel(dec.task_id);
+                self.cancelled_obsolete_count = self.cancelled_obsolete_count.saturating_add(1);
+            }
+        }
+
+        // Promote any in-flight prefetch now visible.
+        for (key, dec) in &mut self.in_flight {
+            if self.visible_set.contains(key) {
+                dec.priority = ThumbnailPriority::Visible;
+            }
+        }
+
+        // On empty visible set, immediately release off-screen leases too!
+        let force_offscreen = self.visible_set.is_empty();
+        let _ = self.evict_offscreen_leases(force_offscreen, cx);
+
+        self.schedule_pending(cx);
+    }
+
+    fn reconcile_pane_viewports(&mut self, cx: &mut Context<ThumbnailWork, ThumbnailFact>) {
+        // Deterministic multi-pane aggregation: Visible from ANY pane always precedes Prefetch.
+        let mut new_visible_order = Vec::new();
+        let mut new_visible_set = BTreeSet::new();
+        for pane in self.pane_viewports.values() {
+            for req in &pane.visible {
+                if new_visible_set.insert(req.key.clone()) {
+                    new_visible_order.push(req.clone());
+                }
+            }
+        }
+        let mut new_prefetch_order = Vec::new();
+        let mut new_prefetch_set = BTreeSet::new();
+        if !new_visible_set.is_empty() {
+            for pane in self.pane_viewports.values() {
+                for req in &pane.prefetch {
+                    if !new_visible_set.contains(&req.key)
+                        && new_prefetch_set.insert(req.key.clone())
+                    {
+                        new_prefetch_order.push(req.clone());
+                    }
+                }
+            }
+        }
+        self.generation = self.generation.saturating_add(1);
+        self.apply_merged_viewport(
+            false,
+            true,
+            new_visible_order,
+            new_visible_set,
+            new_prefetch_order,
+            new_prefetch_set,
+            cx,
+        );
     }
 
     fn touch_lease_lru(&mut self, key: &ThumbnailKey) {
@@ -736,6 +855,7 @@ impl Feature for ThumbnailWindowSession {
             active_players: self.active_players,
             visible_keys: self.visible_order.iter().map(|r| r.key.clone()).collect(),
             prefetch_keys: self.prefetch_order.iter().map(|r| r.key.clone()).collect(),
+            active_pane_ids: self.pane_viewports.keys().cloned().collect(),
             ready_leases: self.ready_leases.clone(),
             in_flight_visible,
             in_flight_prefetch,
@@ -804,16 +924,11 @@ impl Feature for ThumbnailWindowSession {
                     if *generation < self.generation && *viewport_id == self.viewport_id {
                         return;
                     }
+                    self.pane_viewports.clear();
                     let viewport_changed = *viewport_id != self.viewport_id;
                     let generation_changed = *generation > self.generation || viewport_changed;
                     self.viewport_id = viewport_id.clone();
                     self.generation = *generation;
-                    if generation_changed {
-                        self.failed_keys.clear();
-                        self.retry_counts.clear();
-                        self.evicted_prefetch_keys.clear();
-                        self.prefetch_suspended = false;
-                    }
 
                     // Deduplicate by `(file_hash, derivation_kind, pixel_tier)`:
                     // Visible ALWAYS takes precedence over Prefetch!
@@ -835,45 +950,46 @@ impl Feature for ThumbnailWindowSession {
                             }
                         }
                     }
-
-                    self.visible_order = new_visible_order;
-                    self.visible_set = new_visible_set;
-                    self.prefetch_order = new_prefetch_order;
-                    self.prefetch_set = new_prefetch_set;
-
-                    // Cancel any in-flight decode not wanted by the new viewport (and ALL on empty visible!).
-                    let obsolete_keys: Vec<ThumbnailKey> = self
-                        .in_flight
-                        .keys()
-                        .filter(|k| {
-                            viewport_changed
-                                || self.visible_set.is_empty()
-                                || (!self.visible_set.contains(*k)
-                                    && !self.prefetch_set.contains(*k))
-                        })
-                        .cloned()
-                        .collect();
-                    for key in obsolete_keys {
-                        if let Some(dec) = self.in_flight.remove(&key) {
-                            cx.cancel(dec.task_id);
-                            self.cancelled_obsolete_count =
-                                self.cancelled_obsolete_count.saturating_add(1);
-                        }
+                    self.apply_merged_viewport(
+                        viewport_changed,
+                        generation_changed,
+                        new_visible_order,
+                        new_visible_set,
+                        new_prefetch_order,
+                        new_prefetch_set,
+                        cx,
+                    );
+                }
+                ThumbnailIntent::SetPaneViewport {
+                    pane_id,
+                    generation,
+                    visible,
+                    prefetch,
+                } => {
+                    if let Some(existing) = self.pane_viewports.get(pane_id)
+                        && *generation < existing.generation
+                    {
+                        return;
                     }
-
-                    // Promote any in-flight prefetch now visible.
-                    for (key, dec) in &mut self.in_flight {
-                        if self.visible_set.contains(key) {
-                            dec.priority = ThumbnailPriority::Visible;
-                            // Preserve the issuing generation until its reply is consumed.
-                        }
+                    if visible.is_empty() && prefetch.is_empty() {
+                        self.pane_viewports.remove(pane_id);
+                    } else {
+                        self.pane_viewports.insert(
+                            pane_id.clone(),
+                            PaneThumbnailViewport {
+                                pane_id: pane_id.clone(),
+                                generation: *generation,
+                                visible: visible.clone(),
+                                prefetch: prefetch.clone(),
+                            },
+                        );
                     }
-
-                    // On empty visible set, immediately release off-screen leases too!
-                    let force_offscreen = self.visible_set.is_empty();
-                    let _ = self.evict_offscreen_leases(force_offscreen, cx);
-
-                    self.schedule_pending(cx);
+                    self.reconcile_pane_viewports(cx);
+                }
+                ThumbnailIntent::RemovePaneViewport { pane_id } => {
+                    if self.pane_viewports.remove(pane_id).is_some() {
+                        self.reconcile_pane_viewports(cx);
+                    }
                 }
                 ThumbnailIntent::SetActivePlayers { active_players } => {
                     self.active_players = (*active_players).min(self.budget.max_active_players);
@@ -977,6 +1093,7 @@ impl Feature for ThumbnailWindowSession {
                     for key in lease_keys {
                         let _ = self.release_lease_by_key(&key, cx);
                     }
+                    self.pane_viewports.clear();
                     self.visible_order.clear();
                     self.visible_set.clear();
                     self.prefetch_order.clear();
