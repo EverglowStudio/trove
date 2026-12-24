@@ -154,7 +154,7 @@ impl ObservationWatermark {
 /// monotonic execution generations `(generation, attempt)` and retiring superseded
 /// observation IDs (P1-11).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ObservationGuard {
+pub struct ObservationGuard {
     active: Option<ObservationWatermark>,
     retired_ids: BTreeSet<String>,
     retired_order: VecDeque<String>,
@@ -185,7 +185,21 @@ impl ObservationGuard {
             .or_insert((generation, attempt));
     }
 
-    fn accept(&mut self, incoming: &ObservationWatermark) -> bool {
+    /// A progress-only stream publishes each sample once. Activity can also
+    /// receive new lifecycle metadata for the same sample and uses `accept`.
+    pub fn accept_distinct(&mut self, incoming: &ObservationWatermark) -> bool {
+        if self.active.as_ref().is_some_and(|current| {
+            current.generation == incoming.generation
+                && current.attempt == incoming.attempt
+                && current.observation_id == incoming.observation_id
+                && current.sequence == incoming.sequence
+        }) {
+            return false;
+        }
+        self.accept(incoming)
+    }
+
+    pub fn accept(&mut self, incoming: &ObservationWatermark) -> bool {
         // 1. Strictly reject any frame from a retired observation identity!
         if !incoming.observation_id.is_empty()
             && self.retired_ids.contains(&incoming.observation_id)
@@ -883,6 +897,8 @@ impl ViewThisBatchState {
 struct SharedObservationEntry {
     observers: BTreeSet<String>,
     watch_task: Option<TaskId>,
+    watch_generation: u64,
+    recovery_task: Option<TaskId>,
     disconnected_at_ms: Option<u64>,
     last_frame_received_at_ms: Option<u64>,
     last_server_sampled_at_ms: Option<u64>,
@@ -895,6 +911,7 @@ struct SharedObservationEntry {
 #[serde(deny_unknown_fields)]
 pub struct ActivitySnapshot {
     pub node_id: String,
+    pub can_control_jobs: bool,
     pub workspace_id: String,
     pub jobs: Vec<JobRowState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -951,17 +968,20 @@ pub enum ActivityIntent {
     },
     /// Deliver one live `JobProgress` sample from the shared watch stream.
     ReceiveProgressFrame {
+        watch_generation: u64,
         key: JobObservationKey,
         progress: Box<JobProgressView>,
         active_targets: Vec<JobTargetRowState>,
     },
     /// Mark a watch stream disconnected; starts disconnect staleness check (`<= 1000ms`) and durable recovery.
     StreamDisconnected {
+        watch_generation: u64,
         key: JobObservationKey,
     },
     /// Normal stream EOF after `Completed` or `InactiveUnobserved` observation status (P1-13).
     /// NEVER treated as a transport disconnect and NEVER triggers a `Watch -> GetJob -> Watch` loop.
     StreamCompleted {
+        watch_generation: u64,
         key: JobObservationKey,
         status: ObservationLifecycleStatus,
     },
@@ -1016,9 +1036,11 @@ pub enum ActivityWork {
         limit: u32,
     },
     StartWatchJobProgress {
+        watch_generation: u64,
         key: JobObservationKey,
     },
     StopWatchJobProgress {
+        watch_generation: u64,
         key: JobObservationKey,
     },
     ReadDurableJobState {
@@ -1031,14 +1053,17 @@ pub enum ActivityWork {
         limit: u32,
     },
     PauseJob {
+        node_id: String,
         workspace_id: String,
         run_command_id: String,
     },
     ResumeJob {
+        node_id: String,
         workspace_id: String,
         run_command_id: String,
     },
     CancelJob {
+        node_id: String,
         workspace_id: String,
         run_command_id: String,
     },
@@ -1153,6 +1178,7 @@ pub struct ActivitySession {
     provider_filter: Option<String>,
     origin_filter: Option<String>,
     observations: BTreeMap<JobObservationKey, SharedObservationEntry>,
+    watches: rust_state::Subscriptions<JobObservationKey>,
     job_observation_guards: BTreeMap<String, ObservationGuard>,
     target_observation_guards: BTreeMap<(String, String), ObservationGuard>,
     /// Tracks target keys currently present in the latest live `active_targets` slice per job
@@ -1172,6 +1198,13 @@ pub struct ActivitySession {
     pending_focus_job_id: Option<String>,
     view_this_batch: Option<ViewThisBatchState>,
     jobs_slot: Option<TaskId>,
+    focus_slot: Option<TaskId>,
+    batch_page: Option<TaskId>,
+    batch_visibility: Option<TaskId>,
+    // Controls and watch releases settle independently. Keep their originating lifetime
+    // through settlement even across A -> B -> A with the same command ID.
+    node_generation: u64,
+    settlements: BTreeMap<TaskId, u64>,
     loading: bool,
     last_error: Option<UiError>,
     closed: bool,
@@ -1186,6 +1219,74 @@ fn is_fallback_job_name(row: &JobRowState) -> bool {
 }
 
 impl ActivitySession {
+    pub fn reply_slots(&self, reply: &ActivityReply) -> usize {
+        // A full registry with no unacknowledged receipt must still accept
+        // control results that cannot create work (including after close).
+        if self.closed {
+            return 0;
+        }
+        match reply {
+            ActivityReply::JobControlApplied { job } if job.progress.state.is_active() => self
+                .observations
+                .iter()
+                .filter(|(key, obs)| {
+                    key.run_command_id == job.run_command_id
+                        && !obs.observers.is_empty()
+                        && obs.watch_task.is_none()
+                })
+                .count(),
+            ActivityReply::DurableJobLoaded { key, job } => {
+                let focus = self.pending_focus_job_id.as_ref() == Some(&job.run_command_id);
+                let reconnect = matches!(
+                    job.progress.state,
+                    ObservedJobState::Running | ObservedJobState::Draining
+                ) && self.observations.get(key).is_some_and(|obs| {
+                    !obs.observers.is_empty()
+                        && obs.watch_task.is_none()
+                        && obs.last_completed_status.is_none()
+                        && obs.reconnect_attempts <= MAX_WATCH_RECONNECT_ATTEMPTS
+                });
+                usize::from(focus) + usize::from(reconnect)
+            }
+            ActivityReply::TargetsLoaded {
+                next_target_key: Some(_),
+                ..
+            } => 1,
+            _ => 0,
+        }
+    }
+
+    /// Include the cost of stopping a live observation even after its start
+    /// receipt has been acknowledged. Progress may also refresh target rows.
+    pub fn host_slots(&self, intent: &ActivityIntent) -> usize {
+        match intent {
+            ActivityIntent::AcquireObservation { key, .. }
+                if !self.observations.contains_key(key) =>
+            {
+                // One start plus room to stop every observer, including the new one.
+                self.observations.len().saturating_add(2)
+            }
+            ActivityIntent::SetNodeId { .. } | ActivityIntent::Close => self.observations.len(),
+            ActivityIntent::ReceiveProgressFrame { .. }
+            | ActivityIntent::StreamDisconnected { .. }
+            | ActivityIntent::StreamCompleted { .. } => 2 + self.observations.len(),
+            ActivityIntent::SetManagementCapabilities { .. }
+            | ActivityIntent::TickStaleness
+            | ActivityIntent::RecheckBatchLocalVisibility
+            | ActivityIntent::CloseViewThisBatch => 0,
+            ActivityIntent::FocusOrLoadJob { .. } => 2 + self.observations.len(),
+            // Keep the first continuation possible when all prior tasks
+            // are pending and the host has no receipt it could acknowledge.
+            _ => {
+                1 + self.observations.len()
+                    + usize::from(
+                        self.pending_focus_job_id.is_some()
+                            || !self.target_reconcile_slots.is_empty(),
+                    )
+            }
+        }
+    }
+
     pub fn new(node_id: impl Into<String>, workspace_id: impl Into<String>) -> Self {
         Self {
             node_id: node_id.into(),
@@ -1199,6 +1300,7 @@ impl ActivitySession {
             provider_filter: None,
             origin_filter: None,
             observations: BTreeMap::new(),
+            watches: rust_state::Subscriptions::default(),
             job_observation_guards: BTreeMap::new(),
             target_observation_guards: BTreeMap::new(),
             active_target_keys: BTreeMap::new(),
@@ -1210,9 +1312,87 @@ impl ActivitySession {
             pending_focus_job_id: None,
             view_this_batch: None,
             jobs_slot: None,
+            focus_slot: None,
+            batch_page: None,
+            batch_visibility: None,
+            node_generation: 0,
+            settlements: BTreeMap::new(),
             loading: false,
             last_error: None,
             closed: false,
+        }
+    }
+
+    fn reconcile_watches(&mut self, cx: &mut Context<ActivityWork, ActivityFact>) {
+        let desired = self.observations.iter().filter_map(|(key, entry)| {
+            (!entry.observers.is_empty()
+                && entry.disconnected_at_ms.is_none()
+                && entry.last_completed_status.is_none())
+            .then_some(key.clone())
+        });
+        let changes = self.watches.reconcile(desired);
+        // An EOF already removed the source. Explicit releases also ask the
+        // driver to stop its transport, without signalling the underlying job.
+        for source in changes.start {
+            if let Some(entry) = self.observations.get_mut(&source.key) {
+                entry.watch_generation = source.generation;
+                entry.watch_task = Some(cx.run(ActivityWork::StartWatchJobProgress {
+                    key: source.key,
+                    watch_generation: source.generation,
+                }));
+            }
+        }
+    }
+
+    fn stop_watch(
+        &mut self,
+        key: &JobObservationKey,
+        cx: &mut Context<ActivityWork, ActivityFact>,
+    ) {
+        if let Some(mut entry) = self.observations.remove(key) {
+            cx.cancel_slot(&mut entry.watch_task);
+            cx.cancel_slot(&mut entry.recovery_task);
+            let release = cx.run(ActivityWork::StopWatchJobProgress {
+                key: key.clone(),
+                watch_generation: entry.watch_generation,
+            });
+            self.settlements.insert(release, self.node_generation);
+            self.job_observation_guards.remove(&key.run_command_id);
+            self.target_observation_guards
+                .retain(|(job, _), _| *job != key.run_command_id);
+            self.active_target_keys.remove(&key.run_command_id);
+        }
+    }
+
+    fn stop_batch(&mut self, cx: &mut Context<ActivityWork, ActivityFact>) {
+        cx.cancel_slot(&mut self.batch_page);
+        cx.cancel_slot(&mut self.batch_visibility);
+        self.view_this_batch = None;
+    }
+
+    fn stop_observations(&mut self, cx: &mut Context<ActivityWork, ActivityFact>) {
+        cx.cancel_slot(&mut self.jobs_slot);
+        cx.cancel_slot(&mut self.focus_slot);
+        self.stop_batch(cx);
+        for (_, tid) in std::mem::take(&mut self.target_reconcile_slots) {
+            cx.cancel(tid);
+        }
+        for key in self.observations.keys().cloned().collect::<Vec<_>>() {
+            self.stop_watch(&key, cx);
+        }
+        self.reconcile_watches(cx);
+    }
+
+    fn request_recovery(
+        &mut self,
+        key: &JobObservationKey,
+        cx: &mut Context<ActivityWork, ActivityFact>,
+    ) {
+        if let Some(entry) = self.observations.get_mut(key) {
+            cx.run_latest(
+                &mut entry.recovery_task,
+                ActivityWork::ReadDurableJobState { key: key.clone() },
+            );
         }
     }
 
@@ -1522,8 +1702,135 @@ impl ActivitySession {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivityExpected {
+    Jobs {
+        node: String,
+        workspace: String,
+        append: bool,
+    },
+    Watch(JobObservationKey),
+    Durable(JobObservationKey),
+    Targets(String, bool),
+    Control {
+        node: String,
+        workspace: String,
+        command: String,
+    },
+    Results(String),
+    Visibility(String),
+}
 impl Feature for ActivitySession {
-    const SCHEMA: &'static str = "trove.ui.activity/v1";
+    type ExpectedReply = ActivityExpected;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        use ActivityExpected as E;
+        use ActivityWork as W;
+        match work {
+            W::ListJobs {
+                node_id,
+                workspace_id,
+                after,
+                ..
+            } => E::Jobs {
+                node: node_id.clone(),
+                workspace: workspace_id.clone(),
+                append: !after.is_empty(),
+            },
+            W::StartWatchJobProgress { key, .. } | W::StopWatchJobProgress { key, .. } => {
+                E::Watch(key.clone())
+            }
+            W::ReadDurableJobState { key } => E::Durable(key.clone()),
+            W::ListJobTargets {
+                run_command_id,
+                after_target_key,
+                ..
+            } => E::Targets(run_command_id.clone(), !after_target_key.is_empty()),
+            W::PauseJob {
+                node_id,
+                run_command_id,
+                workspace_id,
+            }
+            | W::ResumeJob {
+                node_id,
+                run_command_id,
+                workspace_id,
+            }
+            | W::CancelJob {
+                node_id,
+                run_command_id,
+                workspace_id,
+            } => E::Control {
+                node: node_id.clone(),
+                workspace: workspace_id.clone(),
+                command: run_command_id.clone(),
+            },
+            W::ListJobResults { run_command_id, .. } => E::Results(run_command_id.clone()),
+            W::CheckLocalFileVisibility { run_command_id, .. } => {
+                E::Visibility(run_command_id.clone())
+            }
+        }
+    }
+    fn accepts(
+        &self,
+        _id: rust_state::TaskId,
+        expected: &Self::ExpectedReply,
+        reply: &Self::Reply,
+    ) -> bool {
+        use ActivityExpected as E;
+        use ActivityReply as R;
+        match (expected, reply) {
+            (
+                E::Jobs {
+                    node,
+                    workspace,
+                    append: more,
+                },
+                R::JobsLoaded { append, jobs, .. },
+            ) => {
+                more == append
+                    && jobs
+                        .iter()
+                        .all(|j| j.workspace_id == *workspace && j.node_id == *node)
+            }
+            (E::Watch(k), R::WatchAcknowledged { key }) => key == k,
+            (E::Durable(k), R::DurableJobLoaded { key, job }) => {
+                k == key
+                    && job.run_command_id == k.run_command_id
+                    && job.workspace_id == k.workspace_id
+                    && job.namespace == k.namespace
+                    && job.node_id == k.node_id
+            }
+            (
+                E::Control {
+                    node,
+                    command,
+                    workspace,
+                },
+                R::JobControlApplied { job },
+            ) => {
+                job.run_command_id == *command
+                    && job.workspace_id == *workspace
+                    && job.node_id == *node
+            }
+            (
+                E::Targets(cmd, more),
+                R::TargetsLoaded {
+                    run_command_id,
+                    append,
+                    ..
+                },
+            ) => cmd == run_command_id && more == append,
+            (E::Visibility(cmd), R::LocalFileVisibilityChecked { run_command_id, .. })
+            | (E::Results(cmd), R::JobResultsLoaded { run_command_id, .. }) => {
+                cmd == run_command_id
+            }
+            (_, R::Failed { .. }) => true,
+            _ => false,
+        }
+    }
+
+    const SCHEMA: &'static str = "trove.ui.activity/v4";
 
     type Intent = ActivityIntent;
     type Reply = ActivityReply;
@@ -1552,6 +1859,7 @@ impl Feature for ActivitySession {
         });
         ActivitySnapshot {
             node_id: self.node_id.clone(),
+            can_control_jobs: self.can_control_jobs,
             workspace_id: self.workspace_id.clone(),
             jobs,
             next_cursor: self.next_cursor.clone(),
@@ -1614,15 +1922,68 @@ impl Feature for ActivitySession {
         input: &Input<Self::Intent, Self::Reply>,
         cx: &mut Context<Self::Work, Self::Fact>,
     ) {
+        if let Input::Receive { id, reply } = input {
+            if self.focus_slot == Some(*id) && matches!(reply, ActivityReply::Failed { .. }) {
+                self.pending_focus_job_id = None;
+            }
+            if let Some(generation) = self.settlements.remove(id)
+                && generation != self.node_generation
+            {
+                return;
+            }
+            for slot in [
+                &mut self.focus_slot,
+                &mut self.batch_page,
+                &mut self.batch_visibility,
+            ] {
+                if *slot == Some(*id) {
+                    *slot = None;
+                }
+            }
+        }
         if self.closed {
+            return;
+        }
+        if let Input::Send(
+            ActivityIntent::ReceiveProgressFrame {
+                key,
+                watch_generation,
+                ..
+            }
+            | ActivityIntent::StreamCompleted {
+                key,
+                watch_generation,
+                ..
+            }
+            | ActivityIntent::StreamDisconnected {
+                key,
+                watch_generation,
+            },
+        ) = input
+            && self
+                .watches
+                .current(key)
+                .is_none_or(|source| source.generation != *watch_generation)
+        {
             return;
         }
         match input {
             Input::Send(intent) => match intent {
                 ActivityIntent::SetNodeId { node_id } => {
                     let trimmed = node_id.trim();
-                    if !trimmed.is_empty() {
-                        self.node_id = trimmed.to_owned();
+                    if !trimmed.is_empty() && trimmed != self.node_id {
+                        self.stop_observations(cx);
+                        let watches = std::mem::take(&mut self.watches);
+                        let generation = self
+                            .node_generation
+                            .checked_add(1)
+                            .expect("node generation exhausted");
+                        let settlements = std::mem::take(&mut self.settlements);
+                        *self = Self::new(trimmed, self.workspace_id.clone())
+                            .with_management_control(self.can_control_jobs);
+                        self.watches = watches;
+                        self.node_generation = generation;
+                        self.settlements = settlements;
                     }
                 }
                 ActivityIntent::SetManagementCapabilities { can_control_jobs } => {
@@ -1665,30 +2026,17 @@ impl Feature for ActivitySession {
                         return;
                     }
                     let entry = self.observations.entry(key.clone()).or_default();
-                    let was_empty = entry.observers.is_empty();
-                    entry.observers.insert(observer_id.clone());
-                    // Start ONE shared `WatchJobProgress` stream only when ref-count transitions 0 -> 1!
-                    if was_empty && entry.watch_task.is_none() {
-                        entry.disconnected_at_ms = None;
-                        entry.reconnect_attempts = 0;
-                        entry.last_completed_status = None;
-                        let task = cx.run(ActivityWork::StartWatchJobProgress { key: key.clone() });
-                        entry.watch_task = Some(task);
+                    if entry.observers.insert(observer_id.clone()) {
+                        self.reconcile_watches(cx);
                     }
                 }
                 ActivityIntent::ReleaseObservation { key, observer_id } => {
-                    let should_stop = if let Some(entry) = self.observations.get_mut(key) {
-                        entry.observers.remove(observer_id);
-                        entry.observers.is_empty()
-                    } else {
-                        false
-                    };
-                    if should_stop && let Some(entry) = self.observations.remove(key) {
-                        if let Some(tid) = entry.watch_task {
-                            cx.cancel(tid);
-                        }
-                        // Stopping observation NEVER cancels the underlying job!
-                        cx.run(ActivityWork::StopWatchJobProgress { key: key.clone() });
+                    if let Some(entry) = self.observations.get_mut(key)
+                        && entry.observers.remove(observer_id)
+                        && entry.observers.is_empty()
+                    {
+                        self.stop_watch(key, cx);
+                        self.reconcile_watches(cx);
                         cx.fact(ActivityFact::ObservationStoppedWithoutCancellingJob {
                             key: key.clone(),
                         });
@@ -1696,12 +2044,10 @@ impl Feature for ActivitySession {
                 }
                 ActivityIntent::ReceiveProgressFrame {
                     key,
+                    watch_generation: _,
                     progress,
                     active_targets,
                 } => {
-                    if key.workspace_id != self.workspace_id || key.node_id != self.node_id {
-                        return;
-                    }
                     let guard = self
                         .job_observation_guards
                         .entry(key.run_command_id.clone())
@@ -1870,7 +2216,7 @@ impl Feature for ActivitySession {
                             .insert(key.run_command_id.clone(), incoming_keys);
                     }
                 }
-                ActivityIntent::StreamCompleted { key, status } => {
+                ActivityIntent::StreamCompleted { key, status, .. } => {
                     // NEVER treat `InactiveUnobserved` on an actively Running/Draining/Pending run
                     // as normal terminal completion (D03)! Preserve active/stale visibility and
                     // trigger bounded durable reconciliation until a real terminal state arrives.
@@ -1891,9 +2237,10 @@ impl Feature for ActivitySession {
                                 obs.reconnect_attempts = obs.reconnect_attempts.saturating_add(1);
                             }
                         }
+                        self.reconcile_watches(cx);
                         self.mark_job_stale(key, cx);
                         if should_reconcile {
-                            cx.run(ActivityWork::ReadDurableJobState { key: key.clone() });
+                            self.request_recovery(key, cx);
                         }
                         return;
                     }
@@ -1903,11 +2250,12 @@ impl Feature for ActivitySession {
                         obs.reconnect_attempts = 0;
                         obs.last_completed_status = Some(*status);
                     }
+                    self.reconcile_watches(cx);
                     if let Some(job) = self.jobs.get_mut(&key.run_command_id) {
                         job.progress.observation_status = *status;
                     }
                 }
-                ActivityIntent::StreamDisconnected { key } => {
+                ActivityIntent::StreamDisconnected { key, .. } => {
                     let job_is_active = self
                         .jobs
                         .get(&key.run_command_id)
@@ -1935,7 +2283,9 @@ impl Feature for ActivitySession {
                         if let Some(obs) = self.observations.get_mut(key) {
                             obs.watch_task = None;
                             obs.disconnected_at_ms = None;
+                            obs.last_completed_status = Some(ObservationLifecycleStatus::Completed);
                         }
+                        self.reconcile_watches(cx);
                         return;
                     }
                     let mut should_reconcile = true;
@@ -1950,11 +2300,12 @@ impl Feature for ActivitySession {
                             obs.reconnect_attempts = obs.reconnect_attempts.saturating_add(1);
                         }
                     }
+                    self.reconcile_watches(cx);
                     // Immediately mark stale & stop ETA countdown (`<= 1000ms` budget guaranteed)
                     // and read durable state before deciding whether to re-establish a live stream.
                     self.mark_job_stale(key, cx);
                     if should_reconcile {
-                        cx.run(ActivityWork::ReadDurableJobState { key: key.clone() });
+                        self.request_recovery(key, cx);
                     }
                 }
                 ActivityIntent::TickStaleness => {
@@ -2013,6 +2364,7 @@ impl Feature for ActivitySession {
                     }
                 }
                 ActivityIntent::FocusOrLoadJob { run_command_id } => {
+                    cx.cancel_slot(&mut self.focus_slot);
                     self.focused_run_command_id = Some(run_command_id.clone());
                     let durable_not_loaded = !self.durable_targets_loaded.contains(run_command_id);
                     let should_load = if let Some(job) = self.jobs.get_mut(run_command_id) {
@@ -2029,16 +2381,19 @@ impl Feature for ActivitySession {
                         Some(false) => {}
                         None => {
                             self.pending_focus_job_id = Some(run_command_id.clone());
-                            cx.run(ActivityWork::ReadDurableJobState {
-                                key: JobObservationKey {
-                                    node_id: self.node_id.clone(),
-                                    workspace_id: self.workspace_id.clone(),
-                                    namespace:
-                                        super::subscriptions::CANONICAL_OBSERVATION_NAMESPACE
-                                            .to_owned(),
-                                    run_command_id: run_command_id.clone(),
+                            cx.run_latest(
+                                &mut self.focus_slot,
+                                ActivityWork::ReadDurableJobState {
+                                    key: JobObservationKey {
+                                        node_id: self.node_id.clone(),
+                                        workspace_id: self.workspace_id.clone(),
+                                        namespace:
+                                            super::subscriptions::CANONICAL_OBSERVATION_NAMESPACE
+                                                .to_owned(),
+                                        run_command_id: run_command_id.clone(),
+                                    },
                                 },
-                            });
+                            );
                         }
                     }
                 }
@@ -2049,12 +2404,11 @@ impl Feature for ActivitySession {
                     if !job.has_more_targets {
                         return;
                     }
-                    cx.run(ActivityWork::ListJobTargets {
-                        workspace_id: self.workspace_id.clone(),
-                        run_command_id: run_command_id.clone(),
-                        after_target_key: job.next_target_cursor.clone().unwrap_or_default(),
-                        limit: 64,
-                    });
+                    self.dispatch_target_reconcile(
+                        run_command_id,
+                        job.next_target_cursor.clone().unwrap_or_default(),
+                        cx,
+                    );
                 }
                 ActivityIntent::PauseJob { run_command_id } => {
                     if self.can_control_jobs
@@ -2063,10 +2417,12 @@ impl Feature for ActivitySession {
                             .get(run_command_id)
                             .is_some_and(|j| j.supports_pause && !j.progress.state.is_terminal())
                     {
-                        cx.run(ActivityWork::PauseJob {
+                        let task = cx.run(ActivityWork::PauseJob {
+                            node_id: self.node_id.clone(),
                             workspace_id: self.workspace_id.clone(),
                             run_command_id: run_command_id.clone(),
                         });
+                        self.settlements.insert(task, self.node_generation);
                     }
                 }
                 ActivityIntent::ResumeJob { run_command_id } => {
@@ -2075,10 +2431,12 @@ impl Feature for ActivitySession {
                             j.supports_resume && j.progress.state == ObservedJobState::Paused
                         })
                     {
-                        cx.run(ActivityWork::ResumeJob {
+                        let task = cx.run(ActivityWork::ResumeJob {
+                            node_id: self.node_id.clone(),
                             workspace_id: self.workspace_id.clone(),
                             run_command_id: run_command_id.clone(),
                         });
+                        self.settlements.insert(task, self.node_generation);
                     }
                 }
                 ActivityIntent::CancelJob { run_command_id } => {
@@ -2088,21 +2446,27 @@ impl Feature for ActivitySession {
                             .get(run_command_id)
                             .is_some_and(|j| j.supports_cancel && !j.progress.state.is_terminal())
                     {
-                        cx.run(ActivityWork::CancelJob {
+                        let task = cx.run(ActivityWork::CancelJob {
+                            node_id: self.node_id.clone(),
                             workspace_id: self.workspace_id.clone(),
                             run_command_id: run_command_id.clone(),
                         });
+                        self.settlements.insert(task, self.node_generation);
                     }
                 }
                 ActivityIntent::OpenViewThisBatch { run_command_id } => {
+                    self.stop_batch(cx);
                     self.view_this_batch =
                         Some(ViewThisBatchState::loading(run_command_id.clone()));
-                    cx.run(ActivityWork::ListJobResults {
-                        workspace_id: self.workspace_id.clone(),
-                        run_command_id: run_command_id.clone(),
-                        after: String::new(),
-                        limit: 64,
-                    });
+                    cx.run_latest(
+                        &mut self.batch_page,
+                        ActivityWork::ListJobResults {
+                            workspace_id: self.workspace_id.clone(),
+                            run_command_id: run_command_id.clone(),
+                            after: String::new(),
+                            limit: 64,
+                        },
+                    );
                 }
                 ActivityIntent::LoadNextBatchResultsPage => {
                     let Some(batch) = &self.view_this_batch else {
@@ -2111,12 +2475,15 @@ impl Feature for ActivitySession {
                     if !batch.has_more {
                         return;
                     }
-                    cx.run(ActivityWork::ListJobResults {
-                        workspace_id: self.workspace_id.clone(),
-                        run_command_id: batch.run_command_id.clone(),
-                        after: batch.next_cursor.clone().unwrap_or_default(),
-                        limit: 64,
-                    });
+                    cx.run_latest(
+                        &mut self.batch_page,
+                        ActivityWork::ListJobResults {
+                            workspace_id: self.workspace_id.clone(),
+                            run_command_id: batch.run_command_id.clone(),
+                            after: batch.next_cursor.clone().unwrap_or_default(),
+                            limit: 64,
+                        },
+                    );
                 }
                 ActivityIntent::RecheckBatchLocalVisibility => {
                     let Some(batch) = &self.view_this_batch else {
@@ -2125,28 +2492,21 @@ impl Feature for ActivitySession {
                     if batch.imported_file_ids.is_empty() {
                         return;
                     }
-                    cx.run(ActivityWork::CheckLocalFileVisibility {
-                        workspace_id: self.workspace_id.clone(),
-                        run_command_id: batch.run_command_id.clone(),
-                        file_ids: batch.imported_file_ids.clone(),
-                    });
+                    cx.run_latest(
+                        &mut self.batch_visibility,
+                        ActivityWork::CheckLocalFileVisibility {
+                            workspace_id: self.workspace_id.clone(),
+                            run_command_id: batch.run_command_id.clone(),
+                            file_ids: batch.imported_file_ids.clone(),
+                        },
+                    );
                 }
                 ActivityIntent::CloseViewThisBatch => {
-                    self.view_this_batch = None;
+                    self.stop_batch(cx);
                 }
                 ActivityIntent::Close => {
                     self.closed = true;
-                    cx.cancel_slot(&mut self.jobs_slot);
-                    for (_, tid) in std::mem::take(&mut self.target_reconcile_slots) {
-                        cx.cancel(tid);
-                    }
-                    // Stop all active progress observations WITHOUT cancelling any running jobs!
-                    for (key, entry) in std::mem::take(&mut self.observations) {
-                        if let Some(tid) = entry.watch_task {
-                            cx.cancel(tid);
-                        }
-                        cx.run(ActivityWork::StopWatchJobProgress { key });
-                    }
+                    self.stop_observations(cx);
                     cx.fact(ActivityFact::Closed);
                 }
             },
@@ -2174,6 +2534,11 @@ impl Feature for ActivitySession {
                     self.has_more = next_cursor.as_ref().is_some_and(|c| !c.is_empty());
                 }
                 ActivityReply::DurableJobLoaded { key, job } => {
+                    if let Some(entry) = self.observations.get_mut(key)
+                        && entry.recovery_task == Some(*id)
+                    {
+                        entry.recovery_task = None;
+                    }
                     let loaded_id = job.run_command_id.clone();
                     self.merge_job((**job).clone());
                     if self.pending_focus_job_id.as_deref() == Some(loaded_id.as_str()) {
@@ -2204,8 +2569,7 @@ impl Feature for ActivitySession {
                         && obs.reconnect_attempts <= MAX_WATCH_RECONNECT_ATTEMPTS
                     {
                         obs.disconnected_at_ms = None;
-                        let task = cx.run(ActivityWork::StartWatchJobProgress { key: key.clone() });
-                        obs.watch_task = Some(task);
+                        self.reconcile_watches(cx);
                     }
                 }
                 ActivityReply::TargetsLoaded {
@@ -2214,9 +2578,7 @@ impl Feature for ActivitySession {
                     next_target_key,
                     append,
                 } => {
-                    if self.target_reconcile_slots.get(run_command_id) == Some(id) {
-                        self.target_reconcile_slots.remove(run_command_id);
-                    }
+                    self.target_reconcile_slots.remove(run_command_id);
                     self.durable_targets_loaded.insert(run_command_id.clone());
                     if let Some(job) = self.jobs.get_mut(run_command_id)
                         && !*append
@@ -2295,9 +2657,7 @@ impl Feature for ActivitySession {
                                 obs.disconnected_at_ms = None;
                                 obs.last_completed_status = None;
                                 obs.reconnect_attempts = 0;
-                                let task = cx
-                                    .run(ActivityWork::StartWatchJobProgress { key: key.clone() });
-                                obs.watch_task = Some(task);
+                                self.reconcile_watches(cx);
                             }
                         }
                     }
@@ -2313,6 +2673,8 @@ impl Feature for ActivitySession {
                     if let Some(batch) = &mut self.view_this_batch
                         && batch.run_command_id == *run_command_id
                     {
+                        // A pending check only covers the previous page set.
+                        cx.cancel_slot(&mut self.batch_visibility);
                         batch.apply_page_with_summary(
                             *coverage,
                             entries,
@@ -2354,10 +2716,11 @@ impl Feature for ActivitySession {
                 }
                 ActivityReply::WatchAcknowledged { .. } => {}
                 ActivityReply::Failed { error } => {
+                    self.target_reconcile_slots.retain(|_, task| *task != *id);
                     if self.jobs_slot == Some(*id) {
                         self.jobs_slot = None;
+                        self.loading = false;
                     }
-                    self.loading = false;
                     self.last_error = Some(error.clone());
                 }
             },

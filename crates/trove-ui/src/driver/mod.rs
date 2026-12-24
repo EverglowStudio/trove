@@ -3,6 +3,8 @@
 //! `trove_management` (native targets only).
 
 pub mod library;
+mod projection;
+pub use projection::RowProjection;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod management;
 
@@ -17,8 +19,9 @@ pub use library::{
     execute_connection_work, execute_inspector_work, execute_view_editor_work, execute_view_work,
     fetch_media_sequence_boundary, fulfill_media_stage_boundary_request,
     hydrate_search_page_to_resident, item_version_dominates, list_persisted_views,
-    persist_builtin_view, prepare_view_row_action_intent, project_directory_page_to_rows,
-    project_query_page_to_resident, project_query_page_to_resident_with_context,
+    persist_builtin_view, prepare_editor_intent, prepare_view_intent,
+    prepare_view_row_action_intent, project_directory_page_to_rows, project_query_page_to_resident,
+    project_query_page_to_resident_with_context,
     project_query_page_to_resident_with_context_and_version,
     project_query_page_to_resident_with_fields, project_search_page_to_resident,
     propagate_rerandomize_to_sibling_views, propagate_rerandomize_to_sibling_views_with_version,
@@ -30,6 +33,6 @@ pub use library::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use management::{
-    ManagementBackend, ManagementOpsDriver, execute_route_work, execute_subscription_work,
+    ClockFn, ManagementBackend, ManagementOpsDriver, execute_route_work, execute_subscription_work,
     resolve_authoritative_node_id,
 };

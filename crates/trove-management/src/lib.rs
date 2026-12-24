@@ -47,6 +47,16 @@ pub(crate) mod quality_index;
 pub mod query;
 #[cfg(unix)]
 pub mod recently_deleted;
+
+/// Sample the wall-clock Unix timestamp (ms) at the authorized management runtime boundary.
+pub fn runtime_unix_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
+}
 #[cfg(unix)]
 pub mod remote;
 #[cfg(unix)]

@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, Write},
     net::{Ipv4Addr, SocketAddr},
 };
 use tokio::net::TcpListener;
@@ -25,6 +25,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
         signal_stop.cancel();
     });
+    // The parent may submit a capture or request a graceful shutdown now.
+    writeln!(io::stdout().lock(), "ready")?;
     let result = serve(listener, receiver, stop).await;
     signal.abort();
     let _ = signal.await;

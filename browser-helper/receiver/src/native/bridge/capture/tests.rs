@@ -137,3 +137,103 @@ fn compensation_and_late_reports_replay_without_dispatch_or_double_counting() {
         Mismatch::Sequence(5)
     );
 }
+
+#[test]
+fn reconnect_uses_the_checkpoint_identity_and_never_resends_an_unknown_command() {
+    let (initial, start) = fixture();
+    let mut metrics = Metrics::default();
+    let dispatch = advance(
+        Update {
+            checkpoint: Some(initial),
+            event: start.clone(),
+        },
+        8,
+        &mut metrics,
+    )
+    .unwrap();
+    assert_eq!(dispatch.outcome, Outcome::Dispatch);
+    let json = serde_json::to_string(&dispatch.checkpoint).unwrap();
+    assert!(!json.contains("sample"));
+    assert!(!json.contains("capture_id"));
+    let restored: Batch = serde_json::from_str(&json).unwrap();
+    let request_id = restored.entries[0].request_id.clone();
+    let id = restored.entries[0].commands[0].report.command_id.clone();
+    let blocked = advance(
+        Update {
+            checkpoint: Some(restored),
+            event: start,
+        },
+        25,
+        &mut metrics,
+    )
+    .unwrap();
+    assert_eq!(blocked.outcome, Outcome::Unconfirmed);
+    assert_eq!(blocked.pending.unwrap().command_ids, [id.clone()]);
+    let reconcile = |command_id: String| Event::Reconcile {
+        request_id: request_id.clone(),
+        jobs: vec![Lookup {
+            requested_id: id.clone(),
+            command_id,
+            node_id: "node".into(),
+            state: BridgeJobState::Completed,
+        }],
+    };
+    let wrong = advance(
+        Update {
+            checkpoint: Some(blocked.checkpoint),
+            event: reconcile(Uuid::now_v7().to_string()),
+        },
+        30,
+        &mut metrics,
+    )
+    .unwrap();
+    assert_eq!(wrong.outcome, Outcome::Unconfirmed);
+    let confirmed = advance(
+        Update {
+            checkpoint: Some(wrong.checkpoint),
+            event: reconcile(id.clone()),
+        },
+        31,
+        &mut metrics,
+    )
+    .unwrap();
+    assert_eq!(confirmed.outcome, Outcome::CaptureSubmitted);
+    assert!(confirmed.pending.is_none());
+    assert_eq!(
+        confirmed.checkpoint.entries[0].commands[0]
+            .report
+            .command_id,
+        id
+    );
+}
+
+#[test]
+fn checkpoint_does_not_accept_unbounded_or_unissued_reports() {
+    let (mut checkpoint, start) = fixture();
+    checkpoint.entries[0].commands[0].report.admission = Admission::Admitted;
+    let mut metrics = Metrics::default();
+    assert!(matches!(
+        advance(
+            Update {
+                checkpoint: Some(checkpoint),
+                event: start
+            },
+            5,
+            &mut metrics
+        ),
+        Err(Code::InvalidRequest)
+    ));
+    let (mut checkpoint, start) = fixture();
+    checkpoint.entries[0].commands[0].ordinals = vec![1; MAX_MEDIA + 1];
+    assert!(matches!(
+        advance(
+            Update {
+                checkpoint: Some(checkpoint),
+                event: start
+            },
+            5,
+            &mut metrics
+        ),
+        Err(Code::InvalidRequest)
+    ));
+}

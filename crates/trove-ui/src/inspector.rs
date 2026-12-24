@@ -205,6 +205,8 @@ pub struct InspectorDetail {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrozenWriteTarget {
+    /// Null is an observed absence of a rating. Do not substitute a later selection.
+    pub previous_rating100: Option<i64>,
     pub target_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_id: Option<String>,
@@ -310,6 +312,7 @@ pub enum InspectorReply {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InspectorFact {
+    Disambiguated { work_id: String },
     WritePrepared { frozen: FrozenWriteTarget },
     WriteRejected { action_key: String, reason: String },
     Closed,
@@ -344,6 +347,36 @@ impl InspectorSession {
         self.generation
     }
 
+    fn detail_matches_selection(&self, detail: &InspectorDetail) -> bool {
+        let Some(target) = &self.target else {
+            return false;
+        };
+        let agrees = |wanted: &Option<String>, actual: Option<&str>| {
+            wanted
+                .as_deref()
+                .zip(actual)
+                .is_none_or(|(left, right)| left == right)
+        };
+        match &detail.disambiguation {
+            DisambiguationState::SingleWork {
+                work_id,
+                binding_id,
+                artifact_id,
+                ..
+            } => {
+                agrees(&target.work_id, Some(work_id))
+                    && agrees(&target.binding_id, binding_id.as_deref())
+                    && agrees(&target.artifact_id, artifact_id.as_deref())
+            }
+            DisambiguationState::AmbiguousMultiWork { file_id, .. }
+            | DisambiguationState::OrphanFile { file_id } => agrees(&target.file_id, Some(file_id)),
+            DisambiguationState::NonMediaEntity { item_id } => {
+                agrees(&target.item_id, Some(item_id))
+            }
+            DisambiguationState::None => true,
+        }
+    }
+
     /// Synchronously validate and freeze a write target against the currently loaded Inspector state.
     pub fn prepare_write_target(
         &self,
@@ -376,6 +409,7 @@ impl InspectorSession {
                 return Err(UiError::failed_precondition("rating100 field is locked"));
             }
             return Ok(FrozenWriteTarget {
+                previous_rating100: detail.rating100,
                 target_id: work_id.to_owned(),
                 binding_id,
                 expected_version: detail.expected_version.clone(),
@@ -393,6 +427,7 @@ impl InspectorSession {
             .ok_or_else(|| UiError::failed_precondition("no target entity selected"))?;
 
         Ok(FrozenWriteTarget {
+            previous_rating100: None,
             target_id,
             binding_id,
             expected_version: detail.expected_version.clone(),
@@ -402,8 +437,37 @@ impl InspectorSession {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InspectorExpected {
+    Detail(u64),
+}
 impl Feature for InspectorSession {
-    const SCHEMA: &'static str = "trove.ui.inspector/v1";
+    type ExpectedReply = InspectorExpected;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        use InspectorExpected as E;
+        use InspectorWork as W;
+        match work {
+            W::LoadDetail { generation, .. } => E::Detail(*generation),
+        }
+    }
+    fn accepts(
+        &self,
+        id: rust_state::TaskId,
+        expected: &Self::ExpectedReply,
+        reply: &Self::Reply,
+    ) -> bool {
+        use InspectorExpected as E;
+        use InspectorReply as R;
+        let E::Detail(expected_generation) = expected;
+        let (R::DetailLoaded { generation, .. } | R::LoadFailed { generation, .. }) = reply;
+        self.detail_slot == Some(id)
+            && generation == expected_generation
+            && self.generation == *generation
+            && !matches!(reply, R::DetailLoaded { detail, .. } if !self.detail_matches_selection(detail))
+    }
+
+    const SCHEMA: &'static str = "trove.ui.inspector/v3";
 
     type Intent = InspectorIntent;
     type Reply = InspectorReply;
@@ -468,7 +532,12 @@ impl Feature for InspectorSession {
                 reply: InspectorReply::DetailLoaded { .. },
                 ..
             } => out.push(InspectorMetric::DetailLoaded),
-            Input::Send(InspectorIntent::SelectDisambiguatedWork { .. }) => {
+            Input::Send(InspectorIntent::SelectDisambiguatedWork { .. })
+                if step
+                    .facts
+                    .iter()
+                    .any(|f| matches!(f, InspectorFact::Disambiguated { .. })) =>
+            {
                 out.push(InspectorMetric::Disambiguated);
             }
             _ => {}
@@ -526,6 +595,12 @@ impl Feature for InspectorSession {
                         && let Some(cand) =
                             candidates.iter().find(|c| c.work_id == *work_id).cloned()
                     {
+                        if chosen_work_id.as_ref() == Some(work_id) {
+                            return;
+                        }
+                        cx.fact(InspectorFact::Disambiguated {
+                            work_id: work_id.clone(),
+                        });
                         let disambiguated_file_id = file_id.clone();
                         *chosen_work_id = Some(cand.work_id.clone());
                         *chosen_artifact_id = Some(cand.artifact_id.clone());
@@ -636,7 +711,18 @@ mod test_store_tests {
     #[test]
     fn test_store_run_latest_cancels_prior_detail_and_drops_late_reply() {
         let initial = InspectorSession::new();
-        let initial_view = initial.view();
+        let initial_view = InspectorSnapshot {
+            generation: 0,
+            phase: InspectorPhase::Empty,
+            target: None,
+            detail: None,
+            can_preview: false,
+            can_rate: false,
+            rating_disabled_reason: Some("no_selection".into()),
+            resolved_work_id: None,
+            resolved_artifact_id: None,
+            resolved_binding_id: None,
+        };
         let mut s = TestStore::new(initial, initial_view);
 
         let target_a = InspectorTarget {
@@ -673,10 +759,12 @@ mod test_store_tests {
                     |st| &mut st.detail_slot,
                     InspectorWork::LoadDetail {
                         generation: 1,
-                        target: target_a,
+                        target: target_a.clone(),
                     },
                 );
-                *e.view = e.state.view();
+                e.view.generation = 1;
+                e.view.phase = InspectorPhase::Loading;
+                e.view.target = Some(target_a);
                 id
             },
         );
@@ -694,10 +782,11 @@ mod test_store_tests {
                     |st| &mut st.detail_slot,
                     InspectorWork::LoadDetail {
                         generation: 2,
-                        target: target_b,
+                        target: target_b.clone(),
                     },
                 );
-                *e.view = e.state.view();
+                e.view.generation = 2;
+                e.view.target = Some(target_b);
                 id
             },
         );
@@ -755,9 +844,14 @@ mod test_store_tests {
             |e| {
                 e.state.detail_slot = None;
                 e.state.phase = InspectorPhase::Ready;
-                e.state.detail = Some(detail_b);
+                e.state.detail = Some(detail_b.clone());
                 e.metric(InspectorMetric::DetailLoaded);
-                *e.view = e.state.view();
+                e.view.phase = InspectorPhase::Ready;
+                e.view.detail = Some(detail_b);
+                e.view.can_rate = true;
+                e.view.can_preview = true;
+                e.view.rating_disabled_reason = None;
+                e.view.resolved_work_id = Some("w-b".into());
             },
         );
 

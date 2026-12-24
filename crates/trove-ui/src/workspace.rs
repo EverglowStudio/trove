@@ -1386,8 +1386,16 @@ pub enum WorkspaceWork {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceReply {
+    DirectiveCompleted {
+        #[serde(rename = "directive_kind")]
+        kind: DirectiveKind,
+        target: String,
+        error: Option<UiError>,
+    },
     Persisted,
-    TabDrained { tab_id: TabId },
+    TabDrained {
+        tab_id: TabId,
+    },
     AllSessionsDrained,
 }
 
@@ -1395,6 +1403,15 @@ pub enum WorkspaceReply {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceFact {
+    TabSelected {
+        tab_id: TabId,
+    },
+    DirectiveFailed {
+        #[serde(rename = "directive_kind")]
+        kind: DirectiveKind,
+        target: String,
+        error: UiError,
+    },
     SplitTabSpawned {
         tab_id: TabId,
         source_tab_id: TabId,
@@ -1452,7 +1469,66 @@ pub struct WorkspaceSession {
     /// guarding against transient `0` writes during delayed/failed media open on restart (B05).
     restored_pending_positions: BTreeMap<PaneId, (String, u64)>,
     next_seq: u64,
+    children: WorkspaceChildren,
     closed: bool,
+}
+
+/// Only work that can start playback or install a child belongs to a scope.
+/// Pause, mute, stop and resource drains must survive removal of their owner.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct WorkspaceChildren {
+    resumes: rust_state::Scope<TabId>,
+    audible: rust_state::Scope<PaneId>,
+    openings: BTreeMap<String, rust_state::Scope<String>>,
+}
+
+impl WorkspaceChildren {
+    fn leave(&mut self, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
+        self.resumes.transition(None, cx);
+        self.audible.transition(None, cx);
+    }
+
+    fn open(
+        &mut self,
+        target: &str,
+        identity: &str,
+        work: WorkspaceWork,
+        cx: &mut Context<WorkspaceWork, WorkspaceFact>,
+    ) {
+        let scope = self.openings.entry(target.to_owned()).or_default();
+        scope.transition(Some(identity.to_owned()), cx);
+        scope.track(cx.run(work));
+    }
+
+    fn remove(&mut self, target: &str, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
+        if let Some(mut scope) = self.openings.remove(target) {
+            scope.transition(None, cx);
+        }
+        if self.audible.key().is_some_and(|id| id == target) {
+            self.audible.transition(None, cx);
+        }
+    }
+
+    fn apply_audio(
+        &mut self,
+        pane_id: &str,
+        volume: f32,
+        effective_muted: bool,
+        cx: &mut Context<WorkspaceWork, WorkspaceFact>,
+    ) {
+        if self.audible.key().is_some_and(|id| id == pane_id) {
+            self.audible.transition(None, cx);
+        }
+        let id = cx.run(WorkspaceWork::ApplyAudioState {
+            pane_id: pane_id.to_owned(),
+            volume,
+            effective_muted,
+        });
+        if !effective_muted {
+            self.audible.transition(Some(pane_id.to_owned()), cx);
+            self.audible.track(id);
+        }
+    }
 }
 
 impl Default for WorkspaceSession {
@@ -1462,6 +1538,40 @@ impl Default for WorkspaceSession {
 }
 
 impl WorkspaceSession {
+    /// A tab change may pause every player on the old tab and restore every
+    /// player on the next one. A new split can also clone a view, open a player,
+    /// stop or mute an old track and apply the new audio settings.
+    pub fn host_slots(&self, intent: &WorkspaceIntent) -> usize {
+        match intent {
+            WorkspaceIntent::SelectTab { tab_id } => {
+                let count = |id: &TabId| self.tabs.get(id).map_or(0, |tab| tab.root.pane_count());
+                count(&self.active_tab_id)
+                    .saturating_add(count(tab_id))
+                    .saturating_add(2)
+            }
+            WorkspaceIntent::SelectFixedBottom { .. }
+            | WorkspaceIntent::DoubleClickMedia { .. }
+            | WorkspaceIntent::AddViewTab { .. } => self
+                .tabs
+                .get(&self.active_tab_id)
+                .map_or(0, |tab| tab.root.pane_count())
+                .saturating_add(4),
+            WorkspaceIntent::CloseTab { .. } => self
+                .tabs
+                .values()
+                .map(|tab| tab.root.pane_count())
+                .max()
+                .unwrap_or_default()
+                .saturating_add(3),
+            WorkspaceIntent::CloseWorkspace => 1,
+            WorkspaceIntent::UpdateJobsBadge { .. }
+            | WorkspaceIntent::SingleClickRow { .. }
+            | WorkspaceIntent::UpdateViewContext { .. }
+            | WorkspaceIntent::UpdateMediaPlayback { .. } => 0,
+            _ => 4,
+        }
+    }
+
     /// Construct a fresh workspace with the exact §02 & A01 default sidebar layout.
     pub fn new(workspace_id: impl Into<String>) -> Self {
         let workspace_id = workspace_id.into();
@@ -1479,6 +1589,7 @@ impl WorkspaceSession {
             split_preview: None,
             restored_pending_positions: BTreeMap::new(),
             next_seq: 1,
+            children: WorkspaceChildren::default(),
             closed: false,
         };
 
@@ -1604,6 +1715,7 @@ impl WorkspaceSession {
             split_preview: None,
             restored_pending_positions,
             next_seq,
+            children: WorkspaceChildren::default(),
             closed: false,
         }
     }
@@ -1720,6 +1832,7 @@ impl WorkspaceSession {
 
     fn leave_tab(&mut self, leaving_tab_id: &str, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
         self.split_preview = None;
+        self.children.leave(cx);
         let mut to_pause = Vec::new();
         if let Some(tab) = self.tabs.get_mut(leaving_tab_id) {
             tab.root.for_each_pane_mut(&mut |pane| {
@@ -1758,11 +1871,15 @@ impl WorkspaceSession {
         self.active_tab_id = entering_tab_id.to_owned();
         self.active_fixed_entry = None;
         self.focused_pane_id = first_pane;
+        self.children
+            .resumes
+            .transition(Some(entering_tab_id.to_owned()), cx);
         for (pane_id, position_ms) in to_resume {
-            cx.run(WorkspaceWork::ResumeMediaPane {
+            let id = cx.run(WorkspaceWork::ResumeMediaPane {
                 pane_id,
                 position_ms,
             });
+            self.children.resumes.track(id);
         }
     }
 
@@ -1772,6 +1889,9 @@ impl WorkspaceSession {
         pane_id: &str,
         cx: &mut Context<WorkspaceWork, WorkspaceFact>,
     ) {
+        if self.active_fixed_entry.is_some() || self.active_tab_id != tab_id {
+            return;
+        }
         let Some(media) = self
             .tabs
             .get(tab_id)
@@ -1798,6 +1918,7 @@ impl WorkspaceSession {
 
         let previous = self.active_audio_pane_id.clone();
         if previous.as_deref() != Some(pane_id) {
+            self.children.audible.transition(None, cx);
             // Strict ordering (B04): ALWAYS mute old audio pane BEFORE applying audio to new pane.
             if let Some(old_pane_id) = &previous {
                 cx.run(WorkspaceWork::MuteAudioPane {
@@ -1812,11 +1933,8 @@ impl WorkspaceSession {
         }
 
         // Manual mute ALWAYS wins over focus!
-        cx.run(WorkspaceWork::ApplyAudioState {
-            pane_id: pane_id.to_owned(),
-            volume: media.volume,
-            effective_muted: media.user_muted,
-        });
+        self.children
+            .apply_audio(pane_id, media.volume, media.user_muted, cx);
     }
 
     fn apply_split_preview(&self, tab: &mut WorkspaceTab) {
@@ -1937,8 +2055,81 @@ impl WorkspaceSession {
     }
 }
 
+/// Host operations are ordered and acknowledged, including when they fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectiveKind {
+    CloneViewSession,
+    OpenMediaInPane,
+    PauseMediaPane,
+    ResumeMediaPane,
+    MuteAudioPane,
+    ApplyAudioState,
+    StopAudioTrack,
+}
+
+impl WorkspaceWork {
+    pub fn directive(&self) -> Option<(DirectiveKind, &str)> {
+        use DirectiveKind as D;
+        Some(match self {
+            Self::PersistWorkspace { .. }
+            | Self::DrainTabResources { .. }
+            | Self::DrainAllSessions { .. } => return None,
+            Self::CloneViewSession { to_session_id, .. } => (D::CloneViewSession, to_session_id),
+            Self::OpenMediaInPane { pane_id, .. } => (D::OpenMediaInPane, pane_id),
+            Self::PauseMediaPane { pane_id } => (D::PauseMediaPane, pane_id),
+            Self::ResumeMediaPane { pane_id, .. } => (D::ResumeMediaPane, pane_id),
+            Self::MuteAudioPane { pane_id } => (D::MuteAudioPane, pane_id),
+            Self::ApplyAudioState { pane_id, .. } => (D::ApplyAudioState, pane_id),
+            Self::StopAudioTrack { pane_id } => (D::StopAudioTrack, pane_id),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkspaceExpected {
+    Persist,
+    Tab(TabId),
+    All,
+    Directive(DirectiveKind, String),
+}
 impl Feature for WorkspaceSession {
-    const SCHEMA: &'static str = "trove.ui.workspace/v1";
+    type ExpectedReply = WorkspaceExpected;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        use WorkspaceExpected as E;
+        use WorkspaceWork as W;
+        match work {
+            W::PersistWorkspace { .. } => E::Persist,
+            W::DrainTabResources { tab_id, .. } => E::Tab(tab_id.clone()),
+            W::DrainAllSessions { .. } => E::All,
+            directive => {
+                let (kind, target) = directive
+                    .directive()
+                    .expect("all other workspace commands require host acknowledgement");
+                E::Directive(kind, target.to_owned())
+            }
+        }
+    }
+    fn accepts(
+        &self,
+        _id: rust_state::TaskId,
+        expected: &Self::ExpectedReply,
+        reply: &Self::Reply,
+    ) -> bool {
+        use WorkspaceExpected as E;
+        use WorkspaceReply as R;
+        match (expected, reply) {
+            (E::Persist, R::Persisted) | (E::All, R::AllSessionsDrained) => true,
+            (E::Tab(expected), R::TabDrained { tab_id }) => expected == tab_id,
+            (E::Directive(k, t), R::DirectiveCompleted { kind, target, .. }) => {
+                k == kind && t == target
+            }
+            _ => false,
+        }
+    }
+
+    const SCHEMA: &'static str = "trove.ui.workspace/v2";
 
     type Intent = WorkspaceIntent;
     type Reply = WorkspaceReply;
@@ -1958,18 +2149,52 @@ impl Feature for WorkspaceSession {
     fn metrics(
         &self,
         input: &Input<Self::Intent, Self::Reply>,
-        _step: &rust_state::Step<Self::Work, Self::Fact>,
+        step: &rust_state::Step<Self::Work, Self::Fact>,
     ) -> Vec<Self::Metric> {
         match input {
-            Input::Send(WorkspaceIntent::SelectTab { .. }) => vec![WorkspaceMetric::TabSelected],
-            Input::Send(WorkspaceIntent::DoubleClickMedia { .. }) => {
+            Input::Send(WorkspaceIntent::SelectTab { .. })
+                if step
+                    .facts
+                    .iter()
+                    .any(|f| matches!(f, WorkspaceFact::TabSelected { .. })) =>
+            {
+                vec![WorkspaceMetric::TabSelected]
+            }
+            Input::Send(WorkspaceIntent::DoubleClickMedia { .. })
+                if step
+                    .facts
+                    .iter()
+                    .any(|f| matches!(f, WorkspaceFact::SplitTabSpawned { .. })) =>
+            {
                 vec![WorkspaceMetric::SplitTabCreated]
             }
-            Input::Send(WorkspaceIntent::CloseTab { .. }) => vec![WorkspaceMetric::TabClosed],
-            Input::Send(WorkspaceIntent::ActivateAudioPane { .. }) => {
+            Input::Send(WorkspaceIntent::CloseTab { .. })
+                if step
+                    .facts
+                    .iter()
+                    .any(|f| matches!(f, WorkspaceFact::TabClosed { .. })) =>
+            {
+                vec![WorkspaceMetric::TabClosed]
+            }
+            Input::Send(WorkspaceIntent::ActivateAudioPane { .. })
+                if step
+                    .facts
+                    .iter()
+                    .any(|f| matches!(f, WorkspaceFact::AudioOwnerChanged { .. })) =>
+            {
                 vec![WorkspaceMetric::AudioSwitched]
             }
-            Input::Send(WorkspaceIntent::ResizeSplit { commit: true, .. }) => {
+            Input::Send(WorkspaceIntent::ResizeSplit { commit: true, .. })
+                if step.effects.iter().any(|e| {
+                    matches!(
+                        e,
+                        rust_state::Effect::Run {
+                            work: WorkspaceWork::PersistWorkspace { .. },
+                            ..
+                        }
+                    )
+                }) =>
+            {
                 vec![WorkspaceMetric::LayoutCommitted]
             }
             _ => Vec::new(),
@@ -1981,7 +2206,7 @@ impl Feature for WorkspaceSession {
         input: &Input<Self::Intent, Self::Reply>,
         cx: &mut Context<Self::Work, Self::Fact>,
     ) {
-        if self.closed {
+        if self.closed && matches!(input, Input::Send(_)) {
             return;
         }
         match input {
@@ -1998,6 +2223,9 @@ impl Feature for WorkspaceSession {
                         self.leave_tab(&prev, cx);
                     }
                     self.enter_tab(tab_id, cx);
+                    cx.fact(WorkspaceFact::TabSelected {
+                        tab_id: tab_id.clone(),
+                    });
                 }
                 WorkspaceIntent::SelectFixedBottom { entry } => {
                     if self.active_fixed_entry.is_none() {
@@ -2224,11 +2452,17 @@ impl Feature for WorkspaceSession {
                                     });
                                 }
                             }
-                            cx.run(WorkspaceWork::OpenMediaInPane {
-                                tab_id: tab_id.clone(),
-                                pane_id: target_media_pane_id.clone(),
-                                media: media.clone(),
-                            });
+                            self.children.remove(&target_media_pane_id, cx);
+                            self.children.open(
+                                &target_media_pane_id,
+                                &media.file_id,
+                                WorkspaceWork::OpenMediaInPane {
+                                    tab_id: tab_id.clone(),
+                                    pane_id: target_media_pane_id.clone(),
+                                    media: media.clone(),
+                                },
+                                cx,
+                            );
                             cx.fact(WorkspaceFact::PlayerReused {
                                 tab_id: tab_id.clone(),
                                 media_pane_id: target_media_pane_id,
@@ -2307,16 +2541,26 @@ impl Feature for WorkspaceSession {
                     self.active_fixed_entry = None;
                     self.focused_pane_id = Some(new_media_pane_id.clone());
 
-                    cx.run(WorkspaceWork::CloneViewSession {
-                        from_session_id: source_view.session_id,
-                        to_session_id: new_session_id,
-                        context: source_view.context,
-                    });
-                    cx.run(WorkspaceWork::OpenMediaInPane {
-                        tab_id: inserted_tab_id.clone(),
-                        pane_id: new_media_pane_id.clone(),
-                        media: media.clone(),
-                    });
+                    self.children.open(
+                        &new_session_id,
+                        &source_view.session_id,
+                        WorkspaceWork::CloneViewSession {
+                            from_session_id: source_view.session_id.clone(),
+                            to_session_id: new_session_id.clone(),
+                            context: source_view.context,
+                        },
+                        cx,
+                    );
+                    self.children.open(
+                        &new_media_pane_id,
+                        &media.file_id,
+                        WorkspaceWork::OpenMediaInPane {
+                            tab_id: inserted_tab_id.clone(),
+                            pane_id: new_media_pane_id.clone(),
+                            media: media.clone(),
+                        },
+                        cx,
+                    );
                     cx.fact(WorkspaceFact::SplitTabSpawned {
                         tab_id: inserted_tab_id,
                         source_tab_id: origin_tab_id,
@@ -2588,11 +2832,14 @@ impl Feature for WorkspaceSession {
                         media.volume = clamped;
                         let effective_muted = media.user_muted
                             || self.active_audio_pane_id.as_deref() != Some(pane_id.as_str());
-                        cx.run(WorkspaceWork::ApplyAudioState {
-                            pane_id: pane_id.clone(),
-                            volume: clamped,
-                            effective_muted,
-                        });
+                        self.children.apply_audio(
+                            pane_id,
+                            clamped,
+                            effective_muted
+                                || self.active_fixed_entry.is_some()
+                                || self.active_tab_id != *tab_id,
+                            cx,
+                        );
                     }
                 }
                 WorkspaceIntent::SetMediaUserMuted {
@@ -2612,11 +2859,7 @@ impl Feature for WorkspaceSession {
                         return;
                     };
                     if *muted {
-                        cx.run(WorkspaceWork::ApplyAudioState {
-                            pane_id: pane_id.clone(),
-                            volume,
-                            effective_muted: true,
-                        });
+                        self.children.apply_audio(pane_id, volume, true, cx);
                     } else if kind.supports_audio() {
                         self.activate_audio_inner(tab_id, pane_id, cx);
                     }
@@ -2822,6 +3065,12 @@ impl Feature for WorkspaceSession {
                     self.remove_from_sections(tab_id);
                     let (pane_ids, view_session_ids, media_pane_ids) =
                         Self::collect_tab_resources(&removed_tab);
+                    for id in media_pane_ids.iter().chain(&view_session_ids) {
+                        self.children.remove(id, cx);
+                    }
+                    if self.active_tab_id == *tab_id {
+                        self.children.leave(cx);
+                    }
                     for pid in &media_pane_ids {
                         self.restored_pending_positions.remove(pid);
                     }
@@ -2898,6 +3147,10 @@ impl Feature for WorkspaceSession {
                         all_views.extend(v);
                         all_media.extend(m);
                     }
+                    self.children.leave(cx);
+                    for (_, mut child) in std::mem::take(&mut self.children.openings) {
+                        child.transition(None, cx);
+                    }
                     if let Some(audio_id) = self.active_audio_pane_id.take() {
                         cx.run(WorkspaceWork::StopAudioTrack { pane_id: audio_id });
                     }
@@ -2910,7 +3163,25 @@ impl Feature for WorkspaceSession {
                     cx.fact(WorkspaceFact::WorkspaceClosed);
                 }
             },
-            Input::Receive { reply, .. } => match reply {
+            Input::Receive { id, reply } => match reply {
+                WorkspaceReply::DirectiveCompleted {
+                    kind,
+                    target,
+                    error,
+                } => {
+                    self.children.resumes.retire(*id);
+                    self.children.audible.retire(*id);
+                    if let Some(scope) = self.children.openings.get_mut(target) {
+                        scope.retire(*id);
+                    }
+                    if let Some(error) = error {
+                        cx.fact(WorkspaceFact::DirectiveFailed {
+                            kind: *kind,
+                            target: target.clone(),
+                            error: error.clone(),
+                        });
+                    }
+                }
                 WorkspaceReply::Persisted
                 | WorkspaceReply::TabDrained { .. }
                 | WorkspaceReply::AllSessionsDrained => {}

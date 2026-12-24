@@ -522,10 +522,19 @@ pub enum SubscriptionOpsIntent {
     /// Confirm applying the active `PaidSyncPreviewState` bound explicitly to
     /// `preview_id` and `account_id` (rejects mismatch, expired, or incomplete+pause_missing, P1-21).
     ConfirmApplyPaidSync {
+        /// The SDK overwrites this with its own fresh sample before dispatch.
+        #[serde(default)]
+        sampled_unix_ms: Option<u64>,
         command_id: String,
         preview_id: String,
         account_id: String,
         pause_missing: bool,
+    },
+    /// Internal clock input for a particular preview. Hosts may not inject it.
+    PreviewClock {
+        preview_id: String,
+        expires_at_ms: u64,
+        sampled_unix_ms: Option<u64>,
     },
     CancelPaidSyncPreview,
     LoadSubscriptionRuns {
@@ -584,6 +593,7 @@ pub enum SubscriptionOpsWork {
         route: RouteChoiceValue,
     },
     ApplyPaidSync {
+        expires_at_ms: u64,
         command_id: String,
         preview_id: String,
         node_id: String,
@@ -647,10 +657,20 @@ pub enum SubscriptionOpsReply {
         error: UiError,
     },
     PaidSyncPreviewLoaded {
+        sampled_unix_ms: Option<u64>,
         preview: Box<PaidSyncPreviewState>,
     },
     PaidSyncApplied {
         receipt: Box<PaidSyncApplyReceiptState>,
+    },
+    /// The driver sampled again immediately before starting the RPC.
+    /// No external write was sent for this command.
+    PaidSyncExpiredBeforeSend {
+        command_id: String,
+        preview_id: String,
+        expires_at_ms: u64,
+        rule_version: u64,
+        sampled_unix_ms: Option<u64>,
     },
     PaidSyncApplyFailed {
         command_id: String,
@@ -798,7 +818,7 @@ pub struct SubscriptionOps {
     /// Local unsaved config drafts pinned to their original `base_revision` so settlement/page
     /// refreshes NEVER defeat OCC.
     dirty_drafts: BTreeMap<String, DirtySubscriptionDraft>,
-    last_clock_ms: u64,
+    sampled_unix_ms: Option<u64>,
     loading_groups: bool,
     last_error: Option<UiError>,
     closed: bool,
@@ -820,7 +840,7 @@ impl SubscriptionOps {
             pending_settlement_targets: BTreeMap::new(),
             run_now_tracker: BTreeMap::new(),
             dirty_drafts: BTreeMap::new(),
-            last_clock_ms: 0,
+            sampled_unix_ms: None,
             loading_groups: false,
             last_error: None,
             closed: false,
@@ -836,17 +856,18 @@ impl SubscriptionOps {
         self.run_now_tracker.get(subscription_id).map(|t| &t.state)
     }
 
-    fn effective_clock_ms(&self, preview: &PaidSyncPreviewState) -> u64 {
-        const EPOCH_MS_THRESHOLD: u64 = 1_000_000_000_000;
-        if preview.expires_at_ms >= EPOCH_MS_THRESHOLD && self.last_clock_ms < EPOCH_MS_THRESHOLD {
-            let wall_ms = web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0);
-            wall_ms.max(self.last_clock_ms)
-        } else {
-            self.last_clock_ms
-        }
+    /// An elapsed session duration cannot establish the validity of a paid preview.
+    fn effective_clock_ms(&self) -> u64 {
+        self.sampled_unix_ms.unwrap_or(u64::MAX)
+    }
+
+    fn observe_clock(&mut self, sample: Option<u64>) {
+        // Never resurrect an expired preview on a wall clock adjustment.
+        self.sampled_unix_ms = Some(
+            self.sampled_unix_ms
+                .unwrap_or_default()
+                .max(sample.unwrap_or(u64::MAX)),
+        );
     }
 
     fn apply_tracked_run_now_to_row(&self, row: &mut SubscriptionRowState) {
@@ -904,8 +925,223 @@ impl SubscriptionOps {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubscriptionOpsExpected {
+    Groups,
+    GroupPage(String, bool),
+    Create(String),
+    Update(String),
+    Run(String, String),
+    Preview {
+        workspace: String,
+        provider: String,
+        account: String,
+    },
+    Apply {
+        expires_at_ms: u64,
+        rule_version: u64,
+        command: String,
+        preview: String,
+        provider: String,
+        pause_missing: bool,
+        complete: bool,
+    },
+    Runs(String),
+    Stats(String, String),
+}
 impl Feature for SubscriptionOps {
-    const SCHEMA: &'static str = "trove.ui.subscription_ops/v1";
+    type ExpectedReply = SubscriptionOpsExpected;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        use SubscriptionOpsExpected as E;
+        use SubscriptionOpsWork as W;
+        match work {
+            W::ListProviderGroups { .. } => E::Groups,
+            W::ListGroupSubscriptions {
+                provider_id, after, ..
+            } => E::GroupPage(provider_id.clone(), !after.is_empty()),
+            W::EnsureSubscription { draft, .. } => E::Create(draft.source_provider.clone()),
+            W::UpdateSubscription {
+                subscription_id, ..
+            }
+            | W::SetSubscriptionEnabled {
+                subscription_id, ..
+            } => E::Update(subscription_id.clone()),
+            W::RunSubscriptionNow {
+                request_id,
+                subscription_id,
+                ..
+            } => E::Run(subscription_id.clone(), request_id.clone()),
+            W::PreviewPaidSync {
+                workspace_id,
+                provider_id,
+                account_id,
+                ..
+            } => E::Preview {
+                workspace: workspace_id.clone(),
+                provider: provider_id.clone(),
+                account: account_id.clone(),
+            },
+            W::ApplyPaidSync {
+                expires_at_ms,
+                rule_version,
+                command_id,
+                preview_id,
+                provider,
+                pause_missing,
+                expect_complete,
+                ..
+            } => E::Apply {
+                expires_at_ms: *expires_at_ms,
+                rule_version: *rule_version,
+                command: command_id.clone(),
+                preview: preview_id.clone(),
+                provider: provider.clone(),
+                pause_missing: *pause_missing,
+                complete: *expect_complete,
+            },
+            W::ListSubscriptionRuns {
+                subscription_id, ..
+            } => E::Runs(subscription_id.clone()),
+            W::RefreshSubscriptionStats {
+                subscription_id,
+                provider_id,
+                ..
+            } => E::Stats(subscription_id.clone(), provider_id.clone()),
+        }
+    }
+    fn accepts(
+        &self,
+        id: rust_state::TaskId,
+        expected: &Self::ExpectedReply,
+        reply: &Self::Reply,
+    ) -> bool {
+        use SubscriptionOpsExpected as E;
+        use SubscriptionOpsReply as R;
+        match (expected, reply) {
+            (E::Groups, R::ProviderGroupsLoaded { .. }) => self.groups_slot == Some(id),
+            (
+                E::GroupPage(p, more),
+                R::GroupPageLoaded {
+                    provider_id,
+                    append,
+                    ..
+                },
+            ) => p == provider_id && more == append && self.group_page_slots.get(p) == Some(&id),
+            (E::Create(provider), R::SubscriptionUpserted { entry }) => {
+                entry.draft.source_provider == *provider
+            }
+            (E::Update(s), R::SubscriptionUpserted { entry }) => entry.subscription_id == *s,
+            (
+                E::Run(s, r),
+                R::RunNowReceipt {
+                    subscription_id,
+                    state,
+                },
+            ) => s == subscription_id && state.request_id() == r,
+            (
+                E::Run(s, r),
+                R::RunNowUnknown {
+                    subscription_id,
+                    request_id,
+                }
+                | R::RunNowFailed {
+                    subscription_id,
+                    request_id,
+                    ..
+                },
+            ) => s == subscription_id && r == request_id,
+            (
+                E::Preview {
+                    workspace,
+                    provider,
+                    account,
+                },
+                R::PaidSyncPreviewLoaded { preview, .. },
+            ) => {
+                self.paid_sync_preview_slot == Some(id)
+                    && preview.workspace_id == *workspace
+                    && preview.node_id == self.node_id
+                    && preview.provider == *provider
+                    && preview.account_id == *account
+            }
+            (
+                E::Apply {
+                    command,
+                    preview,
+                    expires_at_ms: deadline,
+                    rule_version: version,
+                    ..
+                },
+                R::PaidSyncExpiredBeforeSend {
+                    command_id,
+                    preview_id,
+                    expires_at_ms,
+                    rule_version,
+                    sampled_unix_ms,
+                },
+            ) => {
+                command == command_id
+                    && preview == preview_id
+                    && deadline == expires_at_ms
+                    && version == rule_version
+                    && sampled_unix_ms.is_none_or(|now| now >= *deadline)
+            }
+            (
+                E::Apply {
+                    command,
+                    preview,
+                    pause_missing,
+                    complete,
+                    ..
+                },
+                R::PaidSyncApplied { receipt },
+            ) => {
+                receipt.command_id == *command
+                    && receipt.preview_id == *preview
+                    && receipt.pause_missing == *pause_missing
+                    && receipt.complete == *complete
+            }
+            (
+                E::Apply {
+                    command, provider, ..
+                },
+                R::PaidSyncApplyFailed {
+                    command_id,
+                    provider_id,
+                    ..
+                },
+            ) => command == command_id && provider == provider_id,
+            (
+                E::Runs(s),
+                R::SubscriptionRunsLoaded {
+                    subscription_id, ..
+                },
+            )
+            | (
+                E::Stats(s, _),
+                R::SubscriptionStatsRefreshed {
+                    subscription_id, ..
+                },
+            ) => s == subscription_id,
+            (
+                E::Create(p) | E::GroupPage(p, _) | E::Preview { provider: p, .. } | E::Stats(_, p),
+                R::Failed {
+                    provider_id: Some(provider_id),
+                    ..
+                },
+            ) => p == provider_id,
+            (
+                E::Groups | E::Update(_) | E::Runs(_),
+                R::Failed {
+                    provider_id: None, ..
+                },
+            ) => true,
+            _ => false,
+        }
+    }
+
+    const SCHEMA: &'static str = "trove.ui.subscription_ops/v4";
 
     type Intent = SubscriptionOpsIntent;
     type Reply = SubscriptionOpsReply;
@@ -927,7 +1163,7 @@ impl Feature for SubscriptionOps {
             })
             .collect();
         let paid_sync_preview = self.paid_sync_preview.clone().map(|mut pv| {
-            let now_ms = self.effective_clock_ms(&pv);
+            let now_ms = self.effective_clock_ms();
             pv.is_expired = pv.is_expired(now_ms);
             pv.can_apply_pause_missing =
                 pv.complete && pv.indeterminate_count == 0 && !pv.is_expired;
@@ -949,8 +1185,13 @@ impl Feature for SubscriptionOps {
     fn metrics(
         &self,
         input: &Input<Self::Intent, Self::Reply>,
-        _step: &rust_state::Step<Self::Work, Self::Fact>,
+        step: &rust_state::Step<Self::Work, Self::Fact>,
     ) -> Vec<Self::Metric> {
+        // Non-replaceable writes can still settle in the driver after
+        // shutdown. The closed projection no longer consumes their results.
+        if self.closed {
+            return Vec::new();
+        }
         match input {
             Input::Receive {
                 reply: SubscriptionOpsReply::ProviderGroupsLoaded { .. },
@@ -960,7 +1201,17 @@ impl Feature for SubscriptionOps {
                 reply: SubscriptionOpsReply::SubscriptionUpserted { .. },
                 ..
             } => vec![SubscriptionOpsMetric::SubscriptionMutated],
-            Input::Send(SubscriptionOpsIntent::RunNow { .. }) => {
+            Input::Send(SubscriptionOpsIntent::RunNow { .. })
+                if step.effects.iter().any(|e| {
+                    matches!(
+                        e,
+                        rust_state::Effect::Run {
+                            work: SubscriptionOpsWork::RunSubscriptionNow { .. },
+                            ..
+                        }
+                    )
+                }) =>
+            {
                 vec![SubscriptionOpsMetric::RunNowDispatched]
             }
             Input::Receive {
@@ -979,7 +1230,6 @@ impl Feature for SubscriptionOps {
         if self.closed {
             return;
         }
-        self.last_clock_ms = cx.now_ms();
         match input {
             Input::Send(intent) => match intent {
                 SubscriptionOpsIntent::SetNodeId { node_id } => {
@@ -1511,7 +1761,19 @@ impl Feature for SubscriptionOps {
                         },
                     );
                 }
+                SubscriptionOpsIntent::PreviewClock {
+                    preview_id,
+                    expires_at_ms,
+                    sampled_unix_ms,
+                } => {
+                    if self.paid_sync_preview.as_ref().is_some_and(|preview| {
+                        preview.preview_id == *preview_id && preview.expires_at_ms == *expires_at_ms
+                    }) {
+                        self.observe_clock(*sampled_unix_ms);
+                    }
+                }
                 SubscriptionOpsIntent::ConfirmApplyPaidSync {
+                    sampled_unix_ms,
                     command_id,
                     preview_id,
                     account_id,
@@ -1537,7 +1799,11 @@ impl Feature for SubscriptionOps {
                         cx.fact(SubscriptionOpsFact::PaidSyncRejected { reason });
                         return;
                     }
-                    let effective_now = self.effective_clock_ms(preview);
+                    self.observe_clock(*sampled_unix_ms);
+                    let Some(preview) = self.paid_sync_preview.as_ref() else {
+                        return;
+                    };
+                    let effective_now = self.effective_clock_ms();
                     if let Err(err) = preview.validate_apply(effective_now, *pause_missing) {
                         self.last_error = Some(err.clone());
                         cx.fact(SubscriptionOpsFact::PaidSyncRejected {
@@ -1552,6 +1818,7 @@ impl Feature for SubscriptionOps {
                     // Run submitted `ApplyPaidSync` in its own non-replaceable command map so
                     // dismissing or replacing the preview NEVER cancels an in-flight write (P1-21)!
                     let task = cx.run(SubscriptionOpsWork::ApplyPaidSync {
+                        expires_at_ms: preview.expires_at_ms,
                         command_id: command_id.clone(),
                         preview_id: preview.preview_id.clone(),
                         node_id: preview.node_id.clone(),
@@ -1907,11 +2174,15 @@ impl Feature for SubscriptionOps {
                     }
                     self.last_error = Some(error.clone());
                 }
-                SubscriptionOpsReply::PaidSyncPreviewLoaded { preview } => {
+                SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                    preview,
+                    sampled_unix_ms,
+                } => {
                     if self.paid_sync_preview_slot != Some(*id) {
                         return;
                     }
                     self.paid_sync_preview_slot = None;
+                    self.sampled_unix_ms = Some(sampled_unix_ms.unwrap_or(u64::MAX));
                     self.paid_sync_preview = Some((**preview).clone());
                 }
                 SubscriptionOpsReply::PaidSyncApplied { receipt } => {
@@ -1923,6 +2194,25 @@ impl Feature for SubscriptionOps {
                     {
                         preview.last_receipt = Some((**receipt).clone());
                     }
+                }
+                SubscriptionOpsReply::PaidSyncExpiredBeforeSend {
+                    command_id,
+                    preview_id,
+                    expires_at_ms,
+                    rule_version,
+                    sampled_unix_ms,
+                } => {
+                    self.paid_sync_apply_tasks.remove(command_id);
+                    let reason = "paid subscription preview expired before dispatch".to_owned();
+                    if self.paid_sync_preview.as_ref().is_some_and(|preview| {
+                        preview.preview_id == *preview_id
+                            && preview.expires_at_ms == *expires_at_ms
+                            && preview.rule_version == *rule_version
+                    }) {
+                        self.observe_clock(*sampled_unix_ms);
+                        self.last_error = Some(UiError::failed_precondition(reason.clone()));
+                    }
+                    cx.fact(SubscriptionOpsFact::PaidSyncRejected { reason });
                 }
                 SubscriptionOpsReply::PaidSyncApplyFailed {
                     command_id,

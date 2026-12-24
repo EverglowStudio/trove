@@ -718,6 +718,9 @@ pub enum MediaStageClosePhase {
 pub struct MediaStageSnapshot {
     pub pane_id: PaneId,
     pub media_generation: u64,
+    /// A reader confirmed by MediaOpened and still attachable by this pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_media_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_target: Option<MediaOpenTarget>,
     /// Internal read plan only. Never expose an unopened target to the host.
@@ -748,6 +751,9 @@ pub struct MediaStageSnapshot {
     pub has_next_page: bool,
     #[serde(default)]
     pub loading_boundary: bool,
+    /// Re-readable until the page arrives or navigation invalidates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_request: Option<MediaStageFact>,
     pub close_phase: MediaStageClosePhase,
 }
 
@@ -1256,7 +1262,7 @@ impl MediaStageSession {
     }
 
     fn set_playback(&self, playing: bool, cx: &mut Context<MediaStageWork, MediaStageFact>) {
-        cx.run(MediaStageWork::SetPlayback {
+        cx.notify(MediaStageWork::SetPlayback {
             pane_id: self.pane_id.clone(),
             media_generation: self.media_generation,
             playing,
@@ -1400,21 +1406,31 @@ impl MediaStageSession {
         }
     }
 
+    fn boundary_request(&self) -> Option<MediaStageFact> {
+        let pending = self.pending_boundary_request?;
+        Some(MediaStageFact::SequenceBoundaryRequested {
+            pane_id: self.pane_id.clone(),
+            request_id: pending.request_id,
+            direction: pending.direction,
+            source: self.sequence_source.clone()?,
+            cursor: match pending.direction {
+                SequenceContinuationDirection::Next => self.next_page_cursor.clone(),
+                SequenceContinuationDirection::Prev => self.prev_page_cursor.clone(),
+            },
+        })
+    }
+
     fn request_boundary_or_hit(
         &mut self,
         direction: SequenceContinuationDirection,
         step: MediaNavigationStep,
         cx: &mut Context<MediaStageWork, MediaStageFact>,
     ) {
-        let (has_page, cursor) = match direction {
-            SequenceContinuationDirection::Next => {
-                (self.has_next_page, self.next_page_cursor.clone())
-            }
-            SequenceContinuationDirection::Prev => {
-                (self.has_prev_page, self.prev_page_cursor.clone())
-            }
+        let has_page = match direction {
+            SequenceContinuationDirection::Next => self.has_next_page,
+            SequenceContinuationDirection::Prev => self.has_prev_page,
         };
-        if has_page && let Some(source) = self.sequence_source.clone() {
+        if has_page && self.sequence_source.is_some() {
             if let Some(pending) = self.pending_boundary_request
                 && pending.direction == direction
                 && pending.navigation_generation == self.navigation_generation
@@ -1435,13 +1451,9 @@ impl MediaStageSession {
                 step,
                 navigation_generation: self.navigation_generation,
             });
-            cx.fact(MediaStageFact::SequenceBoundaryRequested {
-                pane_id: self.pane_id.clone(),
-                request_id,
-                direction,
-                source,
-                cursor,
-            });
+            if let Some(request) = self.boundary_request() {
+                cx.fact(request);
+            }
             return;
         }
         let notice = match direction {
@@ -1561,8 +1573,113 @@ impl MediaStageSession {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaStageExpected {
+    Open(u64),
+    Seek(u64),
+    Retire(u64),
+    StopForSwitch,
+    DrainReads,
+    StopForClose,
+    ReleaseSurfaces,
+    Backend,
+    Reader,
+    Notification,
+}
 impl Feature for MediaStageSession {
-    const SCHEMA: &'static str = "trove.ui.media_stage/v1";
+    type ExpectedReply = MediaStageExpected;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        use MediaStageExpected as E;
+        use MediaStageWork as W;
+        match work {
+            W::OpenMedia {
+                media_generation, ..
+            } => E::Open(*media_generation),
+            W::SeekMedia {
+                media_generation, ..
+            } => E::Seek(*media_generation),
+            W::RetireNativeMedia { generation, .. } => E::Retire(*generation),
+            W::StopAudio {
+                media_generation: Some(_),
+                ..
+            } => E::StopForSwitch,
+            W::StopAudio {
+                media_generation: None,
+                ..
+            } => E::StopForClose,
+            W::DrainReads { .. } => E::DrainReads,
+            W::ReleaseSurfaces { .. } => E::ReleaseSurfaces,
+            W::AwaitBackendClose { .. } => E::Backend,
+            W::CloseRustReader { .. } => E::Reader,
+            W::SetPlayback { .. } | W::ApplyAudio { .. } => E::Notification,
+        }
+    }
+    fn accepts(
+        &self,
+        id: rust_state::TaskId,
+        expected: &Self::ExpectedReply,
+        reply: &Self::Reply,
+    ) -> bool {
+        use MediaStageClosePhase as Phase;
+        use MediaStageExpected as E;
+        use MediaStageReply as R;
+        match (expected, reply) {
+            (
+                E::Open(g),
+                R::MediaOpened {
+                    media_generation, ..
+                }
+                | R::MediaOpenFailed {
+                    media_generation, ..
+                },
+            ) => self.open_slot == Some(id) && g == media_generation,
+            (
+                E::Seek(g),
+                R::SeekCompleted {
+                    media_generation, ..
+                }
+                | R::SeekFailed {
+                    media_generation, ..
+                },
+            ) => self.seek_slot == Some(id) && g == media_generation,
+            (E::Retire(g), R::NativeMediaRetired { generation, .. }) => {
+                self.retire_slot == Some(id)
+                    && self.retiring_generation == Some(*g)
+                    && g == generation
+            }
+            (E::StopForSwitch, R::AudioStopped { .. }) => self.audio_stop_slot == Some(id),
+            _ => {
+                self.close_slot == Some(id)
+                    && matches!(
+                        (&self.close_phase, expected, reply),
+                        (Phase::DrainingReads, E::DrainReads, R::ReadsDrained { .. })
+                            | (
+                                Phase::StoppingAudio,
+                                E::StopForClose,
+                                R::AudioStopped { .. }
+                            )
+                            | (
+                                Phase::ReleasingSurfaces,
+                                E::ReleaseSurfaces,
+                                R::SurfacesReleased { .. }
+                            )
+                            | (
+                                Phase::AwaitingBackendAck,
+                                E::Backend,
+                                R::BackendClosed { .. }
+                            )
+                            | (
+                                Phase::AwaitingRustClose,
+                                E::Reader,
+                                R::RustReaderClosed { .. }
+                            )
+                    )
+            }
+        }
+    }
+
+    const SCHEMA: &'static str = "trove.ui.media_stage/v4";
 
     type Intent = MediaStageIntent;
     type Reply = MediaStageReply;
@@ -1575,6 +1692,13 @@ impl Feature for MediaStageSession {
         MediaStageSnapshot {
             pane_id: self.pane_id.clone(),
             media_generation: self.media_generation,
+            // Native ownership is reserved before opening. The current reader
+            // becomes attachable only after the matching open receipt.
+            active_media_generation: self.active_native_generation.filter(|generation| {
+                *generation == self.media_generation
+                    && self.open_slot.is_none()
+                    && self.retiring_generation.is_none()
+            }),
             current_target: self.current_target.clone(),
             next_image: self
                 .current_target
@@ -1600,6 +1724,7 @@ impl Feature for MediaStageSession {
             has_prev_page: self.has_prev_page,
             has_next_page: self.has_next_page,
             loading_boundary: self.pending_boundary_request.is_some(),
+            boundary_request: self.boundary_request(),
             close_phase: self.close_phase.clone(),
         }
     }
@@ -1612,13 +1737,21 @@ impl Feature for MediaStageSession {
         let mut out = Vec::new();
         match input {
             Input::Receive {
-                reply: MediaStageReply::MediaOpened { .. },
+                reply:
+                    MediaStageReply::MediaOpened {
+                        media_generation, ..
+                    },
                 ..
-            } => out.push(MediaStageMetric::Opened),
+            } if *media_generation == self.media_generation => out.push(MediaStageMetric::Opened),
             Input::Receive {
-                reply: MediaStageReply::MediaOpenFailed { .. },
+                reply:
+                    MediaStageReply::MediaOpenFailed {
+                        media_generation, ..
+                    },
                 ..
-            } => out.push(MediaStageMetric::ReadFailed),
+            } if *media_generation == self.media_generation => {
+                out.push(MediaStageMetric::ReadFailed)
+            }
             _ => {}
         }
         for fact in &step.facts {
@@ -1656,12 +1789,7 @@ impl Feature for MediaStageSession {
                         coalesced_count: self.pending_close_report.coalesced_close_requests,
                     });
                 }
-                Input::Receive { id, reply } => {
-                    // Accept close-drain replies ONLY when the task ID matches the active `close_slot`.
-                    // Any stale switch-time `AudioStopped` or older task reply is strictly dropped!
-                    if self.close_slot != Some(*id) {
-                        return;
-                    }
+                Input::Receive { reply, .. } => {
                     self.close_slot = None;
                     match (&self.close_phase, reply) {
                         (
@@ -2132,7 +2260,7 @@ impl Feature for MediaStageSession {
                 MediaStageIntent::SetVolume { volume } => {
                     if volume.is_finite() {
                         self.volume = volume.clamp(0.0, 1.0);
-                        cx.run(MediaStageWork::ApplyAudio {
+                        cx.notify(MediaStageWork::ApplyAudio {
                             pane_id: self.pane_id.clone(),
                             volume: self.volume,
                             user_muted: self.user_muted,
@@ -2141,7 +2269,7 @@ impl Feature for MediaStageSession {
                 }
                 MediaStageIntent::SetUserMuted { muted } => {
                     self.user_muted = *muted;
-                    cx.run(MediaStageWork::ApplyAudio {
+                    cx.notify(MediaStageWork::ApplyAudio {
                         pane_id: self.pane_id.clone(),
                         volume: self.volume,
                         user_muted: self.user_muted,
@@ -2462,37 +2590,15 @@ impl Feature for MediaStageSession {
                             error: error.clone(),
                         };
                     }
-                    MediaStageReply::AudioStopped { .. } => {
-                        if self.audio_stop_slot != Some(*id) {
-                            return;
+                    MediaStageReply::AudioStopped { error } => {
+                        if let Some(error) = error {
+                            self.pending_close_report.cleanup_errors.push(error.clone());
                         }
                         self.audio_stop_slot = None;
                         self.active_native_audio = false;
                         self.maybe_start_pending_open(cx);
                     }
-                    MediaStageReply::NativeMediaRetired { generation, error } => {
-                        if self.retire_slot != Some(*id) {
-                            return;
-                        }
-                        if self.retiring_generation != Some(*generation) {
-                            let expected =
-                                self.retiring_generation.unwrap_or(self.media_generation);
-                            cx.fact(MediaStageFact::StaleObservationRejected {
-                                pane_id: self.pane_id.clone(),
-                                observed_generation: *generation,
-                                current_generation: expected,
-                            });
-                            if let Some(expected_gen) = self.retiring_generation {
-                                cx.run_latest(
-                                    &mut self.retire_slot,
-                                    MediaStageWork::RetireNativeMedia {
-                                        pane_id: self.pane_id.clone(),
-                                        generation: expected_gen,
-                                    },
-                                );
-                            }
-                            return;
-                        }
+                    MediaStageReply::NativeMediaRetired { error, .. } => {
                         self.retire_slot = None;
                         self.retiring_generation = None;
                         self.active_native_generation = None;
@@ -2521,7 +2627,30 @@ mod test_store_tests {
     #[test]
     fn test_store_double_close_coalesces_idempotently() {
         let initial = MediaStageSession::new("media-ts");
-        let initial_view = initial.view();
+        let initial_view = MediaStageSnapshot {
+            pane_id: "media-ts".into(),
+            media_generation: 0,
+            active_media_generation: None,
+            current_target: None,
+            next_image: None,
+            group_index: None,
+            member_index: None,
+            playback_state: PlaybackState::Paused,
+            playback_intent: PlaybackIntent::Paused,
+            position_ms: 0,
+            restore_pending_position_ms: None,
+            position_is_explicit: false,
+            duration_ms: None,
+            volume: 1.0,
+            user_muted: false,
+            last_rendered_frame_generation: None,
+            boundary_notice: None,
+            has_prev_page: false,
+            has_next_page: false,
+            loading_boundary: false,
+            boundary_request: None,
+            close_phase: MediaStageClosePhase::Idle,
+        };
         let mut s = TestStore::new(initial, initial_view);
 
         let drain_id = s.send(MediaStageIntent::Close, |e| {
@@ -2534,7 +2663,7 @@ mod test_store_tests {
                     pane_id: "media-ts".into(),
                 },
             );
-            *e.view = e.state.view();
+            e.view.close_phase = MediaStageClosePhase::DrainingReads;
             id
         });
 
@@ -2544,7 +2673,6 @@ mod test_store_tests {
                 pane_id: "media-ts".into(),
                 coalesced_count: 1,
             });
-            *e.view = e.state.view();
         });
 
         let stop_id = s.receive(
@@ -2560,7 +2688,7 @@ mod test_store_tests {
                         media_generation: None,
                     },
                 );
-                *e.view = e.state.view();
+                e.view.close_phase = MediaStageClosePhase::StoppingAudio;
                 id
             },
         );
@@ -2577,7 +2705,7 @@ mod test_store_tests {
                         pane_id: "media-ts".into(),
                     },
                 );
-                *e.view = e.state.view();
+                e.view.close_phase = MediaStageClosePhase::ReleasingSurfaces;
                 id
             },
         );
@@ -2594,7 +2722,7 @@ mod test_store_tests {
                         pane_id: "media-ts".into(),
                     },
                 );
-                *e.view = e.state.view();
+                e.view.close_phase = MediaStageClosePhase::AwaitingBackendAck;
                 id
             },
         );
@@ -2614,7 +2742,7 @@ mod test_store_tests {
                         pane_id: "media-ts".into(),
                     },
                 );
-                *e.view = e.state.view();
+                e.view.close_phase = MediaStageClosePhase::AwaitingRustClose;
                 id
             },
         );
@@ -2635,7 +2763,13 @@ mod test_store_tests {
                     report: Box::new(report),
                 });
                 e.metric(MediaStageMetric::Closed);
-                *e.view = e.state.view();
+                e.view.close_phase = MediaStageClosePhase::Closed {
+                    report: Box::new(MediaStageCloseReport {
+                        pane_id: "media-ts".into(),
+                        coalesced_close_requests: 1,
+                        ..Default::default()
+                    }),
+                };
             },
         );
 

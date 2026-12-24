@@ -7629,12 +7629,24 @@ async fn recent_imports_relocates_stale_list_cursor_before_gallery_continuation(
         let mut step = store.send(intent);
         assert!(!step.step.effects.is_empty());
         while !step.step.effects.is_empty() {
-            let [Effect::Run { id, work }] = step.step.effects.as_slice() else {
+            let runs: Vec<_> = step
+                .step
+                .effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Run { id, work } => Some((*id, work)),
+                    Effect::Cancel { .. } => None,
+                    other => panic!("unexpected effect: {other:?}"),
+                })
+                .collect();
+            let [(id, work)] = runs.as_slice() else {
                 panic!(
                     "expected a single page request, got {:?}",
                     step.step.effects
                 );
             };
+            let id = *id;
+            let work = (*work).clone();
             if matches!(
                 work,
                 ViewWork::QueryPage {
@@ -7654,7 +7666,7 @@ async fn recent_imports_relocates_stale_list_cursor_before_gallery_continuation(
                 assert_eq!(error.code, UiErrorCode::VersionChanged);
                 failed += 1;
             }
-            step = store.receive(*id, reply);
+            step = store.receive(id, reply);
             assert_eq!(step.view.phase, ViewPhase::Ready);
             assert!(step.view.resident_page_count <= MAX_RESIDENT_PAGES);
             if !step.step.effects.is_empty() {

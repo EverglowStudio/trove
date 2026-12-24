@@ -8,9 +8,9 @@ pub use activity::{
     ActivityFact, ActivityIntent, ActivityMetric, ActivityReply, ActivitySession, ActivitySnapshot,
     ActivityWork, BatchResultEntry, BatchResultOutcome, BatchResultsSummary, BatchViewStatus,
     JobObservationKey, JobProgressView, JobRowState, JobTargetRowState,
-    MAX_WATCH_RECONNECT_ATTEMPTS, OBSERVATION_STALE_AFTER_MS, ObservationLifecycleStatus,
-    ObservationWatermark, ObservedJobState, ResultsCoverage, StageMeterView, TotalKind,
-    ViewThisBatchState, WaitingReason,
+    MAX_WATCH_RECONNECT_ATTEMPTS, OBSERVATION_STALE_AFTER_MS, ObservationGuard,
+    ObservationLifecycleStatus, ObservationWatermark, ObservedJobState, ResultsCoverage,
+    StageMeterView, TotalKind, ViewThisBatchState, WaitingReason,
 };
 pub use routes::{
     EffectiveRouteDisplay, EffectiveRouteSource, RouteCatalogSnapshot, RouteChoiceValue,

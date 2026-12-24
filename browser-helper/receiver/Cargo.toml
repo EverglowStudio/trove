@@ -11,7 +11,7 @@ default-run = "trove-browser-helper"
 resolver = "3"
 
 [workspace.dependencies]
-rust-state = { git = "https://github.com/EverglowStudio/rust-state.git", rev = "de0543fa1d4fbd33e4dc2f43555c4de528f29667" }
+rust-state = { git = "https://github.com/EverglowStudio/rust-state.git", rev = "6e263ea9bdfd068eb0ac1b738493defb6948b994" }
 
 [dependencies]
 trove-browser-contract = { path = "../../crates/trove-browser-contract" }
@@ -40,5 +40,5 @@ reqwest = { version = "=0.13.4", default-features = false, features = ["json"] }
 rust-state = { workspace = true, features = ["serde"] }
 
 [patch.crates-io]
-tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "827fe6dce5cdfddb01f40bc0fa343f5018fe3d6c" }
-generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "827fe6dce5cdfddb01f40bc0fa343f5018fe3d6c" }
+tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "ea47ffb61d3694487059507fab0d63014a828cf7" }
+generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "ea47ffb61d3694487059507fab0d63014a828cf7" }

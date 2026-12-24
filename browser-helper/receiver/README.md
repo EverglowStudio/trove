@@ -15,6 +15,10 @@ The standalone binary binds `127.0.0.1:19281`. Its launch environment requires:
 | `TROVE_BROWSER_EXTENSION_ORIGIN` | Exact `chrome-extension://` origin with its 32-character extension ID |
 | `TROVE_BROWSER_AUTHORIZED_UNTIL_MS` | Explicit authorization expiry in Unix milliseconds |
 
+The standalone helper writes one `ready` line to stdout after it has bound the
+loopback listener and installed the shutdown handler. A parent must wait for
+this signal before submitting a capture.
+
 The receiver stores token digests and ephemeral captures only in memory; logs and
 responses do not echo request bodies or authorization. It has no default credential,
 config file or persistent inbox. All API responses are `Cache-Control: no-store`.

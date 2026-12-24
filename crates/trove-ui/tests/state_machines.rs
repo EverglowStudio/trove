@@ -2182,10 +2182,13 @@ fn view_editor_isolated_draft_validation_mount_confirm_occ_and_save_as() {
     );
 
     // SaveAs strips mount and emits SavedAsNewView { open_unpinned_tab: true }!
-    let save_as = store.send(ViewEditorIntent::SaveAs {
-        command_id: None,
-        new_name: "My Random Copy".into(),
-    });
+    let save_as = store.send(
+        ViewEditorIntent::SaveAs {
+            command_id: None,
+            new_name: "My Random Copy".into(),
+        }
+        .prepare_save_as(None, || "cmd-first".into()),
+    );
     let save_as_tid = match &save_as.step.effects[0] {
         Effect::Run {
             id,
@@ -2221,6 +2224,54 @@ fn view_editor_isolated_draft_validation_mount_confirm_occ_and_save_as() {
 // ============================================================================
 // 12. MediaStageSession: B03 nav, re-randomize identity, stale gen, close drain
 // ============================================================================
+
+#[test]
+fn media_open_without_duration_publishes_the_confirmed_reader_once() {
+    let mut stage = rust_state::Hub::new(MediaStageSession::new("opening"));
+    let opening = stage.apply(
+        rust_state::Input::Send(MediaStageIntent::RestoreTarget {
+            target: sample_media_target("file", Some("work"), MediaItemKind::Video),
+            position_ms: 0,
+        }),
+        1,
+    );
+    assert_eq!(opening.view.active_media_generation, None);
+    let id = opening
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work:
+                    MediaStageWork::OpenMedia {
+                        media_generation: 1,
+                        ..
+                    },
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("opening the first reader");
+    let opened = |media_generation| MediaStageReply::MediaOpened {
+        media_generation,
+        duration_ms: None,
+    };
+    let wrong = stage.complete(id, opened(2), 2);
+    assert_eq!(wrong.step.admission, Admission::InvalidReply);
+    assert!(!wrong.changed);
+    assert_eq!(wrong.view.active_media_generation, None);
+    let ready = stage.complete(id, opened(1), 3);
+    assert!(ready.changed);
+    assert_eq!(ready.revision, opening.revision + 1);
+    assert_eq!(ready.view.active_media_generation, Some(1));
+    assert_eq!(ready.view.playback_intent, PlaybackIntent::Paused);
+    assert_eq!(ready.view.duration_ms, None);
+    let duplicate = stage.complete(id, opened(1), 4);
+    assert_eq!(duplicate.step.admission, Admission::Stale);
+    assert!(!duplicate.changed);
+    let close = stage.apply(rust_state::Input::Send(MediaStageIntent::Close), 5);
+    assert_eq!(close.view.active_media_generation, None);
+}
 
 #[test]
 fn media_stage_navigation_rerandomize_stale_rejection_retry_and_close_drain() {
@@ -2648,6 +2699,7 @@ fn thumbnails_dedup_priority_empty_cancel_late_lease_and_pressure_budget() {
 
     // ApplyBudgetPressure: cancels prefetch h3 & reclaims cache while ALWAYS protecting 2 players!
     let pressure = store.send(ThumbnailIntent::ApplyBudgetPressure);
+    assert_eq!(pressure.metrics, [ThumbnailMetric::PressureReclaimed]);
     assert!(
         pressure
             .step
@@ -2688,7 +2740,7 @@ fn thumbnails_dedup_priority_empty_cancel_late_lease_and_pressure_budget() {
     // Late completion with stale generation MUST immediately release lease!
     let s3 = store.send(ThumbnailIntent::SetViewport {
         viewport_id: "vp-list".into(),
-        generation: 3,
+        generation: 2,
         visible: vec![req("h9")],
         prefetch: Vec::new(),
     });
@@ -2696,6 +2748,12 @@ fn thumbnails_dedup_priority_empty_cancel_late_lease_and_pressure_budget() {
         Effect::Run { id, .. } => *id,
         _ => panic!("expected DecodeThumbnail h9"),
     };
+    let _ = store.send(ThumbnailIntent::SetViewport {
+        viewport_id: "vp-list".into(),
+        generation: 3,
+        visible: vec![req("h9")],
+        prefetch: vec![],
+    });
     let late_gen = store.receive(
         h9_tid,
         ThumbnailReply::Decoded {
@@ -2706,6 +2764,7 @@ fn thumbnails_dedup_priority_empty_cancel_late_lease_and_pressure_budget() {
             cache_bytes: 200,
         },
     );
+    assert_eq!(late_gen.metrics, [ThumbnailMetric::LateDiscarded]);
     assert!(late_gen.step.effects.iter().any(|e| matches!(
         e,
         Effect::Run {
@@ -2779,7 +2838,7 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         } => *id,
         other => panic!("expected EnsureSubscription, got {other:?}"),
     };
-    let _ = store.receive(
+    let upsert = store.receive(
         ens_tid,
         SubscriptionOpsReply::SubscriptionUpserted {
             entry: Box::new(SubscriptionRowState {
@@ -2815,6 +2874,8 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         },
     );
 
+    assert_eq!(upsert.metrics, [SubscriptionOpsMetric::SubscriptionMutated]);
+
     // RunNow tracks request_id vs run_command_id separately and deduplicates while pending!
     let rn = store.send(SubscriptionOpsIntent::RunNow {
         request_id: "req-1".into(),
@@ -2822,6 +2883,7 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         expected_revision: 1,
         defer: true,
     });
+    assert_eq!(rn.metrics, [SubscriptionOpsMetric::RunNowDispatched]);
     let rn_tid = match &rn.step.effects[0] {
         Effect::Run {
             id,
@@ -2845,7 +2907,7 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         expected_revision: 1,
         defer: true,
     });
-    assert!(dup_rn.step.effects.is_empty());
+    assert!(dup_rn.step.effects.is_empty() && dup_rn.metrics.is_empty());
     assert!(dup_rn.step.facts.iter().any(|f| matches!(
         f,
         SubscriptionOpsFact::RunNowPendingDeduplicated {
@@ -2917,6 +2979,7 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         Input::Receive {
             id: pv_tid,
             reply: SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                sampled_unix_ms: Some(1000),
                 preview: Box::new(PaidSyncPreviewState {
                     preview_id: "pv-1".into(),
                     node_id: "node-1".into(),
@@ -2946,6 +3009,7 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
     let rej_incomplete = store.dispatch_at(
         2000,
         Input::Send(SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            sampled_unix_ms: Some(2000),
             command_id: "cmd-paid-1".into(),
             preview_id: "pv-1".into(),
             account_id: acct_a1.into(),
@@ -2965,6 +3029,7 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
     let rej_expired = store.dispatch_at(
         6000,
         Input::Send(SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            sampled_unix_ms: Some(6000),
             command_id: "cmd-paid-2".into(),
             preview_id: "pv-1".into(),
             account_id: acct_a1.into(),
@@ -3124,7 +3189,7 @@ fn management_activity_shared_observation_staleness_and_view_this_batch() {
     assert!(matches!(
         &a1.step.effects[0],
         Effect::Run {
-            work: ActivityWork::StartWatchJobProgress { key: k },
+            work: ActivityWork::StartWatchJobProgress { key: k, .. },
             ..
         } if k == &key
     ));
@@ -3142,6 +3207,7 @@ fn management_activity_shared_observation_staleness_and_view_this_batch() {
     let f1 = store.dispatch_at(
         1000,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -3186,6 +3252,7 @@ fn management_activity_shared_observation_staleness_and_view_this_batch() {
     let stale = store.dispatch_at(
         1100,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -3213,7 +3280,10 @@ fn management_activity_shared_observation_staleness_and_view_this_batch() {
     // Disconnect -> after OBSERVATION_STALE_AFTER_MS (<= 1000ms), observation_stale=true & ETA stops!
     let _ = store.dispatch_at(
         2000,
-        Input::Send(ActivityIntent::StreamDisconnected { key: key.clone() }),
+        Input::Send(ActivityIntent::StreamDisconnected {
+            watch_generation: 1,
+            key: key.clone(),
+        }),
     );
     let ticked = store.dispatch_at(
         2000 + OBSERVATION_STALE_AFTER_MS,
@@ -3246,7 +3316,7 @@ fn management_activity_shared_observation_staleness_and_view_this_batch() {
     assert!(rel2.step.effects.iter().any(|e| matches!(
         e,
         Effect::Run {
-            work: ActivityWork::StopWatchJobProgress { key: k },
+            work: ActivityWork::StopWatchJobProgress { key: k, .. },
             ..
         } if k == &key
     )));
@@ -3816,6 +3886,7 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
     let live1 = store.dispatch_at(
         1000,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -3887,6 +3958,7 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
     let live2 = store.dispatch_at(
         1200,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -3913,6 +3985,7 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
     let delayed_retired = store.dispatch_at(
         1300,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -3956,6 +4029,7 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
     let _ = store.dispatch_at(
         2000,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 2,
             key: inactive_key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -3976,6 +4050,7 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
     let completed = store.dispatch_at(
         2050,
         Input::Send(ActivityIntent::StreamCompleted {
+            watch_generation: 2,
             key: inactive_key.clone(),
             status: ObservationLifecycleStatus::InactiveUnobserved,
         }),
@@ -4012,7 +4087,10 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
     // DurableJobLoaded returning Paused after a Live disconnect MUST NOT emit StartWatchJobProgress!
     let disc = store.dispatch_at(
         5000,
-        Input::Send(ActivityIntent::StreamDisconnected { key: key.clone() }),
+        Input::Send(ActivityIntent::StreamDisconnected {
+            watch_generation: 1,
+            key: key.clone(),
+        }),
     );
     let durable_tid = disc
         .step
@@ -4498,24 +4576,17 @@ fn view_session_media_open_waits_for_live_resolution_and_checks_generation() {
     assert!(stale.view.resolved_media.is_none());
     assert!(stale.step.facts.is_empty());
 
-    // Re-request & deliver matching generation -> publishes MediaOpenReady!
-    let open2 = store.send(ViewIntent::OpenMedia {
-        row_id: "w-1".into(),
-        member_index: Some(1),
-    });
-    let res_tid2 = match &open2.step.effects[0] {
-        Effect::Run { id, .. } => *id,
-        _ => panic!("expected ResolveOpenMedia"),
-    };
+    assert_eq!(stale.step.admission, Admission::InvalidReply);
+    // A corrected result on the original task still publishes MediaOpenReady.
+    let mut target = sample_media_target("f-verified", Some("w-1"), MediaItemKind::Video);
+    target.session_id = "sess-media".into();
+    target.query_generation = 2;
+    target.row_id = "w-1".into();
     let ok = store.receive(
-        res_tid2,
+        res_tid,
         ViewReply::MediaResolved {
             generation: 2,
-            target: Box::new(sample_media_target(
-                "f-verified",
-                Some("w-1"),
-                MediaItemKind::Video,
-            )),
+            target: Box::new(target),
         },
     );
     assert_eq!(
@@ -5060,6 +5131,7 @@ fn subscriptions_paid_sync_preview_clear_binding_and_non_replaceable_apply() {
         Input::Receive {
             id: pv1_tid,
             reply: SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                sampled_unix_ms: Some(1000),
                 preview: Box::new(make_preview("pv-1", acct1)),
             },
         },
@@ -5092,6 +5164,7 @@ fn subscriptions_paid_sync_preview_clear_binding_and_non_replaceable_apply() {
         Input::Receive {
             id: pv2_tid,
             reply: SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                sampled_unix_ms: Some(1500),
                 preview: Box::new(make_preview("pv-2", acct1)),
             },
         },
@@ -5101,6 +5174,7 @@ fn subscriptions_paid_sync_preview_clear_binding_and_non_replaceable_apply() {
     let bad_pv = store.dispatch_at(
         2000,
         Input::Send(SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            sampled_unix_ms: Some(2000),
             command_id: "cmd-bad-pv".into(),
             preview_id: "pv-1".into(),
             account_id: acct1.into(),
@@ -5111,6 +5185,7 @@ fn subscriptions_paid_sync_preview_clear_binding_and_non_replaceable_apply() {
     let bad_acct = store.dispatch_at(
         2000,
         Input::Send(SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            sampled_unix_ms: Some(2000),
             command_id: "cmd-bad-acct".into(),
             preview_id: "pv-2".into(),
             account_id: acct2.into(),
@@ -5123,6 +5198,7 @@ fn subscriptions_paid_sync_preview_clear_binding_and_non_replaceable_apply() {
     let apply = store.dispatch_at(
         2000,
         Input::Send(SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            sampled_unix_ms: Some(2000),
             command_id: "cmd-apply-1".into(),
             preview_id: "pv-2".into(),
             account_id: acct1.into(),
@@ -5538,8 +5614,7 @@ fn media_stage_retire_native_media_before_replacing_active_generation() {
         })
         .expect("expected RetireNativeMedia { generation: 1 }");
 
-    // Wrong generation acknowledgement MUST NOT unblock OpenMedia; it rejects the stale
-    // observation and re-issues RetireNativeMedia for generation 1!
+    // A bad receipt does not consume the original retirement request.
     let wrong_ack = store.receive(
         retire_tid,
         MediaStageReply::NativeMediaRetired {
@@ -5557,22 +5632,12 @@ fn media_stage_retire_native_media_before_replacing_active_generation() {
         )),
         "wrong generation ack MUST NOT unblock OpenMedia"
     );
-    let reissued_retire_tid = wrong_ack
-        .step
-        .effects
-        .iter()
-        .find_map(|e| match e {
-            Effect::Run {
-                id,
-                work: MediaStageWork::RetireNativeMedia { generation: 1, .. },
-            } => Some(*id),
-            _ => None,
-        })
-        .expect("expected re-issued RetireNativeMedia { generation: 1 }");
+    assert_eq!(wrong_ack.step.admission, Admission::InvalidReply);
+    assert!(wrong_ack.step.effects.is_empty());
 
     // Exact generation 1 acknowledgement unblocks OpenMedia for generation 2!
     let ack = store.receive(
-        reissued_retire_tid,
+        retire_tid,
         MediaStageReply::NativeMediaRetired {
             generation: 1,
             error: None,
@@ -6304,6 +6369,7 @@ fn management_ops_exposes_authoritative_eligibility_and_batch_counts() {
         Input::Receive {
             id: pv_tid,
             reply: SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                sampled_unix_ms: Some(1000),
                 preview: Box::new(PaidSyncPreviewState {
                     preview_id: "pv-elig".into(),
                     node_id: "node-from-server".into(),
@@ -6334,9 +6400,14 @@ fn management_ops_exposes_authoritative_eligibility_and_batch_counts() {
     assert!(!snap_pv.is_expired);
     assert!(snap_pv.can_apply_pause_missing);
 
-    // Advance logical clock past expires_at_ms -> is_expired == true, can_apply_pause_missing == false!
-    let expired_step =
-        sub_store.dispatch_at(6000, Input::Send(SubscriptionOpsIntent::ReconcileRunNow));
+    // Session duration alone cannot advance an absolute deadline.
+    let later = sub_store.dispatch_at(6000, Input::Send(SubscriptionOpsIntent::ReconcileRunNow));
+    assert!(!later.view.paid_sync_preview.unwrap().is_expired);
+    let expired_step = sub_store.send(SubscriptionOpsIntent::PreviewClock {
+        preview_id: "pv-elig".into(),
+        expires_at_ms: 5000,
+        sampled_unix_ms: Some(6000),
+    });
     let snap_exp = expired_step.view.paid_sync_preview.as_ref().unwrap();
     assert!(snap_exp.is_expired);
     assert!(!snap_exp.can_apply_pause_missing);
@@ -6823,10 +6894,13 @@ fn view_editor_default_permissions_least_privilege_blocks_management_actions_and
         preset_spec("recent_imports"),
         EditorCapabilities::default(),
     ));
-    let first_attempt = editor.send(ViewEditorIntent::SaveAs {
-        command_id: None,
-        new_name: "Idempotent Copy".into(),
-    });
+    let first_attempt = editor.send(
+        ViewEditorIntent::SaveAs {
+            command_id: None,
+            new_name: "Idempotent Copy".into(),
+        }
+        .prepare_save_as(None, || "cmd-first".into()),
+    );
     let (tid1, cmd_id_1) = match &first_attempt.step.effects[0] {
         Effect::Run {
             id,
@@ -6845,10 +6919,15 @@ fn view_editor_default_permissions_least_privilege_blocks_management_actions_and
     );
 
     // Retry SaveAs for the same name/spec -> MUST reuse exact original command_id!
-    let retry_attempt = editor.send(ViewEditorIntent::SaveAs {
-        command_id: None,
-        new_name: "Idempotent Copy".into(),
-    });
+    let retry_attempt = editor.send(
+        ViewEditorIntent::SaveAs {
+            command_id: None,
+            new_name: "Idempotent Copy".into(),
+        }
+        .prepare_save_as(editor.state().pending_save_as(), || {
+            panic!("retry allocated a new command")
+        }),
+    );
     let cmd_id_2 = match &retry_attempt.step.effects[0] {
         Effect::Run {
             work: ViewEditorWork::SaveAsView { command_id, .. },
@@ -7168,6 +7247,7 @@ fn activity_live_observed_run_cancel_target_departure_reconcile_and_heartbeat_st
     let f1 = store.dispatch_at(
         1000,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -7220,6 +7300,7 @@ fn activity_live_observed_run_cancel_target_departure_reconcile_and_heartbeat_st
     let f2 = store.dispatch_at(
         1500,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -7342,6 +7423,7 @@ fn activity_live_observed_run_cancel_target_departure_reconcile_and_heartbeat_st
         let hb = store.dispatch_at(
             ts,
             Input::Send(ActivityIntent::ReceiveProgressFrame {
+                watch_generation: 1,
                 key: key.clone(),
                 progress: Box::new(JobProgressView {
                     watermark: ObservationWatermark {
@@ -7590,6 +7672,7 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
         Input::Receive {
             id: pv_tid,
             reply: SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                sampled_unix_ms: Some(1000),
                 preview: Box::new(PaidSyncPreviewState {
                     preview_id: "pv-indet".into(),
                     node_id: "node-1".into(),
@@ -7629,6 +7712,7 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
     let rej = store.dispatch_at(
         2_000,
         Input::Send(SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            sampled_unix_ms: Some(2000),
             command_id: "cmd-indet-apply".into(),
             preview_id: "pv-indet".into(),
             account_id: acct.into(),
@@ -7720,11 +7804,16 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
         command_id: "cmd-rr-1".into(),
         payload: serde_json::json!({ "new_seed": "seed-111" }),
     });
-    let tid1 = match &r1.step.effects[0] {
+    let (tid1, gen1) = match &r1.step.effects[0] {
         Effect::Run {
             id,
-            work: ViewWork::ReRandomizeView { command_id, .. },
-        } if command_id == "cmd-rr-1" => *id,
+            work:
+                ViewWork::ReRandomizeView {
+                    command_id,
+                    generation,
+                    ..
+                },
+        } if command_id == "cmd-rr-1" => (*id, *generation),
         other => panic!("expected ReRandomizeView cmd-rr-1, got {other:?}"),
     };
     let r2 = store.send(ViewIntent::RunAction {
@@ -7740,15 +7829,20 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
             .any(|e| matches!(e, Effect::Cancel { id } if *id == tid1)),
         "second re-randomize click MUST NOT cancel first durable write task"
     );
-    let tid2 = r2
+    let (tid2, gen2) = r2
         .step
         .effects
         .iter()
         .find_map(|e| match e {
             Effect::Run {
                 id,
-                work: ViewWork::ReRandomizeView { command_id, .. },
-            } if command_id == "cmd-rr-2" => Some(*id),
+                work:
+                    ViewWork::ReRandomizeView {
+                        command_id,
+                        generation,
+                        ..
+                    },
+            } if command_id == "cmd-rr-2" => Some((*id, *generation)),
             _ => None,
         })
         .expect("second ReRandomizeView must be dispatched");
@@ -7757,7 +7851,8 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
     // Advance view generation via layout/query change BEFORE replies arrive ->
     // durable receipts MUST NOT be dropped!
     let _ = store.send(ViewIntent::EnterSearch);
-    let _ = store.send(ViewIntent::ExitSearch);
+    let current = store.send(ViewIntent::ExitSearch);
+    assert!(current.view.generation > gen1 && current.view.generation > gen2);
 
     // 4. First commit succeeds, second commit succeeds with a post-persist refresh_error:
     //    BOTH clear pending_actions, BOTH emit ViewReRandomized, and refresh_error emits RefreshFailed
@@ -7775,30 +7870,39 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
         }
     }
 
-    let done1 = store.receive(
-        tid1,
-        ViewReply::ReRandomized {
-            generation: 1, // strictly stale generation!
-            command_id: "cmd-rr-1".into(),
-            persisted_view_id: Some("01950000-0000-7000-8000-0000000000aa".into()),
-            updated_spec: Box::new(spec1),
-            rerandomized_scope: vec!["similarity".into(), "savingsBand".into()],
-            new_seed: "seed-111".into(),
-            new_version: ver(10),
-            read_version: Some(read_ver(10)),
-            page: Some(ResidentPage {
-                sections: Vec::new(),
-                rows: Vec::new(),
-                next_cursor: None,
-                prev_cursor: None,
-                has_more: false,
-                has_previous: false,
-                verified_definition_version: None,
-            }),
-            total_rows: Some(0),
-            refresh_error: None,
-        },
-    );
+    let first = ViewReply::ReRandomized {
+        generation: gen1,
+        command_id: "cmd-rr-1".into(),
+        persisted_view_id: Some("01950000-0000-7000-8000-0000000000aa".into()),
+        updated_spec: Box::new(spec1),
+        rerandomized_scope: vec!["similarity".into(), "savingsBand".into()],
+        new_seed: "seed-111".into(),
+        new_version: ver(10),
+        read_version: Some(read_ver(10)),
+        page: Some(ResidentPage {
+            sections: Vec::new(),
+            rows: Vec::new(),
+            next_cursor: None,
+            prev_cursor: None,
+            has_more: false,
+            has_previous: false,
+            verified_definition_version: None,
+        }),
+        total_rows: Some(0),
+        refresh_error: None,
+    };
+    // The current page is not the issuer. A forged generation leaves
+    // both durable writes pending, even with the correct task and command IDs.
+    let mut wrong = first.clone();
+    let ViewReply::ReRandomized { generation, .. } = &mut wrong else {
+        unreachable!()
+    };
+    *generation = current.view.generation;
+    let refused = store.receive(tid1, wrong);
+    assert_eq!(refused.step.admission, Admission::InvalidReply);
+    assert_eq!(refused.view.pending_actions, vec!["cmd-rr-1", "cmd-rr-2"]);
+    let done1 = store.receive(tid1, first);
+    assert_eq!(done1.step.admission, Admission::Applied);
     assert_eq!(done1.view.pending_actions, vec!["cmd-rr-2"]);
     assert_eq!(done1.view.definition_version, Some(ver(10)));
     assert!(done1.step.facts.iter().any(|f| matches!(
@@ -7810,7 +7914,7 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
     let done2 = store.receive(
         tid2,
         ViewReply::ReRandomized {
-            generation: 2, // strictly stale generation!
+            generation: gen2,
             command_id: "cmd-rr-2".into(),
             persisted_view_id: Some("01950000-0000-7000-8000-0000000000aa".into()),
             updated_spec: Box::new(spec2),
@@ -8180,6 +8284,7 @@ fn activity_departed_targets_never_fabricated_reconcile_failed_and_offpage_targe
     let _ = store.dispatch_at(
         1000,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -8217,6 +8322,7 @@ fn activity_departed_targets_never_fabricated_reconcile_failed_and_offpage_targe
     let departed = store.dispatch_at(
         1500,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -8403,6 +8509,7 @@ fn activity_queued_pending_resume_reattaches_live_observation() {
     let _ = store.dispatch_at(
         1100,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -8424,6 +8531,7 @@ fn activity_queued_pending_resume_reattaches_live_observation() {
     let _ = store.dispatch_at(
         1150,
         Input::Send(ActivityIntent::StreamCompleted {
+            watch_generation: 1,
             key: key.clone(),
             status: ObservationLifecycleStatus::InactiveUnobserved,
         }),
@@ -8479,7 +8587,7 @@ fn activity_queued_pending_resume_reattaches_live_observation() {
         resumed.step.effects.iter().any(|e| matches!(
             e,
             Effect::Run {
-                work: ActivityWork::StartWatchJobProgress { key: k },
+                work: ActivityWork::StartWatchJobProgress { key: k, .. },
                 ..
             } if *k == key
         )),
@@ -9006,6 +9114,12 @@ fn media_stage_cross_page_work_merge_preserves_straddling_member_65() {
         })
         .expect("expected SequenceBoundaryRequested at page boundary");
 
+    assert!(
+        matches!(store.state().view().boundary_request, Some(MediaStageFact::SequenceBoundaryRequested {
+        request_id, direction: SequenceContinuationDirection::Next, ..
+    }) if request_id == boundary_req_id)
+    );
+
     // Page 2 starts with item #65 belonging to the SAME `work-straddle` (`file-65`, `bind-65`),
     // plus a duplicate copy of `file-64` and a subsequent work `work-66`!
     let page2_seq = MediaSequence::Works {
@@ -9036,6 +9150,7 @@ fn media_stage_cross_page_work_merge_preserves_straddling_member_65() {
         next_cursor: None,
         has_more_in_direction: false,
     });
+    assert!(merged.view.boundary_request.is_none());
     // Completing the pending NavigateNextItem step MUST land directly on merged sibling #65!
     assert_eq!(
         merged.view.current_target.as_ref().unwrap().file_id,
@@ -9087,9 +9202,8 @@ fn media_stage_eof_pauses_once_and_replays_only_after_rewind() {
     assert_eq!(end.view.position_ms, 9_994);
     assert!(matches!(
         end.step.effects.as_slice(),
-        [Effect::Run {
+        [Effect::Notify {
             work: MediaStageWork::SetPlayback { playing: false, .. },
-            ..
         }]
     ));
     assert!(matches!(
@@ -9135,9 +9249,8 @@ fn media_stage_eof_pauses_once_and_replays_only_after_rewind() {
     assert_eq!(started.view.playback_state, PlaybackState::Playing);
     assert!(matches!(
         started.step.effects.as_slice(),
-        [Effect::Run {
+        [Effect::Notify {
             work: MediaStageWork::SetPlayback { playing: true, .. },
-            ..
         }]
     ));
     assert_eq!(
@@ -9149,9 +9262,8 @@ fn media_stage_eof_pauses_once_and_replays_only_after_rewind() {
     let resume = stage.send(MediaStageIntent::TogglePlayPause);
     assert!(matches!(
         resume.step.effects.as_slice(),
-        [Effect::Run {
+        [Effect::Notify {
             work: MediaStageWork::SetPlayback { playing: true, .. },
-            ..
         }]
     ));
     let _ = stage.send(eof(2));
@@ -9284,9 +9396,8 @@ fn media_stage_early_play_waits_for_restore_seek_and_respects_pause() {
             assert_eq!(settled.view.playback_state, PlaybackState::Playing);
             assert!(matches!(
                 settled.step.effects.as_slice(),
-                [Effect::Run {
+                [Effect::Notify {
                     work: MediaStageWork::SetPlayback { playing: true, .. },
-                    ..
                 }]
             ));
         }
@@ -9394,6 +9505,7 @@ fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_u
             },
         },
     );
+    assert_eq!(failed.metrics, [MediaStageMetric::ReadFailed]);
     assert_eq!(failed.view.position_ms, 83_000);
     assert_eq!(failed.view.restore_pending_position_ms, Some(83_000));
 
@@ -9412,6 +9524,15 @@ fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_u
             _ => None,
         })
         .expect("expected retry OpenMedia");
+    let wrong = stage.receive(
+        retry_tid,
+        MediaStageReply::MediaOpened {
+            media_generation: gen_2 + 1,
+            duration_ms: None,
+        },
+    );
+    assert_eq!(wrong.step.admission, Admission::InvalidReply);
+    assert!(wrong.metrics.is_empty());
     let opened = stage.receive(
         retry_tid,
         MediaStageReply::MediaOpened {
@@ -9419,6 +9540,7 @@ fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_u
             duration_ms: Some(300_000),
         },
     );
+    assert_eq!(opened.metrics, [MediaStageMetric::Opened]);
     assert_eq!(opened.view.position_ms, 83_000);
     assert_eq!(opened.view.restore_pending_position_ms, Some(83_000));
     assert!(opened.step.effects.is_empty());
@@ -9739,6 +9861,7 @@ fn activity_first_expand_after_pre_arrived_live_samples_fetches_durable_queued_t
     let _ = store.dispatch_at(
         1000,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -9846,6 +9969,7 @@ fn activity_first_expand_after_pre_arrived_live_samples_fetches_durable_queued_t
     let next_live = store.dispatch_at(
         2000,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key,
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -9962,6 +10086,7 @@ fn activity_active_run_inactive_unobserved_stays_visible_and_respects_server_can
     let after_live = store.dispatch_at(
         1000,
         Input::Send(ActivityIntent::ReceiveProgressFrame {
+            watch_generation: 1,
             key: key.clone(),
             progress: Box::new(JobProgressView {
                 watermark: ObservationWatermark {
@@ -9988,6 +10113,7 @@ fn activity_active_run_inactive_unobserved_stays_visible_and_respects_server_can
     let unobserved = store.dispatch_at(
         2000,
         Input::Send(ActivityIntent::StreamCompleted {
+            watch_generation: 1,
             key: key.clone(),
             status: ObservationLifecycleStatus::InactiveUnobserved,
         }),
@@ -11694,3 +11820,6 @@ mod directory_reopen {
         exercise(Scenario::ShiftedSelection);
     }
 }
+
+#[path = "state_machines/evolution.rs"]
+mod evolution;

@@ -94,6 +94,13 @@ impl NestedCancellation {
             }
             Error::Cleanup(error) => self.host(error, causes),
             Error::Cancelled if matches!(self, Self::Propagate) => causes.push(Code::Cancelled),
+            Error::Capacity => causes.push(Code::Busy),
+            Error::Rpc(rpc)
+                if rpc.code == weft_plugin_sdk::ErrorCode::ResourceExhausted
+                    && !error.is_protocol() =>
+            {
+                causes.push(Code::Busy)
+            }
             _ => causes.push(Code::Host),
         }
     }
@@ -147,6 +154,32 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use weft_media_derive::Error as DerivationError;
     use weft_plugin_host::Error as HostError;
+
+    #[test]
+    fn request_capacity_is_busy_but_unmarked_wire_failure_stays_host() {
+        use weft_plugin_sdk::{ErrorDetail, REQUEST_CAPACITY_DETAIL, RequestCapacity};
+        let refusal = || weft_plugin_sdk::ConnectError::resource_exhausted("capacity");
+        let mut marked = refusal();
+        marked.details.push(ErrorDetail::from_message(
+            REQUEST_CAPACITY_DETAIL,
+            &RequestCapacity::default(),
+        ));
+        let error = HostError::CallCleanup {
+            cause: Arc::new(HostError::Rpc(Arc::new(marked))),
+            cleanup: Arc::new(HostError::CallCleanup {
+                cause: Arc::new(HostError::Capacity),
+                cleanup: Arc::new(HostError::Rpc(Arc::new(refusal()))),
+            }),
+        };
+        for policy in [
+            NestedCancellation::KeepSource,
+            NestedCancellation::Propagate,
+        ] {
+            let result = policy.derivation(DerivationError::Host(Arc::new(error.clone())));
+            assert_eq!(result.primary, Code::Busy);
+            assert_eq!(result.cleanup, [Code::Busy, Code::Host]);
+        }
+    }
 
     #[test]
     fn nested_cancellation_keeps_the_product_policy_and_all_cleanup_leaves() {

@@ -353,6 +353,9 @@ pub enum RouteOpsReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         route: Option<RouteChoiceValue>,
     },
+    FeedRefreshed {
+        subscription_id: String,
+    },
     MutationSucceeded {
         subscription_id: Option<String>,
     },
@@ -389,6 +392,7 @@ pub struct RouteOps {
     provider_overrides: BTreeMap<String, RouteChoiceValue>,
     frozen_run_routes: BTreeMap<String, RouteChoiceValue>,
     refreshing_subscriptions: BTreeSet<String>,
+    node_scope: rust_state::Scope<String>,
     list_slot: Option<TaskId>,
     loading: bool,
     last_error: Option<UiError>,
@@ -408,11 +412,38 @@ impl RouteOps {
             provider_overrides: BTreeMap::new(),
             frozen_run_routes: BTreeMap::new(),
             refreshing_subscriptions: BTreeSet::new(),
+            node_scope: rust_state::Scope::default(),
             list_slot: None,
             loading: false,
             last_error: None,
             closed: false,
         }
+    }
+
+    fn issue(
+        &mut self,
+        work: RouteOpsWork,
+        cx: &mut Context<RouteOpsWork, RouteOpsFact>,
+    ) -> TaskId {
+        self.node_scope.transition(Some(self.node_id.clone()), cx);
+        let task = cx.run(work);
+        self.node_scope.track(task);
+        task
+    }
+
+    fn load_catalog(&mut self, cx: &mut Context<RouteOpsWork, RouteOpsFact>) {
+        if let Some(previous) = self.list_slot.take() {
+            self.node_scope.retire(previous);
+            cx.cancel(previous);
+        }
+        self.loading = true;
+        self.list_slot = Some(self.issue(
+            RouteOpsWork::ListRoutes {
+                node_id: self.node_id.clone(),
+                workspace_id: self.workspace_id.clone(),
+            },
+            cx,
+        ));
     }
 
     pub fn with_workspace(mut self, workspace_id: impl Into<String>) -> Self {
@@ -440,8 +471,74 @@ impl RouteOps {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RouteOpsExpected {
+    Catalog,
+    Provider(String),
+    Refresh(String),
+    Mutation(Option<String>),
+}
 impl Feature for RouteOps {
-    const SCHEMA: &'static str = "trove.ui.route_ops/v1";
+    type ExpectedReply = RouteOpsExpected;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply {
+        use RouteOpsExpected as E;
+        use RouteOpsWork as W;
+        match work {
+            W::ListRoutes { .. } => E::Catalog,
+            W::PersistProviderRouteOverride { provider_id, .. } => E::Provider(provider_id.clone()),
+            W::SubscribeFeed {
+                subscription_id, ..
+            }
+            | W::ImportFeed {
+                subscription_id, ..
+            } => E::Mutation(Some(subscription_id.clone())),
+            W::RefreshFeed {
+                subscription_id, ..
+            } => E::Refresh(subscription_id.clone()),
+            W::EnableNode { .. } | W::PutPool { .. } => E::Mutation(None),
+        }
+    }
+    fn accepts(
+        &self,
+        _id: rust_state::TaskId,
+        expected: &Self::ExpectedReply,
+        reply: &Self::Reply,
+    ) -> bool {
+        use RouteOpsExpected as E;
+        use RouteOpsReply as R;
+        match (expected, reply) {
+            (E::Catalog, R::RoutesLoaded { .. })
+            | (
+                E::Catalog | E::Provider(_),
+                R::Failed {
+                    subscription_id: None,
+                    ..
+                },
+            ) => true,
+            (E::Provider(k), R::ProviderRouteOverridePersisted { provider_id, .. }) => {
+                k == provider_id
+            }
+            (
+                E::Refresh(key),
+                R::FeedRefreshed { subscription_id }
+                | R::Failed {
+                    subscription_id: Some(subscription_id),
+                    ..
+                },
+            ) => key == subscription_id,
+            (
+                E::Mutation(k),
+                R::MutationSucceeded { subscription_id }
+                | R::Failed {
+                    subscription_id, ..
+                },
+            ) => k == subscription_id,
+            _ => false,
+        }
+    }
+
+    const SCHEMA: &'static str = "trove.ui.route_ops/v3";
 
     type Intent = RouteOpsIntent;
     type Reply = RouteOpsReply;
@@ -473,16 +570,23 @@ impl Feature for RouteOps {
     fn metrics(
         &self,
         input: &Input<Self::Intent, Self::Reply>,
-        _step: &rust_state::Step<Self::Work, Self::Fact>,
+        step: &rust_state::Step<Self::Work, Self::Fact>,
     ) -> Vec<Self::Metric> {
         match input {
             Input::Receive {
                 reply: RouteOpsReply::RoutesLoaded { .. },
                 ..
-            } => vec![RouteOpsMetric::RoutesLoaded],
-            Input::Send(RouteOpsIntent::RefreshRouteFeed { .. }) => {
-                vec![RouteOpsMetric::RouteRefreshed]
+            } if step
+                .facts
+                .iter()
+                .any(|f| matches!(f, RouteOpsFact::CatalogUpdated { .. })) =>
+            {
+                vec![RouteOpsMetric::RoutesLoaded]
             }
+            Input::Receive {
+                reply: RouteOpsReply::FeedRefreshed { .. },
+                ..
+            } => vec![RouteOpsMetric::RouteRefreshed],
             Input::Receive {
                 reply: RouteOpsReply::Failed { .. },
                 ..
@@ -503,19 +607,13 @@ impl Feature for RouteOps {
             Input::Send(intent) => match intent {
                 RouteOpsIntent::SetNodeId { node_id } => {
                     let trimmed = node_id.trim();
-                    if !trimmed.is_empty() {
-                        self.node_id = trimmed.to_owned();
+                    if !trimmed.is_empty() && trimmed != self.node_id {
+                        self.node_scope.transition(None, cx);
+                        *self = Self::for_workspace(trimmed, self.workspace_id.clone());
                     }
                 }
                 RouteOpsIntent::LoadRoutes => {
-                    self.loading = true;
-                    cx.run_latest(
-                        &mut self.list_slot,
-                        RouteOpsWork::ListRoutes {
-                            node_id: self.node_id.clone(),
-                            workspace_id: self.workspace_id.clone(),
-                        },
-                    );
+                    self.load_catalog(cx);
                 }
                 RouteOpsIntent::SubscribeRouteFeed {
                     subscription_id,
@@ -530,16 +628,23 @@ impl Feature for RouteOps {
                         ));
                         return;
                     }
-                    self.refreshing_subscriptions
-                        .insert(subscription_id.clone());
+                    if !self
+                        .refreshing_subscriptions
+                        .insert(subscription_id.clone())
+                    {
+                        return;
+                    }
                     self.last_error = None;
-                    cx.run(RouteOpsWork::SubscribeFeed {
-                        node_id: self.node_id.clone(),
-                        subscription_id: subscription_id.clone(),
-                        url: url.clone(),
-                        first_port: *first_port,
-                        fetch_route: fetch_route.clone(),
-                    });
+                    self.issue(
+                        RouteOpsWork::SubscribeFeed {
+                            node_id: self.node_id.clone(),
+                            subscription_id: subscription_id.clone(),
+                            url: url.clone(),
+                            first_port: *first_port,
+                            fetch_route: fetch_route.clone(),
+                        },
+                        cx,
+                    );
                 }
                 RouteOpsIntent::ImportRouteFeed {
                     subscription_id,
@@ -547,43 +652,63 @@ impl Feature for RouteOps {
                     content,
                     first_port,
                 } => {
-                    self.refreshing_subscriptions
-                        .insert(subscription_id.clone());
+                    if !self
+                        .refreshing_subscriptions
+                        .insert(subscription_id.clone())
+                    {
+                        return;
+                    }
                     self.last_error = None;
-                    cx.run(RouteOpsWork::ImportFeed {
-                        node_id: self.node_id.clone(),
-                        subscription_id: subscription_id.clone(),
-                        url: url.clone(),
-                        content: content.clone(),
-                        first_port: *first_port,
-                    });
+                    self.issue(
+                        RouteOpsWork::ImportFeed {
+                            node_id: self.node_id.clone(),
+                            subscription_id: subscription_id.clone(),
+                            url: url.clone(),
+                            content: content.clone(),
+                            first_port: *first_port,
+                        },
+                        cx,
+                    );
                 }
                 RouteOpsIntent::RefreshRouteFeed {
                     subscription_id,
                     fetch_route,
                 } => {
                     // Preserve last active catalog while marking this subscription pending refresh!
-                    self.refreshing_subscriptions
-                        .insert(subscription_id.clone());
+                    if !self
+                        .refreshing_subscriptions
+                        .insert(subscription_id.clone())
+                    {
+                        return;
+                    }
                     self.last_error = None;
-                    cx.run(RouteOpsWork::RefreshFeed {
-                        node_id: self.node_id.clone(),
-                        subscription_id: subscription_id.clone(),
-                        fetch_route: fetch_route.clone(),
-                    });
+                    self.issue(
+                        RouteOpsWork::RefreshFeed {
+                            node_id: self.node_id.clone(),
+                            subscription_id: subscription_id.clone(),
+                            fetch_route: fetch_route.clone(),
+                        },
+                        cx,
+                    );
                 }
                 RouteOpsIntent::EnableRouteNode { node_id, enabled } => {
-                    cx.run(RouteOpsWork::EnableNode {
-                        node_id: self.node_id.clone(),
-                        route_node_id: node_id.clone(),
-                        enabled: *enabled,
-                    });
+                    self.issue(
+                        RouteOpsWork::EnableNode {
+                            node_id: self.node_id.clone(),
+                            route_node_id: node_id.clone(),
+                            enabled: *enabled,
+                        },
+                        cx,
+                    );
                 }
                 RouteOpsIntent::PutRoutePool { pool } => {
-                    cx.run(RouteOpsWork::PutPool {
-                        node_id: self.node_id.clone(),
-                        pool: pool.clone(),
-                    });
+                    self.issue(
+                        RouteOpsWork::PutPool {
+                            node_id: self.node_id.clone(),
+                            pool: pool.clone(),
+                        },
+                        cx,
+                    );
                 }
                 RouteOpsIntent::SetProviderOverride { provider_id, route } => {
                     // Persists override via ManagementBackend; ONLY affects future commands and
@@ -593,21 +718,27 @@ impl Feature for RouteOps {
                         other => Some(other.clone()),
                     };
                     self.last_error = None;
-                    cx.run(RouteOpsWork::PersistProviderRouteOverride {
-                        node_id: self.node_id.clone(),
-                        workspace_id: self.workspace_id.clone(),
-                        provider_id: provider_id.clone(),
-                        route: persisted_route,
-                    });
+                    self.issue(
+                        RouteOpsWork::PersistProviderRouteOverride {
+                            node_id: self.node_id.clone(),
+                            workspace_id: self.workspace_id.clone(),
+                            provider_id: provider_id.clone(),
+                            route: persisted_route,
+                        },
+                        cx,
+                    );
                 }
                 RouteOpsIntent::ClearProviderOverride { provider_id } => {
                     self.last_error = None;
-                    cx.run(RouteOpsWork::PersistProviderRouteOverride {
-                        node_id: self.node_id.clone(),
-                        workspace_id: self.workspace_id.clone(),
-                        provider_id: provider_id.clone(),
-                        route: None,
-                    });
+                    self.issue(
+                        RouteOpsWork::PersistProviderRouteOverride {
+                            node_id: self.node_id.clone(),
+                            workspace_id: self.workspace_id.clone(),
+                            provider_id: provider_id.clone(),
+                            route: None,
+                        },
+                        cx,
+                    );
                 }
                 RouteOpsIntent::FreezeRunRoute {
                     run_command_id,
@@ -629,89 +760,108 @@ impl Feature for RouteOps {
                 }
                 RouteOpsIntent::Close => {
                     self.closed = true;
-                    cx.cancel_slot(&mut self.list_slot);
+                    self.node_scope.transition(None, cx);
+                    self.list_slot = None;
+                    self.refreshing_subscriptions.clear();
+                    self.loading = false;
                     cx.fact(RouteOpsFact::Closed);
                 }
             },
-            Input::Receive { id, reply } => match reply {
-                RouteOpsReply::RoutesLoaded {
-                    catalog,
-                    provider_overrides,
-                    frozen_active_routes,
-                } => {
-                    if self.list_slot == Some(*id) {
-                        self.list_slot = None;
-                    }
-                    self.loading = false;
-                    self.last_error = None;
-                    self.catalog = catalog.clone();
-                    if let Some(overrides) = provider_overrides {
-                        self.provider_overrides = overrides.clone();
-                    }
-                    if let Some(frozen) = frozen_active_routes {
-                        for (run_id, route) in frozen {
-                            self.frozen_run_routes
-                                .entry(run_id.clone())
-                                .or_insert_with(|| route.clone());
+            Input::Receive { id, reply } => {
+                self.node_scope.retire(*id);
+                match reply {
+                    RouteOpsReply::RoutesLoaded {
+                        catalog,
+                        provider_overrides,
+                        frozen_active_routes,
+                    } => {
+                        if self.list_slot == Some(*id) {
+                            self.list_slot = None;
                         }
-                    }
-                    cx.fact(RouteOpsFact::CatalogUpdated {
-                        generation: catalog.generation,
-                    });
-                }
-                RouteOpsReply::ProviderRouteOverridePersisted { provider_id, route } => {
-                    match route {
-                        Some(choice) if *choice != RouteChoiceValue::Inherit => {
-                            self.provider_overrides
-                                .insert(provider_id.clone(), choice.clone());
+                        self.loading = false;
+                        if catalog.generation < self.catalog.generation {
+                            return;
                         }
-                        _ => {
-                            self.provider_overrides.remove(provider_id);
+                        self.last_error = None;
+                        self.catalog = catalog.clone();
+                        if let Some(failure) = &mut self.catalog.failure {
+                            *failure = "route catalog refresh failed".into();
                         }
-                    }
-                    self.last_error = None;
-                    cx.fact(RouteOpsFact::ProviderOverrideChanged {
-                        provider_id: provider_id.clone(),
-                    });
-                }
-                RouteOpsReply::MutationSucceeded { subscription_id } => {
-                    if let Some(sub_id) = subscription_id {
-                        self.refreshing_subscriptions.remove(sub_id);
-                    }
-                    self.last_error = None;
-                    // Re-read authoritative catalog after every mutation (never fabricate active routes!).
-                    self.loading = true;
-                    cx.run_latest(
-                        &mut self.list_slot,
-                        RouteOpsWork::ListRoutes {
-                            node_id: self.node_id.clone(),
-                            workspace_id: self.workspace_id.clone(),
-                        },
-                    );
-                }
-                RouteOpsReply::Failed {
-                    subscription_id,
-                    error,
-                } => {
-                    if self.list_slot == Some(*id) {
-                        self.list_slot = None;
-                    }
-                    self.loading = false;
-                    if let Some(sub_id) = subscription_id {
-                        self.refreshing_subscriptions.remove(sub_id);
-                        if let Some(sub) = self
-                            .catalog
-                            .subscriptions
-                            .iter_mut()
-                            .find(|s| s.subscription_id == *sub_id)
-                        {
-                            sub.last_error = Some(error.message.clone());
+                        for feed in &mut self.catalog.subscriptions {
+                            feed.masked_label =
+                                mask_route_subscription_label(&feed.subscription_id);
+                            if let Some(failure) = &mut feed.last_error {
+                                *failure = "route feed refresh failed".into();
+                            }
                         }
+                        if let Some(overrides) = provider_overrides {
+                            self.provider_overrides = overrides.clone();
+                        }
+                        if let Some(frozen) = frozen_active_routes {
+                            for (run_id, route) in frozen {
+                                self.frozen_run_routes
+                                    .entry(run_id.clone())
+                                    .or_insert_with(|| route.clone());
+                            }
+                        }
+                        cx.fact(RouteOpsFact::CatalogUpdated {
+                            generation: catalog.generation,
+                        });
                     }
-                    // Preserve last active catalog cleanly on error!
-                    self.last_error = Some(error.clone());
+                    RouteOpsReply::ProviderRouteOverridePersisted { provider_id, route } => {
+                        match route {
+                            Some(choice) if *choice != RouteChoiceValue::Inherit => {
+                                self.provider_overrides
+                                    .insert(provider_id.clone(), choice.clone());
+                            }
+                            _ => {
+                                self.provider_overrides.remove(provider_id);
+                            }
+                        }
+                        self.last_error = None;
+                        cx.fact(RouteOpsFact::ProviderOverrideChanged {
+                            provider_id: provider_id.clone(),
+                        });
+                    }
+                    RouteOpsReply::FeedRefreshed { subscription_id } => {
+                        self.refreshing_subscriptions.remove(subscription_id);
+                        self.last_error = None;
+                        self.load_catalog(cx);
+                    }
+                    RouteOpsReply::MutationSucceeded { subscription_id } => {
+                        if let Some(sub_id) = subscription_id {
+                            self.refreshing_subscriptions.remove(sub_id);
+                        }
+                        self.last_error = None;
+                        // Re-read authoritative catalog after every mutation (never fabricate active routes!).
+                        self.load_catalog(cx);
+                    }
+                    RouteOpsReply::Failed {
+                        subscription_id,
+                        error,
+                    } => {
+                        if self.list_slot == Some(*id) {
+                            self.list_slot = None;
+                            self.loading = false;
+                        }
+                        // Backend errors can contain the private feed URL or imported contents.
+                        let safe_error = UiError::new(error.code, "route operation failed");
+                        if let Some(sub_id) = subscription_id {
+                            self.refreshing_subscriptions.remove(sub_id);
+                            if let Some(sub) = self
+                                .catalog
+                                .subscriptions
+                                .iter_mut()
+                                .find(|s| s.subscription_id == *sub_id)
+                            {
+                                sub.last_error = Some(safe_error.message.clone());
+                            }
+                        }
+                        // Preserve last active catalog cleanly on error!
+                        self.last_error = Some(safe_error);
+                    }
                 }
-            },
+            }
         }
     }
 }

@@ -22,10 +22,10 @@ use crate::{
     },
 };
 use rust_runtime::{BoxFuture, CancellationToken, TaskHandle};
-use rust_state::{ActorError, BoxStream, Engine, Published};
+use rust_state::{ActorError, BoxStream, Change, Engine, Inbox, ListUpdate, Published};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use trove_core::library::{
@@ -125,6 +125,20 @@ pub trait ManagementBackend: Send + Sync + 'static {
         &self,
         req: JobKey,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>>;
+
+    /// A Library-backed client also uses the node and namespace to scope
+    /// the local subscription. The wire JobKey only carries workspace and command.
+    fn watch_activity_progress(
+        &self,
+        key: JobObservationKey,
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>>
+    {
+        self.watch_job_progress(JobKey {
+            command_id: key.run_command_id,
+            workspace_id: Some(key.workspace_id),
+            ..Default::default()
+        })
+    }
 
     /// Query node status digest (Wave 3B P1 #7).
     fn get_status_digest(
@@ -1314,6 +1328,18 @@ fn map_observation_status(frame: &JobProgress) -> ObservationLifecycleStatus {
     }
 }
 
+impl From<&JobProgress> for ObservationWatermark {
+    fn from(frame: &JobProgress) -> Self {
+        Self {
+            attempt: u32::try_from(frame.attempt.unwrap_or(1)).unwrap_or(1),
+            generation: frame.generation,
+            sequence: frame.sequence,
+            stage_instance: frame.stage_instance,
+            observation_id: frame.observation_id.clone().unwrap_or_default(),
+        }
+    }
+}
+
 fn wire_job_progress_to_view(
     frame: JobProgress,
 ) -> (
@@ -1340,13 +1366,7 @@ fn wire_job_progress_to_view(
         },
     };
     let mut progress = JobProgressView {
-        watermark: ObservationWatermark {
-            attempt: u32::try_from(frame.attempt.unwrap_or(1)).unwrap_or(1),
-            generation: frame.generation,
-            sequence: frame.sequence,
-            stage_instance: frame.stage_instance,
-            observation_id: frame.observation_id.unwrap_or_default(),
-        },
+        watermark: ObservationWatermark::from(&frame),
         observation_status,
         state,
         phase: map_phase_name(frame.phase.as_known()),
@@ -1544,10 +1564,15 @@ fn wire_job_results_to_entries(
     (coverage, entries, summary, next)
 }
 
+/// Wall-clock sampler injected from the authorized runtime boundary.
+/// Samples enter state rules as recorded data, including a failed clock read (`None`).
+pub type ClockFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
 // --- Standalone executors ---
 
 pub async fn execute_subscription_work<B: ManagementBackend>(
     backend: &B,
+    clock: &ClockFn,
     work: SubscriptionOpsWork,
 ) -> SubscriptionOpsReply {
     match work {
@@ -1803,6 +1828,7 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                 .await
             {
                 Ok(preview) => SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                    sampled_unix_ms: clock(),
                     preview: Box::new(wire_paid_preview_to_state(preview)),
                 },
                 Err(err) => SubscriptionOpsReply::Failed {
@@ -1812,6 +1838,7 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
             }
         }
         SubscriptionOpsWork::ApplyPaidSync {
+            expires_at_ms,
             command_id,
             preview_id,
             node_id,
@@ -1823,6 +1850,16 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
             pause_missing,
             expect_complete,
         } => {
+            let sampled_unix_ms = clock();
+            if sampled_unix_ms.is_none_or(|now| now >= expires_at_ms) {
+                return SubscriptionOpsReply::PaidSyncExpiredBeforeSend {
+                    command_id,
+                    preview_id,
+                    expires_at_ms,
+                    rule_version,
+                    sampled_unix_ms,
+                };
+            }
             match backend
                 .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
                     command_id: command_id.clone(),
@@ -2306,9 +2343,7 @@ pub async fn execute_route_work<B: ManagementBackend>(
                 })
                 .await
             {
-                Ok(()) => RouteOpsReply::MutationSucceeded {
-                    subscription_id: Some(subscription_id),
-                },
+                Ok(()) => RouteOpsReply::FeedRefreshed { subscription_id },
                 Err(err) => RouteOpsReply::Failed {
                     subscription_id: Some(subscription_id),
                     error: UiError::from(err),
@@ -2359,20 +2394,83 @@ pub async fn execute_route_work<B: ManagementBackend>(
     }
 }
 
-type ActiveJobWatches =
-    Arc<Mutex<BTreeMap<JobObservationKey, (CancellationToken, TaskHandle<()>)>>>;
+/// The actor owns this future. Dropping the last observer cancels the request
+/// and drops the stream even if opening it is still blocked on the network.
+async fn forward_watch(
+    backend: &impl ManagementBackend,
+    engine: &Inbox<ActivitySession>,
+    key: &JobObservationKey,
+    watch_generation: u64,
+) {
+    use futures::StreamExt;
+
+    let result = backend.watch_activity_progress(key.clone()).await;
+    let mut final_status = None;
+    if let Ok(mut stream) = result {
+        loop {
+            match stream.next().await {
+                Some(Ok(frame)) => {
+                    if frame.command_id != key.run_command_id {
+                        continue;
+                    }
+                    let (status, progress, targets) = wire_job_progress_to_view(frame);
+                    final_status = match status {
+                        ObservationLifecycleStatus::Completed => Some(status),
+                        ObservationLifecycleStatus::InactiveUnobserved
+                            if !progress.state.is_active()
+                                && progress.state != ObservedJobState::Unobserved =>
+                        {
+                            Some(status)
+                        }
+                        _ => None,
+                    };
+                    if engine
+                        .dispatch(ActivityIntent::ReceiveProgressFrame {
+                            watch_generation,
+                            key: key.clone(),
+                            progress: Box::new(progress),
+                            active_targets: targets,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                None => break,
+                Some(Err(_)) => {
+                    final_status = None;
+                    break;
+                }
+            }
+        }
+    }
+    let end = match final_status {
+        Some(status) => ActivityIntent::StreamCompleted {
+            key: key.clone(),
+            watch_generation,
+            status,
+        },
+        None => ActivityIntent::StreamDisconnected {
+            key: key.clone(),
+            watch_generation,
+        },
+    };
+    let _ = engine.dispatch(end).await;
+}
 
 /// Live driver coordinating `SubscriptionOps`, `RouteOps`, and `ActivitySession` against
 /// any `ManagementBackend` (local direct `Arc<Management>` or Connect IPC/HTTPS client).
 pub struct ManagementOpsDriver<B: ManagementBackend> {
     backend: Arc<B>,
     library: Option<Arc<Library>>,
+    clock: ClockFn,
     subscriptions: Arc<Engine<SubscriptionOps>>,
     routes: Arc<Engine<RouteOps>>,
     activity: Arc<Engine<ActivitySession>>,
-    watches: ActiveJobWatches,
     driver_cancel: CancellationToken,
     background_tasks: Mutex<Vec<TaskHandle<()>>>,
+    closing: OnceLock<rust_runtime::SharedTask<Result<(), ActorError>>>,
 }
 
 impl<B: ManagementBackend> ManagementOpsDriver<B> {
@@ -2381,17 +2479,20 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
         workspace_id: impl Into<String>,
         backend: Arc<B>,
         library: Option<Arc<Library>>,
+        clock: ClockFn,
     ) -> Result<Self, ActorError> {
         let node_id = node_id.into();
         let workspace_id = workspace_id.into();
         let active_node_id = Arc::new(Mutex::new(node_id.clone()));
 
         let sub_backend = backend.clone();
+        let sub_clock = clock.clone();
         let subscriptions = Arc::new(Engine::start(
             SubscriptionOps::new(node_id.clone(), workspace_id.clone()),
             move |work| {
                 let b = sub_backend.clone();
-                async move { execute_subscription_work(&*b, work).await }
+                let c = sub_clock.clone();
+                async move { execute_subscription_work(&*b, &c, work).await }
             },
         )?);
 
@@ -2404,13 +2505,9 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
             },
         )?);
 
-        let watches: ActiveJobWatches = Arc::new(Mutex::new(BTreeMap::new()));
         let act_backend = backend.clone();
         let act_library = library.clone();
-        let act_node_id = active_node_id.clone();
-        let act_watches = watches.clone();
-        let activity_slot: Arc<Mutex<Option<Arc<Engine<ActivitySession>>>>> =
-            Arc::new(Mutex::new(None));
+        let activity_slot = Arc::new(OnceLock::<Inbox<ActivitySession>>::new());
         let activity_slot_driver = activity_slot.clone();
 
         let activity = Arc::new(Engine::start(
@@ -2418,20 +2515,17 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
             move |work| {
                 let b = act_backend.clone();
                 let lib = act_library.clone();
-                let nid_slot = act_node_id.clone();
-                let wmap = act_watches.clone();
                 let eng_slot = activity_slot_driver.clone();
                 async move {
-                    let nid = nid_slot.lock().unwrap().clone();
                     match work {
                         ActivityWork::ListJobs {
+                            node_id: nid,
                             workspace_id,
                             status_filter,
                             provider_filter,
                             origin_filter,
                             after,
                             limit,
-                            ..
                         } => {
                             let append = !after.is_empty();
                             match b
@@ -2461,128 +2555,16 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                                 },
                             }
                         }
-                        ActivityWork::StartWatchJobProgress { key } => {
-                            let cancel = CancellationToken::new();
-                            let watch_cancel = cancel.clone();
-                            let watch_key = key.clone();
-                            let watch_backend = b.clone();
-                            let engine_opt = eng_slot.lock().unwrap().clone();
-                            let handle = rust_runtime::spawn(async move {
-                                let Some(engine) = engine_opt else {
-                                    return;
-                                };
-                                let stream_res = watch_backend
-                                    .watch_job_progress(JobKey {
-                                        command_id: watch_key.run_command_id.clone(),
-                                        workspace_id: Some(watch_key.workspace_id.clone()),
-                                        ..Default::default()
-                                    })
-                                    .await;
-                                let mut stream = match stream_res {
-                                    Ok(s) => s,
-                                    Err(_) => {
-                                        let _ = engine
-                                            .dispatch(ActivityIntent::StreamDisconnected {
-                                                key: watch_key,
-                                            })
-                                            .await;
-                                        return;
-                                    }
-                                };
-                                use futures::StreamExt;
-                                let mut last_status: Option<ObservationLifecycleStatus> = None;
-                                let mut last_state: Option<ObservedJobState> = None;
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        _ = watch_cancel.cancelled() => break,
-                                        item = stream.next() => {
-                                            match item {
-                                                Some(Ok(frame)) => {
-                                                    let (obs_status, progress, targets) =
-                                                        wire_job_progress_to_view(frame);
-                                                    last_status = Some(obs_status);
-                                                    last_state = Some(progress.state);
-                                                    let _ = engine
-                                                        .dispatch(ActivityIntent::ReceiveProgressFrame {
-                                                            key: watch_key.clone(),
-                                                            progress: Box::new(progress),
-                                                            active_targets: targets,
-                                                        })
-                                                        .await;
-                                                }
-                                                None => {
-                                                    // Distinguish genuine non-active completion
-                                                    // (`Completed`, or `InactiveUnobserved` on a
-                                                    // Paused/terminal job) from `InactiveUnobserved`
-                                                    // on an actively Running/Draining/Unobserved
-                                                    // delegated run (D03/P1-13)!
-                                                    let clean_inactive_eof = matches!(
-                                                        last_status,
-                                                        Some(ObservationLifecycleStatus::InactiveUnobserved)
-                                                    ) && last_state.is_some_and(|st| {
-                                                        !st.is_active()
-                                                            && st != ObservedJobState::Unobserved
-                                                    });
-                                                    match last_status {
-                                                        Some(ObservationLifecycleStatus::Completed) => {
-                                                            let _ = engine
-                                                                .dispatch(
-                                                                    ActivityIntent::StreamCompleted {
-                                                                        key: watch_key,
-                                                                        status: ObservationLifecycleStatus::Completed,
-                                                                    },
-                                                                )
-                                                                .await;
-                                                        }
-                                                        Some(ObservationLifecycleStatus::InactiveUnobserved)
-                                                            if clean_inactive_eof =>
-                                                        {
-                                                            let _ = engine
-                                                                .dispatch(
-                                                                    ActivityIntent::StreamCompleted {
-                                                                        key: watch_key,
-                                                                        status: ObservationLifecycleStatus::InactiveUnobserved,
-                                                                    },
-                                                                )
-                                                                .await;
-                                                        }
-                                                        _ => {
-                                                            let _ = engine
-                                                                .dispatch(
-                                                                    ActivityIntent::StreamDisconnected {
-                                                                        key: watch_key,
-                                                                    },
-                                                                )
-                                                                .await;
-                                                        }
-                                                    }
-                                                    break;
-                                                }
-                                                Some(Err(_)) => {
-                                                    let _ = engine
-                                                        .dispatch(ActivityIntent::StreamDisconnected {
-                                                            key: watch_key,
-                                                        })
-                                                        .await;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                            if let Some((old_cancel, _)) =
-                                wmap.lock().unwrap().insert(key.clone(), (cancel, handle))
-                            {
-                                old_cancel.cancel();
+                        ActivityWork::StartWatchJobProgress {
+                            key,
+                            watch_generation,
+                        } => {
+                            if let Some(inbox) = eng_slot.get() {
+                                forward_watch(&*b, inbox, &key, watch_generation).await;
                             }
                             ActivityReply::WatchAcknowledged { key }
                         }
-                        ActivityWork::StopWatchJobProgress { key } => {
-                            if let Some((cancel, _)) = wmap.lock().unwrap().remove(&key) {
-                                cancel.cancel();
-                            }
+                        ActivityWork::StopWatchJobProgress { key, .. } => {
                             ActivityReply::WatchAcknowledged { key }
                         }
                         ActivityWork::ReadDurableJobState { key } => {
@@ -2595,8 +2577,8 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                                 .await
                             {
                                 Ok(job) => ActivityReply::DurableJobLoaded {
+                                    job: Box::new(wire_job_to_row(&key.node_id, job)),
                                     key,
-                                    job: Box::new(wire_job_to_row(&nid, job)),
                                 },
                                 Err(err) => ActivityReply::Failed {
                                     error: UiError::from(err),
@@ -2638,6 +2620,7 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                             }
                         }
                         ActivityWork::PauseJob {
+                            node_id: nid,
                             workspace_id,
                             run_command_id,
                         } => {
@@ -2658,6 +2641,7 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                             }
                         }
                         ActivityWork::ResumeJob {
+                            node_id: nid,
                             workspace_id,
                             run_command_id,
                         } => {
@@ -2678,6 +2662,7 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                             }
                         }
                         ActivityWork::CancelJob {
+                            node_id: nid,
                             workspace_id,
                             run_command_id,
                         } => {
@@ -2795,7 +2780,7 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                 }
             },
         )?);
-        *activity_slot.lock().unwrap() = Some(activity.clone());
+        let _ = activity_slot.set(activity.inbox());
 
         let driver_cancel = CancellationToken::new();
         let mut background_tasks = Vec::new();
@@ -2808,9 +2793,9 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
             let ws = workspace_id.clone();
             let initial_nid = node_id.clone();
             let nid_slot = active_node_id.clone();
-            let subs = subscriptions.clone();
-            let rts = routes.clone();
-            let act = activity.clone();
+            let subs = subscriptions.inbox();
+            let rts = routes.inbox();
+            let act = activity.inbox();
             background_tasks.push(rust_runtime::spawn(async move {
                 let resolved = tokio::select! {
                     biased;
@@ -2842,13 +2827,13 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
         {
             let cancel = driver_cancel.clone();
             let nid_slot = active_node_id.clone();
-            let subs = subscriptions.clone();
-            let rts = routes.clone();
-            let act = activity.clone();
+            let subs = subscriptions.inbox();
+            let rts = routes.inbox();
+            let act = activity.inbox();
+            let mut sub_stream = subscriptions.updates();
+            let mut act_stream = activity.updates();
             background_tasks.push(rust_runtime::spawn(async move {
                 use futures::StreamExt;
-                let mut sub_stream = subs.updates();
-                let mut act_stream = act.updates();
                 let mut run_to_sub: BTreeMap<String, String> = BTreeMap::new();
                 let mut sub_to_active_run: BTreeMap<String, String> = BTreeMap::new();
                 let mut last_forwarded: BTreeMap<
@@ -2857,6 +2842,8 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                 > = BTreeMap::new();
                 let mut last_frozen_routes: BTreeMap<String, RouteChoiceValue> = BTreeMap::new();
                 let mut latest_jobs: BTreeMap<String, JobRowState> = BTreeMap::new();
+                let mut projection = super::RowProjection::default();
+                let mut node_generation = 0u64;
                 let mut last_propagated_node_id = nid_slot.lock().unwrap().clone();
 
                 let forward_for_job = |job: &JobRowState,
@@ -2915,7 +2902,7 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                 };
 
                 loop {
-                    tokio::select! {
+                    let changed_runs = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,
                         sub_item = sub_stream.next() => {
@@ -2925,6 +2912,12 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                             if !snap.view.node_id.trim().is_empty()
                                 && snap.view.node_id != last_propagated_node_id
                             {
+                                node_generation = node_generation.saturating_add(1);
+                                latest_jobs.clear();
+                                last_forwarded.clear();
+                                run_to_sub.clear();
+                                sub_to_active_run.clear();
+                                last_frozen_routes.clear();
                                 last_propagated_node_id = snap.view.node_id.clone();
                                 *nid_slot.lock().unwrap() = last_propagated_node_id.clone();
                                 let _ = rts
@@ -2999,82 +2992,108 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                                     })
                                     .await;
                             }
-                            for run_id in newly_linked_runs {
-                                if let Some(job) = latest_jobs.get(&run_id)
-                                    && let Some((intent, release_run)) = forward_for_job(
-                                        job,
-                                        &run_to_sub,
-                                        &sub_to_active_run,
-                                        &mut last_forwarded,
-                                    )
-                                {
-                                    let _ = subs.dispatch(intent).await;
-                                    if let Some((rel_sub, rel_run)) = release_run {
-                                        run_to_sub.remove(&rel_run);
-                                        if sub_to_active_run.get(&rel_sub) == Some(&rel_run) {
-                                            sub_to_active_run.remove(&rel_sub);
-                                        }
-                                        last_frozen_routes.remove(&rel_run);
-                                        let _ = rts
-                                            .dispatch(RouteOpsIntent::ReleaseRunRoute {
-                                                run_command_id: rel_run,
-                                            })
-                                            .await;
-                                    }
-                                }
-                            }
+                            newly_linked_runs
                         }
                         act_item = act_stream.next() => {
-                            let Some(Ok(snap)) = act_item else {
-                                break;
-                            };
-                            for job in &snap.view.jobs {
-                                latest_jobs.insert(job.run_command_id.clone(), job.clone());
-                                if let Some((intent, release_run)) = forward_for_job(
-                                    job,
-                                    &run_to_sub,
-                                    &sub_to_active_run,
-                                    &mut last_forwarded,
-                                ) {
-                                    let _ = subs.dispatch(intent).await;
-                                    if let Some((rel_sub, rel_run)) = release_run {
-                                        run_to_sub.remove(&rel_run);
-                                        if sub_to_active_run.get(&rel_sub) == Some(&rel_run) {
-                                            sub_to_active_run.remove(&rel_sub);
-                                        }
-                                        last_frozen_routes.remove(&rel_run);
-                                        let _ = rts
-                                            .dispatch(RouteOpsIntent::ReleaseRunRoute {
-                                                run_command_id: rel_run,
-                                            })
-                                            .await;
-                                    }
+                            let Some(Ok(snap)) = act_item else { break; };
+                            if snap.view.node_id != last_propagated_node_id { continue; }
+                            let Ok(Some(update)) = projection.update(node_generation, snap.revision,
+                                &snap.view.jobs, |job| job.run_command_id.clone()) else { continue; };
+                            let jobs = match update {
+                                ListUpdate::Reset { rows, .. } => {
+                                    latest_jobs.clear();
+                                    rows
                                 }
+                                ListUpdate::Patch(delta) => delta.changes.into_iter().filter_map(|change| match change {
+                                    Change::Insert {value,..} | Change::Replace {value,..} => Some(value),
+                                    Change::Remove(key) => { latest_jobs.remove(&key); None }
+                                    Change::Move {..} => None,
+                                }).collect(),
+                            };
+                            jobs.into_iter().map(|job| {
+                                let id = job.run_command_id.clone();
+                                latest_jobs.insert(id.clone(), job);
+                                id
+                            }).collect::<Vec<_>>()
+                        }
+                    };
+                    // A change to either side of the join uses exactly the same settlement path.
+                    for run_id in changed_runs {
+                        let Some(job) = latest_jobs.get(&run_id) else { continue; };
+                        let Some((intent, release_run)) = forward_for_job(job, &run_to_sub, &sub_to_active_run, &mut last_forwarded) else { continue; };
+                        if subs.dispatch(intent).await.is_err() { return; }
+                        if let Some((rel_sub, rel_run)) = release_run {
+                            run_to_sub.remove(&rel_run);
+                            if sub_to_active_run.get(&rel_sub) == Some(&rel_run) {
+                                sub_to_active_run.remove(&rel_sub);
                             }
+                            last_frozen_routes.remove(&rel_run);
+                            let _ = rts.dispatch(RouteOpsIntent::ReleaseRunRoute {run_command_id: rel_run}).await;
                         }
                     }
                 }
             }));
         }
 
-        // 3. Periodic 250ms staleness ticker while any live observation is active so a silent
-        //    stalled stream transitions to `observation_stale: true` within <= 1s (E07, Wave 3B P1 #17).
+        // Ticks are scoped to a live observation. Apart from the weak inbox,
+        // readers retain only the watch channel and never own the actor.
         {
             let cancel = driver_cancel.clone();
-            let act = activity.clone();
+            let act = activity.inbox();
+            let mut snapshots = activity.updates();
             background_tasks.push(rust_runtime::spawn(async move {
+                use futures::StreamExt;
+                let mut live = false;
+                let mut tick = Box::pin(rust_runtime::sleep(Duration::from_millis(250)));
                 loop {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,
-                        _ = rust_runtime::sleep(Duration::from_millis(250)) => {}
+                        _ = &mut tick, if live => {
+                            if act.dispatch(ActivityIntent::TickStaleness).await.is_err() { break; }
+                            tick = Box::pin(rust_runtime::sleep(Duration::from_millis(250)));
+                        }
+                        frame = snapshots.next() => {
+                            let Some(Ok(frame)) = frame else { break; };
+                            live = !frame.view.active_observation_counts.is_empty();
+                        }
                     }
-                    let has_active_obs = act
-                        .snapshot()
-                        .is_some_and(|snap| !snap.view.active_observation_counts.is_empty());
-                    if has_active_obs && act.dispatch(ActivityIntent::TickStaleness).await.is_err()
-                    {
-                        break;
+                }
+            }));
+        }
+
+        // An absolute preview deadline must also fire while the user is idle.
+        // Replacing or dismissing the preview drops the old sleep immediately.
+        {
+            let cancel = driver_cancel.clone();
+            let inbox = subscriptions.inbox();
+            let mut snapshots = subscriptions.updates();
+            let timer_clock = clock.clone();
+            background_tasks.push(rust_runtime::spawn(async move {
+                use futures::StreamExt;
+                let mut deadline: Option<(String, u64)> = None;
+                loop {
+                    let wait = deadline.as_ref().map_or(0, |(_, end)| {
+                        end.saturating_sub(timer_clock().unwrap_or(u64::MAX)).min(60_000)
+                    });
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = rust_runtime::sleep(Duration::from_millis(wait)), if deadline.is_some() => {
+                            let sample = timer_clock();
+                            let Some((preview_id,expires_at_ms)) = deadline.as_ref() else {continue;};
+                            if sample.is_some_and(|now| now < *expires_at_ms) {continue;}
+                            if inbox.dispatch(SubscriptionOpsIntent::PreviewClock {
+                                preview_id: preview_id.clone(), expires_at_ms: *expires_at_ms, sampled_unix_ms: sample,
+                            }).await.is_err() {break;}
+                            deadline = None;
+                        }
+                        frame = snapshots.next() => {
+                            let Some(Ok(frame)) = frame else { break; };
+                            deadline = frame.view.paid_sync_preview
+                                .filter(|p| !p.is_expired)
+                                .map(|p| (p.preview_id, p.expires_at_ms));
+                        }
                     }
                 }
             }));
@@ -3083,13 +3102,47 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
         Ok(Self {
             backend,
             library,
+            clock,
             subscriptions,
             routes,
             activity,
-            watches,
             driver_cancel,
             background_tasks: Mutex::new(background_tasks),
+            closing: OnceLock::new(),
         })
+    }
+
+    pub fn set_metrics_enabled(&self, enabled: bool) {
+        self.subscriptions.enable_metrics(enabled);
+        self.routes.enable_metrics(enabled);
+        self.activity.enable_metrics(enabled);
+    }
+
+    pub fn drain_subscription_diagnostics(
+        &self,
+    ) -> (
+        rust_state::Batch<crate::SubscriptionOpsMetric>,
+        rust_state::RuntimeCounters,
+    ) {
+        self.subscriptions.drain_diagnostics()
+    }
+
+    pub fn drain_route_diagnostics(
+        &self,
+    ) -> (
+        rust_state::Batch<crate::RouteOpsMetric>,
+        rust_state::RuntimeCounters,
+    ) {
+        self.routes.drain_diagnostics()
+    }
+
+    pub fn drain_activity_diagnostics(
+        &self,
+    ) -> (
+        rust_state::Batch<crate::ActivityMetric>,
+        rust_state::RuntimeCounters,
+    ) {
+        self.activity.drain_diagnostics()
     }
 
     pub fn backend(&self) -> &Arc<B> {
@@ -3103,7 +3156,17 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
     pub async fn dispatch_subscription(
         &self,
         intent: SubscriptionOpsIntent,
-    ) -> Result<(), ActorError> {
+    ) -> Result<rust_state::Decision<crate::SubscriptionOpsFact>, ActorError> {
+        let mut intent = intent;
+        match &mut intent {
+            SubscriptionOpsIntent::PreviewClock {
+                sampled_unix_ms, ..
+            }
+            | SubscriptionOpsIntent::ConfirmApplyPaidSync {
+                sampled_unix_ms, ..
+            } => *sampled_unix_ms = (self.clock)(),
+            _ => {}
+        }
         self.subscriptions.dispatch(intent).await
     }
 
@@ -3117,7 +3180,10 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
         self.subscriptions.updates()
     }
 
-    pub async fn dispatch_route(&self, intent: RouteOpsIntent) -> Result<(), ActorError> {
+    pub async fn dispatch_route(
+        &self,
+        intent: RouteOpsIntent,
+    ) -> Result<rust_state::Decision<crate::RouteOpsFact>, ActorError> {
         self.routes.dispatch(intent).await
     }
 
@@ -3131,7 +3197,10 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
         self.routes.updates()
     }
 
-    pub async fn dispatch_activity(&self, intent: ActivityIntent) -> Result<(), ActorError> {
+    pub async fn dispatch_activity(
+        &self,
+        intent: ActivityIntent,
+    ) -> Result<rust_state::Decision<crate::ActivityFact>, ActorError> {
         self.activity.dispatch(intent).await
     }
 
@@ -3146,34 +3215,51 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
     }
 
     /// Gracefully shut down UI engines and cancel observation streams WITHOUT cancelling any backend jobs!
-    pub async fn close(self) -> Result<(), ActorError> {
+    pub async fn close(&self) -> Result<(), ActorError> {
+        let task = self.closing.get_or_init(|| {
+            self.driver_cancel.cancel();
+            let bg = std::mem::take(&mut *self.background_tasks.lock().unwrap());
+            let subs = self.subscriptions.clone();
+            let routes = self.routes.clone();
+            let activity = self.activity.clone();
+            let finish_subs = subs.begin_close();
+            let finish_routes = routes.begin_close();
+            let finish_activity = activity.begin_close();
+            rust_runtime::spawn(async move {
+                for handle in bg {
+                    handle.cancel();
+                    let _ = handle.wait().await;
+                }
+                let a = subs.cleanup(SubscriptionOpsIntent::Close).await;
+                let b = routes.cleanup(RouteOpsIntent::Close).await;
+                let c = activity.cleanup(ActivityIntent::Close).await;
+                let results = [
+                    finish_subs.wait().await,
+                    finish_routes.wait().await,
+                    finish_activity.wait().await,
+                ];
+                for result in results {
+                    result.outcome?;
+                }
+                a?;
+                b?;
+                c?;
+                Ok(())
+            })
+            .shared()
+        });
+        let outcome = task.wait().await;
+        outcome.cleanup.map_err(|_| ActorError::ExecutorStopped)?;
+        outcome.business.map_err(|_| ActorError::ExecutorStopped)?
+    }
+}
+
+impl<B: ManagementBackend> Drop for ManagementOpsDriver<B> {
+    fn drop(&mut self) {
         self.driver_cancel.cancel();
-        let bg: Vec<TaskHandle<()>> = std::mem::take(&mut *self.background_tasks.lock().unwrap());
-        for handle in bg {
-            handle.cancel();
-            let _ = handle.wait().await;
+        for task in self.background_tasks.get_mut().unwrap().drain(..) {
+            task.cancel();
         }
-        let handles: Vec<(CancellationToken, TaskHandle<()>)> =
-            std::mem::take(&mut *self.watches.lock().unwrap())
-                .into_values()
-                .collect();
-        for (cancel, _) in &handles {
-            cancel.cancel();
-        }
-        for (_, handle) in handles {
-            handle.cancel();
-            let _ = handle.wait().await;
-        }
-        let _ = self
-            .subscriptions
-            .dispatch(SubscriptionOpsIntent::Close)
-            .await;
-        let _ = self.routes.dispatch(RouteOpsIntent::Close).await;
-        let _ = self.activity.dispatch(ActivityIntent::Close).await;
-        self.subscriptions.shutdown().await?;
-        self.routes.shutdown().await?;
-        self.activity.shutdown().await?;
-        Ok(())
     }
 }
 
@@ -3513,13 +3599,48 @@ mod tests {
         assert_eq!(entries[0].work_ids, vec!["work-a", "work-b"]);
     }
 
+    fn test_clock() -> ClockFn {
+        Arc::new(|| Some(1_735_000_000_000))
+    }
+
+    #[tokio::test]
+    async fn already_expired_apply_stops_before_the_backend_call() {
+        let backend = StubManagementBackend::new(None);
+        let clock = test_clock();
+        let reply = execute_subscription_work(
+            &backend,
+            &clock,
+            SubscriptionOpsWork::ApplyPaidSync {
+                command_id: "synthetic".into(),
+                preview_id: "preview".into(),
+                node_id: "node".into(),
+                workspace_id: "workspace".into(),
+                provider: "test".into(),
+                account_id: "account".into(),
+                batch_id: "batch".into(),
+                rule_version: 1,
+                pause_missing: false,
+                expect_complete: true,
+                expires_at_ms: 0,
+            },
+        )
+        .await;
+        assert!(
+            matches!(reply, SubscriptionOpsReply::PaidSyncExpiredBeforeSend {
+            command_id, preview_id, rule_version: 1, expires_at_ms: 0, ..
+        } if command_id == "synthetic" && preview_id == "preview")
+        );
+    }
+
     #[tokio::test]
     async fn execute_subscription_work_returns_run_now_failed_on_error() {
         let mut backend = StubManagementBackend::new(None);
         backend.run_now_error = Some(ConnectError::failed_precondition("subscription disabled"));
 
+        let clock = test_clock();
         let reply = execute_subscription_work(
             &backend,
+            &clock,
             SubscriptionOpsWork::RunSubscriptionNow {
                 workspace_id: "ws-1".into(),
                 subscription_id: "sub-1".into(),
@@ -3558,7 +3679,7 @@ mod tests {
             attempt: Some(1),
             ..Default::default()
         });
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None).unwrap();
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None, test_clock()).unwrap();
         let mut updates = driver.activity_updates();
 
         let key = JobObservationKey {
@@ -3642,12 +3763,15 @@ mod tests {
         );
         assert!(!job.progress.observation_stale);
 
-        driver.close().await.unwrap();
+        let (a, b) = tokio::join!(driver.close(), driver.close());
+        a.unwrap();
+        b.unwrap();
     }
 
     struct RichStubManagementBackend {
         digest_node_id: Option<String>,
         caps_node_id: Option<String>,
+        clock: ClockFn,
         provider_routes: Mutex<BTreeMap<String, Record>>,
         subscriptions: Mutex<Vec<SubscriptionEntry>>,
         jobs: Mutex<BTreeMap<String, Job>>,
@@ -3659,12 +3783,68 @@ mod tests {
             Self {
                 digest_node_id: None,
                 caps_node_id: None,
+                clock: test_clock(),
                 provider_routes: Mutex::new(BTreeMap::new()),
                 subscriptions: Mutex::new(Vec::new()),
                 jobs: Mutex::new(BTreeMap::new()),
                 live_frames: Mutex::new(None),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn idle_paid_preview_expires_without_a_host_poll_or_confirmation() {
+        let started = std::time::Instant::now();
+        let clock: ClockFn = Arc::new(move || {
+            Some(1_735_000_000_000 + u64::try_from(started.elapsed().as_millis()).unwrap_or(0))
+        });
+        let mut backend = RichStubManagementBackend::new();
+        backend.caps_node_id = Some("node-clock".into());
+        backend.clock = clock.clone();
+        let driver =
+            ManagementOpsDriver::start("node-clock", "ws-clock", Arc::new(backend), None, clock)
+                .unwrap();
+        let mut updates = driver.subscription_updates();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            driver
+                .dispatch_subscription(SubscriptionOpsIntent::LoadProviderGroups)
+                .await
+                .unwrap();
+            while updates
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .view
+                .groups
+                .is_empty()
+            {}
+            driver
+                .dispatch_subscription(SubscriptionOpsIntent::RequestPaidSyncPreview {
+                    provider_id: "provider-a".into(),
+                    account_id: "account-clock".into(),
+                    route: RouteChoiceValue::Direct,
+                })
+                .await
+                .unwrap();
+            let mut shown = false;
+            loop {
+                let update = updates.next().await.unwrap().unwrap();
+                if let Some(preview) = update.view.paid_sync_preview {
+                    assert_eq!(preview.preview_id, "idle-preview");
+                    if preview.is_expired {
+                        assert!(shown);
+                        assert!(!preview.can_apply_pause_missing);
+                        break;
+                    }
+                    assert!(preview.can_apply_pause_missing);
+                    shown = true;
+                }
+            }
+        })
+        .await
+        .expect("idle preview deadline");
+        driver.close().await.unwrap();
     }
 
     impl ManagementBackend for RichStubManagementBackend {
@@ -3682,6 +3862,18 @@ mod tests {
                         plugin_available: true,
                         authorized: true,
                         subscription_count: 1,
+                        supports_paid_sync: true,
+                        capabilities: Some(api::ProviderSchedulingCapability {
+                            accounts: vec![api::SchedulingAccountStatus {
+                                account_id: "account-clock".into(),
+                                provider: "provider-a".into(),
+                                credential_ready: true,
+                                enabled: true,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        })
+                        .into(),
                         route_ready: true,
                         ..Default::default()
                     }],
@@ -3733,9 +3925,23 @@ mod tests {
 
         fn preview_paid_subscriptions(
             &self,
-            _req: PaidSubscriptionPreviewRequest,
+            req: PaidSubscriptionPreviewRequest,
         ) -> BoxFuture<'_, Result<PaidSubscriptionPreview, ConnectError>> {
-            Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            let clock = self.clock.clone();
+            Box::pin(async move {
+                let now = clock().unwrap() as i64;
+                Ok(PaidSubscriptionPreview {
+                    preview_id: "idle-preview".into(),
+                    node_id: "node-clock".into(),
+                    workspace_id: req.workspace_id,
+                    provider: req.provider,
+                    account_id: req.account_id,
+                    complete: true,
+                    created_at_ms: now,
+                    expires_at_ms: now + 50,
+                    ..Default::default()
+                })
+            })
         }
 
         fn apply_paid_subscription_sync(
@@ -3983,7 +4189,7 @@ mod tests {
 
         let backend = Arc::new(raw_backend);
         let driver =
-            ManagementOpsDriver::start("node-placeholder", "ws-1", backend.clone(), None).unwrap();
+            ManagementOpsDriver::start("node-placeholder", "ws-1", backend.clone(), None, test_clock()).unwrap();
         let mut sub_updates = driver.subscription_updates();
         let mut route_updates = driver.route_updates();
         let mut act_updates = driver.activity_updates();
@@ -4167,7 +4373,7 @@ mod tests {
         );
 
         let backend = Arc::new(raw_backend);
-        let driver = ManagementOpsDriver::start("node-live-7", "ws-1", backend, None).unwrap();
+        let driver = ManagementOpsDriver::start("node-live-7", "ws-1", backend, None, test_clock()).unwrap();
         let mut sub_updates = driver.subscription_updates();
         let mut act_updates = driver.activity_updates();
 
@@ -4412,8 +4618,10 @@ mod tests {
         let backend = Arc::new(raw_backend);
 
         // 1. `execute_subscription_work(RefreshSubscriptionStats)` returns Plane 2/4 final stats!
+        let clock = test_clock();
         let stats_reply = execute_subscription_work(
             backend.as_ref(),
+            &clock,
             SubscriptionOpsWork::RefreshSubscriptionStats {
                 node_id: "node-1".into(),
                 workspace_id: "ws-1".into(),
@@ -4465,7 +4673,7 @@ mod tests {
         );
 
         // 3. Real `resume_job` through `ManagementOpsDriver` transitions paused job to Running!
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None).unwrap();
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None, test_clock()).unwrap();
         let mut act_updates = driver.activity_updates();
         driver
             .dispatch_activity(ActivityIntent::FocusOrLoadJob {
@@ -4529,6 +4737,8 @@ mod tests {
     async fn management_driver_prunes_obsolete_run_mapping_and_ignores_late_settlement_for_older_run()
      {
         let raw_backend = RichStubManagementBackend::new();
+        let (_frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel();
+        *raw_backend.live_frames.lock().unwrap() = Some(frame_rx);
         let draft = SubscriptionDraft {
             kind: SubscriptionKind::PublicIdentity,
             title: "Creator Overlap".into(),
@@ -4566,7 +4776,7 @@ mod tests {
                 ..Default::default()
             });
         let backend = Arc::new(raw_backend);
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None).unwrap();
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock()).unwrap();
         let mut sub_updates = driver.subscription_updates();
 
         driver
@@ -4636,9 +4846,23 @@ mod tests {
         .await
         .unwrap();
 
+        driver
+            .dispatch_activity(ActivityIntent::AcquireObservation {
+                key: JobObservationKey {
+                    node_id: "node-1".into(),
+                    workspace_id: "ws-1".into(),
+                    namespace: "trove".into(),
+                    run_command_id: "run-2".into(),
+                },
+                observer_id: "panel".into(),
+            })
+            .await
+            .unwrap();
+
         // Feed a LATE terminal progress frame for older `run-1` into ActivitySession!
         driver
             .dispatch_activity(ActivityIntent::ReceiveProgressFrame {
+                watch_generation: 1,
                 key: JobObservationKey {
                     node_id: "node-1".into(),
                     workspace_id: "ws-1".into(),
@@ -4667,6 +4891,7 @@ mod tests {
         // Feed a live progress update for `run-2` and verify `run-2` is completely intact!
         driver
             .dispatch_activity(ActivityIntent::ReceiveProgressFrame {
+                watch_generation: 1,
                 key: JobObservationKey {
                     node_id: "node-1".into(),
                     workspace_id: "ws-1".into(),
@@ -5037,8 +5262,10 @@ mod tests {
         }
 
         // 5. Empty-route (`RouteChoiceValue::Inherit`) paid-sync preview MUST NOT auto-fallback to Direct!
+        let clock = test_clock();
         let preview_reply = execute_subscription_work(
             &backend,
+            &clock,
             SubscriptionOpsWork::PreviewPaidSync {
                 workspace_id: "ws-1".into(),
                 provider_id: "provider-a".into(),
@@ -5335,7 +5562,7 @@ mod tests {
             woken_run_id: Mutex::new(None),
             requests_seen: Mutex::new(Vec::new()),
         });
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None).unwrap();
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock()).unwrap();
         let mut sub_updates = driver.subscription_updates();
 
         driver
@@ -5850,7 +6077,7 @@ mod tests {
             saw_include_summary: Mutex::new(Vec::new()),
             draft: base_draft.clone(),
         });
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None).unwrap();
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock()).unwrap();
         let mut sub_updates = driver.subscription_updates();
 
         driver
@@ -6373,7 +6600,7 @@ mod tests {
             inner: raw_backend,
             target_list_calls: std::sync::atomic::AtomicU32::new(0),
         });
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None).unwrap();
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None, test_clock()).unwrap();
         let mut act_updates = driver.activity_updates();
 
         let obs_key = JobObservationKey {
@@ -6661,7 +6888,7 @@ mod tests {
             inner: raw_backend,
             get_job_calls: get_job_calls.clone(),
         });
-        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None).unwrap();
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None, test_clock()).unwrap();
         let mut act_updates = driver.activity_updates();
 
         // 1. Load jobs -> UUID-source non-restartable job MUST report `supports_pause = false, supports_resume = false`!
