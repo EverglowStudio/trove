@@ -12,8 +12,10 @@ struct LibraryThumbnailMeasurement: Equatable, Sendable {
 /// withdrawal, and remounting (migrating `LibraryThumbnailViewport` off SwiftUI).
 @MainActor
 final class LibraryDirectoryViewController: UIViewController, UIScrollViewDelegate {
-    let model: MediaModel
     let presentation: LibraryPresentation
+    var onSelectEntry: ((LibraryEntry) -> Void)?
+    var canProbeEntry: ((LibraryEntry) -> Bool)?
+    var onProbeEntry: ((LibraryEntry) -> Void)?
     var onMeasurementsChanged: (([String: LibraryThumbnailMeasurement]) -> Void)?
 
     private let toolbarStack = UIStackView()
@@ -37,9 +39,16 @@ final class LibraryDirectoryViewController: UIViewController, UIScrollViewDelega
         }
     }
 
-    init(model: MediaModel, presentation: LibraryPresentation) {
-        self.model = model
+    init(
+        presentation: LibraryPresentation,
+        onSelectEntry: ((LibraryEntry) -> Void)? = nil,
+        canProbeEntry: ((LibraryEntry) -> Bool)? = nil,
+        onProbeEntry: ((LibraryEntry) -> Void)? = nil
+    ) {
         self.presentation = presentation
+        self.onSelectEntry = onSelectEntry
+        self.canProbeEntry = canProbeEntry
+        self.onProbeEntry = onProbeEntry
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -168,18 +177,18 @@ final class LibraryDirectoryViewController: UIViewController, UIScrollViewDelega
             entryButton.contentHorizontalAlignment = .leading
             entryButton.accessibilityIdentifier = "trove.library-entry.open.\(entry.rowIdentity)"
             entryButton.addAction(UIAction { [weak self] _ in
-                self?.model.chooseLibraryEntry(entry)
+                self?.onSelectEntry?(entry)
             }, for: .touchUpInside)
 
             var arranged: [UIView] = [thumb, entryButton]
-            if model.canProbeLibraryEntry(entry) {
+            if canProbeEntry?(entry) == true {
                 let probeBtn = UIButton(type: .system)
                 probeBtn.setTitle("Remux", for: .normal)
                 probeBtn.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
                 probeBtn.accessibilityIdentifier = "trove.library-entry.probe.\(entry.rowIdentity)"
                 probeBtn.setContentHuggingPriority(.required, for: .horizontal)
                 probeBtn.addAction(UIAction { [weak self] _ in
-                    self?.model.probeLibraryVideo(entry)
+                    self?.onProbeEntry?(entry)
                 }, for: .touchUpInside)
                 arranged.append(probeBtn)
             }

@@ -23,7 +23,7 @@ final class GenericVideoActionContracts: XCTestCase {
         let other: LibraryInput?
         let urlVideo: URLInput?
     }
-    private var model: MediaModel?
+    private var model: MediaStageTestDriver?
     private var window: UIWindow?
 
     override func tearDown() async throws {
@@ -156,19 +156,19 @@ final class GenericVideoActionContracts: XCTestCase {
         return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
     }
 
-    private func mount() throws -> MediaModel {
+    private func mount() throws -> MediaStageTestDriver {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,
             "The coordinator must provide an active UI scene")
-        let model = MediaModel()
+        let model = MediaStageTestDriver()
         self.model = model
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = MediaHostViewController(model: model)
+        window.rootViewController = VideoControlsViewController(session: model)
         window.makeKeyAndVisible()
         self.window = window
         return model
     }
 
-    private func openLibrary(_ fixture: Fixture, model: MediaModel) async throws -> LibraryPresentation {
+    private func openLibrary(_ fixture: Fixture, model: MediaStageTestDriver) async throws -> LibraryPresentation {
         model.openLibrary(LibraryConfiguration(root: URL(fileURLWithPath: fixture.root, isDirectory: true),
             workspaceID: fixture.workspaceId, location: .local))
         try await libraryEventually { !model.transitioning }
@@ -194,7 +194,7 @@ final class GenericVideoActionContracts: XCTestCase {
         return entry
     }
 
-    private func sourceOnly(_ model: MediaModel) async throws {
+    private func sourceOnly(_ model: MediaStageTestDriver) async throws {
         try await mediaEventually { !model.transitioning }
         XCTAssertNil(model.hostError)
         XCTAssertNil(model.state?.error)
@@ -207,7 +207,7 @@ final class GenericVideoActionContracts: XCTestCase {
         XCTAssertTrue(model.canPlayAsVideo)
     }
 
-    private func promote(_ model: MediaModel) async throws {
+    private func promote(_ model: MediaStageTestDriver) async throws {
         XCTAssertTrue(model.canPlayAsVideo)
         model.playAsVideo()
         try await mediaEventually {
@@ -225,7 +225,7 @@ final class GenericVideoActionContracts: XCTestCase {
         XCTAssertEqual(model.state?.capabilities?.backend, "libmpv")
     }
 
-    private func assertSameOriginal(_ info: LibraryMediaInfo, source: SourceDescriptor, model: MediaModel) {
+    private func assertSameOriginal(_ info: LibraryMediaInfo, source: SourceDescriptor, model: MediaStageTestDriver) {
         XCTAssertTrue(model.libraryInfo?.itemId == info.itemId, "Item identity must not change")
         XCTAssertTrue(model.libraryInfo?.file == info.file, "Hash, size and media type must not change")
         XCTAssertTrue(model.libraryInfo?.displayName == info.displayName, "Item name must not change")
@@ -234,7 +234,7 @@ final class GenericVideoActionContracts: XCTestCase {
         XCTAssertTrue(model.state?.source == source, "Rust source identity and size must not change")
     }
 
-    private func assertDrained(_ model: MediaModel, backend: Bool) throws {
+    private func assertDrained(_ model: MediaStageTestDriver, backend: Bool) throws {
         let report = try XCTUnwrap(model.sourceCloseResult)
         try report.requireSuccess()
         XCTAssertTrue(report.complete)

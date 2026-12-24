@@ -5,7 +5,7 @@ import UIKit
 /// Pure UIKit controls for Browser Capture (paired NAS with separate management authorization).
 @MainActor
 final class LibraryCaptureControlsView: UIView {
-    private let model: MediaModel
+    private let isBusy: () -> Bool
     private let presentation: LibraryPresentation
     private let capture: LibraryCapturePresentation
     private let revealDirectory: () -> Void
@@ -23,12 +23,12 @@ final class LibraryCaptureControlsView: UIView {
     private let transfersStack = UIStackView()
 
     init(
-        model: MediaModel,
         presentation: LibraryPresentation,
         capture: LibraryCapturePresentation,
+        isBusy: @escaping () -> Bool = { false },
         revealDirectory: @escaping () -> Void
     ) {
-        self.model = model
+        self.isBusy = isBusy
         self.presentation = presentation
         self.capture = capture
         self.revealDirectory = revealDirectory
@@ -153,7 +153,7 @@ final class LibraryCaptureControlsView: UIView {
         tokenField.isHidden = hasConfig || !capture.paired
         enableButton.isHidden = hasConfig
         copyCodeButton.isHidden = capture.connectionExpiresAt == nil
-        copyCodeButton.isEnabled = capture.canCopyConnection && !model.transitioning && !model.quitting
+        copyCodeButton.isEnabled = capture.canCopyConnection && !isBusy()
 
         if capture.retiring { tokenField.text = "" }
 
@@ -176,7 +176,7 @@ final class LibraryCaptureControlsView: UIView {
     @objc private func routeChanged() { refresh() }
 
     @objc private func handleEnable() {
-        guard !model.transitioning, !model.quitting, presentation.canBrowse, let draft = buildDraft() else { return }
+        guard !isBusy(), presentation.canBrowse, let draft = buildDraft() else { return }
         let directory = presentation.library.snapshot()
         guard !directory.loading, !directory.closing, !directory.closed,
               directory.parentItemId == draft.parentItemId else { return }

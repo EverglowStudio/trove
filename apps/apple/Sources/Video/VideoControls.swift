@@ -3,10 +3,20 @@ import TroveFfiApple
 import UIKit
 import WeftMediaApple
 
-/// Pure UIKit video controls panel observing `MediaModel` for playback and track selection.
+/// Thin protocol driving `VideoControlsView` from any Rust-backed media stage or video session.
+@MainActor
+protocol VideoControlsSession: AnyObject {
+    var video: MPVVideoBackend? { get }
+    var state: MediaState? { get }
+    var canControlVideo: Bool { get }
+    var videoStateChanges: AnyPublisher<Void, Never> { get }
+    func videoCommand(_ command: MediaCommand)
+}
+
+/// Pure UIKit video controls panel observing a `VideoControlsSession` for playback and track selection.
 @MainActor
 final class VideoControlsView: UIView {
-    private let model: MediaModel
+    private let session: any VideoControlsSession
     private var cancellables: Set<AnyCancellable> = []
 
     let surfaceView = VideoSurface.SurfaceView()
@@ -26,11 +36,11 @@ final class VideoControlsView: UIView {
     private let subtitleButton = UIButton(type: .system)
     private let rates: [Double] = [0.5, 1.0, 1.5, 2.0, 4.0]
 
-    init(model: MediaModel) {
-        self.model = model
+    init(session: any VideoControlsSession) {
+        self.session = session
         super.init(frame: .zero)
         configureUI()
-        bindModel()
+        bindSession()
         refresh()
     }
 
@@ -121,8 +131,8 @@ final class VideoControlsView: UIView {
         stack.addArrangedSubview(trackRow)
     }
 
-    private func bindModel() {
-        model.objectWillChange
+    private func bindSession() {
+        session.videoStateChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in self?.refresh() }
@@ -131,11 +141,11 @@ final class VideoControlsView: UIView {
     }
 
     func refresh() {
-        let hasVideo = model.video != nil
+        let hasVideo = session.video != nil
         isHidden = !hasVideo
-        surfaceView.setVideoLayer(model.video?.layer)
+        surfaceView.setVideoLayer(session.video?.layer)
 
-        let enabled = model.canControlVideo
+        let enabled = session.canControlVideo
         playButton.isEnabled = enabled
         pauseButton.isEnabled = enabled
         seekField.isEnabled = enabled
@@ -144,7 +154,7 @@ final class VideoControlsView: UIView {
         audioButton.isEnabled = enabled
         subtitleButton.isEnabled = enabled
 
-        if let state = model.state {
+        if let state = session.state {
             let seconds = Double(state.observedPositionUs ?? 0) / 1_000_000.0
             positionLabel.text = String(format: "Position %.3f s", seconds)
             framesLabel.text = "Rendered frame reports \(state.presentedReports)"
@@ -168,11 +178,11 @@ final class VideoControlsView: UIView {
         let audioTracks = tracks.filter { $0.kind == .audio }
         let audioActions: [UIAction] = [
             UIAction(title: "Default", state: desired.audioTrack == nil ? .on : .off) { [weak self] _ in
-                self?.model.videoCommand(.selectTrack(kind: .audio, id: nil))
+                self?.session.videoCommand(.selectTrack(kind: .audio, id: nil))
             }
         ] + audioTracks.map { track in
             UIAction(title: track.label, state: desired.audioTrack == track.id ? .on : .off) { [weak self] _ in
-                self?.model.videoCommand(.selectTrack(kind: .audio, id: track.id))
+                self?.session.videoCommand(.selectTrack(kind: .audio, id: track.id))
             }
         }
         audioButton.menu = UIMenu(title: "Audio", children: audioActions)
@@ -181,32 +191,32 @@ final class VideoControlsView: UIView {
         let subtitleTracks = tracks.filter { $0.kind == .subtitle }
         let subtitleActions: [UIAction] = [
             UIAction(title: "Off", state: desired.subtitleTrack == nil ? .on : .off) { [weak self] _ in
-                self?.model.videoCommand(.selectTrack(kind: .subtitle, id: nil))
+                self?.session.videoCommand(.selectTrack(kind: .subtitle, id: nil))
             }
         ] + subtitleTracks.map { track in
             UIAction(title: track.label, state: desired.subtitleTrack == track.id ? .on : .off) { [weak self] _ in
-                self?.model.videoCommand(.selectTrack(kind: .subtitle, id: track.id))
+                self?.session.videoCommand(.selectTrack(kind: .subtitle, id: track.id))
             }
         }
         subtitleButton.menu = UIMenu(title: "Subtitles", children: subtitleActions)
         subtitleButton.setTitle("Subtitles: \(desired.subtitleTrack ?? "Off")", for: .normal)
     }
 
-    @objc private func handlePlay() { model.videoCommand(.play) }
-    @objc private func handlePause() { model.videoCommand(.pause) }
+    @objc private func handlePlay() { session.videoCommand(.play) }
+    @objc private func handlePause() { session.videoCommand(.pause) }
 
     @objc private func handleSeek() {
         guard let text = seekField.text,
               let seconds = Double(text),
               seconds.isFinite, seconds >= 0,
               seconds * 1_000_000 < Double(Int64.max) else { return }
-        model.videoCommand(.seek(positionUs: UInt64(seconds * 1_000_000)))
+        session.videoCommand(.seek(positionUs: UInt64(seconds * 1_000_000)))
     }
 
     @objc private func handleRateChanged() {
         let idx = rateControl.selectedSegmentIndex
         guard rates.indices.contains(idx) else { return }
-        model.videoCommand(.setRate(rate: rates[idx]))
+        session.videoCommand(.setRate(rate: rates[idx]))
     }
 }
 
@@ -214,8 +224,8 @@ final class VideoControlsView: UIView {
 final class VideoControlsViewController: UIViewController {
     let controlsView: VideoControlsView
 
-    init(model: MediaModel) {
-        controlsView = VideoControlsView(model: model)
+    init(session: any VideoControlsSession) {
+        controlsView = VideoControlsView(session: session)
         super.init(nibName: nil, bundle: nil)
     }
 

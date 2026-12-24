@@ -24,7 +24,6 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     private(set) var hostController: UiHostController?
     private(set) var workspaceRootController: WorkspaceRootViewController?
-    private(set) var standaloneMediaModel: MediaModel?
 
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var launchTask: Task<Void, Never>?
@@ -61,8 +60,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 onRetry: { [weak self] in self?.launchWorkspace() },
                 onConfigureTargets: { [weak self] in
                     self?.presentInitialTargetConfiguration(current: TroveLaunchConfiguration())
-                },
-                onOpenStandalone: { [weak self] in self?.mountStandaloneMediaHost() }
+                }
             )
             window?.rootViewController = status
             window?.makeKeyAndVisible()
@@ -89,8 +87,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             statusText: initialStatus,
             detailText: config.workspaceId,
             onRetry: { [weak self] in self?.startLaunch(configuration: config) },
-            onConfigureTargets: { [weak self] in self?.presentInitialTargetConfiguration(current: config) },
-            onOpenStandalone: { [weak self] in self?.mountStandaloneMediaHost() }
+            onConfigureTargets: { [weak self] in self?.presentInitialTargetConfiguration(current: config) }
         )
         if hostController == nil {
             window?.rootViewController = loading
@@ -189,14 +186,6 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         presenter.present(sheet.configurationNavigationController(), animated: true)
     }
 
-    /// Mounts standalone `MediaHostViewController` (pure UIKit local file & library inspector).
-    func mountStandaloneMediaHost(model: MediaModel = MediaModel()) {
-        self.standaloneMediaModel = model
-        let controller = MediaHostViewController(model: model)
-        window?.rootViewController = controller
-        window?.makeKeyAndVisible()
-    }
-
     // MARK: - Scene Background & Foreground Lifecycle
 
     func sceneDidEnterBackground(_ scene: UIScene) {
@@ -210,13 +199,9 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
 
         let host = hostController
-        let standalone = standaloneMediaModel
         Task { @MainActor [weak self] in
             if let host {
                 await host.pauseAllMediaForBackground()
-            }
-            if let standalone {
-                standalone.setActive(false)
             }
             self?.endBackgroundTaskIfNeeded()
         }
@@ -261,10 +246,6 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 if !report.clean {
                     errors.append(contentsOf: report.errors)
                 }
-            }
-            if let standalone = self.standaloneMediaModel {
-                let standaloneErrors = await standalone.shutdownForQuit()
-                errors.append(contentsOf: standaloneErrors)
             }
             if errors.isEmpty {
                 self.hostController = nil
@@ -317,8 +298,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
 }
 
 /// Lightweight pure UIKit startup / error status screen.
-/// Regular launch without arguments restores the local synced library workspace automatically;
-/// standalone media mode is only surfaced as an explicit secondary fallback when startup fails.
+/// Regular launch without arguments restores the local synced library workspace automatically.
 @MainActor
 final class TroveLaunchStatusViewController: UIViewController {
     private let statusLabel = UILabel()
@@ -326,21 +306,17 @@ final class TroveLaunchStatusViewController: UIViewController {
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let retryButton = UIButton(type: .system)
     private let configureButton = UIButton(type: .system)
-    private let standaloneButton = UIButton(type: .system)
     private let onRetry: (() -> Void)?
     private let onConfigureTargets: (() -> Void)?
-    private let onOpenStandalone: () -> Void
 
     init(
         statusText: String,
         detailText: String? = nil,
         onRetry: (() -> Void)? = nil,
-        onConfigureTargets: (() -> Void)? = nil,
-        onOpenStandalone: @escaping () -> Void
+        onConfigureTargets: (() -> Void)? = nil
     ) {
         self.onRetry = onRetry
         self.onConfigureTargets = onConfigureTargets
-        self.onOpenStandalone = onOpenStandalone
         super.init(nibName: nil, bundle: nil)
         statusLabel.text = statusText
         detailLabel.text = detailText
@@ -383,20 +359,12 @@ final class TroveLaunchStatusViewController: UIViewController {
         configureButton.isHidden = true
         configureButton.addTarget(self, action: #selector(handleConfigure), for: .touchUpInside)
 
-        var standaloneConfig = UIButton.Configuration.plain()
-        standaloneConfig.title = "Open Standalone Media"
-        standaloneButton.configuration = standaloneConfig
-        standaloneButton.accessibilityIdentifier = "trove.launch.open-standalone"
-        standaloneButton.isHidden = true
-        standaloneButton.addTarget(self, action: #selector(handleStandalone), for: .touchUpInside)
-
         let stack = UIStackView(arrangedSubviews: [
             spinner,
             statusLabel,
             detailLabel,
             retryButton,
             configureButton,
-            standaloneButton,
         ])
         stack.axis = .vertical
         stack.alignment = .center
@@ -419,7 +387,6 @@ final class TroveLaunchStatusViewController: UIViewController {
         detailLabel.textColor = .systemRed
         retryButton.isHidden = onRetry == nil
         configureButton.isHidden = onConfigureTargets == nil
-        standaloneButton.isHidden = false
     }
 
     @objc private func handleRetry() {
@@ -428,10 +395,6 @@ final class TroveLaunchStatusViewController: UIViewController {
 
     @objc private func handleConfigure() {
         onConfigureTargets?()
-    }
-
-    @objc private func handleStandalone() {
-        onOpenStandalone()
     }
 }
 

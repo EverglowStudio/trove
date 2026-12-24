@@ -1,55 +1,38 @@
 import Foundation
 
-// MARK: - Generic Sendable JSON Value
+// MARK: - Single-Source Generated Rust DTO Aliases (`GeneratedModels.swift`)
 
-/// Sendable JSON value used for dynamic Rust `serde_json::Value` payloads and opaque sub-objects.
-enum JSONValue: Sendable, Codable, Equatable, Hashable {
-    case null
-    case bool(Bool)
-    case int(Int64)
-    case uint(UInt64)
-    case double(Double)
-    case string(String)
-    case array([JSONValue])
-    case object([String: JSONValue])
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if container.decodeNil() {
-            self = .null
-        } else if let boolVal = try? container.decode(Bool.self) {
-            self = .bool(boolVal)
-        } else if let intVal = try? container.decode(Int64.self) {
-            self = .int(intVal)
-        } else if let uintVal = try? container.decode(UInt64.self) {
-            self = .uint(uintVal)
-        } else if let doubleVal = try? container.decode(Double.self) {
-            self = .double(doubleVal)
-        } else if let stringVal = try? container.decode(String.self) {
-            self = .string(stringVal)
-        } else if let arrayVal = try? container.decode([JSONValue].self) {
-            self = .array(arrayVal)
-        } else if let objVal = try? container.decode([String: JSONValue].self) {
-            self = .object(objVal)
-        } else {
-            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value")
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self {
-        case .null: try container.encodeNil()
-        case let .bool(v): try container.encode(v)
-        case let .int(v): try container.encode(v)
-        case let .uint(v): try container.encode(v)
-        case let .double(v): try container.encode(v)
-        case let .string(v): try container.encode(v)
-        case let .array(v): try container.encode(v)
-        case let .object(v): try container.encode(v)
-        }
-    }
-}
+/// Re-exported directly from `TroveGeneratedModels` (generated from `crates/trove-ffi/src/ui/schema.rs`).
+typealias JSONValue = TroveGeneratedModels.JSONValue
+typealias ItemPeerVersion = TroveGeneratedModels.ItemPeerVersion
+typealias ItemVersion = TroveGeneratedModels.ItemVersion
+typealias ItemReadVersion = TroveGeneratedModels.ItemReadVersion
+typealias MediaItemKind = TroveGeneratedModels.MediaItemKind
+typealias UiErrorCode = TroveGeneratedModels.UiErrorCode
+typealias UiError = TroveGeneratedModels.UiError
+typealias UiDebounceDeadline = TroveGeneratedModels.UiDebounceDeadline
+typealias WorkspaceDebounceSlot = TroveGeneratedModels.WorkspaceDebounceSlot
+typealias ColumnAnchorRestoreTarget = TroveGeneratedModels.ColumnAnchorRestoreTarget
+typealias ReadyColumnAnchor = TroveGeneratedModels.ReadyColumnAnchor
+typealias FrozenActionTarget = TroveGeneratedModels.FrozenActionTarget
+typealias WorkRatingContext = TroveGeneratedModels.WorkRatingContext
+typealias CoordinatorSnapshot = TroveGeneratedModels.CoordinatorSnapshot
+typealias PaneReconcileSummary = TroveGeneratedModels.PaneReconcileSummary
+typealias JournalCommandStatus = TroveGeneratedModels.JournalCommandStatus
+typealias OrdinaryJournalEntry = TroveGeneratedModels.OrdinaryJournalEntry
+typealias PendingSaveAsKey = TroveGeneratedModels.PendingSaveAsKey
+typealias SaveAsCheckpointTicket = TroveGeneratedModels.SaveAsCheckpointTicket
+typealias ManagementTransportKind = TroveGeneratedModels.ManagementTransportKind
+typealias PendingWorkStatus = TroveGeneratedModels.PendingWorkStatus
+typealias PendingWorkRemoval = TroveGeneratedModels.PendingWorkRemoval
+typealias PendingWorkTaskRef = TroveGeneratedModels.PendingWorkTaskRef
+typealias PendingWorkMeta = TroveGeneratedModels.PendingWorkMeta
+typealias PendingWorkSnapshot = TroveGeneratedModels.PendingWorkSnapshot
+typealias PendingWorkEvent = TroveGeneratedModels.PendingWorkEvent
+typealias PendingWorkUpdate = TroveGeneratedModels.PendingWorkUpdate
+typealias PortableManagementSnapshot = TroveGeneratedModels.PortableManagementSnapshot
+typealias ManagementTransportRequest = TroveGeneratedModels.ManagementTransportRequest
+typealias ManagementTransportResponse = TroveGeneratedModels.ManagementTransportResponse
 
 // MARK: - JSON Coding Helpers
 
@@ -70,139 +53,33 @@ enum UiJson {
     }
 }
 
-// MARK: - Lossless ItemVersion & Core Errors
-
-/// Lossless `ItemPeerVersion`: `peer_id` is serialized as a decimal JSON string matching
-/// `trove_ui::item_version_serde` so 64-bit unsigned peer IDs never lose precision or overflow Int64.
-struct ItemPeerVersion: Sendable, Codable, Equatable, Hashable {
-    let peerId: String
-    let counter: UInt32
-
-    enum CodingKeys: String, CodingKey {
-        case peerId = "peer_id"
-        case counter
-    }
-
-    init(peerId: String, counter: UInt32) {
-        self.peerId = peerId
-        self.counter = counter
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        if let str = try? c.decode(String.self, forKey: .peerId) {
-            peerId = str
-        } else if let u = try? c.decode(UInt64.self, forKey: .peerId) {
-            peerId = String(u)
-        } else {
-            let i = try c.decode(Int64.self, forKey: .peerId)
-            peerId = String(i)
-        }
-        counter = try c.decode(UInt32.self, forKey: .counter)
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(peerId, forKey: .peerId)
-        try c.encode(counter, forKey: .counter)
-    }
-}
-
-typealias ItemVersion = [ItemPeerVersion]
-
-struct ItemReadVersion: Sendable, Codable, Equatable, Hashable {
-    let epoch: String
-    let changeHead: UInt64
-
-    enum CodingKeys: String, CodingKey {
-        case epoch
-        case changeHead = "change_head"
-    }
-}
-
-enum MediaItemKind: String, Sendable, Codable, Equatable, Hashable {
-    case image
-    case video
-    case audio
-    case comic
-    case other
-
+extension MediaItemKind {
     var supportsAudio: Bool {
         self == .video || self == .audio
     }
 }
 
-enum UiErrorCode: String, Sendable, Codable, Equatable, Hashable {
-    case invalidArgument = "invalid_argument"
-    case notFound = "not_found"
-    case conflict
-    case permissionDenied = "permission_denied"
-    case unauthenticated
-    case failedPrecondition = "failed_precondition"
-    case resourceExhausted = "resource_exhausted"
-    case unavailable
-    case deadlineExceeded = "deadline_exceeded"
-    case cancelled
-    case outcomeUnknown = "outcome_unknown"
-    case versionChanged = "version_changed"
-    case unsupported
-    case closed
-    case `internal`
-}
-
-struct UiError: Sendable, Codable, Equatable, Hashable, LocalizedError {
-    let code: UiErrorCode
-    let message: String
-    let errorId: String?
-    let retryable: Bool
-
+extension UiError: LocalizedError {
     var errorDescription: String? { message }
 
-    enum CodingKeys: String, CodingKey {
-        case code, message, retryable
-        case errorId = "error_id"
+    init(code: UiErrorCode, message: String) {
+        self.init(code: code, message: message, errorId: nil, retryable: false)
     }
 
-    init(code: UiErrorCode, message: String, errorId: String? = nil, retryable: Bool = false) {
-        self.code = code
-        self.message = message
-        self.errorId = errorId
-        self.retryable = retryable
+    init(code: UiErrorCode, message: String, retryable: Bool) {
+        self.init(code: code, message: message, errorId: nil, retryable: retryable)
     }
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        code = try c.decode(UiErrorCode.self, forKey: .code)
-        message = try c.decode(String.self, forKey: .message)
-        errorId = try c.decodeIfPresent(String.self, forKey: .errorId)
-        retryable = try c.decodeIfPresent(Bool.self, forKey: .retryable) ?? false
+    init(code: UiErrorCode, message: String, errorId: String?) {
+        self.init(code: code, message: message, errorId: errorId, retryable: false)
     }
 }
 
 // MARK: - ViewSpec, ViewRecord & Builtin Presets (Shared with Wave 3B View Editor)
 
-enum SidebarPinState: String, Sendable, Codable, Equatable, Hashable {
-    case iconOnly = "icon_only"
-    case normal
-    case unpinned
-}
-
-enum ViewLayout: String, Sendable, Codable, Equatable, Hashable {
-    case list
-    case gallery
-    case column
-}
-
-enum ViewSourceKind: String, Sendable, Codable, Equatable, Hashable {
-    case items
-    case works
-    case directory
-    case search
-    case similar
-    case subscriptions
-    case jobs
-    case jobTargets = "job_targets"
-}
+typealias SidebarPinState = TroveGeneratedModels.SidebarPinState
+typealias ViewLayout = TroveGeneratedModels.ViewLayout
+typealias ViewSourceKind = TroveGeneratedModels.ViewSourceKind
 
 /// Mirrors `trove_core::library::views::ViewSource` (PascalCase `kind` tags).
 enum ViewSource: Sendable, Codable, Equatable, Hashable {
@@ -909,17 +786,8 @@ struct FixedBottomEntry: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-enum SplitAxis: String, Sendable, Codable, Equatable, Hashable {
-    case horizontal
-    case vertical
-}
-
-enum DropEdge: String, Sendable, Codable, Equatable, Hashable {
-    case left
-    case right
-    case top
-    case bottom
-}
+typealias SplitAxis = TroveGeneratedModels.SplitAxis
+typealias DropEdge = TroveGeneratedModels.DropEdge
 
 struct PaneInspectorSelection: Sendable, Codable, Equatable, Hashable {
     let rowId: String
@@ -1453,12 +1321,9 @@ indirect enum PaneNode: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-struct LayoutRect: Sendable, Codable, Equatable, Hashable {
-    let x: Double
-    let y: Double
-    let width: Double
-    let height: Double
+typealias LayoutRect = TroveGeneratedModels.LayoutRect
 
+extension LayoutRect {
     var cgRect: CGRect {
         CGRect(x: x, y: y, width: width, height: height)
     }
@@ -2306,9 +2171,7 @@ struct RowFieldValue: Sendable, Codable, Equatable, Hashable {
     let value: FieldDisplayValue
 }
 
-enum BadgeTone: String, Sendable, Codable, Equatable, Hashable {
-    case neutral, accent, success, warning, error
-}
+typealias BadgeTone = TroveGeneratedModels.BadgeTone
 
 struct Badge: Sendable, Codable, Equatable, Hashable {
     let key: String
@@ -2409,26 +2272,9 @@ struct AvailableAction: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-struct SectionSnapshot: Sendable, Codable, Equatable, Hashable {
-    let sectionId: String
-    let level: Int
-    let groupField: String
-    let groupKey: String
-    let label: String
-    let path: [String]
-    let continuedFromPrevious: Bool
-    let totalItems: UInt64
+typealias SectionSnapshot = TroveGeneratedModels.SectionSnapshot
 
-    enum CodingKeys: String, CodingKey {
-        case sectionId = "section_id"
-        case level
-        case groupField = "group_field"
-        case groupKey = "group_key"
-        case label, path
-        case continuedFromPrevious = "continued_from_previous"
-        case totalItems = "total_items"
-    }
-
+extension SectionSnapshot {
     init(
         sectionId: String,
         level: Int = 0,
@@ -2439,26 +2285,96 @@ struct SectionSnapshot: Sendable, Codable, Equatable, Hashable {
         continuedFromPrevious: Bool = false,
         totalItems: UInt64 = 0
     ) {
-        self.sectionId = sectionId
-        self.level = level
-        self.groupField = groupField
-        self.groupKey = groupKey
-        self.label = label
-        self.path = path
-        self.continuedFromPrevious = continuedFromPrevious
-        self.totalItems = totalItems
+        self.init(
+            sectionId: sectionId,
+            level: UInt32(max(0, level)),
+            groupField: groupField,
+            groupKey: groupKey,
+            label: label,
+            path: path,
+            continuedFromPrevious: continuedFromPrevious,
+            totalItems: totalItems
+        )
+    }
+}
+
+/// Wire-safe `RenderedRowGroup` matching Rust `#[serde(default, skip_serializing_if = "Vec::is_empty")]` (Sink 6).
+struct RenderedRowGroup: Sendable, Codable, Equatable, Hashable {
+    let id: String
+    let groupPath: [String]
+    let ancestorHeaders: [SectionSnapshot]
+    let header: SectionSnapshot?
+    let flatRowOffset: Int
+    let rowCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case groupPath = "group_path"
+        case ancestorHeaders = "ancestor_headers"
+        case header
+        case flatRowOffset = "flat_row_offset"
+        case rowCount = "row_count"
+    }
+
+    init(
+        id: String,
+        groupPath: [String] = [],
+        ancestorHeaders: [SectionSnapshot] = [],
+        header: SectionSnapshot? = nil,
+        flatRowOffset: Int = 0,
+        rowCount: Int = 0
+    ) {
+        self.id = id
+        self.groupPath = groupPath
+        self.ancestorHeaders = ancestorHeaders
+        self.header = header
+        self.flatRowOffset = flatRowOffset
+        self.rowCount = rowCount
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        sectionId = try c.decode(String.self, forKey: .sectionId)
-        level = try c.decode(Int.self, forKey: .level)
-        groupField = try c.decode(String.self, forKey: .groupField)
-        groupKey = try c.decode(String.self, forKey: .groupKey)
-        label = try c.decode(String.self, forKey: .label)
-        path = try c.decodeIfPresent([String].self, forKey: .path) ?? []
-        continuedFromPrevious = try c.decodeIfPresent(Bool.self, forKey: .continuedFromPrevious) ?? false
-        totalItems = try c.decode(UInt64.self, forKey: .totalItems)
+        id = try c.decode(String.self, forKey: .id)
+        groupPath = try c.decodeIfPresent([String].self, forKey: .groupPath) ?? []
+        ancestorHeaders = try c.decodeIfPresent([SectionSnapshot].self, forKey: .ancestorHeaders) ?? []
+        header = try c.decodeIfPresent(SectionSnapshot.self, forKey: .header)
+        flatRowOffset = try c.decode(Int.self, forKey: .flatRowOffset)
+        rowCount = try c.decode(Int.self, forKey: .rowCount)
+    }
+}
+
+/// Wire-safe `ColumnAnchorRestoreSnapshot` matching Rust `#[serde(default, skip_serializing_if = "Vec::is_empty")]` (Sink 7).
+struct ColumnAnchorRestoreSnapshot: Sendable, Codable, Equatable, Hashable {
+    let pendingCount: Int
+    let roundsUsed: UInt8
+    let maxRounds: UInt8
+    let readyAnchors: [ReadyColumnAnchor]
+
+    enum CodingKeys: String, CodingKey {
+        case pendingCount = "pending_count"
+        case roundsUsed = "rounds_used"
+        case maxRounds = "max_rounds"
+        case readyAnchors = "ready_anchors"
+    }
+
+    init(
+        pendingCount: Int = 0,
+        roundsUsed: UInt8 = 0,
+        maxRounds: UInt8 = 16,
+        readyAnchors: [ReadyColumnAnchor] = []
+    ) {
+        self.pendingCount = pendingCount
+        self.roundsUsed = roundsUsed
+        self.maxRounds = maxRounds
+        self.readyAnchors = readyAnchors
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pendingCount = try c.decode(Int.self, forKey: .pendingCount)
+        roundsUsed = try c.decode(UInt8.self, forKey: .roundsUsed)
+        maxRounds = try c.decode(UInt8.self, forKey: .maxRounds)
+        readyAnchors = try c.decodeIfPresent([ReadyColumnAnchor].self, forKey: .readyAnchors) ?? []
     }
 }
 
@@ -2554,11 +2470,7 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-enum SearchReadinessPhase: String, Sendable, Codable, Equatable, Hashable {
-    case ready
-    case preparing
-    case catchingUp = "catching_up"
-}
+typealias SearchReadinessPhase = TroveGeneratedModels.SearchReadinessPhase
 
 struct SearchRestoreContext: Sendable, Codable, Equatable, Hashable {
     let path: [String]
@@ -2961,6 +2873,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
     let activeSortField: String?
     let activeSortDirection: OrderDirection?
     let sections: [SectionSnapshot]
+    let renderedGroups: [RenderedRowGroup]
     fileprivate(set) var rows: [ViewRow]
     let selection: String?
     let anchor: ViewAnchor?
@@ -2972,6 +2885,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
     let refreshNotice: RefreshNotice?
     let search: SearchUiState
     fileprivate(set) var columnNavigator: ColumnNavigatorSnapshot?
+    let columnAnchorRestore: ColumnAnchorRestoreSnapshot?
     let listColumns: ListColumnsLayoutSnapshot
     let resolvedMedia: MediaOpenTarget?
     let mediaError: UiError?
@@ -2988,6 +2902,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         case readVersion = "read_version"
         case definitionVersion = "definition_version"
         case phase, capabilities, layout, path, sections, rows, selection, anchor
+        case renderedGroups = "rendered_groups"
         case readOnlyCeiling = "read_only_ceiling"
         case activeSortField = "active_sort_field"
         case activeSortDirection = "active_sort_direction"
@@ -2999,6 +2914,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         case refreshNotice = "refresh_notice"
         case search
         case columnNavigator = "column_navigator"
+        case columnAnchorRestore = "column_anchor_restore"
         case listColumns = "list_columns"
         case resolvedMedia = "resolved_media"
         case mediaError = "media_error"
@@ -3024,6 +2940,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         activeSortField: String? = nil,
         activeSortDirection: OrderDirection? = nil,
         sections: [SectionSnapshot] = [],
+        renderedGroups: [RenderedRowGroup] = [],
         rows: [ViewRow] = [],
         selection: String? = nil,
         anchor: ViewAnchor? = nil,
@@ -3035,6 +2952,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         refreshNotice: RefreshNotice? = nil,
         search: SearchUiState = .init(),
         columnNavigator: ColumnNavigatorSnapshot? = nil,
+        columnAnchorRestore: ColumnAnchorRestoreSnapshot? = nil,
         listColumns: ListColumnsLayoutSnapshot = .init(),
         resolvedMedia: MediaOpenTarget? = nil,
         mediaError: UiError? = nil,
@@ -3058,6 +2976,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         self.activeSortField = activeSortField
         self.activeSortDirection = activeSortDirection
         self.sections = sections
+        self.renderedGroups = renderedGroups
         self.rows = rows
         self.selection = selection
         self.anchor = anchor
@@ -3069,6 +2988,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         self.refreshNotice = refreshNotice
         self.search = search
         self.columnNavigator = columnNavigator
+        self.columnAnchorRestore = columnAnchorRestore
         self.listColumns = listColumns
         self.resolvedMedia = resolvedMedia
         self.mediaError = mediaError
@@ -3095,6 +3015,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         activeSortField = try c.decodeIfPresent(String.self, forKey: .activeSortField)
         activeSortDirection = try c.decodeIfPresent(OrderDirection.self, forKey: .activeSortDirection)
         sections = try c.decodeIfPresent([SectionSnapshot].self, forKey: .sections) ?? []
+        renderedGroups = try c.decodeIfPresent([RenderedRowGroup].self, forKey: .renderedGroups) ?? []
         rows = try c.decodeIfPresent([ViewRow].self, forKey: .rows) ?? []
         selection = try c.decodeIfPresent(String.self, forKey: .selection)
         anchor = try c.decodeIfPresent(ViewAnchor.self, forKey: .anchor)
@@ -3106,6 +3027,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         refreshNotice = try c.decodeIfPresent(RefreshNotice.self, forKey: .refreshNotice)
         search = try c.decodeIfPresent(SearchUiState.self, forKey: .search) ?? .init()
         columnNavigator = try c.decodeIfPresent(ColumnNavigatorSnapshot.self, forKey: .columnNavigator)
+        columnAnchorRestore = try c.decodeIfPresent(ColumnAnchorRestoreSnapshot.self, forKey: .columnAnchorRestore)
         listColumns = try c.decodeIfPresent(ListColumnsLayoutSnapshot.self, forKey: .listColumns) ?? .init()
         resolvedMedia = try c.decodeIfPresent(MediaOpenTarget.self, forKey: .resolvedMedia)
         mediaError = try c.decodeIfPresent(UiError.self, forKey: .mediaError)
@@ -3253,6 +3175,8 @@ enum ViewIntent: Sendable, Encodable, Equatable {
     case setLayout(layout: ViewLayout)
     case enterSearch
     case updateSearchText(text: String)
+    case updateSearchTextDebounced(text: String, delayMs: UInt64?)
+    case flushSearchDebounce
     case submitSearch
     case collapseSearchInput
     case exitSearch
@@ -3260,6 +3184,9 @@ enum ViewIntent: Sendable, Encodable, Equatable {
     case columnBack
     case columnRequestPage(columnIndex: Int)
     case columnRequestPrevPage(columnIndex: Int)
+    case beginColumnAnchorRestore(targets: [ColumnAnchorRestoreTarget])
+    case acknowledgeColumnAnchorApplied(columnIndex: Int)
+    case cancelColumnAnchorRestore
     case setAvailableWidth(width: Double)
     case reorderListColumn(fromIndex: Int, toIndex: Int)
     case resizeListColumn(fieldKey: String, width: Double)
@@ -3289,7 +3216,8 @@ enum ViewIntent: Sendable, Encodable, Equatable {
     case close
 
     enum CodingKeys: String, CodingKey {
-        case kind, spec, direction, layout, path, selection, anchor, prefs, text, width, payload, reason, scope
+        case kind, spec, direction, layout, path, selection, anchor, prefs, text, width, payload, reason, scope, targets
+        case delayMs = "delay_ms"
         case queryOverride = "query_override"
         case listColumnPrefs = "list_column_prefs"
         case rowId = "row_id"
@@ -3360,6 +3288,12 @@ enum ViewIntent: Sendable, Encodable, Equatable {
         case let .updateSearchText(text):
             try c.encode("update_search_text", forKey: .kind)
             try c.encode(text, forKey: .text)
+        case let .updateSearchTextDebounced(text, delayMs):
+            try c.encode("update_search_text_debounced", forKey: .kind)
+            try c.encode(text, forKey: .text)
+            try c.encodeIfPresent(delayMs, forKey: .delayMs)
+        case .flushSearchDebounce:
+            try c.encode("flush_search_debounce", forKey: .kind)
         case .submitSearch:
             try c.encode("submit_search", forKey: .kind)
         case .collapseSearchInput:
@@ -3378,6 +3312,14 @@ enum ViewIntent: Sendable, Encodable, Equatable {
         case let .columnRequestPrevPage(columnIndex):
             try c.encode("column_request_prev_page", forKey: .kind)
             try c.encode(columnIndex, forKey: .columnIndex)
+        case let .beginColumnAnchorRestore(targets):
+            try c.encode("begin_column_anchor_restore", forKey: .kind)
+            try c.encode(targets, forKey: .targets)
+        case let .acknowledgeColumnAnchorApplied(columnIndex):
+            try c.encode("acknowledge_column_anchor_applied", forKey: .kind)
+            try c.encode(columnIndex, forKey: .columnIndex)
+        case .cancelColumnAnchorRestore:
+            try c.encode("cancel_column_anchor_restore", forKey: .kind)
         case let .setAvailableWidth(width):
             try c.encode("set_available_width", forKey: .kind)
             try c.encode(width, forKey: .width)
@@ -3811,6 +3753,8 @@ struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
     let resolvedWorkId: String?
     let resolvedArtifactId: String?
     let resolvedBindingId: String?
+    let activeUndoToken: UndoToken?
+    let consumedUndoCommandIds: [String]
 
     enum CodingKeys: String, CodingKey {
         case generation, phase, target, detail
@@ -3820,6 +3764,8 @@ struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
         case resolvedWorkId = "resolved_work_id"
         case resolvedArtifactId = "resolved_artifact_id"
         case resolvedBindingId = "resolved_binding_id"
+        case activeUndoToken = "active_undo_token"
+        case consumedUndoCommandIds = "consumed_undo_command_ids"
     }
 
     init(
@@ -3832,7 +3778,9 @@ struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
         ratingDisabledReason: String? = "no_selection",
         resolvedWorkId: String? = nil,
         resolvedArtifactId: String? = nil,
-        resolvedBindingId: String? = nil
+        resolvedBindingId: String? = nil,
+        activeUndoToken: UndoToken? = nil,
+        consumedUndoCommandIds: [String] = []
     ) {
         self.generation = generation
         self.phase = phase
@@ -3844,6 +3792,8 @@ struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
         self.resolvedWorkId = resolvedWorkId ?? detail?.disambiguation.resolvedWorkId
         self.resolvedArtifactId = resolvedArtifactId ?? detail?.disambiguation.resolvedArtifactId
         self.resolvedBindingId = resolvedBindingId ?? detail?.disambiguation.resolvedBindingId
+        self.activeUndoToken = activeUndoToken
+        self.consumedUndoCommandIds = consumedUndoCommandIds
     }
 
     init(from decoder: Decoder) throws {
@@ -3858,6 +3808,8 @@ struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
         resolvedWorkId = try c.decodeIfPresent(String.self, forKey: .resolvedWorkId) ?? detail?.disambiguation.resolvedWorkId
         resolvedArtifactId = try c.decodeIfPresent(String.self, forKey: .resolvedArtifactId) ?? detail?.disambiguation.resolvedArtifactId
         resolvedBindingId = try c.decodeIfPresent(String.self, forKey: .resolvedBindingId) ?? detail?.disambiguation.resolvedBindingId
+        activeUndoToken = try c.decodeIfPresent(UndoToken.self, forKey: .activeUndoToken)
+        consumedUndoCommandIds = try c.decodeIfPresent([String].self, forKey: .consumedUndoCommandIds) ?? []
     }
 }
 
@@ -3867,14 +3819,19 @@ enum InspectorIntent: Sendable, Encodable, Equatable {
     case selectDisambiguatedWork(workId: String)
     case prepareWriteAction(actionKey: String, params: JSONValue)
     case workRatingUpdated(workId: String, newRating100: Int64?, newVersion: ItemVersion?)
+    case offerUndoToken(token: UndoToken)
+    case markUndoConsumed(originalCommandId: String)
+    case syncConsumedUndos(originalCommandIds: [String])
     case close
 
     enum CodingKeys: String, CodingKey {
-        case kind, target, params
+        case kind, target, params, token
         case workId = "work_id"
         case actionKey = "action_key"
         case newRating100 = "new_rating100"
         case newVersion = "new_version"
+        case originalCommandId = "original_command_id"
+        case originalCommandIds = "original_command_ids"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -3897,6 +3854,15 @@ enum InspectorIntent: Sendable, Encodable, Equatable {
             try c.encode(workId, forKey: .workId)
             try c.encode(newRating100, forKey: .newRating100)
             try c.encode(newVersion, forKey: .newVersion)
+        case let .offerUndoToken(token):
+            try c.encode("offer_undo_token", forKey: .kind)
+            try c.encode(token, forKey: .token)
+        case let .markUndoConsumed(originalCommandId):
+            try c.encode("mark_undo_consumed", forKey: .kind)
+            try c.encode(originalCommandId, forKey: .originalCommandId)
+        case let .syncConsumedUndos(originalCommandIds):
+            try c.encode("sync_consumed_undos", forKey: .kind)
+            try c.encode(originalCommandIds, forKey: .originalCommandIds)
         case .close:
             try c.encode("close", forKey: .kind)
         }
@@ -3905,56 +3871,9 @@ enum InspectorIntent: Sendable, Encodable, Equatable {
 
 // MARK: - ActionCenter & Rating Models
 
-enum ActionCategory: String, Sendable, Codable, Equatable, Hashable {
-    case readNav = "read_nav"
-    case workWrite = "work_write"
-    case configManage = "config_manage"
-    case taskControl = "task_control"
-}
-
-enum WorkRatingInput: Sendable, Codable, Equatable, Hashable {
-    case stars(UInt8)
-    case clear
-    case exact(Int64)
-
-    enum CodingKeys: String, CodingKey { case kind, stars, rating100 }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let kind = try c.decode(String.self, forKey: .kind)
-        switch kind {
-        case "stars": self = .stars(try c.decode(UInt8.self, forKey: .stars))
-        case "clear": self = .clear
-        case "exact": self = .exact(try c.decode(Int64.self, forKey: .rating100))
-        default: throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "Unknown WorkRatingInput \(kind)")
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case let .stars(s): try c.encode("stars", forKey: .kind); try c.encode(s, forKey: .stars)
-        case .clear: try c.encode("clear", forKey: .kind)
-        case let .exact(r): try c.encode("exact", forKey: .kind); try c.encode(r, forKey: .rating100)
-        }
-    }
-}
-
-struct UndoToken: Sendable, Codable, Equatable, Hashable {
-    let workId: String
-    let restoreRating100: Int64?
-    let confirmedVersion: ItemVersion
-    let originalCommandId: String
-    let retainPlayback: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case workId = "work_id"
-        case restoreRating100 = "restore_rating100"
-        case confirmedVersion = "confirmed_version"
-        case originalCommandId = "original_command_id"
-        case retainPlayback = "retain_playback"
-    }
-}
+typealias ActionCategory = TroveGeneratedModels.ActionCategory
+typealias WorkRatingInput = TroveGeneratedModels.WorkRatingInput
+typealias UndoToken = TroveGeneratedModels.UndoToken
 
 struct CommandReceipt: Sendable, Codable, Equatable, Hashable {
     let commandId: String
@@ -4335,73 +4254,11 @@ enum MediaSequence: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-enum MediaStageErrorKind: String, Sendable, Codable, Equatable, Hashable {
-    case versionChanged = "version_changed"
-    case notFound = "not_found"
-    case permissionDenied = "permission_denied"
-    case unavailable
-    case unsupported
-}
-
-struct MediaStageError: Sendable, Codable, Equatable, Hashable {
-    let kind: MediaStageErrorKind
-    let message: String
-    let errorId: String?
-    let canRetryInPlace: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case kind, message
-        case errorId = "error_id"
-        case canRetryInPlace = "can_retry_in_place"
-    }
-}
-
-enum PlaybackIntent: String, Sendable, Codable, Equatable, Hashable {
-    case paused
-    case playing
-}
-
-enum PlaybackState: Sendable, Codable, Equatable, Hashable {
-    case paused
-    case playing
-    case ended
-    case seeking(targetMs: UInt64)
-    case error(MediaStageError)
-
-    enum CodingKeys: String, CodingKey {
-        case state, error
-        case targetMs = "target_ms"
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let state = try c.decode(String.self, forKey: .state)
-        switch state {
-        case "paused": self = .paused
-        case "playing": self = .playing
-        case "ended": self = .ended
-        case "seeking": self = .seeking(targetMs: try c.decode(UInt64.self, forKey: .targetMs))
-        case "error": self = .error(try c.decode(MediaStageError.self, forKey: .error))
-        default: throw DecodingError.dataCorruptedError(forKey: .state, in: c, debugDescription: "Unknown PlaybackState \(state)")
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case .paused: try c.encode("paused", forKey: .state)
-        case .playing: try c.encode("playing", forKey: .state)
-        case .ended: try c.encode("ended", forKey: .state)
-        case let .seeking(ms): try c.encode("seeking", forKey: .state); try c.encode(ms, forKey: .targetMs)
-        case let .error(err): try c.encode("error", forKey: .state); try c.encode(err, forKey: .error)
-        }
-    }
-}
-
-enum BoundaryNotice: String, Sendable, Codable, Equatable, Hashable {
-    case startOfSequence = "start_of_sequence"
-    case endOfSequence = "end_of_sequence"
-}
+typealias MediaStageErrorKind = TroveGeneratedModels.MediaStageErrorKind
+typealias MediaStageError = TroveGeneratedModels.MediaStageError
+typealias PlaybackIntent = TroveGeneratedModels.PlaybackIntent
+typealias PlaybackState = TroveGeneratedModels.PlaybackState
+typealias BoundaryNotice = TroveGeneratedModels.BoundaryNotice
 
 struct MediaStageCloseReport: Sendable, Codable, Equatable, Hashable {
     let paneId: String
@@ -4722,11 +4579,16 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
     let playbackState: PlaybackState
     let playbackIntent: PlaybackIntent
     let positionMs: UInt64
+    let targetPositionMs: UInt64
     let restorePendingPositionMs: UInt64?
     let positionIsExplicit: Bool
+    let explicitSeekEpoch: UInt64
+    let firstFrameRendered: Bool
     let durationMs: UInt64?
     let volume: Float
     let userMuted: Bool
+    let audioOwner: Bool
+    let effectiveMuted: Bool
     let lastRenderedFrameGeneration: UInt64?
     let boundaryNotice: BoundaryNotice?
     let hasPrevPage: Bool
@@ -4745,11 +4607,16 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         case playbackState = "playback_state"
         case playbackIntent = "playback_intent"
         case positionMs = "position_ms"
+        case targetPositionMs = "target_position_ms"
         case restorePendingPositionMs = "restore_pending_position_ms"
         case positionIsExplicit = "position_is_explicit"
+        case explicitSeekEpoch = "explicit_seek_epoch"
+        case firstFrameRendered = "first_frame_rendered"
         case durationMs = "duration_ms"
         case volume
         case userMuted = "user_muted"
+        case audioOwner = "audio_owner"
+        case effectiveMuted = "effective_muted"
         case lastRenderedFrameGeneration = "last_rendered_frame_generation"
         case boundaryNotice = "boundary_notice"
         case hasPrevPage = "has_prev_page"
@@ -4769,11 +4636,16 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         playbackState: PlaybackState = .paused,
         playbackIntent: PlaybackIntent = .paused,
         positionMs: UInt64 = 0,
+        targetPositionMs: UInt64? = nil,
         restorePendingPositionMs: UInt64? = nil,
         positionIsExplicit: Bool = false,
+        explicitSeekEpoch: UInt64 = 0,
+        firstFrameRendered: Bool = false,
         durationMs: UInt64? = nil,
         volume: Float = 1.0,
         userMuted: Bool = false,
+        audioOwner: Bool = true,
+        effectiveMuted: Bool? = nil,
         lastRenderedFrameGeneration: UInt64? = nil,
         boundaryNotice: BoundaryNotice? = nil,
         hasPrevPage: Bool = false,
@@ -4791,11 +4663,16 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         self.playbackState = playbackState
         self.playbackIntent = playbackIntent
         self.positionMs = positionMs
+        self.targetPositionMs = targetPositionMs ?? restorePendingPositionMs ?? positionMs
         self.restorePendingPositionMs = restorePendingPositionMs
         self.positionIsExplicit = positionIsExplicit
+        self.explicitSeekEpoch = explicitSeekEpoch
+        self.firstFrameRendered = firstFrameRendered
         self.durationMs = durationMs
         self.volume = volume
         self.userMuted = userMuted
+        self.audioOwner = audioOwner
+        self.effectiveMuted = effectiveMuted ?? (userMuted || !audioOwner)
         self.lastRenderedFrameGeneration = lastRenderedFrameGeneration
         self.boundaryNotice = boundaryNotice
         self.hasPrevPage = hasPrevPage
@@ -4815,12 +4692,21 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         memberIndex = try c.decodeIfPresent(Int.self, forKey: .memberIndex)
         playbackState = try c.decode(PlaybackState.self, forKey: .playbackState)
         playbackIntent = try c.decode(PlaybackIntent.self, forKey: .playbackIntent)
-        positionMs = try c.decodeIfPresent(UInt64.self, forKey: .positionMs) ?? 0
-        restorePendingPositionMs = try c.decodeIfPresent(UInt64.self, forKey: .restorePendingPositionMs)
+        let decodedPos = try c.decodeIfPresent(UInt64.self, forKey: .positionMs) ?? 0
+        positionMs = decodedPos
+        let decodedRestore = try c.decodeIfPresent(UInt64.self, forKey: .restorePendingPositionMs)
+        restorePendingPositionMs = decodedRestore
+        targetPositionMs = try c.decodeIfPresent(UInt64.self, forKey: .targetPositionMs) ?? decodedRestore ?? decodedPos
         positionIsExplicit = try c.decodeIfPresent(Bool.self, forKey: .positionIsExplicit) ?? false
+        explicitSeekEpoch = try c.decodeIfPresent(UInt64.self, forKey: .explicitSeekEpoch) ?? 0
+        firstFrameRendered = try c.decodeIfPresent(Bool.self, forKey: .firstFrameRendered) ?? false
         durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs)
         volume = try c.decodeIfPresent(Float.self, forKey: .volume) ?? 1.0
-        userMuted = try c.decodeIfPresent(Bool.self, forKey: .userMuted) ?? false
+        let decodedUserMuted = try c.decodeIfPresent(Bool.self, forKey: .userMuted) ?? false
+        userMuted = decodedUserMuted
+        let decodedAudioOwner = try c.decodeIfPresent(Bool.self, forKey: .audioOwner) ?? true
+        audioOwner = decodedAudioOwner
+        effectiveMuted = try c.decodeIfPresent(Bool.self, forKey: .effectiveMuted) ?? (decodedUserMuted || !decodedAudioOwner)
         lastRenderedFrameGeneration = try c.decodeIfPresent(UInt64.self, forKey: .lastRenderedFrameGeneration)
         boundaryNotice = try c.decodeIfPresent(BoundaryNotice.self, forKey: .boundaryNotice)
         hasPrevPage = try c.decodeIfPresent(Bool.self, forKey: .hasPrevPage) ?? false
@@ -4862,6 +4748,8 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
     case seek(targetMs: UInt64)
     case setVolume(volume: Float)
     case setUserMuted(muted: Bool)
+    case setAudioOwnership(isOwner: Bool, mutedByCoordinator: Bool)
+    case firstFrameRendered(mediaGeneration: UInt64)
     case retryCurrent
     case observeFrame(mediaGeneration: UInt64, positionMs: UInt64)
     case observeBackendReady(mediaGeneration: UInt64, durationMs: UInt64?)
@@ -4879,6 +4767,8 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
         case mediaGeneration = "media_generation"
         case positionMs = "position_ms"
         case durationMs = "duration_ms"
+        case isOwner = "is_owner"
+        case mutedByCoordinator = "muted_by_coordinator"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -4931,6 +4821,13 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
         case let .setUserMuted(muted):
             try c.encode("set_user_muted", forKey: .kind)
             try c.encode(muted, forKey: .muted)
+        case let .setAudioOwnership(isOwner, mutedByCoordinator):
+            try c.encode("set_audio_ownership", forKey: .kind)
+            try c.encode(isOwner, forKey: .isOwner)
+            try c.encode(mutedByCoordinator, forKey: .mutedByCoordinator)
+        case let .firstFrameRendered(mediaGeneration):
+            try c.encode("first_frame_rendered", forKey: .kind)
+            try c.encode(mediaGeneration, forKey: .mediaGeneration)
         case .retryCurrent: try c.encode("retry_current", forKey: .kind)
         case let .observeFrame(gen, pos):
             try c.encode("observe_frame", forKey: .kind)
@@ -4962,78 +4859,18 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
 
 // MARK: - Thumbnail Window Models
 
-enum ThumbnailDerivationKind: String, Sendable, Codable, Equatable, Hashable {
-    case imagePreview = "image_preview"
-    case videoPoster = "video_poster"
-    case comicCover = "comic_cover"
-}
-
-enum ThumbnailPixelTier: String, Sendable, Codable, Equatable, Hashable {
-    case small
-    case medium
-    case large
-}
-
-struct ThumbnailKey: Sendable, Codable, Equatable, Hashable {
-    let fileHash: String
-    let derivationKind: ThumbnailDerivationKind
-    let pixelTier: ThumbnailPixelTier
-
-    enum CodingKeys: String, CodingKey {
-        case fileHash = "file_hash"
-        case derivationKind = "derivation_kind"
-        case pixelTier = "pixel_tier"
-    }
-}
-
-struct ThumbnailRequest: Sendable, Codable, Equatable, Hashable {
-    let key: ThumbnailKey
-    let fileId: String
-    let expectedSize: UInt64
-
-    enum CodingKeys: String, CodingKey {
-        case key
-        case fileId = "file_id"
-        case expectedSize = "expected_size"
-    }
-}
+typealias ThumbnailDerivationKind = TroveGeneratedModels.ThumbnailDerivationKind
+typealias ThumbnailPixelTier = TroveGeneratedModels.ThumbnailPixelTier
+typealias ThumbnailKey = TroveGeneratedModels.ThumbnailKey
+typealias ThumbnailRequest = TroveGeneratedModels.ThumbnailRequest
 
 enum ThumbnailPriority: String, Sendable, Codable, Equatable, Hashable {
     case visible
     case prefetch
 }
 
-struct ResourceBudget: Sendable, Codable, Equatable, Hashable {
-    let maxActivePlayers: Int
-    let maxConcurrentDecodes: Int
-    let maxVisibleOutputLeases: Int
-    let maxDecodedPixelBytes: UInt64
-    let maxCacheBytes: UInt64
-    let cacheLowWatermarkBytes: UInt64
-
-    enum CodingKeys: String, CodingKey {
-        case maxActivePlayers = "max_active_players"
-        case maxConcurrentDecodes = "max_concurrent_decodes"
-        case maxVisibleOutputLeases = "max_visible_output_leases"
-        case maxDecodedPixelBytes = "max_decoded_pixel_bytes"
-        case maxCacheBytes = "max_cache_bytes"
-        case cacheLowWatermarkBytes = "cache_low_watermark_bytes"
-    }
-}
-
-struct OutputLease: Sendable, Codable, Equatable, Hashable {
-    let leaseId: String
-    let key: ThumbnailKey
-    let decodedBytes: UInt64
-    let generation: UInt64
-
-    enum CodingKeys: String, CodingKey {
-        case leaseId = "lease_id"
-        case key
-        case decodedBytes = "decoded_bytes"
-        case generation
-    }
-}
+typealias ResourceBudget = TroveGeneratedModels.ResourceBudget
+typealias OutputLease = TroveGeneratedModels.OutputLease
 
 enum ThumbnailWork: Sendable, Codable, Equatable, Hashable {
     case decodeThumbnail(viewportId: String, generation: UInt64, priority: ThumbnailPriority, request: ThumbnailRequest)
@@ -5134,6 +4971,7 @@ struct ThumbnailWindowSnapshot: Sendable, Codable, Equatable, Hashable {
     let activePlayers: Int
     let visibleKeys: [ThumbnailKey]
     let prefetchKeys: [ThumbnailKey]
+    let activePaneIds: [String]
     let readyLeases: [OutputLease]
     let inFlightVisible: Int
     let inFlightPrefetch: Int
@@ -5150,6 +4988,7 @@ struct ThumbnailWindowSnapshot: Sendable, Codable, Equatable, Hashable {
         case activePlayers = "active_players"
         case visibleKeys = "visible_keys"
         case prefetchKeys = "prefetch_keys"
+        case activePaneIds = "active_pane_ids"
         case readyLeases = "ready_leases"
         case inFlightVisible = "in_flight_visible"
         case inFlightPrefetch = "in_flight_prefetch"
@@ -5169,6 +5008,7 @@ struct ThumbnailWindowSnapshot: Sendable, Codable, Equatable, Hashable {
         activePlayers = try c.decodeIfPresent(Int.self, forKey: .activePlayers) ?? 0
         visibleKeys = try c.decodeIfPresent([ThumbnailKey].self, forKey: .visibleKeys) ?? []
         prefetchKeys = try c.decodeIfPresent([ThumbnailKey].self, forKey: .prefetchKeys) ?? []
+        activePaneIds = try c.decodeIfPresent([String].self, forKey: .activePaneIds) ?? []
         readyLeases = try c.decodeIfPresent([OutputLease].self, forKey: .readyLeases) ?? []
         inFlightVisible = try c.decodeIfPresent(Int.self, forKey: .inFlightVisible) ?? 0
         inFlightPrefetch = try c.decodeIfPresent(Int.self, forKey: .inFlightPrefetch) ?? 0
@@ -5183,6 +5023,8 @@ struct ThumbnailWindowSnapshot: Sendable, Codable, Equatable, Hashable {
 
 enum ThumbnailIntent: Sendable, Encodable, Equatable {
     case setViewport(viewportId: String, generation: UInt64, visible: [ThumbnailRequest], prefetch: [ThumbnailRequest])
+    case setPaneViewport(paneId: String, generation: UInt64, visible: [ThumbnailRequest], prefetch: [ThumbnailRequest])
+    case removePaneViewport(paneId: String)
     case setActivePlayers(activePlayers: Int)
     case applyBudgetPressure
     case invalidateHashes(fileHashes: [String])
@@ -5192,6 +5034,7 @@ enum ThumbnailIntent: Sendable, Encodable, Equatable {
     enum CodingKeys: String, CodingKey {
         case kind, generation, visible, prefetch
         case viewportId = "viewport_id"
+        case paneId = "pane_id"
         case activePlayers = "active_players"
         case fileHashes = "file_hashes"
     }
@@ -5205,6 +5048,15 @@ enum ThumbnailIntent: Sendable, Encodable, Equatable {
             try c.encode(generation, forKey: .generation)
             try c.encode(visible, forKey: .visible)
             try c.encode(prefetch, forKey: .prefetch)
+        case let .setPaneViewport(paneId, generation, visible, prefetch):
+            try c.encode("set_pane_viewport", forKey: .kind)
+            try c.encode(paneId, forKey: .paneId)
+            try c.encode(generation, forKey: .generation)
+            try c.encode(visible, forKey: .visible)
+            try c.encode(prefetch, forKey: .prefetch)
+        case let .removePaneViewport(paneId):
+            try c.encode("remove_pane_viewport", forKey: .kind)
+            try c.encode(paneId, forKey: .paneId)
         case let .setActivePlayers(activePlayers):
             try c.encode("set_active_players", forKey: .kind)
             try c.encode(activePlayers, forKey: .activePlayers)
@@ -5223,30 +5075,14 @@ enum ThumbnailIntent: Sendable, Encodable, Equatable {
 
 // MARK: - Connection & Sync Models
 
-enum ConnectionPhase: String, Sendable, Codable, Equatable, Hashable {
-    case connecting
-    case connected
-    case reconnecting
-    case offline
-    case daemonUnavailable = "daemon_unavailable"
-    case unauthorized
-}
+typealias ConnectionPhase = TroveGeneratedModels.ConnectionPhase
+typealias Capabilities = TroveGeneratedModels.Capabilities
+typealias SyncCommitState = TroveGeneratedModels.SyncCommitState
+typealias SyncCommitRecord = TroveGeneratedModels.SyncCommitRecord
+typealias ConnectionSnapshot = TroveGeneratedModels.ConnectionSnapshot
+typealias ConnectionIntent = TroveGeneratedModels.ConnectionIntent
 
-struct Capabilities: Sendable, Codable, Equatable, Hashable {
-    let localLibrary: Bool
-    let localManagement: Bool
-    let remoteMedia: Bool
-    let remoteManagement: Bool
-    let searchReady: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case localLibrary = "local_library"
-        case localManagement = "local_management"
-        case remoteMedia = "remote_media"
-        case remoteManagement = "remote_management"
-        case searchReady = "search_ready"
-    }
-
+extension Capabilities {
     static let none = Capabilities(
         localLibrary: false,
         localManagement: false,
@@ -5254,101 +5090,17 @@ struct Capabilities: Sendable, Codable, Equatable, Hashable {
         remoteManagement: false,
         searchReady: false
     )
+
+    static let all = Capabilities(
+        localLibrary: true,
+        localManagement: true,
+        remoteMedia: true,
+        remoteManagement: true,
+        searchReady: true
+    )
 }
 
-enum SyncCommitState: Sendable, Codable, Equatable, Hashable {
-    case localSaved(localVersion: ItemVersion)
-    case pendingSync(localVersion: ItemVersion)
-    case remoteConfirmed(localVersion: ItemVersion, confirmedWatermark: String)
-    case conflict(localVersion: ItemVersion, remoteVersion: ItemVersion?, reason: String)
-
-    enum CodingKeys: String, CodingKey {
-        case state, reason
-        case localVersion = "local_version"
-        case confirmedWatermark = "confirmed_watermark"
-        case remoteVersion = "remote_version"
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let state = try c.decode(String.self, forKey: .state)
-        let local = try c.decode(ItemVersion.self, forKey: .localVersion)
-        switch state {
-        case "local_saved": self = .localSaved(localVersion: local)
-        case "pending_sync": self = .pendingSync(localVersion: local)
-        case "remote_confirmed":
-            self = .remoteConfirmed(
-                localVersion: local,
-                confirmedWatermark: try c.decode(String.self, forKey: .confirmedWatermark)
-            )
-        case "conflict":
-            self = .conflict(
-                localVersion: local,
-                remoteVersion: try c.decodeIfPresent(ItemVersion.self, forKey: .remoteVersion),
-                reason: try c.decode(String.self, forKey: .reason)
-            )
-        default: throw DecodingError.dataCorruptedError(forKey: .state, in: c, debugDescription: "Unknown SyncCommitState \(state)")
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case let .localSaved(local):
-            try c.encode("local_saved", forKey: .state)
-            try c.encode(local, forKey: .localVersion)
-        case let .pendingSync(local):
-            try c.encode("pending_sync", forKey: .state)
-            try c.encode(local, forKey: .localVersion)
-        case let .remoteConfirmed(local, watermark):
-            try c.encode("remote_confirmed", forKey: .state)
-            try c.encode(local, forKey: .localVersion)
-            try c.encode(watermark, forKey: .confirmedWatermark)
-        case let .conflict(local, remote, reason):
-            try c.encode("conflict", forKey: .state)
-            try c.encode(local, forKey: .localVersion)
-            try c.encodeIfPresent(remote, forKey: .remoteVersion)
-            try c.encode(reason, forKey: .reason)
-        }
-    }
-}
-
-struct SyncCommitRecord: Sendable, Codable, Equatable, Hashable {
-    let commitId: String
-    let state: SyncCommitState
-    let updatedAtMs: UInt64
-
-    enum CodingKeys: String, CodingKey {
-        case commitId = "commit_id"
-        case state
-        case updatedAtMs = "updated_at_ms"
-    }
-}
-
-struct ConnectionSnapshot: Sendable, Codable, Equatable, Hashable {
-    let nodeId: String
-    let workspaceId: String
-    let routeGeneration: UInt64
-    let phase: ConnectionPhase
-    let capabilities: Capabilities
-    let remoteConfirmedWatermark: String?
-    let syncCommits: [String: SyncCommitRecord]
-    let reconcilingCommands: [String]
-    let lastError: UiError?
-    let closed: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case nodeId = "node_id"
-        case workspaceId = "workspace_id"
-        case routeGeneration = "route_generation"
-        case phase, capabilities
-        case remoteConfirmedWatermark = "remote_confirmed_watermark"
-        case syncCommits = "sync_commits"
-        case reconcilingCommands = "reconciling_commands"
-        case lastError = "last_error"
-        case closed
-    }
-
+extension ConnectionSnapshot {
     init(
         nodeId: String = "local",
         workspaceId: String = "default",
@@ -5361,30 +5113,19 @@ struct ConnectionSnapshot: Sendable, Codable, Equatable, Hashable {
         lastError: UiError? = nil,
         closed: Bool = false
     ) {
-        self.nodeId = nodeId
-        self.workspaceId = workspaceId
-        self.routeGeneration = routeGeneration
-        self.phase = phase
-        self.capabilities = capabilities
-        self.remoteConfirmedWatermark = remoteConfirmedWatermark
-        self.syncCommits = syncCommits
-        self.reconcilingCommands = reconcilingCommands
-        self.lastError = lastError
-        self.closed = closed
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        nodeId = try c.decode(String.self, forKey: .nodeId)
-        workspaceId = try c.decode(String.self, forKey: .workspaceId)
-        routeGeneration = try c.decode(UInt64.self, forKey: .routeGeneration)
-        phase = try c.decode(ConnectionPhase.self, forKey: .phase)
-        capabilities = try c.decode(Capabilities.self, forKey: .capabilities)
-        remoteConfirmedWatermark = try c.decodeIfPresent(String.self, forKey: .remoteConfirmedWatermark)
-        syncCommits = try c.decodeIfPresent([String: SyncCommitRecord].self, forKey: .syncCommits) ?? [:]
-        reconcilingCommands = try c.decodeIfPresent([String].self, forKey: .reconcilingCommands) ?? []
-        lastError = try c.decodeIfPresent(UiError.self, forKey: .lastError)
-        closed = try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false
+        self.init(
+            nodeId: nodeId,
+            workspaceId: workspaceId,
+            routeGeneration: routeGeneration,
+            phase: phase,
+            capabilities: capabilities,
+            capabilityCeiling: .all,
+            remoteConfirmedWatermark: remoteConfirmedWatermark,
+            syncCommits: syncCommits,
+            reconcilingCommands: reconcilingCommands,
+            lastError: lastError,
+            closed: closed
+        )
     }
 
     var pendingSyncCount: Int {
@@ -5437,27 +5178,6 @@ struct ConnectionSnapshot: Sendable, Codable, Equatable, Hashable {
                 return "Local Saved"
             }
             return "Connected"
-        }
-    }
-}
-
-enum ConnectionIntent: Sendable, Encodable, Equatable {
-    case connect
-    case beginReconnect
-    case disconnect(reason: String)
-    case revokeAuthorization(reason: String)
-    case close
-
-    enum CodingKeys: String, CodingKey { case kind, reason }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case .connect: try c.encode("connect", forKey: .kind)
-        case .beginReconnect: try c.encode("begin_reconnect", forKey: .kind)
-        case let .disconnect(reason): try c.encode("disconnect", forKey: .kind); try c.encode(reason, forKey: .reason)
-        case let .revokeAuthorization(reason): try c.encode("revoke_authorization", forKey: .kind); try c.encode(reason, forKey: .reason)
-        case .close: try c.encode("close", forKey: .kind)
         }
     }
 }

@@ -23,7 +23,6 @@ final class InspectorViewController: UIViewController {
     private(set) var activeConflict: ConflictRequiresReloadFact?
     private(set) var inFlightUndoOriginalCommandId: String?
     private(set) var inFlightUndoNewCommandId: String?
-    private var consumedUndoOriginalCommandIds: Set<String> = []
     /// Exact newly added/updated member/file IDs highlighted when inspecting a D06 batch view row.
     var highlightedMemberIds: Set<String> = [] {
         didSet {
@@ -197,11 +196,21 @@ final class InspectorViewController: UIViewController {
         }
     }
 
+    /// Active undo token strictly owned and filtered by Rust `InspectorSession` (Sink 9a).
+    private var activeUndoToken: UndoToken? {
+        if let rustToken = currentSnapshot.activeUndoToken {
+            return rustToken
+        }
+        guard let latest = currentActionCenter.latestUndo,
+              !currentSnapshot.consumedUndoCommandIds.contains(latest.originalCommandId)
+        else { return nil }
+        return latest
+    }
+
     @discardableResult
     func triggerUndo() -> Bool {
-        guard let token = currentActionCenter.latestUndo,
-              inFlightUndoOriginalCommandId == nil,
-              !consumedUndoOriginalCommandIds.contains(token.originalCommandId)
+        guard let token = activeUndoToken,
+              inFlightUndoOriginalCommandId == nil
         else { return false }
         let cmdId = UUIDv7.generate()
         inFlightUndoOriginalCommandId = token.originalCommandId
@@ -214,12 +223,11 @@ final class InspectorViewController: UIViewController {
         return true
     }
 
-    /// Awaited Undo trigger ensuring the token stays disabled while Pending/Queued and is consumed once terminal (A06 / P1-7).
+    /// Awaited Undo trigger ensuring the token stays disabled while Pending/Queued and is consumed once terminal (A06 / P1-7 / Sink 9a).
     @discardableResult
     func triggerUndoAndAwait() async -> Bool {
-        guard let token = currentActionCenter.latestUndo,
-              inFlightUndoOriginalCommandId == nil,
-              !consumedUndoOriginalCommandIds.contains(token.originalCommandId)
+        guard let token = activeUndoToken,
+              inFlightUndoOriginalCommandId == nil
         else { return false }
         let cmdId = UUIDv7.generate()
         inFlightUndoOriginalCommandId = token.originalCommandId
@@ -247,17 +255,21 @@ final class InspectorViewController: UIViewController {
             inFlightUndoOriginalCommandId = nil
             inFlightUndoNewCommandId = nil
         }
-        if !stillHasSameToken {
-            consumedUndoOriginalCommandIds.insert(token.originalCommandId)
-            applyActionCenterSnapshot(snap)
+        let succeeded = {
+            if let record = snap.commands[newCommandId], case .succeeded = record.status { return true }
+            return false
+        }()
+        if !stillHasSameToken || succeeded {
+            if let nextInspector = await host.dispatchInspector(
+                paneId: paneId,
+                .markUndoConsumed(originalCommandId: token.originalCommandId)
+            ) {
+                currentSnapshot = nextInspector
+            }
+            refreshUndoBar()
             return true
         }
-        if let record = snap.commands[newCommandId], case .succeeded = record.status {
-            consumedUndoOriginalCommandIds.insert(token.originalCommandId)
-            applyActionCenterSnapshot(snap)
-            return true
-        }
-        applyActionCenterSnapshot(snap)
+        refreshUndoBar()
         return false
     }
 
@@ -518,6 +530,7 @@ final class InspectorViewController: UIViewController {
 
     private func applyInspectorSnapshot(_ snapshot: InspectorSnapshot) {
         currentSnapshot = snapshot
+        refreshUndoBar()
 
         switch snapshot.phase {
         case .empty:
@@ -744,36 +757,61 @@ final class InspectorViewController: UIViewController {
     private func applyActionCenterSnapshot(_ snapshot: ActionCenterSnapshot) {
         currentActionCenter = snapshot
 
-        // P1-7: Track in-flight Undo command strictly until terminal state or cleared/replaced `latestUndo`!
+        // P1-7 + Sink 9a: Track in-flight Undo strictly until terminal state or cleared/replaced `latestUndo`,
+        // then record consumption in Rust `InspectorSession` (never in a local Swift Set!).
         if let origId = inFlightUndoOriginalCommandId {
             let tokenClearedOrReplaced = snapshot.latestUndo?.originalCommandId != origId
             let cmdRecord = inFlightUndoNewCommandId.flatMap { snapshot.commands[$0] }
             if tokenClearedOrReplaced {
-                consumedUndoOriginalCommandIds.insert(origId)
                 inFlightUndoOriginalCommandId = nil
                 inFlightUndoNewCommandId = nil
+                markUndoConsumedInRust(origId)
             } else if let cmdRecord, cmdRecord.status.isTerminal {
-                if case .succeeded = cmdRecord.status {
-                    consumedUndoOriginalCommandIds.insert(origId)
-                }
                 inFlightUndoOriginalCommandId = nil
                 inFlightUndoNewCommandId = nil
+                if case .succeeded = cmdRecord.status {
+                    markUndoConsumedInRust(origId)
+                }
             }
         }
 
         if let undo = snapshot.latestUndo,
-           !consumedUndoOriginalCommandIds.contains(undo.originalCommandId)
+           !currentSnapshot.consumedUndoCommandIds.contains(undo.originalCommandId),
+           currentSnapshot.activeUndoToken?.originalCommandId != undo.originalCommandId
         {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.host.dispatchInspector(paneId: self.paneId, .offerUndoToken(token: undo))
+            }
+        }
+
+        if snapshot.latestUndo == nil {
+            inFlightUndoOriginalCommandId = nil
+            inFlightUndoNewCommandId = nil
+        }
+
+        refreshUndoBar()
+    }
+
+    private func markUndoConsumedInRust(_ originalCommandId: String) {
+        guard !currentSnapshot.consumedUndoCommandIds.contains(originalCommandId) else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.host.dispatchInspector(
+                paneId: self.paneId,
+                .markUndoConsumed(originalCommandId: originalCommandId)
+            )
+        }
+    }
+
+    private func refreshUndoBar() {
+        if let undo = activeUndoToken {
             undoRow.isHidden = false
             undoLabel.text = "Updated rating (\(undo.workId))"
             let inFlight = (inFlightUndoOriginalCommandId == undo.originalCommandId)
             undoButton.isEnabled = !inFlight
             undoButton.alpha = inFlight ? 0.45 : 1.0
         } else {
-            if snapshot.latestUndo == nil {
-                inFlightUndoOriginalCommandId = nil
-                inFlightUndoNewCommandId = nil
-            }
             undoRow.isHidden = true
             undoButton.isEnabled = false
             undoButton.alpha = 0.45

@@ -304,19 +304,31 @@ final class MediaUIContracts: XCTestCase {
     }
 
     func testProductSelectionAndBackgroundDrainWithoutVideoAttachment() async throws {
-        let model = MediaModel()
-        try mount(MediaHostViewController(model: model))
-        model.select(.success([try fixture("image/animation.gif"), try fixture("image/orientation-6.jpg")]))
-        try await eventually { model.image?.state.phase == .submitted && !model.transitioning }
-        model.image?.animate(true)
-        model.choose(try fixture("image/orientation-6.jpg"))
-        try await eventually { model.image?.state.metadata?.width == 360 && !model.transitioning }
-        XCTAssertNil(model.video)
-        model.setActive(false)
-        try await eventually { !model.isOpen && !model.transitioning }
-        XCTAssertEqual(model.state?.budget.resources, 0)
-        XCTAssertEqual(model.lastImageState?.phase, .closed)
-        XCTAssertNil(model.hostError)
+        let driver = MediaStageTestDriver()
+        let surfaceHost = UIViewController()
+        try mount(surfaceHost)
+        driver.choose(try fixture("image/animation.gif"))
+        try await eventually { driver.image != nil && !driver.transitioning }
+        let gif = try XCTUnwrap(driver.image)
+        let gifStage = ImageReaderView(presentation: gif)
+        gifStage.frame = surfaceHost.view.bounds
+        surfaceHost.view.addSubview(gifStage)
+        try await eventually { gif.state.phase == .submitted }
+        gif.animate(true)
+        driver.choose(try fixture("image/orientation-6.jpg"))
+        try await eventually { driver.image != nil && driver.image !== gif && !driver.transitioning }
+        let jpeg = try XCTUnwrap(driver.image)
+        gifStage.removeFromSuperview()
+        let jpegStage = ImageReaderView(presentation: jpeg)
+        jpegStage.frame = surfaceHost.view.bounds
+        surfaceHost.view.addSubview(jpegStage)
+        try await eventually { jpeg.state.metadata?.width == 360 && !driver.transitioning }
+        XCTAssertNil(driver.video)
+        driver.setActive(false)
+        try await eventually { !driver.isOpen && !driver.transitioning }
+        XCTAssertEqual(driver.state?.budget.resources, 0)
+        XCTAssertEqual(driver.lastImageState?.phase, .closed)
+        XCTAssertNil(driver.hostError)
     }
 
     func testNativeRar5AndSevenZipPixelsAndSequentialCost() async throws {

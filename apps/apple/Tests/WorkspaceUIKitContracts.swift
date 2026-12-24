@@ -813,7 +813,89 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         var reRandomizeRuleRequests: [(commandId: String, ruleKey: String?, scope: [String]?, orderIndex: Int?, expectedVersion: ItemVersion?)] = []
         var nextReRandomizeConflictMessage: String?
         var resetColumnToPage1OnExitSearch: Bool = false
+        var columnRestoreTargets: [ColumnAnchorRestoreTarget] = []
+        var columnRestoreReady: [Int: ReadyColumnAnchor] = [:]
+        var columnRestoreRounds: UInt8 = 0
         var onRerandomized: (@Sendable (Int) -> Void)?
+    }
+
+    private static func computeRenderedGroups(sections: [SectionSnapshot], rows: [ViewRow]) -> [RenderedRowGroup] {
+        guard !rows.isEmpty else { return [] }
+        guard !sections.isEmpty else {
+            return [RenderedRowGroup(id: "flat", flatRowOffset: 0, rowCount: rows.count)]
+        }
+        var sectionByPath: [[String]: SectionSnapshot] = [:]
+        for sec in sections { sectionByPath[sec.path] = sec }
+        if !rows.contains(where: { !$0.groupPath.isEmpty }) {
+            let level0 = sections.filter { $0.level == 0 }
+            let leaf = sections.first(where: { $0.level > 0 }) ?? sections.first
+            let ancestors = (leaf?.level ?? 0) > 0 ? Array(level0.prefix(1)) : []
+            return [RenderedRowGroup(
+                id: leaf?.path.joined(separator: "/") ?? "section-0",
+                groupPath: leaf?.path ?? [],
+                ancestorHeaders: ancestors,
+                header: leaf,
+                flatRowOffset: 0,
+                rowCount: rows.count
+            )]
+        }
+        var result: [RenderedRowGroup] = []
+        var emittedAncestors: [Int: [String]] = [:]
+        var idx = 0
+        while idx < rows.count {
+            let groupPath = rows[idx].groupPath
+            let start = idx
+            while idx < rows.count && rows[idx].groupPath == groupPath { idx += 1 }
+            let count = idx - start
+            var ancestors: [SectionSnapshot] = []
+            if groupPath.count > 1 {
+                for pLen in 1..<groupPath.count {
+                    let prefix = Array(groupPath.prefix(pLen))
+                    let lvl = pLen - 1
+                    if emittedAncestors[lvl] != prefix, let anc = sectionByPath[prefix] {
+                        ancestors.append(anc)
+                        emittedAncestors[lvl] = prefix
+                    }
+                }
+            }
+            let leaf = sectionByPath[groupPath] ?? (groupPath.isEmpty ? nil : SectionSnapshot(
+                sectionId: groupPath.joined(separator: "/"),
+                level: max(0, groupPath.count - 1),
+                label: groupPath.last ?? "",
+                path: groupPath,
+                continuedFromPrevious: false,
+                totalItems: UInt64(count)
+            ))
+            let secId = groupPath.isEmpty ? "ungrouped-\(result.count)" : "\(groupPath.joined(separator: "/"))#\(result.count)"
+            result.append(RenderedRowGroup(
+                id: secId, groupPath: groupPath, ancestorHeaders: ancestors,
+                header: leaf, flatRowOffset: start, rowCount: count
+            ))
+        }
+        return result
+    }
+
+    private static func withRenderedGroups(_ snapshot: ViewSnapshot) -> ViewSnapshot {
+        if !snapshot.renderedGroups.isEmpty || snapshot.rows.isEmpty { return snapshot }
+        return ViewSnapshot(
+            sessionId: snapshot.sessionId, viewId: snapshot.viewId, title: snapshot.title,
+            sourceKind: snapshot.sourceKind, generation: snapshot.generation, revision: snapshot.revision,
+            readVersion: snapshot.readVersion, definitionVersion: snapshot.definitionVersion,
+            phase: snapshot.phase, capabilities: snapshot.capabilities, readOnlyCeiling: snapshot.readOnlyCeiling,
+            layout: snapshot.layout, path: snapshot.path,
+            activeSortField: snapshot.activeSortField, activeSortDirection: snapshot.activeSortDirection,
+            sections: snapshot.sections,
+            renderedGroups: computeRenderedGroups(sections: snapshot.sections, rows: snapshot.rows),
+            rows: snapshot.rows, selection: snapshot.selection, anchor: snapshot.anchor,
+            hasPrevious: snapshot.hasPrevious, hasNext: snapshot.hasNext,
+            residentPageCount: snapshot.residentPageCount, totalRows: snapshot.totalRows,
+            pendingActions: snapshot.pendingActions, refreshNotice: snapshot.refreshNotice,
+            search: snapshot.search, columnNavigator: snapshot.columnNavigator,
+            columnAnchorRestore: snapshot.columnAnchorRestore, listColumns: snapshot.listColumns,
+            resolvedMedia: snapshot.resolvedMedia, mediaError: snapshot.mediaError,
+            lastRefreshError: snapshot.lastRefreshError, batchContext: snapshot.batchContext,
+            randomOrderRules: snapshot.randomOrderRules
+        )
     }
 
     private let box: LockedBox<State>
@@ -829,9 +911,10 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         pageSize: Int = 64,
         maxResidentPages: Int = 3
     ) {
+        let initialWithGroups = Self.withRenderedGroups(initial)
         var colStart: [Int: Int] = [:]
         var colCount: [Int: Int] = [:]
-        if let nav = initial.columnNavigator {
+        if let nav = initialWithGroups.columnNavigator {
             for col in nav.columns {
                 colStart[col.columnIndex] = col.windowStartIndex
                 colCount[col.columnIndex] = max(1, (col.rows.count + pageSize - 1) / pageSize)
@@ -839,8 +922,8 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         }
         self.box = LockedBox(State(
             revision: 1,
-            snapshot: initial,
-            persistedWideColumns: initial.listColumns.visibleColumns,
+            snapshot: initialWithGroups,
+            persistedWideColumns: initialWithGroups.listColumns.visibleColumns,
             pagedDataset: pagedDataset,
             searchPagedDataset: searchPagedDataset,
             columnPagedDatasets: columnPagedDatasets,
@@ -931,7 +1014,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         let env: UiSnapshotEnvelope = try box.withLock { s in
             s.revision += 1
             s.unpublishedSnapshot = nil
-            s.snapshot = transform(s.snapshot)
+            s.snapshot = Self.withRenderedGroups(transform(s.snapshot))
             return contractEnvelope(revision: s.revision, generation: s.snapshot.generation, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
         }
         emitRows(env)
@@ -959,10 +1042,11 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         let env: UiSnapshotEnvelope = try box.withLock { s in
             s.receivedIntents.append(kind)
             if kind == "apply_refresh", let next = s.unpublishedSnapshot {
+                let normalized = Self.withRenderedGroups(next)
                 s.revision += 1
-                s.snapshot = next
+                s.snapshot = normalized
                 s.unpublishedSnapshot = nil
-                return contractEnvelope(revision: s.revision, generation: next.generation, json: try UiJson.encode(next), eventCursor: events.current)
+                return contractEnvelope(revision: s.revision, generation: normalized.generation, json: try UiJson.encode(normalized), eventCursor: events.current)
             }
             var snap = s.snapshot
             var cols = snap.listColumns
@@ -1473,9 +1557,119 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                     }
                 }
 
+            case "begin_column_anchor_restore":
+                if let rawTargets = obj["targets"],
+                   let data = try? JSONSerialization.data(withJSONObject: rawTargets),
+                   let decoded = try? JSONDecoder().decode([ColumnAnchorRestoreTarget].self, from: data)
+                {
+                    s.columnRestoreTargets = decoded
+                    s.columnRestoreReady = [:]
+                    s.columnRestoreRounds = 0
+                }
+
+            case "acknowledge_column_anchor_applied":
+                if let colIdx = obj["column_index"] as? Int {
+                    s.columnRestoreReady.removeValue(forKey: colIdx)
+                }
+
+            case "cancel_column_anchor_restore":
+                s.columnRestoreTargets = []
+                s.columnRestoreReady = [:]
+                s.columnRestoreRounds = 0
+
             default:
                 break
             }
+
+            // Sink 7: Bounded Rust-modeled column-anchor cascade recovery (up to 16 rounds).
+            if !search.isActive, phase != .loading, var nav = colNav, !s.columnRestoreTargets.isEmpty {
+                var remaining: [ColumnAnchorRestoreTarget] = []
+                for target in s.columnRestoreTargets {
+                    let targetColIdx = target.columnIndex.map(Int.init)
+                    guard let pos = nav.columns.firstIndex(where: { col in
+                        if ViewPaneViewController.rustColumnIdentityKey(for: col) == target.directoryIdentityKey {
+                            return true
+                        }
+                        if col.directoryKey == nil, let tIdx = targetColIdx {
+                            return col.columnIndex == tIdx
+                        }
+                        return false
+                    }) else {
+                        remaining.append(target)
+                        continue
+                    }
+                    let colIdx = nav.columns[pos].columnIndex
+                    var col = nav.columns[pos]
+                    if let targetRowId = target.rowId, !targetRowId.isEmpty {
+                        while !col.rows.contains(where: { $0.rowId == targetRowId })
+                            && col.hasMore && s.columnRestoreRounds < 16,
+                            let dataset = s.columnPagedDatasets[colIdx], !dataset.isEmpty
+                        {
+                            s.columnRestoreRounds += 1
+                            s.receivedIntents.append("column_request_page")
+                            let totalPages = max(1, (dataset.count + s.pageSize - 1) / s.pageSize)
+                            var startPage = s.columnWindowStartPage[colIdx] ?? 0
+                            var pageCount = s.columnWindowPageCount[colIdx] ?? 1
+                            let nextEnd = min(totalPages, startPage + pageCount + 1)
+                            if nextEnd > startPage + pageCount {
+                                if nextEnd - startPage > s.maxResidentPages {
+                                    startPage = nextEnd - s.maxResidentPages
+                                    pageCount = s.maxResidentPages
+                                } else {
+                                    pageCount = nextEnd - startPage
+                                }
+                            } else { break }
+                            s.columnWindowStartPage[colIdx] = startPage
+                            s.columnWindowPageCount[colIdx] = pageCount
+                            let startIdx = startPage * s.pageSize
+                            let endIdx = min(dataset.count, (startPage + pageCount) * s.pageSize)
+                            col = ColumnState(
+                                columnIndex: col.columnIndex, title: col.title, path: col.path,
+                                directoryKey: col.directoryKey, generation: col.generation,
+                                rows: Array(dataset[startIdx..<endIdx]),
+                                selection: col.selection, hasMore: endIdx < dataset.count,
+                                hasPrev: startPage > 0, windowStartIndex: startPage,
+                                residentPageCount: pageCount, anchor: col.anchor, loading: false
+                            )
+                            var colsArr = nav.columns
+                            colsArr[pos] = col
+                            nav = ColumnNavigatorSnapshot(
+                                breadcrumbCollapsedAncestors: nav.breadcrumbCollapsedAncestors,
+                                visibleColumnIndices: nav.visibleColumnIndices,
+                                columns: colsArr,
+                                inspectorFile: nav.inspectorFile
+                            )
+                            colNav = nav
+                        }
+                        let found = col.rows.contains(where: { $0.rowId == targetRowId })
+                        s.columnRestoreReady[colIdx] = ReadyColumnAnchor(
+                            columnIndex: UInt64(colIdx),
+                            directoryIdentityKey: target.directoryIdentityKey,
+                            rowId: targetRowId,
+                            pixelOffsetPx: target.pixelOffsetPx,
+                            fallback: !found
+                        )
+                    } else {
+                        s.columnRestoreReady[colIdx] = ReadyColumnAnchor(
+                            columnIndex: UInt64(colIdx),
+                            directoryIdentityKey: target.directoryIdentityKey,
+                            rowId: nil,
+                            pixelOffsetPx: target.pixelOffsetPx,
+                            fallback: false
+                        )
+                    }
+                }
+                s.columnRestoreTargets = remaining
+            }
+            let columnAnchorRestore: ColumnAnchorRestoreSnapshot? =
+                (!s.columnRestoreTargets.isEmpty || !s.columnRestoreReady.isEmpty)
+                    ? ColumnAnchorRestoreSnapshot(
+                        pendingCount: s.columnRestoreTargets.count,
+                        roundsUsed: s.columnRestoreRounds,
+                        maxRounds: 16,
+                        readyAnchors: s.columnRestoreReady.keys.sorted().compactMap { s.columnRestoreReady[$0] }
+                    )
+                    : nil
 
             snap = ViewSnapshot(
                 sessionId: snap.sessionId, viewId: snap.viewId, title: title, sourceKind: snap.sourceKind,
@@ -1484,11 +1678,14 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                 phase: phase, capabilities: snap.capabilities, readOnlyCeiling: readOnlyCeiling,
                 layout: layout, path: snap.path,
                 activeSortField: activeSortField, activeSortDirection: activeSortDirection,
-                sections: snap.sections, rows: rows, selection: selection, anchor: anchor,
+                sections: snap.sections,
+                renderedGroups: Self.computeRenderedGroups(sections: snap.sections, rows: rows),
+                rows: rows, selection: selection, anchor: anchor,
                 hasPrevious: hasPrevious, hasNext: hasNext,
                 residentPageCount: residentPageCount, totalRows: snap.totalRows,
                 pendingActions: snap.pendingActions, refreshNotice: snap.refreshNotice,
-                search: search, columnNavigator: colNav, listColumns: cols,
+                search: search, columnNavigator: colNav,
+                columnAnchorRestore: columnAnchorRestore, listColumns: cols,
                 resolvedMedia: snap.resolvedMedia, mediaError: snap.mediaError,
                 lastRefreshError: snap.lastRefreshError,
                 batchContext: snap.batchContext,
@@ -1730,9 +1927,60 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
                             canPreview: cur.canPreview, canRate: cur.canRate, ratingDisabledReason: cur.ratingDisabledReason,
                             resolvedWorkId: cur.resolvedWorkId,
                             resolvedArtifactId: cur.resolvedArtifactId,
-                            resolvedBindingId: cur.resolvedBindingId
+                            resolvedBindingId: cur.resolvedBindingId,
+                            activeUndoToken: cur.activeUndoToken,
+                            consumedUndoCommandIds: cur.consumedUndoCommandIds
                         )
                     }
+                }
+
+            case "offer_undo_token":
+                if let tokObj = obj["token"],
+                   let data = try? JSONSerialization.data(withJSONObject: tokObj),
+                   let token = try? JSONDecoder().decode(UndoToken.self, from: data),
+                   !cur.consumedUndoCommandIds.contains(token.originalCommandId)
+                {
+                    cur = InspectorSnapshot(
+                        generation: cur.generation, phase: cur.phase, target: cur.target, detail: cur.detail,
+                        canPreview: cur.canPreview, canRate: cur.canRate, ratingDisabledReason: cur.ratingDisabledReason,
+                        resolvedWorkId: cur.resolvedWorkId,
+                        resolvedArtifactId: cur.resolvedArtifactId,
+                        resolvedBindingId: cur.resolvedBindingId,
+                        activeUndoToken: token,
+                        consumedUndoCommandIds: cur.consumedUndoCommandIds
+                    )
+                }
+
+            case "mark_undo_consumed":
+                if let origId = obj["original_command_id"] as? String {
+                    var consumed = cur.consumedUndoCommandIds
+                    if !consumed.contains(origId) { consumed.append(origId) }
+                    let nextActive = (cur.activeUndoToken?.originalCommandId == origId) ? nil : cur.activeUndoToken
+                    cur = InspectorSnapshot(
+                        generation: cur.generation, phase: cur.phase, target: cur.target, detail: cur.detail,
+                        canPreview: cur.canPreview, canRate: cur.canRate, ratingDisabledReason: cur.ratingDisabledReason,
+                        resolvedWorkId: cur.resolvedWorkId,
+                        resolvedArtifactId: cur.resolvedArtifactId,
+                        resolvedBindingId: cur.resolvedBindingId,
+                        activeUndoToken: nextActive,
+                        consumedUndoCommandIds: consumed
+                    )
+                }
+
+            case "sync_consumed_undos":
+                if let ids = obj["original_command_ids"] as? [String] {
+                    var consumed = cur.consumedUndoCommandIds
+                    for id in ids where !consumed.contains(id) { consumed.append(id) }
+                    let nextActive: UndoToken? = cur.activeUndoToken.flatMap { consumed.contains($0.originalCommandId) ? nil : $0 }
+                    cur = InspectorSnapshot(
+                        generation: cur.generation, phase: cur.phase, target: cur.target, detail: cur.detail,
+                        canPreview: cur.canPreview, canRate: cur.canRate, ratingDisabledReason: cur.ratingDisabledReason,
+                        resolvedWorkId: cur.resolvedWorkId,
+                        resolvedArtifactId: cur.resolvedArtifactId,
+                        resolvedBindingId: cur.resolvedBindingId,
+                        activeUndoToken: nextActive,
+                        consumedUndoCommandIds: consumed
+                    )
                 }
 
             default:
@@ -1775,7 +2023,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
         var dispatchedRateCount: Int = 0
         var lastRatingIntent: String?
         var lastUndoVersion: ItemVersion?
-        var consumedUndoOriginalCommandIds: Set<String> = []
+        var consumedUndoIds: Set<String> = []
         var rejectedUndoCount: Int = 0
         var workRatings: [String: Int64?] = [:]
         var workVersionCounters: [String: UInt32] = [:]
@@ -1850,7 +2098,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
             ratingCallback = s.onRatingCommitted
             let token = pending.token
             let cmdId = pending.cmdId
-            s.consumedUndoOriginalCommandIds.insert(token.originalCommandId)
+            s.consumedUndoIds.insert(token.originalCommandId)
             s.lastUndoVersion = token.confirmedVersion
             let prevRating = s.workRatings[token.workId] ?? nil
             s.workRatings[token.workId] = token.restoreRating100
@@ -1930,16 +2178,16 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
             if (obj["clear"] as? Bool) == true {
                 input = .clear
             } else if let stars = obj["stars"] as? Int, stars >= 1 && stars <= 5 {
-                input = .stars(UInt8(stars))
+                input = .stars(stars: UInt8(stars))
             } else if let exact = obj["rating100"] as? Int64 {
-                input = .exact(exact)
+                input = .exact(rating100: exact)
             } else if let exact = obj["rating100"] as? Int {
-                input = .exact(Int64(exact))
+                input = .exact(rating100: Int64(exact))
             } else {
                 throw UiError(code: .invalidArgument, message: "Missing explicit rating value")
             }
         } else if let preset = action.input, let stars = UInt8(preset.trimmingCharacters(in: .whitespacesAndNewlines)), (1...5).contains(stars) {
-            input = .stars(stars)
+            input = .stars(stars: stars)
         } else {
             throw UiError(code: .invalidArgument, message: "rating action requires explicit stars or clear input")
         }
@@ -2045,7 +2293,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                    let data = try? JSONSerialization.data(withJSONObject: tokenDict),
                    let token = try? JSONDecoder().decode(UndoToken.self, from: data)
                 {
-                    if s.consumedUndoOriginalCommandIds.contains(token.originalCommandId) {
+                    if s.consumedUndoIds.contains(token.originalCommandId) {
                         s.rejectedUndoCount += 1
                         let errJson = try UiJson.encode(UiError(
                             code: .conflict,
@@ -2091,7 +2339,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                         s.revision += 1
                         return contractEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot), eventCursor: events.current)
                     }
-                    s.consumedUndoOriginalCommandIds.insert(token.originalCommandId)
+                    s.consumedUndoIds.insert(token.originalCommandId)
                     s.lastUndoVersion = token.confirmedVersion
                     let prevRating = s.workRatings[token.workId] ?? nil
                     s.workRatings[token.workId] = token.restoreRating100
@@ -2263,7 +2511,7 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, ReceiptContrac
                 currentTarget: cur.currentTarget,
                 groupIndex: cur.groupIndex,
                 memberIndex: cur.memberIndex,
-                playbackState: .error(MediaStageError(kind: .unavailable, message: message, errorId: nil, canRetryInPlace: true)),
+                playbackState: .error(error: MediaStageError(kind: .unavailable, message: message, errorId: nil, canRetryInPlace: true)),
                 playbackIntent: cur.playbackIntent,
                 positionMs: cur.restorePendingPositionMs ?? cur.positionMs,
                 restorePendingPositionMs: cur.restorePendingPositionMs,
@@ -2581,10 +2829,52 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, ReceiptContrac
                     paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                     positionMs: targetMs,
+                    targetPositionMs: targetMs,
                     restorePendingPositionMs: nil,
                     positionIsExplicit: true,
+                    explicitSeekEpoch: cur.explicitSeekEpoch + 1,
+                    firstFrameRendered: cur.firstFrameRendered,
                     durationMs: cur.durationMs,
-                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                    volume: cur.volume, userMuted: cur.userMuted,
+                    audioOwner: cur.audioOwner, effectiveMuted: cur.effectiveMuted,
+                    closePhase: cur.closePhase,
+                    activeMediaGeneration: cur.activeMediaGeneration,
+                    pendingWork: cur.pendingWork
+                )
+            case "first_frame_rendered":
+                let gen = (obj["media_generation"] as? UInt64) ?? UInt64((obj["media_generation"] as? Int) ?? 0)
+                if gen == cur.mediaGeneration {
+                    cur = MediaStageSnapshot(
+                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                        playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
+                        positionMs: cur.positionMs, targetPositionMs: cur.targetPositionMs,
+                        restorePendingPositionMs: cur.restorePendingPositionMs,
+                        positionIsExplicit: cur.positionIsExplicit,
+                        explicitSeekEpoch: cur.explicitSeekEpoch,
+                        firstFrameRendered: true,
+                        durationMs: cur.durationMs,
+                        volume: cur.volume, userMuted: cur.userMuted,
+                        audioOwner: cur.audioOwner, effectiveMuted: cur.effectiveMuted,
+                        closePhase: cur.closePhase,
+                        activeMediaGeneration: cur.activeMediaGeneration,
+                        pendingWork: cur.pendingWork
+                    )
+                }
+            case "set_audio_ownership":
+                let isOwner = (obj["is_owner"] as? Bool) ?? true
+                let coordMuted = (obj["muted_by_coordinator"] as? Bool) ?? false
+                cur = MediaStageSnapshot(
+                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
+                    positionMs: cur.positionMs, targetPositionMs: cur.targetPositionMs,
+                    restorePendingPositionMs: cur.restorePendingPositionMs,
+                    positionIsExplicit: cur.positionIsExplicit,
+                    explicitSeekEpoch: cur.explicitSeekEpoch,
+                    firstFrameRendered: cur.firstFrameRendered,
+                    durationMs: cur.durationMs,
+                    volume: cur.volume, userMuted: cur.userMuted,
+                    audioOwner: isOwner, effectiveMuted: cur.userMuted || !isOwner || coordMuted,
+                    closePhase: cur.closePhase,
                     activeMediaGeneration: cur.activeMediaGeneration,
                     pendingWork: cur.pendingWork
                 )
@@ -2801,6 +3091,7 @@ private final class ContractThumbnailsDriver: UiThumbnailsDriver, ReceiptContrac
         var decodedKeys: [ThumbnailKey] = []
         var visible: [ThumbnailKey] = []
         var prefetch: [ThumbnailKey] = []
+        var paneViewports: [String: (visible: [ThumbnailRequest], prefetch: [ThumbnailRequest])] = [:]
         var ready: [OutputLease] = []
         var released: [String] = []
         var evictedKeys: [ThumbnailKey] = []
@@ -2847,6 +3138,7 @@ private final class ContractThumbnailsDriver: UiThumbnailsDriver, ReceiptContrac
         {"viewport_id":\(try UiJson.encode(s.viewport)),"generation":\(s.generation),
          "budget":{"max_active_players":2,"max_concurrent_decodes":4,"max_visible_output_leases":32,"max_decoded_pixel_bytes":67108864,"max_cache_bytes":268435456,"cache_low_watermark_bytes":134217728},
          "active_players":0,"visible_keys":\(try UiJson.encode(s.visible)),"prefetch_keys":\(try UiJson.encode(s.prefetch)),
+         "active_pane_ids":\(try UiJson.encode(s.paneViewports.keys.sorted())),
          "ready_leases":\(try UiJson.encode(s.ready)),"in_flight_visible":\(visibleCount),"in_flight_prefetch":\(prefetchCount),
          "decoded_pixel_bytes":\(bytes),"cache_bytes":0,"cancelled_obsolete_count":0,"late_discarded_count":0,
          "closed":\(s.closed),"pending_work":\(pendingJson)}
@@ -2866,16 +3158,59 @@ private final class ContractThumbnailsDriver: UiThumbnailsDriver, ReceiptContrac
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
         let kind = obj["kind"] as? String ?? ""
         let env: UiSnapshotEnvelope = try box.withLock { s in
-            guard !s.closed, kind == "set_viewport" || kind == "close" else { return try makeSnapshot(s: s) }
-            let viewport = obj["viewport_id"] as? String ?? s.viewport
-            let generation = obj["generation"] as? UInt64 ?? s.generation
-            if viewport == s.viewport, generation < s.generation { return try makeSnapshot(s: s) }
+            guard !s.closed,
+                  kind == "set_viewport" || kind == "set_pane_viewport" || kind == "remove_pane_viewport" || kind == "close"
+            else { return try makeSnapshot(s: s) }
             func requests(_ name: String) throws -> [ThumbnailRequest] {
                 let data = try JSONSerialization.data(withJSONObject: obj[name] ?? [])
                 return try JSONDecoder().decode([ThumbnailRequest].self, from: data)
             }
-            let visible = try requests("visible")
-            let prefetch = visible.isEmpty ? [] : try requests("prefetch")
+            let viewport: String
+            let generation: UInt64
+            let visible: [ThumbnailRequest]
+            let prefetch: [ThumbnailRequest]
+            if kind == "set_pane_viewport" {
+                let paneId = obj["pane_id"] as? String ?? "pane"
+                let reqVisible = try requests("visible")
+                let reqPrefetch = reqVisible.isEmpty ? [] : try requests("prefetch")
+                s.paneViewports[paneId] = (visible: reqVisible, prefetch: reqPrefetch)
+                var mergedVisible: [ThumbnailRequest] = []
+                var mergedPrefetch: [ThumbnailRequest] = []
+                var seenV: Set<ThumbnailKey> = []
+                var seenP: Set<ThumbnailKey> = []
+                for pid in s.paneViewports.keys.sorted() {
+                    guard let entry = s.paneViewports[pid] else { continue }
+                    for r in entry.visible where seenV.insert(r.key).inserted { mergedVisible.append(r) }
+                    for r in entry.prefetch where !seenV.contains(r.key) && seenP.insert(r.key).inserted { mergedPrefetch.append(r) }
+                }
+                viewport = s.viewport.isEmpty ? "coordinator" : s.viewport
+                generation = max(s.generation + 1, obj["generation"] as? UInt64 ?? (s.generation + 1))
+                visible = mergedVisible
+                prefetch = mergedPrefetch
+            } else if kind == "remove_pane_viewport" {
+                let paneId = obj["pane_id"] as? String ?? "pane"
+                s.paneViewports.removeValue(forKey: paneId)
+                var mergedVisible: [ThumbnailRequest] = []
+                var mergedPrefetch: [ThumbnailRequest] = []
+                var seenV: Set<ThumbnailKey> = []
+                var seenP: Set<ThumbnailKey> = []
+                for pid in s.paneViewports.keys.sorted() {
+                    guard let entry = s.paneViewports[pid] else { continue }
+                    for r in entry.visible where seenV.insert(r.key).inserted { mergedVisible.append(r) }
+                    for r in entry.prefetch where !seenV.contains(r.key) && seenP.insert(r.key).inserted { mergedPrefetch.append(r) }
+                }
+                viewport = s.viewport.isEmpty ? "coordinator" : s.viewport
+                generation = s.generation + 1
+                visible = mergedVisible
+                prefetch = mergedPrefetch
+            } else {
+                viewport = obj["viewport_id"] as? String ?? s.viewport
+                generation = obj["generation"] as? UInt64 ?? s.generation
+                if viewport == s.viewport, generation < s.generation { return try makeSnapshot(s: s) }
+                visible = try requests("visible")
+                prefetch = visible.isEmpty ? [] : try requests("prefetch")
+                if kind == "close" || visible.isEmpty { s.paneViewports.removeAll() }
+            }
             let old = s.pendingWork
             s.closed = kind == "close"
             s.generation = generation
@@ -7129,7 +7464,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         // While offline: rate work + save view as new -> commits enter `pendingSync`!
         _ = await offlineHost.dispatchAction(.rateWork(
             commandId: "cmd-rate-e01", workId: "work-e01", bindingId: nil,
-            expectedVersion: nil, previousRating100: nil, input: .stars(5), activeFilterMayExclude: false
+            expectedVersion: nil, previousRating100: nil, input: .stars(stars: 5), activeFilterMayExclude: false
         ))
         _ = try await connDriver.recordLocalWriteJson(
             commitId: "cmd-rate-e01",

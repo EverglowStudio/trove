@@ -62,10 +62,10 @@ awaiting its output close and disposing its media observer. The owner keeps the
 Rust report, first operation failure and platform cleanup errors. Repeated close
 observers share the same task; cancelling an observer cannot cancel cleanup.
 
-The original `MediaModel` continues to own background, root replacement, local
-file replacement and cooperative Quit. Its implementation, ROI renderer, image
-pipeline and original contracts are unchanged. Local iOS/macabi derivation
-continues to return Unsupported. Pair uses the real remote path.
+`UiHostController` and `MediaStageViewController` own background, root replacement,
+local file replacement and cooperative Quit. Its ROI renderer, image pipeline and
+original contracts are unchanged. Local iOS/macabi derivation continues to return
+Unsupported. Pair uses the real remote path.
 
 ## Direct contracts and coordinator inputs
 

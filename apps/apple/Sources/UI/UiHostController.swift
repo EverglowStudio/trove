@@ -765,6 +765,10 @@ final class UiHostController {
     let actionCenterDriver: any UiActionCenterDriver
     let connectionDriver: any UiConnectionDriver
     let thumbnailsDriver: any UiThumbnailsDriver
+    /// Unified Rust coordinator handle powering Sinks 1–5, 8, 9a when backed by a live `TroveUiApp`.
+    let coordinatorDriver: (any UiCoordinatorDriver)?
+    /// Unified Rust dual-class command journal handle powering Sinks 9b & 10a when backed by a live `TroveUiApp`.
+    let commandJournalDriver: (any UiCommandJournalDriver)?
 
     private(set) var workspaceSnapshot: WorkspaceSnapshot?
     private(set) var actionCenterSnapshot: ActionCenterSnapshot?
@@ -938,8 +942,7 @@ final class UiHostController {
     /// exact newly added/updated `batchMemberIds`, and `pendingSyncFileIds`.
     private var pendingBatchContextsByRunId: [String: BatchViewOpenContext] = [:]
 
-    /// Per-pane gallery thumbnail viewports aggregated into the shared Rust `ThumbnailWindowSession` (3A-P1-15).
-    private var galleryViewportsByPane: [String: (visible: [ThumbnailRequest], prefetch: [ThumbnailRequest])] = [:]
+    /// Monotonic generation counter for per-pane thumbnail viewport dispatches into Rust (Sink 5).
     private var aggregatedThumbnailGeneration: UInt64 = 0
     private struct StagedThumbnail {
         let leaseId: String
@@ -1051,6 +1054,11 @@ final class UiHostController {
         self.actionCenterDriver = try appDriver.openActionCenterDriver()
         self.connectionDriver = try appDriver.openConnectionDriver()
         self.thumbnailsDriver = try appDriver.openThumbnailsDriver()
+        self.coordinatorDriver = try? appDriver.openCoordinatorDriver(
+            persistedWorkspaceJson: persisted,
+            workspaceStorePath: storePath
+        )
+        self.commandJournalDriver = try? appDriver.openCommandJournalDriver(storageDir: nil)
 
         memoryWarning = NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
             .sink { [weak self] _ in
@@ -1690,6 +1698,10 @@ final class UiHostController {
             return
         }
         actionCenterSnapshot = decoded
+        if let journal = commandJournalDriver {
+            let wsId = workspaceSnapshot?.workspaceId ?? launchConfiguration?.workspaceId ?? "default"
+            _ = try? journal.syncFromActionSnapshotJson(workspaceId: wsId, snapshotJson: envelope.json)
+        }
         for observer in actionCenterObservers.values {
             observer(decoded)
         }
@@ -2060,11 +2072,11 @@ final class UiHostController {
         audioEventLog.removeAll()
     }
 
-    // MARK: - Device-Local List Column Preferences Persistence (3A-P1-13)
+    // MARK: - Device-Local List Column Preferences Persistence via Rust Storage Port (Sink 9b)
 
-    private func listColumnPrefsDefaultsKey(forViewId viewId: String) -> String {
+    private func listColumnPrefsScopeKey(forViewId viewId: String) -> String {
         let wsId = workspaceSnapshot?.workspaceId ?? launchConfiguration?.workspaceId ?? "default"
-        return "trove.listColumnPrefs.\(wsId).\(viewId)"
+        return "\(wsId).\(viewId)"
     }
 
     func saveListColumnPreferences(from snapshot: ViewSnapshot, forViewId viewId: String) {
@@ -2072,14 +2084,74 @@ final class UiHostController {
         guard !snapshot.search.isActive else { return }
         let prefs = ListColumnPreferences(columns: snapshot.listColumns.visibleColumns)
         guard !prefs.columns.isEmpty, let json = try? UiJson.encode(prefs) else { return }
-        UserDefaults.standard.set(json, forKey: listColumnPrefsDefaultsKey(forViewId: viewId))
+        let scopeKey = listColumnPrefsScopeKey(forViewId: viewId)
+        try? appDriver.saveListColumnPreferencesJson(viewKey: scopeKey, prefsJson: json)
     }
 
     func loadListColumnPreferences(forViewId viewId: String) -> ListColumnPreferences? {
-        guard let json = UserDefaults.standard.string(forKey: listColumnPrefsDefaultsKey(forViewId: viewId)) else {
+        let scopeKey = listColumnPrefsScopeKey(forViewId: viewId)
+        guard let json = try? appDriver.loadListColumnPreferencesJson(viewKey: scopeKey) else {
             return nil
         }
         return try? UiJson.decode(ListColumnPreferences.self, from: json)
+    }
+
+    // MARK: - Rust Coordinator Entrypoints (Sinks 1–5)
+
+    /// Reconciles Rust coordinator child pane groups against the active workspace topology (Sink 1).
+    @discardableResult
+    func reconcileCoordinatorPanes() async -> PaneReconcileSummary? {
+        guard let coordinator = coordinatorDriver, !isClosed, !isAuthorizationRevoked else { return nil }
+        guard let json = try? await coordinator.reconcilePanesJson() else { return nil }
+        return try? UiJson.decode(PaneReconcileSummary.self, from: json)
+    }
+
+    /// Routes `View -> Workspace -> MediaStage` sequence opening inside Rust `TroveUiCoordinator` (Sink 2).
+    @discardableResult
+    func openMediaFromViewViaCoordinator(
+        tabId: String,
+        viewPaneId: String,
+        target: MediaOpenTarget
+    ) async -> String? {
+        guard let coordinator = coordinatorDriver, !isClosed, !isAuthorizationRevoked,
+              let targetJson = try? UiJson.encode(target)
+        else { return nil }
+        return try? await coordinator.openMediaFromViewJson(
+            tabId: tabId,
+            viewPaneId: viewPaneId,
+            targetJson: targetJson
+        )
+    }
+
+    /// Resolves authoritative Work rating OCC context from Rust `TroveUiCoordinator` across hydrated panes (Sink 3).
+    func resolveWorkRatingContext(workId: String) -> WorkRatingContext? {
+        guard let coordinator = coordinatorDriver,
+              let json = try? coordinator.resolveWorkRatingContextJson(workId: workId)
+        else { return nil }
+        return try? UiJson.decode(WorkRatingContext.self, from: json)
+    }
+
+    /// Reports a single pane's visible thumbnail index range directly to Rust `TroveUiCoordinator` (Sink 5).
+    func reportPaneThumbnailRangeViaCoordinator(
+        paneId: String,
+        visibleStart: UInt32,
+        visibleEnd: UInt32,
+        prefetchPad: UInt32,
+        derivationKind: ThumbnailDerivationKind = .imagePreview,
+        pixelTier: ThumbnailPixelTier = .medium
+    ) async {
+        guard let coordinator = coordinatorDriver, !isClosed, !isAuthorizationRevoked,
+              let kindJson = try? UiJson.encode(derivationKind),
+              let tierJson = try? UiJson.encode(pixelTier)
+        else { return }
+        try? await coordinator.reportPaneThumbnailRange(
+            paneId: paneId,
+            visibleStart: visibleStart,
+            visibleEnd: visibleEnd,
+            prefetchPad: prefetchPad,
+            derivationKindJson: kindJson,
+            pixelTierJson: tierJson
+        )
     }
 
     func registerPendingBatchWorkIds(runCommandId: String, workIds: [String]) {
@@ -3186,7 +3258,7 @@ final class UiHostController {
             guard inspectorDrivers[paneId] === driver else { return inspectorSnapshots[paneId] }
             applyInspectorEnvelope(paneId: paneId, envelope: envelope)
             if case let .prepareWriteAction(actionKey, _) = intent {
-                try await handleInspectorDecision(paneId: paneId, actionKey: actionKey, json: envelope.decisionJson)
+                try await applyPreparedInspectorWrite(paneId: paneId, actionKey: actionKey, decisionJson: envelope.decisionJson)
             }
             return inspectorSnapshots[paneId]
         } catch {
@@ -3476,44 +3548,27 @@ final class UiHostController {
         }
     }
 
-    /// Aggregates per-pane gallery viewports into the shared `ThumbnailWindowSession` so multiple gallery panes
-    /// never overwrite each other's visible/prefetch requests (3A-P1-15).
+    /// Reports a single gallery pane's visible + prefetch slice directly to Rust `ThumbnailWindowSession`
+    /// via `SetPaneViewport`; Rust performs deterministic multi-pane aggregation (Sink 5).
     func updateGalleryThumbnailViewport(
         paneId: String,
         visible: [ThumbnailRequest],
         prefetch: [ThumbnailRequest]
     ) async {
         guard !isClosed, !isAuthorizationRevoked else { return }
-        galleryViewportsByPane[paneId] = (visible: visible, prefetch: prefetch)
-        await flushAggregatedGalleryViewport()
-    }
-
-    func clearGalleryThumbnailViewport(paneId: String) async {
-        guard galleryViewportsByPane.removeValue(forKey: paneId) != nil else { return }
-        await flushAggregatedGalleryViewport()
-    }
-
-    private func flushAggregatedGalleryViewport() async {
-        var combinedVisible: [ThumbnailRequest] = []
-        var combinedPrefetch: [ThumbnailRequest] = []
-        var seenVisible: Set<ThumbnailKey> = []
-        var seenPrefetch: Set<ThumbnailKey> = []
-        for paneId in galleryViewportsByPane.keys.sorted() {
-            guard let entry = galleryViewportsByPane[paneId] else { continue }
-            for req in entry.visible where seenVisible.insert(req.key).inserted {
-                combinedVisible.append(req)
-            }
-            for req in entry.prefetch where !seenVisible.contains(req.key) && seenPrefetch.insert(req.key).inserted {
-                combinedPrefetch.append(req)
-            }
-        }
         aggregatedThumbnailGeneration &+= 1
-        _ = await dispatchThumbnails(.setViewport(
-            viewportId: "workspace-gallery",
+        _ = await dispatchThumbnails(.setPaneViewport(
+            paneId: paneId,
             generation: aggregatedThumbnailGeneration,
-            visible: combinedVisible,
-            prefetch: combinedPrefetch
+            visible: visible,
+            prefetch: prefetch
         ))
+    }
+
+    /// Removes a closed or hidden gallery pane's slice from Rust `ThumbnailWindowSession` (Sink 5).
+    func clearGalleryThumbnailViewport(paneId: String) async {
+        guard !isClosed, !isAuthorizationRevoked else { return }
+        _ = await dispatchThumbnails(.removePaneViewport(paneId: paneId))
     }
 
     private func handleThumbnailFact(_ fact: UiFactEvent) {
@@ -3539,6 +3594,7 @@ final class UiHostController {
             guard !Task.isCancelled else { return }
             applyThumbnailEnvelope(state.snapshot)
             var undelivered = Set(deliveredThumbnailReplies.keys)
+            var readyToAck: [(HostTask, UiTaskRef)] = []
             for task in state.unacknowledged {
                 let identity = HostTask(sessionId: task.sessionId, generation: task.generation, taskId: task.taskId)
                 undelivered.remove(identity)
@@ -3552,10 +3608,19 @@ final class UiHostController {
                     if let staged = stagedThumbnails.removeValue(forKey: identity) {
                         adoptThumbnail(staged)
                     }
-                    _ = try thumbnailsDriver.acknowledgeWork(task: task)
-                    deliveredThumbnailReplies.removeValue(forKey: identity)
+                    readyToAck.append((identity, task))
                 } catch {
                     // Preserve this receipt without blocking unrelated release acknowledgements.
+                    if !isClosed { recordError(error) }
+                }
+            }
+            if !readyToAck.isEmpty {
+                do {
+                    _ = try thumbnailsDriver.acknowledgeWorkBatch(tasks: readyToAck.map(\.1))
+                    for (identity, _) in readyToAck {
+                        deliveredThumbnailReplies.removeValue(forKey: identity)
+                    }
+                } catch {
                     if !isClosed { recordError(error) }
                 }
             }
@@ -3676,14 +3741,22 @@ final class UiHostController {
     private func submitThumbnailResult(_ identity: HostTask) async {
         guard let reply = deliveredThumbnailReplies[identity] else { return }
         do {
-            let result = try await thumbnailsDriver.submit(identity, json: UiJson.encode(reply))
+            let replyJson = try UiJson.encode(reply)
+            let result: UiWorkResult
+            do {
+                result = try await thumbnailsDriver.completeAndAcknowledgeWorkJson(task: identity.native, replyJson: replyJson)
+            } catch {
+                result = try await thumbnailsDriver.submit(identity, json: replyJson)
+            }
             applyThumbnailEnvelope(result.state.snapshot)
             let staged = stagedThumbnails.removeValue(forKey: identity)
             if result.disposition != .retired {
                 // A newer revision may have already removed the accepted lease.
                 if let latest = try? thumbnailsDriver.snapshot() { applyThumbnailEnvelope(latest) }
                 if let staged { adoptThumbnail(staged) }
-                _ = try thumbnailsDriver.acknowledgeWork(task: identity.native)
+                if result.state.unacknowledged.contains(where: { $0.taskId == identity.taskId && $0.generation == identity.generation }) {
+                    _ = try thumbnailsDriver.acknowledgeWorkBatch(tasks: [identity.native])
+                }
             }
             deliveredThumbnailReplies.removeValue(forKey: identity)
         } catch {
@@ -4175,7 +4248,7 @@ final class UiHostController {
         return driver
     }
 
-    /// Attaches any `UiManagementDriver` (production `TroveUiManagement` or deterministic test driver),
+    /// Attaches any `UiManagementDriver` (production `PortableManagementSessionDriver` or deterministic test driver),
     /// invalidates any previous attachment generation, clears stale management state, closes the previous
     /// driver, starts streaming its snapshots & facts, and syncs live `JobsBadge` counts to the sidebar (3B-P0-4).
     func attachManagementDriver(_ driver: any UiManagementDriver) {
@@ -4549,7 +4622,7 @@ final class UiHostController {
         }
     }
 
-    /// Reads the authoritative D06 `BatchViewOpenContext` from Rust `TroveUiManagement.viewThisBatchContextJson()`.
+    /// Reads the authoritative D06 `BatchViewOpenContext` from the active `UiManagementDriver`.
     func currentViewThisBatchContext() -> BatchViewOpenContext? {
         if let driver = managementDriver,
            let json = try? driver.viewThisBatchContextJson(),
@@ -4875,12 +4948,12 @@ final class UiHostController {
         }
     }
 
-    /// Only the response to this dispatch can authorize its mutation.
-    /// A delayed broadcast or a newer selection cannot supply any fields.
-    private func handleInspectorDecision(paneId: String, actionKey: String, json: String?) async throws {
+    /// Applies Rust's synchronous `InspectorWriteDecision` directly without Swift cross-session glue,
+    /// consulting `TroveUiCoordinatorHandle.resolveWorkRatingContextJson` when available (Sink 3).
+    private func applyPreparedInspectorWrite(paneId: String, actionKey: String, decisionJson: String?) async throws {
         guard !isClosed, !isAuthorizationRevoked else { return }
-        guard let json,
-              let decision = try? UiJson.decode(InspectorWriteDecision.self, from: json),
+        guard let decisionJson,
+              let decision = try? UiJson.decode(InspectorWriteDecision.self, from: decisionJson),
               decision.admission == "applied", decision.facts.count == 1,
               let event = decision.facts.first else {
             throw UiError(code: .failedPrecondition, message: "Missing inspector write decision")
@@ -4896,43 +4969,21 @@ final class UiHostController {
                       let rowId = inspector.target?.rowId,
                       params["keyboard_row_id"] == .string(rowId) else { return }
             }
-            // 3A-P0-7 & 3A-P1-9: Execute ONLY the Rust-frozen target & expectedVersion!
-            let ratingInput: WorkRatingInput?
-            if frozen.actionKey == "work.clearRating" || frozen.actionKey == "work.clear_rating" {
-                ratingInput = .clear
-            } else if frozen.actionKey == "work.rate" {
-                if case let .object(dict) = frozen.params {
-                    if case let .uint(stars) = dict["stars"], stars >= 1 && stars <= 5 {
-                        ratingInput = .stars(UInt8(stars))
-                    } else if case let .int(stars) = dict["stars"], stars >= 1 && stars <= 5 {
-                        ratingInput = .stars(UInt8(stars))
-                    } else if case let .int(exact) = dict["rating100"] {
-                        ratingInput = .exact(exact)
-                    } else if case let .uint(raw) = dict["rating100"], let exact = Int64(exactly: raw) {
-                        ratingInput = .exact(exact)
-                    } else {
-                        ratingInput = nil
-                    }
-                } else {
-                    ratingInput = nil
-                }
-            } else {
-                ratingInput = nil
+            guard let ratingInput = Self.parseRatingInput(actionKey: frozen.actionKey, params: frozen.params) else {
+                return
             }
-            guard let ratingInput else { return }
-
             var activeFilterMayExclude = false
             if case let .object(dict) = frozen.params,
                case let .bool(mayExclude) = dict["active_filter_may_exclude"] {
                 activeFilterMayExclude = mayExclude
             }
-
+            let coordCtx = resolveWorkRatingContext(workId: frozen.targetId)
             _ = await dispatchAction(.rateWork(
                 commandId: UUIDv7.generate(),
                 workId: frozen.targetId,
-                bindingId: frozen.bindingId,
-                expectedVersion: frozen.expectedVersion,
-                previousRating100: frozen.previousRating100,
+                bindingId: frozen.bindingId ?? coordCtx?.bindingId,
+                expectedVersion: frozen.expectedVersion ?? coordCtx?.expectedVersion,
+                previousRating100: frozen.previousRating100 ?? coordCtx?.previousRating100,
                 input: ratingInput,
                 activeFilterMayExclude: activeFilterMayExclude
             ))
@@ -4946,6 +4997,26 @@ final class UiHostController {
         default:
             throw UiError(code: .failedPrecondition, message: "Inspector decision did not match the requested action")
         }
+    }
+
+    private static func parseRatingInput(actionKey: String, params: JSONValue) -> WorkRatingInput? {
+        if actionKey == "work.clearRating" || actionKey == "work.clear_rating" {
+            return .clear
+        }
+        guard actionKey == "work.rate", case let .object(dict) = params else { return nil }
+        if case let .uint(stars) = dict["stars"], stars >= 1 && stars <= 5 {
+            return .stars(stars: UInt8(stars))
+        }
+        if case let .int(stars) = dict["stars"], stars >= 1 && stars <= 5 {
+            return .stars(stars: UInt8(stars))
+        }
+        if case let .int(exact) = dict["rating100"] {
+            return .exact(rating100: exact)
+        }
+        if case let .uint(raw) = dict["rating100"], let exact = Int64(exactly: raw) {
+            return .exact(rating100: exact)
+        }
+        return nil
     }
 
     private func handleActionCenterFact(_ fact: UiFactEvent) async {
@@ -5090,7 +5161,7 @@ final class UiHostController {
         let revokedGeneration = max(thumbnailSnapshot?.generation ?? 0, thumbnailWatermark.generation) + 1
         thumbnailSnapshot = nil
         revokedThumbnailPendingWork.removeAll()
-        galleryViewportsByPane.removeAll()
+        _ = try? coordinatorDriver?.revokeScopedSource(sourceLabel: reason)
         for (id, task) in activeThumbnailTasks where deliveredThumbnailReplies[id] == nil { task.cancel() }
         stagedThumbnails.removeAll()
         visibleLeaseByKey.removeAll()
@@ -5441,6 +5512,15 @@ final class UiHostController {
             if !report.clean { errors.append(contentsOf: report.errors) }
         } catch {
             errors.append("connection: \(error.localizedDescription)")
+        }
+
+        if let coordinatorDriver {
+            do {
+                let report = try await coordinatorDriver.close()
+                if !report.clean { errors.append(contentsOf: report.errors) }
+            } catch {
+                errors.append("coordinator: \(error.localizedDescription)")
+            }
         }
 
         // Stop management observation streams WITHOUT cancelling running backend jobs!

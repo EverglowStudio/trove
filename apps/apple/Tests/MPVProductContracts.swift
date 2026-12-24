@@ -9,7 +9,7 @@ import XCTest
 /// observed separately; a playing flag or track label cannot prove either.
 @MainActor
 final class MPVProductContracts: XCTestCase {
-    private var model: MediaModel?
+    private var model: MediaStageTestDriver?
     private var window: UIWindow?
 
     override func tearDown() async throws {
@@ -35,10 +35,10 @@ final class MPVProductContracts: XCTestCase {
     func testH264BackgroundPlaybackDrainsAndForegroundReopens() async throws {
         let url = try fixture("h264")
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let model = MediaModel()
+        let model = MediaStageTestDriver()
         self.model = model
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = VideoControlsViewController(model: model)
+        window.rootViewController = VideoControlsViewController(session: model)
         window.makeKeyAndVisible()
         self.window = window
         model.choose(url)
@@ -137,10 +137,10 @@ final class MPVProductContracts: XCTestCase {
     private func exercise(_ input: String) async throws {
         let url = try fixture(input)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let model = MediaModel()
+        let model = MediaStageTestDriver()
         self.model = model
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = VideoControlsViewController(model: model)
+        window.rootViewController = VideoControlsViewController(session: model)
         window.makeKeyAndVisible()
         self.window = window
         model.choose(url)

@@ -32,7 +32,7 @@ final class LibraryMediaContracts: XCTestCase {
     private var presentation: LibraryPresentation?
     private var selections: [TroveLibraryMedia] = []
     private var held: TroveMediaBuffer?
-    private var model: MediaModel?
+    private var model: MediaStageTestDriver?
     private var window: UIWindow?
 
     override func tearDown() async throws {
@@ -305,7 +305,7 @@ final class LibraryMediaContracts: XCTestCase {
 
     func testProductImageComicVideoAndBackgroundOwnerDrain() async throws {
         let fixture = try fixture()
-        let model = MediaModel()
+        let model = MediaStageTestDriver()
         self.model = model
         model.openLibrary(fixture.configuration)
         try await eventually { !model.transitioning && model.library != nil }
@@ -336,7 +336,7 @@ final class LibraryMediaContracts: XCTestCase {
 
         model.chooseLibraryEntry(try entry(fixture.videoItemId, in: library))
         try await eventually { !model.transitioning && model.canControlVideo }
-        try mount(VideoControlsViewController(model: model))
+        try mount(VideoControlsViewController(session: model))
         model.videoCommand(.play)
         try await eventually { model.state?.phase == .playing && (model.state?.presentedReports ?? 0) > 0 }
         XCTAssertTrue(comic.pages.isEmpty)

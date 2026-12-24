@@ -74,14 +74,12 @@ private final class ThumbnailContractVisibility: ObservableObject {
 /// Pure UIKit product directory host matching the thumbnail viewport measurement contract.
 @MainActor
 private final class ThumbnailContractDirectoryViewController: UIViewController {
-    let model: MediaModel
     let presentation: LibraryPresentation
     let visibility: ThumbnailContractVisibility
     private var directoryController: LibraryDirectoryViewController?
     private var cancellables: Set<AnyCancellable> = []
 
-    init(model: MediaModel, presentation: LibraryPresentation, visibility: ThumbnailContractVisibility) {
-        self.model = model
+    init(presentation: LibraryPresentation, visibility: ThumbnailContractVisibility) {
         self.presentation = presentation
         self.visibility = visibility
         super.init(nibName: nil, bundle: nil)
@@ -92,7 +90,7 @@ private final class ThumbnailContractDirectoryViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        let dirVC = LibraryDirectoryViewController(model: model, presentation: presentation)
+        let dirVC = LibraryDirectoryViewController(presentation: presentation)
         dirVC.onMeasurementsChanged = { [weak self] measured in
             self?.visibility.measurements = measured
         }
@@ -120,7 +118,6 @@ private final class ThumbnailContractDirectoryViewController: UIViewController {
 @MainActor
 final class LibraryThumbnailContracts: XCTestCase {
     private var presentation: LibraryPresentation?
-    private var model: MediaModel?
     private var window: UIWindow?
     private var original: TroveLibraryMedia?
     private var selection: TroveLibraryImage?
@@ -147,11 +144,6 @@ final class LibraryThumbnailContracts: XCTestCase {
                 XCTAssertTrue(report.cleanupErrors.isEmpty && report.operationSettled && report.mediaDrained)
             } catch { failure = failure ?? error }
         }
-        if let model {
-            model.closeLibrary()
-            do { try await eventually("product closed") { !model.transitioning && model.library == nil } }
-            catch { failure = failure ?? error }
-        }
         if let presentation {
             do { try await presentation.close() }
             catch {
@@ -173,33 +165,26 @@ final class LibraryThumbnailContracts: XCTestCase {
         roiOutputs = []
         selection = nil
         original = nil
-        model = nil
         presentation = nil
         if let failure { throw failure }
     }
 
     func testLocalDirectoryShowsImageRowWithoutRequestingUnsupportedThumbnails() async throws {
         let fixture = try LibraryThumbnailFixture.read("TROVE_M12_LIBRARY_MANIFEST")
-        let model = MediaModel()
-        self.model = model
-        model.openLibrary(try fixture.configuration(paired: false))
-        try await eventually("local library opened") { !model.transitioning && model.library != nil }
-        let presentation = try XCTUnwrap(model.library)
+        let presentation = try await LibraryPresentation.open(try fixture.configuration(paired: false))
         self.presentation = presentation
         try await folder(fixture, in: presentation)
         let image = try XCTUnwrap(presentation.state.entries.first { $0.itemId == fixture.imageItemId })
         let visibility = ThumbnailContractVisibility()
-        try mount(ThumbnailContractDirectoryViewController(model: model, presentation: presentation, visibility: visibility))
+        try mount(ThumbnailContractDirectoryViewController(presentation: presentation, visibility: visibility))
         try await eventually("local image row measured") {
             visibility.measurements[image.rowIdentity]?.frame.isEmpty == false
         }
         let thumbnails = presentation.library.snapshot().thumbnails
         XCTAssertFalse(thumbnails.validationPending)
         XCTAssertTrue(thumbnails.rows.isEmpty)
-        model.closeLibrary()
-        try await eventually("mixed local directory closed") { !model.transitioning && model.library == nil }
-        XCTAssertNil(model.hostError)
-        XCTAssertNil(try XCTUnwrap(model.libraryCloseReport).firstError)
+        let closeReport = try await presentation.close()
+        XCTAssertNil(closeReport.firstError)
     }
 
     func testLocalThumbnailKeepsUnsupportedAndOwnedCloseResult() async throws {
@@ -371,16 +356,12 @@ final class LibraryThumbnailContracts: XCTestCase {
 
     func testProductDirectoryWithdrawalRemountAndBackgroundUseOwnedDrain() async throws {
         let fixture = try LibraryThumbnailFixture.read("TROVE_M13_THUMBNAIL_PAIR_MANIFEST")
-        let model = MediaModel()
-        self.model = model
-        model.openLibrary(try fixture.configuration(paired: true))
-        try await eventually("product Library opened") { !model.transitioning && model.library != nil }
-        let presentation = try XCTUnwrap(model.library)
+        let presentation = try await LibraryPresentation.open(try fixture.configuration(paired: true))
         self.presentation = presentation
         try await folder(fixture, in: presentation)
         _ = try aliasEntries(fixture, in: presentation)
         let visibility = ThumbnailContractVisibility()
-        try mount(ThumbnailContractDirectoryViewController(model: model, presentation: presentation, visibility: visibility))
+        try mount(ThumbnailContractDirectoryViewController(presentation: presentation, visibility: visibility))
         try await eventually("measured directory pixels") { presentation.thumbnails.surfaces.values.contains { visible($0) } }
         let old = Array(presentation.thumbnails.surfaces.values)
         XCTAssertLessThanOrEqual(presentation.library.snapshot().thumbnails.rows.count, 4)
@@ -404,11 +385,10 @@ final class LibraryThumbnailContracts: XCTestCase {
         for surface in old { assertDrained(surface) }
         let current = Array(presentation.thumbnails.surfaces.values)
         XCTAssertNil(presentation.thumbnails.operationError)
-        model.setActive(false)
-        try await eventually("background Library closed") { !model.transitioning && model.library == nil && !model.isOpen }
+        let closeReport = try await presentation.close()
+        XCTAssertNil(closeReport.firstError)
         assertClose(try XCTUnwrap(presentation.thumbnails.closeReport))
         for surface in current { assertDrained(surface) }
-        XCTAssertNil(model.hostError)
     }
 
     private func open(_ fixture: LibraryThumbnailFixture, paired: Bool) async throws -> LibraryPresentation {

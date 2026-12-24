@@ -8,7 +8,7 @@ import XCTest
 /// Typed selections do not prove audible output or subtitle screen paint.
 @MainActor
 final class MPVTrackSelectionContracts: XCTestCase {
-    private var model: MediaModel?
+    private var model: MediaStageTestDriver?
     private var window: UIWindow?
 
     override func tearDown() async throws {
@@ -27,10 +27,10 @@ final class MPVTrackSelectionContracts: XCTestCase {
         let path = try XCTUnwrap(ProcessInfo.processInfo.environment["TROVE_MPV_EBML_CONTRACT_FILE"],
             "Central execution must supply the original pinned media fixture tracks.mkv; missing input is not a PASS.")
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let model = MediaModel()
+        let model = MediaStageTestDriver()
         self.model = model
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = VideoControlsViewController(model: model)
+        window.rootViewController = VideoControlsViewController(session: model)
         window.makeKeyAndVisible()
         self.window = window
         model.choose(URL(fileURLWithPath: path))
@@ -102,7 +102,7 @@ final class MPVTrackSelectionContracts: XCTestCase {
         XCTAssertEqual(model.state, state)
     }
 
-    private func selectTrack(_ kind: TrackKind, id: String?, model: MediaModel) async throws {
+    private func selectTrack(_ kind: TrackKind, id: String?, model: MediaStageTestDriver) async throws {
         let before = try XCTUnwrap(model.state)
         let previousID = kind == .audio ? before.observedAudioTrack : before.observedSubtitleTrack
         XCTAssertNotEqual(previousID, id, "This selection must change the actual observed track")

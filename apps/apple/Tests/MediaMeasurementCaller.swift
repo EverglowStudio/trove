@@ -58,7 +58,7 @@ private struct MediaMeasurementManifest: Decodable {
 
 @MainActor
 private final class MediaMeasurementProductSurfaceViewController: UIViewController {
-    private let model: MediaModel
+    private let model: MediaStageTestDriver
     private var cancellables: Set<AnyCancellable> = []
     private let stack = UIStackView()
     private let imageSlot = UIView()
@@ -69,9 +69,9 @@ private final class MediaMeasurementProductSurfaceViewController: UIViewControll
     private var mountedImage: ImagePresentation?
     private var mountedComic: ComicPresentation?
 
-    init(model: MediaModel) {
+    init(model: MediaStageTestDriver) {
         self.model = model
-        self.videoControls = VideoControlsView(model: model)
+        self.videoControls = VideoControlsView(session: model)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -154,7 +154,7 @@ private final class MediaMeasurementProductSurfaceViewController: UIViewControll
 
 @MainActor
 final class MediaMeasurementCaller: XCTestCase {
-    private var model: MediaModel?
+    private var model: MediaStageTestDriver?
     private var window: UIWindow?
     private var report: [String: Any] = [:]
     private var records: [[String: Any]] = []
@@ -194,7 +194,7 @@ final class MediaMeasurementCaller: XCTestCase {
             "surface_attached": p.imageView.superview != nil, "surface_hidden": p.imageView.isHidden,
             "maximum_read_bytes": p.maximumRead, "budget": String(describing: p.budget())]
     }
-    private func snapshot(_ model: MediaModel) -> [String: Any] {
+    private func snapshot(_ model: MediaStageTestDriver) -> [String: Any] {
         var value: [String: Any] = ["transitioning": model.transitioning, "is_open": model.isOpen,
             "route": model.selectionKind.rawValue, "host_error": model.hostError as Any? ?? missing,
             "image": model.image.map { image($0) } as Any? ?? missing,
@@ -314,7 +314,7 @@ final class MediaMeasurementCaller: XCTestCase {
         }
         return row
     }
-    private func settled(_ step: MediaMeasurementStep, _ model: MediaModel, generation: UInt64, samples: UInt64, imageGeneration: UInt64, libraryEpoch: UInt64, comicGeneration: UInt64) -> Bool {
+    private func settled(_ step: MediaMeasurementStep, _ model: MediaStageTestDriver, generation: UInt64, samples: UInt64, imageGeneration: UInt64, libraryEpoch: UInt64, comicGeneration: UInt64) -> Bool {
         switch step.until {
         case "image":
             guard !model.transitioning, let image = model.image else { return false }
@@ -355,7 +355,7 @@ final class MediaMeasurementCaller: XCTestCase {
         default: return false
         }
     }
-    private func invoke(_ step: MediaMeasurementStep, _ model: MediaModel, _ manifest: MediaMeasurementManifest) throws {
+    private func invoke(_ step: MediaMeasurementStep, _ model: MediaStageTestDriver, _ manifest: MediaMeasurementManifest) throws {
         switch step.kind {
         case "open":
             if manifest.library != nil { model.chooseLibraryEntry(try XCTUnwrap(entry)) }
@@ -430,7 +430,7 @@ final class MediaMeasurementCaller: XCTestCase {
             try await Task.sleep(for: .milliseconds(50))
         }
     }
-    private func actualFailure(_ model: MediaModel) -> String? {
+    private func actualFailure(_ model: MediaStageTestDriver) -> String? {
         if let error = model.remuxError { return String(describing: error) }
         if let error = model.hostError { return error }
         if let error = model.state?.error { return String(describing: error) }
@@ -470,7 +470,7 @@ final class MediaMeasurementCaller: XCTestCase {
             "input": try XCTUnwrap(object["input"]), "cache": try XCTUnwrap(object["cache"]), "closure": try XCTUnwrap(object["closure"]),
             "rust_profile": "release_coordinator_receipt_required", "physical_screen_paint": "unknown",
             "clock": "app_CACurrentMediaTime", "result": "incomplete",
-            "scope": "Private XCTest / existing MediaModel and controls; not ordinary Release UI or physical-device performance"]
+            "scope": "Private XCTest / MediaStageTestDriver and controls; not ordinary Release UI or physical-device performance"]
         try save()
         do {
             let hashStart = now()
@@ -480,7 +480,7 @@ final class MediaMeasurementCaller: XCTestCase {
             }
             report["preparation"] = ["input_check_ms": now() - hashStart, "excluded_from_actions": true,
                 "os_cache": "unknown; prehash/import/prior validation may warm caches"]
-            let model = MediaModel(); self.model = model
+            let model = MediaStageTestDriver(); self.model = model
             report["actual_consumer"] = ["pid": ProcessInfo.processInfo.processIdentifier,
                 "new_model": true, "new_app_process": "not inferred; coordinator invocation required"]
             let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)

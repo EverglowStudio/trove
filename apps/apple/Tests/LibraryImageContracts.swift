@@ -40,13 +40,13 @@ private struct LibraryImageFixture: Decodable {
 /// Mount the real pure-UIKit image controls in the test viewport.
 @MainActor
 private final class LibraryImageContractSurfaceViewController: UIViewController {
-    private let model: MediaModel
+    private let model: MediaStageTestDriver
     private var cancellables: Set<AnyCancellable> = []
     private var mountedView: UIView?
     private var mountedLibraryImage: LibraryImagePresentation?
     private var mountedImage: ImagePresentation?
 
-    init(model: MediaModel) {
+    init(model: MediaStageTestDriver) {
         self.model = model
         super.init(nibName: nil, bundle: nil)
     }
@@ -117,7 +117,7 @@ final class LibraryImageContracts: XCTestCase {
     private var original: TroveLibraryMedia?
     private var renderer: ImagePresentation?
     private var image: LibraryImagePresentation?
-    private var model: MediaModel?
+    private var model: MediaStageTestDriver?
     private var window: UIWindow?
     private var expectedFailure: LibraryError?
 
@@ -510,8 +510,8 @@ final class LibraryImageContracts: XCTestCase {
         return (entry, original)
     }
 
-    private func openModel(_ fixture: LibraryImageFixture, paired: Bool) async throws -> MediaModel {
-        let model = MediaModel()
+    private func openModel(_ fixture: LibraryImageFixture, paired: Bool) async throws -> MediaStageTestDriver {
+        let model = MediaStageTestDriver()
         self.model = model
         model.openLibrary(try fixture.configuration(paired: paired))
         try await eventually(.libraryOpened) { !model.transitioning && model.library != nil }

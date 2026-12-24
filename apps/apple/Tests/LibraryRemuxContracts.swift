@@ -30,7 +30,7 @@ private struct LibraryRemuxFixture: Decodable {
 
 @MainActor
 final class LibraryRemuxContracts: XCTestCase {
-    private var model: MediaModel?
+    private var model: MediaStageTestDriver?
     private var presentation: LibraryPresentation?
     private var original: TroveLibraryMedia?
     private var held: TroveMediaBuffer?
@@ -148,7 +148,7 @@ final class LibraryRemuxContracts: XCTestCase {
         XCTAssertEqual(try self.entry(entry.itemId, in: library), entry)
         XCTAssertEqual(model.state?.source.identity, .cas(hash: remux.file.hash))
         XCTAssertEqual(model.state?.source.size, remux.file.size)
-        try mount(VideoControlsViewController(model: model))
+        try mount(VideoControlsViewController(session: model))
         model.videoCommand(.play)
         try await eventually("actual presented frames") {
             model.state?.phase == .playing && (model.state?.presentedReports ?? 0) > 0
@@ -300,8 +300,8 @@ final class LibraryRemuxContracts: XCTestCase {
         assertDrained(try await presentation.close())
     }
 
-    private func openModel(_ configuration: LibraryConfiguration) async throws -> MediaModel {
-        let model = MediaModel()
+    private func openModel(_ configuration: LibraryConfiguration) async throws -> MediaStageTestDriver {
+        let model = MediaStageTestDriver()
         self.model = model
         model.openLibrary(configuration)
         try await eventually("Library open") { !model.transitioning }
@@ -312,7 +312,7 @@ final class LibraryRemuxContracts: XCTestCase {
     }
 
     private func openPairModel(_ fixture: LibraryRemuxFixture) async throws
-        -> (MediaModel, LibraryPresentation, LibraryEntry) {
+        -> (MediaStageTestDriver, LibraryPresentation, LibraryEntry) {
         let model = try await openModel(fixture.configuration)
         let library = try XCTUnwrap(model.library)
         let entry = try entry(fixture.itemId, in: library)
@@ -325,7 +325,7 @@ final class LibraryRemuxContracts: XCTestCase {
         try XCTUnwrap(presentation.state.entries.first { $0.itemId == id })
     }
 
-    private func probe(_ model: MediaModel, entry: LibraryEntry, fixture: LibraryRemuxFixture) async throws {
+    private func probe(_ model: MediaStageTestDriver, entry: LibraryEntry, fixture: LibraryRemuxFixture) async throws {
         XCTAssertTrue(model.canProbeLibraryEntry(entry), "Explicit Probe cannot depend on a name or MIME hint")
         model.probeLibraryVideo(entry)
         XCTAssertTrue(model.transitioning, "The explicit Probe must enter its owned transition")
@@ -374,7 +374,7 @@ final class LibraryRemuxContracts: XCTestCase {
         return [video.index, audio.index].sorted()
     }
 
-    private func assertNoRenderer(_ model: MediaModel, file: StaticString = #filePath, line: UInt = #line) {
+    private func assertNoRenderer(_ model: MediaStageTestDriver, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertNil(model.video, file: file, line: line)
         XCTAssertNil(model.image, file: file, line: line)
         XCTAssertNil(model.comic, file: file, line: line)

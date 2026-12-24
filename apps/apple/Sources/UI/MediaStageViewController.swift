@@ -103,17 +103,15 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private var accumulatedDrainErrors: [String] = []
     private var backendCleanup: Task<(acknowledged: Bool, error: String?), Never>?
 
-    // Persisted media restore, media-kind workspace sync, + player-focused inspector sync (3A-P1-8, 3A-P1-9, B04/B05, P1-6/P1-7).
+    // Persisted media restore, media-kind workspace sync, + player-focused inspector sync (Sink 8: owned by Rust MediaStageSession).
     private var hasRestoredPersistedBinding = false
     private var isRestoringPersistedBinding = false
-    private(set) var pendingInitialSeekMs: UInt64?
-    private var pendingInitialSeekFileId: String?
-    private var dispatchedInitialSeekGeneration: UInt64?
-    /// Monotonic epoch incremented on every explicit user seek so stale pre-seek playback observations
-    /// (e.g. a late `83_000 ms` callback arriving after explicit `Seek(0)`) can NEVER clobber it (P1-5).
-    private(set) var explicitSeekEpoch: UInt64 = 0
-    private var pendingExplicitSeekTargetMs: UInt64?
-    private var pendingExplicitSeekGeneration: UInt64?
+    /// Authoritative pending initial restore position read directly from Rust `MediaStageSnapshot.restorePendingPositionMs` (Sink 8).
+    var pendingInitialSeekMs: UInt64? { currentSnapshot?.restorePendingPositionMs }
+    /// Monotonic seek epoch combining Rust's `MediaStageSnapshot.explicitSeekEpoch` with local gesture sequencing (Sink 8).
+    private var localSeekGestureEpoch: UInt64 = 0
+    var explicitSeekEpoch: UInt64 { max(localSeekGestureEpoch, currentSnapshot?.explicitSeekEpoch ?? 0) }
+    private var reportedFirstFrameGeneration: UInt64 = 0
     private var preSeekBackendGeneration: UInt64?
     private var lastSyncedInspectorTargetKey: String?
     private var previousMediaKind: MediaItemKind?
@@ -344,9 +342,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                 }
             }
 
-            // Rust issues the restore seek once native capabilities arrive. Keep the initial load paused.
-            let effectiveRestoreSeekMs = pendingInitialSeekMs ?? currentSnapshot?.restorePendingPositionMs
-            if autoPlay, effectiveRestoreSeekMs == nil, !Task.isCancelled, !host.isAuthorizationRevoked {
+            // Rust issues the restore seek once native capabilities arrive (Sink 8). Keep initial load paused if restore pending.
+            if autoPlay, currentSnapshot?.restorePendingPositionMs == nil, !Task.isCancelled, !host.isAuthorizationRevoked {
                 _ = try? opened.command(command: .play)
             } else {
                 _ = try? opened.command(command: .pause)
@@ -805,10 +802,12 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         if previous?.playbackIntent != snapshot.playbackIntent, libraryMedia == nil {
             _ = try? mediaSession?.command(command: snapshot.playbackIntent == .playing ? .play : .pause)
         }
-        if previous?.volume != snapshot.volume || previous?.userMuted != snapshot.userMuted {
+        if previous?.volume != snapshot.volume || previous?.userMuted != snapshot.userMuted
+            || previous?.effectiveMuted != snapshot.effectiveMuted || previous?.audioOwner != snapshot.audioOwner
+        {
             Task { @MainActor [weak self] in
                 guard let self, currentSnapshot?.mediaGeneration == snapshot.mediaGeneration else { return }
-                await applyAudioState(volume: snapshot.volume, effectiveMuted: snapshot.userMuted || effectiveMuted)
+                await applyAudioState(volume: snapshot.volume, effectiveMuted: snapshot.effectiveMuted)
             }
         }
 
@@ -836,24 +835,23 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             boundaryPill.isHidden = true
         }
 
-        let effectivePosMs = snapshot.restorePendingPositionMs ?? snapshot.positionMs
+        let effectivePosMs = snapshot.targetPositionMs
         let posSec = Double(effectivePosMs) / 1000.0
         positionLabel.text = Self.formatTime(seconds: posSec)
         if timed, let dur = snapshot.durationMs {
             seekSlider.display(positionMs: effectivePosMs, durationMs: dur)
         }
 
-        if snapshot.userMuted {
+        if snapshot.userMuted || !snapshot.audioOwner {
             effectiveMuted = true
         }
         appliedVolume = snapshot.volume
         if !volumeSlider.isTracking { volumeSlider.value = snapshot.volume }
         updateAudioControlsAppearance()
 
-        // B05 + S3A P1-5: Keep restored seek armed across delayed open, open failure, and `SeekCompleted`
-        // until real player playback observes the restored timestamp (via `restorePositionSettled`) or
-        // the user explicitly seeks / switches targets.
-        syncRestoreGuardFromSnapshot(snapshot)
+        if previous?.mediaGeneration != snapshot.mediaGeneration {
+            preSeekBackendGeneration = nil
+        }
 
         // B04/B05: Sync active target binding, mediaKind (image <-> video), pause position, and audio ownership
         // back to Rust `WorkspaceSession` without clobbering an in-flight persisted position restore.
@@ -876,7 +874,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         {
             mountedMediaGeneration = activeGen
             expectedAttachGeneration = activeGen
-            let shouldAutoPlay = snapshot.playbackIntent == .playing && pendingInitialSeekMs == nil
+            let shouldAutoPlay = snapshot.playbackIntent == .playing && snapshot.restorePendingPositionMs == nil
             let previousAttach = attachTask
             previousAttach?.cancel()
             attachTask = Task { @MainActor [weak self] in
@@ -904,61 +902,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                 }
             }
         }
-    }
-
-    /// Synchronizes Swift's local restore guard (`pendingInitialSeekMs`) with Rust's snapshot state
-    /// WITHOUT prematurely disarming on `SeekCompleted` or non-player snapshot updates (B05 / S3A P1-5).
-    private func syncRestoreGuardFromSnapshot(_ snapshot: MediaStageSnapshot) {
-        if let explicitGen = pendingExplicitSeekGeneration, explicitGen != snapshot.mediaGeneration {
-            pendingExplicitSeekTargetMs = nil
-            pendingExplicitSeekGeneration = nil
-            preSeekBackendGeneration = nil
-        }
-
-        if snapshot.positionIsExplicit || snapshot.playbackState == .ended {
-            // A seek, a validated reset or EOF disarms restore protection.
-            clearPendingInitialSeek()
-            return
-        }
-
-        guard let currentTarget = snapshot.currentTarget else {
-            if snapshot.restorePendingPositionMs == nil && !isRestoringPersistedBinding {
-                clearPendingInitialSeek()
-            }
-            return
-        }
-
-        if let targetFileId = pendingInitialSeekFileId, currentTarget.fileId != targetFileId {
-            // User navigated to a different item -> disarm previous restore guard.
-            clearPendingInitialSeek()
-        }
-
-        if let rustPending = snapshot.restorePendingPositionMs, rustPending > 0 {
-            if pendingInitialSeekMs == nil || pendingInitialSeekFileId != currentTarget.fileId {
-                pendingInitialSeekMs = rustPending
-                pendingInitialSeekFileId = currentTarget.fileId
-                dispatchedInitialSeekGeneration = nil
-            }
-        }
-    }
-
-    private static func reachedRestoredPosition(observedMs: UInt64, targetMs: UInt64) -> Bool {
-        guard observedMs > 0 else { return false }
-        if observedMs >= targetMs { return true }
-        let toleranceMs: UInt64 = 500
-        return targetMs > toleranceMs && observedMs >= (targetMs - toleranceMs)
-    }
-
-    private static func reachedExplicitSeekTarget(observedMs: UInt64, targetMs: UInt64) -> Bool {
-        let toleranceMs: UInt64 = 1_500
-        let diff = observedMs >= targetMs ? (observedMs - targetMs) : (targetMs - observedMs)
-        return diff <= toleranceMs
-    }
-
-    private func clearPendingInitialSeek() {
-        pendingInitialSeekMs = nil
-        pendingInitialSeekFileId = nil
-        dispatchedInitialSeekGeneration = nil
     }
 
     private func syncStageStateToWorkspace(_ snapshot: MediaStageSnapshot) {
@@ -1173,11 +1116,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                 isRestoringPersistedBinding = true
                 previousMediaKind = binding.mediaKind
                 let savedPos = mediaState.positionMs
-                if savedPos > 0 {
-                    pendingInitialSeekMs = savedPos
-                    pendingInitialSeekFileId = binding.fileId
-                    dispatchedInitialSeekGeneration = nil
-                }
                 let currentTab = owningTab.tabId
                 Task { @MainActor [weak self] in
                     guard let self, !self.host.isClosed, !self.host.isAuthorizationRevoked else { return }
@@ -1200,11 +1138,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                         .restoreTarget(target: target, positionMs: savedPos)
                     )
                     self.isRestoringPersistedBinding = false
-                    if let snap = self.currentSnapshot {
-                        self.syncRestoreGuardFromSnapshot(snap)
-                        if self.pendingInitialSeekMs == nil && snap.restorePendingPositionMs == nil {
-                            self.syncStageStateToWorkspace(snap)
-                        }
+                    if let snap = self.currentSnapshot, snap.restorePendingPositionMs == nil {
+                        self.syncStageStateToWorkspace(snap)
                     }
                 }
             }
@@ -1217,27 +1152,12 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
               !isRestoringPersistedBinding,
               let observedUs = state.observedPositionUs
         else { return }
+        if reportedFirstFrameGeneration != gen, currentSnapshot?.firstFrameRendered != true {
+            reportedFirstFrameGeneration = gen
+            _ = await host.dispatchMediaStage(paneId: paneId, .firstFrameRendered(mediaGeneration: gen))
+        }
         let posMs = observedUs / 1_000
-        if let explicitTarget = pendingExplicitSeekTargetMs,
-           pendingExplicitSeekGeneration == nil || pendingExplicitSeekGeneration == gen
-        {
-            // A position near the requested time can still belong to the previous seek.
-            if let previous = preSeekBackendGeneration, state.generation <= previous { return }
-            guard Self.reachedExplicitSeekTarget(observedMs: posMs, targetMs: explicitTarget) else {
-                // P1-5: Discard stale pre-seek playback observation (e.g. 83_000 ms after explicit Seek(0))!
-                return
-            }
-            pendingExplicitSeekTargetMs = nil
-            pendingExplicitSeekGeneration = nil
-            preSeekBackendGeneration = nil
-        }
-        let activeRestoreTargetMs = pendingInitialSeekMs ?? currentSnapshot?.restorePendingPositionMs
-        if let seekMs = activeRestoreTargetMs, seekMs > 0, currentSnapshot?.positionIsExplicit != true {
-            guard Self.reachedRestoredPosition(observedMs: posMs, targetMs: seekMs) else {
-                // Transient 0 or pre-seek player observation before restore seek settles: ignore!
-                return
-            }
-        }
+        if let previous = preSeekBackendGeneration, state.generation <= previous { return }
         let durMs = state.capabilities?.durationUs.map { $0 / 1_000 }
         if state.phase == .ended {
             guard mediaSession?.snapshot().generation == state.generation,
@@ -1253,10 +1173,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             return
         }
         guard currentSnapshot?.playbackState != .ended else { return }
-        positionLabel.text = Self.formatTime(seconds: Double(posMs) / 1000.0)
-        if let durMs {
-            seekSlider.display(positionMs: posMs, durationMs: durMs)
-        }
         // Consume the stream in order so an earlier tick cannot overtake EOF.
         await processPlaybackObservation(
             mediaGeneration: gen,
@@ -1268,10 +1184,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         )
     }
 
-    /// Re-verifies `mediaGeneration`, `currentTarget`, and `explicitSeekEpoch` both BEFORE and AFTER
-    /// every `await` so late playback observations from a prior item or prior seek epoch can NEVER
-    /// overwrite a newer media binding or an explicit user seek (P1-5 / P1-7), and disarms restored
-    /// pause protection ONLY after the real player reaches the restored position (B05 / S3A P1-5).
+    /// Forwards playback observations to Rust `MediaStageSession`, relying strictly on Rust's
+    /// restore-position gate, `explicitSeekEpoch`, and `targetPositionMs` (Sink 8) without
+    /// duplicating playback-restore state in Swift.
     func processPlaybackObservation(
         mediaGeneration: UInt64,
         expectedFileId: String?,
@@ -1293,51 +1208,32 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             return
         }
 
-        // P1-5: Discard stale pre-seek observations arriving after an explicit user seek (e.g. Seek(0))!
-        if let explicitTarget = pendingExplicitSeekTargetMs,
-           pendingExplicitSeekGeneration == nil || pendingExplicitSeekGeneration == mediaGeneration
-        {
-            guard Self.reachedExplicitSeekTarget(observedMs: positionMs, targetMs: explicitTarget) else {
-                return
-            }
-            pendingExplicitSeekTargetMs = nil
-            pendingExplicitSeekGeneration = nil
-            preSeekBackendGeneration = nil
-        }
-
-        // B05 + S3A P1-5: While restore protection is armed, ignore transient 0 / pre-seek observations.
-        // ONLY once real playback reaches the restored timestamp (within tolerance) call `restorePositionSettled`
-        // and clear `pendingInitialSeekMs`!
-        let activeRestoreTargetMs = pendingInitialSeekMs ?? beforeSnap.restorePendingPositionMs
-        if let seekMs = activeRestoreTargetMs, seekMs > 0, !beforeSnap.positionIsExplicit {
-            guard Self.reachedRestoredPosition(observedMs: positionMs, targetMs: seekMs) else {
-                return
-            }
+        // Sink 8: If Rust's `restorePendingPositionMs` is active, settle ONLY when the player
+        // reaches the restored timestamp (`>= target - 500ms`), delegating gating to Rust!
+        if let seekMs = beforeSnap.restorePendingPositionMs, seekMs > 0, !beforeSnap.positionIsExplicit {
+            let toleranceMs: UInt64 = 500
+            let reached = positionMs > 0 && (positionMs >= seekMs || (seekMs > toleranceMs && positionMs >= seekMs - toleranceMs))
+            guard reached else { return }
             let settledSnap = await host.notifyMediaStageRestorePositionSettled(
                 paneId: paneId,
                 mediaGeneration: mediaGeneration,
                 positionMs: positionMs
             )
 
-            // Re-verify epoch, generation & active target AFTER the first suspension!
             guard !host.isClosed, !host.isAuthorizationRevoked else { return }
             guard explicitSeekEpoch == entrySeekEpoch else { return }
             guard expectedAttachGeneration == 0 || expectedAttachGeneration == mediaGeneration else { return }
             guard let afterSnap = settledSnap ?? currentSnapshot,
                   afterSnap.hasSameActiveTarget(as: beforeSnap), afterSnap.playbackState != .ended,
-                  let afterTarget = afterSnap.currentTarget
+                  let afterTarget = afterSnap.currentTarget,
+                  !afterSnap.positionIsExplicit
             else { return }
-
-            clearPendingInitialSeek()
-            // If an explicit user seek (e.g. to `0`) took over while awaiting, NEVER overwrite it!
-            guard !afterSnap.positionIsExplicit else { return }
 
             if durationMs != nil {
                 _ = await host.dispatchMediaStage(
                     paneId: paneId,
                     .observePosition(mediaGeneration: mediaGeneration, positionMs: positionMs, durationMs: durationMs)
                 )
-                // P1-5: Strictly re-verify epoch, explicit seek flag, generation & target AFTER second suspension!
                 guard !host.isClosed, !host.isAuthorizationRevoked else { return }
                 guard explicitSeekEpoch == entrySeekEpoch else { return }
                 guard expectedAttachGeneration == 0 || expectedAttachGeneration == mediaGeneration else { return }
@@ -1360,16 +1256,25 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             return
         }
 
-        _ = await host.dispatchMediaStage(
+        // Discard stale pre-seek observations after an explicit user seek (when position is far from Rust's explicit target).
+        if beforeSnap.positionIsExplicit {
+            let target = beforeSnap.targetPositionMs
+            let diff = positionMs >= target ? (positionMs - target) : (target - positionMs)
+            if diff > 1_500 {
+                return
+            }
+            preSeekBackendGeneration = nil
+        }
+
+        let updated = await host.dispatchMediaStage(
             paneId: paneId,
             .observePosition(mediaGeneration: mediaGeneration, positionMs: positionMs, durationMs: durationMs)
         )
 
-        // P1-5 / P1-7: Strictly re-verify seek epoch, generation & active target AFTER the suspension!
         guard !host.isClosed, !host.isAuthorizationRevoked else { return }
         guard explicitSeekEpoch == entrySeekEpoch else { return }
         guard expectedAttachGeneration == 0 || expectedAttachGeneration == mediaGeneration else { return }
-        guard let afterSnap = currentSnapshot,
+        guard let afterSnap = updated ?? currentSnapshot,
               afterSnap.hasSameActiveTarget(as: beforeSnap), afterSnap.playbackState != .ended,
               let afterTarget = afterSnap.currentTarget
         else { return }
@@ -1379,7 +1284,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             paneId: paneId,
             binding: afterTarget.asPaneBinding,
             mediaKind: afterTarget.mediaKind,
-            positionMs: positionMs,
+            positionMs: afterSnap.targetPositionMs,
             isPlaying: isPlaying,
             activateAudio: false,
             positionIsExplicit: afterSnap.positionIsExplicit,
@@ -1387,24 +1292,18 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         ))
     }
 
-    /// Explicit user seek (including to `0 ms`), disarming any pending restore guard, advancing
-    /// `explicitSeekEpoch` + `pendingExplicitSeekTargetMs` so stale pre-seek observations (e.g. `83_000 ms`
-    /// arriving after `Seek(0)`) are discarded, and persisting `position_is_explicit = true` (B05 / P1-5).
+    /// Explicit user seek (including to `0 ms`), advancing Rust's `explicitSeekEpoch` +
+    /// `position_is_explicit = true` directly (Sink 8 / B05 / P1-5).
     @discardableResult
     func performExplicitUserSeek(targetMs: UInt64) async -> MediaStageSnapshot? {
         guard let origin = currentSnapshot, origin.closePhase == .idle,
               let target = origin.currentTarget, !host.isClosed, !host.isAuthorizationRevoked else { return nil }
-        explicitSeekEpoch &+= 1
-        let myEpoch = explicitSeekEpoch
+        localSeekGestureEpoch = explicitSeekEpoch + 1
+        let myEpoch = localSeekGestureEpoch
         preSeekBackendGeneration = mediaSession?.snapshot().generation
-        pendingExplicitSeekTargetMs = targetMs
-        pendingExplicitSeekGeneration = origin.mediaGeneration
-        clearPendingInitialSeek()
         seekSlider.value = Float(targetMs)
         positionLabel.text = Self.formatTime(seconds: Double(targetMs) / 1000.0)
         let updated = await host.dispatchMediaStage(paneId: paneId, .seek(targetMs: targetMs))
-        // dispatchMediaStage may return the latest snapshot after navigation, not
-        // the one that acknowledged this gesture. Never retag the pending seek.
         guard explicitSeekEpoch == myEpoch, !host.isClosed, !host.isAuthorizationRevoked,
               let snap = updated, snap.hasSameActiveTarget(as: origin), currentSnapshot == snap,
               snap.positionIsExplicit, snap.positionMs == targetMs, snap.playbackState != .ended

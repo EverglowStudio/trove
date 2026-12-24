@@ -429,12 +429,10 @@ final class ViewPaneViewController: UIViewController {
     private(set) var lastKnownViewportAnchor: ViewportAnchorState?
     private var preSearchViewportAnchor: ViewportAnchorState?
     private typealias ColumnAnchors = [DirectoryColumnIdentity: (rowId: String?, deltaY: CGFloat, fallbackOffsetY: CGFloat)]
-    private struct PendingColumnRestoreTarget {
-        var anchorsByKey: ColumnAnchors
-        var continuationRequestsSent: Int = 0
-        var lastRequestedKeyByColumn: [Int: String] = [:]
-    }
-    private var pendingColumnRestore: PendingColumnRestoreTarget?
+    /// Pre-search column anchors handed directly to Rust `ViewIntent.beginColumnAnchorRestore` (Sink 7).
+    private var preSearchColumnAnchorTargets: [ColumnAnchorRestoreTarget] = []
+    private var preSearchColumnFallbackDeltaByKey: [String: (deltaY: CGFloat, fallbackOffsetY: CGFloat)] = [:]
+    private var armColumnRestoreTask: Task<Void, Never>?
     private(set) var activeViewConflictError: UiError?
 
     private let toolbarView = ViewPaneToolbar()
@@ -768,7 +766,7 @@ final class ViewPaneViewController: UIViewController {
         guard let snap = currentSnapshot else { return }
         switch snap.layout {
         case .column:
-            pendingColumnRestore = nil
+            cancelColumnAnchorRestoreIfNeeded()
             dispatchViewIntent(.columnBack)
         case .gallery, .list:
             selectPreviousRow()
@@ -846,6 +844,16 @@ final class ViewPaneViewController: UIViewController {
         resigningForSearchExit = true
         toolbarView.searchField.resignFirstResponder()
         resigningForSearchExit = false
+        if let armTask = armColumnRestoreTask {
+            armColumnRestoreTask = nil
+            Task { @MainActor [weak self] in
+                await armTask.value
+                guard let self else { return }
+                await self.firstPageTask?.value
+                _ = await self.host.dispatchView(sessionId: self.sessionId, .exitSearch)
+            }
+            return
+        }
         dispatchViewIntent(.exitSearch)
     }
 
@@ -1614,12 +1622,35 @@ final class ViewPaneViewController: UIViewController {
                     preSearchViewportAnchor = lastKnownViewportAnchor ?? host.viewViewportAnchor(sessionId: sessionId)
                 }
             } else if previousLayout == .column {
-                let captured = captureCurrentColumnAnchors()
-                pendingColumnRestore = captured.isEmpty ? nil : PendingColumnRestoreTarget(anchorsByKey: captured)
+                let (targets, fallbackMap) = captureColumnAnchorRestoreTargets()
+                preSearchColumnAnchorTargets = targets
+                preSearchColumnFallbackDeltaByKey = fallbackMap
+                if !targets.isEmpty {
+                    armColumnRestoreTask?.cancel()
+                    armColumnRestoreTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        _ = await self.host.dispatchView(
+                            sessionId: self.sessionId,
+                            .beginColumnAnchorRestore(targets: targets)
+                        )
+                    }
+                    preSearchColumnAnchorTargets = []
+                }
+            }
+        }
+        if previousSearchActive && !snapshot.search.isActive && !preSearchColumnAnchorTargets.isEmpty {
+            let targets = preSearchColumnAnchorTargets
+            preSearchColumnAnchorTargets = []
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.host.dispatchView(
+                    sessionId: self.sessionId,
+                    .beginColumnAnchorRestore(targets: targets)
+                )
             }
         }
         if let prevLayout = previousLayout, prevLayout == .column, snapshot.layout != .column {
-            pendingColumnRestore = nil
+            cancelColumnAnchorRestoreIfNeeded()
         }
 
         // Even an append with an unchanged first ID may reload grouped sections
@@ -2058,97 +2089,92 @@ final class ViewPaneViewController: UIViewController {
         }
     }
 
-    private func captureCurrentColumnAnchors() -> ColumnAnchors {
-        var result: ColumnAnchors = [:]
+    private func captureColumnAnchorRestoreTargets() -> ([ColumnAnchorRestoreTarget], [String: (deltaY: CGFloat, fallbackOffsetY: CGFloat)]) {
+        var targets: [ColumnAnchorRestoreTarget] = []
+        var fallbacks: [String: (deltaY: CGFloat, fallbackOffsetY: CGFloat)] = [:]
         for colView in columnViews {
-            result[colView.directoryIdentityKey] = colView.captureScrollAnchor()
+            let anchor = colView.captureScrollAnchor()
+            let key = Self.rustColumnIdentityKey(for: colView.columnState)
+            let offsetPx = Int64(anchor.fallbackOffsetY.rounded())
+            targets.append(ColumnAnchorRestoreTarget(
+                directoryIdentityKey: key,
+                columnIndex: colView.columnState.directoryKey == nil ? UInt64(max(0, colView.columnState.columnIndex)) : nil,
+                rowId: anchor.rowId,
+                pixelOffsetPx: offsetPx
+            ))
+            fallbacks[key] = (deltaY: anchor.deltaY, fallbackOffsetY: anchor.fallbackOffsetY)
         }
-        return result
+        return (targets, fallbacks)
     }
 
-    /// Maps Rust `ViewSnapshot.sections` and `ViewSnapshot.rows` into contiguous `RenderedViewSection`
-    /// buckets for BOTH List and Gallery modes (supporting single-level date headers and 2-level similarity
-    /// band + cluster headers).
-    static func buildRenderedSections(from snapshot: ViewSnapshot) -> [RenderedViewSection] {
-        guard !snapshot.rows.isEmpty else { return [] }
-        guard !snapshot.sections.isEmpty else {
-            return [
-                RenderedViewSection(
-                    id: "flat",
-                    ancestorHeaders: [],
-                    header: nil,
-                    rows: snapshot.rows,
-                    flatRowOffset: 0
-                )
-            ]
-        }
-
-        var sectionByPath: [[String]: SectionSnapshot] = [:]
-        for sec in snapshot.sections {
-            sectionByPath[sec.path] = sec
-        }
-
-        let anyRowHasGroupPath = snapshot.rows.contains(where: { !$0.groupPath.isEmpty })
-        if !anyRowHasGroupPath {
-            let level0 = snapshot.sections.filter { $0.level == 0 }
-            let leaf = snapshot.sections.first(where: { $0.level > 0 }) ?? snapshot.sections.first
-            let ancestors = (leaf?.level ?? 0) > 0 ? Array(level0.prefix(1)) : []
-            return [
-                RenderedViewSection(
-                    id: leaf?.path.joined(separator: "/") ?? "section-0",
-                    ancestorHeaders: ancestors,
-                    header: leaf,
-                    rows: snapshot.rows,
-                    flatRowOffset: 0
-                )
-            ]
-        }
-
-        var result: [RenderedViewSection] = []
-        var emittedAncestorPaths: [Int: [String]] = [:]
-        var idx = 0
-        while idx < snapshot.rows.count {
-            let groupPath = snapshot.rows[idx].groupPath
-            let startOffset = idx
-            var groupRows: [ViewRow] = []
-            while idx < snapshot.rows.count && snapshot.rows[idx].groupPath == groupPath {
-                groupRows.append(snapshot.rows[idx])
-                idx += 1
-            }
-
-            var ancestorHeaders: [SectionSnapshot] = []
-            if groupPath.count > 1 {
-                for prefixLen in 1..<groupPath.count {
-                    let prefix = Array(groupPath.prefix(prefixLen))
-                    let level = prefixLen - 1
-                    if emittedAncestorPaths[level] != prefix, let ancestor = sectionByPath[prefix] {
-                        ancestorHeaders.append(ancestor)
-                        emittedAncestorPaths[level] = prefix
+    nonisolated static func rustColumnIdentityKey(for state: ColumnState) -> String {
+        if let dirKey = state.directoryKey {
+            if case let .object(map) = dirKey,
+               case let .object(lib)? = map["library"],
+               case let .string(appId)? = lib["app_id"],
+               case let .string(wsId)? = lib["workspace_id"],
+               case let .string(view)? = map["view"],
+               case let .string(node)? = map["node"]
+            {
+                var parts = [appId, wsId, view, node]
+                if case let .array(groups)? = map["groups"] {
+                    for g in groups {
+                        if let encoded = try? UiJson.encode(g) { parts.append(encoded) }
                     }
                 }
+                return "dir:\(parts.joined(separator: "/"))"
             }
-
-            let leafHeader = sectionByPath[groupPath]
-                ?? snapshot.sections.first(where: { $0.path == groupPath })
-                ?? (groupPath.isEmpty ? nil : SectionSnapshot(
-                    sectionId: groupPath.joined(separator: "/"),
-                    level: max(0, groupPath.count - 1),
-                    label: groupPath.last ?? "",
-                    path: groupPath,
-                    continuedFromPrevious: false,
-                    totalItems: UInt64(groupRows.count)
-                ))
-
-            let secId = groupPath.isEmpty ? "ungrouped-\(result.count)" : "\(groupPath.joined(separator: "/"))#\(result.count)"
-            result.append(RenderedViewSection(
-                id: secId,
-                ancestorHeaders: ancestorHeaders,
-                header: leafHeader,
-                rows: groupRows,
-                flatRowOffset: startOffset
-            ))
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(dirKey),
+               let canonical = String(data: data, encoding: .utf8)
+            {
+                return "dirjson:\(canonical)"
+            }
         }
-        return result
+        return "path:\(state.columnIndex):\(state.path.joined(separator: "/"))"
+    }
+
+    private func cancelColumnAnchorRestoreIfNeeded() {
+        armColumnRestoreTask?.cancel()
+        armColumnRestoreTask = nil
+        preSearchColumnAnchorTargets = []
+        preSearchColumnFallbackDeltaByKey = [:]
+        if currentSnapshot?.columnAnchorRestore != nil {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.host.dispatchView(sessionId: self.sessionId, .cancelColumnAnchorRestore)
+            }
+        }
+    }
+
+    /// Renders Rust's pre-computed `ViewSnapshot.renderedGroups` verbatim (Sink 6) without
+    /// splitting or deduplicating `groupPath` in Swift!
+    static func buildRenderedSections(from snapshot: ViewSnapshot) -> [RenderedViewSection] {
+        guard !snapshot.rows.isEmpty else { return [] }
+        if !snapshot.renderedGroups.isEmpty {
+            return snapshot.renderedGroups.compactMap { group in
+                let start = max(0, min(group.flatRowOffset, snapshot.rows.count))
+                let end = max(start, min(start + group.rowCount, snapshot.rows.count))
+                guard end > start else { return nil }
+                return RenderedViewSection(
+                    id: group.id,
+                    ancestorHeaders: group.ancestorHeaders,
+                    header: group.header,
+                    rows: Array(snapshot.rows[start..<end]),
+                    flatRowOffset: start
+                )
+            }
+        }
+        return [
+            RenderedViewSection(
+                id: "flat",
+                ancestorHeaders: [],
+                header: nil,
+                rows: snapshot.rows,
+                flatRowOffset: 0
+            )
+        ]
     }
 
     private func row(at indexPath: IndexPath) -> ViewRow? {
@@ -2426,7 +2452,9 @@ final class ViewPaneViewController: UIViewController {
             let colView = DirectoryColumnView(columnState: colState)
             colView.onSelectRow = { [weak self] colIndex, row in
                 guard let self else { return }
-                self.pendingColumnRestore = nil
+                if self.currentSnapshot?.search.isActive != true {
+                    self.cancelColumnAnchorRestoreIfNeeded()
+                }
                 self.selectRowForInspector(row)
                 Task { @MainActor in
                     _ = await self.host.dispatchView(
@@ -2436,7 +2464,8 @@ final class ViewPaneViewController: UIViewController {
                 }
             }
             colView.onUserScrolled = { [weak self] in
-                self?.pendingColumnRestore = nil
+                guard let self, self.currentSnapshot?.search.isActive != true else { return }
+                self.cancelColumnAnchorRestoreIfNeeded()
             }
             colView.onOpenRow = { [weak self] row in
                 guard let self else { return }
@@ -2469,8 +2498,8 @@ final class ViewPaneViewController: UIViewController {
             columnStackView.addArrangedSubview(colView)
         }
 
-        if !snapshot.search.isActive {
-            restorePendingColumnAnchorsIfNeeded(snapshot: snapshot, navigator: navigator)
+        if !snapshot.search.isActive, let restore = snapshot.columnAnchorRestore {
+            applyReadyColumnAnchors(restore)
         }
 
         if let leaf = navigator.inspectorFile {
@@ -2479,70 +2508,33 @@ final class ViewPaneViewController: UIViewController {
         }
     }
 
-    /// Restores pre-search Miller column scroll anchors across async post-search refreshes, automatically
-    /// issuing bounded `ColumnRequestPage` continuations if a deep page-4+ anchor row has not yet entered
-    /// the column window (A02/A04/A07/E02 / P1-6).
-    private func restorePendingColumnAnchorsIfNeeded(
-        snapshot: ViewSnapshot,
-        navigator: ColumnNavigatorSnapshot
-    ) {
-        guard var pending = pendingColumnRestore, !pending.anchorsByKey.isEmpty else { return }
-        // Wait for async post-search refresh to finish before deciding whether target row needs continuation paging!
-        guard snapshot.phase != .loading, !navigator.columns.contains(where: \.loading) else { return }
-
-        var needsLayout = true
-        var columnsToPageForward: [Int] = []
-
-        for colView in columnViews {
-            let key = colView.directoryIdentityKey
-            guard let saved = pending.anchorsByKey[key] else { continue }
-            let rows = colView.columnState.rows
-            if let targetRowId = saved.rowId, !targetRowId.isEmpty {
-                if rows.contains(where: { $0.rowId == targetRowId }) {
-                    if needsLayout {
-                        columnStackView.layoutIfNeeded()
-                        needsLayout = false
-                    }
-                    colView.restoreScrollAnchor(saved)
-                    pending.anchorsByKey.removeValue(forKey: key)
-                    pending.lastRequestedKeyByColumn.removeValue(forKey: colView.columnState.columnIndex)
-                } else if colView.columnState.hasMore && pending.continuationRequestsSent < 16 {
-                    let firstId = rows.first?.rowId ?? ""
-                    let lastId = rows.last?.rowId ?? ""
-                    let dedupKey = "\(colView.columnState.generation)|\(firstId)|\(lastId)|\(rows.count)"
-                    if pending.lastRequestedKeyByColumn[colView.columnState.columnIndex] != dedupKey {
-                        pending.lastRequestedKeyByColumn[colView.columnState.columnIndex] = dedupKey
-                        pending.continuationRequestsSent += 1
-                        columnsToPageForward.append(colView.columnState.columnIndex)
-                    }
-                } else {
-                    // Exhausted available pages or hit safety cap -> apply fallback offset and finish cleanly.
-                    if needsLayout {
-                        columnStackView.layoutIfNeeded()
-                        needsLayout = false
-                    }
-                    colView.restoreScrollAnchor(saved)
-                    pending.anchorsByKey.removeValue(forKey: key)
-                    pending.lastRequestedKeyByColumn.removeValue(forKey: colView.columnState.columnIndex)
-                }
-            } else {
-                if needsLayout {
-                    columnStackView.layoutIfNeeded()
-                    needsLayout = false
-                }
-                colView.restoreScrollAnchor(saved)
-                pending.anchorsByKey.removeValue(forKey: key)
+    /// Applies Rust-resolved `ReadyColumnAnchor`s verbatim without Swift continuation polling (Sink 7).
+    private func applyReadyColumnAnchors(_ restore: ColumnAnchorRestoreSnapshot) {
+        guard !restore.readyAnchors.isEmpty else { return }
+        columnStackView.layoutIfNeeded()
+        var acknowledgedColumns: [Int] = []
+        for ready in restore.readyAnchors {
+            let colIdx = Int(ready.columnIndex)
+            guard let colView = columnViews.first(where: { $0.columnState.columnIndex == colIdx }),
+                  Self.rustColumnIdentityKey(for: colView.columnState) == ready.directoryIdentityKey
+            else {
+                continue
             }
+            let savedFallback = preSearchColumnFallbackDeltaByKey[ready.directoryIdentityKey]
+            let deltaY = savedFallback?.deltaY ?? 0
+            let fallbackY = savedFallback?.fallbackOffsetY ?? CGFloat(ready.pixelOffsetPx)
+            colView.restoreScrollAnchor((rowId: ready.rowId, deltaY: deltaY, fallbackOffsetY: fallbackY))
+            acknowledgedColumns.append(colIdx)
         }
-
-        pendingColumnRestore = pending.anchorsByKey.isEmpty ? nil : pending
-
-        for colIndex in columnsToPageForward {
+        if restore.pendingCount == 0 {
+            preSearchColumnFallbackDeltaByKey = [:]
+        }
+        for colIdx in acknowledgedColumns {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 _ = await self.host.dispatchView(
                     sessionId: self.sessionId,
-                    .columnRequestPage(columnIndex: colIndex)
+                    .acknowledgeColumnAnchorApplied(columnIndex: colIdx)
                 )
             }
         }
@@ -2761,7 +2753,7 @@ final class ViewPaneViewController: UIViewController {
     }
 
     @objc private func handleColumnBackTapped() {
-        pendingColumnRestore = nil
+        cancelColumnAnchorRestoreIfNeeded()
         Task { @MainActor in
             _ = await host.dispatchView(sessionId: sessionId, .columnBack)
         }
