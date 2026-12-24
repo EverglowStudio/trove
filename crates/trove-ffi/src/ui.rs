@@ -19,6 +19,7 @@ pub mod rows;
 pub use rows::{UiRowBatch, UiRowFrame, UiRowRun};
 pub mod save_as;
 pub use save_as::UiSaveAsCheckpoint;
+pub mod schema;
 mod session;
 pub mod storage;
 pub use storage::{TroveUiCommandJournal, UiStoragePort};
