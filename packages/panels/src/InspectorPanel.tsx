@@ -1,8 +1,10 @@
 import type { ReactNode } from "react";
 import { describeRating100, EmptyState, RatingControl } from "@trove/components";
 import type { StarRating } from "@trove/components";
-import { normalizeItemVersion } from "./types.ts";
+import { normalizeItemVersion, normalizeUndoToken } from "./types.ts";
 import type {
+  ActionCenterSnapshot,
+  ActionRecord,
   DisambiguationState,
   InspectorDetail,
   InspectorIntent,
@@ -10,6 +12,7 @@ import type {
   InspectorRelation,
   InspectorSnapshot,
   ItemVersion,
+  UndoToken,
 } from "./types.ts";
 import { useSnapshotInput } from "./useSnapshotInput.ts";
 import type { SnapshotInputProps } from "./useSnapshotInput.ts";
@@ -27,6 +30,13 @@ export interface InspectorPanelBaseProps {
   ) => void;
   readonly onOpenMember?: (member: InspectorMemberSummary) => void;
   readonly onSelectRelation?: (relation: InspectorRelation) => void;
+  readonly actionCenter?: ActionCenterSnapshot | null;
+  readonly latestUndo?: UndoToken | null;
+  readonly undoInFlight?: boolean;
+  readonly onUndo?: (token: UndoToken) => void;
+  readonly highlightedMemberIds?: readonly string[];
+  readonly conflictMessage?: string | null;
+  readonly onReloadConflict?: () => void;
   readonly canWriteRating?: boolean;
   readonly writeDisabledReason?: string | null;
   readonly pendingRating?: boolean;
@@ -35,6 +45,33 @@ export interface InspectorPanelBaseProps {
 }
 
 export type InspectorPanelProps = SnapshotInputProps<InspectorSnapshot> & InspectorPanelBaseProps;
+
+type InspectorUndoBlockState = "ready" | "in_flight" | "awaiting_reconcile" | "read_only";
+
+function resolveInspectorUndoBlockState(
+  commands: readonly ActionRecord[],
+  readOnly: boolean,
+  undoInFlightOverride?: boolean,
+): InspectorUndoBlockState {
+  if (undoInFlightOverride === true) return "in_flight";
+  let awaitingReconcile = false;
+  for (const c of commands) {
+    const isUndo =
+      c.undo_of_command_id != null ||
+      c.action_key === "work.undoRating" ||
+      c.action_key === "work.undo_rating";
+    if (!isUndo) continue;
+    if (c.status.status === "queued" || c.status.status === "pending") {
+      return "in_flight";
+    }
+    if (c.status.status === "unknown_awaiting_reconcile") {
+      awaitingReconcile = true;
+    }
+  }
+  if (awaitingReconcile) return "awaiting_reconcile";
+  if (readOnly) return "read_only";
+  return "ready";
+}
 
 function resolvedWorkId(disambiguation: DisambiguationState): string | null {
   if (disambiguation.kind === "single_work") return disambiguation.work_id;
@@ -68,6 +105,13 @@ export function InspectorPanel(props: InspectorPanelProps) {
     onClearWorkRating,
     onOpenMember,
     onSelectRelation,
+    actionCenter,
+    latestUndo,
+    undoInFlight,
+    onUndo,
+    highlightedMemberIds,
+    conflictMessage,
+    onReloadConflict,
     canWriteRating = true,
     writeDisabledReason,
     pendingRating = false,
@@ -126,7 +170,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
     );
   }
 
-  const workId = resolvedWorkId(detail.disambiguation);
+  const workId = snapshot.resolved_work_id ?? resolvedWorkId(detail.disambiguation);
   const lockedFields = detail.locked_fields ?? [];
   const relations = detail.relations ?? [];
   const fields = detail.fields ?? [];
@@ -138,6 +182,48 @@ export function InspectorPanel(props: InspectorPanelProps) {
   const effectiveDisabledReason = !canWriteRating
     ? (writeDisabledReason ?? "Rating writes are unavailable in this host")
     : humanizeRatingReason(snapshot.rating_disabled_reason);
+
+  const actionCommands = actionCenter ? Object.values(actionCenter.commands ?? {}) : [];
+  const effectiveUndo =
+    latestUndo !== undefined
+      ? latestUndo
+      : actionCenter?.latest_undo && (!workId || actionCenter.latest_undo.work_id === workId)
+        ? actionCenter.latest_undo
+        : null;
+  const undoReadOnly = Boolean(actionCenter?.read_only_ceiling) || !canWriteRating;
+  const undoBlockState = resolveInspectorUndoBlockState(
+    actionCommands,
+    undoReadOnly,
+    undoInFlight,
+  );
+  const effectiveUndoDisabled = undoBlockState !== "ready";
+  const effectiveUndoDisabledReason =
+    undoBlockState === "in_flight"
+      ? "Undo command already in flight"
+      : undoBlockState === "awaiting_reconcile"
+        ? "Previous undo outcome is awaiting reconciliation"
+        : undoBlockState === "read_only"
+          ? (writeDisabledReason ?? "Read-only ceiling active")
+          : null;
+
+  const actionConflictRecord =
+    !conflictMessage && workId
+      ? actionCommands.find(
+          (c) =>
+            c.target_entity_id === workId &&
+            c.status.status === "failed" &&
+            (c.status.error.code === "conflict" || c.status.error.code === "version_changed"),
+        )
+      : undefined;
+  const effectiveConflictMessage =
+    conflictMessage ??
+    (actionConflictRecord && actionConflictRecord.status.status === "failed"
+      ? actionConflictRecord.status.error.message
+      : null);
+
+  const highlightedSet = new Set(
+    highlightedMemberIds ?? snapshot.highlighted_member_ids ?? [],
+  );
 
   return (
     <aside
@@ -164,6 +250,64 @@ export function InspectorPanel(props: InspectorPanelProps) {
       </header>
 
       {renderThumbnail && <div className="trove-gallery-thumb">{renderThumbnail(detail)}</div>}
+
+      {effectiveConflictMessage && (
+        <div
+          className="trove-banner"
+          data-tone="error"
+          role="alert"
+          data-testid="inspector-conflict-banner"
+        >
+          <span>Version conflict: {effectiveConflictMessage}</span>
+          {onReloadConflict && (
+            <button
+              type="button"
+              className="trove-btn trove-btn-primary"
+              data-testid="inspector-conflict-reload-button"
+              onClick={onReloadConflict}
+            >
+              Reload latest
+            </button>
+          )}
+        </div>
+      )}
+
+      {effectiveUndo && onUndo && (
+        <div
+          className="trove-banner"
+          data-tone="accent"
+          role="status"
+          data-testid="inspector-undo-banner"
+        >
+          <span>
+            Restore {describeRating100(effectiveUndo.restore_rating100).label}
+          </span>
+          <button
+            type="button"
+            className="trove-btn trove-btn-primary"
+            disabled={effectiveUndoDisabled}
+            aria-disabled={effectiveUndoDisabled || undefined}
+            aria-busy={
+              undoBlockState === "in_flight" || undoBlockState === "awaiting_reconcile"
+                ? true
+                : undefined
+            }
+            title={effectiveUndoDisabledReason ?? undefined}
+            data-disabled-reason={effectiveUndoDisabledReason ?? undefined}
+            data-testid="inspector-undo-button"
+            onClick={() => {
+              if (effectiveUndoDisabled) return;
+              onUndo(normalizeUndoToken(effectiveUndo));
+            }}
+          >
+            {undoBlockState === "in_flight"
+              ? "Undoing…"
+              : undoBlockState === "awaiting_reconcile"
+                ? "Awaiting reconcile…"
+                : "Undo"}
+          </button>
+        </div>
+      )}
 
       {detail.disambiguation.kind === "orphan_file" && (
         <div
@@ -290,18 +434,36 @@ export function InspectorPanel(props: InspectorPanelProps) {
       {members.length > 0 && (
         <section aria-label="Work members" data-testid="inspector-members">
           <div className="trove-toolbar-group" style={{ flexDirection: "column", alignItems: "stretch" }}>
-            {members.map((member) => (
-              <button
-                key={member.binding_id}
-                type="button"
-                className="trove-btn"
-                style={{ justifyContent: "space-between" }}
-                onClick={() => onOpenMember?.(member)}
-              >
-                <span>{member.title}</span>
-                <span className="trove-badge">{member.media_kind}</span>
-              </button>
-            ))}
+            {members.map((member) => {
+              const isHighlighted =
+                highlightedSet.has(member.file_id) ||
+                highlightedSet.has(member.artifact_id) ||
+                highlightedSet.has(member.binding_id);
+              return (
+                <button
+                  key={member.binding_id}
+                  type="button"
+                  className={isHighlighted ? "trove-btn trove-member-highlighted" : "trove-btn"}
+                  style={{ justifyContent: "space-between" }}
+                  data-batch-highlighted={isHighlighted ? "true" : "false"}
+                  onClick={() => onOpenMember?.(member)}
+                >
+                  <span>{member.title}</span>
+                  <span className="trove-toolbar-group">
+                    {isHighlighted && (
+                      <span
+                        className="trove-badge"
+                        data-tone="accent"
+                        data-testid={`inspector-member-highlight-${member.binding_id}`}
+                      >
+                        New in batch
+                      </span>
+                    )}
+                    <span className="trove-badge">{member.media_kind}</span>
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </section>
       )}

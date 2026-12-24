@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { CapabilityButton } from "@trove/components";
+import { generateUuidV7 } from "./format.ts";
 import { normalizeItemVersion, normalizeViewSpec } from "./types.ts";
 import type {
   ActionScope,
@@ -35,6 +36,7 @@ export interface EditorActionOption {
 export interface ViewEditorPanelBaseProps {
   readonly onIntent: (intent: ViewEditorIntent) => void;
   readonly onConflictRebase?: (remoteVersion: ItemVersion, resolvedSpec: ViewSpec) => void;
+  readonly onReconcilePendingSaveAs?: () => void;
   readonly availableSources?: readonly ViewSourceKind[];
   readonly availableFields?: readonly EditorFieldOption[];
   readonly availableActions?: readonly EditorActionOption[];
@@ -125,18 +127,15 @@ function describePredicate(pred: AppPredicate | null | undefined): string {
   return `${pred.field} ${pred.op}${pred.value !== undefined ? ` ${JSON.stringify(pred.value)}` : ""}`;
 }
 
-function defaultCommandId(): string {
-  return `view-cmd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
 export function ViewEditorPanel(props: ViewEditorPanelProps) {
   const {
     onIntent,
     onConflictRebase,
+    onReconcilePendingSaveAs,
     availableSources = DEFAULT_SOURCES,
     availableFields = DEFAULT_FIELDS,
     availableActions = DEFAULT_ACTIONS,
-    createCommandId = defaultCommandId,
+    createCommandId = generateUuidV7,
     className,
   } = props;
 
@@ -262,6 +261,46 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
           <span>{phase.error.message}</span>
         </div>
       )}
+
+      {snapshot.pending_save_as && (() => {
+        const canReconcilePendingSaveAs =
+          permissions.can_write_views && phase.phase !== "saving";
+        const reconcileDisabledReason = !permissions.can_write_views
+          ? "Read-only permission: cannot reconcile pending Save As"
+          : phase.phase === "saving"
+            ? "Save operation currently in progress"
+            : null;
+        return (
+          <div
+            className="trove-banner"
+            data-tone="warning"
+            role="status"
+            data-testid="editor-pending-save-as-banner"
+          >
+            <span>
+              Pending Save As "{snapshot.pending_save_as.new_name}" (
+              <code>{snapshot.pending_save_as.command_id}</code>)
+              {snapshot.pending_save_as.reason ? ` — ${snapshot.pending_save_as.reason}` : ""}
+            </span>
+            <CapabilityButton
+              allowed={canReconcilePendingSaveAs}
+              disabledReason={reconcileDisabledReason}
+              variant="primary"
+              data-testid="editor-reconcile-save-as-button"
+              onClick={() => {
+                if (!canReconcilePendingSaveAs) return;
+                if (onReconcilePendingSaveAs) {
+                  onReconcilePendingSaveAs();
+                } else {
+                  onIntent({ kind: "reconcile_pending_save_as" });
+                }
+              }}
+            >
+              Reconcile Save As
+            </CapabilityButton>
+          </div>
+        );
+      })()}
 
       {/* Source & invalidation impact */}
       <div className="trove-editor-section">
@@ -804,7 +843,17 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
               }
               variant="primary"
               data-testid="confirm-mount-changes-button"
-              onClick={() => onIntent({ kind: "confirm_mount_changes" })}
+              onClick={() =>
+                onIntent({
+                  kind: "confirm_mount_changes",
+                  ...(snapshot.preview_proposed_mount_digest
+                    ? { proposed_digest: snapshot.preview_proposed_mount_digest }
+                    : {}),
+                  ...(snapshot.base_version_digest
+                    ? { base_version_digest: snapshot.base_version_digest }
+                    : {}),
+                })
+              }
             >
               {snapshot.mount_changes_confirmed
                 ? "Mount changes confirmed"

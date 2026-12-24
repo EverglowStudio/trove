@@ -1,5 +1,6 @@
 import { CapabilityButton, describeRating100, StatusBadge } from "@trove/components";
 import type { ConnectionSyncStatus } from "@trove/components";
+import { generateUuidV7 } from "./format.ts";
 import { normalizeItemVersion, normalizeUndoToken } from "./types.ts";
 import type {
   ActionCenterSnapshot,
@@ -17,6 +18,7 @@ export interface ActionBarPanelBaseProps {
   readonly onRunAction?: (action: AvailableAction) => void;
   readonly onReloadConflict?: (record: ActionRecord) => void;
   readonly onUndo?: (token: UndoToken) => void;
+  readonly undoInFlight?: boolean;
   readonly createCommandId?: () => string;
   readonly syncStatus?: ConnectionSyncStatus;
   readonly className?: string;
@@ -24,8 +26,31 @@ export interface ActionBarPanelBaseProps {
 
 export type ActionBarPanelProps = SnapshotInputProps<ActionCenterSnapshot> & ActionBarPanelBaseProps;
 
-function defaultCommandId(): string {
-  return `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+type UndoBlockState = "ready" | "in_flight" | "awaiting_reconcile" | "read_only";
+
+function resolveUndoBlockState(
+  commands: readonly ActionRecord[],
+  readOnlyCeiling: boolean,
+  undoInFlightOverride?: boolean,
+): UndoBlockState {
+  if (undoInFlightOverride === true) return "in_flight";
+  let awaitingReconcile = false;
+  for (const c of commands) {
+    const isUndo =
+      c.undo_of_command_id != null ||
+      c.action_key === "work.undoRating" ||
+      c.action_key === "work.undo_rating";
+    if (!isUndo) continue;
+    if (c.status.status === "queued" || c.status.status === "pending") {
+      return "in_flight";
+    }
+    if (c.status.status === "unknown_awaiting_reconcile") {
+      awaitingReconcile = true;
+    }
+  }
+  if (awaitingReconcile) return "awaiting_reconcile";
+  if (readOnlyCeiling) return "read_only";
+  return "ready";
 }
 
 export function ActionBarPanel(props: ActionBarPanelProps) {
@@ -35,13 +60,28 @@ export function ActionBarPanel(props: ActionBarPanelProps) {
     onRunAction,
     onReloadConflict,
     onUndo,
-    createCommandId = defaultCommandId,
+    undoInFlight,
+    createCommandId = generateUuidV7,
     syncStatus,
     className,
   } = props;
 
   const snapshot = useSnapshotInput(props);
   const allCommands = Object.values(snapshot.commands ?? {});
+  const undoBlockState = resolveUndoBlockState(
+    allCommands,
+    Boolean(snapshot.read_only_ceiling),
+    undoInFlight,
+  );
+  const isUndoDisabled = undoBlockState !== "ready";
+  const undoDisabledReason =
+    undoBlockState === "in_flight"
+      ? "Undo command already in flight"
+      : undoBlockState === "awaiting_reconcile"
+        ? "Previous undo outcome is awaiting reconciliation"
+        : undoBlockState === "read_only"
+          ? "Read-only ceiling active"
+          : null;
   const pendingCommands = allCommands.filter(
     (c) => c.status.status === "queued" || c.status.status === "pending",
   );
@@ -115,8 +155,18 @@ export function ActionBarPanel(props: ActionBarPanelProps) {
           <button
             type="button"
             className="trove-btn trove-btn-primary"
+            disabled={isUndoDisabled}
+            aria-disabled={isUndoDisabled || undefined}
+            aria-busy={
+              undoBlockState === "in_flight" || undoBlockState === "awaiting_reconcile"
+                ? true
+                : undefined
+            }
+            title={undoDisabledReason ?? undefined}
+            data-disabled-reason={undoDisabledReason ?? undefined}
             data-testid="rating-undo-button"
             onClick={() => {
+              if (isUndoDisabled) return;
               const normalizedUndo = normalizeUndoToken(undo);
               if (onUndo) {
                 onUndo(normalizedUndo);
@@ -129,7 +179,11 @@ export function ActionBarPanel(props: ActionBarPanelProps) {
               }
             }}
           >
-            Undo
+            {undoBlockState === "in_flight"
+              ? "Undoing…"
+              : undoBlockState === "awaiting_reconcile"
+                ? "Awaiting reconcile…"
+                : "Undo"}
           </button>
         </div>
       )}

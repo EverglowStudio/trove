@@ -18,18 +18,23 @@ import {
   syncCommitStateToStatus,
   useSnapshotStore,
 } from "@trove/components";
+import type { StarRating } from "@trove/components";
 import {
   ActionBarPanel,
+  BatchSummaryCard,
   InspectorPanel,
   jobRowToProgressSnapshot,
   JobsActivityPanel,
   RatingWorkspacePanel,
+  resolveDistinctBatchFileCount,
+  resolveDistinctBatchWorkCount,
   ViewBrowserPanel,
 } from "@trove/panels";
 import type {
   ConnectionSnapshot,
   JobRowState,
   RatingFilterMode,
+  ViewRow,
   ViewThisBatchState,
 } from "@trove/panels";
 import {
@@ -37,9 +42,11 @@ import {
   describeHostCapabilities,
   formatJobIdentityKey,
 } from "./panel-bridge.js";
+import type { ChromeExtensionApiLike, ExtensionPanelBridge } from "./panel-bridge.js";
 
 export {
   ActionBarPanel,
+  BatchSummaryCard,
   CapabilityButton,
   CapabilityGate,
   connectionPhaseToStatus,
@@ -57,13 +64,15 @@ export {
   RatingControl,
   RatingWorkspacePanel,
   React,
+  resolveDistinctBatchFileCount,
+  resolveDistinctBatchWorkCount,
   StatusBadge,
   syncCommitStateToStatus,
   useSnapshotStore,
   ViewBrowserPanel,
 };
 
-type ExtensionBridge = ReturnType<typeof createExtensionPanelBridge>;
+type ExtensionBridge = ExtensionPanelBridge;
 
 const FILTER_OPTIONS: ReadonlyArray<{ readonly id: RatingFilterMode; readonly label: string }> = [
   { id: "all", label: "All" },
@@ -85,18 +94,6 @@ function latestSyncStatus(connection: ConnectionSnapshot | null) {
   return connectionPhaseToStatus(connection.phase);
 }
 
-function resolveDistinctFileCount(batch: ViewThisBatchState): number {
-  return batch.has_authoritative_summary
-    ? Math.max(batch.imported_file_total, batch.imported_file_ids.length)
-    : batch.imported_file_ids.length;
-}
-
-function resolveDistinctWorkCount(batch: ViewThisBatchState): number {
-  return batch.has_authoritative_summary
-    ? Math.max(batch.imported_work_total, batch.imported_work_ids.length)
-    : batch.imported_work_ids.length;
-}
-
 function jobIdentityPayload(job: JobRowState) {
   return {
     node_id: job.node_id,
@@ -106,189 +103,11 @@ function jobIdentityPayload(job: JobRowState) {
   };
 }
 
-function ExtensionBatchSummaryCard({
-  batch,
-  canViewJobResults,
-  jobResultsDisabledReason,
-  onRecheck,
-  onClose,
-  onOpenBatchWorks,
-}: {
-  readonly batch: ViewThisBatchState;
-  readonly canViewJobResults: boolean;
-  readonly jobResultsDisabledReason: string | null;
-  readonly onRecheck: () => void;
-  readonly onClose: () => void;
-  readonly onOpenBatchWorks?: (workIds: readonly string[], fileIds: readonly string[], batch: ViewThisBatchState) => void;
-}) {
-  const distinctFiles = resolveDistinctFileCount(batch);
-  const distinctWorks = resolveDistinctWorkCount(batch);
-
-  return (
-    <section
-      className="trove-batch-summary"
-      aria-label="View this batch summary"
-      data-testid="view-this-batch-panel"
-      data-batch-status={batch.status}
-      data-batch-coverage={batch.coverage}
-    >
-      <header className="trove-toolbar-group" style={{ justifyContent: "space-between" }}>
-        <div className="trove-toolbar-group">
-          <strong>Batch results · {batch.run_command_id}</strong>
-          <span
-            className="trove-badge"
-            data-testid="batch-status-badge"
-            data-tone={
-              batch.status === "ready"
-                ? "success"
-                : batch.status === "results_expired" || batch.status === "missing_mapping"
-                  ? "error"
-                  : batch.status === "sync_lag" || batch.status === "unowned"
-                    ? "warning"
-                    : "neutral"
-            }
-          >
-            {batch.status}
-          </span>
-        </div>
-        <button
-          type="button"
-          className="trove-btn trove-btn-quiet"
-          aria-label="Close batch summary"
-          onClick={onClose}
-        >
-          ×
-        </button>
-      </header>
-
-      <div className="trove-batch-counts">
-        <div className="trove-batch-stat" data-testid="batch-files-count">
-          <span className="trove-batch-stat-label">Imported Files (distinct)</span>
-          <span className="trove-batch-stat-value">{distinctFiles}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-works-count">
-          <span className="trove-batch-stat-label">Imported Works (distinct)</span>
-          <span className="trove-batch-stat-value">{distinctWorks}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-processed-count">
-          <span className="trove-batch-stat-label">Processed</span>
-          <span className="trove-batch-stat-value">{batch.processed_count}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-confirmed-skips-count">
-          <span className="trove-batch-stat-label">Confirmed skipped</span>
-          <span className="trove-batch-stat-value">{batch.confirmed_skip_count}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-skipped-count">
-          <span className="trove-batch-stat-label">Skipped</span>
-          <span className="trove-batch-stat-value">{batch.skipped_count}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-quarantined-count">
-          <span className="trove-batch-stat-label">Quarantined</span>
-          <span className="trove-batch-stat-value">{batch.quarantined_count}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-failed-count">
-          <span className="trove-batch-stat-label">Failed</span>
-          <span className="trove-batch-stat-value">{batch.failed_count}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-unchanged-count">
-          <span className="trove-batch-stat-label">Unchanged</span>
-          <span className="trove-batch-stat-value">{batch.unchanged_count}</span>
-        </div>
-      </div>
-
-      {batch.status === "sync_lag" && (
-        <div
-          className="trove-banner"
-          data-tone="warning"
-          role="status"
-          data-testid="batch-sync-lag-notice"
-        >
-          <span>
-            SyncLag: {batch.sync_lag_file_ids.length} imported file(s) have not arrived in your
-            local replica yet. Task completion and local visibility are tracked separately.
-          </span>
-          <CapabilityButton
-            allowed={canViewJobResults}
-            disabledReason={jobResultsDisabledReason ?? "Batch results via Native Messaging requires a host version supporting job_results"}
-            data-testid="batch-recheck-sync-button"
-            onClick={onRecheck}
-          >
-            Recheck local sync
-          </CapabilityButton>
-        </div>
-      )}
-
-      {batch.status === "results_expired" && (
-        <div
-          className="trove-banner"
-          data-tone="error"
-          role="alert"
-          data-testid="batch-results-expired-notice"
-        >
-          <span>
-            ResultsExpired ({batch.coverage}): Receipt records for this job are no longer retained
-            on the execution node. Trove will not guess batch members from recent import dates.
-          </span>
-        </div>
-      )}
-
-      {batch.status === "unowned" && (
-        <div
-          className="trove-banner"
-          data-tone="warning"
-          role="status"
-          data-testid="batch-unowned-notice"
-        >
-          <span>
-            Unowned: {batch.unowned_file_ids.length} projected file(s) are visible locally but not
-            yet linked to any Work.
-          </span>
-          <CapabilityButton
-            allowed={canViewJobResults}
-            disabledReason={jobResultsDisabledReason ?? "Batch results via Native Messaging requires a host version supporting job_results"}
-            onClick={onRecheck}
-          >
-            Recheck Works
-          </CapabilityButton>
-        </div>
-      )}
-
-      {batch.status === "missing_mapping" && (
-        <div className="trove-banner" data-tone="error" role="alert">
-          <span>
-            MissingMapping: {batch.missing_mapping_targets.length} target(s) succeeded without a
-            durable file mapping.
-          </span>
-        </div>
-      )}
-
-      {batch.status === "empty" && (
-        <div className="trove-disabled-reason" data-testid="batch-empty-notice">
-          No new or updated projected files were imported in this batch.
-        </div>
-      )}
-
-      <div className="trove-toolbar-group">
-        {batch.status === "ready" && onOpenBatchWorks && (
-          <button
-            type="button"
-            className="trove-btn trove-btn-primary"
-            data-testid="batch-open-works-button"
-            onClick={() => onOpenBatchWorks(batch.imported_work_ids, batch.imported_file_ids, batch)}
-          >
-            Open {distinctWorks} imported {distinctWorks === 1 ? "Work" : "Works"}
-          </button>
-        )}
-      </div>
-    </section>
-  );
-}
-
 /**
  * Extension-aware JobsActivityPanel wrapper built on `@trove/components` `ProgressRow`
- * and `@trove/panels` `jobRowToProgressSnapshot`. Carries COMPLETE job identity
- * (`node_id`, `workspace_id`, `namespace`, `run_command_id`) on every control callback
- * and explicitly capability-gates `View batch` against `capabilities.job_results`.
+ * and `@trove/panels` `BatchSummaryCard` + `jobRowToProgressSnapshot`. Carries COMPLETE
+ * job identity (`node_id`, `workspace_id`, `namespace`, `run_command_id`) on every
+ * control callback and explicitly capability-gates `View batch` against `capabilities.job_results`.
  */
 type ExtensionActivityFilter = "all" | "active" | "capture" | "subscription" | "failed";
 
@@ -321,6 +140,15 @@ function ExtensionJobsActivityPanel({
   const meta = useSnapshotStore(bridge.stores.meta);
   const [filter, setFilter] = useState<ExtensionActivityFilter>("all");
 
+  const canQueryLibrary = meta.capabilities.canQueryLibrary;
+  const libraryDisabledReason = meta.capabilities.libraryDisabledReason;
+  const hasLibrarySurface = meta.isSidePanel || Boolean(onOpenBatchWorks);
+  const canOpenBatchWorks = canQueryLibrary && hasLibrarySurface;
+  const openBatchDisabledReason = !canQueryLibrary
+    ? libraryDisabledReason
+    : !hasLibrarySurface
+      ? "Open in Side Panel to browse batch works in library"
+      : null;
   const canControlJobs = meta.capabilities.canControlJobs;
   const controlDisabledReason = meta.capabilities.controlDisabledReason;
   const canViewJobResults = meta.capabilities.canViewJobResults;
@@ -411,10 +239,15 @@ function ExtensionJobsActivityPanel({
       )}
 
       {snapshot.view_this_batch && (
-        <ExtensionBatchSummaryCard
+        <BatchSummaryCard
           batch={snapshot.view_this_batch}
-          canViewJobResults={canViewJobResults}
-          jobResultsDisabledReason={jobResultsDisabledReason}
+          canRecheck={canViewJobResults}
+          recheckDisabledReason={
+            jobResultsDisabledReason ??
+            "Batch results via Native Messaging requires a host version supporting job_results"
+          }
+          canOpenBatchWorks={canOpenBatchWorks}
+          openBatchDisabledReason={openBatchDisabledReason}
           onRecheck={() => {
             void bridge.handleActivityIntent({ kind: "recheck_batch_local_visibility" });
           }}
@@ -422,6 +255,7 @@ function ExtensionJobsActivityPanel({
             void bridge.handleActivityIntent({ kind: "close_view_this_batch" });
           }}
           onOpenBatchWorks={(workIds, fileIds, batch) => {
+            if (!canOpenBatchWorks) return;
             bridge.openBatchWorks(workIds, fileIds, batch);
             onOpenBatchWorks?.(workIds, fileIds, batch);
           }}
@@ -477,7 +311,16 @@ function ExtensionJobsActivityPanel({
           {visibleJobs.map((job: JobRowState) => {
             const identity = jobIdentityPayload(job);
             const rowKey = formatJobIdentityKey(identity);
-            const baseSnap = jobRowToProgressSnapshot(job, canControlJobs, controlDisabledReason);
+            const supportsPause = job.supports_pause && (job.can_pause ?? true);
+            const supportsResume = job.supports_resume && (job.can_resume ?? true);
+            const supportsCancel = job.supports_cancel && (job.can_cancel ?? true);
+            const supportsRetry = job.supports_retry && (job.can_retry ?? true);
+            const baseSnap = jobRowToProgressSnapshot(
+              job,
+              canControlJobs,
+              controlDisabledReason,
+              supportsRetry,
+            );
             const progressSnap = {
               ...baseSnap,
               capabilities: {
@@ -517,45 +360,42 @@ function ExtensionJobsActivityPanel({
                       ...identity,
                     });
                   }}
-                  {...((job.supports_pause && (job.can_pause ?? true))
+                  {...(supportsPause
                     ? {
-                      onPause: () => {
-                        void bridge.handleActivityIntent({
-                          kind: "pause_job",
-                          ...identity,
-                        });
-                      },
-                    }
+                        onPause: () => {
+                          void bridge.handleActivityIntent({
+                            kind: "pause_job",
+                            ...identity,
+                          });
+                        },
+                      }
                     : {})}
-                  {...((job.supports_resume && (job.can_resume ?? true))
+                  {...(supportsResume
                     ? {
-                      onResume: () => {
-                        void bridge.handleActivityIntent({
-                          kind: "resume_job",
-                          ...identity,
-                        });
-                      },
-                    }
+                        onResume: () => {
+                          void bridge.handleActivityIntent({
+                            kind: "resume_job",
+                            ...identity,
+                          });
+                        },
+                      }
                     : {})}
-                  {...((job.supports_cancel && (job.can_cancel ?? true))
+                  {...(supportsCancel
                     ? {
-                      onCancel: () => {
-                        void bridge.handleActivityIntent({
-                          kind: "cancel_job",
-                          ...identity,
-                        });
-                      },
-                    }
+                        onCancel: () => {
+                          void bridge.handleActivityIntent({
+                            kind: "cancel_job",
+                            ...identity,
+                          });
+                        },
+                      }
                     : {})}
-                  {...((job.supports_retry && (job.can_retry ?? true))
+                  {...(supportsRetry
                     ? {
-                      onRetry: () => {
-                        void bridge.handleActivityIntent({
-                          kind: "retry_job",
-                          ...identity,
-                        });
-                      },
-                    }
+                        onRetry: () => {
+                          void bridge.controlJob("retry", identity);
+                        },
+                      }
                     : {})}
                   onViewBatch={() => {
                     void bridge.handleActivityIntent({
@@ -622,7 +462,7 @@ export function PopupSharedJobsPanel({
 }: {
   readonly bridge: ExtensionBridge;
   readonly compact?: boolean;
-  readonly onOpenBatchWorks?: (workIds: readonly string[], fileIds: readonly string[], batch: unknown) => void;
+  readonly onOpenBatchWorks?: (workIds: readonly string[], fileIds: readonly string[], batch: ViewThisBatchState) => void;
 }) {
   const connection = useSnapshotStore(bridge.stores.connection);
   const activity = useSnapshotStore(bridge.stores.activity);
@@ -666,6 +506,7 @@ export function SidePanelWorkspace({ bridge }: { readonly bridge: ExtensionBridg
   const meta = useSnapshotStore(bridge.stores.meta);
   const connection = useSnapshotStore(bridge.stores.connection);
   const activity = useSnapshotStore(bridge.stores.activity);
+  const actions = useSnapshotStore(bridge.stores.actions);
   const [showActivity, setShowActivity] = useState(true);
 
   const syncStatus = latestSyncStatus(connection);
@@ -772,6 +613,9 @@ export function SidePanelWorkspace({ bridge }: { readonly bridge: ExtensionBridg
           onIntent={(intent) => {
             void bridge.handleActionIntent(intent);
           }}
+          onReloadConflict={(record) => {
+            void bridge.reloadConflict(record.target_entity_id, record.command_id);
+          }}
           {...(syncStatus ? { syncStatus } : {})}
         />
 
@@ -784,23 +628,71 @@ export function SidePanelWorkspace({ bridge }: { readonly bridge: ExtensionBridg
             canRate={canWriteRating}
             rateDisabledReason={writeDisabledReason}
             onRateRow={(row, stars) => {
-              if (row.work_id) void bridge.rateWork(row.work_id, stars);
+              if (!row.work_id) return;
+              void bridge.rateWork(row.work_id, stars, row.work_version ?? null, {
+                rowId: row.row_id,
+                ...(row.current_rating100 !== undefined ? { previousRating100: row.current_rating100 } : {}),
+              });
             }}
             onClearRowRating={(row) => {
-              if (row.work_id) void bridge.clearWorkRating(row.work_id);
+              if (!row.work_id) return;
+              void bridge.clearWorkRating(row.work_id, row.work_version ?? null, {
+                rowId: row.row_id,
+                ...(row.current_rating100 !== undefined ? { previousRating100: row.current_rating100 } : {}),
+              });
+            }}
+            onRunRowAction={(row: ViewRow, action, payload) => {
+              if (!row.work_id) return;
+              const input = payload as { readonly kind?: string; readonly stars?: number } | undefined;
+              const rowOpts = {
+                rowId: row.row_id,
+                ...(row.current_rating100 !== undefined ? { previousRating100: row.current_rating100 } : {}),
+              };
+              if (
+                action.key === "work.rate" &&
+                input?.kind === "stars" &&
+                typeof input.stars === "number" &&
+                input.stars >= 1 &&
+                input.stars <= 5
+              ) {
+                void bridge.rateWork(row.work_id, input.stars as StarRating, row.work_version ?? null, rowOpts);
+              } else if (
+                (action.key === "work.rate" && input?.kind === "clear") ||
+                action.key === "work.clearRating" ||
+                action.key === "work.clear_rating"
+              ) {
+                void bridge.clearWorkRating(row.work_id, row.work_version ?? null, rowOpts);
+              }
             }}
           />
 
           <InspectorPanel
             store={bridge.stores.inspector}
+            actionCenter={actions}
             onIntent={(intent) => {
               void bridge.handleInspectorIntent(intent);
             }}
             onRateWork={(workId, stars, expectedVersion) => {
-              void bridge.rateWork(workId, stars, expectedVersion);
+              const snap = bridge.stores.inspector.getSnapshot();
+              const rowId = snap.target?.row_id ?? null;
+              const previousRating100 = snap.detail?.rating100;
+              void bridge.rateWork(workId, stars, expectedVersion ?? null, {
+                ...(rowId ? { rowId } : {}),
+                ...(previousRating100 !== undefined ? { previousRating100 } : {}),
+              });
             }}
             onClearWorkRating={(workId, expectedVersion) => {
-              void bridge.clearWorkRating(workId, expectedVersion);
+              const snap = bridge.stores.inspector.getSnapshot();
+              const rowId = snap.target?.row_id ?? null;
+              const previousRating100 = snap.detail?.rating100;
+              void bridge.clearWorkRating(workId, expectedVersion ?? null, {
+                ...(rowId ? { rowId } : {}),
+                ...(previousRating100 !== undefined ? { previousRating100 } : {}),
+              });
+            }}
+            onReloadConflict={() => {
+              const snap = bridge.stores.inspector.getSnapshot();
+              void bridge.reloadConflict(snap.target?.work_id ?? null);
             }}
             canWriteRating={canWriteRating}
             writeDisabledReason={writeDisabledReason}
@@ -818,17 +710,21 @@ export function SidePanelWorkspace({ bridge }: { readonly bridge: ExtensionBridg
   );
 }
 
+function resolveChromeApi(): ChromeExtensionApiLike | undefined {
+  return (globalThis as { readonly chrome?: ChromeExtensionApiLike }).chrome;
+}
+
 export function mountExtensionSharedPanels({
   doc = globalThis.document,
   win = globalThis.window,
-  api = globalThis.chrome,
+  api = resolveChromeApi(),
   bridge: providedBridge,
   isSidePanel: explicitSidePanel,
   syncInitial = true,
 }: {
   readonly doc?: Document;
   readonly win?: Window & typeof globalThis;
-  readonly api?: typeof globalThis.chrome;
+  readonly api?: ChromeExtensionApiLike;
   readonly bridge?: ExtensionBridge;
   readonly isSidePanel?: boolean;
   readonly syncInitial?: boolean;
@@ -908,7 +804,7 @@ if (
   typeof window !== "undefined" &&
   typeof document !== "undefined" &&
   typeof Element !== "undefined" &&
-  typeof chrome !== "undefined" &&
+  typeof resolveChromeApi() !== "undefined" &&
   document.getElementById("shared-jobs-activity-root") instanceof Element
 ) {
   mountExtensionSharedPanels();

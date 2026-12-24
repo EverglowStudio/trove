@@ -68,3 +68,79 @@ export type {
   SplitDividerProps,
   VirtualListHeaderProps,
 } from "./LayoutPrimitives.tsx";
+
+export {
+  buildVirtualListLayout,
+  computeVirtualRange,
+  computeWindowShiftCompensation,
+  VirtualizedList,
+} from "./VirtualizedList.tsx";
+export type {
+  BuildVirtualListLayoutOptions,
+  ComputeVirtualRangeOptions,
+  VirtualizedListProps,
+  VirtualListLayout,
+  VirtualListLayoutEntry,
+  VirtualListSection,
+  VirtualRangeResult,
+  VirtualRestoreAnchor,
+  VirtualViewportChange,
+  WindowShiftCompensationInput,
+  WindowShiftCompensationResult,
+} from "./VirtualizedList.tsx";
+
+export {
+  computeGridMetrics,
+  computeGridShiftCompensation,
+  computeGridVirtualRange,
+  VirtualizedGrid,
+} from "./VirtualizedGrid.tsx";
+export type {
+  ComputeGridMetricsOptions,
+  ComputeGridVirtualRangeOptions,
+  GridShiftCompensationInput,
+  GridShiftCompensationResult,
+  VirtualGridMetrics,
+  VirtualGridRangeResult,
+  VirtualizedGridProps,
+} from "./VirtualizedGrid.tsx";
+
+export {
+  applySplitDragPreview,
+  computePaneDropZone,
+  resolveSplitBounds,
+  SplitPaneTree,
+} from "./SplitPaneTree.tsx";
+export type {
+  ComputedDivider,
+  ComputedLayout,
+  ComputedPaneLayout,
+  ComputedPaneRect,
+  DegradationState,
+  DropEdge,
+  LayoutRect,
+  PaneDegradation,
+  PaneDropZone,
+  PaneNode,
+  SplitAxis,
+  SplitDividerMetrics,
+  SplitDragPreview,
+  SplitPaneRenderMeta,
+  SplitPaneTreeProps,
+  StackedGroupRect,
+  StackedSubtree,
+} from "./SplitPaneTree.tsx";
+
+export {
+  nextSidebarPinState,
+  partitionSidebarTabs,
+  SidebarNav,
+} from "./SidebarNav.tsx";
+export type {
+  FixedBottomEntry,
+  FixedBottomEntryKind,
+  JobsBadge,
+  SidebarNavProps,
+  SidebarPinState,
+  WorkspaceTabSummary,
+} from "./SidebarNav.tsx";

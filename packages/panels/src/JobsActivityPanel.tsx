@@ -10,6 +10,7 @@ import type {
   StageMeterSnapshot,
   StatusBadgeKind,
 } from "@trove/components";
+import { BatchSummaryCard } from "./BatchSummaryCard.tsx";
 import type {
   ActivityIntent,
   ActivitySnapshot,
@@ -30,6 +31,11 @@ export interface JobsActivityPanelBaseProps {
     fileIds: readonly string[],
     batch: ViewThisBatchState,
   ) => void;
+  readonly onRecheckBatch?: () => void;
+  readonly canRecheckBatch?: boolean;
+  readonly recheckBatchDisabledReason?: string | null;
+  readonly canOpenBatchWorks?: boolean;
+  readonly openBatchDisabledReason?: string | null;
   readonly onRetryJob?: (job: JobRowState) => void;
   readonly onPauseJob?: (job: JobRowState) => void;
   readonly onResumeJob?: (job: JobRowState) => void;
@@ -105,6 +111,7 @@ export function jobRowToProgressSnapshot(
   job: JobRowState,
   canControlJobs = true,
   controlDisabledReason?: string | null,
+  hasRetryHandler = true,
 ): ProgressSnapshot {
   const targets = Object.values(job.targets).map(mapJobTarget);
   const primaryUnit = job.progress.stage_meters[0]?.unit ?? "bytes";
@@ -149,7 +156,7 @@ export function jobRowToProgressSnapshot(
       canPause: canControlJobs && supportsPause,
       canResume: canControlJobs && supportsResume,
       canCancel: canControlJobs && supportsCancel,
-      canRetry: canControlJobs && supportsRetry,
+      canRetry: canControlJobs && supportsRetry && hasRetryHandler,
       canViewBatch: true,
       disabledReasons: {
         pause: !canControlJobs
@@ -169,211 +176,16 @@ export function jobRowToProgressSnapshot(
   };
 }
 
-function resolveDistinctFileCount(batch: ViewThisBatchState): number {
-  return batch.has_authoritative_summary
-    ? Math.max(batch.imported_file_total, batch.imported_file_ids.length)
-    : batch.imported_file_ids.length;
-}
-
-function resolveDistinctWorkCount(batch: ViewThisBatchState): number {
-  return batch.has_authoritative_summary
-    ? Math.max(batch.imported_work_total, batch.imported_work_ids.length)
-    : batch.imported_work_ids.length;
-}
-
-function ViewThisBatchCard({
-  batch,
-  onIntent,
-  onOpenBatchWorks,
-}: {
-  readonly batch: ViewThisBatchState;
-  readonly onIntent: (intent: ActivityIntent) => void;
-  readonly onOpenBatchWorks?: (
-    workIds: readonly string[],
-    fileIds: readonly string[],
-    batch: ViewThisBatchState,
-  ) => void;
-}) {
-  const distinctFiles = resolveDistinctFileCount(batch);
-  const distinctWorks = resolveDistinctWorkCount(batch);
-
-  return (
-    <section
-      className="trove-batch-summary"
-      aria-label="View this batch summary"
-      data-testid="view-this-batch-panel"
-      data-batch-status={batch.status}
-      data-batch-coverage={batch.coverage}
-    >
-      <header className="trove-toolbar-group" style={{ justifyContent: "space-between" }}>
-        <div className="trove-toolbar-group">
-          <strong>Batch results · {batch.run_command_id}</strong>
-          <span
-            className="trove-badge"
-            data-testid="batch-status-badge"
-            data-tone={
-              batch.status === "ready"
-                ? "success"
-                : batch.status === "results_expired" || batch.status === "missing_mapping"
-                  ? "error"
-                  : batch.status === "sync_lag" || batch.status === "unowned"
-                    ? "warning"
-                    : "neutral"
-            }
-          >
-            {batch.status}
-          </span>
-        </div>
-        <button
-          type="button"
-          className="trove-btn trove-btn-quiet"
-          aria-label="Close batch summary"
-          onClick={() => onIntent({ kind: "close_view_this_batch" })}
-        >
-          ×
-        </button>
-      </header>
-
-      {/* Distinct File count vs Distinct Work count MUST stay strictly separate (D06) */}
-      <div className="trove-batch-counts">
-        <div className="trove-batch-stat" data-testid="batch-files-count">
-          <span className="trove-batch-stat-label">Imported Files (distinct)</span>
-          <span className="trove-batch-stat-value">{distinctFiles}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-works-count">
-          <span className="trove-batch-stat-label">Imported Works (distinct)</span>
-          <span className="trove-batch-stat-value">{distinctWorks}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-processed-count">
-          <span className="trove-batch-stat-label">Processed</span>
-          <span className="trove-batch-stat-value">{batch.processed_count}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-confirmed-skips-count">
-          <span className="trove-batch-stat-label">Confirmed skipped</span>
-          <span className="trove-batch-stat-value">{batch.confirmed_skip_count}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-skipped-count">
-          <span className="trove-batch-stat-label">Skipped</span>
-          <span className="trove-batch-stat-value">{batch.skipped_count}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-quarantined-count">
-          <span className="trove-batch-stat-label">Quarantined</span>
-          <span className="trove-batch-stat-value">{batch.quarantined_count}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-failed-count">
-          <span className="trove-batch-stat-label">Failed</span>
-          <span className="trove-batch-stat-value">{batch.failed_count}</span>
-        </div>
-        <div className="trove-batch-stat" data-testid="batch-unchanged-count">
-          <span className="trove-batch-stat-label">Unchanged</span>
-          <span className="trove-batch-stat-value">{batch.unchanged_count}</span>
-        </div>
-      </div>
-
-      {batch.status === "sync_lag" && (
-        <div
-          className="trove-banner"
-          data-tone="warning"
-          role="status"
-          data-testid="batch-sync-lag-notice"
-        >
-          <span>
-            SyncLag: {batch.sync_lag_file_ids.length} imported file(s) have not arrived in your
-            local replica yet. Task completion and local visibility are tracked separately.
-          </span>
-          <button
-            type="button"
-            className="trove-btn"
-            data-testid="batch-recheck-sync-button"
-            onClick={() => onIntent({ kind: "recheck_batch_local_visibility" })}
-          >
-            Recheck local sync
-          </button>
-        </div>
-      )}
-
-      {batch.status === "results_expired" && (
-        <div
-          className="trove-banner"
-          data-tone="error"
-          role="alert"
-          data-testid="batch-results-expired-notice"
-        >
-          <span>
-            ResultsExpired ({batch.coverage}): Receipt records for this job are no longer retained
-            on the execution node. Trove will not guess batch members from recent import dates.
-          </span>
-        </div>
-      )}
-
-      {batch.status === "unowned" && (
-        <div
-          className="trove-banner"
-          data-tone="warning"
-          role="status"
-          data-testid="batch-unowned-notice"
-        >
-          <span>
-            Unowned: {batch.unowned_file_ids.length} projected file(s) are visible locally but not
-            yet linked to any Work.
-          </span>
-          <button
-            type="button"
-            className="trove-btn"
-            onClick={() => onIntent({ kind: "recheck_batch_local_visibility" })}
-          >
-            Recheck Works
-          </button>
-        </div>
-      )}
-
-      {batch.status === "missing_mapping" && (
-        <div className="trove-banner" data-tone="error" role="alert">
-          <span>
-            MissingMapping: {batch.missing_mapping_targets.length} target(s) succeeded without a
-            durable file mapping.
-          </span>
-        </div>
-      )}
-
-      {batch.status === "empty" && (
-        <div className="trove-disabled-reason" data-testid="batch-empty-notice">
-          No new or updated projected files were imported in this batch.
-        </div>
-      )}
-
-      <div className="trove-toolbar-group">
-        {batch.status === "ready" && onOpenBatchWorks && (
-          <button
-            type="button"
-            className="trove-btn trove-btn-primary"
-            data-testid="batch-open-works-button"
-            onClick={() =>
-              onOpenBatchWorks(batch.imported_work_ids, batch.imported_file_ids, batch)
-            }
-          >
-            Open {distinctWorks} imported {distinctWorks === 1 ? "Work" : "Works"}
-          </button>
-        )}
-        {batch.has_more && (
-          <button
-            type="button"
-            className="trove-btn"
-            onClick={() => onIntent({ kind: "load_next_batch_results_page" })}
-          >
-            Load more results
-          </button>
-        )}
-      </div>
-    </section>
-  );
-}
-
 export function JobsActivityPanel(props: JobsActivityPanelProps) {
   const {
     onIntent,
     connection,
     onOpenBatchWorks,
+    onRecheckBatch,
+    canRecheckBatch = true,
+    recheckBatchDisabledReason,
+    canOpenBatchWorks = true,
+    openBatchDisabledReason,
     onRetryJob,
     onPauseJob,
     onResumeJob,
@@ -552,9 +364,22 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
       )}
 
       {snapshot.view_this_batch && (
-        <ViewThisBatchCard
+        <BatchSummaryCard
           batch={snapshot.view_this_batch}
-          onIntent={onIntent}
+          onClose={() => onIntent({ kind: "close_view_this_batch" })}
+          onRecheck={
+            onRecheckBatch ??
+            (() => onIntent({ kind: "recheck_batch_local_visibility" }))
+          }
+          onLoadMore={() => onIntent({ kind: "load_next_batch_results_page" })}
+          canRecheck={canRecheckBatch}
+          {...(recheckBatchDisabledReason !== undefined
+            ? { recheckDisabledReason: recheckBatchDisabledReason }
+            : {})}
+          canOpenBatchWorks={canOpenBatchWorks}
+          {...(openBatchDisabledReason !== undefined
+            ? { openBatchDisabledReason }
+            : {})}
           {...(onOpenBatchWorks ? { onOpenBatchWorks } : {})}
         />
       )}
@@ -575,7 +400,12 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
             return (
               <ProgressRow
                 key={`${job.node_id}::${job.workspace_id}::${job.namespace}::${job.run_command_id}`}
-                snapshot={jobRowToProgressSnapshot(job, canControlJobs, controlDisabledReason)}
+                snapshot={jobRowToProgressSnapshot(
+                  job,
+                  canControlJobs,
+                  controlDisabledReason,
+                  Boolean(onRetryJob),
+                )}
                 expanded={job.expanded}
                 compact={compact}
                 onToggleExpand={(expanded) =>
@@ -612,12 +442,9 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
                           : onIntent({ kind: "cancel_job", run_command_id: job.run_command_id }),
                     }
                   : {})}
-                {...(supportsRetry
+                {...(supportsRetry && onRetryJob
                   ? {
-                      onRetry: () =>
-                        onRetryJob
-                          ? onRetryJob(job)
-                          : onIntent({ kind: "retry_job", run_command_id: job.run_command_id }),
+                      onRetry: () => onRetryJob(job),
                     }
                   : {})}
                 onViewBatch={() =>

@@ -1,0 +1,1738 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import { createMemoryStoreAdapter } from "@trove/components";
+import type { ComputedLayout, LayoutRect, WritableStoreAdapter } from "@trove/components";
+import {
+  ActionBarPanel,
+  InspectorPanel,
+  JobsActivityPanel,
+  routeChoiceToSubscriptionRoute,
+  RoutesPanel,
+  selectValueToSubscriptionRoute,
+  SubscriptionsPanel,
+  ViewBrowserPanel,
+  ViewEditorPanel,
+  WorkspaceShell,
+} from "../src/index.ts";
+import type {
+  ActionCenterSnapshot,
+  ActionIntent,
+  ActivityIntent,
+  ActivitySnapshot,
+  BatchViewOpenContext,
+  ConnectionSnapshot,
+  InspectorIntent,
+  InspectorSnapshot,
+  LayoutChrome,
+  MediaStageIntent,
+  MediaStageSnapshot,
+  RouteOpsIntent,
+  RouteOpsSnapshot,
+  SubscriptionOpsIntent,
+  SubscriptionOpsSnapshot,
+  TroveHostCapabilities,
+  TroveHostClient,
+  ViewEditorIntent,
+  ViewEditorSnapshot,
+  ViewIntent,
+  ViewSessionSnapshot,
+  WorkRatingContext,
+  WorkspaceIntent,
+  WorkspaceSnapshot,
+} from "../src/index.ts";
+import {
+  act,
+  fireEvent,
+  mountReact,
+  setControlValue,
+} from "../../components/tests/dom-harness.ts";
+import type { MountedRender } from "../../components/tests/dom-harness.ts";
+
+let activeMount: MountedRender | null = null;
+
+afterEach(() => {
+  activeMount?.cleanup();
+  activeMount = null;
+});
+
+async function flushMicrotasks(count = 6): Promise<void> {
+  for (let i = 0; i < count; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function makeBaseView(overrides: Partial<ViewSessionSnapshot> = {}): ViewSessionSnapshot {
+  return {
+    session_id: "vs-1",
+    view_id: "recent_imports",
+    title: "Recent Imports",
+    source_kind: "works",
+    generation: 1,
+    revision: 1,
+    phase: { phase: "ready" },
+    capabilities: {
+      can_search: true,
+      can_rate: true,
+      can_edit_view: true,
+      can_rerandomize: true,
+      supported_layouts: ["list", "gallery", "column"],
+    },
+    layout: "list",
+    sections: [],
+    rows: [],
+    selection: null,
+    has_previous: false,
+    has_next: false,
+    resident_page_count: 1,
+    total_rows: 0,
+    pending_actions: [],
+    search: {
+      is_active: false,
+      input_expanded: false,
+      query_text: "",
+      readiness: "ready",
+    },
+    list_columns: {
+      is_compact: false,
+      show_sticky_header: true,
+      available_width: 800,
+      min_wide_width: 500,
+      visible_columns: [
+        {
+          field_key: "work.title",
+          label: "Title",
+          width: 240,
+          min_width: 160,
+          sortable: true,
+          compact_priority: 0,
+        },
+      ],
+      overflow_to_inspector: [],
+    },
+    ...overrides,
+  };
+}
+
+function makeShellHarness(options: {
+  readonly viewRows?: ViewSessionSnapshot["rows"];
+  readonly viewLayout?: ViewSessionSnapshot["layout"];
+  readonly viewOverrides?: Partial<ViewSessionSnapshot>;
+  readonly mediaTargetWorkId?: string;
+  readonly focusedPaneId?: string;
+  readonly stackedHiddenPaneIds?: readonly string[];
+  readonly capabilities?: Partial<TroveHostCapabilities>;
+  readonly resolveWorkRatingContext?: (workId: string) => Promise<WorkRatingContext | null> | WorkRatingContext | null;
+  readonly onApplyRefresh?: (sessionId: string) => Promise<void>;
+  readonly onOpenMediaIntent?: (sessionId: string, rowId: string) => void;
+} = {}) {
+  const workspaceIntents: WorkspaceIntent[] = [];
+  const viewIntents: Array<[string, ViewIntent]> = [];
+  const mediaIntents: Array<[string, MediaStageIntent]> = [];
+  const actionIntents: ActionIntent[] = [];
+  const inspectorIntents: Array<[string, InspectorIntent]> = [];
+  const rowActionCalls: Array<[string, string, string, string | undefined]> = [];
+  const openedBatchViews: Array<[string, BatchViewOpenContext]> = [];
+  const openedMediaSequences: Array<[string, string, string, number | null | undefined]> = [];
+  let allocSeq = 40;
+
+  const workspaceStore = createMemoryStoreAdapter<WorkspaceSnapshot>({
+    workspace_id: "ws-reg",
+    active_tab_id: "tab-split",
+    active_fixed_entry: null,
+    focused_pane_id: options.focusedPaneId ?? "pane-media",
+    active_audio_pane_id: "pane-media",
+    icon_only_tabs: ["recent_imports"],
+    normal_tabs: [],
+    unpinned_tabs: ["tab-split"],
+    fixed_bottom: [
+      { kind: "routes", title: "Routes" },
+      { kind: "jobs", title: "Activity", jobs_badge: { active_count: 0, has_error: false } },
+    ],
+    tabs: {
+      recent_imports: {
+        tab_id: "recent_imports",
+        title: "Recent Imports",
+        pin_state: "icon_only",
+        kind: { kind: "independent", view_id: "recent_imports" },
+        root: {
+          node: "leaf",
+          pane_id: "pane-indep",
+          kind: {
+            kind: "view",
+            session_id: "vs-indep",
+            context: { view_id: "recent_imports", layout: "list" },
+          },
+        },
+      },
+      "tab-split": {
+        tab_id: "tab-split",
+        title: "Split",
+        pin_state: "unpinned",
+        kind: { kind: "split", source_tab_id: "recent_imports", source_view_id: "recent_imports" },
+        root: {
+          node: "split",
+          id: "sp-1",
+          axis: "horizontal",
+          ratio: 0.35,
+          first: {
+            node: "leaf",
+            pane_id: "pane-view",
+            kind: {
+              kind: "view",
+              session_id: "vs-1",
+              context: { view_id: "recent_imports", layout: options.viewLayout ?? "list" },
+            },
+          },
+          second: {
+            node: "leaf",
+            pane_id: "pane-media",
+            kind: {
+              kind: "media",
+              binding: {
+                title: "Video Clip.mp4",
+                row_id: "row-player",
+                work_id: options.mediaTargetWorkId ?? "work-player",
+                file_id: "file-player",
+                expected_hash: "hash-player",
+                expected_size: 2048,
+                media_kind: "video",
+              },
+              position_ms: 5000,
+              is_playing: false,
+              was_playing_before_leave: false,
+              player_pinned: false,
+              volume: 1,
+              user_muted: false,
+            },
+          },
+        },
+      },
+    },
+    closed: false,
+  });
+
+  const connectionStore = createMemoryStoreAdapter<ConnectionSnapshot>({
+    node_id: "node-1",
+    workspace_id: "ws-reg",
+    route_generation: 1,
+    phase: "connected",
+    capabilities: {
+      local_library: true,
+      local_management: true,
+      remote_media: true,
+      remote_management: true,
+      search_ready: true,
+    },
+    sync_commits: {},
+    reconciling_commands: [],
+    closed: false,
+  });
+
+  const actionCenterStore = createMemoryStoreAdapter<ActionCenterSnapshot>({
+    commands: {},
+    active_by_entity: {},
+    unresolved_count: 0,
+    closed: false,
+  });
+
+  const activityStore = createMemoryStoreAdapter<ActivitySnapshot>({
+    node_id: "node-1",
+    workspace_id: "ws-reg",
+    jobs: [],
+    has_more: false,
+    badge: { active_count: 0, has_error: false },
+    active_observation_counts: {},
+    view_this_batch: null,
+    loading: false,
+    closed: false,
+  });
+
+  const subscriptionsStore = createMemoryStoreAdapter<SubscriptionOpsSnapshot>({
+    node_id: "node-1",
+    workspace_id: "ws-reg",
+    groups: [],
+    loading_groups: false,
+    closed: false,
+  });
+
+  const routesStore = createMemoryStoreAdapter<RouteOpsSnapshot>({
+    node_id: "node-1",
+    catalog: {
+      generation: 1,
+      direct_enabled: true,
+      active_leases: 0,
+      queued_leases: 0,
+      closed: false,
+      candidate_pending: false,
+      subscriptions: [],
+      nodes: [],
+      pools: [],
+    },
+    provider_overrides: {},
+    frozen_run_routes: {},
+    refreshing_subscriptions: [],
+    loading: false,
+    closed: false,
+  });
+
+  const viewEditorStore = createMemoryStoreAdapter<ViewEditorSnapshot | null>(null);
+
+  const viewStores = new Map<string, WritableStoreAdapter<ViewSessionSnapshot>>();
+  const mediaStores = new Map<string, WritableStoreAdapter<MediaStageSnapshot>>();
+  const inspectorStores = new Map<string, WritableStoreAdapter<InspectorSnapshot>>();
+
+  const getViewStore = (sessionId: string) => {
+    let store = viewStores.get(sessionId);
+    if (!store) {
+      store = createMemoryStoreAdapter(
+        makeBaseView({
+          session_id: sessionId,
+          layout: options.viewLayout ?? "list",
+          rows: options.viewRows ?? [],
+          ...options.viewOverrides,
+        }),
+      );
+      viewStores.set(sessionId, store);
+    }
+    return store;
+  };
+
+  const getMediaStageStore = (paneId: string) => {
+    let store = mediaStores.get(paneId);
+    if (!store) {
+      store = createMemoryStoreAdapter<MediaStageSnapshot>({
+        pane_id: paneId,
+        media_generation: 1,
+        current_target: {
+          session_id: "vs-1",
+          query_generation: 1,
+          row_id: "row-player",
+          title: "Video Clip.mp4",
+          work_id: options.mediaTargetWorkId ?? "work-player",
+          artifact_id: "art-player",
+          binding_id: "bind-player",
+          file_id: "file-player",
+          expected_hash: "hash-player",
+          expected_size: 2048,
+          media_kind: "video",
+        },
+        group_index: 0,
+        member_index: 0,
+        playback_state: { state: "paused" },
+        playback_intent: "paused",
+        position_ms: 5000,
+        duration_ms: 60000,
+        volume: 1,
+        user_muted: false,
+        last_rendered_frame_generation: 1,
+        close_phase: { phase: "idle" },
+      });
+      mediaStores.set(paneId, store);
+    }
+    return store;
+  };
+
+  const getInspectorStore = (paneId: string) => {
+    let store = inspectorStores.get(paneId);
+    if (!store) {
+      store = createMemoryStoreAdapter<InspectorSnapshot>({
+        generation: 1,
+        phase: { phase: "empty" },
+        can_preview: false,
+        can_rate: false,
+      });
+      inspectorStores.set(paneId, store);
+    }
+    return store;
+  };
+
+  const capabilities: TroveHostCapabilities = {
+    canReadLibrary: true,
+    canWriteLibrary: true,
+    canWriteViews: true,
+    canPublishMounts: true,
+    canLocalManagement: true,
+    canRemoteManagement: true,
+    canManageSubscriptions: true,
+    canManageRoutes: true,
+    canControlJobs: true,
+    canViewActivity: true,
+    canPlayMedia: true,
+    readOnlyCeiling: false,
+    ...options.capabilities,
+  };
+
+  const hiddenSet = new Set(options.stackedHiddenPaneIds ?? []);
+
+  const client: TroveHostClient = {
+    hostKind: "test",
+    capabilities,
+    workspaceStore,
+    connectionStore,
+    actionCenterStore,
+    activityStore,
+    subscriptionsStore,
+    routesStore,
+    viewEditorStore,
+    getViewStore,
+    getMediaStageStore,
+    getInspectorStore,
+    ...(options.resolveWorkRatingContext
+      ? { resolveWorkRatingContext: options.resolveWorkRatingContext }
+      : {}),
+
+    async dispatchWorkspace(intent) {
+      workspaceIntents.push(intent);
+      const curr = workspaceStore.getSnapshot();
+      if (intent.kind === "select_tab") {
+        workspaceStore.setSnapshot({ ...curr, active_tab_id: intent.tab_id, active_fixed_entry: null });
+      } else if (intent.kind === "select_fixed_bottom") {
+        workspaceStore.setSnapshot({ ...curr, active_fixed_entry: intent.entry });
+      } else if (intent.kind === "focus_pane") {
+        workspaceStore.setSnapshot({ ...curr, focused_pane_id: intent.pane_id });
+      } else if (intent.kind === "select_stacked_pane") {
+        const tab = curr.tabs[intent.tab_id];
+        if (tab) {
+          workspaceStore.setSnapshot({
+            ...curr,
+            tabs: {
+              ...curr.tabs,
+              [intent.tab_id]: {
+                ...tab,
+                stacked_selections: {
+                  ...(tab.stacked_selections ?? {}),
+                  [intent.split_id]: intent.pane_id,
+                },
+              },
+            },
+          });
+        }
+      } else if (intent.kind === "add_view_tab") {
+        allocSeq += 1;
+        const paneId = `pane-${allocSeq}`;
+        const sessionId = `vs-${allocSeq}`;
+        workspaceStore.setSnapshot({
+          ...curr,
+          active_tab_id: intent.select ? intent.tab_id : curr.active_tab_id,
+          active_fixed_entry: intent.select ? null : curr.active_fixed_entry,
+          focused_pane_id: intent.select ? paneId : curr.focused_pane_id,
+          unpinned_tabs: [...curr.unpinned_tabs, intent.tab_id],
+          tabs: {
+            ...curr.tabs,
+            [intent.tab_id]: {
+              tab_id: intent.tab_id,
+              title: intent.title,
+              pin_state: "unpinned",
+              kind: { kind: "independent", view_id: intent.view_id },
+              root: {
+                node: "leaf",
+                pane_id: paneId,
+                kind: {
+                  kind: "view",
+                  session_id: sessionId,
+                  context: { view_id: intent.view_id, layout: intent.layout },
+                },
+              },
+            },
+          },
+        });
+      }
+    },
+
+    computeWorkspaceLayout(bounds: LayoutRect, _chrome?: Partial<LayoutChrome>): ComputedLayout {
+      const ws = workspaceStore.getSnapshot();
+      const tab = ws.tabs[ws.active_tab_id];
+      if (tab && tab.root.node === "split") {
+        const stackedActive = tab.stacked_selections?.[tab.root.id];
+        const isStacked = hiddenSet.size > 0 || Boolean(stackedActive);
+        const viewHidden = stackedActive
+          ? stackedActive !== "pane-view"
+          : hiddenSet.has("pane-view");
+        const mediaHidden = stackedActive
+          ? stackedActive !== "pane-media"
+          : hiddenSet.has("pane-media");
+
+        return {
+          content_bounds: bounds,
+          panes: {
+            "pane-view": {
+              pane_id: "pane-view",
+              frame: isStacked ? bounds : { x: 0, y: 0, width: 350, height: bounds.height },
+              content_frame: isStacked
+                ? { x: 0, y: 36, width: bounds.width, height: bounds.height - 36 }
+                : { x: 0, y: 36, width: 350, height: bounds.height - 36 },
+              degradation: {
+                collapsed_search_and_secondary_tools: false,
+                collapsed_secondary_list_columns: false,
+                collapsed_distant_ancestor_columns: false,
+                stacked_hidden: viewHidden,
+              },
+            },
+            "pane-media": {
+              pane_id: "pane-media",
+              frame: isStacked ? bounds : { x: 351, y: 0, width: bounds.width - 351, height: bounds.height },
+              content_frame: isStacked ? bounds : { x: 351, y: 0, width: bounds.width - 351, height: bounds.height },
+              degradation: {
+                collapsed_search_and_secondary_tools: false,
+                collapsed_secondary_list_columns: false,
+                collapsed_distant_ancestor_columns: false,
+                stacked_hidden: mediaHidden,
+              },
+            },
+          },
+          dividers: isStacked
+            ? []
+            : [{ split_id: "sp-1", axis: "horizontal", frame: { x: 350, y: 0, width: 1, height: bounds.height } }],
+          degradation: {
+            any_search_collapsed: false,
+            any_list_columns_collapsed: false,
+            any_ancestor_columns_collapsed: false,
+            stacked_subtrees: isStacked
+              ? [
+                  {
+                    split_id: "sp-1",
+                    pane_ids: ["pane-view", "pane-media"],
+                    active_pane_id: stackedActive ?? (viewHidden ? "pane-media" : "pane-view"),
+                  },
+                ]
+              : [],
+          },
+        };
+      }
+      const leafId = tab?.root.node === "leaf" ? tab.root.pane_id : "pane-indep";
+      return {
+        content_bounds: bounds,
+        panes: {
+          [leafId]: {
+            pane_id: leafId,
+            frame: bounds,
+            content_frame: { x: 0, y: 36, width: bounds.width, height: bounds.height - 36 },
+            degradation: {
+              collapsed_search_and_secondary_tools: false,
+              collapsed_secondary_list_columns: false,
+              collapsed_distant_ancestor_columns: false,
+              stacked_hidden: false,
+            },
+          },
+        },
+        dividers: [],
+        degradation: {
+          any_search_collapsed: false,
+          any_list_columns_collapsed: false,
+          any_ancestor_columns_collapsed: false,
+          stacked_subtrees: [],
+        },
+      };
+    },
+
+    async openView() {},
+    async openBatchView(sessionId, ctx) {
+      openedBatchViews.push([sessionId, ctx]);
+    },
+    async dispatchView(sessionId, intent) {
+      viewIntents.push([sessionId, intent]);
+      if (intent.kind === "apply_refresh" && options.onApplyRefresh) {
+        await options.onApplyRefresh(sessionId);
+      } else if (intent.kind === "open_media" && options.onOpenMediaIntent) {
+        options.onOpenMediaIntent(sessionId, intent.row_id);
+      } else if (intent.kind === "enter_search") {
+        const s = getViewStore(sessionId);
+        const snap = s.getSnapshot();
+        s.setSnapshot({
+          ...snap,
+          search: { ...snap.search, is_active: true, input_expanded: true },
+        });
+      }
+    },
+    async setViewportAnchor() {},
+    async reloadViewDefinition() {},
+    async dispatchViewRowAction(sessionId, rowId, actionKey, payloadJson) {
+      rowActionCalls.push([sessionId, rowId, actionKey, payloadJson]);
+    },
+    async dispatchInspector(paneId, intent) {
+      inspectorIntents.push([paneId, intent]);
+    },
+    async dispatchActionCenter(intent) {
+      actionIntents.push(intent);
+    },
+    async dispatchMediaStage(paneId, intent) {
+      mediaIntents.push([paneId, intent]);
+    },
+    async openMediaSequenceFromView(paneId, sessionId, rowId, memberIndex) {
+      openedMediaSequences.push([paneId, sessionId, rowId, memberIndex]);
+    },
+    async openViewEditor() {},
+    async dispatchViewEditor() {},
+    async reconcilePendingSaveAs() {},
+    async closeViewEditor() {},
+    async dispatchActivity() {},
+    async dispatchSubscriptions() {},
+    async dispatchRoutes() {},
+  };
+
+  return {
+    client,
+    stores: {
+      workspaceStore,
+      actionCenterStore,
+      activityStore,
+      viewEditorStore,
+      getViewStore,
+      getMediaStageStore,
+      getInspectorStore,
+    },
+    logs: {
+      workspaceIntents,
+      viewIntents,
+      mediaIntents,
+      actionIntents,
+      inspectorIntents,
+      rowActionCalls,
+      openedBatchViews,
+      openedMediaSequences,
+    },
+  };
+}
+
+describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
+  // -------------------------------------------------------------------------
+  // P0-1: Authoritative expected_version & previous_rating100 for rating writes
+  // -------------------------------------------------------------------------
+  it("P0-1: player shortcut rating uses authoritative expected_version + previous_rating100 and refuses blind writes when version is missing", async () => {
+    // (a) Absent authoritative version -> MUST NOT submit a blind rating write!
+    const missingVersionHarness = makeShellHarness({
+      focusedPaneId: "pane-media",
+      mediaTargetWorkId: "work-unloaded",
+      viewRows: [
+        {
+          row_id: "row-no-ver",
+          work_id: "work-unloaded",
+          title: "Unloaded Version Work",
+          // work_version intentionally missing!
+        },
+      ],
+    });
+
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={missingVersionHarness.client}
+        renderMediaSurface={(ctx) => <div>{ctx.target.title}</div>}
+      />,
+    );
+
+    fireEvent(activeMount.document, "keydown", { key: "5" });
+    await flushMicrotasks();
+    expect(missingVersionHarness.logs.actionIntents).toHaveLength(0);
+
+    // Also verify view-focused catalog row lacking work_version refuses blind write!
+    act(() => {
+      missingVersionHarness.stores.workspaceStore.setSnapshot({
+        ...missingVersionHarness.stores.workspaceStore.getSnapshot(),
+        focused_pane_id: "pane-view",
+      });
+      missingVersionHarness.stores.getViewStore("vs-1").setSnapshot({
+        ...missingVersionHarness.stores.getViewStore("vs-1").getSnapshot(),
+        selection: "row-no-ver",
+      });
+    });
+    fireEvent(activeMount.document, "keydown", { key: "4" });
+    await flushMicrotasks();
+    expect(missingVersionHarness.logs.actionIntents).toHaveLength(0);
+    activeMount.cleanup();
+    activeMount = null;
+
+    // (b) Hydrated authoritative InspectorSnapshot supplies exact expected_version + previous_rating100!
+    const hydratedHarness = makeShellHarness({
+      focusedPaneId: "pane-media",
+      mediaTargetWorkId: "work-player",
+    });
+    hydratedHarness.stores.getInspectorStore("pane-view").setSnapshot({
+      generation: 3,
+      phase: { phase: "ready" },
+      can_preview: true,
+      can_rate: true,
+      resolved_work_id: "work-player",
+      resolved_binding_id: "bind-player-auth",
+      detail: {
+        title: "Video Clip",
+        media_count: 1,
+        rating100: 80,
+        locked_fields: [],
+        fields: [],
+        relations: [],
+        members: [],
+        disambiguation: {
+          kind: "single_work",
+          work_id: "work-player",
+          work_title: "Video Clip",
+          rating100: 80,
+        },
+        expected_version: [{ peer_id: "18446744073709551615", counter: 12 }],
+      },
+    });
+
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={hydratedHarness.client}
+        renderMediaSurface={(ctx) => <div>{ctx.target.title}</div>}
+      />,
+    );
+    fireEvent(activeMount.document, "keydown", { key: "5" });
+    await flushMicrotasks();
+
+    expect(hydratedHarness.logs.actionIntents).toHaveLength(1);
+    const rate = hydratedHarness.logs.actionIntents[0]!;
+    expect(rate.kind).toBe("rate_work");
+    if (rate.kind === "rate_work") {
+      expect(rate.work_id).toBe("work-player");
+      expect(rate.expected_version).toEqual([{ peer_id: "18446744073709551615", counter: 12 }]);
+      expect(rate.previous_rating100).toBe(80);
+      expect(rate.binding_id).toBe("bind-player-auth");
+      expect(rate.input).toEqual({ kind: "stars", stars: 5 });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-1: Rust externally-tagged SubscriptionRoute wire serialization
+  // -------------------------------------------------------------------------
+  it("P1-1: serializes SubscriptionConfig.route_policy as exact Rust externally-tagged enum JSON", () => {
+    expect(routeChoiceToSubscriptionRoute({ kind: "inherit" })).toBe("inherit");
+    expect(routeChoiceToSubscriptionRoute({ kind: "local" })).toBe("local");
+    expect(routeChoiceToSubscriptionRoute({ kind: "direct" })).toBe("direct");
+    expect(routeChoiceToSubscriptionRoute({ kind: "node", node_id: "rn-tokyo" })).toEqual({
+      node: "rn-tokyo",
+    });
+    expect(routeChoiceToSubscriptionRoute({ kind: "pool", pool_id: "pool-jp" })).toEqual({
+      pool: "pool-jp",
+    });
+    expect(selectValueToSubscriptionRoute("node:rn-osaka")).toEqual({ node: "rn-osaka" });
+    expect(selectValueToSubscriptionRoute("pool:pool-jp")).toEqual({ pool: "pool-jp" });
+
+    const intents: SubscriptionOpsIntent[] = [];
+    const subSnap: SubscriptionOpsSnapshot = {
+      node_id: "node-1",
+      workspace_id: "ws-1",
+      groups: [
+        {
+          provider_id: "provider.alpha",
+          label: "Alpha",
+          plugin_available: true,
+          authorized: true,
+          total_subscription_count: 0,
+          supports_paid_sync: false,
+          route_ready: true,
+          accounts: [],
+          entries: [],
+          has_more: false,
+          loading_page: false,
+        },
+      ],
+      loading_groups: false,
+      closed: false,
+    };
+    const routesSnap: RouteOpsSnapshot = {
+      node_id: "node-1",
+      catalog: {
+        generation: 1,
+        direct_enabled: true,
+        active_leases: 0,
+        queued_leases: 0,
+        closed: false,
+        candidate_pending: false,
+        subscriptions: [],
+        nodes: [{ id: "rn-tokyo", name: "Tokyo", enabled: true, subscription_id: "f1" }],
+        pools: [{ id: "pool-jp", node_ids: ["rn-tokyo"], selected_node: "rn-tokyo" }],
+      },
+      provider_overrides: {},
+      frozen_run_routes: {},
+      refreshing_subscriptions: [],
+      loading: false,
+      closed: false,
+    };
+
+    activeMount = mountReact(
+      <SubscriptionsPanel
+        snapshot={subSnap}
+        routes={routesSnap}
+        createCommandId={() => "cmd-sub-1"}
+        onIntent={(i) => intents.push(i)}
+      />,
+    );
+
+    fireEvent(
+      activeMount.container.querySelector('[data-testid="subscription-group-add-provider.alpha"]')!,
+      "click",
+    );
+    setControlValue(
+      activeMount.container.querySelector('[data-testid="sub-drawer-title"]') as HTMLInputElement,
+      "Artist X",
+    );
+    setControlValue(
+      activeMount.container.querySelector('[data-testid="sub-drawer-external-id"]') as HTMLInputElement,
+      "artist-x",
+    );
+    setControlValue(
+      activeMount.container.querySelector('[data-testid="sub-drawer-route"]') as HTMLSelectElement,
+      "node:rn-tokyo",
+    );
+    fireEvent(activeMount.container.querySelector('[data-testid="sub-drawer-save"]')!, "click");
+
+    const createIntent = intents.find((i) => i.kind === "create_subscription");
+    expect(createIntent).toBeDefined();
+    if (createIntent && createIntent.kind === "create_subscription") {
+      const wire = JSON.parse(JSON.stringify(createIntent.draft.config)) as Record<string, unknown>;
+      expect(wire.route_policy).toEqual({ node: "rn-tokyo" });
+      expect(wire).not.toHaveProperty("route_policy.kind");
+      expect(wire.parent_item_id).toBeNull();
+      expect(wire.account_ref).toBeNull();
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-2: RoutesPanel omits forbidden command_id on deny_unknown_fields intents
+  // -------------------------------------------------------------------------
+  it("P1-2: RoutesPanel emits exact Rust RouteOpsIntent shapes with zero unknown fields", () => {
+    const intents: RouteOpsIntent[] = [];
+    activeMount = mountReact(
+      <RoutesPanel
+        snapshot={{
+          node_id: "node-1",
+          catalog: {
+            generation: 2,
+            direct_enabled: true,
+            active_leases: 0,
+            queued_leases: 0,
+            closed: false,
+            candidate_pending: false,
+            subscriptions: [],
+            nodes: [{ id: "rn-1", name: "Relay 1", enabled: true, subscription_id: "sub-1" }],
+            pools: [{ id: "pool-1", node_ids: ["rn-1"], selected_node: "rn-1" }],
+          },
+          provider_overrides: { "provider.alpha": { kind: "node", node_id: "rn-1" } },
+          frozen_run_routes: {},
+          refreshing_subscriptions: [],
+          loading: false,
+          closed: false,
+        }}
+        providers={[{ provider_id: "provider.alpha", label: "Alpha" }]}
+        onIntent={(i) => intents.push(i)}
+      />,
+    );
+
+    setControlValue(
+      activeMount.container.querySelector('[data-testid="route-override-select-provider.alpha"]') as HTMLSelectElement,
+      "pool:pool-1",
+    );
+    fireEvent(
+      activeMount.container.querySelector('[data-testid="route-override-clear-provider.alpha"]')!,
+      "click",
+    );
+
+    expect(intents).toEqual([
+      {
+        kind: "set_provider_override",
+        provider_id: "provider.alpha",
+        route: { kind: "pool", pool_id: "pool-1" },
+      },
+      {
+        kind: "clear_provider_override",
+        provider_id: "provider.alpha",
+      },
+    ]);
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-3: Never fabricate nonexistent Rust management intents (delete_subscription / retry_job)
+  // -------------------------------------------------------------------------
+  it("P1-3: SubscriptionsPanel omits Delete without callback and JobsActivityPanel omits Retry without callback", () => {
+    const subIntents: SubscriptionOpsIntent[] = [];
+    activeMount = mountReact(
+      <SubscriptionsPanel
+        snapshot={{
+          node_id: "node-1",
+          workspace_id: "ws-1",
+          groups: [
+            {
+              provider_id: "provider.alpha",
+              label: "Alpha",
+              plugin_available: true,
+              authorized: true,
+              total_subscription_count: 1,
+              supports_paid_sync: false,
+              route_ready: true,
+              accounts: [],
+              entries: [
+                {
+                  subscription_id: "sub-1",
+                  revision: 1,
+                  draft: {
+                    kind: "public_identity",
+                    title: "Sub 1",
+                    external_id: { namespace: "provider.alpha", value: "s1" },
+                    source_provider: "provider.alpha",
+                    config: {
+                      enabled: true,
+                      interval_secs: 3600,
+                      execution_node_id: "node-1",
+                      parent_item_id: null,
+                      account_ref: null,
+                    },
+                  },
+                  effective_route: { source: "unconfigured", ready: false },
+                  settled_quarantine_count: 0,
+                },
+              ],
+              has_more: false,
+              loading_page: false,
+            },
+          ],
+          loading_groups: false,
+          closed: false,
+        }}
+        onIntent={(i) => subIntents.push(i)}
+      />,
+    );
+    expect(activeMount.container.querySelector('[data-testid="sub-delete-sub-1"]')).toBeNull();
+
+    const actIntents: ActivityIntent[] = [];
+    activeMount.rerender(
+      <JobsActivityPanel
+        snapshot={{
+          node_id: "node-1",
+          workspace_id: "ws-1",
+          jobs: [
+            {
+              run_command_id: "job-failed-1",
+              namespace: "trove",
+              workspace_id: "ws-1",
+              node_id: "node-1",
+              name: "Failed Import",
+              provider_id: "provider.alpha",
+              progress: {
+                watermark: {
+                  attempt: 1,
+                  generation: 1,
+                  sequence: 1,
+                  stage_instance: 1,
+                  observation_id: "obs-1",
+                },
+                state: "failed",
+                phase: "failed",
+                completed: 0,
+                total_kind: "unknown",
+                bytes_retried: 0,
+                eta_basis: "overall",
+                waiting_reason: "none",
+                observation_stale: false,
+                targets_known: 1,
+                targets_done: 0,
+                targets_final: true,
+                last_sample_at_ms: 1000,
+                stage_meters: [],
+              },
+              expanded: false,
+              targets: {},
+              has_more_targets: false,
+              supports_pause: false,
+              supports_resume: false,
+              supports_cancel: false,
+              supports_retry: true,
+              can_retry: true,
+            },
+          ],
+          has_more: false,
+          badge: { active_count: 0, has_error: true },
+          active_observation_counts: {},
+          loading: false,
+          closed: false,
+        }}
+        onIntent={(i) => actIntents.push(i)}
+      />,
+    );
+    // Without explicit `onRetryJob` callback, Retry button MUST NOT render or dispatch nonexistent `retry_job`!
+    expect(activeMount.container.querySelector('[data-testid="progress-action-retry"]')).toBeNull();
+    expect(actIntents).toHaveLength(0);
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-4: ViewBrowserPanel uses apply_refresh; WorkspaceShell awaits refresh before dismiss_settled
+  // -------------------------------------------------------------------------
+  it("P1-4: dispatches exact apply_refresh and only calls dismiss_settled after conflict refresh succeeds", async () => {
+    const viewIntents: ViewIntent[] = [];
+    activeMount = mountReact(
+      <ViewBrowserPanel
+        snapshot={makeBaseView({
+          refresh_notice: { notice: "cursor_invalidated" },
+          phase: { phase: "stale" },
+        })}
+        onIntent={(i) => viewIntents.push(i)}
+      />,
+    );
+    fireEvent(
+      activeMount.container.querySelector('[data-testid="refresh-notice"] button')!,
+      "click",
+    );
+    expect(viewIntents).toEqual([{ kind: "apply_refresh" }]);
+    activeMount.cleanup();
+    activeMount = null;
+
+    // WorkspaceShell conflict reload: (a) failed refresh keeps banner & skips dismiss_settled
+    let shouldFailRefresh = true;
+    let resolveRefresh!: () => void;
+    const harness = makeShellHarness({
+      onApplyRefresh: async () => {
+        await new Promise<void>((resolve, reject) => {
+          resolveRefresh = () => {
+            if (shouldFailRefresh) {
+              reject(new Error("network offline"));
+            } else {
+              resolve();
+            }
+          };
+        });
+      },
+    });
+    harness.stores.actionCenterStore.setSnapshot({
+      commands: {
+        "cmd-conflict-1": {
+          command_id: "cmd-conflict-1",
+          category: "work_write",
+          action_key: "work.rate",
+          target_entity_id: "work-1",
+          frozen: { target_entity_id: "work-1", params: { stars: 4 } },
+          idempotent_reconcilable: true,
+          status: {
+            status: "failed",
+            error: { code: "conflict", message: "Version mismatch" },
+          },
+          created_at_ms: 10,
+          updated_at_ms: 20,
+        },
+      },
+      active_by_entity: {},
+      unresolved_count: 0,
+      closed: false,
+    });
+
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={harness.client}
+        renderMediaSurface={(ctx) => <div>{ctx.target.title}</div>}
+      />,
+    );
+
+    const reloadBtn = activeMount.container.querySelector('[data-testid="action-conflict-reload"]')!;
+    fireEvent(reloadBtn, "click");
+    // While refresh is still in-flight, dismiss_settled MUST NOT have been dispatched yet!
+    expect(harness.logs.viewIntents).toContainEqual(["vs-1", { kind: "apply_refresh" }]);
+    expect(harness.logs.actionIntents.some((i) => i.kind === "dismiss_settled")).toBe(false);
+
+    // Reject refresh -> dismiss_settled MUST NOT fire!
+    resolveRefresh();
+    await flushMicrotasks();
+    expect(harness.logs.actionIntents.some((i) => i.kind === "dismiss_settled")).toBe(false);
+
+    // Retry with succeeding refresh -> dismiss_settled fires AFTER refresh completes!
+    shouldFailRefresh = false;
+    fireEvent(reloadBtn, "click");
+    expect(harness.logs.actionIntents.some((i) => i.kind === "dismiss_settled")).toBe(false);
+    resolveRefresh();
+    await flushMicrotasks();
+    expect(harness.logs.actionIntents).toContainEqual({
+      kind: "dismiss_settled",
+      command_id: "cmd-conflict-1",
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-5: openBatchView uses Rust workspace's allocated vs-N session_id
+  // -------------------------------------------------------------------------
+  it("P1-5: openBatchView uses exact Rust-allocated vs-N session_id from AddViewTab (never fabricated vs-batch-*)", async () => {
+    const harness = makeShellHarness();
+    harness.stores.workspaceStore.setSnapshot({
+      ...harness.stores.workspaceStore.getSnapshot(),
+      active_fixed_entry: "jobs",
+    });
+    harness.stores.activityStore.setSnapshot({
+      ...harness.stores.activityStore.getSnapshot(),
+      view_this_batch: {
+        run_command_id: "run-999",
+        coverage: "complete",
+        status: "ready",
+        processed_count: 2,
+        added_projected_files: 2,
+        updated_projected_files: 0,
+        unchanged_count: 0,
+        confirmed_skip_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        quarantined_count: 0,
+        directory_count: 0,
+        total_targets: 2,
+        imported_file_total: 2,
+        imported_work_total: 1,
+        has_authoritative_summary: true,
+        imported_file_ids: ["f1", "f2"],
+        imported_work_ids: ["w1"],
+        missing_mapping_targets: [],
+        unowned_file_ids: [],
+        sync_lag_file_ids: [],
+        has_more: false,
+      },
+    });
+
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={harness.client}
+        renderMediaSurface={(ctx) => <div>{ctx.target.title}</div>}
+      />,
+    );
+
+    fireEvent(activeMount.container.querySelector('[data-testid="batch-open-works-button"]')!, "click");
+    await flushMicrotasks();
+
+    const batchTab = harness.stores.workspaceStore.getSnapshot().tabs["batch:run-999"];
+    expect(batchTab).toBeDefined();
+    const allocatedSessionId =
+      batchTab?.root.node === "leaf" && batchTab.root.kind.kind === "view"
+        ? batchTab.root.kind.session_id
+        : null;
+    expect(allocatedSessionId).toBe("vs-41");
+    expect(harness.logs.openedBatchViews).toHaveLength(1);
+    expect(harness.logs.openedBatchViews[0]?.[0]).toBe(allocatedSessionId);
+    expect(harness.logs.openedBatchViews[0]?.[0]).not.toContain("vs-batch-");
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-6: Never splice cover media_ref with content binding & never forge directory media targets
+  // -------------------------------------------------------------------------
+  it("P1-6: resolves content binding without splicing cover media_ref and refuses media open on directory rows", async () => {
+    const harness = makeShellHarness({
+      focusedPaneId: "pane-view",
+      viewRows: [
+        {
+          row_id: "row-dir",
+          title: "Subfolder",
+          binding: { is_directory: true, directory_key: { id: "dir-1" } },
+        },
+        {
+          row_id: "row-work-with-cover",
+          work_id: "work-cover",
+          title: "Movie With Poster",
+          // Cover image file_id differs from actual video binding file_id!
+          media_ref: {
+            file_id: "file-cover-jpg",
+            expected_hash: "hash-cover-jpg",
+            expected_size: 1234,
+            media_type: "image/jpeg",
+            media_kind: "image",
+          },
+          binding: {
+            artifact_id: "art-movie",
+            binding_id: "bind-movie",
+            file_id: "file-movie-mp4",
+            expected_hash: "hash-movie-mp4",
+            expected_size: 9_000_000,
+            is_directory: false,
+          },
+        },
+      ],
+      onOpenMediaIntent: (sessionId, rowId) => {
+        if (rowId === "row-work-with-cover") {
+          const s = harness.stores.getViewStore(sessionId);
+          s.setSnapshot({
+            ...s.getSnapshot(),
+            resolved_media: {
+              session_id: sessionId,
+              query_generation: 1,
+              row_id: "row-work-with-cover",
+              title: "Movie With Poster",
+              work_id: "work-cover",
+              artifact_id: "art-movie",
+              binding_id: "bind-movie",
+              file_id: "file-movie-mp4",
+              expected_hash: "hash-movie-mp4",
+              expected_size: 9_000_000,
+              media_kind: "video",
+            },
+          });
+        }
+      },
+    });
+
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={harness.client}
+        renderMediaSurface={(ctx) => <div>{ctx.target.title}</div>}
+      />,
+    );
+
+    // 1. Double-clicking directory row MUST NOT dispatch open_media or double_click_media!
+    const dirRowEl = activeMount.container.querySelector('[data-row-id="row-dir"]')!;
+    fireEvent(dirRowEl, "dblclick");
+    await flushMicrotasks();
+    expect(harness.logs.workspaceIntents.some((i) => i.kind === "double_click_media")).toBe(false);
+    expect(harness.logs.viewIntents.some(([, i]) => i.kind === "open_media")).toBe(false);
+
+    // 2. Double-clicking real Work with separate cover uses Rust resolved_media (movie mp4, NEVER cover jpg!)
+    const workRowEl = activeMount.container.querySelector('[data-row-id="row-work-with-cover"]')!;
+    fireEvent(workRowEl, "dblclick");
+    await flushMicrotasks();
+    const dbl = harness.logs.workspaceIntents.find((i) => i.kind === "double_click_media");
+    expect(dbl).toBeDefined();
+    if (dbl && dbl.kind === "double_click_media") {
+      expect(dbl.media.file_id).toBe("file-movie-mp4");
+      expect(dbl.media.expected_hash).toBe("hash-movie-mp4");
+      expect(dbl.media.expected_size).toBe(9_000_000);
+      expect(dbl.media.media_kind).toBe("video");
+    }
+    expect(harness.logs.openedMediaSequences).toEqual([
+      ["pane-media", "vs-1", "row-work-with-cover", null],
+    ]);
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-7: Subscription OCC conflict Reload hydrates cleanly from fresh server snapshot
+  // -------------------------------------------------------------------------
+  it("P1-7: Subscription OCC conflict Reload waits for fresh server snapshot and resets form fields + baseRevision", () => {
+    const intents: SubscriptionOpsIntent[] = [];
+    const store = createMemoryStoreAdapter<SubscriptionOpsSnapshot>({
+      node_id: "node-1",
+      workspace_id: "ws-1",
+      groups: [
+        {
+          provider_id: "provider.alpha",
+          label: "Alpha",
+          plugin_available: true,
+          authorized: true,
+          total_subscription_count: 1,
+          supports_paid_sync: false,
+          route_ready: true,
+          accounts: [],
+          entries: [
+            {
+              subscription_id: "sub-1",
+              revision: 4,
+              draft: {
+                kind: "public_identity",
+                title: "Initial Title",
+                external_id: { namespace: "provider.alpha", value: "c1" },
+                source_provider: "provider.alpha",
+                config: {
+                  enabled: true,
+                  interval_secs: 3600,
+                  execution_node_id: "node-1",
+                  parent_item_id: null,
+                  account_ref: null,
+                },
+              },
+              effective_route: { source: "unconfigured", ready: false },
+              settled_quarantine_count: 0,
+            },
+          ],
+          has_more: false,
+          loading_page: false,
+        },
+      ],
+      loading_groups: false,
+      closed: false,
+    });
+
+    activeMount = mountReact(
+      <SubscriptionsPanel store={store} createCommandId={() => "cmd-upd-1"} onIntent={(i) => intents.push(i)} />,
+    );
+
+    fireEvent(activeMount.container.querySelector('[data-testid="sub-edit-sub-1"]')!, "click");
+    setControlValue(
+      activeMount.container.querySelector('[data-testid="sub-drawer-title"]') as HTMLInputElement,
+      "Local Dirty Title",
+    );
+
+    // Concurrent server bump to rev 5 while local draft stays dirty in snapshot
+    act(() => {
+      const curr = store.getSnapshot();
+      const row = curr.groups[0]!.entries[0]!;
+      store.setSnapshot({
+        ...curr,
+        groups: [
+          {
+            ...curr.groups[0]!,
+            entries: [
+              {
+                ...row,
+                draft: { ...row.draft, title: "Local Dirty Title" },
+                draft_dirty: true,
+                draft_base_revision: 4,
+                draft_conflict: true,
+                server_revision: 5,
+              },
+            ],
+          },
+        ],
+      });
+    });
+
+    // Click Reload server draft -> dispatches discard_subscription_draft and disables Save until clean snapshot arrives!
+    fireEvent(
+      activeMount.container.querySelector('[data-testid="subscription-draft-reload-button"]')!,
+      "click",
+    );
+    expect(intents).toContainEqual({
+      kind: "discard_subscription_draft",
+      subscription_id: "sub-1",
+    });
+    expect(
+      (activeMount.container.querySelector('[data-testid="sub-drawer-save"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // Now Rust emits clean server snapshot (rev 5, title "Server Fresh Title", interval 7200, draft_dirty: false)
+    act(() => {
+      const curr = store.getSnapshot();
+      const row = curr.groups[0]!.entries[0]!;
+      store.setSnapshot({
+        ...curr,
+        groups: [
+          {
+            ...curr.groups[0]!,
+            entries: [
+              {
+                ...row,
+                revision: 5,
+                server_revision: 5,
+                draft_dirty: false,
+                draft_base_revision: null,
+                draft_conflict: false,
+                draft: {
+                  ...row.draft,
+                  title: "Server Fresh Title",
+                  config: {
+                    enabled: true,
+                    interval_secs: 7200,
+                    execution_node_id: "node-1",
+                    parent_item_id: null,
+                    account_ref: null,
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      });
+    });
+
+    expect(
+      (activeMount.container.querySelector('[data-testid="sub-drawer-title"]') as HTMLInputElement)
+        .value,
+    ).toBe("Server Fresh Title");
+    expect(
+      (activeMount.container.querySelector('[data-testid="sub-drawer-interval"]') as HTMLInputElement)
+        .value,
+    ).toBe("7200");
+
+    // Subsequent Save uses the refreshed server revision 5!
+    fireEvent(activeMount.container.querySelector('[data-testid="sub-drawer-save"]')!, "click");
+    const updateIntent = intents.find((i) => i.kind === "update_subscription");
+    expect(updateIntent).toBeDefined();
+    if (updateIntent && updateIntent.kind === "update_subscription") {
+      expect(updateIntent.expected_revision).toBe(5);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-8: Cmd/Ctrl+F focuses search input & narrow stacked panes never route shortcuts to hidden player
+  // -------------------------------------------------------------------------
+  it("P1-8: Cmd+F focuses search input and narrow stacked switch updates focus + blocks hidden player shortcuts", async () => {
+    const harness = makeShellHarness({
+      focusedPaneId: "pane-media",
+      stackedHiddenPaneIds: ["pane-media"], // Player pane is stacked-hidden; View pane is visible!
+    });
+
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={harness.client}
+        renderMediaSurface={(ctx) => <div>{ctx.target.title}</div>}
+      />,
+    );
+
+    // 1. Hidden media pane MUST NOT receive Space or ArrowDown shortcuts even while focused_pane_id is stale!
+    fireEvent(activeMount.document, "keydown", { key: " ", code: "Space" });
+    fireEvent(activeMount.document, "keydown", { key: "ArrowDown" });
+    expect(harness.logs.mediaIntents).toHaveLength(0);
+
+    // 2. Clicking stacked tab switcher dispatches BOTH select_stacked_pane AND focus_pane!
+    const stackBtn = activeMount.container.querySelector(
+      '[data-testid="stacked-tab-pane-view"]',
+    ) as HTMLButtonElement | null;
+    if (stackBtn) {
+      fireEvent(stackBtn, "click");
+      expect(harness.logs.workspaceIntents).toContainEqual({
+        kind: "select_stacked_pane",
+        tab_id: "tab-split",
+        split_id: "sp-1",
+        pane_id: "pane-view",
+      });
+      expect(harness.logs.workspaceIntents).toContainEqual({
+        kind: "focus_pane",
+        tab_id: "tab-split",
+        pane_id: "pane-view",
+      });
+    }
+
+    // 3. Cmd+F expands AND focuses the visible view pane's search <input>!
+    fireEvent(activeMount.document, "keydown", { key: "f", metaKey: true });
+    await flushMicrotasks();
+    const searchInput = activeMount.container.querySelector(
+      '[data-testid="view-search-input"]',
+    ) as HTMLInputElement | null;
+    expect(searchInput).not.toBeNull();
+    expect(activeMount.document.activeElement).toBe(searchInput);
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-9: Column mode & column search projection synchronize pane-local Inspector
+  // -------------------------------------------------------------------------
+  it("P1-9: Column mode column_select_entry and column search selection sync pane-local Inspector", () => {
+    const harness = makeShellHarness({
+      focusedPaneId: "pane-view",
+      viewLayout: "column",
+      viewOverrides: {
+        column_navigator: {
+          breadcrumb_collapsed_ancestors: [],
+          visible_column_indices: [0],
+          columns: [
+            {
+              column_index: 0,
+              title: "Root",
+              path: ["Root"],
+              generation: 1,
+              rows: [
+                {
+                  row_id: "col-file-1",
+                  work_id: "work-col-1",
+                  title: "Clip In Column.mp4",
+                  binding: {
+                    artifact_id: "art-col-1",
+                    binding_id: "bind-col-1",
+                    file_id: "file-col-1",
+                    expected_hash: "hash-col-1",
+                    expected_size: 4096,
+                    is_directory: false,
+                  },
+                },
+              ],
+              selection: null,
+              has_more: false,
+              loading: false,
+            },
+          ],
+        },
+      },
+    });
+
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={harness.client}
+        renderMediaSurface={(ctx) => <div>{ctx.target.title}</div>}
+      />,
+    );
+
+    const colRow = activeMount.container.querySelector('[data-row-id="col-file-1"]')!;
+    fireEvent(colRow, "click");
+    expect(harness.logs.viewIntents).toContainEqual([
+      "vs-1",
+      { kind: "column_select_entry", column_index: 0, row_id: "col-file-1" },
+    ]);
+    expect(harness.logs.inspectorIntents).toContainEqual([
+      "pane-view",
+      {
+        kind: "select",
+        target: {
+          row_id: "col-file-1",
+          item_id: null,
+          work_id: "work-col-1",
+          artifact_id: "art-col-1",
+          binding_id: "bind-col-1",
+          file_id: "file-col-1",
+          expected_hash: "hash-col-1",
+          expected_size: 4096,
+        },
+      },
+    ]);
+
+    // Column search projection selection also updates pane-local Inspector!
+    harness.logs.inspectorIntents.length = 0;
+    act(() => {
+      const vs = harness.stores.getViewStore("vs-1");
+      vs.setSnapshot({
+        ...vs.getSnapshot(),
+        column_navigator: null,
+        search: { is_active: true, input_expanded: false, query_text: "clip", readiness: "ready" },
+        rows: [
+          {
+            row_id: "search-hit-9",
+            work_id: "work-hit-9",
+            title: "Search Hit Clip",
+            binding: { file_id: "file-hit-9", expected_hash: "h9", expected_size: 512 },
+          },
+        ],
+      });
+    });
+    const searchRow = activeMount.container.querySelector('[data-row-id="search-hit-9"]')!;
+    fireEvent(searchRow, "click");
+    expect(harness.logs.inspectorIntents).toContainEqual([
+      "pane-view",
+      {
+        kind: "select",
+        target: {
+          row_id: "search-hit-9",
+          item_id: null,
+          work_id: "work-hit-9",
+          artifact_id: null,
+          binding_id: null,
+          file_id: "file-hit-9",
+          expected_hash: "h9",
+          expected_size: 512,
+        },
+      },
+    ]);
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-10: Built-in `work.rate` row action with `input: "stars"` sends JSON payload
+  // -------------------------------------------------------------------------
+  it("P1-10: built-in work.rate row action submits explicit Rust star/clear JSON payload via WorkspaceShell", () => {
+    const harness = makeShellHarness({
+      focusedPaneId: "pane-view",
+      viewRows: [
+        {
+          row_id: "row-r1",
+          work_id: "work-r1",
+          title: "Rateable Work",
+          available_actions: [
+            { key: "work.rate", scope: "row", enabled: true, input: "stars" },
+            { key: "work.clearRating", scope: "row", enabled: true },
+          ],
+        },
+      ],
+    });
+
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={harness.client}
+        renderMediaSurface={(ctx) => <div>{ctx.target.title}</div>}
+      />,
+    );
+
+    fireEvent(activeMount.container.querySelector('[data-testid="row-action-row-r1-work.rate"]')!, "click");
+    fireEvent(activeMount.container.querySelector('[data-testid="row-action-star-row-r1-5"]')!, "click");
+    expect(harness.logs.rowActionCalls).toContainEqual([
+      "vs-1",
+      "row-r1",
+      "work.rate",
+      JSON.stringify({ kind: "stars", stars: 5 }),
+    ]);
+
+    fireEvent(
+      activeMount.container.querySelector('[data-testid="row-action-row-r1-work.clearRating"]')!,
+      "click",
+    );
+    expect(harness.logs.rowActionCalls).toContainEqual([
+      "vs-1",
+      "row-r1",
+      "work.clearRating",
+      JSON.stringify({ kind: "clear" }),
+    ]);
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-11: Complete read-only & in-flight write gating across ActionBar, Inspector, ViewBrowser, ViewEditor
+  // -------------------------------------------------------------------------
+  it("P1-11: gates Undo on read_only_ceiling + unknown_awaiting_reconcile, closes random menu on revocation, and gates Save-As Reconcile", () => {
+    // (a) ActionBarPanel & InspectorPanel Undo disabled on read_only_ceiling AND unknown_awaiting_reconcile
+    const intents: ActionIntent[] = [];
+    const baseUndoToken = {
+      work_id: "work-1",
+      restore_rating100: 40,
+      confirmed_version: [{ peer_id: "1", counter: 3 }],
+      original_command_id: "cmd-orig",
+      retain_playback: false,
+    };
+
+    const reconcilingSnap: ActionCenterSnapshot = {
+      commands: {
+        "cmd-undo-uncertain": {
+          command_id: "cmd-undo-uncertain",
+          category: "work_write",
+          action_key: "work.undoRating",
+          target_entity_id: "work-1",
+          frozen: { target_entity_id: "work-1", params: {} },
+          idempotent_reconcilable: true,
+          undo_of_command_id: "cmd-orig",
+          status: { status: "unknown_awaiting_reconcile", reason: "disconnect" },
+          created_at_ms: 100,
+          updated_at_ms: 200,
+        },
+      },
+      active_by_entity: { "work-1": "cmd-undo-uncertain" },
+      unresolved_count: 1,
+      latest_undo: baseUndoToken,
+      closed: false,
+    };
+
+    activeMount = mountReact(
+      <ActionBarPanel snapshot={reconcilingSnap} onIntent={(i) => intents.push(i)} />,
+    );
+    const barUndoBtn = activeMount.container.querySelector(
+      '[data-testid="rating-undo-button"]',
+    ) as HTMLButtonElement;
+    expect(barUndoBtn.disabled).toBe(true);
+    expect(barUndoBtn.textContent).toBe("Awaiting reconcile…");
+
+    // Read-only ceiling also disables Undo!
+    activeMount.rerender(
+      <ActionBarPanel
+        snapshot={{
+          commands: {},
+          active_by_entity: {},
+          unresolved_count: 0,
+          latest_undo: baseUndoToken,
+          read_only_ceiling: true,
+          closed: false,
+        }}
+        onIntent={(i) => intents.push(i)}
+      />,
+    );
+    const roUndoBtn = activeMount.container.querySelector(
+      '[data-testid="rating-undo-button"]',
+    ) as HTMLButtonElement;
+    expect(roUndoBtn.disabled).toBe(true);
+    expect(roUndoBtn.getAttribute("data-disabled-reason")).toBe("Read-only ceiling active");
+
+    // InspectorPanel also disables Undo on read_only_ceiling and unknown_awaiting_reconcile
+    let inspectorUndos = 0;
+    const inspSnap: InspectorSnapshot = {
+      generation: 1,
+      phase: { phase: "ready" },
+      can_preview: true,
+      can_rate: true,
+      resolved_work_id: "work-1",
+      detail: {
+        title: "W1",
+        media_count: 1,
+        rating100: 80,
+        locked_fields: [],
+        fields: [],
+        relations: [],
+        members: [],
+        disambiguation: { kind: "single_work", work_id: "work-1", work_title: "W1" },
+      },
+    };
+    activeMount.rerender(
+      <InspectorPanel
+        snapshot={inspSnap}
+        actionCenter={reconcilingSnap}
+        onUndo={() => {
+          inspectorUndos += 1;
+        }}
+        onIntent={() => {}}
+      />,
+    );
+    expect(
+      (activeMount.container.querySelector('[data-testid="inspector-undo-button"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(inspectorUndos).toBe(0);
+
+    // (b) Open random-order rule menu in ViewBrowserPanel closes immediately when permission is revoked!
+    const multiRuleSnap = makeBaseView({
+      random_order_rules: [
+        { rule_key: "r1", order_index: 0, scope: [], seed_fingerprint: "1111" },
+        { rule_key: "r2", order_index: 1, scope: ["cluster"], seed_fingerprint: "2222" },
+      ],
+    });
+    activeMount.rerender(
+      <ViewBrowserPanel snapshot={multiRuleSnap} onIntent={() => {}} />,
+    );
+    fireEvent(activeMount.container.querySelector('[data-testid="view-rerandomize-button"]')!, "click");
+    expect(activeMount.container.querySelector('[data-testid="rerandomize-rule-menu"]')).not.toBeNull();
+
+    // Revoke write permission via read_only_ceiling -> menu MUST close immediately!
+    activeMount.rerender(
+      <ViewBrowserPanel
+        snapshot={{ ...multiRuleSnap, read_only_ceiling: true }}
+        onIntent={() => {}}
+      />,
+    );
+    expect(activeMount.container.querySelector('[data-testid="rerandomize-rule-menu"]')).toBeNull();
+
+    // (c) ViewEditorPanel pending Save As Reconcile button gated by write permissions AND saving phase!
+    const editorIntents: ViewEditorIntent[] = [];
+    const baseEditorSnap: ViewEditorSnapshot = {
+      original_item_id: "view-1",
+      phase: { phase: "editing" },
+      draft: {
+        version: 1,
+        name: "V1",
+        source: { kind: "Works" },
+        presentation: { layout: "list" },
+      },
+      dirty: false,
+      permissions: {
+        can_write_views: false,
+        can_publish_mounts: false,
+        granted_action_permissions: ["library.read"],
+        denied_field_keys: [],
+      },
+      validation_errors: [],
+      source_change_impact: {
+        invalid_predicate_fields: [],
+        invalid_groups: [],
+        invalid_order_indices: [],
+        invalid_presentation_fields: [],
+        invalid_inspector_fields: [],
+        invalid_actions: [],
+      },
+      invalidated_order_indices: [],
+      order_targets: [],
+      mount_plan_changed: false,
+      mount_confirmation_required: false,
+      mount_changes_confirmed: false,
+      pending_save_as: {
+        command_id: "cmd-sa-1",
+        new_name: "V1 Copy",
+        spec: {
+          version: 1,
+          name: "V1 Copy",
+          source: { kind: "Works" },
+          presentation: { layout: "list" },
+        },
+        awaiting_reconcile: true,
+      },
+    };
+
+    activeMount.rerender(
+      <ViewEditorPanel snapshot={baseEditorSnap} onIntent={(i) => editorIntents.push(i)} />,
+    );
+    const roReconcileBtn = activeMount.container.querySelector(
+      '[data-testid="editor-reconcile-save-as-button"]',
+    ) as HTMLButtonElement;
+    expect(roReconcileBtn.disabled).toBe(true);
+
+    // Writable editor in `saving` phase also disables Reconcile!
+    activeMount.rerender(
+      <ViewEditorPanel
+        snapshot={{
+          ...baseEditorSnap,
+          phase: { phase: "saving" },
+          permissions: { ...baseEditorSnap.permissions, can_write_views: true },
+        }}
+        onIntent={(i) => editorIntents.push(i)}
+      />,
+    );
+    const savingReconcileBtn = activeMount.container.querySelector(
+      '[data-testid="editor-reconcile-save-as-button"]',
+    ) as HTMLButtonElement;
+    expect(savingReconcileBtn.disabled).toBe(true);
+    expect(editorIntents).toHaveLength(0);
+  });
+});

@@ -5,6 +5,27 @@
     "": {
       "name": "@trove/workspace",
     },
+    "apps/electron": {
+      "name": "@trove/electron",
+      "version": "0.1.0",
+      "dependencies": {
+        "@trove/components": "workspace:*",
+        "@trove/media-ui": "workspace:*",
+        "@trove/panels": "workspace:*",
+        "react": "18.3.1",
+        "react-dom": "18.3.1",
+      },
+      "devDependencies": {
+        "@tailwindcss/vite": "4.3.3",
+        "@types/node": "24.13.3",
+        "@types/react": "18.3.31",
+        "@types/react-dom": "18.3.7",
+        "@vitejs/plugin-react": "6.1.1",
+        "tailwindcss": "4.3.3",
+        "typescript": "7.0.2",
+        "vite": "8.2.2",
+      },
+    },
     "apps/web": {
       "name": "@trove/web",
       "version": "0.1.0",
@@ -148,6 +169,8 @@
     "@tailwindcss/vite": ["@tailwindcss/vite@4.3.3", "https://repo.huaweicloud.com/repository/npm/@tailwindcss/vite/-/vite-4.3.3.tgz", { "dependencies": { "@tailwindcss/node": "4.3.3", "@tailwindcss/oxide": "4.3.3", "tailwindcss": "4.3.3" }, "peerDependencies": { "vite": "^5.2.0 || ^6 || ^7 || ^8" } }, "sha512-yYU8cogLeSh/ms2jh8Fj7jaba/EWa7Ja6GoUqYZaraEuCI5YS6ms6ObZgjjedm+jm6XZjdNRWBpPP6Z86oOxcw=="],
 
     "@trove/components": ["@trove/components@workspace:packages/components"],
+
+    "@trove/electron": ["@trove/electron@workspace:apps/electron"],
 
     "@trove/media-ui": ["@trove/media-ui@workspace:packages/media-ui"],
 

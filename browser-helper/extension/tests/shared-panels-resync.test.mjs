@@ -1350,12 +1350,21 @@ test("extension runtime & shared bundle contain ZERO WASM/WebAssembly/eval refer
   const forbidden = [
     ["Web", "Assembly"].join(""),
     [".wa", "sm"].join(""),
+    ["trove_", "ffi"].join(""),
     ["initMedia", "Bindings"].join(""),
     ["@trove/media-", "ui"].join(""),
   ];
-  const cspForbidden = [
+  const cspAndHostForbidden = [
     ["ev", "al("].join(""),
     ["new Func", "tion"].join(""),
+    ["from \"elec", "tron\""].join(""),
+    ["from 'elec", "tron'"].join(""),
+    ["require(\"elec", "tron\")"].join(""),
+    ["require('elec", "tron')"].join(""),
+    ["from \"no", "de:"].join(""),
+    ["from 'no", "de:"].join(""),
+    ["require(\"no", "de:"].join(""),
+    ["require('no", "de:"].join(""),
   ];
 
   let checkedFiles = 0;
@@ -1372,16 +1381,51 @@ test("extension runtime & shared bundle contain ZERO WASM/WebAssembly/eval refer
       );
     }
     if (entry.name === "shared-panels-bundle.js" || entry.name === "panel-bridge.js" || entry.name === "panel-app.tsx") {
-      for (const token of cspForbidden) {
+      for (const token of cspAndHostForbidden) {
         assert.equal(
           content.includes(token),
           false,
-          `MV3 CSP: ${entry.name} MUST NOT contain "${token}"`,
+          `MV3 CSP & host hygiene: ${entry.name} MUST NOT contain "${token}"`,
+        );
+      }
+      if (entry.name === "shared-panels-bundle.js") {
+        assert.doesNotMatch(
+          content,
+          /\bwasm\b/i,
+          `MV3 zero-WASM hygiene: ${entry.name} MUST NOT contain word-boundary wasm references`,
         );
       }
     }
   }
   assert.ok(checkedFiles >= 10);
+
+  for (const cssFile of ["shared-panels.css", "popup.css"]) {
+    const css = await readFile(new URL(cssFile, extRoot), "utf8");
+    assert.doesNotMatch(
+      css,
+      /^@(?:import\s+"tailwindcss"|source\s+")/m,
+      `${cssFile} must not contain unprocessed Tailwind directives`,
+    );
+    for (const token of [
+      "tailwindcss v4.",
+      "@layer theme",
+      "@layer utilities",
+      ".trove-batch-summary",
+      ".trove-batch-counts",
+      ".trove-vlist",
+      ".trove-vgrid",
+      ".trove-dropdown-menu",
+      ":has(.trove-dropdown-menu)",
+      ":last-child:not(:first-child)",
+    ]) {
+      assert.ok(css.includes(token), `${cssFile} must include compiled Tailwind/panel token ${token}`);
+    }
+    assert.match(
+      css,
+      /\.trove-vlist-item:has\(\.trove-dropdown-menu\)[\s\S]*?z-index:\s*50[\s\S]*?contain:\s*style[\s\S]*?overflow:\s*visible/,
+      `${cssFile} must elevate active VirtualizedList row stacking context above subsequent rows`,
+    );
+  }
 
   const popupHtml = await readFile(new URL("../popup.html", import.meta.url), "utf8");
   assert.doesNotMatch(popupHtml, /<script(?![^>]*\bsrc=)[^>]*>/i, "popup.html must have zero inline scripts");
@@ -6197,6 +6241,990 @@ test("extension pagination rescans cleanly when hash-ordered targets grow after 
     assert.deepEqual(missingC, [], "Job C MUST have zero missing targets after mid-flight growth (including File #70)");
     assert.deepEqual(Object.keys(getJob(JOB_C).targets), allTargetsC.map((x) => x.target_key));
     assert.equal(getJob(JOB_C).targets[missingTargetC.target_key].name, "file-c-070.jpg");
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+// ===========================================================================
+// 25. Shared @trove/panels Reuse, BatchSummaryCard Matrix, & Intent Hygiene
+// ===========================================================================
+
+test("panel-app.tsx imports & re-exports shared BatchSummaryCard from @trove/panels with zero duplicated card or removed intents", async () => {
+  const panelAppSource = await readFile(new URL("../panel-app.tsx", import.meta.url), "utf8");
+  const panelBridgeSource = await readFile(new URL("../panel-bridge.js", import.meta.url), "utf8");
+  const bundleSource = await readFile(new URL("../shared-panels-bundle.js", import.meta.url), "utf8");
+  const bundle = await loadSharedPanelsBundle();
+
+  assert.match(
+    panelAppSource,
+    /import\s*\{[\s\S]*\bBatchSummaryCard\b[\s\S]*\}\s*from\s*"@trove\/panels"/,
+    "panel-app.tsx must import shared BatchSummaryCard directly from @trove/panels",
+  );
+  assert.equal(
+    panelAppSource.includes("ExtensionBatchSummaryCard"),
+    false,
+    "panel-app.tsx must not retain duplicated ExtensionBatchSummaryCard",
+  );
+  assert.equal(
+    panelAppSource.includes("function resolveDistinctFileCount"),
+    false,
+    "panel-app.tsx must not duplicate resolveDistinctFileCount",
+  );
+  assert.equal(
+    panelAppSource.includes("function resolveDistinctWorkCount"),
+    false,
+    "panel-app.tsx must not duplicate resolveDistinctWorkCount",
+  );
+  assert.equal(
+    bundleSource.includes("ExtensionBatchSummaryCard"),
+    false,
+    "Rebuilt shared-panels-bundle.js must not contain ExtensionBatchSummaryCard",
+  );
+  assert.equal(typeof bundle.BatchSummaryCard, "function", "shared-panels-bundle.js must re-export BatchSummaryCard");
+  assert.equal(
+    typeof bundle.resolveDistinctBatchFileCount,
+    "function",
+    "shared-panels-bundle.js must re-export resolveDistinctBatchFileCount",
+  );
+  assert.equal(
+    typeof bundle.resolveDistinctBatchWorkCount,
+    "function",
+    "shared-panels-bundle.js must re-export resolveDistinctBatchWorkCount",
+  );
+
+  // Verify removed unsupported intents are absent from panel-app.tsx, panel-bridge.js, and bundle.
+  for (const [label, src] of [
+    ["panel-app.tsx", panelAppSource],
+    ["panel-bridge.js", panelBridgeSource],
+    ["shared-panels-bundle.js", bundleSource],
+  ]) {
+    assert.equal(src.includes('"retry_job"'), false, `${label} must not reference removed retry_job intent`);
+    assert.equal(src.includes('"delete_subscription"'), false, `${label} must not reference removed delete_subscription intent`);
+    assert.doesNotMatch(src, /case\s+"refresh"\s*:/, `${label} must use apply_refresh instead of removed refresh intent`);
+  }
+});
+
+test("shared BatchSummaryCard in Extension renders distinct Files vs Works, all statuses (ready, sync_lag, results_expired, missing_mapping, unowned), close button, and capability-gated Recheck & Open actions", async (t) => {
+  const { doc, win } = installDomEnv(t, { search: "?view=sidepanel" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+
+  const sideRoot = doc.createElement("div");
+  sideRoot.id = "shared-rating-workspace-root";
+  doc.body.appendChild(sideRoot);
+
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456790a1" };
+  let recheckCalls = 0;
+  let currentState = makeD01BridgeState({ extendedCapabilities: true });
+  currentState.view_this_batch = {
+    run_command_id: "job-matrix",
+    coverage: "complete",
+    status: "ready",
+    processed_count: 7,
+    added_projected_files: 5,
+    updated_projected_files: 0,
+    unchanged_count: 1,
+    confirmed_skip_count: 1,
+    skipped_count: 0,
+    failed_count: 0,
+    quarantined_count: 0,
+    directory_count: 0,
+    total_targets: 7,
+    imported_file_total: 5,
+    imported_work_total: 2,
+    has_authoritative_summary: true,
+    imported_file_ids: ["f1", "f2", "f3", "f4", "f5"],
+    imported_work_ids: ["work-1", "work-2"],
+    missing_mapping_targets: [],
+    unowned_file_ids: [],
+    sync_lag_file_ids: [],
+    has_more: false,
+  };
+
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(currentState) },
+        });
+      } else if (frame.action?.kind === "recheck_batch_visibility") {
+        recheckCalls += 1;
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: {
+            type: "job_results",
+            batch_summary: {
+              ...currentState.view_this_batch,
+              status: "ready",
+              sync_lag_file_ids: [],
+              unowned_file_ids: [],
+            },
+          },
+        });
+      }
+    },
+  });
+  sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({
+      doc,
+      win,
+      api: sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html?view=sidepanel` }),
+      isSidePanel: true,
+      syncInitial: false,
+    });
+  });
+
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // 1) Ready: distinct Files (5) vs Works (2), success badge, enabled Open button.
+    const batchPanel = sideRoot.querySelector('[data-testid="view-this-batch-panel"]');
+    assert.ok(batchPanel);
+    assert.equal(batchPanel.getAttribute("data-batch-status"), "ready");
+    assert.equal(sideRoot.querySelector('[data-testid="batch-status-badge"]').textContent, "ready");
+    assert.equal(sideRoot.querySelector('[data-testid="batch-status-badge"]').getAttribute("data-tone"), "success");
+    assert.equal(sideRoot.querySelector('[data-testid="batch-files-count"]').textContent, "Imported Files (distinct)5");
+    assert.equal(sideRoot.querySelector('[data-testid="batch-works-count"]').textContent, "Imported Works (distinct)2");
+    const openBtn = sideRoot.querySelector('[data-testid="batch-open-works-button"]');
+    assert.ok(openBtn);
+    assert.equal(openBtn.disabled, false);
+
+    // 2) Capability gate on Open button: when library_panel is false while job_results is true,
+    //    Open button renders disabled with explicit library_panel disabled reason!
+    currentState = structuredClone(currentState);
+    currentState.connection.capabilities.library_panel = false;
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    const gatedOpenBtn = sideRoot.querySelector('[data-testid="batch-open-works-button"]');
+    assert.ok(gatedOpenBtn);
+    assert.equal(gatedOpenBtn.disabled, true);
+    assert.match(gatedOpenBtn.getAttribute("data-disabled-reason"), /library_panel/);
+
+    // Restore library_panel for subsequent statuses.
+    currentState.connection.capabilities.library_panel = true;
+
+    // 3) SyncLag: warning tone, recheck button enabled -> triggers recheck_batch_visibility RPC.
+    currentState.view_this_batch = {
+      ...currentState.view_this_batch,
+      status: "sync_lag",
+      sync_lag_file_ids: ["f4", "f5"],
+    };
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    assert.equal(sideRoot.querySelector('[data-testid="batch-status-badge"]').getAttribute("data-tone"), "warning");
+    assert.ok(sideRoot.querySelector('[data-testid="batch-sync-lag-notice"]'));
+    const recheckSyncBtn = sideRoot.querySelector('[data-testid="batch-recheck-sync-button"]');
+    assert.ok(recheckSyncBtn);
+    assert.equal(recheckSyncBtn.disabled, false);
+    clickElement(flushSync, recheckSyncBtn);
+    await flushMicrotasks();
+    assert.equal(recheckCalls, 1, "Clicking Recheck local sync must dispatch recheck_batch_visibility RPC");
+
+    // 4) Unowned: warning tone, batch-recheck-unowned-button capability-gated by job_results.
+    currentState.view_this_batch = {
+      ...currentState.view_this_batch,
+      status: "unowned",
+      imported_work_total: 0,
+      imported_work_ids: [],
+      unowned_file_ids: ["f1", "f2"],
+    };
+    currentState.connection.capabilities.job_results = false;
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    assert.ok(sideRoot.querySelector('[data-testid="batch-unowned-notice"]'));
+    const gatedUnownedBtn = sideRoot.querySelector('[data-testid="batch-recheck-unowned-button"]');
+    assert.ok(gatedUnownedBtn);
+    assert.equal(gatedUnownedBtn.disabled, true);
+    assert.match(gatedUnownedBtn.getAttribute("data-disabled-reason"), /job_results/);
+
+    currentState.connection.capabilities.job_results = true;
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    const enabledUnownedBtn = sideRoot.querySelector('[data-testid="batch-recheck-unowned-button"]');
+    assert.equal(enabledUnownedBtn.disabled, false);
+    clickElement(flushSync, enabledUnownedBtn);
+    await flushMicrotasks();
+    assert.equal(recheckCalls, 2, "Clicking Recheck Works on unowned batch dispatches recheck_batch_visibility RPC");
+
+    // 5) MissingMapping: error tone + alert notice.
+    currentState.view_this_batch = {
+      ...currentState.view_this_batch,
+      status: "missing_mapping",
+      missing_mapping_targets: ["target-missing-1"],
+    };
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    assert.equal(sideRoot.querySelector('[data-testid="batch-status-badge"]').getAttribute("data-tone"), "error");
+    assert.ok(sideRoot.querySelector('[data-testid="batch-missing-mapping-notice"]'));
+
+    // 6) ResultsExpired: error tone + alert notice.
+    currentState.view_this_batch = {
+      ...currentState.view_this_batch,
+      coverage: "expired",
+      status: "results_expired",
+      imported_file_total: 0,
+      imported_work_total: 0,
+      imported_file_ids: [],
+      imported_work_ids: [],
+    };
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    assert.equal(sideRoot.querySelector('[data-testid="batch-status-badge"]').getAttribute("data-tone"), "error");
+    assert.ok(sideRoot.querySelector('[data-testid="batch-results-expired-notice"]'));
+
+    // 7) Close button removes the batch summary panel cleanly.
+    const closeBtn = sideRoot.querySelector('[data-testid="batch-close-button"]');
+    assert.ok(closeBtn);
+    clickElement(flushSync, closeBtn);
+    await flushMicrotasks();
+    assert.equal(sideRoot.querySelector('[data-testid="view-this-batch-panel"]'), null);
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+test("upgraded ViewBrowserPanel row star picker, apply_refresh intent, ActionBarPanel read_only_ceiling, and retry via controlJob work end-to-end", async (t) => {
+  const { doc, win } = installDomEnv(t, { search: "?view=sidepanel" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+
+  const sideRoot = doc.createElement("div");
+  sideRoot.id = "shared-rating-workspace-root";
+  doc.body.appendChild(sideRoot);
+
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456790a2" };
+  let bridgeState = makeD01BridgeState({ extendedCapabilities: true });
+  bridgeState.jobs[0] = {
+    ...bridgeState.jobs[0],
+    state: "failed",
+    phase: "failed",
+    can_pause: false,
+    can_resume: false,
+    can_cancel: false,
+    can_retry: true,
+    error_id: "err-retry-1",
+  };
+
+  let resyncCount = 0;
+  const ratingDispatches = [];
+  const jobActionDispatches = [];
+
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        resyncCount += 1;
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(bridgeState) },
+        });
+      } else if (frame.action?.kind === "set_work_rating") {
+        ratingDispatches.push(structuredClone(frame.action));
+        const work = bridgeState.library.works.find((w) => w.work_id === frame.action.work_id);
+        if (work) work.rating100 = frame.action.rating100;
+        const confirmedVersion = [{ peer_id: "18446744073709551615", counter: 2 }];
+        if (work) work.expected_version = confirmedVersion;
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: {
+            type: "work_rating_updated",
+            confirmed_version: confirmedVersion,
+            new_rating100: frame.action.rating100,
+            rating_cleared: false,
+          },
+        });
+      } else if (frame.action?.kind === "clear_work_rating") {
+        ratingDispatches.push(structuredClone(frame.action));
+        const work = bridgeState.library.works.find((w) => w.work_id === frame.action.work_id);
+        if (work) work.rating100 = null;
+        const confirmedVersion = [{ peer_id: "18446744073709551615", counter: 3 }];
+        if (work) work.expected_version = confirmedVersion;
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: {
+            type: "work_rating_updated",
+            confirmed_version: confirmedVersion,
+            new_rating100: null,
+            rating_cleared: true,
+          },
+        });
+      } else if (frame.action?.kind === "job_action") {
+        jobActionDispatches.push(structuredClone(frame.action));
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: {
+            type: "job_updated",
+            job: {
+              ...bridgeState.jobs[0],
+              command_id: "job-d01-retry-2",
+              state: "running",
+              phase: "transfer",
+              can_retry: false,
+              can_cancel: true,
+            },
+          },
+        });
+      }
+    },
+  });
+  sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(bridgeState) });
+
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({
+      doc,
+      win,
+      api: sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html?view=sidepanel` }),
+      isSidePanel: true,
+      syncInitial: false,
+    });
+  });
+
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // 1) Row-level work.rate star picker opens and dispatches OCC-protected set_work_rating & clear_work_rating.
+    const rowRateBtn = sideRoot.querySelector('[data-testid="row-action-row-work-1-work.rate"]');
+    assert.ok(rowRateBtn);
+    clickElement(flushSync, rowRateBtn);
+    assert.ok(sideRoot.querySelector('[data-testid="row-action-stars-row-work-1-work.rate"]'));
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-star-row-work-1-4"]'));
+    await flushMicrotasks();
+    assert.equal(ratingDispatches.length, 1);
+    assert.equal(ratingDispatches[0].kind, "set_work_rating");
+    assert.equal(ratingDispatches[0].work_id, "work-1");
+    assert.equal(ratingDispatches[0].rating100, 80);
+    assert.deepEqual(ratingDispatches[0].expected_version, [{ peer_id: "18446744073709551615", counter: 1 }]);
+
+    // Undo button is enabled while writable; switching to read_only_ceiling disables Undo cleanly!
+    const undoBtn = sideRoot.querySelector('[data-testid="rating-undo-button"]');
+    assert.ok(undoBtn);
+    assert.equal(undoBtn.disabled, false);
+
+    bridgeState = structuredClone(bridgeState);
+    bridgeState.library.read_only = true;
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(bridgeState) });
+    await flushMicrotasks();
+    assert.equal(mounted.bridge.stores.view.getSnapshot().read_only_ceiling, true);
+    assert.equal(mounted.bridge.stores.actions.getSnapshot().read_only_ceiling, true);
+    assert.equal(sideRoot.querySelector('[data-testid="rating-undo-button"]').disabled, true);
+    assert.match(
+      sideRoot.querySelector('[data-testid="rating-undo-button"]').getAttribute("data-disabled-reason"),
+      /Read-only ceiling/i,
+    );
+
+    // Restore writable state and verify row picker Clear action.
+    bridgeState.library.read_only = false;
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(bridgeState) });
+    await flushMicrotasks();
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-row-work-1-work.rate"]'));
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-star-row-work-1-clear"]'));
+    await flushMicrotasks();
+    assert.equal(ratingDispatches.length, 2);
+    assert.equal(ratingDispatches[1].kind, "clear_work_rating");
+    assert.equal(ratingDispatches[1].work_id, "work-1");
+
+    // 2) ViewIntent `apply_refresh` triggers resync while removed `refresh` is ignored.
+    const beforeRefresh = resyncCount;
+    await mounted.bridge.handleViewIntent({ kind: "refresh" });
+    assert.equal(resyncCount, beforeRefresh, "Removed refresh intent must not trigger resync");
+    await mounted.bridge.handleViewIntent({ kind: "apply_refresh" });
+    assert.equal(resyncCount, beforeRefresh + 1, "apply_refresh intent must trigger resync");
+
+    // 3) Removed `retry_job` ActivityIntent is rejected cleanly, while UI Retry button uses controlJob('retry').
+    const removedRetryRes = await mounted.bridge.handleActivityIntent({
+      kind: "retry_job",
+      node_id: "nas-remote-1",
+      run_command_id: "job-d01",
+    });
+    assert.equal(removedRetryRes.ok, false);
+    assert.equal(removedRetryRes.error, "unknown_intent");
+    assert.equal(jobActionDispatches.length, 0);
+
+    const retryBtn = sideRoot.querySelector('[data-testid="progress-action-retry"]');
+    assert.ok(retryBtn);
+    assert.equal(retryBtn.disabled, false);
+    clickElement(flushSync, retryBtn);
+    await flushMicrotasks();
+    assert.equal(jobActionDispatches.length, 1);
+    assert.deepEqual(jobActionDispatches[0], {
+      kind: "job_action",
+      node_id: "nas-remote-1",
+      command_id: "job-d01",
+      job_action: "retry",
+    });
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+// ===========================================================================
+// 26. Review Regressions: P1-1 OCC Conflict Reload, P1-2 Atomic Row Snapshot,
+//     P1-4 Popup Batch Open Capability Gate
+// ===========================================================================
+
+test("P1-1: OCC conflict Reload in ActionBar & Inspector restores authoritative Host rating/version (40/v3) without historical settled_receipts clobbering it back to stale 80/v2", async (t) => {
+  const { doc, win } = installDomEnv(t, { search: "?view=sidepanel" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+
+  const sideRoot = doc.createElement("div");
+  sideRoot.id = "shared-rating-workspace-root";
+  doc.body.appendChild(sideRoot);
+
+  const PEER = "18446744073709551615";
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456790b1" };
+  const hostState = makeD01BridgeState({ extendedCapabilities: true });
+  hostState.library.works = [
+    {
+      row_id: "row-work-1",
+      work_id: "work-1",
+      title: "Alpine Sunrise",
+      source_provider: "trove.browser",
+      media_count: 3,
+      rating100: null,
+      expected_version: [{ peer_id: PEER, counter: 1 }],
+    },
+  ];
+
+  const ratingCalls = [];
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(hostState) },
+        });
+        return;
+      }
+      if (frame.action?.kind === "set_work_rating") {
+        ratingCalls.push(structuredClone(frame.action));
+        const work = hostState.library.works[0];
+        const expectedCounter = frame.action.expected_version?.[0]?.counter ?? null;
+        const currentCounter = work.expected_version[0].counter;
+        if (expectedCounter !== currentCounter) {
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: {
+              type: "error",
+              code: "conflict",
+              message: `Expected v${expectedCounter}, server is at v${currentCounter}`,
+            },
+          });
+          return;
+        }
+        const nextCounter = currentCounter + 1;
+        work.rating100 = frame.action.rating100;
+        work.expected_version = [{ peer_id: PEER, counter: nextCounter }];
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: {
+            type: "work_rating_updated",
+            confirmed_version: structuredClone(work.expected_version),
+            new_rating100: work.rating100,
+            rating_cleared: false,
+          },
+        });
+      }
+    },
+  });
+  sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(hostState) });
+
+  const uiApi = sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html?view=sidepanel` });
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({
+      doc,
+      win,
+      api: uiApi,
+      isSidePanel: true,
+      syncInitial: false,
+    });
+  });
+
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // 1) Local write succeeds: null/v1 -> 80/v2 (recorded in background.js settled_receipts!).
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="inspector-panel"] [data-star="4"]'));
+    await flushMicrotasks();
+    assert.equal(mounted.bridge.stores.inspector.getSnapshot().detail.rating100, 80);
+    assert.deepEqual(
+      mounted.bridge.stores.inspector.getSnapshot().detail.expected_version,
+      [{ peer_id: PEER, counter: 2 }],
+    );
+
+    // 2) External writer updates Host to 40/v3 without pushing yet.
+    hostState.library.works[0].rating100 = 40;
+    hostState.library.works[0].expected_version = [{ peer_id: PEER, counter: 3 }];
+
+    // 3) Local write with stale v2 hits OCC conflict!
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="inspector-panel"] [data-star="5"]'));
+    await flushMicrotasks();
+    assert.ok(sideRoot.querySelector('[data-testid="action-conflict-banner"]'));
+    assert.ok(sideRoot.querySelector('[data-testid="action-conflict-reload"]'));
+    assert.ok(sideRoot.querySelector('[data-testid="inspector-conflict-banner"]'));
+    assert.ok(sideRoot.querySelector('[data-testid="inspector-conflict-reload-button"]'));
+
+    // 4) Click ActionBar Reload -> MUST load authoritative 40/v3 and NOT be overwritten by historical 80/v2 settled_receipt!
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="action-conflict-reload"]'));
+    await flushMicrotasks();
+
+    assert.equal(mounted.bridge.stores.inspector.getSnapshot().detail.rating100, 40, "ActionBar Reload must restore live rating=40");
+    assert.deepEqual(
+      mounted.bridge.stores.inspector.getSnapshot().detail.expected_version,
+      [{ peer_id: PEER, counter: 3 }],
+      "ActionBar Reload must restore live expected_version=v3",
+    );
+    assert.equal(mounted.bridge.stores.view.getSnapshot().rows[0].current_rating100, 40);
+    assert.deepEqual(mounted.bridge.stores.view.getSnapshot().rows[0].work_version, [{ peer_id: PEER, counter: 3 }]);
+    assert.equal(
+      sideRoot.querySelector('[data-testid="inspector-panel"] [data-testid="rating-label"]').textContent,
+      "2 stars",
+    );
+    assert.equal(sideRoot.querySelector('[data-testid="action-conflict-banner"]'), null, "Reload dismisses resolved conflict banner");
+    assert.equal(mounted.bridge.stores.actions.getSnapshot().latest_undo, null, "Stale v2 undo must not survive after authoritative v3 reload");
+
+    // 5) Next write MUST send expected_version=v3 AND freeze previous_rating100=40 (so Undo restores 40)!
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="inspector-panel"] [data-star="5"]'));
+    await flushMicrotasks();
+    assert.deepEqual(ratingCalls.at(-1).expected_version, [{ peer_id: PEER, counter: 3 }]);
+    assert.equal(ratingCalls.at(-1).rating100, 100);
+    assert.equal(mounted.bridge.stores.actions.getSnapshot().latest_undo.restore_rating100, 40);
+    assert.deepEqual(mounted.bridge.stores.inspector.getSnapshot().detail.expected_version, [{ peer_id: PEER, counter: 4 }]);
+
+    // 6) Trigger a SECOND external conflict (Host moves to 60/v5) and click Inspector Reload!
+    hostState.library.works[0].rating100 = 60;
+    hostState.library.works[0].expected_version = [{ peer_id: PEER, counter: 5 }];
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="inspector-panel"] [data-star="1"]'));
+    await flushMicrotasks();
+    assert.ok(sideRoot.querySelector('[data-testid="inspector-conflict-reload-button"]'));
+
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="inspector-conflict-reload-button"]'));
+    await flushMicrotasks();
+
+    assert.equal(mounted.bridge.stores.inspector.getSnapshot().detail.rating100, 60, "Inspector Reload must restore live rating=60");
+    assert.deepEqual(
+      mounted.bridge.stores.inspector.getSnapshot().detail.expected_version,
+      [{ peer_id: PEER, counter: 5 }],
+      "Inspector Reload must restore live expected_version=v5",
+    );
+    assert.equal(sideRoot.querySelector('[data-testid="inspector-conflict-banner"]'), null);
+
+    // Verify next write after Inspector Reload sends expected_version=v5 & previous_rating100=60!
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="inspector-panel"] [data-star="4"]'));
+    await flushMicrotasks();
+    assert.deepEqual(ratingCalls.at(-1).expected_version, [{ peer_id: PEER, counter: 5 }]);
+    assert.equal(mounted.bridge.stores.actions.getSnapshot().latest_undo.restore_rating100, 60);
+
+    // 7) Fresh reopened panel bridge receiving historical settled_receipts (80/v2, 100/v4) alongside
+    //    authoritative Host snapshot (60/v5 or 80/v6) MUST NEVER regress to older receipt!
+    hostState.library.works[0].rating100 = 20;
+    hostState.library.works[0].expected_version = [{ peer_id: PEER, counter: 7 }];
+    const freshBridge = createExtensionPanelBridge({ api: sw.createUiApi(), isSidePanel: true });
+    try {
+      await freshBridge.resync({ reconnect: false });
+      assert.equal(freshBridge.stores.view.getSnapshot().rows[0].current_rating100, 20);
+      assert.deepEqual(freshBridge.stores.view.getSnapshot().rows[0].work_version, [{ peer_id: PEER, counter: 7 }]);
+    } finally {
+      freshBridge.destroy();
+    }
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+test("P1-2: row-level work.rate atomically binds clicked row's expected_version AND previous_rating100 (79, null, 0) without mixing from an earlier candidate record", async (t) => {
+  const { doc, win } = installDomEnv(t, { search: "?view=sidepanel" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+
+  const sideRoot = doc.createElement("div");
+  sideRoot.id = "shared-rating-workspace-root";
+  doc.body.appendChild(sideRoot);
+
+  const PEER = "18446744073709551615";
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456790b2" };
+  const state = makeD01BridgeState({ extendedCapabilities: true });
+  state.library.works = [
+    // Row 0: multi-work file whose candidate records carry STALE ratings/versions for ALL three duplicate works!
+    {
+      row_id: "row-multi-stale",
+      work_id: null,
+      file_id: "file-shared",
+      title: "Shared Multi-Work File",
+      source_provider: "trove.browser",
+      media_count: 1,
+      rating100: null,
+      candidates: [
+        {
+          work_id: "work-dup-79",
+          work_title: "Duplicate 79 (stale candidate)",
+          artifact_id: "art-1",
+          binding_id: "bind-1",
+          rating100: 20,
+          expected_version: [{ peer_id: PEER, counter: 1 }],
+        },
+        {
+          work_id: "work-dup-null",
+          work_title: "Duplicate null (stale candidate)",
+          artifact_id: "art-2",
+          binding_id: "bind-2",
+          rating100: 80,
+          expected_version: [{ peer_id: PEER, counter: 1 }],
+        },
+        {
+          work_id: "work-dup-zero",
+          work_title: "Duplicate zero (stale candidate)",
+          artifact_id: "art-3",
+          binding_id: "bind-3",
+          rating100: 60,
+          expected_version: [{ peer_id: PEER, counter: 1 }],
+        },
+      ],
+    },
+    // Row 1: clicked row with historical rating100 = 79 at v4
+    {
+      row_id: "row-dup-79",
+      work_id: "work-dup-79",
+      title: "Duplicate Work 79",
+      source_provider: "trove.browser",
+      media_count: 2,
+      rating100: 79,
+      expected_version: [{ peer_id: PEER, counter: 4 }],
+    },
+    // Row 2: clicked row with explicit null (Unrated) at v2 (earlier candidate had 80/v1!)
+    {
+      row_id: "row-dup-null",
+      work_id: "work-dup-null",
+      title: "Duplicate Work Null",
+      source_provider: "trove.browser",
+      media_count: 2,
+      rating100: null,
+      expected_version: [{ peer_id: PEER, counter: 2 }],
+    },
+    // Row 3: clicked row with explicit historical 0 at v3 (earlier candidate had 60/v1!)
+    {
+      row_id: "row-dup-zero",
+      work_id: "work-dup-zero",
+      title: "Duplicate Work Zero",
+      source_provider: "trove.browser",
+      media_count: 2,
+      rating100: 0,
+      expected_version: [{ peer_id: PEER, counter: 3 }],
+    },
+  ];
+
+  const ratingCalls = [];
+  let versionSeq = 10;
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(state) },
+        });
+        return;
+      }
+      if (frame.action?.kind === "set_work_rating" || frame.action?.kind === "clear_work_rating") {
+        ratingCalls.push(structuredClone(frame.action));
+        versionSeq += 1;
+        const confirmedVersion = [{ peer_id: PEER, counter: versionSeq }];
+        const isClear = frame.action.kind === "clear_work_rating";
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: {
+            type: "work_rating_updated",
+            confirmed_version: confirmedVersion,
+            new_rating100: isClear ? null : frame.action.rating100,
+            rating_cleared: isClear,
+          },
+        });
+      }
+    },
+  });
+  sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(state) });
+
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({
+      doc,
+      win,
+      api: sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html?view=sidepanel` }),
+      isSidePanel: true,
+      syncInitial: false,
+    });
+  });
+
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // 1) Row-level Set on row-dup-79 (79/v4 vs stale candidate 20/v1):
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-row-dup-79-work.rate"]'));
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-star-row-dup-79-5"]'));
+    await flushMicrotasks();
+
+    assert.deepEqual(ratingCalls.at(-1).expected_version, [{ peer_id: PEER, counter: 4 }]);
+    assert.equal(ratingCalls.at(-1).rating100, 100);
+    const undo79 = mounted.bridge.stores.actions.getSnapshot().latest_undo;
+    assert.equal(undo79.work_id, "work-dup-79");
+    assert.equal(undo79.restore_rating100, 79, "Set must freeze clicked row's previous_rating100=79, NOT candidate's 20");
+
+    // Undo restores exact 79!
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="rating-undo-button"]'));
+    await flushMicrotasks();
+    assert.equal(ratingCalls.at(-1).kind, "set_work_rating");
+    assert.equal(ratingCalls.at(-1).work_id, "work-dup-79");
+    assert.equal(ratingCalls.at(-1).rating100, 79);
+
+    // 2) Row-level Clear on row-dup-79 after resetting row-multi-stale candidate to 20/v1 and row-dup-79 to 79/v4:
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-row-dup-79-work.rate"]'));
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-star-row-dup-79-clear"]'));
+    await flushMicrotasks();
+    assert.equal(ratingCalls.at(-1).kind, "clear_work_rating");
+    assert.deepEqual(ratingCalls.at(-1).expected_version, [{ peer_id: PEER, counter: 4 }]);
+    assert.equal(
+      mounted.bridge.stores.actions.getSnapshot().latest_undo.restore_rating100,
+      79,
+      "Clear must freeze clicked row's previous_rating100=79, NOT candidate's 20",
+    );
+
+    // 3) Row-level Set on row-dup-null (null/v2 vs stale candidate 80/v1):
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-row-dup-null-work.rate"]'));
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-star-row-dup-null-3"]'));
+    await flushMicrotasks();
+    assert.deepEqual(ratingCalls.at(-1).expected_version, [{ peer_id: PEER, counter: 2 }]);
+    assert.equal(
+      mounted.bridge.stores.actions.getSnapshot().latest_undo.restore_rating100,
+      null,
+      "Explicit null rating100 must NOT fall back to candidate's 80",
+    );
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="rating-undo-button"]'));
+    await flushMicrotasks();
+    assert.equal(ratingCalls.at(-1).kind, "clear_work_rating", "Undo of null rating dispatches clear_work_rating");
+
+    // 4) Row-level Set on row-dup-zero (0/v3 vs stale candidate 60/v1):
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-row-dup-zero-work.rate"]'));
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="row-action-star-row-dup-zero-4"]'));
+    await flushMicrotasks();
+    assert.deepEqual(ratingCalls.at(-1).expected_version, [{ peer_id: PEER, counter: 3 }]);
+    assert.equal(
+      mounted.bridge.stores.actions.getSnapshot().latest_undo.restore_rating100,
+      0,
+      "Explicit historical 0 rating100 must NOT be treated as null or fall back to candidate's 60",
+    );
+    clickElement(flushSync, sideRoot.querySelector('[data-testid="rating-undo-button"]'));
+    await flushMicrotasks();
+    assert.equal(ratingCalls.at(-1).kind, "set_work_rating");
+    assert.equal(ratingCalls.at(-1).rating100, 0, "Undo restores exact historical 0");
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+test("P1-4: Popup BatchSummaryCard disables Open-in-library when Library tab is hidden (no silent no-op) while preserving all batch statuses & capability-gated Recheck", async (t) => {
+  const { doc, win } = installDomEnv(t, { search: "" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+
+  // Mirror real Popup DOM: hidden #tab-btn-library, mounted #shared-jobs-activity-root, NO SidePanelWorkspace.
+  const libraryTabBtn = doc.createElement("button");
+  libraryTabBtn.id = "tab-btn-library";
+  libraryTabBtn.hidden = true;
+  doc.body.appendChild(libraryTabBtn);
+
+  const jobsRoot = doc.createElement("div");
+  jobsRoot.id = "shared-jobs-activity-root";
+  doc.body.appendChild(jobsRoot);
+
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456790b4" };
+  let recheckCalls = 0;
+  let currentState = makeD01BridgeState({ extendedCapabilities: true });
+  currentState.view_this_batch = {
+    run_command_id: "job-popup-batch",
+    coverage: "complete",
+    status: "ready",
+    processed_count: 5,
+    added_projected_files: 5,
+    updated_projected_files: 0,
+    unchanged_count: 0,
+    confirmed_skip_count: 0,
+    skipped_count: 0,
+    failed_count: 0,
+    quarantined_count: 0,
+    directory_count: 0,
+    total_targets: 5,
+    imported_file_total: 5,
+    imported_work_total: 2,
+    has_authoritative_summary: true,
+    imported_file_ids: ["pf1", "pf2", "pf3", "pf4", "pf5"],
+    imported_work_ids: ["work-1", "work-2"],
+    missing_mapping_targets: [],
+    unowned_file_ids: [],
+    sync_lag_file_ids: [],
+    has_more: false,
+  };
+
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(currentState) },
+        });
+      } else if (frame.action?.kind === "recheck_batch_visibility") {
+        recheckCalls += 1;
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: {
+            type: "job_results",
+            batch_summary: { ...currentState.view_this_batch, status: "ready", sync_lag_file_ids: [], unowned_file_ids: [] },
+          },
+        });
+      }
+    },
+  });
+  sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({
+      doc,
+      win,
+      api: sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html` }),
+      isSidePanel: false,
+      syncInitial: false,
+    });
+  });
+
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // 1) Popup `ready` batch: distinct Files (5) vs Works (2), Open-in-library MUST be disabled with Side Panel guidance!
+    assert.equal(jobsRoot.querySelector('[data-testid="batch-files-count"]').textContent, "Imported Files (distinct)5");
+    assert.equal(jobsRoot.querySelector('[data-testid="batch-works-count"]').textContent, "Imported Works (distinct)2");
+    const popupOpenBtn = jobsRoot.querySelector('[data-testid="batch-open-works-button"]');
+    assert.ok(popupOpenBtn);
+    assert.equal(popupOpenBtn.disabled, true, "Popup Open-in-library must be disabled when Library tab is hidden");
+    assert.equal(popupOpenBtn.getAttribute("data-capability-allowed"), "false");
+    assert.match(popupOpenBtn.getAttribute("data-disabled-reason"), /Side Panel/i);
+    clickElement(flushSync, popupOpenBtn);
+    assert.equal(mounted.bridge.stores.meta.getSnapshot().batchFilterWorkIds, null, "Clicking disabled Popup Open button must not mutate batch filter");
+
+    // 2) Popup `library_panel: false` surfaces missing library_panel reason on Open button.
+    currentState = structuredClone(currentState);
+    currentState.connection.capabilities.library_panel = false;
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    assert.equal(jobsRoot.querySelector('[data-testid="batch-open-works-button"]').disabled, true);
+    assert.match(jobsRoot.querySelector('[data-testid="batch-open-works-button"]').getAttribute("data-disabled-reason"), /library_panel/);
+
+    // 3) Popup `sync_lag` & `unowned` Recheck buttons stay enabled when job_results=true and gate when job_results=false!
+    currentState.connection.capabilities.library_panel = true;
+    currentState.view_this_batch = {
+      ...currentState.view_this_batch,
+      status: "sync_lag",
+      sync_lag_file_ids: ["pf5"],
+    };
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    const syncRecheck = jobsRoot.querySelector('[data-testid="batch-recheck-sync-button"]');
+    assert.equal(syncRecheck.disabled, false);
+    clickElement(flushSync, syncRecheck);
+    await flushMicrotasks();
+    assert.equal(recheckCalls, 1);
+
+    currentState.view_this_batch = {
+      ...currentState.view_this_batch,
+      status: "unowned",
+      imported_work_total: 0,
+      imported_work_ids: [],
+      unowned_file_ids: ["pf1"],
+    };
+    currentState.connection.capabilities.job_results = false;
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    assert.equal(jobsRoot.querySelector('[data-testid="batch-recheck-unowned-button"]').disabled, true);
+
+    // 4) Popup `missing_mapping`, `results_expired`, and Close button all work cleanly.
+    currentState.view_this_batch = {
+      ...currentState.view_this_batch,
+      status: "missing_mapping",
+      missing_mapping_targets: ["t-1"],
+    };
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    assert.ok(jobsRoot.querySelector('[data-testid="batch-missing-mapping-notice"]'));
+
+    currentState.view_this_batch = {
+      ...currentState.view_this_batch,
+      coverage: "expired",
+      status: "results_expired",
+    };
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentState) });
+    await flushMicrotasks();
+    assert.ok(jobsRoot.querySelector('[data-testid="batch-results-expired-notice"]'));
+
+    clickElement(flushSync, jobsRoot.querySelector('[data-testid="batch-close-button"]'));
+    await flushMicrotasks();
+    assert.equal(jobsRoot.querySelector('[data-testid="view-this-batch-panel"]'), null);
   } finally {
     flushSync(() => {
       mounted?.unmount();

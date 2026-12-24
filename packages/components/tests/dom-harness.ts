@@ -377,7 +377,33 @@ export class MockElement extends MockNode {
   private _attrs = new Map<string, string>();
   readonly style: Record<string, string> = {};
   isContentEditable = false;
+  private _scrollTop = 0;
+  scrollLeft = 0;
+  clientWidth = 0;
+  clientHeight = 0;
+  scrollWidth = 0;
+  scrollHeight = 0;
+  _boundingRect: { left: number; top: number; width: number; height: number } | null = null;
   oninput: unknown = null;
+
+  get scrollTop(): number {
+    return this._scrollTop;
+  }
+  set scrollTop(val: number) {
+    const num = Number.isFinite(val) ? Math.max(0, val) : 0;
+    if (this.scrollHeight > 0 && this.clientHeight > 0) {
+      this._scrollTop = Math.min(num, Math.max(0, this.scrollHeight - this.clientHeight));
+    } else {
+      this._scrollTop = num;
+    }
+  }
+
+  get offsetWidth(): number {
+    return this._boundingRect?.width ?? this.clientWidth;
+  }
+  get offsetHeight(): number {
+    return this._boundingRect?.height ?? this.clientHeight;
+  }
   onchange: unknown = null;
   oncompositionstart: unknown = null;
   oncompositionend: unknown = null;
@@ -471,6 +497,32 @@ export class MockElement extends MockNode {
 
   setPointerCapture(_pointerId: number): void {}
   releasePointerCapture(_pointerId: number): void {}
+
+  getBoundingClientRect(): {
+    x: number;
+    y: number;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    right: number;
+    bottom: number;
+  } {
+    const left = this._boundingRect?.left ?? 0;
+    const top = this._boundingRect?.top ?? 0;
+    const width = this._boundingRect?.width ?? this.clientWidth;
+    const height = this._boundingRect?.height ?? this.clientHeight;
+    return {
+      x: left,
+      y: top,
+      left,
+      top,
+      width,
+      height,
+      right: left + width,
+      bottom: top + height,
+    };
+  }
 
   querySelectorAll(selector: string): MockElement[] {
     const out: MockElement[] = [];
@@ -624,17 +676,41 @@ export class MockDocument extends MockNode {
   }
 }
 
+export interface MockDataTransfer {
+  readonly store: Map<string, string>;
+  readonly setData: (type: string, val: string) => void;
+  readonly getData: (type: string) => string;
+}
+
+export function createMockDataTransfer(initial?: Record<string, string>): MockDataTransfer {
+  const store = new Map<string, string>(Object.entries(initial ?? {}));
+  return {
+    store,
+    setData: (type: string, val: string) => {
+      store.set(type, val);
+    },
+    getData: (type: string) => store.get(type) ?? "",
+  };
+}
+
 export interface MountedRender {
   readonly container: MockElement;
   readonly document: MockDocument;
   readonly rerender: (element: ReactElement) => void;
   readonly unmount: () => void;
   readonly cleanup: () => void;
+  readonly flushAnimationFrames: () => number;
+  readonly triggerResize: (el: MockElement, width: number, height: number) => void;
 }
 
 const g = globalThis as Record<string, unknown>;
 
-export function installMockDom(): { document: MockDocument; restore: () => void } {
+export function installMockDom(): {
+  document: MockDocument;
+  flushAnimationFrames: () => number;
+  triggerResize: (el: MockElement, width: number, height: number) => void;
+  restore: () => void;
+} {
   const prevEntries: Array<[string, unknown]> = [
     "window",
     "document",
@@ -650,8 +726,71 @@ export function installMockDom(): { document: MockDocument; restore: () => void 
     "Node",
     "Event",
     "CompositionEvent",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "ResizeObserver",
     "IS_REACT_ACT_ENVIRONMENT",
   ].map((key) => [key, g[key]]);
+
+  let nextRafId = 1;
+  const rafQueue = new Map<number, (time: number) => void>();
+  const requestAnimationFrameMock = (cb: (time: number) => void): number => {
+    const id = nextRafId;
+    nextRafId += 1;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  const cancelAnimationFrameMock = (id: number): void => {
+    rafQueue.delete(id);
+  };
+  const flushAnimationFrames = (): number => {
+    const callbacks = Array.from(rafQueue.values());
+    rafQueue.clear();
+    act(() => {
+      for (const cb of callbacks) {
+        cb(Date.now());
+      }
+    });
+    return callbacks.length;
+  };
+
+  type ResizeCallback = (
+    entries: Array<{ target: MockElement; contentRect: { width: number; height: number } }>,
+  ) => void;
+  const resizeObservers = new Set<{
+    callback: ResizeCallback;
+    targets: Set<MockElement>;
+  }>();
+
+  class MockResizeObserver {
+    private readonly record: { callback: ResizeCallback; targets: Set<MockElement> };
+    constructor(callback: ResizeCallback) {
+      this.record = { callback, targets: new Set() };
+      resizeObservers.add(this.record);
+    }
+    observe(target: MockElement): void {
+      this.record.targets.add(target);
+    }
+    unobserve(target: MockElement): void {
+      this.record.targets.delete(target);
+    }
+    disconnect(): void {
+      this.record.targets.clear();
+      resizeObservers.delete(this.record);
+    }
+  }
+
+  const triggerResize = (el: MockElement, width: number, height: number): void => {
+    el.clientWidth = width;
+    el.clientHeight = height;
+    act(() => {
+      for (const rec of resizeObservers) {
+        if (rec.targets.has(el)) {
+          rec.callback([{ target: el, contentRect: { width, height } }]);
+        }
+      }
+    });
+  };
 
   const win: Record<string, unknown> = {
     HTMLElement: MockElement,
@@ -665,6 +804,9 @@ export function installMockDom(): { document: MockDocument; restore: () => void 
     Node: MockNode,
     Event: MockEvent,
     CompositionEvent: MockEvent,
+    requestAnimationFrame: requestAnimationFrameMock,
+    cancelAnimationFrame: cancelAnimationFrameMock,
+    ResizeObserver: MockResizeObserver,
     navigator: { userAgent: "bun-test-dom" },
     addEventListener: () => {},
     removeEventListener: () => {},
@@ -687,11 +829,18 @@ export function installMockDom(): { document: MockDocument; restore: () => void 
   g.Node = MockNode;
   g.Event = MockEvent;
   g.CompositionEvent = MockEvent;
+  g.requestAnimationFrame = requestAnimationFrameMock;
+  g.cancelAnimationFrame = cancelAnimationFrameMock;
+  g.ResizeObserver = MockResizeObserver;
   g.IS_REACT_ACT_ENVIRONMENT = true;
 
   return {
     document: doc,
+    flushAnimationFrames,
+    triggerResize,
     restore: () => {
+      rafQueue.clear();
+      resizeObservers.clear();
       for (const [key, val] of prevEntries) {
         if (val === undefined) {
           delete g[key];
@@ -721,6 +870,8 @@ export function mountReact(element: ReactElement): MountedRender {
   return {
     container,
     document: env.document,
+    flushAnimationFrames: env.flushAnimationFrames,
+    triggerResize: env.triggerResize,
     rerender: (next: ReactElement) => {
       act(() => {
         root?.render(next);

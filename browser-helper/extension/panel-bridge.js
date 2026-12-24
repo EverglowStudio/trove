@@ -175,6 +175,52 @@ export function normalizeVersionFrontier(version) {
   return Object.freeze(normalized);
 }
 
+function versionFrontierToMap(version) {
+  const normalized = normalizeVersionFrontier(version);
+  const map = new Map();
+  for (const entry of normalized) {
+    const prev = map.get(entry.peer_id) ?? -1;
+    if (entry.counter > prev) {
+      map.set(entry.peer_id, entry.counter);
+    }
+  }
+  return map;
+}
+
+function versionFrontiersEqual(a, b) {
+  const mapA = versionFrontierToMap(a);
+  const mapB = versionFrontierToMap(b);
+  if (mapA.size !== mapB.size) return false;
+  for (const [peer, counter] of mapA.entries()) {
+    if (mapB.get(peer) !== counter) return false;
+  }
+  return true;
+}
+
+/**
+ * Returns true iff CRDT frontier `candidate` strictly dominates `current`:
+ * every peer present in `current` has an equal-or-greater counter in `candidate`,
+ * and at least one peer in `candidate` has a strictly greater counter than in `current`.
+ */
+function versionFrontierStrictlyDominates(candidate, current) {
+  const candMap = versionFrontierToMap(candidate);
+  if (candMap.size === 0) return false;
+  const currMap = versionFrontierToMap(current);
+  for (const [peer, currCounter] of currMap.entries()) {
+    const candCounter = candMap.get(peer);
+    if (candCounter === undefined || candCounter < currCounter) {
+      return false;
+    }
+  }
+  for (const [peer, candCounter] of candMap.entries()) {
+    const currCounter = currMap.get(peer);
+    if (currCounter === undefined ? candCounter > 0 : candCounter > currCounter) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function finiteNonNegative(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
@@ -2753,6 +2799,8 @@ function buildViewRow(entry, canWriteRating, writeDisabledReason) {
     subtitle: entry.subtitle ?? (entry.source_provider ? `${entry.source_provider} · ${entry.media_count} items` : `${entry.media_count} items`),
     fields: Object.freeze(fields),
     badges: entry.badges,
+    current_rating100: entry.rating100 ?? null,
+    work_version: entry.expected_version ?? null,
     available_actions: Object.freeze([
       Object.freeze({
         key: "work.rate",
@@ -2869,7 +2917,7 @@ function buildInspectorSnapshot(
   });
 }
 
-function buildActionCenterSnapshot(pendingMap, settledMap, latestUndo) {
+function buildActionCenterSnapshot(pendingMap, settledMap, latestUndo, { readOnlyCeiling = false } = {}) {
   const commands = {};
   const activeByEntity = {};
   let unresolvedCount = 0;
@@ -2899,6 +2947,7 @@ function buildActionCenterSnapshot(pendingMap, settledMap, latestUndo) {
     active_by_entity: Object.freeze(activeByEntity),
     unresolved_count: unresolvedCount,
     latest_undo: latestUndo ?? null,
+    read_only_ceiling: Boolean(readOnlyCeiling),
     closed: false,
   });
 }
@@ -2960,6 +3009,7 @@ function initialViewSnapshot() {
       can_rerandomize: false,
       supported_layouts: Object.freeze(["list", "gallery"]),
     }),
+    read_only_ceiling: true,
     layout: "list",
     sections: Object.freeze([]),
     rows: Object.freeze([]),
@@ -3010,6 +3060,7 @@ function initialActionsSnapshot() {
     active_by_entity: Object.freeze({}),
     unresolved_count: 0,
     latest_undo: null,
+    read_only_ceiling: true,
     closed: false,
   });
 }
@@ -3243,7 +3294,12 @@ export function createExtensionPanelBridge({
   }
 
   function syncActionsStore() {
-    actionsStore.setSnapshot(buildActionCenterSnapshot(pendingMirror, settledReceipts, latestUndo));
+    const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+    actionsStore.setSnapshot(
+      buildActionCenterSnapshot(pendingMirror, settledReceipts, latestUndo, {
+        readOnlyCeiling: Boolean(libraryReadOnly || !caps.canWriteRating),
+      }),
+    );
   }
 
   function recomputeViewAndInspector() {
@@ -3316,6 +3372,7 @@ export function createExtensionPanelBridge({
           can_rerandomize: false,
           supported_layouts: Object.freeze(["list", "gallery"]),
         }),
+        read_only_ceiling: Boolean(libraryReadOnly || !capabilities.canWriteRating),
         layout: viewLayout,
         sections: Object.freeze([]),
         rows: Object.freeze(rows),
@@ -3357,10 +3414,30 @@ export function createExtensionPanelBridge({
     );
   }
 
-  function applyConfirmedWorkRatingLocally(workId, newRating100, newVersion) {
+  function shouldApplyRatingVersion(currentVersion, nextVersion, requireStrictDominance) {
+    const currMap = versionFrontierToMap(currentVersion);
+    const nextMap = versionFrontierToMap(nextVersion);
+    if (requireStrictDominance) {
+      return versionFrontierStrictlyDominates(nextVersion, currentVersion);
+    }
+    if (currMap.size > 0 && nextMap.size > 0 && versionFrontierStrictlyDominates(currentVersion, nextVersion)) {
+      return false;
+    }
+    return true;
+  }
+
+  function applyConfirmedWorkRatingLocally(
+    workId,
+    newRating100,
+    newVersion,
+    { requireStrictDominance = false } = {},
+  ) {
     let changed = false;
     rawWorks = rawWorks.map((entry) => {
       if (entry.work_id === workId) {
+        if (!shouldApplyRatingVersion(entry.expected_version, newVersion, requireStrictDominance)) {
+          return entry;
+        }
         changed = true;
         return Object.freeze({
           ...entry,
@@ -3369,30 +3446,52 @@ export function createExtensionPanelBridge({
         });
       }
       if (entry.candidates.some((c) => c.work_id === workId)) {
-        changed = true;
-        return Object.freeze({
-          ...entry,
-          candidates: Object.freeze(
-            entry.candidates.map((c) =>
-              c.work_id === workId
-                ? Object.freeze({
-                  ...c,
-                  rating100: newRating100,
-                  expected_version: newVersion ?? c.expected_version,
-                })
-                : c,
-            ),
-          ),
+        let candidateChanged = false;
+        const nextCandidates = entry.candidates.map((c) => {
+          if (c.work_id !== workId) return c;
+          const currentCandVersion = c.expected_version ?? entry.expected_version;
+          if (!shouldApplyRatingVersion(currentCandVersion, newVersion, requireStrictDominance)) {
+            return c;
+          }
+          candidateChanged = true;
+          return Object.freeze({
+            ...c,
+            rating100: newRating100,
+            expected_version: newVersion ?? c.expected_version,
+          });
         });
+        if (candidateChanged) {
+          changed = true;
+          return Object.freeze({
+            ...entry,
+            candidates: Object.freeze(nextCandidates),
+          });
+        }
       }
       return entry;
     });
     if (changed) {
       recomputeViewAndInspector();
     }
+    return changed;
   }
 
-  function settleCommandRecord(commandId, statusObj, fallbackRecord = null) {
+  function workMatchesConfirmedVersion(workId, confirmedVersion) {
+    const confirmedMap = versionFrontierToMap(confirmedVersion);
+    if (confirmedMap.size === 0) return true;
+    const ctx = findWorkContext(workId);
+    if (!ctx.entry) return true;
+    const currentMap = versionFrontierToMap(ctx.expectedVersion);
+    if (currentMap.size === 0) return true;
+    return versionFrontiersEqual(ctx.expectedVersion, confirmedVersion);
+  }
+
+  function settleCommandRecord(
+    commandId,
+    statusObj,
+    fallbackRecord = null,
+    { fromAuthoritativeSnapshot = false } = {},
+  ) {
     const existing = pendingMirror.get(commandId) ?? settledReceipts.get(commandId) ?? fallbackRecord;
     if (!existing) return null;
     const settled = Object.freeze({
@@ -3407,12 +3506,7 @@ export function createExtensionPanelBridge({
     }
     if (statusObj.status === "succeeded" && statusObj.receipt) {
       const receipt = statusObj.receipt;
-      if (receipt.undo_token) {
-        latestUndo = Object.freeze({
-          ...receipt.undo_token,
-          confirmed_version: normalizeVersionFrontier(receipt.undo_token.confirmed_version),
-        });
-      }
+      let appliedLocally = false;
       if (
         existing.action_key === "work.rate" ||
         existing.action_key === "work.clearRating" ||
@@ -3424,18 +3518,47 @@ export function createExtensionPanelBridge({
         const nextVersion = receipt.confirmed_version != null
           ? normalizeVersionFrontier(receipt.confirmed_version)
           : null;
-        applyConfirmedWorkRatingLocally(existing.target_entity_id, nextRating, nextVersion);
+        appliedLocally = applyConfirmedWorkRatingLocally(
+          existing.target_entity_id,
+          nextRating,
+          nextVersion,
+          { requireStrictDominance: fromAuthoritativeSnapshot },
+        );
+      }
+      if (receipt.undo_token) {
+        const normalizedConfirmed = normalizeVersionFrontier(receipt.undo_token.confirmed_version);
+        const undoMatchesCurrent =
+          !fromAuthoritativeSnapshot ||
+          appliedLocally ||
+          workMatchesConfirmedVersion(receipt.undo_token.work_id, normalizedConfirmed);
+        if (undoMatchesCurrent) {
+          latestUndo = Object.freeze({
+            ...receipt.undo_token,
+            confirmed_version: normalizedConfirmed,
+          });
+        }
       }
     }
     return settled;
   }
 
-  function syncPendingMirrorFromPayload(payload, authoritative) {
+  function syncPendingMirrorFromPayload(
+    payload,
+    authoritative,
+    { hasAuthoritativeLibraryWorks = false } = {},
+  ) {
     if (Array.isArray(payload.settled_receipts)) {
       for (const settled of payload.settled_receipts) {
         if (!settled?.command_id || !settled?.status) continue;
         pendingMirror.delete(settled.command_id);
-        settleCommandRecord(settled.command_id, settled.status, settled);
+        const existingSettled = settledReceipts.get(settled.command_id);
+        if (existingSettled && existingSettled.status?.status === settled.status?.status) {
+          // Historical already-processed receipt: NEVER re-apply stale ratings or resurrect undo!
+          continue;
+        }
+        settleCommandRecord(settled.command_id, settled.status, settled, {
+          fromAuthoritativeSnapshot: hasAuthoritativeLibraryWorks,
+        });
       }
     }
     if (Array.isArray(payload.pending_receipts)) {
@@ -3547,15 +3670,20 @@ export function createExtensionPanelBridge({
     lastRawPayload = payload;
     const state = payload.state && typeof payload.state === "object" ? payload.state : {};
 
+    let hasAuthoritativeLibraryWorks = false;
     if (state.library && typeof state.library === "object") {
       libraryReadOnly = Boolean(state.library.read_only);
       if (typeof state.library.search_readiness === "string") {
         searchReadiness = state.library.search_readiness;
       }
       if (Array.isArray(state.library.works)) {
+        hasAuthoritativeLibraryWorks = true;
         rawWorks = state.library.works.map(normalizeWorkEntry).filter(Boolean);
         if (!selectedRowId && rawWorks.length > 0) {
           selectedRowId = rawWorks[0].row_id;
+        }
+        if (latestUndo && !workMatchesConfirmedVersion(latestUndo.work_id, latestUndo.confirmed_version)) {
+          latestUndo = null;
         }
       }
     }
@@ -3591,7 +3719,7 @@ export function createExtensionPanelBridge({
     activityStore.setSnapshot(nextActivity);
 
     // Sync in-memory pending & settled receipts strictly from background authoritative state.
-    syncPendingMirrorFromPayload(payload, authoritativeReset);
+    syncPendingMirrorFromPayload(payload, authoritativeReset, { hasAuthoritativeLibraryWorks });
 
     syncActionsStore();
     recomputeViewAndInspector();
@@ -3648,6 +3776,36 @@ export function createExtensionPanelBridge({
 
     await markDisconnected("panel_resync_failed");
     return null;
+  }
+
+  /**
+   * Reload latest authoritative host state after an OCC version conflict and
+   * dismiss superseded conflict receipt(s) once the fresh snapshot has landed.
+   */
+  async function reloadConflict(workId = null, commandId = null) {
+    const reply = await resync({ reconnect: true });
+    if (reply && (reply.ok === true || reply.connected === true)) {
+      const dismissedIds = [];
+      for (const [id, rec] of settledReceipts.entries()) {
+        if (rec.status?.status !== "failed") continue;
+        const code = rec.status.error?.code;
+        if (code !== "conflict" && code !== "version_changed") continue;
+        const matchesCommand = typeof commandId === "string" && commandId.length > 0 && id === commandId;
+        const matchesWork = typeof workId === "string" && workId.length > 0 && rec.target_entity_id === workId;
+        const matchesAny = !commandId && !workId;
+        if (matchesCommand || matchesWork || matchesAny) {
+          dismissedIds.push(id);
+        }
+      }
+      if (dismissedIds.length > 0) {
+        for (const id of dismissedIds) {
+          settledReceipts.delete(id);
+          await sendRuntimeMessage({ type: "panel_dismiss_receipt", command_id: id });
+        }
+        syncActionsStore();
+      }
+    }
+    return reply;
   }
 
   /**
@@ -3881,7 +4039,29 @@ export function createExtensionPanelBridge({
     return { ok: false, uncertain: true, command_id: commandId, reason: unknownCode, record: updated };
   }
 
-  function findWorkContext(workId) {
+  function findWorkContext(workId, preferredRowId = null) {
+    if (typeof preferredRowId === "string" && preferredRowId.length > 0) {
+      const preferredEntry = rawWorks.find((entry) => entry.row_id === preferredRowId);
+      if (preferredEntry) {
+        if (preferredEntry.work_id === workId) {
+          return {
+            entry: preferredEntry,
+            rating100: preferredEntry.rating100,
+            expectedVersion: preferredEntry.expected_version,
+            locked: preferredEntry.locked_fields.includes("rating100"),
+          };
+        }
+        const preferredCand = preferredEntry.candidates.find((c) => c.work_id === workId);
+        if (preferredCand) {
+          return {
+            entry: preferredEntry,
+            rating100: preferredCand.rating100,
+            expectedVersion: preferredCand.expected_version ?? preferredEntry.expected_version,
+            locked: preferredEntry.locked_fields.includes("rating100"),
+          };
+        }
+      }
+    }
     for (const entry of rawWorks) {
       if (entry.work_id === workId) {
         return {
@@ -3904,7 +4084,7 @@ export function createExtensionPanelBridge({
     return { entry: null, rating100: null, expectedVersion: null, locked: false };
   }
 
-  async function rateWork(workId, stars, expectedVersion = null, { commandId } = {}) {
+  async function rateWork(workId, stars, expectedVersion = undefined, options = {}) {
     if (!workId || !Number.isInteger(stars) || stars < 1 || stars > 5) {
       return { ok: false, error: "invalid_rating" };
     }
@@ -3912,21 +4092,31 @@ export function createExtensionPanelBridge({
     if (!caps.canWriteRating) {
       return { ok: false, error: "capability_disabled", reason: caps.writeDisabledReason };
     }
-    const ctx = findWorkContext(workId);
+    const opts = options && typeof options === "object" ? options : {};
+    const ctx = findWorkContext(workId, opts.rowId ?? null);
     if (ctx.locked) {
       return { ok: false, error: "locked", reason: "Rating field is locked" };
     }
     const rating100 = stars * 20;
-    const version = expectedVersion ?? ctx.expectedVersion ?? null;
+    const version =
+      expectedVersion !== undefined && expectedVersion !== null
+        ? expectedVersion
+        : (Object.hasOwn(opts, "expectedVersion") && opts.expectedVersion !== undefined
+          ? opts.expectedVersion
+          : (ctx.expectedVersion ?? null));
+    const previousRating100 =
+      Object.hasOwn(opts, "previousRating100") && opts.previousRating100 !== undefined
+        ? opts.previousRating100
+        : ctx.rating100;
     const filterMayExclude = activeRatingFilter === "unrated" || (activeRatingFilter === "min_4_stars" && rating100 < 80);
 
     return dispatchPanelCommand({
-      ...(commandId ? { commandId } : {}),
+      ...(opts.commandId ? { commandId: opts.commandId } : {}),
       category: "work_write",
       actionKey: "work.rate",
       targetEntityId: workId,
       expectedVersion: version,
-      previousRating100: ctx.rating100,
+      previousRating100,
       params: { kind: "stars", stars, rating100 },
       activeFilterMayExclude: filterMayExclude,
       idempotentReconcilable: true,
@@ -3939,26 +4129,36 @@ export function createExtensionPanelBridge({
     });
   }
 
-  async function clearWorkRating(workId, expectedVersion = null, { commandId } = {}) {
+  async function clearWorkRating(workId, expectedVersion = undefined, options = {}) {
     if (!workId) return { ok: false, error: "invalid_work" };
     const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
     if (!caps.canWriteRating) {
       return { ok: false, error: "capability_disabled", reason: caps.writeDisabledReason };
     }
-    const ctx = findWorkContext(workId);
+    const opts = options && typeof options === "object" ? options : {};
+    const ctx = findWorkContext(workId, opts.rowId ?? null);
     if (ctx.locked) {
       return { ok: false, error: "locked", reason: "Rating field is locked" };
     }
-    const version = expectedVersion ?? ctx.expectedVersion ?? null;
+    const version =
+      expectedVersion !== undefined && expectedVersion !== null
+        ? expectedVersion
+        : (Object.hasOwn(opts, "expectedVersion") && opts.expectedVersion !== undefined
+          ? opts.expectedVersion
+          : (ctx.expectedVersion ?? null));
+    const previousRating100 =
+      Object.hasOwn(opts, "previousRating100") && opts.previousRating100 !== undefined
+        ? opts.previousRating100
+        : ctx.rating100;
     const filterMayExclude = activeRatingFilter === "rated" || activeRatingFilter === "min_4_stars";
 
     return dispatchPanelCommand({
-      ...(commandId ? { commandId } : {}),
+      ...(opts.commandId ? { commandId: opts.commandId } : {}),
       category: "work_write",
       actionKey: "work.clearRating",
       targetEntityId: workId,
       expectedVersion: version,
-      previousRating100: ctx.rating100,
+      previousRating100,
       params: { kind: "clear" },
       activeFilterMayExclude: filterMayExclude,
       idempotentReconcilable: true,
@@ -4119,7 +4319,7 @@ export function createExtensionPanelBridge({
         recomputeViewAndInspector();
         break;
       }
-      case "refresh":
+      case "apply_refresh":
         await resync({ reconnect: true });
         break;
       default:
@@ -4151,11 +4351,17 @@ export function createExtensionPanelBridge({
         const snap = inspectorStore.getSnapshot();
         const workId = snap.target?.work_id ?? null;
         const version = snap.detail?.expected_version ?? null;
+        const writeOpts = {
+          ...(snap.target?.row_id ? { rowId: snap.target.row_id } : {}),
+          ...(snap.detail && Object.hasOwn(snap.detail, "rating100") && snap.detail.rating100 !== undefined
+            ? { previousRating100: snap.detail.rating100 }
+            : {}),
+        };
         if (!workId) return;
         if (intent.action_key === "work.rate" && intent.params?.stars) {
-          await rateWork(workId, intent.params.stars, version);
+          await rateWork(workId, intent.params.stars, version, writeOpts);
         } else if (intent.action_key === "work.clearRating") {
-          await clearWorkRating(workId, version);
+          await clearWorkRating(workId, version, writeOpts);
         }
         break;
       }
@@ -4174,13 +4380,20 @@ export function createExtensionPanelBridge({
   async function handleActionIntent(intent) {
     if (!intent || typeof intent !== "object") return;
     switch (intent.kind) {
-      case "rate_work":
+      case "rate_work": {
+        const rateOpts = {
+          commandId: intent.command_id,
+          ...(Object.hasOwn(intent, "previous_rating100") && intent.previous_rating100 !== undefined
+            ? { previousRating100: intent.previous_rating100 }
+            : {}),
+        };
         if (intent.input?.kind === "clear") {
-          await clearWorkRating(intent.work_id, intent.expected_version, { commandId: intent.command_id });
+          await clearWorkRating(intent.work_id, intent.expected_version, rateOpts);
         } else if (intent.input?.kind === "stars") {
-          await rateWork(intent.work_id, intent.input.stars, intent.expected_version, { commandId: intent.command_id });
+          await rateWork(intent.work_id, intent.input.stars, intent.expected_version, rateOpts);
         }
         break;
+      }
       case "dispatch_undo":
         await undoRating(intent.undo_token, { newCommandId: intent.new_command_id });
         break;
@@ -4284,19 +4497,77 @@ export function createExtensionPanelBridge({
     };
   }
 
+  async function executeJobControlAction(jobAction, targetSpec) {
+    const current = activityStore.getSnapshot();
+    const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+    if (!caps.canControlJobs) {
+      return { ok: false, error: "capability_disabled", reason: caps.controlDisabledReason };
+    }
+    const resolved = resolveJobFromIntent(current, targetSpec);
+    if (!resolved.ok) {
+      activityStore.setSnapshot(Object.freeze({ ...current, last_error: resolved.error }));
+      return { ok: false, error: resolved.error };
+    }
+    const targetJob = resolved.job;
+    if (resolved.matchedRow) {
+      if (jobAction === "pause" && !resolved.matchedRow.supports_pause) {
+        return {
+          ok: false,
+          error: "capability_disabled",
+          reason: "Pause is not supported for this job",
+        };
+      }
+      if (jobAction === "resume" && !resolved.matchedRow.supports_resume) {
+        return {
+          ok: false,
+          error: "capability_disabled",
+          reason: "Resume is not supported for this job",
+        };
+      }
+      if (jobAction === "cancel" && !resolved.matchedRow.supports_cancel) {
+        return {
+          ok: false,
+          error: "capability_disabled",
+          reason: "Cancel is not supported for this job",
+        };
+      }
+      if (jobAction === "retry" && !resolved.matchedRow.supports_retry) {
+        return {
+          ok: false,
+          error: "capability_disabled",
+          reason: "Retry is not supported for this job",
+        };
+      }
+    }
+    return dispatchPanelCommand({
+      ...(typeof targetSpec?.command_id === "string" && targetSpec.command_id ? { commandId: targetSpec.command_id } : {}),
+      category: "task_control",
+      actionKey: `job.${jobAction}`,
+      targetEntityId: targetJob.run_command_id,
+      targetKey: formatJobTargetKey(targetJob.node_id, targetJob.run_command_id),
+      nodeId: targetJob.node_id,
+      workspaceId: targetJob.workspace_id,
+      namespace: targetJob.namespace,
+      runCommandId: targetJob.run_command_id,
+      params: {
+        job_action: jobAction,
+        job_identity: targetJob,
+      },
+      idempotentReconcilable: true,
+      nativeAction: {
+        kind: "job_action",
+        node_id: targetJob.node_id,
+        command_id: targetJob.run_command_id,
+        job_action: jobAction,
+      },
+    });
+  }
+
   async function controlJob(jobAction, jobIdentity, { commandId } = {}) {
     if (!["pause", "resume", "cancel", "retry"].includes(jobAction)) {
       return { ok: false, error: { code: "invalid_argument", message: `Unsupported job action "${jobAction}"`, retryable: false } };
     }
-    const kind = jobAction === "pause"
-      ? "pause_job"
-      : jobAction === "resume"
-        ? "resume_job"
-        : jobAction === "retry"
-          ? "retry_job"
-          : "cancel_job";
-    return handleActivityIntent({
-      kind,
+    return executeJobControlAction(jobAction, {
       ...(typeof jobIdentity === "string" ? { run_command_id: jobIdentity } : (jobIdentity ?? {})),
       ...(commandId ? { command_id: commandId } : {}),
     });
@@ -4579,79 +4850,11 @@ export function createExtensionPanelBridge({
         return fetchPromise;
       }
       case "pause_job":
+        return executeJobControlAction("pause", intent);
       case "resume_job":
+        return executeJobControlAction("resume", intent);
       case "cancel_job":
-      case "retry_job": {
-        const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
-        if (!caps.canControlJobs) {
-          return { ok: false, error: "capability_disabled", reason: caps.controlDisabledReason };
-        }
-        const resolved = resolveJobFromIntent(current, intent);
-        if (!resolved.ok) {
-          activityStore.setSnapshot(Object.freeze({ ...current, last_error: resolved.error }));
-          return { ok: false, error: resolved.error };
-        }
-        const targetJob = resolved.job;
-        const jobAction = intent.kind === "pause_job"
-          ? "pause"
-          : intent.kind === "resume_job"
-            ? "resume"
-            : intent.kind === "retry_job"
-              ? "retry"
-              : "cancel";
-        if (resolved.matchedRow) {
-          if (jobAction === "pause" && !resolved.matchedRow.supports_pause) {
-            return {
-              ok: false,
-              error: "capability_disabled",
-              reason: "Pause is not supported for this job",
-            };
-          }
-          if (jobAction === "resume" && !resolved.matchedRow.supports_resume) {
-            return {
-              ok: false,
-              error: "capability_disabled",
-              reason: "Resume is not supported for this job",
-            };
-          }
-          if (jobAction === "cancel" && !resolved.matchedRow.supports_cancel) {
-            return {
-              ok: false,
-              error: "capability_disabled",
-              reason: "Cancel is not supported for this job",
-            };
-          }
-          if (jobAction === "retry" && !resolved.matchedRow.supports_retry) {
-            return {
-              ok: false,
-              error: "capability_disabled",
-              reason: "Retry is not supported for this job",
-            };
-          }
-        }
-        return dispatchPanelCommand({
-          ...(typeof intent.command_id === "string" && intent.command_id ? { commandId: intent.command_id } : {}),
-          category: "task_control",
-          actionKey: `job.${jobAction}`,
-          targetEntityId: targetJob.run_command_id,
-          targetKey: formatJobTargetKey(targetJob.node_id, targetJob.run_command_id),
-          nodeId: targetJob.node_id,
-          workspaceId: targetJob.workspace_id,
-          namespace: targetJob.namespace,
-          runCommandId: targetJob.run_command_id,
-          params: {
-            job_action: jobAction,
-            job_identity: targetJob,
-          },
-          idempotentReconcilable: true,
-          nativeAction: {
-            kind: "job_action",
-            node_id: targetJob.node_id,
-            command_id: targetJob.run_command_id,
-            job_action: jobAction,
-          },
-        });
-      }
+        return executeJobControlAction("cancel", intent);
       case "open_view_this_batch": {
         const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
         if (!caps.canViewJobResults) {
@@ -4834,6 +5037,7 @@ export function createExtensionPanelBridge({
       reconnect_attempts: reconnectAttempt,
     }),
     resync,
+    reloadConflict,
     reconnectPort: connectSyncPort,
     markDisconnected,
     applyFullSnapshot,
