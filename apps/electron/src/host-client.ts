@@ -33,6 +33,7 @@ import type {
   Pane,
   RouteOpsIntent,
   RouteOpsSnapshot,
+  RowActionTarget,
   SubscriptionOpsIntent,
   SubscriptionOpsSnapshot,
   TroveHostCapabilities,
@@ -58,6 +59,7 @@ import type {
   DesktopHostError,
   DesktopHostPolicySummary,
   DesktopMediaStreamDescriptor,
+  DesktopUiRowActionTarget,
   DesktopSnapshotBatch,
   DesktopSnapshotCursor,
   DesktopTargetStatusWire,
@@ -1775,18 +1777,41 @@ export function createElectronTroveHostClient(
     rowId: string,
     actionKey: string,
     payloadJson?: string,
+    target?: RowActionTarget,
   ): Promise<void> {
     if (disposed) return;
     const inflight = pendingViewOpens.get(sessionId);
     if (inflight) {
       await inflight;
     }
+    const presentedTarget: DesktopUiRowActionTarget | undefined = (() => {
+      if (target) {
+        return {
+          rowId: target.row_id,
+          itemId: target.item_id ?? null,
+          workId: target.work_id ?? null,
+          bindingJson: target.binding_json ?? null,
+        };
+      }
+      const adapter = viewAdapters.get(sessionId);
+      const row = adapter
+        ? findRowInViewSnapshot(adapter.getSnapshot(), (r) => r.row_id === rowId)
+        : null;
+      if (!row) return undefined;
+      return {
+        rowId: row.row_id,
+        itemId: row.item_id ?? null,
+        workId: row.work_id ?? null,
+        bindingJson: row.binding ? JSON.stringify(row.binding) : null,
+      };
+    })();
     const cursor = await bridge.dispatchViewRowAction({
       paneId: sessionId,
       rowId,
       actionKey,
       commandId: generateUuidV7(),
       ...(payloadJson !== undefined ? { payloadJson } : {}),
+      ...(presentedTarget !== undefined ? { target: presentedTarget } : {}),
     });
     if (cursor && !disposed) {
       applySnapshotCursor(cursor);

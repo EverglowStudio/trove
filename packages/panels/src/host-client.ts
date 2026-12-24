@@ -69,6 +69,18 @@ export interface WorkRatingContext {
   readonly active_filter_may_exclude?: boolean;
 }
 
+/**
+ * UI-presented row identity & binding snapshot passed verbatim to Rust
+ * `dispatch_view_row_action` so stale-target `VersionChanged` checks evaluate
+ * against the exact row the user acted on rather than a newer worker/host snapshot.
+ */
+export interface RowActionTarget {
+  readonly row_id: string;
+  readonly item_id?: string | null;
+  readonly work_id?: string | null;
+  readonly binding_json?: string | null;
+}
+
 export interface ViewOpenContext {
   readonly layout?: ViewLayout | null;
   readonly path?: readonly string[];
@@ -122,6 +134,7 @@ export interface TroveHostClient {
     rowId: string,
     actionKey: string,
     payloadJson?: string,
+    target?: RowActionTarget,
   ): Promise<void>;
 
   dispatchInspector(paneId: string, intent: InspectorIntent): Promise<void>;

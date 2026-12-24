@@ -103,8 +103,11 @@ function safeJsonParse(raw) {
  * handle (`TroveUiMediaStage`, `TroveUiThumbnails`, `TroveUiActivity`, `TroveUiWorkspace`)
  * or on a legacy/private-claim `(taskId: u64, replyJson)` handle (`TroveUiSubscriptions`,
  * `TroveUiRoutes`).
+ *
+ * Handles Stage 2 `"Busy"` and lost-receipt completion errors via `reconcileWork()` +
+ * `workDisposition()` + bounded retry/acknowledgement (pruning `"Retired"` receipts).
  */
-async function completeHostWork(session, item, replyJson) {
+async function completeHostWork(session, item, replyJson, { closing = false } = {}) {
   if (!session || typeof session.completeWorkJson !== "function") return null;
   const taskId = item?.task_id ?? item?.taskId;
   if (typeof session.acknowledgeWork === "function") {
@@ -113,51 +116,131 @@ async function completeHostWork(session, item, replyJson) {
       generation: BigInt(item?.generation ?? 0),
       taskId: BigInt(taskId),
     };
-    const result = await session.completeWorkJson(taskRef, replyJson);
-    const disposition = result?.disposition;
-    if (
-      disposition === "Accepted" ||
-      disposition === "Duplicate" ||
-      disposition === "Retired"
-    ) {
+    const ackedKeys = new Set();
+    const refKey = (ref) => `${String(ref?.sessionId ?? "")}:${String(ref?.generation ?? 0)}:${String(ref?.taskId ?? 0)}`;
+    const ackOne = (ref) => {
+      const key = refKey(ref);
+      if (ackedKeys.has(key)) return;
+      ackedKeys.add(key);
       try {
-        session.acknowledgeWork(taskRef);
+        session.acknowledgeWork(ref);
       } catch {
         // Ignore acknowledge errors during teardown
       }
-    }
-    const unack = result?.state?.unacknowledged;
-    if (Array.isArray(unack)) {
+    };
+    const ackAll = (unack) => {
+      if (!Array.isArray(unack)) return;
       for (const pending of unack) {
+        ackOne(pending);
+      }
+    };
+    const reconcileAndPrune = async () => {
+      let state = null;
+      if (typeof session.reconcileWork === "function") {
         try {
-          session.acknowledgeWork(pending);
+          state = await session.reconcileWork();
+          if (state?.unacknowledged) {
+            if (closing && typeof session.workDisposition === "function") {
+              for (const pending of state.unacknowledged) {
+                try {
+                  const d = session.workDisposition(pending);
+                  if (d === "Retired" || d === "Accepted" || d === "Duplicate") {
+                    ackOne(pending);
+                  }
+                } catch {
+                  ackOne(pending);
+                }
+              }
+            } else {
+              ackAll(state.unacknowledged);
+            }
+          }
         } catch {
-          // Ignore acknowledge errors during teardown
+          // Ignore reconcile errors on already closed sessions
         }
       }
+      let disp = null;
+      if (typeof session.workDisposition === "function") {
+        try {
+          disp = session.workDisposition(taskRef);
+        } catch {
+          disp = null;
+        }
+      }
+      return { state, disp };
+    };
+
+    const MAX_ATTEMPTS = 4;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+      let result;
+      try {
+        result = await session.completeWorkJson(taskRef, replyJson);
+      } catch (err) {
+        // Lost-receipt recovery: reconcile & inspect authoritative disposition before retrying!
+        const { state, disp } = await reconcileAndPrune();
+        if (disp === "Accepted" || disp === "Duplicate" || disp === "Retired") {
+          ackOne(taskRef);
+          return state?.snapshot ?? null;
+        }
+        if (disp === "Pending" && attempt + 1 < MAX_ATTEMPTS) {
+          continue;
+        }
+        throw err;
+      }
+
+      const disposition = result?.disposition;
+      ackAll(result?.state?.unacknowledged);
+
+      if (
+        disposition === "Accepted" ||
+        disposition === "Duplicate" ||
+        disposition === "Retired"
+      ) {
+        ackOne(taskRef);
+        return result?.state?.snapshot ?? null;
+      }
+      if (disposition === "Busy") {
+        const { state, disp } = await reconcileAndPrune();
+        if (disp === "Accepted" || disp === "Duplicate" || disp === "Retired") {
+          ackOne(taskRef);
+          return state?.snapshot ?? null;
+        }
+        if (attempt + 1 < MAX_ATTEMPTS) {
+          await Promise.resolve();
+          continue;
+        }
+        return state?.snapshot ?? result?.state?.snapshot ?? null;
+      }
+      return result?.state?.snapshot ?? null;
     }
-    return result?.state?.snapshot ?? null;
+    return null;
   }
   return await session.completeWorkJson(BigInt(taskId), replyJson);
 }
 
-function findRowByIdInViewSnapshot(snap, rowId) {
-  if (!snap || typeof snap !== "object") return null;
-  for (const row of snap.rows ?? []) {
-    if (row && row.row_id === rowId) return row;
+function workspaceDirectiveReplyJson(work) {
+  if (!work || typeof work !== "object") return null;
+  const kind = typeof work.kind === "string" ? work.kind : "";
+  let target = null;
+  if (kind === "clone_view_session") {
+    target = typeof work.to_session_id === "string" ? work.to_session_id : null;
+  } else if (
+    kind === "open_media_in_pane" ||
+    kind === "pause_media_pane" ||
+    kind === "resume_media_pane" ||
+    kind === "mute_audio_pane" ||
+    kind === "apply_audio_state" ||
+    kind === "stop_audio_track"
+  ) {
+    target = typeof work.pane_id === "string" ? work.pane_id : null;
   }
-  const nav = snap.column_navigator;
-  if (nav) {
-    if (nav.inspector_file && nav.inspector_file.row_id === rowId) {
-      return nav.inspector_file;
-    }
-    for (const col of nav.columns ?? []) {
-      for (const row of col.rows ?? []) {
-        if (row && row.row_id === rowId) return row;
-      }
-    }
-  }
-  return null;
+  if (!target) return null;
+  return JSON.stringify({
+    kind: "directive_completed",
+    directive_kind: kind,
+    target,
+    error: null,
+  });
 }
 
 function formatLocationForFfi(api, location) {
@@ -880,9 +963,14 @@ export function createElectronRustHost({
   /**
    * Consume real Rust `TroveUiThumbnails` host work directives:
    * `decode_thumbnail`, `release_lease`, `evict_cache_entry` (P1-11).
+   * In close mode (`closing: true`), settles `release_lease`, `evict_cache_entry`,
+   * and any remaining `decode_thumbnail` (as cancelled) WITHOUT republishing UI snapshots.
    */
-  function triggerThumbnailWorkDrain(slot) {
-    if (!slot || slot.domain !== "thumbnails" || !isHostOpen() || slot.closed || slot.stopping) {
+  function triggerThumbnailWorkDrain(slot, { closing = false } = {}) {
+    if (!slot || slot.domain !== "thumbnails" || slot.closed || slot.workConsumerStopped) {
+      return;
+    }
+    if (!closing && (!isHostOpen() || slot.stopping)) {
       return;
     }
     const thumbs = slot.handle;
@@ -899,11 +987,12 @@ export function createElectronRustHost({
     }
 
     thumbnailDrainRunning = true;
-    void (async () => {
+    const drainPromise = (async () => {
       try {
         do {
           thumbnailDrainQueued = false;
-          if (!isHostOpen() || slot.closed || slot.stopping) break;
+          if (slot.closed || slot.workConsumerStopped) break;
+          if (!closing && (!isHostOpen() || slot.stopping)) break;
 
           let raw;
           try {
@@ -935,8 +1024,16 @@ export function createElectronRustHost({
                   thumbs,
                   item,
                   JSON.stringify({ kind: "lease_released", lease_id: work.lease_id }),
+                  { closing: closing || slot.closing },
                 );
-                if (env && isSlotEnvelopeCurrent(slot, "thumbnails", slot.handleId, env)) {
+                if (
+                  env &&
+                  !closing &&
+                  !slot.closing &&
+                  !slot.closed &&
+                  isHostOpen() &&
+                  isSlotEnvelopeCurrent(slot, "thumbnails", slot.handleId, env)
+                ) {
                   enqueueSnapshot("thumbnails", slot.handleId, env, {
                     slot,
                     thumbnailUrls: currentThumbnailUrlsSnapshot(),
@@ -956,8 +1053,16 @@ export function createElectronRustHost({
                   thumbs,
                   item,
                   JSON.stringify({ kind: "cache_evicted", key: work.key }),
+                  { closing: closing || slot.closing },
                 );
-                if (env && isSlotEnvelopeCurrent(slot, "thumbnails", slot.handleId, env)) {
+                if (
+                  env &&
+                  !closing &&
+                  !slot.closing &&
+                  !slot.closed &&
+                  isHostOpen() &&
+                  isSlotEnvelopeCurrent(slot, "thumbnails", slot.handleId, env)
+                ) {
                   enqueueSnapshot("thumbnails", slot.handleId, env, {
                     slot,
                     thumbnailUrls: currentThumbnailUrlsSnapshot(),
@@ -967,6 +1072,24 @@ export function createElectronRustHost({
                 // Ignore if closed.
               }
             } else if (work.kind === "decode_thumbnail") {
+              if (closing || slot.closing) {
+                try {
+                  await completeHostWork(
+                    thumbs,
+                    item,
+                    JSON.stringify({
+                      kind: "decode_failed",
+                      key: work.request?.key,
+                      generation: work.generation,
+                      error: { code: "cancelled", message: "thumbnail session closing" },
+                    }),
+                    { closing: true },
+                  );
+                } catch {
+                  // Ignore if closed.
+                }
+                continue;
+              }
               const abortController = new AbortController();
               const promise = (async () => {
                 try {
@@ -979,7 +1102,9 @@ export function createElectronRustHost({
                     key: work.request?.key,
                     signal: abortController.signal,
                   });
-                  if (abortController.signal.aborted || !isHostOpen() || slot.closed) return;
+                  if (abortController.signal.aborted || !isHostOpen() || slot.closed || slot.closing) {
+                    return;
+                  }
 
                   const bytes =
                     decoded?.bytes instanceof Uint8Array
@@ -1013,14 +1138,22 @@ export function createElectronRustHost({
                       cache_bytes: bytes.byteLength,
                     }),
                   );
-                  if (env && isSlotEnvelopeCurrent(slot, "thumbnails", slot.handleId, env)) {
+                  if (
+                    env &&
+                    !slot.closing &&
+                    !slot.closed &&
+                    isHostOpen() &&
+                    isSlotEnvelopeCurrent(slot, "thumbnails", slot.handleId, env)
+                  ) {
                     enqueueSnapshot("thumbnails", slot.handleId, env, {
                       slot,
                       thumbnailUrls: currentThumbnailUrlsSnapshot(),
                     });
                   }
                 } catch (err) {
-                  if (abortController.signal.aborted || !isHostOpen() || slot.closed) return;
+                  if (abortController.signal.aborted || !isHostOpen() || slot.closed || slot.closing) {
+                    return;
+                  }
                   try {
                     const env = await completeHostWork(
                       thumbs,
@@ -1035,7 +1168,13 @@ export function createElectronRustHost({
                         },
                       }),
                     );
-                    if (env && isSlotEnvelopeCurrent(slot, "thumbnails", slot.handleId, env)) {
+                    if (
+                      env &&
+                      !slot.closing &&
+                      !slot.closed &&
+                      isHostOpen() &&
+                      isSlotEnvelopeCurrent(slot, "thumbnails", slot.handleId, env)
+                    ) {
                       enqueueSnapshot("thumbnails", slot.handleId, env, {
                         slot,
                         thumbnailUrls: currentThumbnailUrlsSnapshot(),
@@ -1052,11 +1191,149 @@ export function createElectronRustHost({
               inFlightThumbnailTasks.set(taskKey, { abortController, promise });
             }
           }
-        } while (thumbnailDrainQueued && isHostOpen() && !slot.closed && !slot.stopping);
+        } while (
+          thumbnailDrainQueued &&
+          !slot.closed &&
+          !slot.workConsumerStopped &&
+          (closing || slot.closing || (isHostOpen() && !slot.stopping))
+        );
       } finally {
         thumbnailDrainRunning = false;
       }
     })();
+    slot.thumbWorkDrainPromise = drainPromise;
+  }
+
+  /**
+   * Consume Rust `TroveUiWorkspace` host work directives (`WorkspaceWork` ->
+   * `WorkspaceReply::DirectiveCompleted`) both during live execution and during close drain.
+   */
+  function triggerWorkspaceWorkDrain(slot, { closing = false } = {}) {
+    if (!slot || slot.domain !== "workspace" || slot.closed || slot.workConsumerStopped) {
+      return;
+    }
+    if (!closing && (!isHostOpen() || slot.stopping)) {
+      return;
+    }
+    const ws = slot.handle;
+    if (typeof ws.pendingWorkJson !== "function" || typeof ws.completeWorkJson !== "function") {
+      return;
+    }
+    if (slot.workspaceWorkDraining) {
+      slot.workspaceWorkQueued = true;
+      return;
+    }
+    slot.workspaceWorkDraining = true;
+    const drainPromise = (async () => {
+      try {
+        do {
+          slot.workspaceWorkQueued = false;
+          if (slot.closed || slot.workConsumerStopped) break;
+          if (!closing && (!isHostOpen() || slot.stopping)) break;
+          let raw;
+          try {
+            raw = ws.pendingWorkJson();
+          } catch {
+            break;
+          }
+          const items = safeJsonParse(raw);
+          if (!Array.isArray(items)) continue;
+          for (const item of items) {
+            const taskId = item?.task_id ?? item?.taskId;
+            if (taskId === undefined || taskId === null) continue;
+            const taskKey = String(taskId);
+            if (slot.handledWorkTaskIds.has(taskKey)) continue;
+            const replyJson = workspaceDirectiveReplyJson(item?.work);
+            if (!replyJson) continue;
+            slot.handledWorkTaskIds.add(taskKey);
+            try {
+              const env = await completeHostWork(ws, item, replyJson, {
+                closing: closing || slot.closing,
+              });
+              if (
+                env &&
+                !closing &&
+                !slot.closing &&
+                !slot.closed &&
+                isHostOpen() &&
+                isSlotEnvelopeCurrent(slot, "workspace", slot.handleId, env)
+              ) {
+                enqueueSnapshot("workspace", slot.handleId, env, { slot });
+              }
+            } catch {
+              // Ignore if closed.
+            }
+          }
+        } while (
+          slot.workspaceWorkQueued &&
+          !slot.closed &&
+          !slot.workConsumerStopped &&
+          (closing || slot.closing || (isHostOpen() && !slot.stopping))
+        );
+      } finally {
+        slot.workspaceWorkDraining = false;
+      }
+    })();
+    slot.workspaceWorkDrainPromise = drainPromise;
+  }
+
+  /**
+   * Drain portable `TroveUiActivity` `stop_watch_job_progress` directives via Stage 2
+   * `UiTaskRef` (`completeHostWork` + `acknowledgeWork`) during close without republishing.
+   */
+  function triggerActivityCloseWorkDrain(slot) {
+    if (!slot || slot.domain !== "activity" || slot.closed || slot.workConsumerStopped) {
+      return;
+    }
+    const act = slot.handle;
+    if (typeof act.pendingWorkJson !== "function" || typeof act.completeWorkJson !== "function") {
+      return;
+    }
+    if (slot.activityCloseWorkDraining) {
+      slot.activityCloseWorkQueued = true;
+      return;
+    }
+    slot.activityCloseWorkDraining = true;
+    const drainPromise = (async () => {
+      try {
+        do {
+          slot.activityCloseWorkQueued = false;
+          if (slot.closed || slot.workConsumerStopped) break;
+          let raw;
+          try {
+            raw = act.pendingWorkJson();
+          } catch {
+            break;
+          }
+          const items = safeJsonParse(raw);
+          if (!Array.isArray(items)) continue;
+          for (const item of items) {
+            const taskId = item?.task_id ?? item?.taskId;
+            const work = item?.work;
+            if (taskId === undefined || taskId === null || !work || typeof work !== "object") {
+              continue;
+            }
+            if (work.kind !== "stop_watch_job_progress") continue;
+            const taskKey = String(taskId);
+            if (slot.handledWorkTaskIds.has(taskKey)) continue;
+            slot.handledWorkTaskIds.add(taskKey);
+            try {
+              await completeHostWork(
+                act,
+                item,
+                JSON.stringify({ kind: "watch_acknowledged", key: work.key }),
+                { closing: true },
+              );
+            } catch {
+              // Ignore if closed.
+            }
+          }
+        } while (slot.activityCloseWorkQueued && !slot.closed && !slot.workConsumerStopped);
+      } finally {
+        slot.activityCloseWorkDraining = false;
+      }
+    })();
+    slot.activityCloseWorkDrainPromise = drainPromise;
   }
 
   function handleThumbnailCancelFact(factEvent) {
@@ -1091,11 +1368,27 @@ export function createElectronRustHost({
   }
 
   /**
+   * Serialize ALL `viewEditor` mutations, Save-As reconciliations, and ledger flushes
+   * through a per-editor promise queue so concurrent operations cannot interleave checkpoints.
+   */
+  function serializeViewEditorOp(slot, op) {
+    if (!slot) return op();
+    const prev = slot.editorQueue ?? Promise.resolve();
+    const run = prev.then(op, op);
+    slot.editorQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
    * Stage 2 Save-As durable checkpoint confirmation gate (`saveAsCheckpoint` ->
    * atomic `writeCanonical` -> `confirmSaveAsCheckpoint`). Persists the canonical
-   * Rust ledger durably BEFORE confirming, and rejects with `null` on any failure.
+   * Rust ledger durably BEFORE confirming, verifies `checkpoint.commandId` and
+   * `libraryIdentity`, and rejects with `null` on any failure.
    */
-  async function settleViewEditorSaveAsCheckpoint(slot) {
+  async function settleViewEditorSaveAsCheckpoint(slot, expectedCommandId = null) {
     if (!slot || typeof slot.handle?.saveAsCheckpoint !== "function") {
       await syncViewEditorSaveAsLedger();
       return;
@@ -1126,6 +1419,18 @@ export function createElectronRustHost({
           "Save-As ledger unavailable; checkpoint rejected fail-closed",
         );
       }
+      if (typeof checkpoint.commandId !== "string" || checkpoint.commandId.trim().length === 0) {
+        throw makeHostError(
+          "LEDGER_COMMIT_FAILED",
+          "Save-As checkpoint is missing commandId",
+        );
+      }
+      if (expectedCommandId && checkpoint.commandId !== expectedCommandId) {
+        throw makeHostError(
+          "LEDGER_COMMIT_FAILED",
+          `Save-As checkpoint commandId (${checkpoint.commandId}) does not match expected (${expectedCommandId})`,
+        );
+      }
       if (typeof uiApp.saveAsLibraryIdentity === "function") {
         const expectedIdentity = uiApp.saveAsLibraryIdentity();
         if (!expectedIdentity || checkpoint.libraryIdentity !== expectedIdentity) {
@@ -1136,6 +1441,21 @@ export function createElectronRustHost({
         }
       }
       const exported = uiApp.exportPendingSaveAsLedgerJson();
+      const parsedLedger = safeJsonParse(exported);
+      const ledgerEntries = Array.isArray(parsedLedger?.entries) ? parsedLedger.entries : null;
+      if (
+        ledgerEntries !== null &&
+        !ledgerEntries.some(
+          (entry) =>
+            entry?.command?.command_id === checkpoint.commandId ||
+            entry?.command_id === checkpoint.commandId,
+        )
+      ) {
+        throw makeHostError(
+          "LEDGER_COMMIT_FAILED",
+          `Exported Save-As ledger is missing checkpoint commandId (${checkpoint.commandId})`,
+        );
+      }
       await pendingSaveAsLedger.writeCanonical(exported);
       if (slot.closed || !isHostOpen()) {
         throw makeHostError("LEDGER_COMMIT_FAILED", "Editor closed during Save-As commit");
@@ -1173,10 +1493,32 @@ export function createElectronRustHost({
     const acknowledgeCancelledOnce = async () => {
       if (acknowledged) return;
       acknowledged = true;
+      if (domain === "activity") {
+        // Portable TroveUiActivity uses Stage 2 UiTaskRef completion + acknowledgeWork
+        // (never acknowledgeTaskCancelled!).
+        const replyJson =
+          work?.kind === "stop_watch_job_progress"
+            ? JSON.stringify({ kind: "watch_acknowledged", key: work.key })
+            : JSON.stringify({
+                kind: "failed",
+                error: { code: "cancelled", message: "activity host work cancelled" },
+              });
+        try {
+          const env = await completeHostWork(session, rawItem ?? { task_id: taskId }, replyJson, {
+            closing: slot.closing || !isHostOpen(),
+          });
+          if (env && isHostOpen() && !slot.closed && !slot.closing && !slot.usesRowStream) {
+            enqueueSnapshot(domain, DEFAULT_SINGLETON_HANDLE_ID, env, { slot });
+          }
+        } catch {
+          // Session may already be closed or task already settled.
+        }
+        return;
+      }
       if (typeof session.acknowledgeTaskCancelled === "function") {
         try {
           const env = await session.acknowledgeTaskCancelled(BigInt(taskId));
-          if (env && isHostOpen() && !slot.closed) {
+          if (env && isHostOpen() && !slot.closed && !slot.closing) {
             enqueueSnapshot(domain, DEFAULT_SINGLETON_HANDLE_ID, env, { slot });
           }
         } catch {
@@ -1187,6 +1529,19 @@ export function createElectronRustHost({
 
     const donePromise = (async () => {
       try {
+        if (domain === "activity" && work?.kind === "stop_watch_job_progress") {
+          const env = await completeHostWork(
+            session,
+            rawItem ?? { task_id: taskId },
+            JSON.stringify({ kind: "watch_acknowledged", key: work.key }),
+            { closing: slot.closing || !isHostOpen() },
+          );
+          if (env && isHostOpen() && !slot.closed && !slot.closing && !slot.usesRowStream) {
+            enqueueSnapshot(domain, DEFAULT_SINGLETON_HANDLE_ID, env, { slot });
+          }
+          return;
+        }
+
         const result = await managementWorkExecutor({
           domain,
           taskId: toSafeUint(taskId),
@@ -1194,7 +1549,7 @@ export function createElectronRustHost({
           signal: abortController.signal,
         });
 
-        if (abortController.signal.aborted || !isHostOpen() || slot.closed) {
+        if (abortController.signal.aborted || !isHostOpen() || slot.closed || slot.closing) {
           await acknowledgeCancelledOnce();
           return;
         }
@@ -1205,7 +1560,7 @@ export function createElectronRustHost({
             domain === "activity"
               ? await completeHostWork(session, rawItem ?? { task_id: taskId }, replyJson)
               : await session.completeWorkJson(BigInt(taskId), replyJson);
-          if (env && isHostOpen() && !slot.closed && !slot.usesRowStream) {
+          if (env && isHostOpen() && !slot.closed && !slot.closing && !slot.usesRowStream) {
             enqueueSnapshot(domain, DEFAULT_SINGLETON_HANDLE_ID, env, { slot });
           }
         }
@@ -1262,7 +1617,7 @@ export function createElectronRustHost({
     }
 
     state.running = true;
-    void (async () => {
+    const drainCycle = (async () => {
       try {
         do {
           state.queued = false;
@@ -1273,14 +1628,50 @@ export function createElectronRustHost({
             (domain === "subscriptions" || domain === "routes") &&
             typeof session.takePendingWorkJson === "function"
           ) {
-            // Host-only one-shot claim tracked across close/disconnect boundaries (P1-8).
-            const claimPromise = Promise.resolve().then(() => session.takePendingWorkJson());
-            inFlightClaims.add(claimPromise);
+            // Host-only one-shot claim AND post-claim cancel acknowledgement tracked
+            // atomically in `inFlightClaims` across close/disconnect boundaries (P0 #13, P1-8).
+            let items = [];
+            const claimAndSettlePromise = (async () => {
+              const raw = await session.takePendingWorkJson();
+              const parsed = safeJsonParse(raw);
+              items = Array.isArray(parsed) ? parsed : [];
+              if (items.length === 0) return;
+
+              // RE-CHECK closing state AFTER async claim completes (P1-8)!
+              // Keep `inFlightClaims` holding this promise until ALL post-claim
+              // `acknowledgeTaskCancelled` calls have finished!
+              if (!isHostOpen() || slot.closed || slot.stopping || slot.closing) {
+                for (const item of items) {
+                  const taskId = item?.task_id ?? item?.taskId;
+                  if (
+                    taskId !== undefined &&
+                    taskId !== null &&
+                    typeof session.acknowledgeTaskCancelled === "function"
+                  ) {
+                    try {
+                      await session.acknowledgeTaskCancelled(BigInt(taskId));
+                    } catch {
+                      // Ignore if session already closed.
+                    }
+                  }
+                }
+                items = [];
+              }
+            })();
+            inFlightClaims.add(claimAndSettlePromise);
             try {
-              rawJson = await claimPromise;
+              await claimAndSettlePromise;
             } finally {
-              inFlightClaims.delete(claimPromise);
+              inFlightClaims.delete(claimAndSettlePromise);
             }
+            if (!isHostOpen() || slot.closed || slot.stopping || slot.closing) break;
+            if (items.length === 0) continue;
+            for (const item of items) {
+              const taskId = item?.task_id ?? item?.taskId;
+              if (taskId === undefined || taskId === null) continue;
+              spawnManagementTask(domain, slot, taskId, item.work, item);
+            }
+            continue;
           } else if (
             domain === "activity" &&
             typeof session.pendingWorkJson === "function"
@@ -1291,22 +1682,7 @@ export function createElectronRustHost({
           const items = safeJsonParse(rawJson);
           if (!Array.isArray(items) || items.length === 0) continue;
 
-          // RE-CHECK closing state AFTER async claim completes (P1-8)!
-          if (!isHostOpen() || slot.closed || slot.stopping) {
-            for (const item of items) {
-              const taskId = item?.task_id ?? item?.taskId;
-              if (
-                taskId !== undefined &&
-                taskId !== null &&
-                typeof session.acknowledgeTaskCancelled === "function"
-              ) {
-                try {
-                  await session.acknowledgeTaskCancelled(BigInt(taskId));
-                } catch {
-                  // Ignore if session already closed.
-                }
-              }
-            }
+          if (!isHostOpen() || slot.closed || slot.stopping || slot.closing) {
             break;
           }
 
@@ -1333,6 +1709,7 @@ export function createElectronRustHost({
         state.running = false;
       }
     })();
+    void drainCycle;
   }
 
   /**
@@ -1402,6 +1779,12 @@ export function createElectronRustHost({
         try {
           for await (const frame of rowStream) {
             if (slot.stopping) break;
+            if (slot.closing) {
+              if (domain === "activity") {
+                triggerActivityCloseWorkDrain(slot);
+              }
+              continue;
+            }
             const update = reader.read(frame);
             if (!update) continue;
             if (domain === "management") {
@@ -1436,6 +1819,19 @@ export function createElectronRustHost({
         try {
           for await (const envelope of statesStream) {
             if (slot.stopping) break;
+            if (slot.closing) {
+              // Under close drain, NEVER republish UI snapshots; only wake close-drain work consumers!
+              if (domain === "mediaStage") {
+                triggerMediaStageWorkDrain(slot);
+              } else if (domain === "thumbnails") {
+                triggerThumbnailWorkDrain(slot, { closing: true });
+              } else if (domain === "workspace") {
+                triggerWorkspaceWorkDrain(slot, { closing: true });
+              } else if (domain === "activity") {
+                triggerActivityCloseWorkDrain(slot);
+              }
+              continue;
+            }
             if (domain === "management") {
               publishNativeManagementEnvelope(slot, envelope);
               continue;
@@ -1459,6 +1855,8 @@ export function createElectronRustHost({
               triggerMediaStageWorkDrain(slot);
             } else if (domain === "thumbnails") {
               triggerThumbnailWorkDrain(slot);
+            } else if (domain === "workspace") {
+              triggerWorkspaceWorkDrain(slot);
             } else if (domain === "subscriptions" || domain === "routes" || domain === "activity") {
               triggerManagementWorkDrain(domain, slot);
             }
@@ -1482,10 +1880,16 @@ export function createElectronRustHost({
               triggerMediaStageWorkDrain(slot);
             } else if (domain === "thumbnails") {
               handleThumbnailCancelFact(fact);
-              triggerThumbnailWorkDrain(slot);
+              triggerThumbnailWorkDrain(slot, { closing: Boolean(slot.closing) });
+            } else if (domain === "workspace") {
+              triggerWorkspaceWorkDrain(slot, { closing: Boolean(slot.closing) });
             } else if (domain === "subscriptions" || domain === "routes" || domain === "activity") {
               handleManagementCancelFact(domain, fact);
-              triggerManagementWorkDrain(domain, slot);
+              if (domain === "activity" && slot.closing) {
+                triggerActivityCloseWorkDrain(slot);
+              } else {
+                triggerManagementWorkDrain(domain, slot);
+              }
             }
           }
         } catch (error) {
@@ -1508,6 +1912,7 @@ export function createElectronRustHost({
       rowReader: null,
       lastAcceptedRevision: -1,
       stopping: false,
+      closing: false,
       closed: false,
       boundMedia: null,
       handledWorkTaskIds: new Set(),
@@ -1515,6 +1920,14 @@ export function createElectronRustHost({
       mediaWorkDraining: false,
       mediaWorkQueued: false,
       mediaWorkDrainPromise: Promise.resolve(),
+      thumbWorkDrainPromise: Promise.resolve(),
+      workspaceWorkDraining: false,
+      workspaceWorkQueued: false,
+      workspaceWorkDrainPromise: Promise.resolve(),
+      activityCloseWorkDraining: false,
+      activityCloseWorkQueued: false,
+      activityCloseWorkDrainPromise: Promise.resolve(),
+      editorQueue: Promise.resolve(),
       statesStream: null,
       factsStream: null,
       statesPump: Promise.resolve(),
@@ -1562,6 +1975,8 @@ export function createElectronRustHost({
       triggerMediaStageWorkDrain(slot);
     } else if (domain === "thumbnails") {
       triggerThumbnailWorkDrain(slot);
+    } else if (domain === "workspace") {
+      triggerWorkspaceWorkDrain(slot);
     } else if (domain === "subscriptions" || domain === "routes" || domain === "activity") {
       triggerManagementWorkDrain(domain, slot);
     }
@@ -1571,40 +1986,63 @@ export function createElectronRustHost({
   async function closeSessionSlot(slot, errors) {
     if (!slot || slot.closed) return;
 
-    // P1-2: For MediaStage, keep facts()/states() work consumer ALIVE during `stage.close()`
-    // so StopAudio / ReleaseSurfaces / AwaitBackendClose are acknowledged promptly, while
-    // setting `slot.closing = true` so statesPump NEVER re-registers a media handle into
-    // mediaProtocol after unregisterPane()!
-    if (slot.domain === "mediaStage") {
+    // Keep facts()/states() close-drain consumers ALIVE during `close()` for
+    // `mediaStage`, `thumbnails`, `workspace`, and portable `activity` (without
+    // republishing UI snapshots under `slot.closing = true`), settling every
+    // close-phase host directive via `UiTaskRef` `completeWorkJson` + `acknowledgeWork`!
+    if (
+      slot.domain === "mediaStage" ||
+      slot.domain === "thumbnails" ||
+      slot.domain === "workspace" ||
+      slot.domain === "activity"
+    ) {
       slot.closing = true;
-      slot.boundMedia = null;
-      await mediaProtocol.unregisterPane(slot.handleId).catch((err) => {
-        errors.push(
-          `mediaProtocol.unregisterPane(${slot.handleId}): ${err?.message ?? String(err)}`,
-        );
-      });
+      if (slot.domain === "mediaStage") {
+        slot.boundMedia = null;
+        await mediaProtocol.unregisterPane(slot.handleId).catch((err) => {
+          errors.push(
+            `mediaProtocol.unregisterPane(${slot.handleId}): ${err?.message ?? String(err)}`,
+          );
+        });
+      }
+
+      const kickCloseDrain = () => {
+        if (slot.domain === "mediaStage") {
+          triggerMediaStageWorkDrain(slot);
+        } else if (slot.domain === "thumbnails") {
+          triggerThumbnailWorkDrain(slot, { closing: true });
+        } else if (slot.domain === "workspace") {
+          triggerWorkspaceWorkDrain(slot, { closing: true });
+        } else if (slot.domain === "activity") {
+          triggerActivityCloseWorkDrain(slot);
+        }
+      };
 
       try {
         if (typeof slot.handle.close === "function") {
           const closeOp = slot.handle.close();
-          // Kick work consumer in case close directives queued synchronously.
-          triggerMediaStageWorkDrain(slot);
+          kickCloseDrain();
           const report = await closeOp;
           if (report && report.clean === false && Array.isArray(report.errors)) {
             for (const msg of report.errors) {
-              errors.push(`mediaStage(${slot.handleId}): ${msg}`);
+              errors.push(`${slot.domain}(${slot.handleId}): ${msg}`);
             }
           }
         }
       } catch (error) {
         errors.push(
-          `mediaStage(${slot.handleId}).close(): ${error?.message ?? String(error)}`,
+          `${slot.domain}(${slot.handleId}).close(): ${error?.message ?? String(error)}`,
         );
       } finally {
         slot.closed = true;
         slot.stopping = true;
         slot.workConsumerStopped = true;
-        await Promise.allSettled([slot.mediaWorkDrainPromise]);
+        await Promise.allSettled([
+          slot.mediaWorkDrainPromise,
+          slot.thumbWorkDrainPromise,
+          slot.workspaceWorkDrainPromise,
+          slot.activityCloseWorkDrainPromise,
+        ]);
         const cancelOps = [];
         if (slot.statesStream && typeof slot.statesStream.cancel === "function") {
           cancelOps.push(Promise.resolve().then(() => slot.statesStream.cancel()));
@@ -1619,12 +2057,14 @@ export function createElectronRustHost({
       return;
     }
 
+    if (slot.domain === "viewEditor") {
+      await serializeViewEditorOp(slot, async () => {
+        await syncViewEditorSaveAsLedger();
+      });
+    }
+
     slot.closed = true;
     slot.stopping = true;
-
-    if (slot.domain === "viewEditor") {
-      await syncViewEditorSaveAsLedger();
-    }
 
     const cancelOps = [];
     if (slot.statesStream && typeof slot.statesStream.cancel === "function") {
@@ -1735,7 +2175,21 @@ export function createElectronRustHost({
       errors.push(`mediaProtocol.revokeAll(): ${error?.message ?? String(error)}`);
     }
 
-    // 2. Abort & drain thumbnail decodes, in-flight claims (P1-8), and host-only management tasks.
+    // 2. Call beginClose() on portable management/activity sessions so Rust emits
+    //    `work.cancel_task` / `StopWatchJobProgress` BEFORE draining tasks & claims!
+    for (const domain of ["subscriptions", "routes", "activity"]) {
+      const slot = singletons.get(domain);
+      if (slot && !slot.closed && typeof slot.handle?.beginClose === "function") {
+        slot.closing = true;
+        try {
+          await slot.handle.beginClose();
+        } catch {
+          // Ignore beginClose errors if session already closed.
+        }
+      }
+    }
+
+    // 2b. Abort & drain thumbnail decodes, in-flight claims (P0 #13, P1-8), and host-only management tasks.
     await drainInFlightThumbnailTasks();
     const unsettledTasks = await drainInFlightManagementTasks(errors);
 
@@ -2401,15 +2855,25 @@ export function createElectronRustHost({
       throw makeHostError("SESSION_NOT_OPEN", "View editor session is not open");
     }
     const instanceId = slot.sessionInstanceId;
-    let envelope;
-    try {
-      envelope =
-        typeof slot.handle.reconcilePendingSaveAs === "function"
-          ? await slot.handle.reconcilePendingSaveAs()
-          : await slot.handle.dispatchJson(JSON.stringify({ kind: "reconcile_pending_save_as" }));
-    } finally {
-      await settleViewEditorSaveAsCheckpoint(slot);
-    }
+    const envelope = await serializeViewEditorOp(slot, async () => {
+      if (slot.closed || !isHostOpen()) {
+        throw makeHostError("SESSION_NOT_OPEN", "View editor session closed during reconcile");
+      }
+      const curSnap = safeJsonParse(
+        latestSnapshots.get(snapshotKey("viewEditor", DEFAULT_SINGLETON_HANDLE_ID))?.payloadJson,
+      );
+      const expectedCommandId = curSnap?.pending_save_as?.command_id ?? null;
+      let env;
+      try {
+        env =
+          typeof slot.handle.reconcilePendingSaveAs === "function"
+            ? await slot.handle.reconcilePendingSaveAs()
+            : await slot.handle.dispatchJson(JSON.stringify({ kind: "reconcile_pending_save_as" }));
+      } finally {
+        await settleViewEditorSaveAsCheckpoint(slot, expectedCommandId);
+      }
+      return env;
+    });
     if (
       !isHostOpen() ||
       slot.closed ||
@@ -2584,13 +3048,13 @@ export function createElectronRustHost({
       throw makeHostError("SESSION_NOT_OPEN", "ActionCenter session is not open");
     }
     const actionInstanceId = actionSlot.sessionInstanceId;
-    const viewCursor = latestSnapshots.get(snapshotKey("view", request.paneId));
-    const viewRow = findRowByIdInViewSnapshot(safeJsonParse(viewCursor?.payloadJson), request.rowId);
+    // Use the UI-presented `UiRowActionTarget` verbatim (NEVER fabricate from
+    // Main Process `latestSnapshots`, so Rust stale-target `VersionChanged` checks work!).
     const target = {
-      rowId: request.rowId,
-      itemId: viewRow?.item_id ?? null,
-      workId: viewRow?.work_id ?? null,
-      bindingJson: viewRow?.binding ? JSON.stringify(viewRow.binding) : null,
+      rowId: request.target?.rowId ?? request.rowId,
+      itemId: request.target?.itemId ?? null,
+      workId: request.target?.workId ?? null,
+      bindingJson: request.target?.bindingJson ?? null,
     };
     let envelope;
     if (typeof actionSlot.handle.dispatchViewRowAction === "function") {
@@ -3064,11 +3528,23 @@ export function createElectronRustHost({
     const instanceId = slot.sessionInstanceId;
     let envelope;
     if (request.domain === "viewEditor") {
-      try {
-        envelope = await slot.handle.dispatchJson(request.intentJson);
-      } finally {
-        await settleViewEditorSaveAsCheckpoint(slot);
-      }
+      const parsedIntent = safeJsonParse(request.intentJson);
+      const expectedCommandId =
+        parsedIntent?.kind === "save_as" && typeof parsedIntent.command_id === "string"
+          ? parsedIntent.command_id
+          : null;
+      envelope = await serializeViewEditorOp(slot, async () => {
+        if (slot.closed || !isHostOpen()) {
+          throw makeHostError("SESSION_NOT_OPEN", "View editor session closed during dispatch");
+        }
+        let env;
+        try {
+          env = await slot.handle.dispatchJson(request.intentJson);
+        } finally {
+          await settleViewEditorSaveAsCheckpoint(slot, expectedCommandId);
+        }
+        return env;
+      });
     } else {
       envelope = await slot.handle.dispatchJson(request.intentJson);
     }
@@ -3102,6 +3578,8 @@ export function createElectronRustHost({
       triggerMediaStageWorkDrain(slot);
     } else if (request.domain === "thumbnails") {
       triggerThumbnailWorkDrain(slot);
+    } else if (request.domain === "workspace") {
+      triggerWorkspaceWorkDrain(slot);
     } else if (
       request.domain === "subscriptions" ||
       request.domain === "routes" ||

@@ -245,12 +245,20 @@ export interface DesktopReloadViewDefinitionRequest {
   readonly viewId: string;
 }
 
+export interface DesktopUiRowActionTarget {
+  readonly rowId: string;
+  readonly itemId?: string | null;
+  readonly workId?: string | null;
+  readonly bindingJson?: string | null;
+}
+
 export interface DesktopDispatchViewRowActionRequest {
   readonly paneId: string;
   readonly rowId: string;
   readonly actionKey: string;
   readonly commandId: string;
   readonly payloadJson?: string | null;
+  readonly target?: DesktopUiRowActionTarget;
 }
 
 export interface DesktopOpenMediaSequenceFromViewRequest {

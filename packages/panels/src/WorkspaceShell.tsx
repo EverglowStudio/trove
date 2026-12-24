@@ -652,6 +652,12 @@ function WorkspaceViewPane({
               row.row_id,
               action.key,
               payload !== undefined ? JSON.stringify(payload) : undefined,
+              {
+                row_id: row.row_id,
+                item_id: row.item_id ?? null,
+                work_id: row.work_id ?? null,
+                binding_json: row.binding ? JSON.stringify(row.binding) : null,
+              },
             );
           }}
           onReRandomizeRule={(ruleKey, definitionVersion) => {

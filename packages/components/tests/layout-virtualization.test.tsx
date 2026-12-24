@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { useEffect } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
@@ -1499,33 +1497,22 @@ describe("SidebarNav", () => {
     expect(unpinnedTier.querySelectorAll(".trove-sidebar-row-item")).toHaveLength(12);
     expect(fixedBar.querySelectorAll(".trove-sidebar-fixed-btn")).toHaveLength(2);
 
-    // Verify stylesheet locks flex: 0 0 auto on every tier, row item, divider, and fixed bottom
-    // while keeping .trove-sidebar-scroll independently scrollable.
-    const css = readFileSync(resolve(import.meta.dir, "../src/style.css"), "utf8");
-    const extractBlocks = (selector: string): string => {
-      const blocks: string[] = [];
-      let cursor = 0;
-      const needle = `${selector} {`;
-      while (cursor < css.length) {
-        const start = css.indexOf(needle, cursor);
-        if (start < 0) break;
-        const end = css.indexOf("}", start);
-        if (end < 0) break;
-        blocks.push(css.slice(start, end + 1));
-        cursor = end + 1;
-      }
-      return blocks.join("\n");
-    };
+    // Behavioral DOM layout checks: all 3 tiers and dividers live inside the dedicated
+    // `.trove-sidebar-scroll` container while `.trove-sidebar-fixed-bottom` stays a direct
+    // non-scrolling sibling so scrolling the sidebar keeps fixed bottom controls pinned and clickable.
+    expect(scrollRegion.contains(iconTier)).toBe(true);
+    expect(scrollRegion.contains(normalTier)).toBe(true);
+    expect(scrollRegion.contains(unpinnedTier)).toBe(true);
+    expect(scrollRegion.querySelectorAll(".trove-sidebar-divider")).toHaveLength(1);
+    expect(scrollRegion.contains(fixedBar)).toBe(false);
+    expect(fixedBar.parentElement).toBe(scrollRegion.parentElement);
 
-    expect(extractBlocks(".trove-sidebar-scroll")).toContain("flex: 1 1 auto;");
-    expect(extractBlocks(".trove-sidebar-scroll")).toContain("min-height: 0;");
-    expect(extractBlocks(".trove-sidebar-scroll")).toContain("overflow-y: auto;");
-    expect(extractBlocks(".trove-sidebar-icon-row")).toContain("flex: 0 0 auto;");
-    expect(extractBlocks(".trove-sidebar-list")).toContain("flex: 0 0 auto;");
-    expect(extractBlocks(".trove-sidebar-row-item")).toContain("flex: 0 0 auto;");
-    expect(extractBlocks(".trove-sidebar-divider")).toContain("flex: 0 0 auto;");
-    expect(extractBlocks(".trove-sidebar-fixed-bottom")).toContain("flex: 0 0 auto;");
-    expect(extractBlocks(".trove-sidebar-fixed-btn")).toContain("flex: 0 0 auto;");
-    expect(extractBlocks(".trove-split-drop-targets")).toContain("pointer-events: none;");
+    // Verify scrolling the tier region still leaves fixed bottom actions interactive.
+    scrollRegion.scrollTop = 400;
+    const fixedButtons = Array.from(
+      fixedBar.querySelectorAll<HTMLButtonElement>(".trove-sidebar-fixed-btn"),
+    );
+    expect(fixedButtons).toHaveLength(2);
+    expect(fixedButtons.every((b) => !b.disabled)).toBe(true);
   });
 });

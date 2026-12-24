@@ -30,6 +30,7 @@ import type {
   MediaStageSnapshot,
   RouteOpsIntent,
   RouteOpsSnapshot,
+  RowActionTarget,
   SubscriptionOpsIntent,
   SubscriptionOpsSnapshot,
   TroveHostCapabilities,
@@ -39,6 +40,7 @@ import type {
   ViewEditorIntent,
   ViewEditorSnapshot,
   ViewOpenContext,
+  ViewRow,
   ViewSessionSnapshot,
   ViewSpec,
   ViewportAnchorState,
@@ -1334,20 +1336,57 @@ export class TroveUiWorkerClient {
     })).then(() => this.readRows("view", sessionId));
   }
 
+  private findPresentedRow(sessionId: string, rowId: string): ViewRow | null {
+    const snap = this.getViewStore(sessionId).getSnapshot();
+    for (const row of snap.rows ?? []) {
+      if (row.row_id === rowId) return row;
+    }
+    const nav = snap.column_navigator;
+    if (nav) {
+      if (nav.inspector_file && nav.inspector_file.row_id === rowId) {
+        return nav.inspector_file;
+      }
+      for (const col of nav.columns ?? []) {
+        for (const row of col.rows ?? []) {
+          if (row.row_id === rowId) return row;
+        }
+      }
+    }
+    return null;
+  }
+
   dispatchViewRowAction(
     sessionId: string,
     rowId: string,
     actionKey: string,
     payloadJson?: string | null,
     commandId?: string,
+    target?: RowActionTarget,
   ): Promise<ActionCenterSnapshot> {
+    const presented = target
+      ? {
+          rowId: target.row_id,
+          itemId: target.item_id ?? null,
+          workId: target.work_id ?? null,
+          bindingJson: target.binding_json ?? null,
+        }
+      : (() => {
+          const row = this.findPresentedRow(sessionId, rowId);
+          return {
+            rowId,
+            itemId: row?.item_id ?? null,
+            workId: row?.work_id ?? null,
+            bindingJson: row?.binding ? JSON.stringify(row.binding) : null,
+          };
+        })();
     return this.sendRequest<ActionCenterSnapshot>((id) => ({
       type: "request",
       id,
       method: "dispatch_view_row_action",
       sessionId,
-      rowId,
+      rowId: presented.rowId,
       actionKey,
+      target: presented,
       ...(commandId !== undefined ? { commandId } : {}),
       ...(payloadJson !== undefined ? { payloadJson } : {}),
     }));
@@ -1925,9 +1964,16 @@ export function createWebTroveHostClient(
       await track(workerClient.reloadViewDefinition(viewId, sessionId));
     },
 
-    dispatchViewRowAction: async (sessionId, rowId, actionKey, payloadJson) => {
+    dispatchViewRowAction: async (sessionId, rowId, actionKey, payloadJson, target) => {
       await track(
-        workerClient.dispatchViewRowAction(sessionId, rowId, actionKey, payloadJson ?? null),
+        workerClient.dispatchViewRowAction(
+          sessionId,
+          rowId,
+          actionKey,
+          payloadJson ?? null,
+          undefined,
+          target,
+        ),
       );
     },
 

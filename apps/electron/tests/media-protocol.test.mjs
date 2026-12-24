@@ -36,7 +36,30 @@ function createSyntheticMediaHarness(
   let peakCompressedLeaseBytes = 0;
   let compressedLeaseAcquires = 0;
   let compressedLeaseFinishes = 0;
+  let waitEnteredCount = 0;
+  const waitEnteredListeners = new Set();
   const observedReadGenerations = [];
+
+  function notifyWaitEntered() {
+    for (const listener of Array.from(waitEnteredListeners)) {
+      listener();
+    }
+  }
+
+  function waitForWaitEntered(expectedCount) {
+    if (waitEnteredCount >= expectedCount) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const check = () => {
+        if (waitEnteredCount >= expectedCount) {
+          waitEnteredListeners.delete(check);
+          resolve();
+        }
+      };
+      waitEnteredListeners.add(check);
+    });
+  }
 
   function acquire(obj, kind) {
     obj.__kind = kind;
@@ -183,6 +206,8 @@ function createSyntheticMediaHarness(
                       }
                       return new Promise((resolve, reject) => {
                         rejectPending = reject;
+                        waitEnteredCount += 1;
+                        notifyWaitEntered();
                         if (hangUntilCancelled) {
                           return;
                         }
@@ -238,6 +263,7 @@ function createSyntheticMediaHarness(
     setGeneration: (g) => {
       currentGeneration = g;
     },
+    waitForWaitEntered,
     stats: () => ({
       acquiredCount: acquired.size,
       releasedCount: released.size,
@@ -562,7 +588,10 @@ describe("media-protocol HTTP semantics, streaming cap, cancellation, leases, an
     const r2 = await controller.handleRequest(new Request(reg.url));
     const r3 = await controller.handleRequest(new Request(reg.url));
 
-    await new Promise((r) => setTimeout(r, 20));
+    // All 3 reads resolve on microtasks; flush microtask queue deterministically until stream 3 blocks on budget.
+    for (let turn = 0; turn < 64 && controller.getMetrics().copyBudgetWaiters < 1; turn += 1) {
+      await Promise.resolve();
+    }
     const midMetrics = controller.getMetrics();
     expect(midMetrics.inFlightHostCopyBytes).toBeLessThanOrEqual(2048);
     expect(midMetrics.peakHostCopyBytes).toBeLessThanOrEqual(2048);
@@ -600,7 +629,7 @@ describe("media-protocol HTTP semantics, streaming cap, cancellation, leases, an
     );
     const reader1 = res1.body.getReader();
     const readPromise1 = reader1.read().catch((err) => err);
-    await new Promise((r) => setTimeout(r, 5));
+    await harness.waitForWaitEntered(1);
     abortController.abort();
     await readPromise1;
     expect(harness.stats().cancelledTasks).toBe(1);
@@ -608,7 +637,7 @@ describe("media-protocol HTTP semantics, streaming cap, cancellation, leases, an
     const res2 = await controller.handleRequest(new Request(reg1.url));
     const reader2 = res2.body.getReader();
     const readPromise2 = reader2.read().catch(() => null);
-    await new Promise((r) => setTimeout(r, 5));
+    await harness.waitForWaitEntered(2);
     await reader2.cancel("seek");
     await readPromise2;
     expect(harness.stats().cancelledTasks).toBe(2);
@@ -616,7 +645,7 @@ describe("media-protocol HTTP semantics, streaming cap, cancellation, leases, an
     const res3 = await controller.handleRequest(new Request(reg1.url));
     const reader3 = res3.body.getReader();
     const readPromise3 = reader3.read().catch(() => null);
-    await new Promise((r) => setTimeout(r, 5));
+    await harness.waitForWaitEntered(3);
     const reg2 = controller.registerMedia({
       paneId: "pane-abort",
       mediaHandle: harness.makeMediaHandle(),
@@ -630,7 +659,7 @@ describe("media-protocol HTTP semantics, streaming cap, cancellation, leases, an
     const res4 = await controller.handleRequest(new Request(reg2.url));
     const reader4 = res4.body.getReader();
     const readPromise4 = reader4.read().catch(() => null);
-    await new Promise((r) => setTimeout(r, 5));
+    await harness.waitForWaitEntered(4);
     const { drain } = controller.rotateSessionToken();
     await drain();
     await readPromise4;

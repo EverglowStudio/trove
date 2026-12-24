@@ -1,6 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import {
   act,
   fireEvent,
@@ -2206,12 +2204,71 @@ describe("P1-10: Cold-starting #/workspace runs zero main-thread WASM and TroveL
     expect(starter.isStarted()).toBe(true);
   });
 
-  it("exports TroveLibrary::open_opfs unconditionally in crates/trove-ffi/src/library.rs for host metadata extraction", () => {
-    const libraryRs = readFileSync(
-      resolve(import.meta.dir, "../../../crates/trove-ffi/src/library.rs"),
-      "utf8",
+  it("invokes TroveLibrary.openOpfs directly in createWasmWorkerBackend without falling back to openExample", async () => {
+    const { createWasmWorkerBackend } = await import("../src/worker/wasm-backend.ts");
+    const openOpfsCalls: Array<{ readonly storageKey: string; readonly workspaceId: string }> = [];
+    let openExampleCalls = 0;
+    const mockLib = {
+      beginClose: () => {},
+      close: async () => ({ clean: true, firstError: null, errors: [] }),
+    };
+    const mockApp = {
+      openWorkspace: () => ({
+        snapshot: () => ({ revision: 1, generation: 1, json: "{}" }),
+        states: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+        dispatchJson: async () => ({ revision: 1, generation: 1, json: "{}" }),
+        close: async () => ({ clean: true, errors: [] }),
+      }),
+      openConnection: () => ({
+        snapshot: () => ({ revision: 1, generation: 1, json: "{}" }),
+        states: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+        dispatchJson: async () => ({ revision: 1, generation: 1, json: "{}" }),
+        close: async () => ({ clean: true, errors: [] }),
+      }),
+      openActionCenter: () => ({
+        snapshot: () => ({ revision: 1, generation: 1, json: "{}" }),
+        states: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+        dispatchJson: async () => ({ revision: 1, generation: 1, json: "{}" }),
+        close: async () => ({ clean: true, errors: [] }),
+      }),
+      close: async () => ({ clean: true, errors: [] }),
+    };
+    const backend = createWasmWorkerBackend(
+      {
+        init: async () => ({
+          api: {
+            TroveLibrary: {
+              openOpfs: async (storageKey: string, workspaceId: string) => {
+                openOpfsCalls.push({ storageKey, workspaceId });
+                return mockLib;
+              },
+              openExample: async () => {
+                openExampleCalls += 1;
+                return mockLib;
+              },
+            },
+            TroveUiApp: {
+              fromLibrary: () => mockApp,
+            },
+          } as unknown as Parameters<typeof createWasmWorkerBackend>[0]["init"] extends () => Promise<{ api: infer A }> ? A : never,
+        }),
+        close: async () => {},
+        releaseReference: () => {},
+        isCancelledError: () => false,
+      },
+      { detectOpfs: async () => true },
     );
-    expect(libraryRs).toContain("pub async fn open_opfs(");
-    expect(libraryRs).not.toMatch(/#\[cfg\(target_arch\s*=\s*"wasm32"\)\]\s*#\[uniffi::export\]/);
+
+    const bundle = await backend.openLibrary({
+      mode: "opfs_local",
+      workspaceId: "ws-opfs-contract",
+      storageKey: "opfs-real-key",
+    });
+    expect(openOpfsCalls).toEqual([
+      { storageKey: "opfs-real-key", workspaceId: "ws-opfs-contract" },
+    ]);
+    expect(openExampleCalls).toBe(0);
+    expect(bundle.opfsSupported).toBe(true);
+    await backend.closeWasmRuntime();
   });
 });

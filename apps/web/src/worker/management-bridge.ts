@@ -2083,44 +2083,55 @@ export function createWebManagementOpsExecutor(
     void trackTask(pump);
   }
 
+  let subPumpPending = false;
+  let routePumpPending = false;
+
   function pumpSubscriptionsWork(): void {
-    if (closing || !subSession || subPumpQueued) return;
+    if (closing || !subSession) return;
+    if (subPumpQueued) {
+      subPumpPending = true;
+      return;
+    }
     const session = subSession;
     subPumpQueued = true;
 
     const claim = (async () => {
       try {
-        if (closing || subSession !== session) return;
-        const raw = await session.takePendingWorkJson();
-        let directives: ClaimedDirective<ClaimedSubscriptionWork>[];
-        try {
-          const parsed = JSON.parse(raw) as unknown;
-          directives = Array.isArray(parsed)
-            ? (parsed as ClaimedDirective<ClaimedSubscriptionWork>[])
-            : [];
-        } catch {
-          return;
-        }
-        if (directives.length === 0) return;
+        do {
+          subPumpPending = false;
+          if (closing || subSession !== session) break;
+          const raw = await session.takePendingWorkJson();
+          let directives: ClaimedDirective<ClaimedSubscriptionWork>[];
+          try {
+            const parsed = JSON.parse(raw) as unknown;
+            directives = Array.isArray(parsed)
+              ? (parsed as ClaimedDirective<ClaimedSubscriptionWork>[])
+              : [];
+          } catch {
+            continue;
+          }
+          if (directives.length === 0) continue;
 
-        // If close started while `takePendingWorkJson()` was in flight, DO NOT
-        // spawn ANY network task — immediately acknowledge cancellation!
-        if (closing || subSession !== session) {
-          await Promise.allSettled(
-            directives.map((d) =>
-              ackCancelTask(session, toBigIntTaskId(d.task_id), subHooks?.onSubscriptionsEnvelope),
-            ),
-          );
-          return;
-        }
+          // If close started while `takePendingWorkJson()` was in flight, DO NOT
+          // spawn ANY network task — immediately acknowledge cancellation!
+          if (closing || subSession !== session) {
+            await Promise.allSettled(
+              directives.map((d) =>
+                ackCancelTask(session, toBigIntTaskId(d.task_id), subHooks?.onSubscriptionsEnvelope),
+              ),
+            );
+            break;
+          }
 
-        for (const directive of directives) {
-          void trackTask(executeSubscriptionWork(session, directive));
-        }
+          for (const directive of directives) {
+            void trackTask(executeSubscriptionWork(session, directive));
+          }
+        } while (subPumpPending && !closing && subSession === session);
       } catch {
         // Ignore takePendingWorkJson errors if session already closed.
       } finally {
         subPumpQueued = false;
+        subPumpPending = false;
       }
     })();
 
@@ -2128,41 +2139,51 @@ export function createWebManagementOpsExecutor(
   }
 
   function pumpRoutesWork(): void {
-    if (closing || !routesSession || routePumpQueued) return;
+    if (closing || !routesSession) return;
+    if (routePumpQueued) {
+      routePumpPending = true;
+      return;
+    }
     const session = routesSession;
     routePumpQueued = true;
 
     const claim = (async () => {
       try {
-        if (closing || routesSession !== session) return;
-        const raw = await session.takePendingWorkJson();
-        let directives: ClaimedDirective<ClaimedRouteWork>[];
-        try {
-          const parsed = JSON.parse(raw) as unknown;
-          directives = Array.isArray(parsed) ? (parsed as ClaimedDirective<ClaimedRouteWork>[]) : [];
-        } catch {
-          return;
-        }
-        if (directives.length === 0) return;
+        do {
+          routePumpPending = false;
+          if (closing || routesSession !== session) break;
+          const raw = await session.takePendingWorkJson();
+          let directives: ClaimedDirective<ClaimedRouteWork>[];
+          try {
+            const parsed = JSON.parse(raw) as unknown;
+            directives = Array.isArray(parsed)
+              ? (parsed as ClaimedDirective<ClaimedRouteWork>[])
+              : [];
+          } catch {
+            continue;
+          }
+          if (directives.length === 0) continue;
 
-        // If close started while `takePendingWorkJson()` was in flight, DO NOT
-        // spawn ANY network task — immediately acknowledge cancellation!
-        if (closing || routesSession !== session) {
-          await Promise.allSettled(
-            directives.map((d) =>
-              ackCancelTask(session, toBigIntTaskId(d.task_id), routesHooks?.onRoutesEnvelope),
-            ),
-          );
-          return;
-        }
+          // If close started while `takePendingWorkJson()` was in flight, DO NOT
+          // spawn ANY network task — immediately acknowledge cancellation!
+          if (closing || routesSession !== session) {
+            await Promise.allSettled(
+              directives.map((d) =>
+                ackCancelTask(session, toBigIntTaskId(d.task_id), routesHooks?.onRoutesEnvelope),
+              ),
+            );
+            break;
+          }
 
-        for (const directive of directives) {
-          void trackTask(executeRouteWork(session, directive));
-        }
+          for (const directive of directives) {
+            void trackTask(executeRouteWork(session, directive));
+          }
+        } while (routePumpPending && !closing && routesSession === session);
       } catch {
         // Ignore takePendingWorkJson errors if session already closed.
       } finally {
         routePumpQueued = false;
+        routePumpPending = false;
       }
     })();
 

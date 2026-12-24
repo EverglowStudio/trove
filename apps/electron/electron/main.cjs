@@ -22,7 +22,6 @@
  *   Rust session + media stream + N-API binding drain on `before-quit`.
  */
 
-const { app, BrowserWindow, Menu, ipcMain, protocol } = require("electron");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
@@ -35,29 +34,6 @@ const {
 
 const TROVE_MEDIA_SCHEME = "trove-media";
 const CLOSE_ACK_TIMEOUT_MS = 10_000;
-
-// Must execute synchronously before app.whenReady().
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: TROVE_MEDIA_SCHEME,
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      stream: true,
-      corsEnabled: true,
-    },
-  },
-  {
-    scheme: TROVE_APP_SCHEME,
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      corsEnabled: false,
-    },
-  },
-]);
 
 const STATIC_MIME_TYPES = Object.freeze({
   ".html": "text/html; charset=utf-8",
@@ -74,13 +50,6 @@ const STATIC_MIME_TYPES = Object.freeze({
   ".ico": "image/x-icon",
 });
 
-const isPackaged = Boolean(app.isPackaged);
-const isHeadless = !isPackaged && process.env.TROVE_ELECTRON_HEADLESS === "1";
-const rendererTarget = resolveRendererTarget(process.env, {
-  distDir: path.resolve(__dirname, "../dist"),
-  isPackaged,
-});
-
 function resolveMainHostPolicy(env = process.env) {
   const readOnlyCeiling = env.TROVE_READ_ONLY_CEILING === "1" || env.TROVE_READ_ONLY_CEILING === "true";
   return {
@@ -91,13 +60,52 @@ function resolveMainHostPolicy(env = process.env) {
   };
 }
 
-let bindings = null;
-let mediaProtocol = null;
-let rustHost = null;
-let ipcContract = null;
-let quitting = false;
-let quitReady = false;
-const closingWindows = new Map();
+function startMain(overrides = {}) {
+  const { app, BrowserWindow, Menu, ipcMain, protocol } =
+    overrides.electron || require("electron");
+  const env = overrides.env || process.env;
+  const resourcesPath =
+    overrides.resourcesPath !== undefined ? overrides.resourcesPath : process.resourcesPath;
+  const distDir = overrides.distDir || path.resolve(__dirname, "../dist");
+  const repoRoot = overrides.repoRoot || path.resolve(__dirname, "../../..");
+
+  // Must execute synchronously before app.whenReady().
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: TROVE_MEDIA_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        stream: true,
+        corsEnabled: true,
+      },
+    },
+    {
+      scheme: TROVE_APP_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: false,
+      },
+    },
+  ]);
+
+  const isPackaged = Boolean(app.isPackaged);
+  const isHeadless = !isPackaged && env.TROVE_ELECTRON_HEADLESS === "1";
+  const rendererTarget = resolveRendererTarget(env, {
+    distDir,
+    isPackaged,
+  });
+
+  let bindings = null;
+  let mediaProtocol = null;
+  let rustHost = null;
+  let ipcContract = null;
+  let quitting = false;
+  let quitReady = false;
+  const closingWindows = new Map();
 
 function trusted(event) {
   if (!event || !event.senderFrame || event.senderFrame !== event.sender.mainFrame) {
@@ -407,112 +415,133 @@ async function shutdownHost() {
   }
 }
 
-app
-  .whenReady()
-  .then(async () => {
-    const [contractMod, loaderMod, mediaMod, hostMod] = await Promise.all([
-      import("./ipc-contract.mjs"),
-      import("./bindings-loader.mjs"),
-      import("./media-protocol.mjs"),
-      import("./rust-host.mjs"),
-    ]);
-    ipcContract = contractMod;
+  const readyPromise = app
+    .whenReady()
+    .then(async () => {
+      const [contractMod, loaderMod, mediaMod, hostMod] = await Promise.all([
+        import("./ipc-contract.mjs"),
+        import("./bindings-loader.mjs"),
+        import("./media-protocol.mjs"),
+        import("./rust-host.mjs"),
+      ]);
+      ipcContract = contractMod;
 
-    bindings = await loaderMod.loadElectronBindings({
-      repoRoot: path.resolve(__dirname, "../../.."),
-      isPackaged,
-      resourcesPath: process.resourcesPath,
-    });
+      bindings = await loaderMod.loadElectronBindings({
+        repoRoot,
+        env,
+        isPackaged,
+        resourcesPath,
+      });
 
-    mediaProtocol = mediaMod.createMediaProtocolController({
-      releaseReference: bindings.releaseReference,
-      isTrustedOrigin: (origin) => isTrustedRendererUrl(origin, rendererTarget),
-    });
+      mediaProtocol = mediaMod.createMediaProtocolController({
+        releaseReference: bindings.releaseReference,
+        isTrustedOrigin: (origin) => isTrustedRendererUrl(origin, rendererTarget),
+      });
 
-    protocol.handle(TROVE_MEDIA_SCHEME, (request) => mediaProtocol.handleRequest(request));
+      protocol.handle(TROVE_MEDIA_SCHEME, (request) => mediaProtocol.handleRequest(request));
 
-    if (!rendererTarget.isDevServer) {
-      if (!fs.existsSync(path.join(rendererTarget.distDir, "index.html"))) {
-        throw new Error(
-          `Built Electron renderer not found at "${rendererTarget.distDir}". Run "bun run build:renderer" or set TROVE_RENDERER_URL.`,
-        );
+      if (!rendererTarget.isDevServer) {
+        if (!fs.existsSync(path.join(rendererTarget.distDir, "index.html"))) {
+          throw new Error(
+            `Built Electron renderer not found at "${rendererTarget.distDir}". Run "bun run build:renderer" or set TROVE_RENDERER_URL.`,
+          );
+        }
+        registerStaticAppProtocol(rendererTarget.distDir);
       }
-      registerStaticAppProtocol(rendererTarget.distDir);
-    }
 
-    const cacheRoot =
-      (!isPackaged && process.env.TROVE_ELECTRON_DATA_DIR) || app.getPath("userData");
-    const hostPolicy = resolveMainHostPolicy(process.env);
+      const cacheRoot =
+        (!isPackaged && env.TROVE_ELECTRON_DATA_DIR) || app.getPath("userData");
+      const hostPolicy = resolveMainHostPolicy(env);
 
-    rustHost = hostMod.createElectronRustHost({
-      bindings,
-      mediaProtocol,
-      cacheRoot,
-      hostPolicy,
-      onSnapshotBatch: (batch) => {
-        broadcastToTrustedWindows(ipcContract.IPC_CHANNELS.SNAPSHOT_BATCH, batch);
-      },
-      onHostError: (errorPayload) => {
-        const safe = ipcContract.serializeHostError(errorPayload, {
-          domain: errorPayload?.domain,
-          phase: errorPayload?.phase,
-          sensitive: Boolean(errorPayload?.sensitive),
-        });
-        broadcastToTrustedWindows(ipcContract.IPC_CHANNELS.HOST_ERROR, safe);
-      },
+      rustHost = hostMod.createElectronRustHost({
+        bindings,
+        mediaProtocol,
+        cacheRoot,
+        hostPolicy,
+        onSnapshotBatch: (batch) => {
+          broadcastToTrustedWindows(ipcContract.IPC_CHANNELS.SNAPSHOT_BATCH, batch);
+        },
+        onHostError: (errorPayload) => {
+          const safe = ipcContract.serializeHostError(errorPayload, {
+            domain: errorPayload?.domain,
+            phase: errorPayload?.phase,
+            sensitive: Boolean(errorPayload?.sensitive),
+          });
+          broadcastToTrustedWindows(ipcContract.IPC_CHANNELS.HOST_ERROR, safe);
+        },
+      });
+
+      registerIpcHandlers();
+
+      Menu.setApplicationMenu(
+        Menu.buildFromTemplate([
+          {
+            label: "Trove",
+            submenu: [
+              { label: "New Window", accelerator: "CmdOrCtrl+N", click: createWindow },
+              { type: "separator" },
+              { role: "quit" },
+            ],
+          },
+          { role: "editMenu" },
+          { role: "viewMenu" },
+        ]),
+      );
+
+      createWindow();
+      return { isPackaged, isHeadless, rendererTarget, cacheRoot, hostPolicy };
+    })
+    .catch(async (error) => {
+      console.error(`Trove Electron startup failed: ${error?.message || String(error)}`);
+      await shutdownHost();
+      app.exit(1);
+      if (overrides.rethrowStartupErrors) {
+        throw error;
+      }
+      return null;
     });
 
-    registerIpcHandlers();
-
-    Menu.setApplicationMenu(
-      Menu.buildFromTemplate([
-        {
-          label: "Trove",
-          submenu: [
-            { label: "New Window", accelerator: "CmdOrCtrl+N", click: createWindow },
-            { type: "separator" },
-            { role: "quit" },
-          ],
-        },
-        { role: "editMenu" },
-        { role: "viewMenu" },
-      ]),
-    );
-
-    createWindow();
-  })
-  .catch(async (error) => {
-    console.error(`Trove Electron startup failed: ${error?.message || String(error)}`);
-    await shutdownHost();
-    app.exit(1);
-  });
-
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin" || isHeadless) {
-    app.quit();
-  }
-});
-
-app.on("activate", () => {
-  if (!quitting && BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
-  }
-});
-
-app.on("before-quit", (event) => {
-  if (quitReady) return;
-  event.preventDefault();
-  if (quitting) return;
-  quitting = true;
-  void (async () => {
-    try {
-      await Promise.all(BrowserWindow.getAllWindows().map(closeRenderer));
-      await shutdownHost();
-    } catch (error) {
-      console.error(`Trove Electron shutdown error: ${error?.message || String(error)}`);
-    } finally {
-      quitReady = true;
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin" || isHeadless) {
       app.quit();
     }
-  })();
-});
+  });
+
+  app.on("activate", () => {
+    if (!quitting && BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+
+  app.on("before-quit", (event) => {
+    if (quitReady) return;
+    event.preventDefault();
+    if (quitting) return;
+    quitting = true;
+    void (async () => {
+      try {
+        await Promise.all(BrowserWindow.getAllWindows().map(closeRenderer));
+        await shutdownHost();
+      } catch (error) {
+        console.error(`Trove Electron shutdown error: ${error?.message || String(error)}`);
+      } finally {
+        quitReady = true;
+        app.quit();
+      }
+    })();
+  });
+
+  return {
+    readyPromise,
+    shutdownHost,
+    isPackaged,
+    isHeadless,
+    rendererTarget,
+  };
+}
+
+module.exports = { startMain, resolveMainHostPolicy };
+
+if (process.versions && process.versions.electron) {
+  startMain();
+}

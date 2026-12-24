@@ -13,6 +13,7 @@ export {
 } from "./types.ts";
 
 export type {
+  RowActionTarget,
   TroveHostCapabilities,
   TroveHostCapabilityReasons,
   TroveHostClient,

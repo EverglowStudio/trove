@@ -2057,13 +2057,23 @@ describe("Worker hardening: host-only intent rejection, 16ms batch coalescing, s
     // Push 3 rapid workspace snapshots within the same 16ms window without awaiting an RPC
     const wsBox = harness.getLatestWorkspace()!;
     const baseWs = wsBox.getState();
+    let resolveBatch!: () => void;
+    const batchArrived = new Promise<void>((resolve) => {
+      resolveBatch = resolve;
+    });
+    const unsubBatch = transport.onMessage((msg) => {
+      if (msg.type === "snapshot_batch") {
+        resolveBatch();
+      }
+    });
     wsBox.push({ ...baseWs, focused_pane_id: "pane-a" });
     wsBox.push({ ...baseWs, focused_pane_id: "pane-b" });
     wsBox.push({ ...baseWs, focused_pane_id: "pane-c" });
 
-    // Wait >25ms for 16ms coalescing timer to flush a single `snapshot_batch`!
-    await new Promise((r) => setTimeout(r, 35));
-    await flushMicrotasks(8);
+    // Deterministically await the single coalesced `snapshot_batch` push (zero arbitrary sleep!).
+    await batchArrived;
+    unsubBatch();
+    await flushMicrotasks(4);
 
     const batches = capturedMessages.filter((m) => m.type === "snapshot_batch");
     expect(batches.length).toBeGreaterThanOrEqual(1);
@@ -2099,5 +2109,246 @@ describe("Worker hardening: host-only intent rejection, 16ms batch coalescing, s
     const closeReport = await client.close();
     expect(closeReport.clean).toBe(true);
     expect(harness.getLeakedHandleCount()).toBe(0);
+  });
+
+  it("Review regressions (#14, #15, #16, #18): drains Thumbnails & Workspace host work on close, threads presented UiRowActionTarget, never drops management wakeups, and drains MediaStage event-driven", async () => {
+    // 1. Finding #16: Management bridge wakeup arriving during an in-flight takePendingWorkJson() MUST NOT be dropped!
+    let claimCount = 0;
+    let releaseFirstClaim!: () => void;
+    const firstClaimBlocked = new Promise<void>((resolve) => {
+      releaseFirstClaim = resolve;
+    });
+    const fetchMock = async (): Promise<Response> =>
+      new Response(JSON.stringify({ groups: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const mgmtExec = createWebManagementOpsExecutor({
+      endpoint: "https://nas.example.test",
+      managementToken: "tok-wakeup",
+      fetchImpl: fetchMock as typeof fetch,
+    });
+    const completedTasks: number[] = [];
+    const fakeSubSession = {
+      takePendingWorkJson: async () => {
+        claimCount += 1;
+        if (claimCount === 1) {
+          await firstClaimBlocked;
+          return JSON.stringify([
+            { task_id: 1, work: { kind: "list_provider_groups", node_id: "node-1", workspace_id: "ws-1" } },
+          ]);
+        }
+        if (claimCount === 2) {
+          return JSON.stringify([
+            { task_id: 2, work: { kind: "list_provider_groups", node_id: "node-1", workspace_id: "ws-1" } },
+          ]);
+        }
+        return "[]";
+      },
+      completeWorkJson: async (taskId: bigint) => {
+        completedTasks.push(Number(taskId));
+        return { revision: Number(taskId), generation: 1, json: "{}" };
+      },
+      acknowledgeTaskCancelled: async () => ({ revision: 99, generation: 1, json: "{}" }),
+      facts: () => ({
+        [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+        cancel: async () => {},
+      }),
+    };
+    mgmtExec.attachSubscriptions(fakeSubSession as never, {});
+    mgmtExec.pumpSubscriptionsWork();
+    // Second wakeup arrives WHILE first claim is still in flight -> MUST trigger second claim!
+    mgmtExec.pumpSubscriptionsWork();
+    releaseFirstClaim();
+    await flushMicrotasks(12);
+    await mgmtExec.close();
+    expect(claimCount).toBe(2);
+    expect(completedTasks).toEqual([1, 2]);
+
+    // 2. Findings #14 & #15 & #18: Thumbnails close drain, Workspace host-work drain,
+    //    and UI-presented UiRowActionTarget (stale binding preserved even after worker snapshot changes).
+    const harness = makeFullAppleParityBackend();
+    const receivedRowTargets: Array<{
+      readonly rowId: string;
+      readonly itemId: string | null;
+      readonly workId: string | null;
+      readonly bindingJson: string | null;
+    }> = [];
+    const thumbCloseReplies: string[] = [];
+    const thumbCloseAcks: number[] = [];
+    const wsDirectiveReplies: string[] = [];
+    const wsDirectiveAcks: number[] = [];
+
+    const origOpenLib = harness.backend.openLibrary.bind(harness.backend);
+    harness.backend.openLibrary = async (cfg) => {
+      const bundle = await origOpenLib(cfg);
+      const origOpenAc = bundle.app.openActionCenter.bind(bundle.app);
+      bundle.app.openActionCenter = () => {
+        const ac = origOpenAc();
+        ac.dispatchViewRowAction = async (_view, target) => {
+          receivedRowTargets.push({
+            rowId: target.rowId,
+            itemId: target.itemId,
+            workId: target.workId,
+            bindingJson: target.bindingJson,
+          });
+          return ac.snapshot();
+        };
+        return ac;
+      };
+
+      bundle.app.openThumbnails = () => {
+        let pendingClose: Array<Record<string, unknown>> = [];
+        let resolveThumbClose!: () => void;
+        const thumbCloseDrained = new Promise<void>((r) => {
+          resolveThumbClose = r;
+        });
+        const baseSnap = {
+          revision: 1,
+          generation: 1,
+          json: JSON.stringify({
+            viewport_id: "default",
+            generation: 1,
+            ready_leases: [],
+            pending_work: [],
+            closed: false,
+          }),
+        };
+        return {
+          snapshot: () => baseSnap,
+          states: () => ({
+            [Symbol.asyncIterator]: () => ({
+              next: async () => ({ done: true, value: undefined }),
+            }),
+            cancel: async () => {},
+          }),
+          dispatchJson: async () => baseSnap,
+          pendingWorkJson: () => JSON.stringify(pendingClose),
+          acknowledgeWork: (t: { taskId: bigint }) => {
+            thumbCloseAcks.push(Number(t.taskId));
+            return true;
+          },
+          completeWorkJson: async (task: unknown, replyJson: string) => {
+            thumbCloseReplies.push(replyJson);
+            const tid =
+              typeof task === "object" && task !== null
+                ? Number((task as { taskId: bigint }).taskId)
+                : Number(task);
+            pendingClose = pendingClose.filter((d) => Number(d.task_id) !== tid);
+            if (pendingClose.length === 0) resolveThumbClose();
+            return {
+              disposition: "Accepted",
+              state: { snapshot: baseSnap, unacknowledged: [] },
+            };
+          },
+          close: async () => {
+            pendingClose = [
+              {
+                session_id: "thumbs-1",
+                generation: 1,
+                task_id: 701,
+                work: {
+                  kind: "release_lease",
+                  lease_id: "lease-close-1",
+                  key: { file_hash: "fh-1", derivation_kind: "thumb", pixel_tier: "small" },
+                },
+              },
+            ];
+            await thumbCloseDrained;
+            return { clean: true, errors: [] };
+          },
+        } as never;
+      };
+
+      const origOpenWs = bundle.app.openWorkspace!.bind(bundle.app);
+      bundle.app.openWorkspace = (persisted) => {
+        const ws = origOpenWs(persisted);
+        let pendingWs: Array<Record<string, unknown>> = [];
+        let resolveWsClose!: () => void;
+        const wsCloseDrained = new Promise<void>((r) => {
+          resolveWsClose = r;
+        });
+        (ws as unknown as { pendingWorkJson: () => string }).pendingWorkJson = () => JSON.stringify(pendingWs);
+        (ws as unknown as { acknowledgeWork: (t: { taskId: bigint }) => boolean }).acknowledgeWork = (t) => {
+          wsDirectiveAcks.push(Number(t.taskId));
+          return true;
+        };
+        (ws as unknown as { completeWorkJson: (task: unknown, replyJson: string) => Promise<unknown> }).completeWorkJson = async (
+          task,
+          replyJson,
+        ) => {
+          wsDirectiveReplies.push(replyJson);
+          const tid = typeof task === "object" && task !== null ? Number((task as { taskId: bigint }).taskId) : Number(task);
+          pendingWs = pendingWs.filter((d) => Number(d.task_id) !== tid);
+          if (pendingWs.length === 0) resolveWsClose();
+          return {
+            disposition: "Accepted",
+            state: { snapshot: ws.snapshot(), unacknowledged: [] },
+          };
+        };
+        const origWsClose = ws.close.bind(ws);
+        ws.close = async () => {
+          pendingWs = [
+            {
+              session_id: "ws-1",
+              generation: 1,
+              task_id: 801,
+              work: { kind: "stop_audio_track", pane_id: "pane-media-1" },
+            },
+          ];
+          await wsCloseDrained;
+          return origWsClose();
+        };
+        return ws;
+      };
+      return bundle;
+    };
+
+    const { transport } = createInMemoryWorkerTransport(harness.backend);
+    const client = new TroveUiWorkerClient(transport);
+    await client.connectOpfsLocal({ workspaceId: "ws-regressions", storageKey: "opfs-reg" });
+    await client.openViewSession("sess-reg", "recent_imports");
+
+    // Finding #15: Pass an explicit presented RowActionTarget (stale binding from UI)
+    // and prove the worker forwards it VERBATIM rather than overwriting with newer worker state!
+    const staleBinding = JSON.stringify({ binding_id: "bind-stale-v1", artifact_id: "art-v1" });
+    await client.dispatchViewRowAction(
+      "sess-reg",
+      "row-1",
+      "work.open",
+      null,
+      "cmd-row-stale",
+      {
+        row_id: "row-1",
+        item_id: "item-presented-v1",
+        work_id: "work-presented-v1",
+        binding_json: staleBinding,
+      },
+    );
+    expect(receivedRowTargets).toEqual([
+      {
+        rowId: "row-1",
+        itemId: "item-presented-v1",
+        workId: "work-presented-v1",
+        bindingJson: staleBinding,
+      },
+    ]);
+
+    // Closing drains BOTH Thumbnails (`release_lease`) AND Workspace (`stop_audio_track`) cleanly!
+    const closeReport = await client.close();
+    expect(closeReport.clean).toBe(true);
+    expect(thumbCloseReplies).toEqual([
+      JSON.stringify({ kind: "lease_released", lease_id: "lease-close-1" }),
+    ]);
+    expect(thumbCloseAcks).toEqual([701]);
+    expect(wsDirectiveReplies).toEqual([
+      JSON.stringify({
+        kind: "directive_completed",
+        directive_kind: "stop_audio_track",
+        target: "pane-media-1",
+        error: null,
+      }),
+    ]);
+    expect(wsDirectiveAcks).toEqual([801]);
   });
 });

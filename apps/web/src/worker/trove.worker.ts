@@ -42,12 +42,14 @@ const backend = createWasmWorkerBackend({
 });
 
 const commandJournal = new WebCommandJournal(createBrowserCommandJournalStorage());
-const opaqueLedgerStorage = createBrowserOpaqueLedgerStorage();
 const workspaceStateStorage = createBrowserOpaqueLedgerStorage({
   namespace: "workspace",
   dirName: "trove-workspace-state",
 });
 
+// Production Web uses Stage 2's strict single-transaction IndexedDB CAS
+// `browserLedgerStorage` inside `SaveAsJournal` (never bypassing it with
+// `opaqueLedgerStorage` or falling back to volatile memory).
 const runtime = new TroveWorkerRuntime(
   backend,
   (message) => {
@@ -55,7 +57,6 @@ const runtime = new TroveWorkerRuntime(
   },
   {
     commandJournal,
-    opaqueLedgerStorage,
     workspaceStateStorage,
     snapshotCoalesceMs: 16,
   },

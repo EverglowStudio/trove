@@ -1600,6 +1600,7 @@ export class TroveWorkerRuntime {
           request.actionKey,
           request.commandId,
           request.payloadJson ?? null,
+          request.target,
         );
       case "open_media_stage":
         return this.openMediaStage(request.paneId, request.tabId ?? null);
@@ -2459,6 +2460,10 @@ export class TroveWorkerRuntime {
     }
 
     if (domain === "workspace") {
+      this.handleWorkspacePendingWork(
+        pump as ActiveSessionPump<WorkerWorkspaceSessionHandle>,
+        parsed,
+      );
       this.pruneOrphanedPaneSessions(projected as WorkspaceSnapshot);
       this.trackTeardown(this.persistWorkspaceState().catch(() => {}));
     }
@@ -2547,8 +2552,8 @@ export class TroveWorkerRuntime {
   }
 
   private async persistOpaqueSaveAsLedger(throwOnError = true): Promise<void> {
-    if (this.saveAsLedgerRestoreFailed) {
-      // Never overwrite an unrecovered/corrupt persisted ledger!
+    if (this.ledger || this.saveAsLedgerRestoreFailed) {
+      // SaveAsJournal owns atomic durable ledger commits; never overwrite via legacy opaque storage.
       return;
     }
     if (!this.app || !this.activeLibraryIdentityKey) return;
@@ -2660,6 +2665,8 @@ export class TroveWorkerRuntime {
             entry.waiting.clear();
           } else {
             this.tryPublishRustEnvelope(domain, frame, entry);
+            for (const wake of entry.waiting) wake();
+            entry.waiting.clear();
           }
         }
       } catch (error) {
@@ -2724,10 +2731,205 @@ export class TroveWorkerRuntime {
     }
   }
 
+  private readonly handledWorkspaceTaskIds = new Set<string>();
+
+  private workspaceDirectiveReply(work: Record<string, unknown>): string | null {
+    const kind = typeof work.kind === "string" ? work.kind : "";
+    let target: string | null = null;
+    if (kind === "clone_view_session") {
+      target = typeof work.to_session_id === "string" ? work.to_session_id : null;
+    } else if (
+      kind === "open_media_in_pane" ||
+      kind === "pause_media_pane" ||
+      kind === "resume_media_pane" ||
+      kind === "mute_audio_pane" ||
+      kind === "apply_audio_state" ||
+      kind === "stop_audio_track"
+    ) {
+      target = typeof work.pane_id === "string" ? work.pane_id : null;
+    }
+    if (!target) return null;
+    return JSON.stringify({
+      kind: "directive_completed",
+      directive_kind: kind,
+      target,
+      error: null,
+    });
+  }
+
+  private handleWorkspacePendingWork(
+    pump: ActiveSessionPump<WorkerWorkspaceSessionHandle>,
+    rawSnapshot?: unknown,
+    options: { readonly closing?: boolean } = {},
+  ): Promise<void>[] {
+    type WorkspacePendingDirective = {
+      readonly session_id?: string;
+      readonly generation?: number | string | bigint;
+      readonly task_id: number | string;
+      readonly work?: Record<string, unknown> | null;
+    };
+    const handle = pump.handle as WorkerWorkspaceSessionHandle &
+      HostWorkCapableHandle & { readonly pendingWorkJson?: () => string };
+    if (typeof handle.completeWorkJson !== "function") return [];
+    let directives: WorkspacePendingDirective[] = [];
+    if (typeof handle.pendingWorkJson === "function") {
+      try {
+        const parsed = JSON.parse(handle.pendingWorkJson()) as unknown;
+        if (Array.isArray(parsed)) {
+          directives = parsed as WorkspacePendingDirective[];
+        }
+      } catch {
+        directives = [];
+      }
+    }
+    if (
+      directives.length === 0 &&
+      rawSnapshot &&
+      typeof rawSnapshot === "object" &&
+      Array.isArray((rawSnapshot as { pending_work?: unknown }).pending_work)
+    ) {
+      directives = (rawSnapshot as { pending_work: WorkspacePendingDirective[] }).pending_work;
+    }
+    const tasks: Promise<void>[] = [];
+    for (const directive of directives) {
+      const tKey = `${pump.handleId}:${String(directive.task_id)}`;
+      if (this.handledWorkspaceTaskIds.has(tKey)) continue;
+      const work = directive.work as Record<string, unknown> | null | undefined;
+      if (!work || typeof work !== "object") continue;
+      const replyJson = this.workspaceDirectiveReply(work);
+      if (!replyJson) continue;
+      this.handledWorkspaceTaskIds.add(tKey);
+      const task = (async () => {
+        try {
+          const env = await settleHostWorkDirective(handle, directive, replyJson);
+          if (env && !options.closing && !this.closed && !pump.cancelling && this.isActivePump(pump)) {
+            this.tryPublishRustEnvelope("workspace", env, pump);
+          }
+        } catch {
+          // Ignore errors when workspace is closing or already closed.
+        }
+      })();
+      this.trackTeardown(task);
+      tasks.push(task);
+    }
+    return tasks;
+  }
+
+  /**
+   * Event-driven close-drain helper: runs `pump.handle.close()` while listening
+   * to `states()`/`facts()` and waking after every settled task until `close()`
+   * resolves — zero hardcoded fixed-iteration/256ms timeout cutoffs!
+   */
+  private async runEventDrivenCloseDrain<H extends WorkerSessionHandle>(
+    pump: ActiveSessionPump<H>,
+    settlePending: (onTaskDone: () => void) => void,
+    pendingTasks: Set<Promise<void>>,
+    beforeClose?: () => void,
+  ): Promise<WorkerSessionCloseReport> {
+    let closeDone = false;
+    let wakeResolve: (() => void) | null = null;
+    let wakePending = false;
+
+    const signalWake = (): void => {
+      if (wakeResolve) {
+        const r = wakeResolve;
+        wakeResolve = null;
+        r();
+      } else {
+        wakePending = true;
+      }
+    };
+    const waitWake = (): Promise<void> => {
+      if (wakePending || closeDone) {
+        wakePending = false;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        wakeResolve = resolve;
+      });
+    };
+
+    const watchStreams: WorkerAsyncStream<unknown>[] = [];
+    const watchTasks: Promise<void>[] = [];
+    const attachWatcher = (stream: WorkerAsyncStream<unknown> | undefined): void => {
+      if (!stream) return;
+      watchStreams.push(stream);
+      watchTasks.push(
+        (async () => {
+          try {
+            for await (const _ev of stream) {
+              signalWake();
+              if (closeDone) break;
+            }
+          } catch {
+            // Stream closed/cancelled during close drain.
+          } finally {
+            signalWake();
+          }
+        })(),
+      );
+    };
+
+    // Subscribe to independent `facts()` and `states()` streams BEFORE calling `close()`
+    // so zero close-phase directives can be missed without republishing UI snapshots.
+    try {
+      const withFacts = pump.handle as WorkerSessionHandle & {
+        facts?: () => WorkerAsyncStream<unknown>;
+      };
+      if (typeof withFacts.facts === "function") {
+        attachWatcher(withFacts.facts());
+      }
+    } catch {
+      // Ignore if session doesn't expose facts()
+    }
+    try {
+      if (typeof pump.handle.states === "function") {
+        attachWatcher(pump.handle.states());
+      }
+    } catch {
+      // Ignore if mock session allows only one states() subscriber
+    }
+
+    beforeClose?.();
+
+    const closePromise = pump.handle.close().finally(() => {
+      closeDone = true;
+      signalWake();
+    });
+
+    const drainLoop = (async () => {
+      while (!closeDone) {
+        settlePending(signalWake);
+        if (closeDone) break;
+        await waitWake();
+      }
+      settlePending(signalWake);
+      if (pendingTasks.size > 0) {
+        await Promise.allSettled(Array.from(pendingTasks));
+      }
+    })();
+
+    try {
+      const [report] = await Promise.all([closePromise, drainLoop]);
+      return report;
+    } finally {
+      for (const s of watchStreams) {
+        try {
+          await s.cancel?.();
+        } catch {
+          // Ignore cancel errors on closed stream
+        }
+      }
+      if (watchStreams.every((s) => typeof s.cancel === "function")) {
+        await Promise.allSettled(watchTasks);
+      }
+    }
+  }
+
   /**
    * Close a `TroveUiMediaStage` while actively settling its multi-phase close-drain
    * host work directives (`StopAudio` -> `ReleaseSurfaces` -> `AwaitBackendClose`)
-   * so Rust's `close()` finishes cleanly without timing out.
+   * using an event-driven drain loop (never a hardcoded 256ms iteration cutoff).
    */
   private async stopMediaStagePump(
     pump: ActiveSessionPump<WorkerMediaStageSessionHandle> | null,
@@ -2740,7 +2942,7 @@ export class TroveWorkerRuntime {
     const settledDuringClose = new Set<string>();
     const pendingCloseTasks = new Set<Promise<void>>();
 
-    const settlePendingCloseWork = (): void => {
+    const settlePendingCloseWork = (onTaskDone: () => void): void => {
       if (
         typeof pump.handle.pendingWorkJson !== "function" ||
         typeof pump.handle.completeWorkJson !== "function"
@@ -2774,8 +2976,12 @@ export class TroveWorkerRuntime {
           // (`stop_audio`, `release_surfaces`, `await_backend_close`); on timeout
           // report honest unacknowledged failure rather than fabricating `{ acknowledged: true }`!
           const taskPromise = (async () => {
-            const reply = await this.requestMainThreadMediaAck(paneId, tKey, workKind, gen);
-            await settleHostWorkDirective(pump.handle, d, JSON.stringify(reply)).catch(() => {});
+            try {
+              const reply = await this.requestMainThreadMediaAck(paneId, tKey, workKind, gen);
+              await settleHostWorkDirective(pump.handle, d, JSON.stringify(reply)).catch(() => {});
+            } finally {
+              onTaskDone();
+            }
           })();
           pendingCloseTasks.add(taskPromise);
           void taskPromise.finally(() => pendingCloseTasks.delete(taskPromise));
@@ -2786,32 +2992,186 @@ export class TroveWorkerRuntime {
     };
 
     try {
-      pump.handle.unbindWorkspace?.();
-    } catch {
-      // Ignore unbind errors
+      const report = await this.runEventDrivenCloseDrain(
+        pump,
+        settlePendingCloseWork,
+        pendingCloseTasks,
+        () => {
+          try {
+            pump.handle.unbindWorkspace?.();
+          } catch {
+            // Ignore unbind errors
+          }
+        },
+      );
+      drainedSessions.push(pump.name);
+      if (!report.clean) {
+        errors.push(...report.errors);
+      }
+    } catch (error) {
+      errors.push(`${pump.name} close failed: ${String(error)}`);
     }
 
-    let closeDone = false;
-    const closePromise = pump.handle.close().finally(() => {
-      closeDone = true;
-    });
+    try {
+      await pump.stream.cancel?.();
+    } catch (error) {
+      if (!this.backend.isCancelledError?.(error)) {
+        errors.push(`${pump.name} stream cancel failed: ${String(error)}`);
+      }
+    }
+    try {
+      await pump.pump;
+    } catch (error) {
+      if (!this.backend.isCancelledError?.(error)) {
+        errors.push(`${pump.name} pump drain failed: ${String(error)}`);
+      }
+    }
+    try {
+      this.backend.releaseReference?.(pump.handle);
+    } catch (error) {
+      errors.push(`${pump.name} release failed: ${String(error)}`);
+    }
+  }
 
-    // Pump close-drain host work settlements until `close()` finishes!
-    const drainLoop = (async () => {
-      let iterations = 0;
-      while (!closeDone && iterations < 128) {
-        iterations += 1;
-        settlePendingCloseWork();
-        if (closeDone) break;
-        await new Promise((resolve) => setTimeout(resolve, 2));
+  /**
+   * Close `TroveUiThumbnails` with a dedicated event-driven close-drain consumer
+   * settling `release_lease` and `evict_cache_entry` directives via `completeWorkJson`
+   * + `acknowledgeWork` WITHOUT republishing snapshots during teardown/revocation.
+   */
+  private async stopThumbnailsPump(
+    pump: ActiveSessionPump<WorkerThumbnailsSessionHandle> | null,
+    errors: string[],
+    drainedSessions: string[],
+  ): Promise<void> {
+    if (!pump) return;
+    pump.cancelling = true;
+    const settledDuringClose = new Set<string>();
+    const pendingCloseTasks = new Set<Promise<void>>();
+
+    const settlePendingThumbClose = (onTaskDone: () => void): void => {
+      if (
+        typeof pump.handle.pendingWorkJson !== "function" ||
+        typeof pump.handle.completeWorkJson !== "function"
+      ) {
+        return;
       }
-      if (pendingCloseTasks.size > 0) {
-        await Promise.allSettled(Array.from(pendingCloseTasks));
+      try {
+        const raw = pump.handle.pendingWorkJson();
+        const directives = JSON.parse(raw) as ThumbnailPendingWorkDirective[];
+        if (!Array.isArray(directives)) return;
+        for (const d of directives) {
+          const tKey = `${pump.handleId}:${String(d.task_id)}`;
+          if (settledDuringClose.has(tKey) || this.handledThumbnailTaskIds.has(tKey)) continue;
+          const work = d.work;
+          if (!work || typeof work !== "object") continue;
+          let replyJson: string | null = null;
+          if (work.kind === "release_lease") {
+            this.emit({
+              type: "thumbnail_asset",
+              action: "release",
+              key: work.key,
+              leaseId: work.lease_id,
+            });
+            replyJson = JSON.stringify({ kind: "lease_released", lease_id: work.lease_id });
+          } else if (work.kind === "evict_cache_entry") {
+            this.emit({
+              type: "thumbnail_asset",
+              action: "evict",
+              key: work.key,
+            });
+            replyJson = JSON.stringify({ kind: "cache_evicted", key: work.key });
+          } else if (work.kind === "decode_thumbnail") {
+            replyJson = JSON.stringify({
+              kind: "decode_failed",
+              key: work.request.key,
+              generation: work.generation,
+              error: { code: "cancelled", message: "thumbnail session closing" },
+            });
+          }
+          if (!replyJson) continue;
+          settledDuringClose.add(tKey);
+          this.handledThumbnailTaskIds.add(tKey);
+          const taskPromise = (async () => {
+            try {
+              await settleHostWorkDirective(pump.handle, d, replyJson).catch(() => {});
+            } finally {
+              onTaskDone();
+            }
+          })();
+          pendingCloseTasks.add(taskPromise);
+          void taskPromise.finally(() => pendingCloseTasks.delete(taskPromise));
+        }
+      } catch {
+        // Ignore parse/closed errors while draining
       }
-    })();
+    };
 
     try {
-      const [report] = await Promise.all([closePromise, drainLoop]);
+      const report = await this.runEventDrivenCloseDrain(
+        pump,
+        settlePendingThumbClose,
+        pendingCloseTasks,
+      );
+      drainedSessions.push(pump.name);
+      if (!report.clean) {
+        errors.push(...report.errors);
+      }
+    } catch (error) {
+      errors.push(`${pump.name} close failed: ${String(error)}`);
+    }
+
+    try {
+      await pump.stream.cancel?.();
+    } catch (error) {
+      if (!this.backend.isCancelledError?.(error)) {
+        errors.push(`${pump.name} stream cancel failed: ${String(error)}`);
+      }
+    }
+    try {
+      await pump.pump;
+    } catch (error) {
+      if (!this.backend.isCancelledError?.(error)) {
+        errors.push(`${pump.name} pump drain failed: ${String(error)}`);
+      }
+    }
+    try {
+      this.backend.releaseReference?.(pump.handle);
+    } catch (error) {
+      errors.push(`${pump.name} release failed: ${String(error)}`);
+    }
+  }
+
+  /**
+   * Close `TroveUiWorkspace` with a dedicated event-driven close-drain consumer
+   * settling any remaining host `WorkspaceWork` directives (`DirectiveCompleted`)
+   * via `UiTaskRef` `completeWorkJson` + `acknowledgeWork` without republishing snapshots.
+   */
+  private async stopWorkspacePump(
+    pump: ActiveSessionPump<WorkerWorkspaceSessionHandle> | null,
+    errors: string[],
+    drainedSessions: string[],
+  ): Promise<void> {
+    if (!pump) return;
+    pump.cancelling = true;
+    const pendingCloseTasks = new Set<Promise<void>>();
+
+    const settlePendingWorkspaceClose = (onTaskDone: () => void): void => {
+      const spawned = this.handleWorkspacePendingWork(pump, undefined, { closing: true });
+      for (const task of spawned) {
+        const tracked = task.finally(() => {
+          pendingCloseTasks.delete(tracked);
+          onTaskDone();
+        });
+        pendingCloseTasks.add(tracked);
+      }
+    };
+
+    try {
+      const report = await this.runEventDrivenCloseDrain(
+        pump,
+        settlePendingWorkspaceClose,
+        pendingCloseTasks,
+      );
       drainedSessions.push(pump.name);
       if (!report.clean) {
         errors.push(...report.errors);
@@ -2960,18 +3320,18 @@ export class TroveWorkerRuntime {
       }
     }
 
-    // 2. Drain all child UI sessions concurrently (media stages settle close-drain host acks).
+    // 2. Drain all child UI sessions concurrently (media stages, thumbnails, and workspace settle close-drain host acks).
     await Promise.all([
       this.stopSessionPump(detached.editor, errors, drainedSessions),
       ...detached.views.map((p) => this.stopSessionPump(p, errors, drainedSessions)),
       ...detached.mediaStages.map((p) => this.stopMediaStagePump(p, errors, drainedSessions)),
       ...detached.inspectors.map((p) => this.stopSessionPump(p, errors, drainedSessions)),
       this.stopSessionPump(detached.actions, errors, drainedSessions),
-      this.stopSessionPump(detached.thumbnails, errors, drainedSessions),
+      this.stopThumbnailsPump(detached.thumbnails, errors, drainedSessions),
       this.stopSessionPump(detached.activityPump, errors, drainedSessions),
       this.stopSessionPump(detached.subscriptionsPump, errors, drainedSessions),
       this.stopSessionPump(detached.routesPump, errors, drainedSessions),
-      this.stopSessionPump(detached.workspace, errors, drainedSessions),
+      this.stopWorkspacePump(detached.workspace, errors, drainedSessions),
       this.stopSessionPump(detached.connection, errors, drainedSessions),
       this.closeRetainedMediaHandle(detached.media, errors, drainedSessions),
     ]);
@@ -3055,6 +3415,7 @@ export class TroveWorkerRuntime {
     readonly prevApp: WorkerUiAppHandle | null;
     readonly prevLedgerKey: string | null;
     readonly prevSaveAsFailed: boolean;
+    readonly prevHadLedger: boolean;
     readonly prevWorkspacePump: ActiveSessionPump<WorkerWorkspaceSessionHandle> | null;
   } {
     this.connectEpoch += 1;
@@ -3070,6 +3431,7 @@ export class TroveWorkerRuntime {
     const prevApp = this.app;
     const prevLedgerKey = this.activeLibraryIdentityKey;
     const prevSaveAsFailed = this.saveAsLedgerRestoreFailed;
+    const prevHadLedger = this.ledger !== null;
     const prevWorkspacePump = this.workspacePump;
     const prevViewIds = Array.from(this.viewSnapshots.keys());
     const prevMediaPaneIds = Array.from(this.mediaStageSnapshots.keys());
@@ -3079,6 +3441,7 @@ export class TroveWorkerRuntime {
     this.saveAsLedgerRestoreError = null;
     this.currentReadOnlyCeiling = false;
     this.handledThumbnailTaskIds.clear();
+    this.handledWorkspaceTaskIds.clear();
 
     const detached = this.detachActiveResources();
     // Seal management & activity claim gates synchronously on detach!
@@ -3151,6 +3514,7 @@ export class TroveWorkerRuntime {
       prevApp,
       prevLedgerKey,
       prevSaveAsFailed,
+      prevHadLedger,
       prevWorkspacePump,
     };
   }
@@ -3162,11 +3526,13 @@ export class TroveWorkerRuntime {
       prevApp,
       prevLedgerKey,
       prevSaveAsFailed,
+      prevHadLedger,
       prevWorkspacePump,
     } = this.invalidateAndClearAllDomains(reason, error);
     const cleanup = (async () => {
       await this.sealDetachedExecutorsFirst(detached);
       if (
+        !prevHadLedger &&
         !prevSaveAsFailed &&
         prevApp &&
         prevLedgerKey &&
@@ -3211,10 +3577,12 @@ export class TroveWorkerRuntime {
       prevApp,
       prevLedgerKey,
       prevSaveAsFailed,
+      prevHadLedger,
       prevWorkspacePump,
     } = this.invalidateAndClearAllDomains(reason, error);
     await this.sealDetachedExecutorsFirst(detached);
     if (
+      !prevHadLedger &&
       !prevSaveAsFailed &&
       prevApp &&
       prevLedgerKey &&
@@ -3341,6 +3709,7 @@ export class TroveWorkerRuntime {
       prevApp,
       prevLedgerKey,
       prevSaveAsFailed,
+      prevHadLedger,
       prevWorkspacePump,
     } = this.invalidateAndClearAllDomains("offline", null, {
       nodeId: config.nodeId ?? "web-worker",
@@ -3352,6 +3721,7 @@ export class TroveWorkerRuntime {
     await this.sealDetachedExecutorsFirst(detached);
 
     if (
+      !prevHadLedger &&
       !prevSaveAsFailed &&
       prevApp &&
       prevLedgerKey &&
@@ -3510,6 +3880,9 @@ export class TroveWorkerRuntime {
         try {
           await this.ledger.restore(() => this.app === bundle.app && !this.closed);
         } catch {
+          this.saveAsLedgerRestoreFailed = true;
+          this.saveAsLedgerRestoreError =
+            "Pending Save As ledger could not be restored; Save As writes are blocked to prevent overwriting unrecovered state.";
           if (this.app === bundle.app) this.reportLedgerFailure();
         }
       } else {
@@ -4624,6 +4997,12 @@ export class TroveWorkerRuntime {
     actionKey: string,
     commandId?: string,
     payloadJson?: string | null,
+    presentedTarget?: {
+      readonly rowId: string;
+      readonly itemId?: string | null;
+      readonly workId?: string | null;
+      readonly bindingJson?: string | null;
+    },
   ): Promise<ActionCenterSnapshot> {
     const authoritativeCategory = AUTHORITATIVE_ACTION_CATEGORIES[actionKey];
     if (!authoritativeCategory) {
@@ -4661,13 +5040,13 @@ export class TroveWorkerRuntime {
       } satisfies UiError;
     }
 
-    const viewSnap = this.viewSnapshots.get(sessionId) ?? this.snapshots.view;
-    const row = findRowInView(viewSnap, (r) => r.row_id === rowId);
+    // Use the UI-presented `UiRowActionTarget` verbatim (NEVER fabricate from the
+    // worker's newer `viewSnapshots`, so Rust stale-target `VersionChanged` checks work!).
     const target: WorkerUiRowActionTarget = {
-      rowId,
-      itemId: row?.item_id ?? null,
-      workId: row?.work_id ?? null,
-      bindingJson: row?.binding ? JSON.stringify(row.binding) : null,
+      rowId: presentedTarget?.rowId ?? rowId,
+      itemId: presentedTarget?.itemId ?? null,
+      workId: presentedTarget?.workId ?? null,
+      bindingJson: presentedTarget?.bindingJson ?? null,
     };
 
     const cmdId = commandId && commandId.trim().length > 0 ? commandId : generateUuidV7();
@@ -5516,7 +5895,7 @@ export class TroveWorkerRuntime {
   private assertSaveAsLedgerHealthy(): void {
     if (this.saveAsLedgerRestoreFailed) {
       throw new HostCapabilityError(
-        "failed_precondition",
+        this.ledger ? "unavailable" : "failed_precondition",
         this.saveAsLedgerRestoreError ??
           "PendingSaveAsLedger restore failed; view editor writes are blocked to prevent data loss",
       );
@@ -5525,7 +5904,9 @@ export class TroveWorkerRuntime {
 
   private async openViewEditor(existingViewId: string | null): Promise<ViewEditorSnapshot> {
     const app = this.requireApp();
-    this.assertSaveAsLedgerHealthy();
+    if (!this.ledger) {
+      this.assertSaveAsLedgerHealthy();
+    }
     const matrix = this.currentCapabilities();
     if (!matrix.editView.allowed) {
       throw new HostCapabilityError(
@@ -6104,6 +6485,7 @@ export class TroveWorkerRuntime {
       const prevApp = this.app;
       const prevLedgerKey = this.activeLibraryIdentityKey;
       const prevSaveAsFailed = this.saveAsLedgerRestoreFailed;
+      const prevHadLedger = this.ledger !== null;
       const prevWorkspacePump = this.workspacePump;
       const prevViewIds = Array.from(this.viewSnapshots.keys());
       const prevMediaPaneIds = Array.from(this.mediaStageSnapshots.keys());
@@ -6116,6 +6498,7 @@ export class TroveWorkerRuntime {
       await this.sealDetachedExecutorsFirst(detached);
 
       if (
+        !prevHadLedger &&
         !prevSaveAsFailed &&
         prevApp &&
         prevLedgerKey &&

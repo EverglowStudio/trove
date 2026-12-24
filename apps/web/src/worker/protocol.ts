@@ -338,6 +338,12 @@ export type WorkerRequest =
       readonly actionKey: string;
       readonly commandId?: string;
       readonly payloadJson?: string | null;
+      readonly target?: {
+        readonly rowId: string;
+        readonly itemId?: string | null;
+        readonly workId?: string | null;
+        readonly bindingJson?: string | null;
+      };
     }
   | {
       readonly type: "request";

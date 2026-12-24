@@ -14,10 +14,43 @@ import {
   serializeHostError,
 } from "../electron/ipc-contract.mjs";
 import { createMediaProtocolController } from "../electron/media-protocol.mjs";
+import mainHostMod from "../electron/main.cjs";
 import originTrust from "../electron/origin-trust.cjs";
 import { createElectronRustHost } from "../electron/rust-host.mjs";
 
 const { isTrustedRendererUrl, resolveRendererTarget } = originTrust;
+
+function createSignal() {
+  let resolve;
+  const promise = new Promise((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function createBatchTracker() {
+  const batches = [];
+  const waiters = new Set();
+  const onSnapshotBatch = (batch) => {
+    batches.push(batch);
+    for (const check of Array.from(waiters)) {
+      check();
+    }
+  };
+  const waitFor = (predicate) => {
+    if (predicate(batches)) return Promise.resolve();
+    return new Promise((resolve) => {
+      const check = () => {
+        if (predicate(batches)) {
+          waiters.delete(check);
+          resolve();
+        }
+      };
+      waiters.add(check);
+    });
+  };
+  return { batches, onSnapshotBatch, waitFor };
+}
 
 let tempRoot;
 
@@ -112,6 +145,8 @@ function createMockFfiHarness(options = {}) {
     rejectRestoreLedger = false,
     bindWorkspaceError = null,
     holdTakePendingWork = null,
+    holdAcknowledgeTaskCancelled = null,
+    onBeginClose = null,
     requireMediaStageCloseWork = true,
   } = options;
 
@@ -510,6 +545,7 @@ function createMockFfiHarness(options = {}) {
             eventsLog.push("open:thumbnails");
             const pendingWork = [];
             const settledReplies = [];
+            const settledReplyListeners = new Set();
             const readyLeases = new Map();
             let rev = 1n;
 
@@ -562,6 +598,9 @@ function createMockFfiHarness(options = {}) {
                     if (idx !== -1) pendingWork.splice(idx, 1);
                     const reply = JSON.parse(replyJson);
                     settledReplies.push({ taskId: tid, reply });
+                    for (const listener of Array.from(settledReplyListeners)) {
+                      listener();
+                    }
                     if (reply.kind === "decoded") {
                       const keyId = `${reply.key.file_hash}:${reply.key.derivation_kind}:${reply.key.pixel_tier}`;
                       readyLeases.set(keyId, {
@@ -581,6 +620,18 @@ function createMockFfiHarness(options = {}) {
                     };
                   },
                   __getSettledReplies: () => settledReplies,
+                  __waitForSettledReply: (predicate) => {
+                    if (predicate(settledReplies)) return Promise.resolve();
+                    return new Promise((resolve) => {
+                      const check = () => {
+                        if (predicate(settledReplies)) {
+                          settledReplyListeners.delete(check);
+                          resolve();
+                        }
+                      };
+                      settledReplyListeners.add(check);
+                    });
+                  },
                 },
               },
             );
@@ -592,6 +643,10 @@ function createMockFfiHarness(options = {}) {
               JSON.stringify({ node_id: mgmtNodeId ?? nodeId, can_control_jobs: Boolean(canControlJobs), jobs: [] }),
               {
                 extraMethods: {
+                  beginClose() {
+                    eventsLog.push("beginClose:activity");
+                    if (typeof onBeginClose === "function") onBeginClose("activity");
+                  },
                   pendingWorkJson: () => "[]",
                   completeWorkJson: async () => ({ revision: 2n, generation: 1n, json: JSON.stringify({ jobs: [] }) }),
                 },
@@ -621,6 +676,10 @@ function createMockFfiHarness(options = {}) {
                   });
                 },
                 extraMethods: {
+                  beginClose() {
+                    eventsLog.push("beginClose:subscriptions");
+                    if (typeof onBeginClose === "function") onBeginClose("subscriptions");
+                  },
                   async takePendingWorkJson() {
                     if (typeof holdTakePendingWork === "function") {
                       await holdTakePendingWork("subscriptions");
@@ -643,6 +702,9 @@ function createMockFfiHarness(options = {}) {
                     };
                   },
                   async acknowledgeTaskCancelled(taskId) {
+                    if (typeof holdAcknowledgeTaskCancelled === "function") {
+                      await holdAcknowledgeTaskCancelled("subscriptions", Number(taskId));
+                    }
                     active.delete(Number(taskId));
                     cancelled.push(Number(taskId));
                     return {
@@ -703,6 +765,10 @@ function createMockFfiHarness(options = {}) {
                   return JSON.stringify({ pools: [], pending_work: [] });
                 },
                 extraMethods: {
+                  beginClose() {
+                    eventsLog.push("beginClose:routes");
+                    if (typeof onBeginClose === "function") onBeginClose("routes");
+                  },
                   async takePendingWorkJson() {
                     if (typeof holdTakePendingWork === "function") {
                       await holdTakePendingWork("routes");
@@ -725,6 +791,9 @@ function createMockFfiHarness(options = {}) {
                     };
                   },
                   async acknowledgeTaskCancelled(taskId) {
+                    if (typeof holdAcknowledgeTaskCancelled === "function") {
+                      await holdAcknowledgeTaskCancelled("routes", Number(taskId));
+                    }
                     active.delete(Number(taskId));
                     cancelled.push(Number(taskId));
                     return {
@@ -796,25 +865,24 @@ function createMockFfiHarness(options = {}) {
             let stageRev = 1n;
             const pendingWork = [];
             const completedWorkReplies = [];
-            let resolveCloseStep = null;
+            const closeStepWaiters = new Set();
 
             const notifyCloseStep = () => {
-              if (resolveCloseStep) {
-                const fn = resolveCloseStep;
-                resolveCloseStep = null;
+              for (const fn of Array.from(closeStepWaiters)) {
                 fn();
               }
             };
 
             const waitForWorkDrain = async (expectedKind) => {
-              const deadline = Date.now() + 1000;
               while (pendingWork.some((w) => w.work.kind === expectedKind)) {
-                if (Date.now() > deadline) {
-                  throw new Error(`media stage close timed out awaiting host ack for ${expectedKind}`);
-                }
                 await new Promise((resolve) => {
-                  resolveCloseStep = resolve;
-                  setTimeout(resolve, 10);
+                  const check = () => {
+                    if (!pendingWork.some((w) => w.work.kind === expectedKind)) {
+                      closeStepWaiters.delete(check);
+                      resolve();
+                    }
+                  };
+                  closeStepWaiters.add(check);
                 });
               }
             };
@@ -953,6 +1021,18 @@ function createMockFfiHarness(options = {}) {
                     };
                   },
                   __getCompletedWorkReplies: () => completedWorkReplies,
+                  __waitForCompletedWork: (predicate) => {
+                    if (predicate(completedWorkReplies)) return Promise.resolve();
+                    return new Promise((resolve) => {
+                      const check = () => {
+                        if (predicate(completedWorkReplies)) {
+                          closeStepWaiters.delete(check);
+                          resolve();
+                        }
+                      };
+                      closeStepWaiters.add(check);
+                    });
+                  },
                 },
               },
             );
@@ -1094,20 +1174,11 @@ describe("bindings-loader & preload sandbox verification", () => {
     const preloadPath = path.resolve(import.meta.dir, "../electron/preload.cjs");
     const source = await fs.readFile(preloadPath, "utf8");
 
-    const requires = Array.from(source.matchAll(/require\(\s*["']([^"']+)["']\s*\)/g)).map(
-      (m) => m[1],
-    );
-    expect(requires).toEqual(["electron"]);
-
-    for (const channel of Object.values(IPC_CHANNELS)) {
-      expect(source).toContain(`"${channel}"`);
-    }
-    expect(source).not.toContain("takePendingWork");
-    expect(source).not.toContain("releaseReference");
-
+    const requiredSpecifiers = [];
     const invoked = [];
     const sent = [];
     const listeners = new Map();
+    const removedListeners = [];
     let exposedName = null;
     let exposedApi = null;
 
@@ -1132,6 +1203,7 @@ describe("bindings-loader & preload sandbox verification", () => {
         },
         removeListener(channel, fn) {
           listeners.get(channel)?.delete(fn);
+          removedListeners.push(channel);
         },
       },
     };
@@ -1139,6 +1211,7 @@ describe("bindings-loader & preload sandbox verification", () => {
     const runPreload = new Function("require", "module", "exports", source);
     runPreload(
       (specifier) => {
+        requiredSpecifiers.push(specifier);
         if (specifier !== "electron") throw new Error(`Forbidden require: ${specifier}`);
         return mockElectron;
       },
@@ -1146,8 +1219,11 @@ describe("bindings-loader & preload sandbox verification", () => {
       {},
     );
 
+    expect(requiredSpecifiers).toEqual(["electron"]);
     expect(exposedName).toBe("troveDesktop");
     expect(Object.isFrozen(exposedApi)).toBe(true);
+    expect("takePendingWork" in exposedApi).toBe(false);
+    expect("releaseReference" in exposedApi).toBe(false);
     expect(Object.keys(exposedApi).sort()).toEqual([
       "acknowledgeClose",
       "clearPendingSaveAs",
@@ -1176,15 +1252,57 @@ describe("bindings-loader & preload sandbox verification", () => {
       "setViewportAnchor",
     ]);
 
+    // Behaviorally exercise EVERY exposed IPC method and event subscription to prove 100% alignment with IPC_CHANNELS!
     await exposedApi.connect({ mode: "openExisting", root: "/tmp/a", workspaceId: "ws" });
+    await exposedApi.disconnect();
+    await exposedApi.getCapabilities();
     await exposedApi.getSnapshot("workspace", "default");
     await exposedApi.dispatch({ domain: "workspace", intentJson: "{}" });
+    await exposedApi.openPaneSession({ domain: "view", paneId: "p1" });
+    await exposedApi.closePaneSession({ domain: "view", paneId: "p1" });
+    await exposedApi.computeWorkspaceLayout({ bounds: { x: 0, y: 0, width: 100, height: 100 } });
+    await exposedApi.openBatchView({ paneId: "b1", batchContext: {} });
+    await exposedApi.setViewportAnchor({ paneId: "p1", firstVisibleRowId: "r1" });
+    await exposedApi.reloadViewDefinition({ paneId: "p1", viewId: "v1" });
+    await exposedApi.dispatchViewRowAction({ paneId: "p1", rowId: "r1", actionKey: "k", commandId: "c1" });
+    await exposedApi.openMediaSequenceFromView({ paneId: "m1", viewPaneId: "p1", anchorRowId: "r1" });
+    await exposedApi.openViewEditor({ existingViewId: "v1" });
+    await exposedApi.closeViewEditor();
+    await exposedApi.reconcilePendingSaveAs();
+    await exposedApi.resolveWorkRatingContext({ workId: "w1" });
+    await exposedApi.requestThumbnail({ viewportId: "vp", generation: 1, visible: [] });
+    await exposedApi.listPendingSaveAs();
+    await exposedApi.recordPendingSaveAs({ id: "sa-1" });
+    await exposedApi.clearPendingSaveAs("sa-1");
     exposedApi.acknowledgeClose(null);
-    expect(invoked.map((i) => i.channel)).toEqual([
-      IPC_CHANNELS.CONNECT,
-      IPC_CHANNELS.GET_SNAPSHOT,
-      IPC_CHANNELS.DISPATCH,
+
+    const receivedEvents = [];
+    const unsubBatch = exposedApi.onSnapshotBatch((p) => receivedEvents.push(["batch", p]));
+    const unsubErr = exposedApi.onHostError((p) => receivedEvents.push(["err", p]));
+    const unsubClose = exposedApi.onPrepareClose((p) => receivedEvents.push(["close", p]));
+    for (const fn of listeners.get(IPC_CHANNELS.SNAPSHOT_BATCH)) fn({}, { updates: [] });
+    for (const fn of listeners.get(IPC_CHANNELS.HOST_ERROR)) fn({}, { code: "E" });
+    for (const fn of listeners.get(IPC_CHANNELS.PREPARE_CLOSE)) fn({}, undefined);
+    unsubBatch();
+    unsubErr();
+    unsubClose();
+    expect(receivedEvents).toEqual([
+      ["batch", { updates: [] }],
+      ["err", { code: "E" }],
+      ["close", undefined],
     ]);
+    expect(removedListeners.sort()).toEqual([
+      IPC_CHANNELS.HOST_ERROR,
+      IPC_CHANNELS.PREPARE_CLOSE,
+      IPC_CHANNELS.SNAPSHOT_BATCH,
+    ]);
+
+    const observedChannels = new Set([
+      ...invoked.map((i) => i.channel),
+      ...sent.map((s) => s.channel),
+      ...listeners.keys(),
+    ]);
+    expect(Array.from(observedChannels).sort()).toEqual(Object.values(IPC_CHANNELS).sort());
     expect(sent).toEqual([{ channel: IPC_CHANNELS.ACKNOWLEDGE_CLOSE, payload: null }]);
   });
 });
@@ -1280,6 +1398,7 @@ describe("P0-1, P0-2, P0-3: Security boundaries (ceiling, host paths, secret-fre
       releaseReference: harness.bindings.releaseReference,
     });
     const hostErrors = [];
+    const firstHostError = createSignal();
     const rendererBatches = [];
     const secretUrl = "https://private.invalid/sub?token=SUPER_SECRET_TOKEN_777";
     const secretPayload = "PRIVATE_IMPORT_SECRET_BLOB_888";
@@ -1289,8 +1408,11 @@ describe("P0-1, P0-2, P0-3: Security boundaries (ceiling, host paths, secret-fre
       mediaProtocol,
       cacheRoot: tempRoot,
       onSnapshotBatch: (b) => rendererBatches.push(b),
-      onHostError: (err) => hostErrors.push(err),
-      coalesceMs: 8,
+      onHostError: (err) => {
+        hostErrors.push(err);
+        firstHostError.resolve(err);
+      },
+      coalesceMs: 0,
       managementWorkExecutor: async ({ work }) => {
         if (work.kind === "subscribe_route_feed") {
           throw new Error(`HTTP 502 while fetching ${work.secret_feed_url} with payload ${secretPayload}`);
@@ -1304,7 +1426,7 @@ describe("P0-1, P0-2, P0-3: Security boundaries (ceiling, host paths, secret-fre
       domain: "routes",
       intent: { kind: "subscribe_route_feed", url: secretUrl },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await firstHostError.promise;
 
     expect(hostErrors.length).toBeGreaterThanOrEqual(1);
     const serializedErrors = JSON.stringify(hostErrors);
@@ -1376,7 +1498,11 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
       handleId: "pane-m1",
       intent: { type: "OpenItem", itemId: "clip-2", sizeBytes: 2048, fill: 0xbb, requireRetire: true },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await harness.sessions["mediaStage:pane-m1"].__waitForCompletedWork(
+      (replies) =>
+        replies.some((r) => r.reply.kind === "audio_stopped") &&
+        replies.some((r) => r.reply.kind === "native_media_retired"),
+    );
 
     const stageReplies = harness.sessions["mediaStage:pane-m1"].__getCompletedWorkReplies();
     expect(stageReplies.map((r) => r.reply.kind)).toContain("audio_stopped");
@@ -1543,11 +1669,13 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     const mediaProtocol = createMediaProtocolController({
       releaseReference: harness.bindings.releaseReference,
     });
+    const tracker = createBatchTracker();
     const host = createElectronRustHost({
       bindings: harness.bindings,
       mediaProtocol,
       cacheRoot: tempRoot,
-      coalesceMs: 16,
+      onSnapshotBatch: tracker.onSnapshotBatch,
+      coalesceMs: 0,
     });
 
     await host.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-rev" });
@@ -1556,7 +1684,13 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     const viewSess = harness.sessions["view:pane-order"];
     // Push authoritative revision 10 via states()
     viewSess.__pushState(JSON.stringify({ paneId: "pane-order", version: "newer-rev-10" }), 10, 10);
-    await new Promise((r) => setTimeout(r, 30));
+    await tracker.waitFor((bs) =>
+      bs.some((b) =>
+        b.updates.some(
+          (u) => u.domain === "view" && u.handleId === "pane-order" && u.revision === 10,
+        ),
+      ),
+    );
     expect(host.getSnapshot("view", "pane-order").revision).toBe(10);
     expect(JSON.parse(host.getSnapshot("view", "pane-order").payloadJson).version).toBe("newer-rev-10");
 
@@ -1589,7 +1723,16 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     await host.openPaneSession({ domain: "view", paneId: "pane-order", viewId: "native" });
     const newSess = harness.sessions["view:pane-order"];
     newSess.__pushState(JSON.stringify({ paneId: "pane-order", version: "fresh-instance" }), 2, 2);
-    await new Promise((r) => setTimeout(r, 25));
+    await tracker.waitFor((bs) =>
+      bs.some((b) =>
+        b.updates.some(
+          (u) =>
+            u.domain === "view" &&
+            u.handleId === "pane-order" &&
+            JSON.parse(u.payloadJson).version === "fresh-instance",
+        ),
+      ),
+    );
 
     // Resolve old session's dispatch with a HUGE revision 999 -> MUST be dropped!
     resolveSlowOldDispatch({
@@ -1610,16 +1753,16 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
 
   test("P1-8: deterministic takePendingWorkJson() race across close() never spawns tasks and acknowledges cancelled", async () => {
     let releaseClaimGate = null;
-    let claimStartedResolve = null;
-    const claimStarted = new Promise((r) => {
-      claimStartedResolve = r;
-    });
+    const claimStarted = createSignal();
+    const routesBeginClose = createSignal();
 
     const harness = createMockFfiHarness({
+      onBeginClose: (domain) => {
+        if (domain === "routes") routesBeginClose.resolve();
+      },
       holdTakePendingWork: async (domain) => {
-        if (domain === "routes" && claimStartedResolve) {
-          claimStartedResolve();
-          claimStartedResolve = null;
+        if (domain === "routes") {
+          claimStarted.resolve();
           await new Promise((resolve) => {
             releaseClaimGate = resolve;
           });
@@ -1648,11 +1791,17 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     });
 
     // Wait until takePendingWorkJson() is actively in flight!
-    await claimStarted;
+    await claimStarted.promise;
 
-    // Begin close() WHILE takePendingWorkJson() is blocked!
-    const closePromise = host.close();
-    await new Promise((r) => setTimeout(r, 15));
+    // Begin close() WHILE takePendingWorkJson() is blocked; deterministically wait for beginClose()!
+    let closeSettled = false;
+    const closePromise = host.close().then((r) => {
+      closeSettled = true;
+      return r;
+    });
+    await routesBeginClose.promise;
+    await Promise.resolve();
+    expect(closeSettled).toBe(false);
 
     // Release the in-flight claim after close started!
     releaseClaimGate();
@@ -1705,11 +1854,13 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     const mediaProtocol = createMediaProtocolController({
       releaseReference: harness.bindings.releaseReference,
     });
+    const tracker = createBatchTracker();
     const host = createElectronRustHost({
       bindings: harness.bindings,
       mediaProtocol,
       cacheRoot: tempRoot,
-      coalesceMs: 8,
+      onSnapshotBatch: tracker.onSnapshotBatch,
+      coalesceMs: 0,
       thumbnailDecoder: async ({ request }) => ({
         bytes: new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04]),
         contentType: "image/webp",
@@ -1735,11 +1886,20 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
         prefetch: [],
       },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await harness.sessions.thumbnails.__waitForSettledReply((replies) =>
+      replies.some((r) => r.reply.kind === "decoded"),
+    );
+    const cacheKey = "hash-thumb-1:image_preview:small";
+    await tracker.waitFor((bs) =>
+      bs.some((b) =>
+        b.updates.some(
+          (u) => u.domain === "thumbnails" && typeof u.thumbnailUrls?.[cacheKey] === "string",
+        ),
+      ),
+    );
 
     // Verify thumbnail decoded -> registered in mediaProtocol -> fetchable over trove-media://thumb/...!
     const thumbSnap = host.getSnapshot("thumbnails", "default");
-    const cacheKey = "hash-thumb-1:image_preview:small";
     const thumbUrl = thumbSnap.thumbnailUrls?.[cacheKey];
     expect(typeof thumbUrl).toBe("string");
     expect(thumbUrl.startsWith("trove-media://thumb/")).toBe(true);
@@ -1754,7 +1914,11 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
       domain: "thumbnails",
       intent: { kind: "invalidate_hashes", file_hashes: ["hash-thumb-1"] },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await harness.sessions.thumbnails.__waitForSettledReply(
+      (replies) =>
+        replies.some((r) => r.reply.kind === "lease_released") &&
+        replies.some((r) => r.reply.kind === "cache_evicted"),
+    );
 
     expect((await mediaProtocol.handleRequest(new Request(thumbUrl))).status).toBe(404);
     const settled = harness.sessions.thumbnails.__getSettledReplies().map((r) => r.reply.kind);
@@ -1812,40 +1976,66 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     const mediaProtocol = createMediaProtocolController({
       releaseReference: harness.bindings.releaseReference,
     });
-    const batches = [];
+    const tracker = createBatchTracker();
     const host = createElectronRustHost({
       bindings: harness.bindings,
       mediaProtocol,
       cacheRoot: tempRoot,
-      onSnapshotBatch: (batch) => batches.push(batch),
+      onSnapshotBatch: tracker.onSnapshotBatch,
       coalesceMs: 16,
     });
 
     await host.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-1" });
     await host.openPaneSession({ domain: "view", paneId: "pane-burst", viewId: "native" });
 
-    batches.length = 0;
+    tracker.batches.length = 0;
 
     const viewSession = harness.sessions["view:pane-burst"];
     for (let i = 1; i <= 200; i += 1) {
       viewSession.__pushState(JSON.stringify({ paneId: "pane-burst", tick: i }), i, i + 1);
     }
 
-    await new Promise((r) => setTimeout(r, 40));
+    await tracker.waitFor((bs) =>
+      bs.some((b) =>
+        b.updates.some(
+          (u) =>
+            u.domain === "view" &&
+            u.handleId === "pane-burst" &&
+            JSON.parse(u.payloadJson).tick === 200,
+        ),
+      ),
+    );
 
-    expect(batches.length).toBeGreaterThanOrEqual(1);
-    expect(batches.length).toBeLessThanOrEqual(4);
+    expect(tracker.batches.length).toBeGreaterThanOrEqual(1);
+    expect(tracker.batches.length).toBeLessThanOrEqual(4);
 
     const latest = host.getSnapshot("view", "pane-burst");
     expect(JSON.parse(latest.payloadJson).tick).toBe(200);
     expect(latest.revision).toBe(201);
     expect(latest.generation).toBe(200);
 
-    // Duplicate identical payload at same revision is suppressed.
-    const batchesBeforeDup = batches.length;
+    // Duplicate identical payload at same revision is suppressed: push duplicate tick=200 then
+    // sentinel tick=201 and prove tick=200 is NEVER re-emitted before tick=201 arrives!
+    const paneUpdatesBeforeDup = tracker.batches
+      .flatMap((b) => b.updates)
+      .filter((u) => u.domain === "view" && u.handleId === "pane-burst").length;
     viewSession.__pushState(JSON.stringify({ paneId: "pane-burst", tick: 200 }), 200, 201);
-    await new Promise((r) => setTimeout(r, 30));
-    expect(batches.length).toBe(batchesBeforeDup);
+    viewSession.__pushState(JSON.stringify({ paneId: "pane-burst", tick: 201 }), 201, 202);
+    await tracker.waitFor((bs) =>
+      bs.some((b) =>
+        b.updates.some(
+          (u) =>
+            u.domain === "view" &&
+            u.handleId === "pane-burst" &&
+            JSON.parse(u.payloadJson).tick === 201,
+        ),
+      ),
+    );
+    const paneUpdatesAfter = tracker.batches
+      .flatMap((b) => b.updates)
+      .filter((u) => u.domain === "view" && u.handleId === "pane-burst");
+    expect(paneUpdatesAfter.length).toBe(paneUpdatesBeforeDup + 1);
+    expect(JSON.parse(paneUpdatesAfter.at(-1).payloadJson).tick).toBe(201);
 
     const report = await host.close();
     expect(report.clean).toBe(true);
@@ -2114,18 +2304,130 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
       }),
     ).rejects.toThrow("Packaged Trove Electron Node N-API bindings were not found");
 
-    // 4. Audit main.cjs wires app.isPackaged into resolveRendererTarget, loadElectronBindings, headless & dataDir
-    const mainSource = await fs.readFile(
-      path.resolve(import.meta.dir, "../electron/main.cjs"),
+    // 4. Behaviorally execute main.cjs with isPackaged: true and hostile env overrides to verify
+    //    renderer target, bindings path, headless flag, and cacheRoot all stay locked!
+    const distDir = path.join(tempRoot, "packaged-dist");
+    await fs.mkdir(distDir, { recursive: true });
+    await fs.writeFile(path.join(distDir, "index.html"), "<!doctype html><div id='root'></div>", "utf8");
+    const packagedPlatformFile = path.join(
+      resourcesPath,
+      "bindings/trove-electron/src/ffi/node/platform.js",
+    );
+    await fs.mkdir(path.dirname(packagedPlatformFile), { recursive: true });
+    await fs.writeFile(
+      packagedPlatformFile,
+      [
+        "export class TroveMediaBuffer { copyBytes() { return new Uint8Array(0); } }",
+        "export const trove_ffi = {",
+        "  TroveLibrary: { connectDaemon: async () => ({}), openExisting: async () => ({}), initializeLocal: async () => ({}) },",
+        "  TroveUiApp: { fromLibrary: () => ({}) },",
+        "  TroveMediaBuffer,",
+        "};",
+        "export function releaseReference() {}",
+        "export async function close() {}",
+      ].join("\n"),
       "utf8",
     );
-    expect(mainSource).toContain("const isPackaged = Boolean(app.isPackaged);");
-    expect(mainSource).toContain(
-      'const isHeadless = !isPackaged && process.env.TROVE_ELECTRON_HEADLESS === "1";',
-    );
-    expect(mainSource).toMatch(/resolveRendererTarget\([\s\S]*?isPackaged/);
-    expect(mainSource).toMatch(/loadElectronBindings\([\s\S]*?isPackaged/);
-    expect(mainSource).toContain("(!isPackaged && process.env.TROVE_ELECTRON_DATA_DIR)");
+
+    const trustedUserDataDir = path.join(tempRoot, "trusted-user-data");
+    const attackerDataDir = path.join(tempRoot, "attacker-data-dir");
+    const createdWindows = [];
+    const registeredSchemes = [];
+    const protocolHandlers = new Map();
+    const ipcHandles = new Map();
+
+    class MockBrowserWindow {
+      static getAllWindows() {
+        return createdWindows;
+      }
+      constructor(opts) {
+        this.opts = opts;
+        this.loadedUrls = [];
+        this.destroyed = false;
+        this.webContents = {
+          id: createdWindows.length + 1,
+          mainFrame: { url: "trove-app://app/index.html" },
+          isDestroyed: () => this.destroyed,
+          setWindowOpenHandler() {},
+          on() {},
+          send() {},
+          getURL: () => this.loadedUrls.at(-1) ?? "",
+        };
+        createdWindows.push(this);
+      }
+      on() {}
+      isDestroyed() {
+        return this.destroyed;
+      }
+      destroy() {
+        this.destroyed = true;
+      }
+      loadURL(url) {
+        this.loadedUrls.push(url);
+        return Promise.resolve();
+      }
+    }
+
+    const mockElectron = {
+      app: {
+        isPackaged: true,
+        whenReady: () => Promise.resolve(),
+        getPath: (name) => (name === "userData" ? trustedUserDataDir : tempRoot),
+        on() {},
+        quit() {},
+        exit(code) {
+          throw new Error(`Unexpected app.exit(${code})`);
+        },
+      },
+      BrowserWindow: MockBrowserWindow,
+      Menu: {
+        buildFromTemplate: (tpl) => tpl,
+        setApplicationMenu() {},
+      },
+      ipcMain: {
+        handle(ch, fn) {
+          ipcHandles.set(ch, fn);
+        },
+        on() {},
+      },
+      protocol: {
+        registerSchemesAsPrivileged(schemes) {
+          registeredSchemes.push(...schemes);
+        },
+        handle(scheme, fn) {
+          protocolHandlers.set(scheme, fn);
+        },
+      },
+    };
+
+    const booted = mainHostMod.startMain({
+      electron: mockElectron,
+      env: {
+        TROVE_RENDERER_URL: "https://evil.example/hijack",
+        TROVE_ELECTRON_HEADLESS: "1",
+        TROVE_ELECTRON_DATA_DIR: attackerDataDir,
+        TROVE_ELECTRON_BINDINGS_DIR: fakeOverrideDir,
+      },
+      distDir,
+      resourcesPath,
+      rethrowStartupErrors: true,
+    });
+    const bootState = await booted.readyPromise;
+    expect(registeredSchemes.map((s) => s.scheme).sort()).toEqual(["trove-app", "trove-media"]);
+    expect(bootState.isPackaged).toBe(true);
+    expect(bootState.isHeadless).toBe(false);
+    expect(bootState.rendererTarget.entryUrl).toBe("trove-app://app/index.html");
+    expect(bootState.cacheRoot).toBe(trustedUserDataDir);
+    expect(createdWindows).toHaveLength(1);
+    expect(createdWindows[0].opts.show).toBe(true);
+    expect(createdWindows[0].opts.webPreferences.sandbox).toBe(true);
+    expect(createdWindows[0].opts.webPreferences.contextIsolation).toBe(true);
+    expect(createdWindows[0].opts.webPreferences.nodeIntegration).toBe(false);
+    expect(createdWindows[0].loadedUrls).toEqual(["trove-app://app/index.html"]);
+    expect(protocolHandlers.has("trove-media")).toBe(true);
+    expect(protocolHandlers.has("trove-app")).toBe(true);
+    expect(ipcHandles.has(IPC_CHANNELS.CONNECT)).toBe(true);
+    await booted.shutdownHost();
   });
 
   test("P1-5: opening a MediaStage automatically dispatches RestoreTarget for persisted workspace binding & position_ms", async () => {
@@ -2357,8 +2659,9 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
 
   test("Stage 2: UiRowFrame rowUpdates(), SaveAsCheckpoint durable-before-confirm, and UiTaskRef acknowledgeWork", async () => {
     const harness = createMockFfiHarness({ libraryIdentity: "lib:v1:stage2-electron" });
-    const batches = [];
+    const tracker = createBatchTracker();
     const acknowledgedTasks = [];
+    const firstThumbAck = createSignal();
     const checkpointEvents = [];
     const rowFrameStream = createMockUniFfiStream();
     let activeCheckpoint = null;
@@ -2475,6 +2778,7 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
         };
         thumbs.acknowledgeWork = (taskRef) => {
           acknowledgedTasks.push(taskRef);
+          firstThumbAck.resolve(taskRef);
           return true;
         };
         return thumbs;
@@ -2491,7 +2795,7 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
       mediaProtocol,
       cacheRoot: tempRoot,
       coalesceMs: 0,
-      onSnapshotBatch: (batch) => batches.push(batch),
+      onSnapshotBatch: tracker.onSnapshotBatch,
       thumbnailDecoder: async () => ({
         bytes: new Uint8Array([1, 2, 3, 4]),
         contentType: "image/webp",
@@ -2499,7 +2803,7 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
     });
 
     await host.connect({ mode: "openExisting", root: "/tmp/lib-s2", workspaceId: "ws-s2" });
-    await new Promise((r) => setTimeout(r, 20));
+    await firstThumbAck.promise;
 
     // 1. Verify Stage 2 UiTaskRef + acknowledgeWork settled thumbnail decode cleanly
     expect(acknowledgedTasks.length).toBeGreaterThanOrEqual(1);
@@ -2511,7 +2815,7 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
 
     // 2. Verify Stage 2 UiRowFrame delta produces compact rowPatch over IPC AND full latestSnapshots
     await host.openPaneSession({ domain: "view", paneId: "vs-rows", viewId: "recent_imports" });
-    batches.length = 0;
+    tracker.batches.length = 0;
 
     // Seed initial reset frame + contiguous delta moving rowB first and inserting rowC
     rowFrameStream.push({
@@ -2541,9 +2845,13 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
         },
       ],
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await tracker.waitFor((bs) =>
+      bs.some((b) =>
+        b.updates.some((u) => u.domain === "view" && u.handleId === "vs-rows" && Boolean(u.rowPatch)),
+      ),
+    );
 
-    const viewUpdates = batches
+    const viewUpdates = tracker.batches
       .flatMap((b) => b.updates)
       .filter((u) => u.domain === "view" && u.handleId === "vs-rows");
     const patchedUpdate = viewUpdates.find((u) => u.rowPatch);
@@ -2568,6 +2876,667 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
     const report = await host.close();
     expect(report.clean).toBe(true);
     expect(harness.handleStats().liveLabels).toEqual([]);
+    expect(harness.handleStats().liveCount).toBe(0);
+  });
+
+  test("Review #13: inFlightClaims awaits post-claim acknowledgeTaskCancelled AND portable Activity drains beginClose + stop_watch_job_progress + errors", async () => {
+    // Part A: close() MUST wait until post-claim acknowledgeTaskCancelled finishes!
+    const claimStarted = createSignal();
+    const claimRelease = createSignal();
+    const routesBeginClose = createSignal();
+    const ackStarted = createSignal();
+    const ackRelease = createSignal();
+
+    const harnessA = createMockFfiHarness({
+      onBeginClose: (domain) => {
+        if (domain === "routes") routesBeginClose.resolve();
+      },
+      holdTakePendingWork: async (domain) => {
+        if (domain === "routes") {
+          claimStarted.resolve();
+          await claimRelease.promise;
+        }
+      },
+      holdAcknowledgeTaskCancelled: async (domain) => {
+        if (domain === "routes") {
+          ackStarted.resolve();
+          await ackRelease.promise;
+        }
+      },
+    });
+    const mpA = createMediaProtocolController({
+      releaseReference: harnessA.bindings.releaseReference,
+    });
+    const hostA = createElectronRustHost({
+      bindings: harnessA.bindings,
+      mediaProtocol: mpA,
+      cacheRoot: tempRoot,
+      managementWorkExecutor: async () => ({ ok: true }),
+    });
+
+    await hostA.connect({ mode: "openExisting", root: "/tmp/lib-13a", workspaceId: "ws-13a" });
+    await hostA.dispatch({
+      domain: "routes",
+      intent: { kind: "subscribe_route_feed", url: "https://private.invalid/13a" },
+    });
+    await claimStarted.promise;
+
+    let closeFinished = false;
+    const closePromiseA = hostA.close().then((r) => {
+      closeFinished = true;
+      return r;
+    });
+    await routesBeginClose.promise;
+    claimRelease.resolve();
+
+    // Post-claim acknowledgeTaskCancelled is now blocked -> close() MUST NOT resolve early!
+    await ackStarted.promise;
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    expect(closeFinished).toBe(false);
+
+    ackRelease.resolve();
+    const reportA = await closePromiseA;
+    expect(reportA.clean).toBe(true);
+    expect(harnessA.sessions.routes.__getState().cancelled).toHaveLength(1);
+    expect(harnessA.eventsLog).toContain("beginClose:routes");
+    expect(harnessA.handleStats().liveCount).toBe(0);
+
+    // Part B: Portable TroveUiActivity beginClose + error settlement + close-phase stop_watch_job_progress drain
+    const harnessB = createMockFfiHarness();
+    const activityReplies = [];
+    const activityAcks = [];
+    const publishedDuringClose = [];
+    let activityClosing = false;
+    let activityPending = [];
+    const activityCloseWaiters = new Set();
+    const notifyActivityClose = () => {
+      for (const fn of Array.from(activityCloseWaiters)) fn();
+    };
+    const errorReplySettled = createSignal();
+
+    const origFromLibrary = harnessB.bindings.trove_ffi.TroveUiApp.fromLibrary;
+    harnessB.bindings.trove_ffi.TroveUiApp.fromLibrary = (lib, nodeId, cmdPath) => {
+      const app = origFromLibrary(lib, nodeId, cmdPath);
+      const origOpenActivity = app.openActivity.bind(app);
+      app.openActivity = (mgmtNodeId, canControlJobs) => {
+        const act = origOpenActivity(mgmtNodeId, canControlJobs);
+        let rev = 1n;
+        act.dispatchJson = async () => {
+          activityPending.push({
+            session_id: "act-sess-1",
+            generation: 1,
+            task_id: 501,
+            work: { kind: "list_jobs", status_filter: null },
+          });
+          rev += 1n;
+          return { revision: rev, generation: 1n, json: JSON.stringify({ jobs: [] }) };
+        };
+        act.pendingWorkJson = () => JSON.stringify(activityPending);
+        act.completeWorkJson = async (taskRef, replyJson) => {
+          const tid = Number(typeof taskRef === "object" ? taskRef.taskId : taskRef);
+          activityPending = activityPending.filter((w) => w.task_id !== tid);
+          const reply = JSON.parse(replyJson);
+          activityReplies.push({ taskRef, reply });
+          if (reply.kind === "failed") errorReplySettled.resolve();
+          notifyActivityClose();
+          rev += 1n;
+          return {
+            disposition: "Accepted",
+            state: {
+              snapshot: { revision: rev, generation: 1n, json: JSON.stringify({ jobs: [], rev: Number(rev) }) },
+              unacknowledged: [taskRef],
+            },
+          };
+        };
+        act.acknowledgeWork = (taskRef) => {
+          activityAcks.push(taskRef);
+          notifyActivityClose();
+          return true;
+        };
+        const origClose = act.close.bind(act);
+        act.close = async () => {
+          activityClosing = true;
+          activityPending.push({
+            session_id: "act-sess-1",
+            generation: 1,
+            task_id: 502,
+            work: { kind: "stop_watch_job_progress", key: "watch-key-9" },
+          });
+          act.__pushFact({ kind: "work.stop_watch_job_progress", json: "{}" });
+          while (
+            activityPending.length > 0 ||
+            !activityAcks.some((r) => Number(r.taskId) === 502)
+          ) {
+            await new Promise((resolve) => {
+              const check = () => {
+                if (
+                  activityPending.length === 0 &&
+                  activityAcks.some((r) => Number(r.taskId) === 502)
+                ) {
+                  activityCloseWaiters.delete(check);
+                  resolve();
+                }
+              };
+              activityCloseWaiters.add(check);
+            });
+          }
+          return origClose();
+        };
+        return act;
+      };
+      return app;
+    };
+
+    const mpB = createMediaProtocolController({
+      releaseReference: harnessB.bindings.releaseReference,
+    });
+    const hostB = createElectronRustHost({
+      bindings: harnessB.bindings,
+      mediaProtocol: mpB,
+      cacheRoot: tempRoot,
+      coalesceMs: 0,
+      onSnapshotBatch: (batch) => {
+        if (activityClosing) {
+          for (const u of batch.updates) {
+            if (u.domain === "activity") publishedDuringClose.push(u);
+          }
+        }
+      },
+      managementWorkExecutor: async ({ domain }) => {
+        if (domain === "activity") {
+          throw new Error("simulated transport outage");
+        }
+        return { ok: true };
+      },
+    });
+
+    await hostB.connect({ mode: "openExisting", root: "/tmp/lib-13b", workspaceId: "ws-13b" });
+    await hostB.dispatch({ domain: "activity", intent: { kind: "load_jobs" } });
+    await errorReplySettled.promise;
+
+    expect(activityReplies.some((r) => r.reply.kind === "failed")).toBe(true);
+    expect(activityAcks.some((r) => Number(r.taskId) === 501)).toBe(true);
+
+    const reportB = await hostB.close();
+    expect(reportB.clean).toBe(true);
+    expect(harnessB.eventsLog).toContain("beginClose:activity");
+    expect(
+      activityReplies.some(
+        (r) => r.reply.kind === "watch_acknowledged" && r.reply.key === "watch-key-9",
+      ),
+    ).toBe(true);
+    expect(activityAcks.some((r) => Number(r.taskId) === 502)).toBe(true);
+    expect(publishedDuringClose).toEqual([]);
+    expect(harnessB.handleStats().liveCount).toBe(0);
+  });
+
+  test("Review #14: TroveUiThumbnails and TroveUiWorkspace settle host-work directives live and during close() without republishing", async () => {
+    const harness = createMockFfiHarness();
+    const thumbReplies = [];
+    const thumbAcks = [];
+    const wsReplies = [];
+    const wsAcks = [];
+    const publishedDuringClose = [];
+    let closingPhase = false;
+    const liveWsAcked = createSignal();
+
+    const origFromLibrary = harness.bindings.trove_ffi.TroveUiApp.fromLibrary;
+    harness.bindings.trove_ffi.TroveUiApp.fromLibrary = (lib, nodeId, cmdPath) => {
+      const app = origFromLibrary(lib, nodeId, cmdPath);
+
+      const origOpenWs = app.openWorkspaceWithStore.bind(app);
+      app.openWorkspaceWithStore = (persistedJson, storePath) => {
+        const ws = origOpenWs(persistedJson, storePath);
+        let wsPending = [
+          {
+            session_id: "ws-sess-1",
+            generation: 1,
+            task_id: 701,
+            work: { kind: "open_media_in_pane", pane_id: "pane-m1", target: { file_id: "f-1" } },
+          },
+        ];
+        const wsWaiters = new Set();
+        const notifyWs = () => {
+          for (const fn of Array.from(wsWaiters)) fn();
+        };
+        ws.pendingWorkJson = () => JSON.stringify(wsPending);
+        ws.completeWorkJson = async (taskRef, replyJson) => {
+          const tid = Number(taskRef.taskId);
+          wsPending = wsPending.filter((w) => w.task_id !== tid);
+          wsReplies.push({ taskRef, reply: JSON.parse(replyJson) });
+          notifyWs();
+          return {
+            disposition: "Accepted",
+            state: {
+              snapshot: { revision: BigInt(tid), generation: 1n, json: JSON.stringify({ panes: [] }) },
+              unacknowledged: [taskRef],
+            },
+          };
+        };
+        ws.acknowledgeWork = (taskRef) => {
+          wsAcks.push(taskRef);
+          if (Number(taskRef.taskId) === 701) liveWsAcked.resolve();
+          notifyWs();
+          return true;
+        };
+        const origClose = ws.close.bind(ws);
+        ws.close = async () => {
+          closingPhase = true;
+          wsPending.push(
+            {
+              session_id: "ws-sess-1",
+              generation: 1,
+              task_id: 702,
+              work: { kind: "stop_audio_track", pane_id: "pane-m1" },
+            },
+            {
+              session_id: "ws-sess-1",
+              generation: 1,
+              task_id: 703,
+              work: { kind: "clone_view_session", from_session_id: "v1", to_session_id: "v2" },
+            },
+          );
+          ws.__pushFact({ kind: "work.stop_audio_track", json: "{}" });
+          while (wsPending.length > 0 || !wsAcks.some((r) => Number(r.taskId) === 703)) {
+            await new Promise((resolve) => {
+              const check = () => {
+                if (wsPending.length === 0 && wsAcks.some((r) => Number(r.taskId) === 703)) {
+                  wsWaiters.delete(check);
+                  resolve();
+                }
+              };
+              wsWaiters.add(check);
+            });
+          }
+          return origClose();
+        };
+        return ws;
+      };
+
+      const origOpenThumbs = app.openThumbnails.bind(app);
+      app.openThumbnails = () => {
+        const thumbs = origOpenThumbs();
+        let tPending = [];
+        const tWaiters = new Set();
+        const notifyT = () => {
+          for (const fn of Array.from(tWaiters)) fn();
+        };
+        thumbs.pendingWorkJson = () => JSON.stringify(tPending);
+        thumbs.completeWorkJson = async (taskRef, replyJson) => {
+          const tid = Number(taskRef.taskId);
+          tPending = tPending.filter((w) => w.task_id !== tid);
+          thumbReplies.push({ taskRef, reply: JSON.parse(replyJson) });
+          notifyT();
+          return {
+            disposition: "Accepted",
+            state: {
+              snapshot: { revision: BigInt(tid), generation: 1n, json: JSON.stringify({ ready_leases: [] }) },
+              unacknowledged: [taskRef],
+            },
+          };
+        };
+        thumbs.acknowledgeWork = (taskRef) => {
+          thumbAcks.push(taskRef);
+          notifyT();
+          return true;
+        };
+        const origClose = thumbs.close.bind(thumbs);
+        thumbs.close = async () => {
+          closingPhase = true;
+          const key = {
+            file_hash: "close-hash-1",
+            derivation_kind: "image_preview",
+            pixel_tier: "small",
+          };
+          tPending.push(
+            {
+              session_id: "thumb-sess-close",
+              generation: 2,
+              task_id: 801,
+              work: { kind: "release_lease", lease_id: "lease-close-1", key },
+            },
+            {
+              session_id: "thumb-sess-close",
+              generation: 2,
+              task_id: 802,
+              work: { kind: "evict_cache_entry", key },
+            },
+          );
+          thumbs.__pushFact({ kind: "work.release_lease", json: "{}" });
+          while (tPending.length > 0 || !thumbAcks.some((r) => Number(r.taskId) === 802)) {
+            await new Promise((resolve) => {
+              const check = () => {
+                if (tPending.length === 0 && thumbAcks.some((r) => Number(r.taskId) === 802)) {
+                  tWaiters.delete(check);
+                  resolve();
+                }
+              };
+              tWaiters.add(check);
+            });
+          }
+          return origClose();
+        };
+        return thumbs;
+      };
+      return app;
+    };
+
+    const mp = createMediaProtocolController({
+      releaseReference: harness.bindings.releaseReference,
+    });
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol: mp,
+      cacheRoot: tempRoot,
+      coalesceMs: 0,
+      onSnapshotBatch: (batch) => {
+        if (closingPhase) {
+          for (const u of batch.updates) {
+            if (u.domain === "thumbnails" || u.domain === "workspace") {
+              publishedDuringClose.push(u);
+            }
+          }
+        }
+      },
+    });
+
+    await host.connect({ mode: "openExisting", root: "/tmp/lib-14", workspaceId: "ws-14" });
+    await liveWsAcked.promise;
+
+    expect(wsReplies[0].reply).toEqual({
+      kind: "directive_completed",
+      directive_kind: "open_media_in_pane",
+      target: "pane-m1",
+      error: null,
+    });
+
+    const report = await host.close();
+    expect(report.clean).toBe(true);
+    expect(wsReplies.map((r) => r.reply)).toEqual([
+      { kind: "directive_completed", directive_kind: "open_media_in_pane", target: "pane-m1", error: null },
+      { kind: "directive_completed", directive_kind: "stop_audio_track", target: "pane-m1", error: null },
+      { kind: "directive_completed", directive_kind: "clone_view_session", target: "v2", error: null },
+    ]);
+    expect(wsAcks.map((r) => Number(r.taskId))).toEqual([701, 702, 703]);
+    expect(thumbReplies.map((r) => r.reply.kind)).toEqual(["lease_released", "cache_evicted"]);
+    expect(thumbAcks.map((r) => Number(r.taskId))).toEqual([801, 802]);
+    expect(publishedDuringClose).toEqual([]);
+    expect(harness.handleStats().liveCount).toBe(0);
+  });
+
+  test("Review #15: dispatchViewRowAction forwards UI-presented UiRowActionTarget verbatim instead of fabricating from latest host snapshot", async () => {
+    const harness = createMockFfiHarness();
+    let capturedTarget = null;
+
+    const origFromLibrary = harness.bindings.trove_ffi.TroveUiApp.fromLibrary;
+    harness.bindings.trove_ffi.TroveUiApp.fromLibrary = (lib, nodeId, cmdPath) => {
+      const app = origFromLibrary(lib, nodeId, cmdPath);
+      const origOpenView = app.openView.bind(app);
+      app.openView = async (paneId, viewId) => {
+        const view = await origOpenView(paneId, viewId);
+        // Host already moved on to a NEWER work_id & binding for row-1!
+        view.snapshot = () => ({
+          revision: 5n,
+          generation: 2n,
+          json: JSON.stringify({
+            paneId,
+            viewId,
+            rows: [
+              {
+                row_id: "row-1",
+                file_id: "file-newer-99",
+                work_id: "work-newer-99",
+                media_binding: { binding_id: "bind-newer-99" },
+              },
+            ],
+          }),
+        });
+        return view;
+      };
+      const origOpenAc = app.openActionCenter.bind(app);
+      app.openActionCenter = () => {
+        const ac = origOpenAc();
+        ac.dispatchViewRowAction = async (_view, target) => {
+          capturedTarget = target;
+          return {
+            revision: 3n,
+            generation: 0n,
+            json: JSON.stringify({ commands: {}, active_by_entity: {}, unresolved_count: 0, closed: false }),
+          };
+        };
+        return ac;
+      };
+      return app;
+    };
+
+    const mp = createMediaProtocolController({
+      releaseReference: harness.bindings.releaseReference,
+    });
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol: mp,
+      cacheRoot: tempRoot,
+    });
+
+    await host.connect({ mode: "openExisting", root: "/tmp/lib-15", workspaceId: "ws-15" });
+    await host.openPaneSession({ domain: "view", paneId: "vs-15", viewId: "recent_imports" });
+
+    // Renderer sends the OLDER presented row target so Rust OCC VersionChanged can detect staleness!
+    await host.dispatchViewRowAction({
+      paneId: "vs-15",
+      rowId: "row-1",
+      actionKey: "work.rate",
+      commandId: "0194b1a0-0000-7000-8000-000000000015",
+      payloadJson: '{"stars":5}',
+      target: {
+        rowId: "row-1",
+        itemId: "file-presented-old",
+        workId: "work-presented-old",
+        bindingJson: '{"binding_id":"bind-presented-old"}',
+      },
+    });
+
+    expect(capturedTarget).toEqual({
+      rowId: "row-1",
+      itemId: "file-presented-old",
+      workId: "work-presented-old",
+      bindingJson: '{"binding_id":"bind-presented-old"}',
+    });
+
+    const report = await host.close();
+    expect(report.clean).toBe(true);
+    expect(harness.handleStats().liveCount).toBe(0);
+  });
+
+  test("Review #17: completeHostWork reconciles Busy & lost-receipt via reconcileWork()/workDisposition() AND viewEditor serializes ops & validates checkpoint.commandId", async () => {
+    const harness = createMockFfiHarness({ libraryIdentity: "lib:v1:review-17" });
+    const ackedRefs = [];
+    const reconcileCalls = [];
+    const busyRecovered = createSignal();
+    const lostReceiptRecovered = createSignal();
+    const editorOrder = [];
+    const confirmedCheckpoints = [];
+
+    const origFromLibrary = harness.bindings.trove_ffi.TroveUiApp.fromLibrary;
+    harness.bindings.trove_ffi.TroveUiApp.fromLibrary = (lib, nodeId, cmdPath) => {
+      const app = origFromLibrary(lib, nodeId, cmdPath);
+      app.saveAsLibraryIdentity = () => "lib:v1:review-17";
+
+      let exportedLedger = JSON.stringify({
+        version: 1,
+        library_identity: "lib:v1:review-17",
+        workspace_id: "ws-17",
+        entries: [{ command_id: "cmd-valid-1" }],
+      });
+      app.exportPendingSaveAsLedgerJson = () => exportedLedger;
+
+      const origOpenWs = app.openWorkspaceWithStore.bind(app);
+      app.openWorkspaceWithStore = (persistedJson, storePath) => {
+        const ws = origOpenWs(persistedJson, storePath);
+        let attemptsByTask = new Map();
+        const pending = [
+          {
+            session_id: "ws-17-sess",
+            generation: 1,
+            task_id: 901,
+            work: { kind: "stop_audio_track", pane_id: "pane-busy" },
+          },
+          {
+            session_id: "ws-17-sess",
+            generation: 1,
+            task_id: 902,
+            work: { kind: "stop_audio_track", pane_id: "pane-lost-receipt" },
+          },
+        ];
+        ws.pendingWorkJson = () => JSON.stringify(pending);
+        ws.completeWorkJson = async (taskRef) => {
+          const tid = Number(taskRef.taskId);
+          const attempt = (attemptsByTask.get(tid) ?? 0) + 1;
+          attemptsByTask.set(tid, attempt);
+          if (tid === 901 && attempt === 1) {
+            return {
+              disposition: "Busy",
+              state: {
+                snapshot: { revision: 1n, generation: 1n, json: JSON.stringify({ panes: [] }) },
+                unacknowledged: [],
+              },
+            };
+          }
+          if (tid === 902 && attempt === 1) {
+            // Simulate lost receipt after Rust already accepted task 902!
+            throw new Error("simulated transport dropped completion receipt");
+          }
+          return {
+            disposition: "Accepted",
+            state: {
+              snapshot: { revision: BigInt(tid), generation: 1n, json: JSON.stringify({ panes: [] }) },
+              unacknowledged: [taskRef],
+            },
+          };
+        };
+        ws.reconcileWork = async () => {
+          reconcileCalls.push("reconcile");
+          return {
+            snapshot: { revision: 902n, generation: 1n, json: JSON.stringify({ panes: [] }) },
+            unacknowledged: attemptsByTask.has(902)
+              ? [{ sessionId: "ws-17-sess", generation: 1n, taskId: 902n }]
+              : [],
+          };
+        };
+        ws.workDisposition = (taskRef) => {
+          const tid = Number(taskRef.taskId);
+          if (tid === 901) return "Retry";
+          if (tid === 902) return "Accepted";
+          return "Retired";
+        };
+        ws.acknowledgeWork = (taskRef) => {
+          ackedRefs.push(Number(taskRef.taskId));
+          if (Number(taskRef.taskId) === 901) busyRecovered.resolve();
+          if (Number(taskRef.taskId) === 902) lostReceiptRecovered.resolve();
+          return true;
+        };
+        return ws;
+      };
+
+      const origOpenEditor = app.openViewEditor.bind(app);
+      app.openViewEditor = async (existingViewId, canPublishMounts) => {
+        const ed = await origOpenEditor(existingViewId, canPublishMounts);
+        let activeCheckpoint = null;
+        let firstDispatchGate = createSignal();
+        let firstDispatchEntered = createSignal();
+        ed.__firstDispatchGate = firstDispatchGate;
+        ed.__firstDispatchEntered = firstDispatchEntered;
+
+        ed.dispatchJson = async (intentJson) => {
+          const parsed = JSON.parse(intentJson);
+          editorOrder.push(`start:${parsed.kind}:${parsed.tag ?? ""}`);
+          if (parsed.tag === "first") {
+            firstDispatchEntered.resolve();
+            await firstDispatchGate.promise;
+          }
+          if (parsed.kind === "save_as_bad_cmd") {
+            activeCheckpoint = {
+              token: "tok-bad",
+              commandId: "cmd-NOT-IN-LEDGER",
+              libraryIdentity: "lib:v1:review-17",
+            };
+          } else if (parsed.kind === "save_as_missing_cmd") {
+            activeCheckpoint = {
+              token: "tok-missing",
+              commandId: "",
+              libraryIdentity: "lib:v1:review-17",
+            };
+          } else {
+            activeCheckpoint = null;
+          }
+          editorOrder.push(`end:${parsed.kind}:${parsed.tag ?? ""}`);
+          return { revision: 5n, generation: 1n, json: JSON.stringify({ phase: "editing" }) };
+        };
+        ed.saveAsCheckpoint = () => activeCheckpoint;
+        ed.confirmSaveAsCheckpoint = (token, committed) => {
+          confirmedCheckpoints.push({ token, committed });
+          activeCheckpoint = null;
+          return true;
+        };
+        return ed;
+      };
+      return app;
+    };
+
+    const mp = createMediaProtocolController({
+      releaseReference: harness.bindings.releaseReference,
+    });
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol: mp,
+      cacheRoot: tempRoot,
+      coalesceMs: 0,
+    });
+
+    await host.connect({ mode: "openExisting", root: "/tmp/lib-17", workspaceId: "ws-17" });
+    await Promise.all([busyRecovered.promise, lostReceiptRecovered.promise]);
+
+    expect(reconcileCalls.length).toBeGreaterThanOrEqual(2);
+    expect(ackedRefs).toContain(901);
+    expect(ackedRefs).toContain(902);
+
+    // Verify per-editor serialization queue prevents overlapping dispatches!
+    await host.openViewEditor({ existingViewId: "recent_imports" });
+    const ed = harness.sessions.viewEditor;
+    const p1 = host.dispatch({
+      domain: "viewEditor",
+      intent: { kind: "set_name", tag: "first", name: "A" },
+    });
+    const p2 = host.dispatch({
+      domain: "viewEditor",
+      intent: { kind: "set_name", tag: "second", name: "B" },
+    });
+    await ed.__firstDispatchEntered.promise;
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect(editorOrder).toEqual(["start:set_name:first"]);
+    ed.__firstDispatchGate.resolve();
+    await Promise.all([p1, p2]);
+    expect(editorOrder).toEqual([
+      "start:set_name:first",
+      "end:set_name:first",
+      "start:set_name:second",
+      "end:set_name:second",
+    ]);
+
+    // Verify SaveAsCheckpoint rejects unlisted & missing commandId fail-closed (confirming null)!
+    await expect(
+      host.dispatch({ domain: "viewEditor", intent: { kind: "save_as_bad_cmd" } }),
+    ).rejects.toThrow("missing checkpoint commandId");
+    await expect(
+      host.dispatch({ domain: "viewEditor", intent: { kind: "save_as_missing_cmd" } }),
+    ).rejects.toThrow("missing commandId");
+    expect(confirmedCheckpoints).toEqual([
+      { token: "tok-bad", committed: null },
+      { token: "tok-missing", committed: null },
+    ]);
+
+    const report = await host.close();
+    expect(report.clean).toBe(true);
     expect(harness.handleStats().liveCount).toBe(0);
   });
 });

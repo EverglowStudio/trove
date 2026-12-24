@@ -722,12 +722,39 @@ export function validateDispatchViewRowActionRequest(request) {
       throw new TypeError(`Invalid payloadJson: ${error?.message ?? String(error)}`);
     }
   }
+  let target = null;
+  if (request.target !== undefined && request.target !== null) {
+    if (typeof request.target !== "object") {
+      throw new TypeError("dispatchViewRowAction target must be an object");
+    }
+    const targetRowId = assertNonEmptyString(request.target.rowId ?? rowId, "target.rowId");
+    if (targetRowId !== rowId) {
+      throw new TypeError("dispatchViewRowAction target.rowId must match rowId");
+    }
+    const itemId = assertOptionalString(request.target.itemId, "target.itemId");
+    const workId = assertOptionalString(request.target.workId, "target.workId");
+    const bindingJson = assertOptionalString(request.target.bindingJson, "target.bindingJson");
+    if (bindingJson !== null && bindingJson.trim().length > 0) {
+      try {
+        JSON.parse(bindingJson);
+      } catch (error) {
+        throw new TypeError(`Invalid target.bindingJson: ${error?.message ?? String(error)}`);
+      }
+    }
+    target = {
+      rowId: targetRowId,
+      itemId,
+      workId,
+      bindingJson,
+    };
+  }
   return {
     paneId,
     rowId,
     actionKey,
     commandId,
     payloadJson,
+    target,
   };
 }
 

@@ -949,7 +949,39 @@ describe("createElectronTroveHostClient", () => {
     expect(fromRemote?.expected_version).toEqual([{ peer_id: "9007199254740993", counter: 4 }]);
     expect(await client.resolveWorkRatingContext!("work-unknown")).toBeNull();
 
-    // dispatchViewRowAction generates RFC 9562 UUID v7 and updates actionCenterStore
+    // Seed presented view row so dispatchViewRowAction forwards the exact UI-presented target!
+    mock.emitBatch([
+      {
+        domain: "view",
+        handleId: "vs-1",
+        sessionInstanceId: 1,
+        generation: 3,
+        revision: 3,
+        payloadJson: JSON.stringify(
+          makeViewSnap({
+            session_id: "vs-1",
+            rows: [
+              {
+                row_id: "row-1",
+                title: "Presented Row",
+                subtitle: null,
+                item_kind: "work",
+                item_id: "item-presented-1",
+                work_id: "work-presented-1",
+                work_version: [{ peer_id: "1", counter: 7 }],
+                current_rating100: 80,
+                binding: { binding_id: "bind-presented-1", file_id: "file-presented-1" },
+                thumbnail_key: null,
+                actions: [],
+              } as any,
+            ],
+          }),
+        ),
+        emittedAtMs: 12,
+      },
+    ]);
+
+    // dispatchViewRowAction generates RFC 9562 UUID v7, forwards UI-presented target, and updates actionCenterStore
     await client.dispatchViewRowAction("vs-1", "row-1", "work.rate", JSON.stringify({ stars: 5 }));
     const rowActionCall = mock.calls.find((c) => c.method === "dispatchViewRowAction")?.arg as {
       paneId: string;
@@ -957,11 +989,46 @@ describe("createElectronTroveHostClient", () => {
       actionKey: string;
       commandId: string;
       payloadJson: string;
+      target?: {
+        rowId: string;
+        itemId?: string | null;
+        workId?: string | null;
+        bindingJson?: string | null;
+      };
     };
     expect(rowActionCall.paneId).toBe("vs-1");
     expect(rowActionCall.actionKey).toBe("work.rate");
     expect(UUID_V7_RE.test(rowActionCall.commandId)).toBe(true);
+    expect(rowActionCall.target).toEqual({
+      rowId: "row-1",
+      itemId: "item-presented-1",
+      workId: "work-presented-1",
+      bindingJson: JSON.stringify({ binding_id: "bind-presented-1", file_id: "file-presented-1" }),
+    });
     expect(client.actionCenterStore.getSnapshot().unresolved_count).toBe(1);
+
+    // Explicit RowActionTarget overrides even if viewStore changed afterward
+    await client.dispatchViewRowAction(
+      "vs-1",
+      "row-1",
+      "work.rate",
+      JSON.stringify({ stars: 4 }),
+      {
+        row_id: "row-1",
+        item_id: "file-explicit-9",
+        work_id: "work-explicit-9",
+        binding_json: '{"binding_id":"bind-explicit-9"}',
+      },
+    );
+    const explicitRowCall = mock.calls
+      .filter((c) => c.method === "dispatchViewRowAction")
+      .at(-1)?.arg as { target?: unknown };
+    expect(explicitRowCall.target).toEqual({
+      rowId: "row-1",
+      itemId: "file-explicit-9",
+      workId: "work-explicit-9",
+      bindingJson: '{"binding_id":"bind-explicit-9"}',
+    });
 
     // openBatchView updates view store
     await client.openBatchView("vs-batch", {
@@ -1882,7 +1949,9 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
       payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-pending" })),
       emittedAtMs: 12,
     });
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 16 && closeCalls.length < 1; i += 1) {
+      await Promise.resolve();
+    }
     expect(closeCalls).toEqual([{ domain: "view", paneId: "vs-pending" }]);
 
     // Case B: Call dispose() while vs-keep open is still pending -> resolve vs-keep -> MUST close vs-keep!
@@ -1896,7 +1965,9 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
       payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-keep" })),
       emittedAtMs: 13,
     });
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 16 && closeCalls.length < 2; i += 1) {
+      await Promise.resolve();
+    }
     expect(closeCalls).toEqual([
       { domain: "view", paneId: "vs-pending" },
       { domain: "view", paneId: "vs-keep" },
