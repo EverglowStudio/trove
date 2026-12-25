@@ -10,21 +10,22 @@ use weft_core::{
     ConnectError,
     client::Client,
     items::{
-        ApplyItemIntent, ApplyItems, ChildrenWindow, GetItem, ListItems, PageItemSchemaIssues,
-        PageItems, QueryItemIntent, QueryItemPage, QueryItems,
+        ApplyItemIntent, ApplyItems, ChildrenWindow, GetItem, ItemChangeSummaryPageRequest,
+        ListItems, PageItemSchemaIssues, PageItems, QueryItemIntent, QueryItemPage, QueryItems,
     },
 };
 
 pub use weft_core::items::{
     Item, ItemAppliedChange, ItemBatchReceipt, ItemChangePage, ItemChangeSummary,
-    ItemChildrenAnchor, ItemCommandIntent, ItemContentKind, ItemEdge, ItemEdgePredicate, ItemEntry,
-    ItemFile, ItemFilter, ItemIntentResult, ItemList, ItemMutation, ItemMutationResult,
-    ItemOrderTarget, ItemPredicate, ItemProperties, ItemPropertyEntry, ItemPropertyFilter,
-    ItemPropertyOperator, ItemPropertyOwner, ItemPropertyReadValue, ItemPropertyState, ItemQuery,
-    ItemQueryDepth, ItemQueryOrder, ItemQueryPage, ItemQueryPageRequest, ItemQueryScope,
-    ItemReadVersion, ItemRef, ItemRelationDirection, ItemRelationFilter, ItemRelationMatch,
-    ItemScalar, ItemSchemaIssueList, ItemSortDirection, ItemSpaceKey, ItemSpaceState, ItemSummary,
-    ItemVersion, MAX_ITEM_QUERY_PAGE_BYTES,
+    ItemChangeSummaryPageResponse, ItemChildrenAnchor, ItemCommandIntent, ItemContentKind,
+    ItemEdge, ItemEdgePredicate, ItemEntry, ItemFile, ItemFilter, ItemIntentResult, ItemList,
+    ItemMutation, ItemMutationResult, ItemOrderTarget, ItemPredicate, ItemProperties,
+    ItemPropertyEntry, ItemPropertyFilter, ItemPropertyOperator, ItemPropertyOwner,
+    ItemPropertyReadValue, ItemPropertyState, ItemQuery, ItemQueryDepth, ItemQueryOrder,
+    ItemQueryPage, ItemQueryPageRequest, ItemQueryScope, ItemReadVersion, ItemRef,
+    ItemRelationDirection, ItemRelationFilter, ItemRelationMatch, ItemScalar, ItemSchemaIssueList,
+    ItemSortDirection, ItemSpaceKey, ItemSpaceState, ItemSummary, ItemVersion,
+    MAX_ITEM_QUERY_PAGE_BYTES,
 };
 
 /// Borrows a Client's lifetime. Metadata works through direct calls, IPC and Connect.
@@ -277,6 +278,29 @@ impl Library {
                 epoch,
                 after,
                 limit,
+            })
+            .await
+    }
+
+    /// Read one bounded, version-checked change summary page covering `(from, expected]`
+    /// through `through_change_head` (defaulting to `expected.change_head`), working
+    /// identically over direct `Owner` and remote/UDS Connect RPCs.
+    pub async fn change_summary_page(
+        &self,
+        from: ItemReadVersion,
+        expected: ItemReadVersion,
+        through_change_head: Option<u64>,
+        include_multi: bool,
+        skip_property_only_commits: bool,
+    ) -> Result<ItemChangeSummaryPageResponse, ConnectError> {
+        self.client
+            .item_change_summary_page(ItemChangeSummaryPageRequest {
+                space: self.space(),
+                from,
+                expected,
+                through_change_head,
+                include_multi,
+                skip_property_only_commits,
             })
             .await
     }

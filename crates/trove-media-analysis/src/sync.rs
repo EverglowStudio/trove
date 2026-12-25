@@ -11,8 +11,9 @@ use crate::{
     extract::{AnalyzedMedia, ExtractConfig, ExtractError, analyze_media},
     index::{IndexedMedia, MihConfig, MihIndex, PairMatch},
     state::{
-        DiscoveredFile, HydratedCrdtCluster, PendingCas, PendingLane1File, StateDb, StateError,
-        StoredCluster, StoredClusterMember, current_epoch_ms,
+        DiscoveredFile, DiscoveryWatermark, HydratedCrdtCluster, PendingCas, PendingLane1File,
+        SchemaVerifiedMarker, StateDb, StateError, StoredCluster, StoredClusterMember,
+        current_epoch_ms,
     },
 };
 use serde_json::Value;
@@ -24,10 +25,10 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, watch};
 use trove_core::library::{
-    ItemContentKind, ItemEdge, ItemEdgePredicate, ItemFilter, ItemMutation, ItemOrderTarget,
-    ItemPredicate, ItemProperties, ItemPropertyFilter, ItemPropertyOperator, ItemQuery,
-    ItemQueryPageRequest, ItemQueryScope, ItemReadVersion, ItemRef, ItemRelationDirection,
-    ItemScalar, Library,
+    ItemChangeSummary, ItemContentKind, ItemEdge, ItemEdgePredicate, ItemFilter, ItemMutation,
+    ItemOrderTarget, ItemPredicate, ItemProperties, ItemPropertyFilter, ItemPropertyOperator,
+    ItemQuery, ItemQueryPageRequest, ItemQueryScope, ItemReadVersion, ItemRef,
+    ItemRelationDirection, ItemScalar, Library,
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, CONFIRMED_PROPERTY,
         ChangeSummaryBatchPacker, ChangeSummaryBudget, ChangeSummaryBudgetLimits,
@@ -56,6 +57,10 @@ const ADAPTIVE_MAX_BACKOFF_MS: u64 = 10_000;
 const RPC_RETRY_MAX_RETRIES: usize = 8;
 const RPC_RETRY_INITIAL_BACKOFF_MS: u64 = 50;
 const RPC_RETRY_MAX_BACKOFF_MS: u64 = 2_000;
+const MAX_SUMMARY_PAGES: usize = 64;
+const MAX_SUMMARY_STALE_RETRIES: usize = 2;
+const MAX_ARTIFACT_PROBES: usize = 64;
+const MAX_ARTIFACT_CHILD_PAGES: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -89,6 +94,14 @@ pub enum MediaKindFilter {
 }
 
 impl MediaKindFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Image => "image",
+            Self::All => "all",
+        }
+    }
+
     pub fn matches(self, kind: MediaKind) -> bool {
         match self {
             Self::Video => kind == MediaKind::Video,
@@ -126,9 +139,32 @@ pub struct AnalyzerConfig {
     pub dry_run: bool,
 }
 
+/// Discovery execution mode selected for one analyzer cycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiscoveryMode {
+    #[default]
+    Full,
+    Incremental,
+    Idle,
+}
+
+impl DiscoveryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Incremental => "incremental",
+            Self::Idle => "idle",
+        }
+    }
+}
+
 /// Metrics returned by one completed pass (`run_analysis_cycle`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CycleReport {
+    pub discovery_mode: DiscoveryMode,
+    pub summary_pages: usize,
+    pub candidate_files: usize,
+    pub files_changed: usize,
     pub discovered_files: usize,
     pub hydrated_clusters: usize,
     pub phase0_clusters_flushed: usize,
@@ -453,6 +489,39 @@ pub async fn discover_files(
     discover_files_with_shutdown(library, filter, &mut shutdown).await
 }
 
+fn represented_file_predicate(kind: MediaKind) -> ItemPredicate {
+    ItemPredicate::And {
+        predicates: vec![
+            ItemFilter {
+                types: vec![FILE_TYPE.into()],
+                properties: Vec::new(),
+            }
+            .into(),
+            ItemPredicate::Exists {
+                relation: ARTIFACT_FILE_RELATION.into(),
+                direction: ItemRelationDirection::Incoming,
+                edge_predicate: ItemEdgePredicate::Filter {
+                    filter: ItemFilter {
+                        types: Vec::new(),
+                        properties: vec![ItemPropertyFilter {
+                            path: vec![MEDIA_KIND.into()],
+                            operator: ItemPropertyOperator::Eq,
+                            value: ItemScalar::String(kind.as_str().into()),
+                        }],
+                    },
+                },
+                target_predicate: Box::new(
+                    ItemFilter {
+                        types: vec![ARTIFACT_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                ),
+            },
+        ],
+    }
+}
+
 async fn discover_files_with_shutdown(
     library: &Library,
     filter: MediaKindFilter,
@@ -462,36 +531,7 @@ async fn discover_files_with_shutdown(
     let mut seen_ids = BTreeSet::new();
 
     for &kind in filter.kinds() {
-        let predicate = ItemPredicate::And {
-            predicates: vec![
-                ItemFilter {
-                    types: vec![FILE_TYPE.into()],
-                    properties: Vec::new(),
-                }
-                .into(),
-                ItemPredicate::Exists {
-                    relation: ARTIFACT_FILE_RELATION.into(),
-                    direction: ItemRelationDirection::Incoming,
-                    edge_predicate: ItemEdgePredicate::Filter {
-                        filter: ItemFilter {
-                            types: Vec::new(),
-                            properties: vec![ItemPropertyFilter {
-                                path: vec![MEDIA_KIND.into()],
-                                operator: ItemPropertyOperator::Eq,
-                                value: ItemScalar::String(kind.as_str().into()),
-                            }],
-                        },
-                    },
-                    target_predicate: Box::new(
-                        ItemFilter {
-                            types: vec![ARTIFACT_TYPE.into()],
-                            properties: Vec::new(),
-                        }
-                        .into(),
-                    ),
-                },
-            ],
-        };
+        let predicate = represented_file_predicate(kind);
 
         let mut after = String::new();
         let mut pages = 0usize;
@@ -562,6 +602,399 @@ async fn discover_files_with_shutdown(
     }
 
     Ok(discovered)
+}
+
+#[derive(Debug)]
+struct IncrementalPlan {
+    through: ItemReadVersion,
+    summary_pages: usize,
+    candidate_file_ids: BTreeSet<String>,
+    clusters_touched_in_crdt: bool,
+    ignores_touched_in_crdt: bool,
+}
+
+#[derive(Debug)]
+enum IncrementalSummaryOutcome {
+    Plan(IncrementalPlan),
+    FallbackFullScan {
+        reason: &'static str,
+        definitions_changed: bool,
+        summary_pages: usize,
+    },
+}
+
+fn absorb_change_summary(
+    summary: &ItemChangeSummary,
+    candidate_file_ids: &mut BTreeSet<String>,
+    existing_artifact_candidates: &mut BTreeSet<String>,
+    artifact_type_removed: &mut bool,
+    clusters_touched_in_crdt: &mut bool,
+    ignores_touched_in_crdt: &mut bool,
+) {
+    if summary.files_changed {
+        candidate_file_ids.extend(summary.file_item_ids.iter().cloned());
+    }
+    if summary.membership_types.contains(FILE_TYPE)
+        || summary.removed_membership_types.contains(FILE_TYPE)
+        || summary.removed_membership_types_unknown
+        || summary.untyped_membership
+    {
+        candidate_file_ids.extend(summary.membership_item_ids.iter().cloned());
+    }
+    if summary.title_types.contains(FILE_TYPE) || summary.untyped_titles {
+        candidate_file_ids.extend(summary.title_item_ids.iter().cloned());
+    }
+    if summary.relations.contains(ARTIFACT_FILE_RELATION) {
+        candidate_file_ids.extend(summary.edge_endpoint_ids.iter().cloned());
+        for added in &summary.added_edges {
+            if added.relation == ARTIFACT_FILE_RELATION {
+                candidate_file_ids.insert(added.child.clone());
+            }
+        }
+    }
+
+    let artifact_membership_touched = summary.membership_types.contains(ARTIFACT_TYPE)
+        || summary.removed_membership_types.contains(ARTIFACT_TYPE)
+        || summary.removed_membership_types_unknown
+        || summary.untyped_membership;
+    if artifact_membership_touched {
+        if summary.removed_membership_types.contains(ARTIFACT_TYPE)
+            || summary.removed_membership_types_unknown
+            || summary.untyped_membership
+        {
+            *artifact_type_removed = true;
+        }
+        for id in &summary.membership_item_ids {
+            if !summary.created_item_ids.contains(id) {
+                existing_artifact_candidates.insert(id.clone());
+            }
+        }
+    }
+
+    if summary.touched_types.contains(SIMILARITY_CLUSTER_TYPE)
+        || summary.membership_types.contains(SIMILARITY_CLUSTER_TYPE)
+        || summary
+            .removed_membership_types
+            .contains(SIMILARITY_CLUSTER_TYPE)
+        || summary.removed_membership_types_unknown
+        || summary.untyped_membership
+        || summary.relations.contains(SIMILARITY_MEMBER_RELATION)
+    {
+        *clusters_touched_in_crdt = true;
+    }
+
+    if summary.touched_types.contains(SIMILARITY_IGNORE_TYPE)
+        || summary.membership_types.contains(SIMILARITY_IGNORE_TYPE)
+        || summary
+            .removed_membership_types
+            .contains(SIMILARITY_IGNORE_TYPE)
+        || summary.removed_membership_types_unknown
+        || summary.untyped_membership
+    {
+        *ignores_touched_in_crdt = true;
+    }
+}
+
+async fn collect_incremental_changes(
+    library: &Library,
+    from: &ItemReadVersion,
+    mut latest: ItemReadVersion,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<IncrementalSummaryOutcome, SyncError> {
+    let mut cursor = from.clone();
+    let mut summary_pages = 0usize;
+    let mut stale_retries = 0usize;
+    let mut candidate_file_ids = BTreeSet::new();
+    let mut existing_artifact_candidates = BTreeSet::new();
+    let mut artifact_type_removed = false;
+    let mut clusters_touched_in_crdt = false;
+    let mut ignores_touched_in_crdt = false;
+
+    while cursor != latest {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
+        }
+        if summary_pages >= MAX_SUMMARY_PAGES {
+            return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                reason: "max_summary_pages_exceeded",
+                definitions_changed: false,
+                summary_pages,
+            });
+        }
+        summary_pages += 1;
+
+        let page_res = retry_rpc_with_policy(
+            "discover_incremental.change_summary_page",
+            shutdown,
+            is_transient_lane1_apply_error,
+            || {
+                library.change_summary_page(
+                    cursor.clone(),
+                    latest.clone(),
+                    Some(latest.change_head),
+                    true,
+                    false,
+                )
+            },
+        )
+        .await;
+
+        let resp = match page_res {
+            Ok(resp) => resp,
+            Err(SyncError::Cancelled) => return Err(SyncError::Cancelled),
+            Err(SyncError::Connect(err)) if err.code == connectrpc::ErrorCode::Aborted => {
+                if stale_retries < MAX_SUMMARY_STALE_RETRIES {
+                    stale_retries += 1;
+                    let refreshed =
+                        retry_transient_rpc("discover_incremental.refresh_state", shutdown, || {
+                            library.state()
+                        })
+                        .await?;
+                    latest = ItemReadVersion::from(&refreshed);
+                    if latest.epoch != from.epoch || latest.change_head < cursor.change_head {
+                        return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                            reason: "epoch_or_head_regressed",
+                            definitions_changed: false,
+                            summary_pages,
+                        });
+                    }
+                    continue;
+                }
+                return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                    reason: "stale_version_retries_exhausted",
+                    definitions_changed: false,
+                    summary_pages,
+                });
+            }
+            Err(SyncError::Connect(err))
+                if err.code == connectrpc::ErrorCode::Unavailable
+                    || is_fenced_host_precondition(&err) =>
+            {
+                return Err(err.into());
+            }
+            Err(SyncError::Connect(err)) => {
+                tracing::warn!(
+                    code = ?err.code,
+                    error = %err,
+                    "change_summary_page unavailable; falling back to full scan"
+                );
+                return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                    reason: "summary_rpc_error",
+                    definitions_changed: false,
+                    summary_pages,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+        if !resp.available {
+            return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                reason: "summary_unavailable",
+                definitions_changed: false,
+                summary_pages,
+            });
+        }
+        let (Some(through), Some(summary)) = (resp.through, resp.summary) else {
+            return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                reason: "summary_missing_payload",
+                definitions_changed: false,
+                summary_pages,
+            });
+        };
+        if through.epoch != latest.epoch
+            || through.change_head <= cursor.change_head
+            || through.change_head > latest.change_head
+        {
+            return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                reason: "summary_non_advancing_cursor",
+                definitions_changed: false,
+                summary_pages,
+            });
+        }
+        if summary.definitions_changed {
+            return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                reason: "definitions_changed",
+                definitions_changed: true,
+                summary_pages,
+            });
+        }
+        if summary.items_overflow || summary.edges_overflow || summary.sets_overflow {
+            return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                reason: "summary_overflow",
+                definitions_changed: false,
+                summary_pages,
+            });
+        }
+
+        absorb_change_summary(
+            &summary,
+            &mut candidate_file_ids,
+            &mut existing_artifact_candidates,
+            &mut artifact_type_removed,
+            &mut clusters_touched_in_crdt,
+            &mut ignores_touched_in_crdt,
+        );
+        cursor = through;
+    }
+
+    // Parent `trove:artifact` safety: an existing artifact that lost visibility or
+    // `ARTIFACT_TYPE` without directly modifying its `trove:representation` edge must
+    // fail closed to a full scan so orphaned child files are unlinked identically to
+    // full discovery. An existing artifact that gained/restored visibility collects its
+    // live `trove:representation` children as candidate files.
+    if !existing_artifact_candidates.is_empty() {
+        if existing_artifact_candidates.len() > MAX_ARTIFACT_PROBES {
+            return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                reason: "artifact_probe_cap_exceeded",
+                definitions_changed: false,
+                summary_pages,
+            });
+        }
+        for artifact_id in existing_artifact_candidates {
+            let item =
+                match retry_transient_rpc("discover_incremental.get_artifact", shutdown, || {
+                    library.get(artifact_id.clone())
+                })
+                .await
+                {
+                    Ok(item) => item,
+                    Err(SyncError::Connect(err)) if err.code == connectrpc::ErrorCode::NotFound => {
+                        return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                            reason: "artifact_not_found",
+                            definitions_changed: false,
+                            summary_pages,
+                        });
+                    }
+                    Err(err) => return Err(err),
+                };
+            let has_artifact_type = item.summary.types.iter().any(|t| t == ARTIFACT_TYPE);
+            if item.summary.alive && has_artifact_type {
+                let mut after = String::new();
+                let mut child_pages = 0usize;
+                loop {
+                    if child_pages >= MAX_ARTIFACT_CHILD_PAGES {
+                        return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                            reason: "artifact_children_page_cap_exceeded",
+                            definitions_changed: false,
+                            summary_pages,
+                        });
+                    }
+                    child_pages += 1;
+                    let page = retry_transient_rpc(
+                        "discover_incremental.artifact_children",
+                        shutdown,
+                        || {
+                            library.query(
+                                ItemQuery {
+                                    scope: ItemQueryScope::Children {
+                                        parent: artifact_id.clone(),
+                                        relation: ARTIFACT_FILE_RELATION.into(),
+                                    },
+                                    predicate: ItemFilter::default().into(),
+                                    order: Vec::new(),
+                                },
+                                after.clone(),
+                                MAX_ITEM_PAGE,
+                            )
+                        },
+                    )
+                    .await?;
+                    for entry in &page.entries {
+                        candidate_file_ids.insert(entry.item.id.clone());
+                    }
+                    if !page.has_more || page.through.is_empty() {
+                        break;
+                    }
+                    after = page.through;
+                }
+            } else if (!item.summary.alive && has_artifact_type) || artifact_type_removed {
+                return Ok(IncrementalSummaryOutcome::FallbackFullScan {
+                    reason: "artifact_hidden_or_untyped",
+                    definitions_changed: false,
+                    summary_pages,
+                });
+            }
+        }
+    }
+
+    Ok(IncrementalSummaryOutcome::Plan(IncrementalPlan {
+        through: latest,
+        summary_pages,
+        candidate_file_ids,
+        clusters_touched_in_crdt,
+        ignores_touched_in_crdt,
+    }))
+}
+
+async fn evaluate_candidate_files(
+    library: &Library,
+    candidates: &BTreeSet<String>,
+    filter: MediaKindFilter,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Vec<DiscoveredFile>, SyncError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let candidate_vec: Vec<String> = candidates.iter().cloned().collect();
+    let mut matched = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for &kind in filter.kinds() {
+        let base_predicate = represented_file_predicate(kind);
+        for chunk in candidate_vec.chunks(MAX_ITEM_PAGE as usize) {
+            let predicate = ItemPredicate::And {
+                predicates: vec![
+                    ItemPredicate::Ids {
+                        ids: chunk.to_vec(),
+                    },
+                    base_predicate.clone(),
+                ],
+            };
+            let mut after = String::new();
+            loop {
+                let page = retry_transient_rpc("discover_incremental.evaluate", shutdown, || {
+                    library.query(
+                        ItemQuery {
+                            scope: ItemQueryScope::All,
+                            predicate: predicate.clone(),
+                            order: Vec::new(),
+                        },
+                        after.clone(),
+                        MAX_ITEM_PAGE,
+                    )
+                })
+                .await?;
+                for entry in &page.entries {
+                    if !entry.item.alive || entry.item.kind != ItemContentKind::File {
+                        continue;
+                    }
+                    let Some(file) = &entry.item.file else {
+                        continue;
+                    };
+                    if file.hash.is_empty()
+                        || is_empty_media_file(file.size, &file.hash)
+                        || !seen_ids.insert(entry.item.id.clone())
+                    {
+                        continue;
+                    }
+                    matched.push(DiscoveredFile {
+                        file_item_id: entry.item.id.clone(),
+                        cas_hash: file.hash.clone(),
+                        file_size: file.size,
+                        media_kind: kind,
+                        title: entry.item.title.clone(),
+                        observed_synced_version: 0,
+                    });
+                }
+                if !page.has_more || page.through.is_empty() {
+                    break;
+                }
+                after = page.through;
+            }
+        }
+    }
+
+    Ok(matched)
 }
 
 /// Query all existing live `trove:similarity_cluster` items (and their
@@ -1061,22 +1494,137 @@ pub async fn run_analysis_cycle(
     }
     let mut report = CycleReport::default();
     let mut pacer = AdaptivePacer::new(config.batch_interval_ms);
+    let workspace_id = library.space().workspace_id;
+    let filter_key = config.media_kind_filter.as_str();
 
-    if !config.dry_run {
+    // Capture the live space version first so idle/incremental cycles can prove
+    // whether schema verification, hydration, discovery, and cluster drift checks
+    // are needed before issuing any broad CRDT queries.
+    let initial_state = retry_transient_rpc("discover.state", shutdown, || library.state()).await?;
+    let initial_version = ItemReadVersion::from(&initial_state);
+
+    let persisted_watermark = state.discovery_watermark()?;
+    let schema_verified = state.similarity_schema_verified()?;
+    let clusters_reconcile_pending = state.clusters_reconcile_pending()?;
+
+    let watermark_matches = persisted_watermark.as_ref().is_some_and(|w| {
+        !w.epoch.is_empty()
+            && !initial_version.epoch.is_empty()
+            && w.workspace_id == workspace_id
+            && w.media_kind_filter == filter_key
+            && w.epoch == initial_version.epoch
+            && initial_version.change_head >= w.change_head
+    });
+
+    let mut discovery_mode = DiscoveryMode::Full;
+    let mut incremental_plan: Option<IncrementalPlan> = None;
+    let mut definitions_changed = false;
+    let mut clusters_touched_in_crdt = false;
+    let mut ignores_touched_in_crdt = false;
+    let mut fallback_reason: Option<&'static str> = None;
+
+    if watermark_matches {
+        let wm = persisted_watermark.as_ref().expect("checked above");
+        if wm.change_head == initial_version.change_head {
+            discovery_mode = DiscoveryMode::Idle;
+        } else {
+            let from = ItemReadVersion {
+                epoch: wm.epoch.clone(),
+                change_head: wm.change_head,
+            };
+            match Box::pin(collect_incremental_changes(
+                library,
+                &from,
+                initial_version.clone(),
+                shutdown,
+            ))
+            .await?
+            {
+                IncrementalSummaryOutcome::Plan(plan) => {
+                    discovery_mode = DiscoveryMode::Incremental;
+                    clusters_touched_in_crdt = plan.clusters_touched_in_crdt;
+                    ignores_touched_in_crdt = plan.ignores_touched_in_crdt;
+                    incremental_plan = Some(plan);
+                }
+                IncrementalSummaryOutcome::FallbackFullScan {
+                    reason,
+                    definitions_changed: defs_changed,
+                    summary_pages,
+                } => {
+                    discovery_mode = DiscoveryMode::Full;
+                    definitions_changed = defs_changed;
+                    fallback_reason = Some(reason);
+                    report.summary_pages = summary_pages;
+                }
+            }
+        }
+    } else if persisted_watermark.is_some() {
+        fallback_reason = Some("watermark_mismatch");
+    }
+
+    if let Some(reason) = fallback_reason {
+        tracing::info!(
+            reason,
+            summary_pages = report.summary_pages,
+            "falling back to full media file discovery"
+        );
+    }
+
+    let verified_target_epoch = incremental_plan
+        .as_ref()
+        .map(|p| p.through.epoch.clone())
+        .unwrap_or_else(|| initial_version.epoch.clone());
+    let schema_already_verified = !config.dry_run
+        && matches!(
+            discovery_mode,
+            DiscoveryMode::Idle | DiscoveryMode::Incremental
+        )
+        && !definitions_changed
+        && schema_verified.as_ref().is_some_and(|m| {
+            !m.epoch.is_empty()
+                && m.workspace_id == workspace_id
+                && m.epoch == verified_target_epoch
+        });
+
+    if !config.dry_run && !schema_already_verified {
         let installed = retry_transient_rpc("ensure_similarity_schema", shutdown, || {
-            ensure_similarity_schema(library)
+            Box::pin(ensure_similarity_schema(library))
         })
         .await?;
         if installed {
             tracing::info!("installed current media similarity schema");
+            // Schema installation wrote new definitions; fall back to full scan so
+            // `scan_start` is captured cleanly after the definition commit.
+            discovery_mode = DiscoveryMode::Full;
+            incremental_plan = None;
+        }
+        let verified_epoch = if installed {
+            retry_transient_rpc("ensure_similarity_schema.state", shutdown, || {
+                library.state()
+            })
+            .await?
+            .epoch
+        } else {
+            verified_target_epoch
+        };
+        if !verified_epoch.is_empty() {
+            state.set_similarity_schema_verified(&SchemaVerifiedMarker {
+                workspace_id: workspace_id.clone(),
+                epoch: verified_epoch,
+            })?;
         }
     }
 
     // Hydrate existing CRDT clusters before allocating any new `G00001..` keys
     // so a fresh or recreated `media_analysis.sqlite` never collides with existing keys.
-    if !state.has_any_clusters()? {
-        report.hydrated_clusters =
-            hydrate_existing_clusters_from_crdt_with_shutdown(library, state, shutdown).await?;
+    // On idle/incremental cycles where CRDT confirmed no cluster changes, skip the empty scan.
+    let should_hydrate = !state.has_any_clusters()?
+        && (discovery_mode == DiscoveryMode::Full || clusters_touched_in_crdt);
+    if should_hydrate {
+        report.hydrated_clusters = Box::pin(hydrate_existing_clusters_from_crdt_with_shutdown(
+            library, state, shutdown,
+        ))
+        .await?;
         if report.hydrated_clusters > 0 {
             tracing::info!(
                 hydrated_clusters = report.hydrated_clusters,
@@ -1086,103 +1634,213 @@ pub async fn run_analysis_cycle(
     }
 
     // === Phase 0: Discover files & reconcile/dissolve existing or already-analyzed clusters ===
-    let discovered =
-        discover_files_with_shutdown(library, config.media_kind_filter, shutdown).await?;
-    report.discovered_files =
-        state.upsert_discovered_files(&discovered, config.media_kind_filter.kinds())?;
+    report.discovery_mode = discovery_mode;
+    let files_changed_in_cycle: bool;
+    let watermark_to_persist: Option<DiscoveryWatermark>;
+
+    match discovery_mode {
+        DiscoveryMode::Full => {
+            // Capture `scan_start` BEFORE scanning so any write racing discovery is
+            // replayed on the next cycle. Never advance watermark if discovery fails or cancels.
+            let scan_start_state =
+                retry_transient_rpc("discover_files.state", shutdown, || library.state()).await?;
+            let scan_start = ItemReadVersion::from(&scan_start_state);
+            let discovered = Box::pin(discover_files_with_shutdown(
+                library,
+                config.media_kind_filter,
+                shutdown,
+            ))
+            .await?;
+            report.discovered_files = state.upsert_discovered_files_with_flag(
+                &discovered,
+                config.media_kind_filter.kinds(),
+                !config.dry_run,
+            )?;
+            report.files_changed = report.discovered_files;
+            files_changed_in_cycle = true;
+            watermark_to_persist = (!scan_start.epoch.is_empty()).then(|| DiscoveryWatermark {
+                workspace_id: workspace_id.clone(),
+                epoch: scan_start.epoch,
+                change_head: scan_start.change_head,
+                media_kind_filter: filter_key.to_owned(),
+            });
+        }
+        DiscoveryMode::Incremental => {
+            let plan = incremental_plan.expect("incremental plan must exist in incremental mode");
+            report.summary_pages = plan.summary_pages;
+            report.candidate_files = plan.candidate_file_ids.len();
+            if plan.candidate_file_ids.is_empty() {
+                report.files_changed = 0;
+                report.discovered_files =
+                    state.count_alive_discovered_files(config.media_kind_filter.single())?;
+                files_changed_in_cycle = false;
+            } else {
+                let matched = Box::pin(evaluate_candidate_files(
+                    library,
+                    &plan.candidate_file_ids,
+                    config.media_kind_filter,
+                    shutdown,
+                ))
+                .await?;
+                let outcome = state.reconcile_discovered_candidates_with_flag(
+                    &plan.candidate_file_ids,
+                    &matched,
+                    config.media_kind_filter.kinds(),
+                    !config.dry_run,
+                )?;
+                report.files_changed = outcome.changed_files;
+                report.discovered_files = outcome.alive_in_scope;
+                files_changed_in_cycle = outcome.changed_files > 0;
+            }
+            watermark_to_persist = (!plan.through.epoch.is_empty()).then(|| DiscoveryWatermark {
+                workspace_id: workspace_id.clone(),
+                epoch: plan.through.epoch,
+                change_head: plan.through.change_head,
+                media_kind_filter: filter_key.to_owned(),
+            });
+        }
+        DiscoveryMode::Idle => {
+            report.summary_pages = 0;
+            report.candidate_files = 0;
+            report.files_changed = 0;
+            report.discovered_files =
+                state.count_alive_discovered_files(config.media_kind_filter.single())?;
+            files_changed_in_cycle = false;
+            watermark_to_persist = None;
+        }
+    }
+
     tracing::info!(
+        discovery_mode = report.discovery_mode.as_str(),
+        summary_pages = report.summary_pages,
+        candidate_files = report.candidate_files,
+        files_changed = report.files_changed,
         discovered_files = report.discovered_files,
         "phase 0 discovery complete"
     );
 
-    let phase0_inputs = state.load_cluster_inputs(config.media_kind_filter.single())?;
-    let existing_tracks_count = state
-        .load_indexed_media(config.media_kind_filter.single())?
-        .len();
-    if existing_tracks_count >= 2 || state.has_any_clusters()? {
-        let alive_crdt_ids = list_alive_crdt_cluster_ids(library, shutdown).await?;
-        let reactivated = state.reactivate_externally_restored_clusters(
-            config.media_kind_filter.kinds(),
-            &alive_crdt_ids,
-        )?;
-        if reactivated > 0 {
-            tracing::info!(
-                reactivated,
-                "reactivated inactive SQLite similarity clusters restored externally in CRDT"
-            );
-        }
-        let ignored_signatures = load_ignored_signatures_with_shutdown(library, shutdown).await?;
-        let mut matches = Vec::new();
-        for &kind in config.media_kind_filter.kinds() {
-            let (kind_matches, _) =
-                update_pair_matches_for_kind(state, kind, &MihConfig::default())?;
-            matches.extend(kind_matches);
-        }
-        let mut initial_clusters = build_clusters(&phase0_inputs, &matches);
-        if !ignored_signatures.is_empty() {
-            initial_clusters.retain(|c| !ignored_signatures.contains(&c.ignore_signature));
-        }
-        let stats = state.reconcile_clusters_with_ignores(
-            &initial_clusters,
-            config.media_kind_filter.kinds(),
-            false,
-            &ignored_signatures,
-        )?;
-        tracing::info!(?stats, "phase 0 clusters reconciled");
-        if !config.dry_run {
-            mark_drifted_active_clusters_dirty_with_alive_ids(
-                library,
-                state,
-                config.media_kind_filter,
+    let now_ms = current_epoch_ms();
+    let pending = state.list_pending_cas(config.media_kind_filter.single(), now_ms)?;
+    let has_pending_lane1 = if config.dry_run {
+        false
+    } else {
+        state.has_pending_lane1_files(config.media_kind_filter.single())?
+    };
+    let has_dirty_clusters = state.has_dirty_clusters()?;
+
+    let need_cluster_reconcile = discovery_mode == DiscoveryMode::Full
+        || files_changed_in_cycle
+        || clusters_touched_in_crdt
+        || ignores_touched_in_crdt
+        || clusters_reconcile_pending
+        || report.hydrated_clusters > 0;
+
+    if need_cluster_reconcile {
+        let phase0_inputs = state.load_cluster_inputs(config.media_kind_filter.single())?;
+        let existing_tracks_count = state
+            .load_indexed_media(config.media_kind_filter.single())?
+            .len();
+        if existing_tracks_count >= 2 || state.has_any_clusters()? {
+            let alive_crdt_ids = list_alive_crdt_cluster_ids(library, shutdown).await?;
+            let reactivated = state.reactivate_externally_restored_clusters(
+                config.media_kind_filter.kinds(),
                 &alive_crdt_ids,
-                shutdown,
-            )
-            .await?;
-            let flushed = flush_lane2_clusters(library, state, &mut pacer, shutdown).await?;
+            )?;
+            if reactivated > 0 {
+                tracing::info!(
+                    reactivated,
+                    "reactivated inactive SQLite similarity clusters restored externally in CRDT"
+                );
+            }
+            let ignored_signatures =
+                load_ignored_signatures_with_shutdown(library, shutdown).await?;
+            let mut matches = Vec::new();
+            for &kind in config.media_kind_filter.kinds() {
+                let (kind_matches, _) =
+                    update_pair_matches_for_kind(state, kind, &MihConfig::default())?;
+                matches.extend(kind_matches);
+            }
+            let mut initial_clusters = build_clusters(&phase0_inputs, &matches);
+            if !ignored_signatures.is_empty() {
+                initial_clusters.retain(|c| !ignored_signatures.contains(&c.ignore_signature));
+            }
+            let stats = state.reconcile_clusters_with_ignores(
+                &initial_clusters,
+                config.media_kind_filter.kinds(),
+                pending.is_empty(),
+                &ignored_signatures,
+            )?;
+            tracing::info!(?stats, "phase 0 clusters reconciled");
+            if !config.dry_run {
+                mark_drifted_active_clusters_dirty_with_alive_ids(
+                    library,
+                    state,
+                    config.media_kind_filter,
+                    &alive_crdt_ids,
+                    shutdown,
+                )
+                .await?;
+            }
+        }
+        // Persist Phase 0 watermark only AFTER discovery and cluster drift reconciliation
+        // have committed to SQLite so shutdown/error mid-Phase-0 never drops drift or
+        // cluster dissolution work.
+        if !config.dry_run {
+            state.commit_phase0_progress(watermark_to_persist.as_ref(), pending.is_empty())?;
+            let flushed =
+                Box::pin(flush_lane2_clusters(library, state, &mut pacer, shutdown)).await?;
             report.phase0_clusters_flushed = flushed;
             report.lane2_clusters_flushed += flushed;
+            report.lane1_files_flushed += Box::pin(flush_lane1_files(
+                library,
+                state,
+                config.media_kind_filter.single(),
+                &mut pacer,
+                shutdown,
+            ))
+            .await?;
         }
-    }
-
-    if !config.dry_run {
-        report.lane1_files_flushed += flush_lane1_files(
-            library,
-            state,
-            config.media_kind_filter.single(),
-            &mut pacer,
-            shutdown,
-        )
-        .await?;
+        if pending.is_empty() {
+            if *shutdown.borrow() {
+                report.cancelled = true;
+            }
+            return Ok(report);
+        }
+    } else {
+        if !config.dry_run && watermark_to_persist.is_some() {
+            state.commit_phase0_progress(watermark_to_persist.as_ref(), false)?;
+        }
+        if !config.dry_run {
+            if has_dirty_clusters {
+                let flushed =
+                    Box::pin(flush_lane2_clusters(library, state, &mut pacer, shutdown)).await?;
+                report.phase0_clusters_flushed = flushed;
+                report.lane2_clusters_flushed += flushed;
+            }
+            if has_pending_lane1 {
+                report.lane1_files_flushed += Box::pin(flush_lane1_files(
+                    library,
+                    state,
+                    config.media_kind_filter.single(),
+                    &mut pacer,
+                    shutdown,
+                ))
+                .await?;
+            }
+        }
+        if pending.is_empty() {
+            tracing::info!(
+                discovery_mode = report.discovery_mode.as_str(),
+                "no CRDT media/cluster changes and local queues empty; skipping cluster drift scan and recluster"
+            );
+            if *shutdown.borrow() {
+                report.cancelled = true;
+            }
+            return Ok(report);
+        }
     }
 
     // === Phase 1: Parallel analysis + incremental MIH re-clustering & CRDT flush ===
-    let now_ms = current_epoch_ms();
-    let pending = state.list_pending_cas(config.media_kind_filter.single(), now_ms)?;
-    if pending.is_empty() {
-        tracing::info!("no unanalyzed CAS files remaining; running final cluster sync");
-        if *shutdown.borrow() {
-            report.cancelled = true;
-            return Ok(report);
-        }
-        match recluster_and_flush(
-            library,
-            state,
-            config,
-            &mut pacer,
-            shutdown,
-            &mut report,
-            true,
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(SyncError::Cancelled) => {
-                report.cancelled = true;
-            }
-            Err(err) => return Err(err),
-        }
-        return Ok(report);
-    }
 
     tracing::info!(
         pending_cas = pending.len(),
@@ -1290,7 +1948,7 @@ pub async fn run_analysis_cycle(
 
                 if since_last_cluster >= cluster_every {
                     since_last_cluster = 0;
-                    match recluster_and_flush(
+                    match Box::pin(recluster_and_flush(
                         library,
                         state,
                         config,
@@ -1298,7 +1956,7 @@ pub async fn run_analysis_cycle(
                         shutdown,
                         &mut report,
                         false,
-                    )
+                    ))
                     .await
                     {
                         Ok(()) => {}
@@ -1349,22 +2007,29 @@ pub async fn run_analysis_cycle(
             .list_pending_cas(config.media_kind_filter.single(), current_epoch_ms())?
             .len();
         let dissolve_unclaimed = remaining_pending == 0;
-        match recluster_and_flush(
-            library,
-            state,
-            config,
-            &mut pacer,
-            shutdown,
-            &mut report,
-            dissolve_unclaimed,
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(SyncError::Cancelled) => {
-                report.cancelled = true;
+        let need_final_recluster = report.analyzed_ok > 0
+            || state.clusters_reconcile_pending()?
+            || (!config.dry_run
+                && (state.has_pending_lane1_files(config.media_kind_filter.single())?
+                    || state.has_dirty_clusters()?));
+        if need_final_recluster {
+            match Box::pin(recluster_and_flush(
+                library,
+                state,
+                config,
+                &mut pacer,
+                shutdown,
+                &mut report,
+                dissolve_unclaimed,
+            ))
+            .await
+            {
+                Ok(()) => {}
+                Err(SyncError::Cancelled) => {
+                    report.cancelled = true;
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         }
     }
 
@@ -1445,6 +2110,9 @@ async fn recluster_and_flush(
         dissolve_unclaimed,
         &ignored_signatures,
     )?;
+    if dissolve_unclaimed && !config.dry_run {
+        state.set_clusters_reconcile_pending(false)?;
+    }
     tracing::info!(
         indexed_cas,
         queried_cas,

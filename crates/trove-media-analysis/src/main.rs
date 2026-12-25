@@ -152,6 +152,10 @@ async fn main() -> Result<()> {
             Ok(report) => {
                 let (alive, ok, err, clusters) = state.summary_counts().unwrap_or_default();
                 tracing::info!(
+                    discovery_mode = report.discovery_mode.as_str(),
+                    summary_pages = report.summary_pages,
+                    candidate_files = report.candidate_files,
+                    files_changed = report.files_changed,
                     discovered = report.discovered_files,
                     phase0_clusters = report.phase0_clusters_flushed,
                     analyzed_ok = report.analyzed_ok,

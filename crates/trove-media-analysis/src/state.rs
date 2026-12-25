@@ -18,6 +18,7 @@ use sea_query::{
     Asterisk, Expr, ExprTrait, Func, InsertStatement, OnConflict, Order, Query, SelectStatement,
     SqliteQueryBuilder as Sqlite,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -29,6 +30,49 @@ use trove_core::library::catalog::facts::sim_ignore_signature;
 pub const MAX_EXTRACTION_RETRIES: i64 = 5;
 const BASE_RETRY_BACKOFF_MS: i64 = 60_000;
 const MAX_RETRY_BACKOFF_MS: i64 = 3_600_000;
+
+const META_DISCOVERY_WATERMARK: &str = "discovery_watermark_v1";
+const META_SIMILARITY_SCHEMA_VERIFIED: &str = "similarity_schema_verified_v1";
+const META_CLUSTERS_RECONCILE_PENDING: &str = "clusters_reconcile_pending";
+
+/// Persisted incremental discovery watermark stored in `meta` (`discovery_watermark_v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryWatermark {
+    pub workspace_id: String,
+    pub epoch: String,
+    pub change_head: u64,
+    pub media_kind_filter: String,
+}
+
+/// Persisted similarity schema verification marker stored in `meta`
+/// (`similarity_schema_verified_v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaVerifiedMarker {
+    pub workspace_id: String,
+    pub epoch: String,
+}
+
+/// Outcome of incremental candidate reconciliation in SQLite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileDiscoveredOutcome {
+    pub changed_files: usize,
+    pub alive_in_scope: usize,
+}
+
+/// Full persisted snapshot of one `discovered_files` row (for diagnostics and equivalence tests).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredFileRow {
+    pub file_item_id: String,
+    pub cas_hash: String,
+    pub file_size: u64,
+    pub media_kind: MediaKind,
+    pub title: String,
+    pub synced_analysis_version: i64,
+    pub synced_hash: Option<String>,
+    pub synced_digest: Option<String>,
+    pub sync_revision: i64,
+    pub alive: bool,
+}
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -221,6 +265,77 @@ fn live_files(media_kind: Option<MediaKind>) -> SelectStatement {
     query
 }
 
+fn live_files_in_kinds(scanned_kinds: &[MediaKind]) -> SelectStatement {
+    let mut query = live_files(None);
+    if !scanned_kinds.is_empty() {
+        query.and_where(file("media_kind").is_in(scanned_kinds.iter().map(|k| k.as_str())));
+    }
+    query
+}
+
+fn discovered_file_upsert_sql() -> String {
+    let same_hash = file("cas_hash").eq(Expr::col(("excluded", "cas_hash")));
+    let observed = Expr::col(("excluded", "synced_analysis_version"));
+    let version = Expr::case(
+        same_hash.clone(),
+        Func::cust("MAX")
+            .arg(file("synced_analysis_version"))
+            .arg(observed.clone()),
+    )
+    .finally(observed);
+    let on_conflict = OnConflict::column("file_item_id")
+        .update_columns(["cas_hash", "file_size", "media_kind", "title"])
+        .value(
+            "synced_hash",
+            Expr::case(version.clone().gt(0), Expr::col(("excluded", "cas_hash")))
+                .finally(Expr::null()),
+        )
+        .value("synced_analysis_version", version)
+        .value(
+            "synced_digest",
+            Expr::case(same_hash.clone(), file("synced_digest")).finally(Expr::null()),
+        )
+        .value(
+            "sync_revision",
+            Expr::case(same_hash, file("sync_revision")).finally(file("sync_revision").add(1)),
+        )
+        .value("alive", 1)
+        .to_owned();
+    insert(
+        "discovered_files",
+        &[
+            "file_item_id",
+            "cas_hash",
+            "file_size",
+            "media_kind",
+            "title",
+            "synced_analysis_version",
+            "synced_hash",
+        ],
+    )
+    .on_conflict(on_conflict)
+    .to_string(Sqlite)
+}
+
+fn pending_lane1_base(media_kind: Option<MediaKind>) -> SelectStatement {
+    let mut query = live_files(media_kind);
+    query
+        .inner_join(
+            "cas_analysis",
+            analysis("cas_hash")
+                .eq(file("cas_hash"))
+                .and(analysis("status").eq("ok")),
+        )
+        .and_where(
+            file("synced_analysis_version")
+                .lt(analysis("analysis_version"))
+                .or(file("synced_hash").is_null())
+                .or(file("synced_hash").ne(file("cas_hash")))
+                .or(file("synced_digest").ne(analysis("analysis_digest"))),
+        );
+    query
+}
+
 const MEMBER_COLUMNS: [&str; 10] = [
     "cluster_num",
     "file_item_id",
@@ -389,6 +504,15 @@ impl StateDb {
         files: &[DiscoveredFile],
         scanned_kinds: &[MediaKind],
     ) -> Result<usize, StateError> {
+        self.upsert_discovered_files_with_flag(files, scanned_kinds, true)
+    }
+
+    pub(crate) fn upsert_discovered_files_with_flag(
+        &mut self,
+        files: &[DiscoveredFile],
+        scanned_kinds: &[MediaKind],
+        mark_reconcile_pending: bool,
+    ) -> Result<usize, StateError> {
         let tx = self.conn.transaction()?;
         for &kind in scanned_kinds {
             tx.execute(
@@ -407,49 +531,7 @@ impl StateDb {
             )?;
         }
 
-        let same_hash = file("cas_hash").eq(Expr::col(("excluded", "cas_hash")));
-        let observed = Expr::col(("excluded", "synced_analysis_version"));
-        let version = Expr::case(
-            same_hash.clone(),
-            Func::cust("MAX")
-                .arg(file("synced_analysis_version"))
-                .arg(observed.clone()),
-        )
-        .finally(observed);
-        let on_conflict = OnConflict::column("file_item_id")
-            .update_columns(["cas_hash", "file_size", "media_kind", "title"])
-            .value(
-                "synced_hash",
-                Expr::case(version.clone().gt(0), Expr::col(("excluded", "cas_hash")))
-                    .finally(Expr::null()),
-            )
-            .value("synced_analysis_version", version)
-            .value(
-                "synced_digest",
-                Expr::case(same_hash.clone(), file("synced_digest")).finally(Expr::null()),
-            )
-            .value(
-                "sync_revision",
-                Expr::case(same_hash, file("sync_revision")).finally(file("sync_revision").add(1)),
-            )
-            .value("alive", 1)
-            .to_owned();
-        let mut stmt = tx.prepare(
-            &insert(
-                "discovered_files",
-                &[
-                    "file_item_id",
-                    "cas_hash",
-                    "file_size",
-                    "media_kind",
-                    "title",
-                    "synced_analysis_version",
-                    "synced_hash",
-                ],
-            )
-            .on_conflict(on_conflict)
-            .to_string(Sqlite),
-        )?;
+        let mut stmt = tx.prepare(&discovered_file_upsert_sql())?;
 
         let mut upserted = 0usize;
         for f in files {
@@ -468,8 +550,329 @@ impl StateDb {
             upserted += 1;
         }
         drop(stmt);
+        if mark_reconcile_pending {
+            tx.execute(
+                &insert("meta", &["key", "value"])
+                    .replace()
+                    .to_string(Sqlite),
+                params![META_CLUSTERS_RECONCILE_PENDING, "1"],
+            )?;
+        }
         tx.commit()?;
         Ok(upserted)
+    }
+
+    /// Incrementally reconcile a bounded set of candidate `file_item_id`s in one SQLite
+    /// transaction: upsert all non-empty `matched` candidates with identical `ON CONFLICT`
+    /// semantics to `upsert_discovered_files`, and mark any candidate in `candidates` not
+    /// present in `matched` as `alive = 0` within `scanned_kinds`.
+    pub fn reconcile_discovered_candidates(
+        &mut self,
+        candidates: &BTreeSet<String>,
+        matched: &[DiscoveredFile],
+        scanned_kinds: &[MediaKind],
+    ) -> Result<ReconcileDiscoveredOutcome, StateError> {
+        self.reconcile_discovered_candidates_with_flag(candidates, matched, scanned_kinds, true)
+    }
+
+    pub(crate) fn reconcile_discovered_candidates_with_flag(
+        &mut self,
+        candidates: &BTreeSet<String>,
+        matched: &[DiscoveredFile],
+        scanned_kinds: &[MediaKind],
+        mark_reconcile_pending: bool,
+    ) -> Result<ReconcileDiscoveredOutcome, StateError> {
+        let tx = self.conn.transaction()?;
+        for &kind in scanned_kinds {
+            tx.execute(
+                &insert("meta", &["key", "value"])
+                    .replace()
+                    .to_string(Sqlite),
+                params![format!("discovered_kind:{}", kind.as_str()), "1"],
+            )?;
+        }
+
+        let mut select_existing = tx.prepare(
+            &Query::select()
+                .columns(["cas_hash", "file_size", "media_kind", "title", "alive"])
+                .from("discovered_files")
+                .and_where(col("file_item_id").eq(param()))
+                .to_string(Sqlite),
+        )?;
+        let mut upsert = tx.prepare(&discovered_file_upsert_sql())?;
+
+        let mut matched_ids = HashSet::with_capacity(matched.len());
+        let mut changed_files = 0usize;
+
+        for f in matched {
+            if is_empty_media_file(f.file_size, &f.cas_hash) {
+                continue;
+            }
+            matched_ids.insert(f.file_item_id.as_str());
+            let existing: Option<(String, i64, String, String, i64)> = select_existing
+                .query_row(params![f.file_item_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()?;
+            let row_changed = match existing {
+                None => true,
+                Some((old_hash, old_size, old_kind, old_title, old_alive)) => {
+                    old_alive != 1
+                        || old_hash != f.cas_hash
+                        || old_size != f.file_size as i64
+                        || old_kind != f.media_kind.as_str()
+                        || old_title != f.title
+                }
+            };
+            upsert.execute(params![
+                f.file_item_id,
+                f.cas_hash,
+                f.file_size as i64,
+                f.media_kind.as_str(),
+                f.title,
+                f.observed_synced_version,
+                (f.observed_synced_version > 0).then_some(&f.cas_hash),
+            ])?;
+            if row_changed {
+                changed_files += 1;
+            }
+        }
+        drop(select_existing);
+        drop(upsert);
+
+        if !scanned_kinds.is_empty() {
+            let mut mark_dead = tx.prepare(
+                &Query::update()
+                    .table("discovered_files")
+                    .value("alive", 0)
+                    .and_where(col("file_item_id").eq(param()))
+                    .and_where(col("alive").eq(1))
+                    .and_where(col("media_kind").is_in(scanned_kinds.iter().map(|k| k.as_str())))
+                    .to_string(Sqlite),
+            )?;
+            for candidate_id in candidates {
+                if matched_ids.contains(candidate_id.as_str()) {
+                    continue;
+                }
+                if mark_dead.execute(params![candidate_id])? > 0 {
+                    changed_files += 1;
+                }
+            }
+        }
+
+        if mark_reconcile_pending && changed_files > 0 {
+            tx.execute(
+                &insert("meta", &["key", "value"])
+                    .replace()
+                    .to_string(Sqlite),
+                params![META_CLUSTERS_RECONCILE_PENDING, "1"],
+            )?;
+        }
+
+        let alive_in_scope: usize = tx.query_row(
+            &live_files_in_kinds(scanned_kinds)
+                .expr(Expr::col(Asterisk).count())
+                .to_string(Sqlite),
+            [],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(ReconcileDiscoveredOutcome {
+            changed_files,
+            alive_in_scope,
+        })
+    }
+
+    /// Count alive non-empty discovered files in scope.
+    pub fn count_alive_discovered_files(
+        &self,
+        media_kind: Option<MediaKind>,
+    ) -> Result<usize, StateError> {
+        Ok(self.conn.query_row(
+            &live_files(media_kind)
+                .expr(Expr::col(Asterisk).count())
+                .to_string(Sqlite),
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Return all persisted `discovered_files` rows ordered by `file_item_id`.
+    pub fn list_discovered_files(&self) -> Result<Vec<DiscoveredFileRow>, StateError> {
+        let mut stmt = self.conn.prepare(
+            &Query::select()
+                .columns([
+                    "file_item_id",
+                    "cas_hash",
+                    "file_size",
+                    "media_kind",
+                    "title",
+                    "synced_analysis_version",
+                    "synced_hash",
+                    "synced_digest",
+                    "sync_revision",
+                    "alive",
+                ])
+                .from("discovered_files")
+                .order_by("file_item_id", Order::Asc)
+                .to_string(Sqlite),
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)? != 0,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                file_item_id,
+                cas_hash,
+                file_size,
+                kind_s,
+                title,
+                synced_analysis_version,
+                synced_hash,
+                synced_digest,
+                sync_revision,
+                alive,
+            ) = row?;
+            let media_kind = MediaKind::parse(&kind_s)
+                .ok_or_else(|| StateError::InvalidData(format!("unknown media_kind {kind_s}")))?;
+            out.push(DiscoveredFileRow {
+                file_item_id,
+                cas_hash,
+                file_size: std::cmp::max(file_size, 0) as u64,
+                media_kind,
+                title,
+                synced_analysis_version,
+                synced_hash,
+                synced_digest,
+                sync_revision,
+                alive,
+            });
+        }
+        Ok(out)
+    }
+
+    fn read_meta(&self, key: &str) -> Result<Option<String>, StateError> {
+        Ok(self
+            .conn
+            .query_row(
+                &Query::select()
+                    .column("value")
+                    .from("meta")
+                    .and_where(col("key").eq(param()))
+                    .to_string(Sqlite),
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn write_meta(&mut self, key: &str, value: &str) -> Result<(), StateError> {
+        self.conn.execute(
+            &insert("meta", &["key", "value"])
+                .replace()
+                .to_string(Sqlite),
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Read persisted incremental discovery watermark from `meta` (failing closed to `None`
+    /// on missing or unparseable JSON).
+    pub fn discovery_watermark(&self) -> Result<Option<DiscoveryWatermark>, StateError> {
+        Ok(self
+            .read_meta(META_DISCOVERY_WATERMARK)?
+            .and_then(|raw| serde_json::from_str::<DiscoveryWatermark>(&raw).ok()))
+    }
+
+    /// Persist incremental discovery watermark in `meta`.
+    pub fn set_discovery_watermark(
+        &mut self,
+        watermark: &DiscoveryWatermark,
+    ) -> Result<(), StateError> {
+        let encoded = serde_json::to_string(watermark)
+            .map_err(|e| StateError::InvalidData(format!("failed to encode watermark: {e}")))?;
+        self.write_meta(META_DISCOVERY_WATERMARK, &encoded)
+    }
+
+    /// Read persisted similarity schema verification marker from `meta`.
+    pub fn similarity_schema_verified(&self) -> Result<Option<SchemaVerifiedMarker>, StateError> {
+        Ok(self
+            .read_meta(META_SIMILARITY_SCHEMA_VERIFIED)?
+            .and_then(|raw| serde_json::from_str::<SchemaVerifiedMarker>(&raw).ok()))
+    }
+
+    /// Persist similarity schema verification marker in `meta`.
+    pub fn set_similarity_schema_verified(
+        &mut self,
+        marker: &SchemaVerifiedMarker,
+    ) -> Result<(), StateError> {
+        let encoded = serde_json::to_string(marker)
+            .map_err(|e| StateError::InvalidData(format!("failed to encode schema marker: {e}")))?;
+        self.write_meta(META_SIMILARITY_SCHEMA_VERIFIED, &encoded)
+    }
+
+    /// Return whether local `discovered_files` / `cas_analysis` changes have not yet
+    /// completed a full cluster reconciliation pass.
+    pub fn clusters_reconcile_pending(&self) -> Result<bool, StateError> {
+        Ok(self.read_meta(META_CLUSTERS_RECONCILE_PENDING)?.as_deref() == Some("1"))
+    }
+
+    /// Update the local pending-cluster-reconciliation flag in `meta`.
+    pub fn set_clusters_reconcile_pending(&mut self, pending: bool) -> Result<(), StateError> {
+        self.write_meta(
+            META_CLUSTERS_RECONCILE_PENDING,
+            if pending { "1" } else { "0" },
+        )
+    }
+
+    /// Atomically commit Phase 0 watermark progress and optionally clear the pending
+    /// cluster reconciliation flag in one SQLite transaction.
+    pub(crate) fn commit_phase0_progress(
+        &mut self,
+        watermark: Option<&DiscoveryWatermark>,
+        clear_clusters_reconcile_pending: bool,
+    ) -> Result<(), StateError> {
+        if watermark.is_none() && !clear_clusters_reconcile_pending {
+            return Ok(());
+        }
+        let encoded_watermark = watermark
+            .map(|w| {
+                serde_json::to_string(w).map_err(|e| {
+                    StateError::InvalidData(format!("failed to encode watermark: {e}"))
+                })
+            })
+            .transpose()?;
+        let tx = self.conn.transaction()?;
+        if let Some(encoded) = encoded_watermark {
+            tx.execute(
+                &insert("meta", &["key", "value"])
+                    .replace()
+                    .to_string(Sqlite),
+                params![META_DISCOVERY_WATERMARK, encoded],
+            )?;
+        }
+        if clear_clusters_reconcile_pending {
+            tx.execute(
+                &insert("meta", &["key", "value"])
+                    .replace()
+                    .to_string(Sqlite),
+                params![META_CLUSTERS_RECONCILE_PENDING, "0"],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// List unique CAS hashes belonging to alive non-empty discovered files that have not yet
@@ -636,6 +1039,12 @@ impl StateDb {
                     .and_where(col("cas_hash").eq(param()))
                     .to_string(Sqlite),
                 params![cas_hash],
+            )?;
+            tx.execute(
+                &insert("meta", &["key", "value"])
+                    .replace()
+                    .to_string(Sqlite),
+                params![META_CLUSTERS_RECONCILE_PENDING, "1"],
             )?;
         }
 
@@ -1433,12 +1842,28 @@ impl StateDb {
         Ok(stats)
     }
 
+    /// Return whether any live non-empty discovered files in scope have unsynced Lane 1 metrics.
+    pub fn has_pending_lane1_files(
+        &self,
+        media_kind: Option<MediaKind>,
+    ) -> Result<bool, StateError> {
+        let query = pending_lane1_base(media_kind)
+            .expr(Expr::val(1))
+            .limit(1)
+            .to_string(Sqlite);
+        Ok(self
+            .conn
+            .query_row(&query, [], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some())
+    }
+
     /// List live non-empty files with completed `cas_analysis` that have not yet been synced to CRDT (Lane 1).
     pub fn list_pending_lane1_files(
         &self,
         media_kind: Option<MediaKind>,
     ) -> Result<Vec<PendingLane1File>, StateError> {
-        let query = live_files(media_kind)
+        let query = pending_lane1_base(media_kind)
             .exprs([
                 file("file_item_id"),
                 file("cas_hash"),
@@ -1457,19 +1882,6 @@ impl StateDb {
                 analysis("bitrate_bps"),
                 analysis("fps_milli"),
             ])
-            .inner_join(
-                "cas_analysis",
-                analysis("cas_hash")
-                    .eq(file("cas_hash"))
-                    .and(analysis("status").eq("ok")),
-            )
-            .and_where(
-                file("synced_analysis_version")
-                    .lt(analysis("analysis_version"))
-                    .or(file("synced_hash").is_null())
-                    .or(file("synced_hash").ne(file("cas_hash")))
-                    .or(file("synced_digest").ne(analysis("analysis_digest"))),
-            )
             .order_by(("discovered_files", "file_item_id"), Order::Asc)
             .to_string(Sqlite);
         let mut stmt = self.conn.prepare(&query)?;
@@ -1532,6 +1944,21 @@ impl StateDb {
         drop(stmt);
         tx.commit()?;
         Ok(())
+    }
+
+    /// Return whether any clusters are currently marked dirty (`dirty = 1`).
+    pub fn has_dirty_clusters(&self) -> Result<bool, StateError> {
+        let query = Query::select()
+            .expr(Expr::val(1))
+            .from("clusters")
+            .and_where(col("dirty").eq(1))
+            .limit(1)
+            .to_string(Sqlite);
+        Ok(self
+            .conn
+            .query_row(&query, [], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some())
     }
 
     /// Load all dirty clusters (`dirty = 1`) along with their ranked members.
