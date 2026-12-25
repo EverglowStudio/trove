@@ -1765,7 +1765,14 @@ export function createElectronTroveHostClient(
     derivationKind: ThumbnailDerivationKind = "image_preview",
     pixelTier: ThumbnailPixelTier = "small",
   ): Promise<void> {
-    if (!connected || disposed || typeof bridge.reportPaneThumbnailRange !== "function") return;
+    if (
+      !coordinatorAttached ||
+      !connected ||
+      disposed ||
+      typeof bridge.reportPaneThumbnailRange !== "function"
+    ) {
+      return;
+    }
     await bridge.reportPaneThumbnailRange({
       paneId,
       visibleStart,

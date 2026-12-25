@@ -857,14 +857,16 @@ function WorkspaceViewPane({
           {...(client.reportPaneThumbnailRange
             ? {
                 onVisibleRangeChange: (visibleStart: number, visibleEnd: number) => {
-                  void client.reportPaneThumbnailRange!(
-                    paneId,
-                    visibleStart,
-                    visibleEnd,
-                    8,
-                    "image_preview",
-                    viewSnapshot.layout === "gallery" ? "medium" : "small",
-                  );
+                  void client
+                    .reportPaneThumbnailRange!(
+                      paneId,
+                      visibleStart,
+                      visibleEnd,
+                      8,
+                      "image_preview",
+                      viewSnapshot.layout === "gallery" ? "medium" : "small",
+                    )
+                    .catch(() => {});
                 },
               }
             : {})}

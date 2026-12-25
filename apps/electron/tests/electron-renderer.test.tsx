@@ -933,7 +933,7 @@ describe("createElectronTroveHostClient", () => {
   });
 
   it("implements lookupWorkRatingContext (Rust coordinator), Wave 3C coordinator methods, dispatchViewRowAction (UUID v7), openBatchView, and editor lifecycle", async () => {
-    const mock = createMockDesktopBridge();
+    const mock = createMockDesktopBridge({ coordinatorAttached: true });
     const client = createElectronTroveHostClient(mock.bridge);
     await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-1" });
 
@@ -956,6 +956,33 @@ describe("createElectronTroveHostClient", () => {
     expect(openedMediaPane).toBe("media-pane-view-1");
     await client.reportPaneThumbnailRange!("pane-view-1", 0, 20, 6, "image_preview", "small");
     expect(mock.calls.some((c) => c.method === "reportPaneThumbnailRange")).toBe(true);
+
+    // Regression: when connected without coordinatorAttached (standalone fallback),
+    // reportPaneThumbnailRange MUST no-op instead of throwing an unhandled UNSUPPORTED error.
+    const standaloneMock = createMockDesktopBridge();
+    standaloneMock.bridge.connect = async () => ({
+      workspaceId: "ws-standalone",
+      nodeId: "node-standalone",
+      libraryIsRemote: false,
+      remoteSyncConfigured: false,
+      readOnlyCeiling: false,
+      canWriteViews: true,
+      coordinatorAttached: false,
+      capabilities: {
+        local_library: true,
+        local_management: false,
+        remote_media: false,
+        remote_management: false,
+        search_ready: true,
+      },
+    });
+    standaloneMock.bridge.reportPaneThumbnailRange = async () => {
+      throw new Error("TroveUiCoordinatorHandle does not expose report_pane_thumbnail_range");
+    };
+    const standaloneClient = createElectronTroveHostClient(standaloneMock.bridge);
+    await standaloneClient.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-standalone" });
+    await standaloneClient.reportPaneThumbnailRange!("pane-view-1", 0, 10, 4, "image_preview", "small");
+    standaloneClient.dispose();
     const loadedPrefs = await client.loadListColumnPreferences!("recent_imports");
     expect(loadedPrefs?.columns[0]?.field_key).toBe("work.title");
     expect(loadedPrefs?.columns[0]?.width).toBe(280);
