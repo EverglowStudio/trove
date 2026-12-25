@@ -82,6 +82,8 @@ struct CoordinatorState {
     next_flight_id: u64,
     epoch_cancel: CancellationToken,
     tasks: TaskTracker,
+    /// Task trackers retired by `begin_reset` / `begin_shutdown` awaiting drain.
+    draining_tasks: Vec<TaskTracker>,
     verified: BTreeMap<String, ItemReadVersion>,
     in_flight: BTreeMap<String, InFlightEntry>,
 }
@@ -94,6 +96,7 @@ impl Default for CoordinatorState {
             next_flight_id: 1,
             epoch_cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
+            draining_tasks: Vec::new(),
             verified: BTreeMap::new(),
             in_flight: BTreeMap::new(),
         }
@@ -104,10 +107,12 @@ enum StepAction {
     CheckFreshness {
         generation: u64,
         cached: ItemReadVersion,
+        latest: ItemReadVersion,
     },
     JoinFlight {
+        generation: u64,
         rx: watch::Receiver<Option<FlightOutcome>>,
-        min_required: Option<ItemReadVersion>,
+        min_required: ItemReadVersion,
     },
     StartedFlight {
         rx: watch::Receiver<Option<FlightOutcome>>,
@@ -189,7 +194,18 @@ pub(crate) struct CatalogInitCoordinator {
     #[cfg(test)]
     flight_hook: Mutex<Option<CatalogInitFlightHook>>,
     #[cfg(test)]
+    post_init_hook: Mutex<Option<CatalogInitFlightHook>>,
+    #[cfg(test)]
     waiter_attached: Arc<tokio::sync::Notify>,
+}
+
+fn is_version_at_or_after(verified_at: &ItemReadVersion, required: &ItemReadVersion) -> bool {
+    if required.epoch.is_empty() && required.change_head == 0 {
+        return !verified_at.epoch.is_empty();
+    }
+    !verified_at.epoch.is_empty()
+        && verified_at.epoch == required.epoch
+        && verified_at.change_head >= required.change_head
 }
 
 impl CatalogInitCoordinator {
@@ -203,12 +219,11 @@ impl CatalogInitCoordinator {
         let _ = self.platform.set(Arc::downgrade(platform));
     }
 
-    /// Cancel all in-flight single-flight tasks for the current generation, clear
-    /// cached versions, and await full task drain while keeping the coordinator
-    /// open for future active generations (used on demote, handoff, and activation).
-    pub(crate) async fn reset_and_drain(&self) {
-        let _drain = self.drain_lock.lock().await;
-        let (old_cancel, old_tasks) = {
+    /// Synchronously cancel all active single-flight tasks for the current
+    /// generation and clear cached versions so blocked callers wake before
+    /// loop/generation joins. Follow up with [`Self::reset_and_drain`].
+    pub(crate) fn begin_reset(&self) {
+        let old_cancel = {
             let mut state = self.state.lock().expect("catalog init state");
             if state.closed {
                 return;
@@ -218,18 +233,49 @@ impl CatalogInitCoordinator {
             state.in_flight.clear();
             let old_cancel = std::mem::replace(&mut state.epoch_cancel, CancellationToken::new());
             let old_tasks = std::mem::replace(&mut state.tasks, TaskTracker::new());
-            (old_cancel, old_tasks)
+            old_tasks.close();
+            state.draining_tasks.push(old_tasks);
+            old_cancel
         };
         old_cancel.cancel();
-        old_tasks.close();
-        old_tasks.wait().await;
     }
 
-    /// Permanently close the coordinator, cancel any in-flight initialization
-    /// tasks, clear all cached versions, and await full drain with zero leaks.
-    pub(crate) async fn shutdown_and_drain(&self) {
+    /// Cancel all in-flight single-flight tasks for the current generation, clear
+    /// cached versions, and await full task drain while keeping the coordinator
+    /// open for future active generations (used on demote, handoff, and activation).
+    pub(crate) async fn reset_and_drain(&self) {
         let _drain = self.drain_lock.lock().await;
-        let (old_cancel, old_tasks) = {
+        let (old_cancel, to_drain) = {
+            let mut state = self.state.lock().expect("catalog init state");
+            if state.closed {
+                (None, std::mem::take(&mut state.draining_tasks))
+            } else {
+                state.generation = state.generation.saturating_add(1);
+                state.verified.clear();
+                state.in_flight.clear();
+                let old_cancel =
+                    std::mem::replace(&mut state.epoch_cancel, CancellationToken::new());
+                let old_tasks = std::mem::replace(&mut state.tasks, TaskTracker::new());
+                old_tasks.close();
+                let mut to_drain = std::mem::take(&mut state.draining_tasks);
+                to_drain.push(old_tasks);
+                (Some(old_cancel), to_drain)
+            }
+        };
+        if let Some(cancel) = old_cancel {
+            cancel.cancel();
+        }
+        for tracker in to_drain {
+            tracker.close();
+            tracker.wait().await;
+        }
+    }
+
+    /// Synchronously mark the coordinator closed and cancel active single-flight
+    /// tasks so active loops and generation guards unblock immediately during
+    /// shutdown. Follow up with [`Self::shutdown_and_drain`].
+    pub(crate) fn begin_shutdown(&self) {
+        let old_cancel = {
             let mut state = self.state.lock().expect("catalog init state");
             state.closed = true;
             state.generation = state.generation.saturating_add(1);
@@ -237,16 +283,48 @@ impl CatalogInitCoordinator {
             state.in_flight.clear();
             let old_cancel = state.epoch_cancel.clone();
             let old_tasks = std::mem::replace(&mut state.tasks, TaskTracker::new());
-            (old_cancel, old_tasks)
+            old_tasks.close();
+            state.draining_tasks.push(old_tasks);
+            old_cancel
         };
         old_cancel.cancel();
-        old_tasks.close();
-        old_tasks.wait().await;
+    }
+
+    /// Permanently close the coordinator, cancel any in-flight initialization
+    /// tasks, clear all cached versions, and await full drain with zero leaks.
+    pub(crate) async fn shutdown_and_drain(&self) {
+        let _drain = self.drain_lock.lock().await;
+        let (old_cancel, to_drain) = {
+            let mut state = self.state.lock().expect("catalog init state");
+            state.closed = true;
+            state.generation = state.generation.saturating_add(1);
+            state.verified.clear();
+            state.in_flight.clear();
+            let old_cancel = state.epoch_cancel.clone();
+            let old_tasks = std::mem::replace(&mut state.tasks, TaskTracker::new());
+            old_tasks.close();
+            let mut to_drain = std::mem::take(&mut state.draining_tasks);
+            to_drain.push(old_tasks);
+            (old_cancel, to_drain)
+        };
+        old_cancel.cancel();
+        for tracker in to_drain {
+            tracker.close();
+            tracker.wait().await;
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn set_flight_hook(&self, hook: Option<CatalogInitFlightHook>) {
         *self.flight_hook.lock().expect("catalog init flight hook") = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_post_init_hook(&self, hook: Option<CatalogInitFlightHook>) {
+        *self
+            .post_init_hook
+            .lock()
+            .expect("catalog init post-init hook") = hook;
     }
 
     #[cfg(test)]
@@ -256,7 +334,13 @@ impl CatalogInitCoordinator {
 
     #[cfg(test)]
     pub(crate) fn active_task_count(&self) -> usize {
-        self.state.lock().expect("catalog init state").tasks.len()
+        let state = self.state.lock().expect("catalog init state");
+        state.tasks.len()
+            + state
+                .draining_tasks
+                .iter()
+                .map(TaskTracker::len)
+                .sum::<usize>()
     }
 
     #[cfg(test)]
@@ -276,6 +360,24 @@ impl CatalogInitCoordinator {
             .verified
             .get(workspace_id)
             .cloned()
+    }
+
+    fn try_advance_cached_version(
+        &self,
+        workspace_id: &str,
+        generation: u64,
+        verified_at: &ItemReadVersion,
+    ) {
+        let mut state = self.state.lock().expect("catalog init state");
+        if !state.closed
+            && state.generation == generation
+            && !state.in_flight.contains_key(workspace_id)
+            && let Some(current) = state.verified.get_mut(workspace_id)
+            && current.epoch == verified_at.epoch
+            && verified_at.change_head > current.change_head
+        {
+            *current = verified_at.clone();
+        }
     }
 
     pub(crate) async fn ensure_initialized(
@@ -301,21 +403,53 @@ impl CatalogInitCoordinator {
             ));
         }
 
+        if self.state.lock().expect("catalog init state").closed {
+            self.record_failure(
+                &workspace_id,
+                initiator,
+                0,
+                &CatalogInitStats::default(),
+                started,
+            );
+            return Err(ConnectError::canceled(
+                "catalog initialization coordinator is closed",
+            ));
+        }
+
         let attached_platform = self.platform.get().and_then(Weak::upgrade);
         let effective_platform = platform
             .or(store.platform.as_deref())
             .or(attached_platform.as_deref());
 
         let mut attempts = 0usize;
+        let mut total_summary_pages = 0u32;
         loop {
             attempts += 1;
+
+            // Capture the caller's live version BEFORE checking cache or joining
+            // any existing flight so every joiner proves freshness through its own
+            // observed version (never accepting an obsolete snapshot).
+            let caller_latest = match library.state().await {
+                Ok(state) => ItemReadVersion::from(&state),
+                Err(error) => {
+                    self.record_failure(
+                        &workspace_id,
+                        initiator,
+                        total_summary_pages,
+                        &CatalogInitStats::default(),
+                        started,
+                    );
+                    return Err(error);
+                }
+            };
+
             let action = {
                 let mut state = self.state.lock().expect("catalog init state");
                 if state.closed {
                     self.record_failure(
                         &workspace_id,
                         initiator,
-                        0,
+                        total_summary_pages,
                         &CatalogInitStats::default(),
                         started,
                     );
@@ -325,6 +459,7 @@ impl CatalogInitCoordinator {
                 }
                 if let Some(entry) = state.in_flight.get(&workspace_id) {
                     let rx = entry.rx.clone();
+                    let generation = state.generation;
                     #[cfg(test)]
                     {
                         self.metrics
@@ -333,13 +468,19 @@ impl CatalogInitCoordinator {
                         self.waiter_attached.notify_waiters();
                     }
                     StepAction::JoinFlight {
+                        generation,
                         rx,
-                        min_required: None,
+                        min_required: caller_latest,
                     }
                 } else if let Some(cached) = state.verified.get(&workspace_id).cloned() {
-                    StepAction::CheckFreshness {
-                        generation: state.generation,
-                        cached,
+                    if is_version_at_or_after(&cached, &caller_latest) {
+                        StepAction::AlreadyVerified
+                    } else {
+                        StepAction::CheckFreshness {
+                            generation: state.generation,
+                            cached,
+                            latest: caller_latest,
+                        }
                     }
                 } else {
                     self.start_or_inline(&mut state, store, &workspace_id, initiator)
@@ -347,20 +488,30 @@ impl CatalogInitCoordinator {
             };
 
             match action {
-                StepAction::CheckFreshness { generation, cached } => {
-                    let latest = match library.state().await {
-                        Ok(state) => ItemReadVersion::from(&state),
-                        Err(error) => {
-                            self.record_failure(
-                                &workspace_id,
-                                initiator,
-                                0,
-                                &CatalogInitStats::default(),
-                                started,
-                            );
-                            return Err(error);
-                        }
-                    };
+                StepAction::AlreadyVerified => {
+                    #[cfg(test)]
+                    self.metrics
+                        .cache_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tracing::debug!(
+                        target: "trove_management::catalog_init",
+                        workspace_id = %workspace_id,
+                        initiator,
+                        outcome = "cache_hit",
+                        summary_pages = total_summary_pages,
+                        definition_pages = 0u32,
+                        definition_scan_retries = 0u32,
+                        reverified = false,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "catalog initialization reused cached verified version"
+                    );
+                    return Ok(());
+                }
+                StepAction::CheckFreshness {
+                    generation,
+                    cached,
+                    latest,
+                } => {
                     match try_advance_via_summary(library, effective_platform, &cached, latest)
                         .await
                     {
@@ -374,7 +525,7 @@ impl CatalogInitCoordinator {
                                 workspace_id = %workspace_id,
                                 initiator,
                                 outcome = "cache_hit",
-                                summary_pages = 0u32,
+                                summary_pages = total_summary_pages,
                                 definition_pages = 0u32,
                                 definition_scan_retries = 0u32,
                                 reverified = false,
@@ -387,18 +538,12 @@ impl CatalogInitCoordinator {
                             verified_at,
                             summary_pages,
                         }) => {
-                            {
-                                let mut state = self.state.lock().expect("catalog init state");
-                                if !state.closed
-                                    && state.generation == generation
-                                    && !state.in_flight.contains_key(&workspace_id)
-                                    && let Some(current) = state.verified.get_mut(&workspace_id)
-                                    && current.epoch == verified_at.epoch
-                                    && verified_at.change_head > current.change_head
-                                {
-                                    *current = verified_at;
-                                }
-                            }
+                            total_summary_pages = total_summary_pages.saturating_add(summary_pages);
+                            self.try_advance_cached_version(
+                                &workspace_id,
+                                generation,
+                                &verified_at,
+                            );
                             #[cfg(test)]
                             self.metrics
                                 .summary_advances
@@ -408,7 +553,7 @@ impl CatalogInitCoordinator {
                                 workspace_id = %workspace_id,
                                 initiator,
                                 outcome = "summary_advanced",
-                                summary_pages,
+                                summary_pages = total_summary_pages,
                                 definition_pages = 0u32,
                                 definition_scan_retries = 0u32,
                                 reverified = false,
@@ -421,13 +566,14 @@ impl CatalogInitCoordinator {
                             latest,
                             summary_pages,
                         }) => {
+                            total_summary_pages = total_summary_pages.saturating_add(summary_pages);
                             let next_action = {
                                 let mut state = self.state.lock().expect("catalog init state");
                                 if state.closed {
                                     self.record_failure(
                                         &workspace_id,
                                         initiator,
-                                        summary_pages,
+                                        total_summary_pages,
                                         &CatalogInitStats::default(),
                                         started,
                                     );
@@ -437,12 +583,12 @@ impl CatalogInitCoordinator {
                                 }
                                 if state.generation == generation
                                     && let Some(current) = state.verified.get(&workspace_id)
-                                    && current.epoch == latest.epoch
-                                    && current.change_head >= latest.change_head
+                                    && is_version_at_or_after(current, &latest)
                                 {
                                     StepAction::AlreadyVerified
                                 } else if let Some(entry) = state.in_flight.get(&workspace_id) {
                                     let rx = entry.rx.clone();
+                                    let flight_gen = state.generation;
                                     #[cfg(test)]
                                     {
                                         self.metrics
@@ -451,8 +597,9 @@ impl CatalogInitCoordinator {
                                         self.waiter_attached.notify_waiters();
                                     }
                                     StepAction::JoinFlight {
+                                        generation: flight_gen,
                                         rx,
-                                        min_required: Some(latest),
+                                        min_required: latest,
                                     }
                                 } else {
                                     state.verified.remove(&workspace_id);
@@ -475,7 +622,7 @@ impl CatalogInitCoordinator {
                                         workspace_id = %workspace_id,
                                         initiator,
                                         outcome = "cache_hit",
-                                        summary_pages,
+                                        summary_pages = total_summary_pages,
                                         definition_pages = 0u32,
                                         definition_scan_retries = 0u32,
                                         reverified = false,
@@ -484,76 +631,40 @@ impl CatalogInitCoordinator {
                                     );
                                     return Ok(());
                                 }
-                                StepAction::JoinFlight { rx, min_required } => {
-                                    match wait_for_flight(rx, &workspace_id, initiator, started)
-                                        .await
+                                StepAction::JoinFlight {
+                                    generation: flight_gen,
+                                    rx,
+                                    min_required,
+                                } => {
+                                    if self
+                                        .finish_joined_flight(
+                                            library,
+                                            effective_platform,
+                                            &workspace_id,
+                                            flight_gen,
+                                            rx,
+                                            min_required,
+                                            attempts,
+                                            &mut total_summary_pages,
+                                            initiator,
+                                            started,
+                                        )
+                                        .await?
                                     {
-                                        Ok(success) => {
-                                            if let Some(required) = min_required
-                                                && (success.verified_at.epoch != required.epoch
-                                                    || success.verified_at.change_head
-                                                        < required.change_head)
-                                                && attempts < MAX_COALESCE_RECHECKS
-                                            {
-                                                continue;
-                                            }
-                                            tracing::debug!(
-                                                target: "trove_management::catalog_init",
-                                                workspace_id = %workspace_id,
-                                                initiator,
-                                                outcome = "coalesced",
-                                                summary_pages,
-                                                definition_pages = success.stats.definition_pages,
-                                                definition_scan_retries = success.stats.definition_scan_retries,
-                                                reverified = success.stats.reverified,
-                                                elapsed_ms = started.elapsed().as_millis() as u64,
-                                                "catalog initialization coalesced onto single-flight task"
-                                            );
-                                            return Ok(());
-                                        }
-                                        Err(error) => {
-                                            self.record_failure(
-                                                &workspace_id,
-                                                initiator,
-                                                summary_pages,
-                                                &CatalogInitStats::default(),
-                                                started,
-                                            );
-                                            return Err(error);
-                                        }
+                                        return Ok(());
                                     }
+                                    continue;
                                 }
                                 StepAction::StartedFlight { rx } => {
-                                    match wait_for_flight(rx, &workspace_id, initiator, started)
-                                        .await
-                                    {
-                                        Ok(success) => {
-                                            tracing::debug!(
-                                                target: "trove_management::catalog_init",
-                                                workspace_id = %workspace_id,
-                                                initiator,
-                                                outcome = "initialized",
-                                                summary_pages = summary_pages
-                                                    .saturating_add(success.stats.summary_pages),
-                                                definition_pages = success.stats.definition_pages,
-                                                definition_scan_retries = success.stats.definition_scan_retries,
-                                                reverified = success.stats.reverified,
-                                                elapsed_ms = started.elapsed().as_millis() as u64,
-                                                "catalog initialization verified and cached workspace schema"
-                                            );
-                                            return Ok(());
-                                        }
-                                        Err(error) => {
-                                            self.record_failure(
-                                                &workspace_id,
-                                                initiator,
-                                                summary_pages,
-                                                &CatalogInitStats::default(),
-                                                started,
-                                            );
-                                            return Err(error);
-                                        }
-                                    }
+                                    return self
+                                        .finish_started_flight(
+                                            rx,
+                                            &workspace_id,
+                                            total_summary_pages,
+                                            initiator,
+                                            started,
+                                        )
+                                        .await;
                                 }
                                 StepAction::RunInline { generation } => {
                                     return self
@@ -562,7 +673,7 @@ impl CatalogInitCoordinator {
                                             &workspace_id,
                                             generation,
                                             initiator,
-                                            summary_pages,
+                                            total_summary_pages,
                                             started,
                                         )
                                         .await;
@@ -574,7 +685,7 @@ impl CatalogInitCoordinator {
                             self.record_failure(
                                 &workspace_id,
                                 initiator,
-                                0,
+                                total_summary_pages,
                                 &CatalogInitStats::default(),
                                 started,
                             );
@@ -582,70 +693,225 @@ impl CatalogInitCoordinator {
                         }
                     }
                 }
-                StepAction::JoinFlight { rx, .. } => {
-                    match wait_for_flight(rx, &workspace_id, initiator, started).await {
-                        Ok(success) => {
-                            tracing::debug!(
-                                target: "trove_management::catalog_init",
-                                workspace_id = %workspace_id,
-                                initiator,
-                                outcome = "coalesced",
-                                summary_pages = success.stats.summary_pages,
-                                definition_pages = success.stats.definition_pages,
-                                definition_scan_retries = success.stats.definition_scan_retries,
-                                reverified = success.stats.reverified,
-                                elapsed_ms = started.elapsed().as_millis() as u64,
-                                "catalog initialization coalesced onto single-flight task"
-                            );
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            self.record_failure(
-                                &workspace_id,
-                                initiator,
-                                0,
-                                &CatalogInitStats::default(),
-                                started,
-                            );
-                            return Err(error);
-                        }
+                StepAction::JoinFlight {
+                    generation: flight_gen,
+                    rx,
+                    min_required,
+                } => {
+                    if self
+                        .finish_joined_flight(
+                            library,
+                            effective_platform,
+                            &workspace_id,
+                            flight_gen,
+                            rx,
+                            min_required,
+                            attempts,
+                            &mut total_summary_pages,
+                            initiator,
+                            started,
+                        )
+                        .await?
+                    {
+                        return Ok(());
                     }
+                    continue;
                 }
                 StepAction::StartedFlight { rx } => {
-                    match wait_for_flight(rx, &workspace_id, initiator, started).await {
-                        Ok(success) => {
-                            tracing::debug!(
-                                target: "trove_management::catalog_init",
-                                workspace_id = %workspace_id,
-                                initiator,
-                                outcome = "initialized",
-                                summary_pages = success.stats.summary_pages,
-                                definition_pages = success.stats.definition_pages,
-                                definition_scan_retries = success.stats.definition_scan_retries,
-                                reverified = success.stats.reverified,
-                                elapsed_ms = started.elapsed().as_millis() as u64,
-                                "catalog initialization verified and cached workspace schema"
-                            );
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            self.record_failure(
-                                &workspace_id,
-                                initiator,
-                                0,
-                                &CatalogInitStats::default(),
-                                started,
-                            );
-                            return Err(error);
-                        }
-                    }
+                    return self
+                        .finish_started_flight(
+                            rx,
+                            &workspace_id,
+                            total_summary_pages,
+                            initiator,
+                            started,
+                        )
+                        .await;
                 }
                 StepAction::RunInline { generation } => {
                     return self
-                        .run_inline(library, &workspace_id, generation, initiator, 0, started)
+                        .run_inline(
+                            library,
+                            &workspace_id,
+                            generation,
+                            initiator,
+                            total_summary_pages,
+                            started,
+                        )
                         .await;
                 }
-                StepAction::AlreadyVerified => return Ok(()),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_joined_flight(
+        &self,
+        library: &Library,
+        effective_platform: Option<&weft_storage::Store>,
+        workspace_id: &str,
+        generation: u64,
+        rx: watch::Receiver<Option<FlightOutcome>>,
+        min_required: ItemReadVersion,
+        attempts: usize,
+        total_summary_pages: &mut u32,
+        initiator: &'static str,
+        started: Instant,
+    ) -> std::result::Result<bool, ConnectError> {
+        let success = match wait_for_flight(rx, workspace_id, initiator, started).await {
+            Ok(success) => success,
+            Err(error) => {
+                self.record_failure(
+                    workspace_id,
+                    initiator,
+                    *total_summary_pages,
+                    &CatalogInitStats::default(),
+                    started,
+                );
+                return Err(error);
+            }
+        };
+
+        if is_version_at_or_after(&success.verified_at, &min_required) {
+            tracing::debug!(
+                target: "trove_management::catalog_init",
+                workspace_id = %workspace_id,
+                initiator,
+                outcome = "coalesced",
+                summary_pages = total_summary_pages.saturating_add(success.stats.summary_pages),
+                definition_pages = success.stats.definition_pages,
+                definition_scan_retries = success.stats.definition_scan_retries,
+                reverified = success.stats.reverified,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "catalog initialization coalesced onto single-flight task"
+            );
+            return Ok(true);
+        }
+
+        // The joined flight verified an older snapshot than `min_required`.
+        // Verify freshness via bounded change summaries; fail closed if any
+        // definitions changed, history is unavailable, or recheck cap is hit.
+        match try_advance_via_summary(
+            library,
+            effective_platform,
+            &success.verified_at,
+            min_required,
+        )
+        .await
+        {
+            Ok(SummaryAdvanceOutcome::Hit) => {
+                tracing::debug!(
+                    target: "trove_management::catalog_init",
+                    workspace_id = %workspace_id,
+                    initiator,
+                    outcome = "coalesced",
+                    summary_pages = total_summary_pages.saturating_add(success.stats.summary_pages),
+                    definition_pages = success.stats.definition_pages,
+                    definition_scan_retries = success.stats.definition_scan_retries,
+                    reverified = success.stats.reverified,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "catalog initialization coalesced onto single-flight task"
+                );
+                Ok(true)
+            }
+            Ok(SummaryAdvanceOutcome::Advanced {
+                verified_at,
+                summary_pages,
+            }) => {
+                *total_summary_pages = total_summary_pages.saturating_add(summary_pages);
+                self.try_advance_cached_version(workspace_id, generation, &verified_at);
+                tracing::debug!(
+                    target: "trove_management::catalog_init",
+                    workspace_id = %workspace_id,
+                    initiator,
+                    outcome = "coalesced",
+                    summary_pages = total_summary_pages.saturating_add(success.stats.summary_pages),
+                    definition_pages = success.stats.definition_pages,
+                    definition_scan_retries = success.stats.definition_scan_retries,
+                    reverified = success.stats.reverified,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "catalog initialization coalesced and proved freshness via change summary"
+                );
+                Ok(true)
+            }
+            Ok(SummaryAdvanceOutcome::Stale {
+                latest,
+                summary_pages,
+            }) => {
+                *total_summary_pages = total_summary_pages.saturating_add(summary_pages);
+                {
+                    let mut state = self.state.lock().expect("catalog init state");
+                    if !state.closed
+                        && state.generation == generation
+                        && !state.in_flight.contains_key(workspace_id)
+                        && state
+                            .verified
+                            .get(workspace_id)
+                            .is_some_and(|cached| !is_version_at_or_after(cached, &latest))
+                    {
+                        state.verified.remove(workspace_id);
+                    }
+                }
+                if attempts >= MAX_COALESCE_RECHECKS {
+                    self.record_failure(
+                        workspace_id,
+                        initiator,
+                        *total_summary_pages,
+                        &success.stats,
+                        started,
+                    );
+                    return Err(ConnectError::aborted(
+                        "catalog initialization could not verify freshness through current workspace version",
+                    ));
+                }
+                Ok(false)
+            }
+            Err(error) => {
+                self.record_failure(
+                    workspace_id,
+                    initiator,
+                    *total_summary_pages,
+                    &success.stats,
+                    started,
+                );
+                Err(error)
+            }
+        }
+    }
+
+    async fn finish_started_flight(
+        &self,
+        rx: watch::Receiver<Option<FlightOutcome>>,
+        workspace_id: &str,
+        summary_pages: u32,
+        initiator: &'static str,
+        started: Instant,
+    ) -> std::result::Result<(), ConnectError> {
+        match wait_for_flight(rx, workspace_id, initiator, started).await {
+            Ok(success) => {
+                tracing::debug!(
+                    target: "trove_management::catalog_init",
+                    workspace_id = %workspace_id,
+                    initiator,
+                    outcome = "initialized",
+                    summary_pages = summary_pages.saturating_add(success.stats.summary_pages),
+                    definition_pages = success.stats.definition_pages,
+                    definition_scan_retries = success.stats.definition_scan_retries,
+                    reverified = success.stats.reverified,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "catalog initialization verified and cached workspace schema"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                self.record_failure(
+                    workspace_id,
+                    initiator,
+                    summary_pages,
+                    &CatalogInitStats::default(),
+                    started,
+                );
+                Err(error)
             }
         }
     }
@@ -703,6 +969,12 @@ impl CatalogInitCoordinator {
                 .lock()
                 .expect("catalog init flight hook")
                 .clone();
+            #[cfg(test)]
+            let post_hook = coordinator
+                .post_init_hook
+                .lock()
+                .expect("catalog init post-init hook")
+                .clone();
             let started = Instant::now();
             let outcome = tokio::select! {
                 biased;
@@ -735,7 +1007,12 @@ impl CatalogInitCoordinator {
                         .metrics
                         .full_init_executions
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    library.catalog().initialize_verified().await
+                    let verified = library.catalog().initialize_verified().await;
+                    #[cfg(test)]
+                    if let Some(post_hook) = post_hook {
+                        post_hook(task_workspace.clone()).await;
+                    }
+                    verified
                 } => match result {
                     Ok(verified) => FlightOutcome::Ok(FlightSuccess {
                         verified_at: verified.verified_at,
@@ -1015,9 +1292,11 @@ impl ManagementStore {
         library: &Library,
         initiator: &'static str,
     ) -> std::result::Result<(), ConnectError> {
-        self.catalog_init
-            .ensure_initialized(self, library, None, initiator)
-            .await
+        Box::pin(
+            self.catalog_init
+                .ensure_initialized(self, library, None, initiator),
+        )
+        .await
     }
 
     pub(crate) async fn ensure_catalog_initialized_with_platform(
@@ -1026,16 +1305,103 @@ impl ManagementStore {
         platform: Option<&weft_storage::Store>,
         initiator: &'static str,
     ) -> std::result::Result<(), ConnectError> {
-        self.catalog_init
-            .ensure_initialized(self, library, platform, initiator)
-            .await
+        Box::pin(
+            self.catalog_init
+                .ensure_initialized(self, library, platform, initiator),
+        )
+        .await
+    }
+
+    pub(crate) fn begin_reset_catalog_inits(&self) {
+        self.catalog_init.begin_reset();
     }
 
     pub(crate) async fn reset_catalog_inits(&self) {
         self.catalog_init.reset_and_drain().await;
     }
 
+    pub(crate) fn begin_shutdown_catalog_inits(&self) {
+        self.catalog_init.begin_shutdown();
+    }
+
     pub(crate) async fn shutdown_catalog_inits(&self) {
         self.catalog_init.shutdown_and_drain().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_core::{
+        items::{ItemSchemaCardinality, ItemSchemaValueType, schema::SchemaSet},
+        service::Owner,
+    };
+
+    #[tokio::test]
+    async fn finish_joined_flight_fails_closed_when_coalesce_recheck_budget_is_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("recheck-exhaust.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let workspace = "ws-recheck-exhaust";
+        let library = Library::local(owner.clone(), workspace);
+
+        let initial = library.catalog().initialize_verified().await.unwrap();
+        let stale_verified = initial.verified_at.clone();
+
+        // Commit a definition change after `stale_verified` so summary freshness fails closed.
+        let mut custom = SchemaSet::new("fixture:recheck-exhaust:v1");
+        custom.property(
+            "fixture:recheck_prop",
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::One,
+            false,
+        );
+        library
+            .apply(
+                "fixture:recheck-exhaust:v1".into(),
+                None,
+                custom.mutations().unwrap(),
+            )
+            .await
+            .unwrap();
+        let newer = ItemReadVersion::from(&library.state().await.unwrap());
+        assert!(newer.change_head > stale_verified.change_head);
+
+        let coordinator = CatalogInitCoordinator::with_platform(&platform);
+        let (_tx, rx) = watch::channel(Some(FlightOutcome::Ok(FlightSuccess {
+            verified_at: stale_verified,
+            stats: CatalogInitStats::default(),
+        })));
+        let mut summary_pages = 0u32;
+
+        // When `attempts == MAX_COALESCE_RECHECKS` and freshness is NOT proven through
+        // `newer`, `finish_joined_flight` MUST fail closed with `Aborted`, never `Ok(true)`.
+        let err = coordinator
+            .finish_joined_flight(
+                &library,
+                Some(platform.as_ref()),
+                workspace,
+                0,
+                rx,
+                newer,
+                MAX_COALESCE_RECHECKS,
+                &mut summary_pages,
+                "recheck_test",
+                Instant::now(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, connectrpc::ErrorCode::Aborted);
+        assert!(summary_pages >= 1);
+
+        drop((library, coordinator));
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
     }
 }

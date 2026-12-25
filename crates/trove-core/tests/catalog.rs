@@ -1604,3 +1604,119 @@ async fn initialize_verified_proves_version_tracks_definition_changes_and_fails_
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn initialize_verified_fails_closed_when_installed_declaration_group_is_deleted_with_intact_receipts()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let database = format!(
+        "sqlite:{}",
+        temp.path().join("verified-incomplete.db").display()
+    );
+    let owner = Owner::open(&database).await.unwrap();
+
+    // Case 1: Delete the entire `enrichment_properties` group (`LOCKED_FIELDS_PROPERTY`)
+    // while its durable command receipt remains intact.
+    {
+        let library = Library::local(owner.clone(), "missing-enrichment-ws");
+        library.catalog().initialize_verified().await.unwrap();
+
+        let props = library
+            .query(
+                query(ItemQueryScope::All, PROPERTY_SCHEMA_TYPE),
+                String::new(),
+                128,
+            )
+            .await
+            .unwrap();
+        let mut locked_fields_id = None;
+        for entry in props.entries {
+            let item = library.get(entry.item.id).await.unwrap();
+            if item.properties[SCHEMA_DEFINITION_PROPERTY]["name"] == LOCKED_FIELDS_PROPERTY {
+                locked_fields_id = Some(item.summary.id);
+                break;
+            }
+        }
+        let locked_fields_id = locked_fields_id.expect("enrichment property declaration installed");
+        library
+            .apply(
+                "test:delete-enrichment-group".into(),
+                None,
+                vec![ItemMutation::Delete {
+                    item: ItemRef::Id(locked_fields_id),
+                }],
+            )
+            .await
+            .unwrap();
+
+        // Replaying the immutable schema command returns a duplicate receipt without
+        // recreating deleted declarations, so `initialize_verified` MUST fail closed.
+        let err = library.catalog().initialize_verified().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition);
+    }
+
+    // Case 2: Delete ALL media similarity v1/v2/v3 declarations while their durable
+    // receipts remain intact (`similarity_ready` returns `Ok(false)`).
+    {
+        let library = Library::local(owner.clone(), "missing-similarity-ws");
+        library.catalog().initialize_verified().await.unwrap();
+
+        let similarity_names: std::collections::BTreeSet<String> = [
+            media_similarity(),
+            media_similarity_v2(),
+            media_similarity_v3(),
+        ]
+        .into_iter()
+        .flat_map(|set| set.mutations().unwrap())
+        .filter_map(|mutation| match mutation {
+            ItemMutation::Create { properties, .. } => properties
+                .get(SCHEMA_DEFINITION_PROPERTY)
+                .and_then(|v| v.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+        assert!(!similarity_names.is_empty());
+
+        let mut delete_mutations = Vec::new();
+        for kind in [
+            TYPE_SCHEMA_TYPE,
+            weft_core::items::RELATION_SCHEMA_TYPE,
+            PROPERTY_SCHEMA_TYPE,
+        ] {
+            let page = library
+                .query(query(ItemQueryScope::All, kind), String::new(), 128)
+                .await
+                .unwrap();
+            for entry in page.entries {
+                let item = library.get(entry.item.id).await.unwrap();
+                if item
+                    .properties
+                    .get(SCHEMA_DEFINITION_PROPERTY)
+                    .and_then(|v| v.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| similarity_names.contains(name))
+                {
+                    delete_mutations.push(ItemMutation::Delete {
+                        item: ItemRef::Id(item.summary.id),
+                    });
+                }
+            }
+        }
+        assert_eq!(delete_mutations.len(), similarity_names.len());
+        library
+            .apply(
+                "test:delete-similarity-groups".into(),
+                None,
+                delete_mutations,
+            )
+            .await
+            .unwrap();
+
+        let err = library.catalog().initialize_verified().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition);
+    }
+
+    owner.close().await.unwrap();
+}

@@ -1521,6 +1521,7 @@ impl Management {
         {
             token.cancel();
         }
+        self.store.begin_reset_catalog_inits();
         self.cancel_enrichment_runs();
         // Signal handoff on `IngestRuntime` so detached-read jobs return
         // `Error::HandedOff` and detach their proxy route leases cleanly BEFORE
@@ -1760,6 +1761,7 @@ impl Management {
         self.store.verify_sidecar_writable().await?;
 
         let prior_gen = self.owner_gate.transition_to_demoted();
+        self.store.begin_reset_catalog_inits();
         self.cancel_enrichment_runs();
         let _ = self.stop_active_loops(None).await;
         if let Some(generation) = prior_gen {
@@ -1912,6 +1914,7 @@ impl Management {
                 .collect::<Vec<_>>()
         };
         let draining_gen = self.owner_gate.transition_to_demoted();
+        self.store.begin_reset_catalog_inits();
         self.cancel_enrichment_runs();
         for monitor in delegated_monitors {
             let _ = monitor.await;
@@ -4329,6 +4332,7 @@ impl Management {
             monitors
         };
         let draining_gen = self.owner_gate.transition_to_demoted();
+        self.store.begin_shutdown_catalog_inits();
         self.cancel_enrichment_runs();
         for monitor in delegated_monitors {
             let _ = monitor.await;

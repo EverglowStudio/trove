@@ -42,6 +42,7 @@ enum ReadDefinitionsOutcome {
         definitions: Definitions,
         version: ItemReadVersion,
         pages_read: u32,
+        presentation_indexed: bool,
     },
     VersionDrift {
         pages_read: u32,
@@ -53,14 +54,16 @@ struct VerifiedDefinitions {
     version: ItemReadVersion,
     pages_read: u32,
     retries: u32,
+    presentation_indexed: bool,
 }
 
-/// Exact snapshot version and scan telemetry produced by a verified v4 compatibility check.
+/// Exact snapshot version and scan telemetry produced by a verified v4 schema check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SchemaCheckReport {
     pub(super) version: ItemReadVersion,
     pub(super) pages_read: u32,
     pub(super) retries: u32,
+    pub(super) complete: bool,
 }
 
 async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
@@ -78,6 +81,7 @@ async fn definitions_with_version(library: &Library) -> Result<VerifiedDefinitio
                 definitions,
                 version,
                 pages_read,
+                presentation_indexed,
             } => {
                 total_pages = total_pages.saturating_add(pages_read);
                 return Ok(VerifiedDefinitions {
@@ -85,6 +89,7 @@ async fn definitions_with_version(library: &Library) -> Result<VerifiedDefinitio
                     version,
                     pages_read: total_pages,
                     retries: attempt,
+                    presentation_indexed,
                 });
             }
             ReadDefinitionsOutcome::VersionDrift { pages_read } => {
@@ -101,6 +106,7 @@ async fn read_definitions(library: &Library) -> Result<ReadDefinitionsOutcome, C
     let mut definitions = Definitions::new();
     let mut version = None;
     let mut pages_read = 0u32;
+    let mut presentation_indexed = false;
     // Schema kinds are mutually exclusive. Each lookup can use the type index.
     for kind in [TYPE_SCHEMA_TYPE, RELATION_SCHEMA_TYPE, PROPERTY_SCHEMA_TYPE] {
         let mut after = String::new();
@@ -146,6 +152,7 @@ async fn read_definitions(library: &Library) -> Result<ReadDefinitionsOutcome, C
                     && name == PRESENTATION_FACTS
                     && value["value_index"] == true
                 {
+                    presentation_indexed = true;
                     value["value_index"] = false.into();
                 }
                 definitions
@@ -168,6 +175,7 @@ async fn read_definitions(library: &Library) -> Result<ReadDefinitionsOutcome, C
         definitions,
         version,
         pages_read,
+        presentation_indexed,
     })
 }
 
@@ -297,6 +305,23 @@ pub(super) async fn assert_v4_compatible(library: &Library) -> Result<(), Connec
 pub(super) async fn assert_v4_compatible_verified(
     library: &Library,
 ) -> Result<SchemaCheckReport, ConnectError> {
+    check_v4_definitions(library, false).await
+}
+
+/// Strict post-install proof requiring every Catalog v4 declaration group
+/// (directories, subscriptions, enrichment properties, work references, core
+/// schema, media similarity v1/v2/v3, and the presentation index) to be live
+/// and intact. Fails closed if any group was deleted while receipts remained.
+pub(super) async fn assert_v4_complete_verified(
+    library: &Library,
+) -> Result<SchemaCheckReport, ConnectError> {
+    check_v4_definitions(library, true).await
+}
+
+async fn check_v4_definitions(
+    library: &Library,
+    require_complete: bool,
+) -> Result<SchemaCheckReport, ConnectError> {
     let verified = definitions_with_version(library).await?;
     let existing = &verified.definitions;
     if RETIRED_CATALOG_RELATIONS
@@ -305,17 +330,40 @@ pub(super) async fn assert_v4_compatible_verified(
     {
         return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
     }
-    installed_items(existing, schema().mutations()?, INCOMPATIBLE_CATALOG)?;
-    installed_items(
-        existing,
+    let mut complete = true;
+    for mutations in [
+        SchemaSet::directories().mutations()?,
+        subscriptions().mutations()?,
+        enrichment_properties().mutations()?,
         work_references().mutations()?,
-        INCOMPATIBLE_CATALOG,
-    )?;
-    similarity_ready(library, existing, true).await?;
+        schema().mutations()?,
+    ] {
+        let items = installed_items(existing, mutations, INCOMPATIBLE_CATALOG)?;
+        if items.is_empty() {
+            if require_complete {
+                return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
+            }
+            complete = false;
+        }
+    }
+    let similarity_complete = similarity_ready(library, existing, !require_complete).await?;
+    if !similarity_complete {
+        if require_complete {
+            return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
+        }
+        complete = false;
+    }
+    if !verified.presentation_indexed {
+        if require_complete {
+            return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
+        }
+        complete = false;
+    }
     Ok(SchemaCheckReport {
         version: verified.version,
         pages_read: verified.pages_read,
         retries: verified.retries,
+        complete,
     })
 }
 

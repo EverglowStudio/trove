@@ -186,7 +186,15 @@ impl Publications {
     ) -> std::result::Result<(), ProjectionFailure> {
         let mut delay_ms = 200u64;
         for attempt in 0..=MAX_DRAIN_RETRIES {
-            match Box::pin(self.drain(library, jobs, request)).await {
+            let outcome = {
+                let mut drain = Box::pin(self.drain(library, jobs, request));
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Err(ProjectionFailure::Retry(Error::Closed)),
+                    outcome = &mut drain => outcome,
+                }
+            };
+            match outcome {
                 Ok(()) => return Ok(()),
                 Err(ProjectionFailure::Retry(error))
                     if !error.is_fenced()
@@ -9014,6 +9022,425 @@ mod tests {
         assert_eq!(store.catalog_init.active_task_count(), 0);
 
         drop((lib_post, store));
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_init_joiner_rechecks_freshness_and_rejects_post_flight_incompatible_schema() {
+        use std::sync::atomic::Ordering;
+        use trove_core::library::{
+            ItemReadVersion,
+            catalog::{FILE_TYPE, Record, WORK_FILE_RELATION, WORK_TYPE},
+        };
+        use weft_core::items::{ItemSchemaCardinality, schema::SchemaSet};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("init-p1-2.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+
+        // Case 1: Incompatible definition committed AFTER Flight A verified `v1`
+        // but BEFORE Caller B joined Flight A -> Caller B MUST re-verify and fail
+        // closed with `FailedPrecondition`.
+        let ws_incompat = "ws-p1-2-incompat";
+        let (post_entered_tx, post_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (post_release_tx, post_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let post_entered_tx = Arc::new(std::sync::Mutex::new(Some(post_entered_tx)));
+        let post_release_rx = Arc::new(tokio::sync::Mutex::new(Some(post_release_rx)));
+        store
+            .catalog_init
+            .set_post_init_hook(Some(Arc::new(move |ws| {
+                let post_entered_tx = Arc::clone(&post_entered_tx);
+                let post_release_rx = Arc::clone(&post_release_rx);
+                Box::pin(async move {
+                    if ws != ws_incompat {
+                        return;
+                    }
+                    if let Some(tx) = post_entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = post_release_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                })
+            })));
+
+        let s_a = store.clone();
+        let p_a = platform.clone();
+        let l_a = Library::local(owner.clone(), ws_incompat);
+        let caller_a = tokio::spawn(async move {
+            s_a.ensure_catalog_initialized_with_platform(&l_a, Some(p_a.as_ref()), "caller_a")
+                .await
+        });
+
+        // Wait until Flight A has completed `initialize_verified()` at `v1` and is paused
+        // before releasing its in-flight slot.
+        post_entered_rx.await.unwrap();
+        assert_eq!(store.catalog_init.in_flight_count(), 1);
+
+        // Commit an incompatible retired relation (`trove:file`) at `v2 > v1`.
+        let writer_lib = Library::local(owner.clone(), ws_incompat);
+        let mut retired = SchemaSet::new("fixture:p1-2-retired:v1");
+        retired.relation(
+            WORK_FILE_RELATION,
+            &[WORK_TYPE],
+            &[FILE_TYPE],
+            ItemSchemaCardinality::Many,
+        );
+        writer_lib
+            .apply(
+                "fixture:p1-2-retired:v1".into(),
+                None,
+                retired.mutations().unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Clear post-init hook so Caller B's re-verification flight does not pause.
+        store.catalog_init.set_post_init_hook(None);
+
+        let waiter_notify = store.catalog_init.waiter_attached_notify();
+        let attached = waiter_notify.notified();
+        tokio::pin!(attached);
+
+        let s_b = store.clone();
+        let p_b = platform.clone();
+        let l_b = Library::local(owner.clone(), ws_incompat);
+        let caller_b = tokio::spawn(async move {
+            s_b.ensure_catalog_initialized_with_platform(&l_b, Some(p_b.as_ref()), "caller_b")
+                .await
+        });
+
+        // Prove Caller B joined Flight A while capturing `caller_latest = v2`.
+        attached.await;
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .coalesced_waits
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        // Release Flight A -> Caller A succeeds for `v1`, while Caller B MUST detect
+        // `definitions_changed` between `v1` and `v2`, re-verify, and reject with FailedPrecondition.
+        post_release_tx.send(()).unwrap();
+        caller_a.await.unwrap().unwrap();
+        let err_b = caller_b.await.unwrap().unwrap_err();
+        assert_eq!(err_b.code, connectrpc::ErrorCode::FailedPrecondition);
+        assert!(store.catalog_init.cached_version(ws_incompat).is_none());
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .full_init_executions
+                .load(Ordering::SeqCst),
+            2
+        );
+
+        // Case 2: Non-definition write committed after Flight A verified `v1` but before
+        // Caller B joined -> Caller B proves freshness via summary advance without running
+        // a second full Catalog init.
+        let ws_compat = "ws-p1-2-compat";
+        let (post_entered_tx, post_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (post_release_tx, post_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let post_entered_tx = Arc::new(std::sync::Mutex::new(Some(post_entered_tx)));
+        let post_release_rx = Arc::new(tokio::sync::Mutex::new(Some(post_release_rx)));
+        store
+            .catalog_init
+            .set_post_init_hook(Some(Arc::new(move |ws| {
+                let post_entered_tx = Arc::clone(&post_entered_tx);
+                let post_release_rx = Arc::clone(&post_release_rx);
+                Box::pin(async move {
+                    if ws != ws_compat {
+                        return;
+                    }
+                    if let Some(tx) = post_entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = post_release_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                })
+            })));
+
+        let s_c1 = store.clone();
+        let p_c1 = platform.clone();
+        let l_c1 = Library::local(owner.clone(), ws_compat);
+        let caller_c1 = tokio::spawn(async move {
+            s_c1.ensure_catalog_initialized_with_platform(&l_c1, Some(p_c1.as_ref()), "caller_c1")
+                .await
+        });
+        post_entered_rx.await.unwrap();
+
+        let compat_writer = Library::local(owner.clone(), ws_compat);
+        compat_writer
+            .catalog()
+            .create(
+                "p1-2-non-def-work".into(),
+                Record {
+                    type_id: WORK_TYPE.into(),
+                    title: "Non-definition write".into(),
+                    external_id: None,
+                    properties: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let after_non_def = ItemReadVersion::from(&compat_writer.state().await.unwrap());
+        store.catalog_init.set_post_init_hook(None);
+
+        let attached2 = waiter_notify.notified();
+        tokio::pin!(attached2);
+        let s_c2 = store.clone();
+        let p_c2 = platform.clone();
+        let l_c2 = Library::local(owner.clone(), ws_compat);
+        let caller_c2 = tokio::spawn(async move {
+            s_c2.ensure_catalog_initialized_with_platform(&l_c2, Some(p_c2.as_ref()), "caller_c2")
+                .await
+        });
+        attached2.await;
+
+        post_release_tx.send(()).unwrap();
+        caller_c1.await.unwrap().unwrap();
+        caller_c2.await.unwrap().unwrap();
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .full_init_executions
+                .load(Ordering::SeqCst),
+            3,
+            "non-definition write between flight snapshot and joiner must prove freshness via summary without re-initializing"
+        );
+        assert_eq!(
+            store.catalog_init.cached_version(ws_compat),
+            Some(after_non_def)
+        );
+
+        store.shutdown_catalog_inits().await;
+        drop((writer_lib, compat_writer, store));
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn management_close_aborts_blocked_projection_repair_loop_in_catalog_init_with_zero_leaks()
+     {
+        use crate::{
+            Management,
+            api::{Mutation, Record, Source, Submit, record},
+            store::ManagementStore,
+        };
+        use sea_orm::{EntityTrait, Set};
+        use std::sync::atomic::Ordering;
+        use weft_host_logging::Logging;
+        use weft_ingest::{Config as IngestConfig, IngestRuntime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("close-repair.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = Arc::new(ManagedFiles::new(
+            FileStore::open(dir.path().join("cas")).unwrap(),
+        ));
+        let host = Arc::new(weft_plugin_host::Host::new());
+        let ingest = Arc::new(
+            IngestRuntime::open(
+                platform.clone(),
+                files.clone(),
+                dir.path().join("staging"),
+                IngestConfig {
+                    provider_capacity: host.capacity(),
+                    lease_ms: 3_000,
+                    call_timeout: Duration::from_secs(15),
+                    max_staging_bytes: 4 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let logging = Arc::new(Logging::open(dir.path().join("logs"), "info").unwrap());
+        let management = Management::new(
+            store.clone(),
+            platform.clone(),
+            ingest.clone(),
+            host,
+            None,
+            logging,
+        );
+
+        let workspace = "ws-close-repair";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+        let jobs = ingest.jobs();
+        let harness = PublishHarness {
+            root: dir.path(),
+            platform: &platform,
+            files: &files,
+            jobs,
+            space: &space,
+        };
+        let (job, _) = harness
+            .publish(
+                "trove.alpha",
+                "repair-target-1",
+                "r1.mp4",
+                b"repair-bytes",
+                work_media_metadata("trove.alpha", "work:r1", "media:r1", "r1.mp4"),
+            )
+            .await;
+
+        // Persist a Source + frozen ManagementStore binding so the background
+        // `run_projection_repairs` active loop picks up `job` and enters `drain_with_retry`.
+        let source_id = id();
+        let node_id = platform.identity().await.unwrap();
+        store
+            .mutate(Mutation {
+                command_id: id(),
+                expected_revision: 0,
+                record: Some(Record {
+                    value: Some(record::Value::Source(
+                        Source {
+                            id: source_id.clone(),
+                            workspace_id: workspace.into(),
+                            provider: job.plugin_id.clone(),
+                            remote_id: job.source.clone(),
+                            label: "Repair Close Source".into(),
+                            entry_name: job.name.clone(),
+                            execution_node_id: node_id,
+                            enabled: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let binding = crate::store::Binding {
+            source_id: source_id.clone(),
+            source_revision: 1,
+            executor: "test-exec".into(),
+            start_on_submit: false,
+            recovery_start: None,
+            view: None,
+            view_frozen: true,
+            placement: None,
+            capture_writeback: None,
+            capture_replay: None,
+            replaced_by_command_id: None,
+            replaces_command_id: None,
+            browser_capture: false,
+            request: job.clone(),
+        };
+        let submit_for_digest = Submit {
+            command_id: job.key.command_id.clone(),
+            source_id: source_id.clone(),
+            artifact: job.artifact.clone(),
+            max_file_bytes: job.max_file_bytes,
+            start: Some(false),
+            ..Default::default()
+        };
+        let submit_digest = blake3::hash(&serde_json::to_vec(&submit_for_digest).unwrap())
+            .to_hex()
+            .to_string();
+        {
+            let tx = store.begin().await.unwrap();
+            ManagementStore::lock(&tx).await.unwrap();
+            let mut row = crate::store::entities::binding::ActiveModel {
+                command_id: Set(job.key.command_id.clone()),
+                digest: Set(submit_digest),
+                source_id: Set(source_id),
+                ..Default::default()
+            };
+            crate::store::binding_projection::set(&mut row, &binding).unwrap();
+            crate::store::entities::binding::Entity::insert(row)
+                .exec_without_returning(&tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        // Stall the catalog init flight indefinitely unless cancelled by shutdown.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        management
+            .store
+            .catalog_init
+            .set_flight_hook(Some(Arc::new(move |ws| {
+                let entered_tx = Arc::clone(&entered_tx);
+                Box::pin(async move {
+                    if ws != workspace {
+                        return;
+                    }
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    futures::future::pending::<()>().await;
+                })
+            })));
+
+        // Start active loops on a separate idle scheduler workspace so only the
+        // background `run_projection_repairs` loop (holding an `OwnerGenerationGuard`)
+        // can enter `ws-close-repair` via `drain_with_retry`.
+        management.start_scheduler("ws-scheduler-idle");
+        crate::runtime::enqueue_projection_repair_after(
+            &management.projection_repair_queue,
+            &management.projection_repair_wake,
+            job.key.command_id.clone(),
+            Duration::ZERO,
+        );
+
+        // Wait deterministically until the repair loop's `drain_with_retry` is blocked inside
+        // the stalled catalog init flight while holding an `OwnerGenerationGuard`.
+        entered_rx.await.unwrap();
+        assert!(management.store.catalog_init.in_flight_count() >= 1);
+        assert_eq!(
+            management
+                .active_projection_repair_loops
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        // Real `Management::close()` must cancel the catalog init coordinator and unblock
+        // `drain_with_retry` BEFORE joining active loops / generation drain, completing
+        // cleanly with 0 leaked tasks.
+        tokio::time::timeout(Duration::from_secs(10), management.close())
+            .await
+            .expect("Management::close() must not deadlock on a blocked catalog init flight")
+            .unwrap();
+        assert_eq!(management.store.catalog_init.active_task_count(), 0);
+        assert_eq!(management.store.catalog_init.in_flight_count(), 0);
+        assert_eq!(
+            management
+                .active_projection_repair_loops
+                .load(Ordering::SeqCst),
+            0
+        );
+
+        drop((library, management, store, ingest));
+        Arc::try_unwrap(files).ok().unwrap().close().await.unwrap();
         owner.close().await.unwrap();
         Arc::try_unwrap(platform)
             .ok()

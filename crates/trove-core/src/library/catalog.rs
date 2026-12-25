@@ -473,12 +473,14 @@ impl<'a> Catalog<'a> {
         let (result, any_applied_new) = self.apply_schema_commands().await?;
         let after_version = ItemReadVersion::from(&self.library.state().await?);
 
-        let verified_at = if !any_applied_new
+        let verified_at = if pre.complete
+            && !any_applied_new
             && after_version == pre.version
             && !after_version.epoch.is_empty()
         {
             pre.version
-        } else if !any_applied_new
+        } else if pre.complete
+            && !any_applied_new
             && !pre.version.epoch.is_empty()
             && after_version.epoch == pre.version.epoch
             && after_version.change_head > pre.version.change_head
@@ -499,7 +501,7 @@ impl<'a> Catalog<'a> {
                 | DefinitionsUnchangedOutcome::StaleVersion { pages }
                 | DefinitionsUnchangedOutcome::Unavailable { pages } => {
                     stats.summary_pages = pages;
-                    let post = schema::assert_v4_compatible_verified(self.library).await?;
+                    let post = schema::assert_v4_complete_verified(self.library).await?;
                     stats.definition_pages = stats.definition_pages.saturating_add(post.pages_read);
                     stats.definition_scan_retries =
                         stats.definition_scan_retries.saturating_add(post.retries);
@@ -508,7 +510,7 @@ impl<'a> Catalog<'a> {
                 }
             }
         } else {
-            let post = schema::assert_v4_compatible_verified(self.library).await?;
+            let post = schema::assert_v4_complete_verified(self.library).await?;
             stats.definition_pages = stats.definition_pages.saturating_add(post.pages_read);
             stats.definition_scan_retries =
                 stats.definition_scan_retries.saturating_add(post.retries);

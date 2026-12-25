@@ -527,15 +527,22 @@ impl Management {
                                             processing_store
                                                 .unregister_adopted_command(&submission.key.command_id);
                                         }
-                                        let projection_raw = Box::pin(
-                                            publications.drain_with_retry(
+                                        let projection_raw = if projection_stop.is_cancelled()
+                                            && jobs
+                                                .pending_projections(&submission.key, "", 1)
+                                                .await
+                                                .is_ok_and(|page| page.is_empty())
+                                        {
+                                            Ok(())
+                                        } else {
+                                            Box::pin(publications.drain_with_retry(
                                                 &library,
                                                 jobs,
                                                 submission,
                                                 &projection_stop,
-                                            ),
-                                        )
-                                        .await;
+                                            ))
+                                            .await
+                                        };
                                         if let Err(ProjectionFailure::Retry(ref error)) =
                                             projection_raw
                                             && !error.is_fenced()
