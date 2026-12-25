@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 const [dataRoot, entryPath] = process.argv.slice(2);
 assert(dataRoot && entryPath, 'usage: node tools/node-smoke.mjs <DATA_ROOT> <BINDINGS_ENTRY>');
 
-const { trove_ffi: api, close: closeBindings } = await import(pathToFileURL(entryPath).href);
+const { trove_ffi: api, close: closeBindings, releaseReference } = await import(pathToFileURL(entryPath).href);
 const workspaceId = 'trove-node-smoke';
 const location = { tag: 'Local' };
 
@@ -34,7 +34,7 @@ async function exercise(round) {
   } finally {
     if (stream) await stream.cancel().catch(() => {});
     await library.close().catch(() => {});
-    library.dispose();
+    releaseReference(library);
   }
 }
 

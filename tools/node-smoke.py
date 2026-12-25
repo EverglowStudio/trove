@@ -72,7 +72,7 @@ def main() -> int:
     )
     daemon = binary_artifact(ROOT / "crates/trove-host/Cargo.toml", "trove-daemon", env)
 
-    entry = package_dir / "src/index.node.js"
+    entry = package_dir / "src/ffi/node/platform.js"
     if not entry.is_file():
         raise RuntimeError(f"missing generated Node binding entry: {entry}")
     if not daemon.is_file():

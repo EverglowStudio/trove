@@ -737,6 +737,11 @@ class AppleBindingsCacheTests(unittest.TestCase):
                 text = (TOOLS_DIR / script).read_text(encoding="utf-8")
                 self.assertIn('["cargo_target_directory"]', text)
                 self.assertIn("owned_target(", text)
+            node_smoke_py = (TOOLS_DIR / "node-smoke.py").read_text(encoding="utf-8")
+            self.assertIn("src/ffi/node/platform.js", node_smoke_py)
+            node_smoke_mjs = (TOOLS_DIR / "node-smoke.mjs").read_text(encoding="utf-8")
+            self.assertIn("releaseReference", node_smoke_mjs)
+            self.assertNotIn("library.dispose()", node_smoke_mjs)
 
     def test_hashes_excluding_target_ignores_regular_ds_store_but_rejects_symlink_ds_store(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
