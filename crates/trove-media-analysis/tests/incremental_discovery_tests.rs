@@ -2,11 +2,12 @@
 //! optimization, cluster drift/ignore detection, retry-due scheduling, and watermark
 //! invalidation over both direct `Library` and real Unix Domain Socket `ItemService`.
 
+use futures::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::{Notify, watch};
 use trove_core::library::{
@@ -17,15 +18,17 @@ use trove_core::library::{
         FILE_TYPE, SOURCE_PROPERTY,
         facts::MEDIA_KIND,
         schema::{
-            SIM_IGNORE_SIGNATURE, SIM_IGNORED_AT_MS, SIM_SAVINGS_2GB_PLUS, SIM_SAVINGS_BAND,
-            SIM_SAVINGS_UNDER_50MB, SIM_TIER, SIMILARITY_CLUSTER_TYPE, SIMILARITY_IGNORE_NAMESPACE,
+            SIM_ALGO_VERSION, SIM_CLUSTER_KEY, SIM_CLUSTER_NUM, SIM_IGNORE_SIGNATURE,
+            SIM_IGNORED_AT_MS, SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_RECLAIMABLE_BYTES,
+            SIM_SAVINGS_2GB_PLUS, SIM_SAVINGS_BAND, SIM_SAVINGS_UNDER_50MB, SIM_TIER,
+            SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_IGNORE_NAMESPACE,
             SIMILARITY_IGNORE_TYPE, SIMILARITY_MEMBER_RELATION, ensure_similarity_schema,
             sim_ignore_signature,
         },
     },
 };
 use trove_media_analysis::{
-    contract::{ANALYSIS_VERSION, MediaKind, SIMILARITY_SOURCE},
+    contract::{ALGO_VERSION, ANALYSIS_VERSION, MediaKind, SIMILARITY_SOURCE},
     extract::{AnalyzedMedia, ExtractConfig, VpdqFrame, VpdqTrack, encode_vpdq_blob},
     pdq::PdqHash,
     state::{
@@ -109,6 +112,8 @@ fn predicate_has_ids(pred: &ItemPredicate) -> bool {
     }
 }
 
+type AsyncHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
 struct InstrumentedUdsServer {
     library: Library,
     counters: Arc<RpcCounters>,
@@ -123,7 +128,26 @@ impl InstrumentedUdsServer {
         workspace_id: &str,
         block_full_scan_page2: Option<(Arc<Notify>, watch::Sender<bool>)>,
     ) -> Self {
+        Self::start_with_hook(
+            socket_path,
+            owner,
+            workspace_id,
+            block_full_scan_page2,
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_hook(
+        socket_path: &Path,
+        owner: Arc<Owner>,
+        workspace_id: &str,
+        block_full_scan_page2: Option<(Arc<Notify>, watch::Sender<bool>)>,
+        after_first_cluster_hydration_query: Option<AsyncHook>,
+    ) -> Self {
         let counters = Arc::new(RpcCounters::default());
+        let hydration_hook_state = after_first_cluster_hydration_query
+            .map(|hook| (Arc::new(AtomicBool::new(false)), hook));
         let handler = Handler::for_workspace(owner, false, "trove", workspace_id.to_owned());
         let mut rpc_router =
             pb::ItemServiceExt::register(Arc::new(handler.clone()), connectrpc::Router::new())
@@ -185,6 +209,7 @@ impl InstrumentedUdsServer {
             let counters = Arc::clone(&counters);
             let inner = handler.clone();
             let block_p2 = block_full_scan_page2.clone();
+            let hydration_hook = hydration_hook_state.clone();
             rpc_router = rpc_router.route_view::<_, pb::QueryRequestView<'static>>(
                 pb::ITEM_SERVICE_SERVICE_NAME,
                 "Query",
@@ -192,6 +217,7 @@ impl InstrumentedUdsServer {
                     let counters = Arc::clone(&counters);
                     let inner = inner.clone();
                     let block_p2 = block_p2.clone();
+                    let hydration_hook = hydration_hook.clone();
                     async move {
                         let sreq = connectrpc::ServiceRequest::<pb::QueryRequest>::from_parts(
                             req.reborrow(),
@@ -202,13 +228,14 @@ impl InstrumentedUdsServer {
                         let has_ids = serde_json::from_str::<ItemQuery>(&owned.query_json)
                             .ok()
                             .is_some_and(|q| predicate_has_ids(&q.predicate));
+                        let is_cluster_query = contains_bytes(raw, SIMILARITY_CLUSTER_TYPE);
 
                         if contains_bytes(raw, TYPE_SCHEMA_TYPE)
                             || contains_bytes(raw, PROPERTY_SCHEMA_TYPE)
                             || contains_bytes(raw, RELATION_SCHEMA_TYPE)
                         {
                             counters.schema_queries.fetch_add(1, Ordering::SeqCst);
-                        } else if contains_bytes(raw, SIMILARITY_CLUSTER_TYPE)
+                        } else if is_cluster_query
                             || contains_bytes(raw, SIMILARITY_IGNORE_TYPE)
                             || contains_bytes(raw, SIMILARITY_MEMBER_RELATION)
                         {
@@ -233,9 +260,18 @@ impl InstrumentedUdsServer {
                             counters.other_queries.fetch_add(1, Ordering::SeqCst);
                         }
 
-                        pb::ItemService::query(&inner, ctx, sreq)
+                        let resp = pb::ItemService::query(&inner, ctx, sreq)
                             .await?
-                            .encode::<pb::ItemList>(format)
+                            .encode::<pb::ItemList>(format)?;
+                        if is_cluster_query
+                            && let Some((fired, hook)) = hydration_hook
+                            && fired
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            hook().await;
+                        }
+                        Ok(resp)
                     }
                 }),
             );
@@ -1920,4 +1956,559 @@ async fn watermark_invalidation_dry_run_immutability_and_mid_scan_shutdown() {
     uds_cancel.shutdown().await;
     drop(direct_lib);
     owner.close().await.unwrap();
+}
+
+fn snapshot_by_id(state: &StateDb) -> BTreeMap<String, DiscoveredFileRow> {
+    state
+        .list_discovered_files()
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.file_item_id.clone(), row))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Test 6 (P1-4): dry_run mutating discovered_files invalidates watermark
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dry_run_overwriting_dual_represented_file_invalidates_watermark_so_real_all_run_restores_video()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas_root = tmp.path().join("cas/objects");
+    std::fs::create_dir_all(&cas_root).unwrap();
+
+    let (h_dual, s_dual) = write_cas_bytes(&cas_root, b"dual-represented-media-bytes");
+    let (h_extra, s_extra) = write_cas_bytes(&cas_root, b"extra-incremental-dry-run-image");
+
+    let db_url = format!("sqlite:{}", tmp.path().join("p1_4.sqlite").display());
+    let owner = Owner::open(&db_url).await.unwrap();
+    let workspace_id = "dry-run-dual-rep-watermark";
+    let direct_lib = Library::local(owner.clone(), workspace_id);
+    direct_lib.catalog().initialize().await.unwrap();
+    ensure_similarity_schema(&direct_lib).await.unwrap();
+
+    // Seed ONE `trove:file` linked from TWO `trove:artifact` parents: one `video` edge and one
+    // `image` edge. Under `MediaKindFilter::All`, `Video` is scanned before `Image` so the file
+    // is classified as `MediaKind::Video`.
+    let applied = direct_lib
+        .apply(
+            "seed-dual-represented".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "art_vid".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "artifact:video".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "art_img".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "artifact:image".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "f_dual".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![CATALOG_TYPE.into(), FILE_TYPE.into()],
+                    title: "dual.mp4".into(),
+                    properties: [(MEDIA_KIND.into(), "video".into())].into(),
+                    file: Some(ItemFile {
+                        hash: h_dual.clone(),
+                        size: s_dual,
+                        media_type: "video/mp4".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: "rep_vid".into(),
+                    parent: ItemRef::Temp("art_vid".into()),
+                    child: ItemRef::Temp("f_dual".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(MEDIA_KIND.into(), "video".into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "rep_img".into(),
+                    parent: ItemRef::Temp("art_img".into()),
+                    child: ItemRef::Temp("f_dual".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(MEDIA_KIND.into(), "image".into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let dual_file_id = applied.created_items["f_dual"].clone();
+
+    let uds = InstrumentedUdsServer::start(
+        &tmp.path().join("p1_4.sock"),
+        owner.clone(),
+        workspace_id,
+        None,
+    )
+    .await;
+
+    let mut state = StateDb::open_in_memory().unwrap();
+    state
+        .record_cas_success(&h_dual, &synthetic_analyzed(MediaKind::Video, 31))
+        .unwrap();
+    state
+        .record_cas_success(&h_extra, &synthetic_analyzed(MediaKind::Image, 32))
+        .unwrap();
+    let (_tx, mut rx) = watch::channel(false);
+
+    let real_all_cfg = AnalyzerConfig {
+        cas_root: cas_root.clone(),
+        media_kind_filter: MediaKindFilter::All,
+        workers: 1,
+        batch_interval_ms: 0,
+        cluster_every: 10,
+        extract: ExtractConfig::default(),
+        dry_run: false,
+    };
+
+    // 1. Real `All` scan classifies the dual-represented file as `Video` and settles to `Idle`.
+    let r1 = run_cycle_boxed(&uds.library, &mut state, &real_all_cfg, &mut rx).await;
+    assert_eq!(r1.discovery_mode, DiscoveryMode::Full);
+    assert_eq!(r1.discovered_files, 1);
+
+    // Advance watermark past our own Lane 1 flush, then verify Idle at unchanged head.
+    let r2 = run_cycle_boxed(&uds.library, &mut state, &real_all_cfg, &mut rx).await;
+    assert_eq!(r2.discovery_mode, DiscoveryMode::Incremental);
+    let r3 = run_cycle_boxed(&uds.library, &mut state, &real_all_cfg, &mut rx).await;
+    assert_eq!(r3.discovery_mode, DiscoveryMode::Idle);
+
+    let head_before_dry = direct_lib.state().await.unwrap().change_head;
+    let wm_before_dry = state.discovery_watermark().unwrap().unwrap();
+    assert_eq!(wm_before_dry.media_kind_filter, "all");
+    assert_eq!(wm_before_dry.change_head, head_before_dry);
+    let sv_before_dry = state.similarity_schema_verified().unwrap().unwrap();
+
+    let snap_before = snapshot_by_id(&state);
+    assert_eq!(snap_before[&dual_file_id].media_kind, MediaKind::Video);
+    assert!(snap_before[&dual_file_id].alive);
+
+    // 2. Run `Image`-only `dry_run` with UNCHANGED CRDT head. It overwrites `f_dual`'s SQLite row
+    // to `MediaKind::Image`, and MUST atomically invalidate the persisted discovery watermark.
+    let dry_img_cfg = AnalyzerConfig {
+        media_kind_filter: MediaKindFilter::Image,
+        dry_run: true,
+        ..real_all_cfg.clone()
+    };
+    let r_dry_img = run_cycle_boxed(&uds.library, &mut state, &dry_img_cfg, &mut rx).await;
+    assert_eq!(r_dry_img.discovery_mode, DiscoveryMode::Full);
+    assert_eq!(r_dry_img.discovered_files, 1);
+    assert_eq!(
+        snapshot_by_id(&state)[&dual_file_id].media_kind,
+        MediaKind::Image
+    );
+    assert!(
+        state.discovery_watermark().unwrap().is_none(),
+        "dry_run mutating discovered_files must invalidate the persisted discovery watermark"
+    );
+    assert_eq!(
+        state.similarity_schema_verified().unwrap(),
+        Some(sv_before_dry),
+        "dry_run must not mutate the persisted similarity schema verification marker"
+    );
+    assert_eq!(
+        direct_lib.state().await.unwrap().change_head,
+        head_before_dry,
+        "dry_run must not mutate CRDT state"
+    );
+
+    // 3. Return to real `All` run with STILL-UNCHANGED CRDT head. MUST NOT take `Idle`, MUST run
+    // a full scan, and MUST restore `f_dual` to `MediaKind::Video`!
+    uds.counters.reset();
+    let r_restore = run_cycle_boxed(&uds.library, &mut state, &real_all_cfg, &mut rx).await;
+    assert_eq!(
+        r_restore.discovery_mode,
+        DiscoveryMode::Full,
+        "real All run after dry_run mutation must NOT take Idle with corrupted classifications"
+    );
+    assert!(uds.counters.full_scan_queries.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        snapshot_by_id(&state)[&dual_file_id].media_kind,
+        MediaKind::Video,
+        "real All run must restore Video precedence for dual-represented file"
+    );
+    let wm_restored = state.discovery_watermark().unwrap().unwrap();
+    assert_eq!(wm_restored.media_kind_filter, "all");
+    assert_eq!(wm_restored.change_head, head_before_dry);
+
+    // 4. Same-filter incremental `dry_run` that mutates `discovered_files` (new image file) must
+    // also invalidate the watermark so the next real `All` run cannot skip cluster reconciliation.
+    let mut add_extra = Vec::new();
+    push_represented_file(
+        &mut add_extra,
+        "f_extra",
+        "extra.png",
+        &h_extra,
+        s_extra,
+        "image",
+        "image/png",
+    );
+    let extra_res = direct_lib
+        .apply("add-extra-for-dry-inc".into(), None, add_extra)
+        .await
+        .unwrap();
+    let extra_id = extra_res.created_items["f_extra"].clone();
+
+    let dry_all_cfg = AnalyzerConfig {
+        dry_run: true,
+        ..real_all_cfg.clone()
+    };
+    let r_dry_inc = run_cycle_boxed(&uds.library, &mut state, &dry_all_cfg, &mut rx).await;
+    assert_eq!(r_dry_inc.discovery_mode, DiscoveryMode::Incremental);
+    assert_eq!(r_dry_inc.files_changed, 1);
+    assert!(snapshot_by_id(&state).contains_key(&extra_id));
+    assert!(
+        state.discovery_watermark().unwrap().is_none(),
+        "incremental dry_run that mutates discovered_files must invalidate discovery watermark"
+    );
+
+    let r_after_dry_inc = run_cycle_boxed(&uds.library, &mut state, &real_all_cfg, &mut rx).await;
+    assert_eq!(r_after_dry_inc.discovery_mode, DiscoveryMode::Full);
+    assert_eq!(r_after_dry_inc.discovered_files, 2);
+    assert_eq!(
+        snapshot_by_id(&state)[&dual_file_id].media_kind,
+        MediaKind::Video
+    );
+    assert_eq!(
+        snapshot_by_id(&state)[&extra_id].media_kind,
+        MediaKind::Image
+    );
+
+    uds.shutdown().await;
+    drop(direct_lib);
+    owner.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test 7 (P1-5): full-scan watermark captures version BEFORE schema & hydration
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_scan_watermark_captures_version_before_schema_and_hydration_so_racing_commits_are_replayed()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas_root = tmp.path().join("cas/objects");
+    std::fs::create_dir_all(&cas_root).unwrap();
+
+    let (h1, s1) = write_cas_bytes(&cas_root, b"racing-p1-5-image-a");
+    let (h2, s2) = write_cas_bytes(&cas_root, b"racing-p1-5-image-b");
+
+    // --- Subtest A: External CRDT cluster committed AFTER hydration and BEFORE discovery ---
+    {
+        let db_url = format!(
+            "sqlite:{}",
+            tmp.path().join("p1_5_cluster.sqlite").display()
+        );
+        let owner = Owner::open(&db_url).await.unwrap();
+        let workspace_id = "p1-5-racing-cluster";
+        let direct_lib = Library::local(owner.clone(), workspace_id);
+        direct_lib.catalog().initialize().await.unwrap();
+        ensure_similarity_schema(&direct_lib).await.unwrap();
+
+        let mut seed = Vec::new();
+        push_represented_file(&mut seed, "a", "a.png", &h1, s1, "image", "image/png");
+        push_represented_file(&mut seed, "b", "b.png", &h2, s2, "image", "image/png");
+        direct_lib
+            .apply("seed-p1-5-cluster".into(), None, seed)
+            .await
+            .unwrap();
+
+        let head_before_cycle1 = direct_lib.state().await.unwrap().change_head;
+        let racing_cluster_id: Arc<tokio::sync::Mutex<Option<String>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let head_after_race = Arc::new(AtomicUsize::new(0));
+
+        let hook_owner = owner.clone();
+        let hook_cluster_id = Arc::clone(&racing_cluster_id);
+        let hook_head = Arc::clone(&head_after_race);
+        let hook: AsyncHook = Arc::new(move || {
+            let hook_lib = Library::local(hook_owner.clone(), workspace_id);
+            let hook_cluster_id = Arc::clone(&hook_cluster_id);
+            let hook_head = Arc::clone(&hook_head);
+            Box::pin(async move {
+                // Commit an orphan external `G00001` similarity cluster right after Cycle 1's
+                // `hydrate_existing_clusters_from_crdt` query returns 0 clusters, strictly BEFORE
+                // `discover_files_with_shutdown` starts!
+                let ext_key = ExternalId {
+                    namespace: SIMILARITY_CLUSTER_NAMESPACE.into(),
+                    value: "G00001".into(),
+                }
+                .key()
+                .unwrap();
+                let mut props = ItemProperties::new();
+                props.insert(EXTERNAL_ID_PROPERTY.into(), ext_key.into());
+                props.insert(SIM_TIER.into(), "01-exact".into());
+                props.insert(SIM_MEDIA_KIND.into(), "image".into());
+                props.insert(SIM_CLUSTER_KEY.into(), "G00001".into());
+                props.insert(SIM_CLUSTER_NUM.into(), 1i64.into());
+                props.insert(SIM_MEMBER_COUNT.into(), 2i64.into());
+                props.insert(SIM_RECLAIMABLE_BYTES.into(), 1024i64.into());
+                props.insert(SIM_SAVINGS_BAND.into(), SIM_SAVINGS_UNDER_50MB.into());
+                props.insert(SIM_ALGO_VERSION.into(), ALGO_VERSION.into());
+                let res = hook_lib
+                    .apply(
+                        "racing-external-cluster-create".into(),
+                        None,
+                        vec![ItemMutation::Create {
+                            temp_id: "c1".into(),
+                            kind: ItemContentKind::Metadata,
+                            types: vec![CATALOG_TYPE.into(), SIMILARITY_CLUSTER_TYPE.into()],
+                            title: "G00001".into(),
+                            properties: props,
+                            file: None,
+                        }],
+                    )
+                    .await
+                    .unwrap();
+                *hook_cluster_id.lock().await = Some(res.created_items["c1"].clone());
+                let head = hook_lib.state().await.unwrap().change_head;
+                hook_head.store(head as usize, Ordering::SeqCst);
+            })
+        });
+
+        let uds = InstrumentedUdsServer::start_with_hook(
+            &tmp.path().join("p1_5_cluster.sock"),
+            owner.clone(),
+            workspace_id,
+            None,
+            Some(hook),
+        )
+        .await;
+
+        let mut state = StateDb::open_in_memory().unwrap();
+        state
+            .record_cas_success(&h1, &synthetic_analyzed(MediaKind::Image, 41))
+            .unwrap();
+        state
+            .record_cas_success(&h2, &synthetic_analyzed(MediaKind::Image, 97))
+            .unwrap();
+        let (_tx, mut rx) = watch::channel(false);
+        let cfg = AnalyzerConfig {
+            cas_root: cas_root.clone(),
+            media_kind_filter: MediaKindFilter::All,
+            workers: 1,
+            batch_interval_ms: 0,
+            cluster_every: 10,
+            extract: ExtractConfig::default(),
+            dry_run: false,
+        };
+
+        let r1 = run_cycle_boxed(&uds.library, &mut state, &cfg, &mut rx).await;
+        assert_eq!(r1.discovery_mode, DiscoveryMode::Full);
+        assert_eq!(
+            r1.hydrated_clusters, 0,
+            "hydration ran before the racing cluster commit"
+        );
+        let cid = racing_cluster_id
+            .lock()
+            .await
+            .clone()
+            .expect("racing cluster hook must have executed");
+        let raced_head = head_after_race.load(Ordering::SeqCst) as u64;
+        assert!(raced_head > head_before_cycle1);
+        assert!(
+            direct_lib.get(cid.clone()).await.unwrap().summary.alive,
+            "orphan racing cluster was not yet hydrated during Cycle 1"
+        );
+
+        let wm1 = state.discovery_watermark().unwrap().unwrap();
+        assert_eq!(
+            wm1.change_head, head_before_cycle1,
+            "full-scan watermark MUST record the pre-schema/pre-hydration version, NOT the post-hydration version"
+        );
+        assert!(wm1.change_head < raced_head);
+
+        // Cycle 2 MUST observe the racing external cluster via ChangeSummaryPage instead of Idle!
+        uds.counters.reset();
+        let r2 = run_cycle_boxed(&uds.library, &mut state, &cfg, &mut rx).await;
+        assert_eq!(
+            r2.discovery_mode,
+            DiscoveryMode::Incremental,
+            "Cycle 2 must replay the racing cluster commit rather than taking Idle"
+        );
+        assert_eq!(uds.counters.full_scan_queries.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            r2.hydrated_clusters, 1,
+            "Cycle 2 must hydrate the racing external cluster G00001"
+        );
+        assert_eq!(
+            r2.phase0_clusters_flushed, 1,
+            "Cycle 2 must reconcile and dissolve orphan racing cluster G00001"
+        );
+        assert!(
+            !direct_lib.get(cid).await.unwrap().summary.alive,
+            "orphan racing cluster must be dissolved in CRDT on Cycle 2"
+        );
+
+        // Cycle 3 (after settling our own dissolve commit) reaches Idle cleanly.
+        let r3 = run_cycle_boxed(&uds.library, &mut state, &cfg, &mut rx).await;
+        assert_eq!(r3.discovery_mode, DiscoveryMode::Incremental);
+        uds.counters.reset();
+        let r4 = run_cycle_boxed(&uds.library, &mut state, &cfg, &mut rx).await;
+        assert_eq!(r4.discovery_mode, DiscoveryMode::Idle);
+        assert_eq!(uds.counters.full_scan_queries.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            uds.counters
+                .cluster_or_ignore_queries
+                .load(Ordering::SeqCst),
+            0
+        );
+
+        uds.shutdown().await;
+        drop(direct_lib);
+        owner.close().await.unwrap();
+    }
+
+    // --- Subtest B & C: Schema definition edit racing AFTER schema check & BEFORE discovery ---
+    // Tests both pre-installed schema (`installed == false`) and fresh install (`installed == true`).
+    for preinstall_schema in [true, false] {
+        let label = if preinstall_schema {
+            "preinstalled"
+        } else {
+            "fresh_install"
+        };
+        let db_url = format!(
+            "sqlite:{}",
+            tmp.path()
+                .join(format!("p1_5_schema_{label}.sqlite"))
+                .display()
+        );
+        let owner = Owner::open(&db_url).await.unwrap();
+        let workspace_id = format!("p1-5-racing-schema-{label}");
+        let direct_lib = Library::local(owner.clone(), &workspace_id);
+        direct_lib.catalog().initialize().await.unwrap();
+        if preinstall_schema {
+            ensure_similarity_schema(&direct_lib).await.unwrap();
+        }
+
+        let mut seed = Vec::new();
+        push_represented_file(&mut seed, "a", "a.png", &h1, s1, "image", "image/png");
+        direct_lib
+            .apply(format!("seed-p1-5-schema-{label}"), None, seed)
+            .await
+            .unwrap();
+
+        let (schema_id, type_name) = if preinstall_schema {
+            (
+                "test:racing-schema-preinstalled:v1",
+                "trove:test_racing_schema_preinstalled",
+            )
+        } else {
+            (
+                "test:racing-schema-fresh-install:v1",
+                "trove:test_racing_schema_fresh_install",
+            )
+        };
+        let head_after_schema_race = Arc::new(AtomicUsize::new(0));
+        let hook_owner = owner.clone();
+        let hook_ws = workspace_id.clone();
+        let hook_head = Arc::clone(&head_after_schema_race);
+        let hook_label = label.to_owned();
+        let hook: AsyncHook = Arc::new(move || {
+            let hook_lib = Library::local(hook_owner.clone(), &hook_ws);
+            let hook_head = Arc::clone(&hook_head);
+            let hook_label = hook_label.clone();
+            Box::pin(async move {
+                // Commit a schema definition edit right after `ensure_similarity_schema` +
+                // hydration have finished, strictly BEFORE `discover_files_with_shutdown` starts!
+                let mut racing_schema = SchemaSet::new(schema_id);
+                racing_schema.item_type(type_name);
+                hook_lib
+                    .apply(
+                        format!("racing-schema-commit-{hook_label}"),
+                        None,
+                        racing_schema.mutations().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let head = hook_lib.state().await.unwrap().change_head;
+                hook_head.store(head as usize, Ordering::SeqCst);
+            })
+        });
+
+        let uds = InstrumentedUdsServer::start_with_hook(
+            &tmp.path().join(format!("p1_5_schema_{label}.sock")),
+            owner.clone(),
+            &workspace_id,
+            None,
+            Some(hook),
+        )
+        .await;
+
+        let mut state = StateDb::open_in_memory().unwrap();
+        state
+            .record_cas_success(&h1, &synthetic_analyzed(MediaKind::Image, 55))
+            .unwrap();
+        let (_tx, mut rx) = watch::channel(false);
+        let cfg = AnalyzerConfig {
+            cas_root: cas_root.clone(),
+            media_kind_filter: MediaKindFilter::All,
+            workers: 1,
+            batch_interval_ms: 0,
+            cluster_every: 10,
+            extract: ExtractConfig::default(),
+            dry_run: false,
+        };
+
+        let r1 = run_cycle_boxed(&uds.library, &mut state, &cfg, &mut rx).await;
+        assert_eq!(r1.discovery_mode, DiscoveryMode::Full);
+        let raced_head = head_after_schema_race.load(Ordering::SeqCst) as u64;
+        assert!(
+            raced_head > 0,
+            "racing schema hook must have executed ({label})"
+        );
+
+        let wm1 = state.discovery_watermark().unwrap().unwrap();
+        assert!(
+            wm1.change_head < raced_head,
+            "watermark ({}) must be strictly older than racing schema commit ({raced_head}) [{label}]",
+            wm1.change_head
+        );
+
+        // Cycle 2 MUST observe `definitions_changed == true` via ChangeSummaryPage, fall back to
+        // `DiscoveryMode::Full` (NOT `Idle`), and re-verify similarity schema!
+        uds.counters.reset();
+        let r2 = run_cycle_boxed(&uds.library, &mut state, &cfg, &mut rx).await;
+        assert_eq!(
+            r2.discovery_mode,
+            DiscoveryMode::Full,
+            "Cycle 2 must detect racing schema definition change and fall back to Full [{label}]"
+        );
+        assert!(
+            uds.counters.schema_queries.load(Ordering::SeqCst) > 0,
+            "Cycle 2 must re-verify similarity schema after racing schema commit [{label}]"
+        );
+        assert!(
+            state.discovery_watermark().unwrap().unwrap().change_head >= raced_head,
+            "Cycle 2 watermark must advance past the racing schema commit [{label}]"
+        );
+
+        // Cycle 3 reaches `Idle` with 0 schema queries and 0 full-scan queries.
+        uds.counters.reset();
+        let r3 = run_cycle_boxed(&uds.library, &mut state, &cfg, &mut rx).await;
+        assert_eq!(r3.discovery_mode, DiscoveryMode::Idle);
+        assert_eq!(uds.counters.schema_queries.load(Ordering::SeqCst), 0);
+        assert_eq!(uds.counters.full_scan_queries.load(Ordering::SeqCst), 0);
+
+        uds.shutdown().await;
+        drop(direct_lib);
+        owner.close().await.unwrap();
+    }
 }

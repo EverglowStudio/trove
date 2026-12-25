@@ -1570,6 +1570,15 @@ pub async fn run_analysis_cycle(
         );
     }
 
+    // For full scans, `full_scan_start` MUST be captured strictly BEFORE schema
+    // verification, initial cluster hydration, file discovery, and Phase 0 drift
+    // checks so any concurrent schema/cluster/file write racing those steps has
+    // `change_head > full_scan_start.change_head` and is guaranteed to replay on
+    // the next cycle.
+    let mut full_scan_start: Option<ItemReadVersion> =
+        (!initial_version.epoch.is_empty()).then(|| initial_version.clone());
+    let mut schema_verified_to_persist: Option<SchemaVerifiedMarker> = None;
+
     let verified_target_epoch = incremental_plan
         .as_ref()
         .map(|p| p.through.epoch.clone())
@@ -1593,25 +1602,38 @@ pub async fn run_analysis_cycle(
         .await?;
         if installed {
             tracing::info!("installed current media similarity schema");
-            // Schema installation wrote new definitions; fall back to full scan so
-            // `scan_start` is captured cleanly after the definition commit.
+            // Schema installation wrote new definitions; switch to Full scan,
+            // capture `full_scan_start` AFTER our own install commit, and re-verify
+            // schema strictly AFTER `full_scan_start` so any concurrent definition
+            // edit racing install/hydration/discovery is never masked by the watermark.
             discovery_mode = DiscoveryMode::Full;
             incremental_plan = None;
-        }
-        let verified_epoch = if installed {
-            retry_transient_rpc("ensure_similarity_schema.state", shutdown, || {
-                library.state()
-            })
-            .await?
-            .epoch
-        } else {
-            verified_target_epoch
-        };
-        if !verified_epoch.is_empty() {
-            state.set_similarity_schema_verified(&SchemaVerifiedMarker {
+            let post_install = ItemReadVersion::from(
+                &retry_transient_rpc("ensure_similarity_schema.state", shutdown, || {
+                    library.state()
+                })
+                .await?,
+            );
+            let reinstalled =
+                retry_transient_rpc("ensure_similarity_schema.reverify", shutdown, || {
+                    Box::pin(ensure_similarity_schema(library))
+                })
+                .await?;
+            if !reinstalled && !post_install.epoch.is_empty() {
+                schema_verified_to_persist = Some(SchemaVerifiedMarker {
+                    workspace_id: workspace_id.clone(),
+                    epoch: post_install.epoch.clone(),
+                });
+                full_scan_start = Some(post_install);
+            } else {
+                // Fail closed if schema changed concurrently during re-verify.
+                full_scan_start = None;
+            }
+        } else if !verified_target_epoch.is_empty() {
+            schema_verified_to_persist = Some(SchemaVerifiedMarker {
                 workspace_id: workspace_id.clone(),
-                epoch: verified_epoch,
-            })?;
+                epoch: verified_target_epoch,
+            });
         }
     }
 
@@ -1640,29 +1662,27 @@ pub async fn run_analysis_cycle(
 
     match discovery_mode {
         DiscoveryMode::Full => {
-            // Capture `scan_start` BEFORE scanning so any write racing discovery is
-            // replayed on the next cycle. Never advance watermark if discovery fails or cancels.
-            let scan_start_state =
-                retry_transient_rpc("discover_files.state", shutdown, || library.state()).await?;
-            let scan_start = ItemReadVersion::from(&scan_start_state);
             let discovered = Box::pin(discover_files_with_shutdown(
                 library,
                 config.media_kind_filter,
                 shutdown,
             ))
             .await?;
-            report.discovered_files = state.upsert_discovered_files_with_flag(
+            report.discovered_files = state.upsert_discovered_files_with_opts(
                 &discovered,
                 config.media_kind_filter.kinds(),
                 !config.dry_run,
+                config.dry_run,
             )?;
             report.files_changed = report.discovered_files;
             files_changed_in_cycle = true;
-            watermark_to_persist = (!scan_start.epoch.is_empty()).then(|| DiscoveryWatermark {
-                workspace_id: workspace_id.clone(),
-                epoch: scan_start.epoch,
-                change_head: scan_start.change_head,
-                media_kind_filter: filter_key.to_owned(),
+            watermark_to_persist = full_scan_start.and_then(|scan_start| {
+                (!scan_start.epoch.is_empty()).then(|| DiscoveryWatermark {
+                    workspace_id: workspace_id.clone(),
+                    epoch: scan_start.epoch,
+                    change_head: scan_start.change_head,
+                    media_kind_filter: filter_key.to_owned(),
+                })
             });
         }
         DiscoveryMode::Incremental => {
@@ -1682,11 +1702,12 @@ pub async fn run_analysis_cycle(
                     shutdown,
                 ))
                 .await?;
-                let outcome = state.reconcile_discovered_candidates_with_flag(
+                let outcome = state.reconcile_discovered_candidates_with_opts(
                     &plan.candidate_file_ids,
                     &matched,
                     config.media_kind_filter.kinds(),
                     !config.dry_run,
+                    config.dry_run,
                 )?;
                 report.files_changed = outcome.changed_files;
                 report.discovered_files = outcome.alive_in_scope;
@@ -1782,11 +1803,15 @@ pub async fn run_analysis_cycle(
                 .await?;
             }
         }
-        // Persist Phase 0 watermark only AFTER discovery and cluster drift reconciliation
-        // have committed to SQLite so shutdown/error mid-Phase-0 never drops drift or
-        // cluster dissolution work.
+        // Persist Phase 0 watermark and schema verification marker ONLY AFTER
+        // schema verification, hydration, discovery, and cluster drift checks have
+        // all committed cleanly to SQLite.
         if !config.dry_run {
-            state.commit_phase0_progress(watermark_to_persist.as_ref(), pending.is_empty())?;
+            state.commit_phase0_progress(
+                watermark_to_persist.as_ref(),
+                schema_verified_to_persist.as_ref(),
+                pending.is_empty(),
+            )?;
             let flushed =
                 Box::pin(flush_lane2_clusters(library, state, &mut pacer, shutdown)).await?;
             report.phase0_clusters_flushed = flushed;
@@ -1807,8 +1832,14 @@ pub async fn run_analysis_cycle(
             return Ok(report);
         }
     } else {
-        if !config.dry_run && watermark_to_persist.is_some() {
-            state.commit_phase0_progress(watermark_to_persist.as_ref(), false)?;
+        if !config.dry_run
+            && (watermark_to_persist.is_some() || schema_verified_to_persist.is_some())
+        {
+            state.commit_phase0_progress(
+                watermark_to_persist.as_ref(),
+                schema_verified_to_persist.as_ref(),
+                false,
+            )?;
         }
         if !config.dry_run {
             if has_dirty_clusters {

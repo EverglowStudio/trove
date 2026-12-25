@@ -504,14 +504,15 @@ impl StateDb {
         files: &[DiscoveredFile],
         scanned_kinds: &[MediaKind],
     ) -> Result<usize, StateError> {
-        self.upsert_discovered_files_with_flag(files, scanned_kinds, true)
+        self.upsert_discovered_files_with_opts(files, scanned_kinds, true, false)
     }
 
-    pub(crate) fn upsert_discovered_files_with_flag(
+    pub(crate) fn upsert_discovered_files_with_opts(
         &mut self,
         files: &[DiscoveredFile],
         scanned_kinds: &[MediaKind],
         mark_reconcile_pending: bool,
+        invalidate_watermark: bool,
     ) -> Result<usize, StateError> {
         let tx = self.conn.transaction()?;
         for &kind in scanned_kinds {
@@ -550,6 +551,15 @@ impl StateDb {
             upserted += 1;
         }
         drop(stmt);
+        if invalidate_watermark {
+            tx.execute(
+                &Query::delete()
+                    .from_table("meta")
+                    .and_where(col("key").eq(param()))
+                    .to_string(Sqlite),
+                params![META_DISCOVERY_WATERMARK],
+            )?;
+        }
         if mark_reconcile_pending {
             tx.execute(
                 &insert("meta", &["key", "value"])
@@ -572,15 +582,22 @@ impl StateDb {
         matched: &[DiscoveredFile],
         scanned_kinds: &[MediaKind],
     ) -> Result<ReconcileDiscoveredOutcome, StateError> {
-        self.reconcile_discovered_candidates_with_flag(candidates, matched, scanned_kinds, true)
+        self.reconcile_discovered_candidates_with_opts(
+            candidates,
+            matched,
+            scanned_kinds,
+            true,
+            false,
+        )
     }
 
-    pub(crate) fn reconcile_discovered_candidates_with_flag(
+    pub(crate) fn reconcile_discovered_candidates_with_opts(
         &mut self,
         candidates: &BTreeSet<String>,
         matched: &[DiscoveredFile],
         scanned_kinds: &[MediaKind],
         mark_reconcile_pending: bool,
+        invalidate_watermark: bool,
     ) -> Result<ReconcileDiscoveredOutcome, StateError> {
         let tx = self.conn.transaction()?;
         for &kind in scanned_kinds {
@@ -658,6 +675,16 @@ impl StateDb {
                     changed_files += 1;
                 }
             }
+        }
+
+        if invalidate_watermark && changed_files > 0 {
+            tx.execute(
+                &Query::delete()
+                    .from_table("meta")
+                    .and_where(col("key").eq(param()))
+                    .to_string(Sqlite),
+                params![META_DISCOVERY_WATERMARK],
+            )?;
         }
 
         if mark_reconcile_pending && changed_files > 0 {
@@ -837,20 +864,28 @@ impl StateDb {
         )
     }
 
-    /// Atomically commit Phase 0 watermark progress and optionally clear the pending
-    /// cluster reconciliation flag in one SQLite transaction.
+    /// Atomically commit Phase 0 watermark progress, schema verification marker,
+    /// and optionally clear the pending cluster reconciliation flag in one SQLite transaction.
     pub(crate) fn commit_phase0_progress(
         &mut self,
         watermark: Option<&DiscoveryWatermark>,
+        schema_verified: Option<&SchemaVerifiedMarker>,
         clear_clusters_reconcile_pending: bool,
     ) -> Result<(), StateError> {
-        if watermark.is_none() && !clear_clusters_reconcile_pending {
+        if watermark.is_none() && schema_verified.is_none() && !clear_clusters_reconcile_pending {
             return Ok(());
         }
         let encoded_watermark = watermark
             .map(|w| {
                 serde_json::to_string(w).map_err(|e| {
                     StateError::InvalidData(format!("failed to encode watermark: {e}"))
+                })
+            })
+            .transpose()?;
+        let encoded_schema = schema_verified
+            .map(|m| {
+                serde_json::to_string(m).map_err(|e| {
+                    StateError::InvalidData(format!("failed to encode schema marker: {e}"))
                 })
             })
             .transpose()?;
@@ -861,6 +896,14 @@ impl StateDb {
                     .replace()
                     .to_string(Sqlite),
                 params![META_DISCOVERY_WATERMARK, encoded],
+            )?;
+        }
+        if let Some(encoded) = encoded_schema {
+            tx.execute(
+                &insert("meta", &["key", "value"])
+                    .replace()
+                    .to_string(Sqlite),
+                params![META_SIMILARITY_SCHEMA_VERIFIED, encoded],
             )?;
         }
         if clear_clusters_reconcile_pending {
