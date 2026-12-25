@@ -242,6 +242,7 @@ pub(crate) fn validate_diagnostic_label<'a>(
                 | "inventory/collection_mismatch"
                 | "inventory/delete_rule_in_flight_pull"
                 | "inventory/delete_rule_active_auto_cancel_reservations"
+                | "inventory/delete_rule_pending_auto_cancel_candidates"
                 | "inventory/delete_rule_pending_billing_fences"
         )
         || known_http_label(label, "plugin.rpc/unavailable/browser.media_http")
@@ -493,6 +494,11 @@ impl<'a> Node<'a> {
                         Some(crate::account_inventory::DELETE_RULE_ACTIVE_AUTO_CANCELS) => Leaf(
                             Cause::plain("inventory/delete_rule_active_auto_cancel_reservations"),
                         ),
+                        Some(
+                            crate::account_inventory::DELETE_RULE_PENDING_AUTO_CANCEL_CANDIDATES,
+                        ) => Leaf(Cause::plain(
+                            "inventory/delete_rule_pending_auto_cancel_candidates",
+                        )),
                         Some(crate::account_inventory::DELETE_RULE_PENDING_BILLING_FENCES) => {
                             Leaf(Cause::plain("inventory/delete_rule_pending_billing_fences"))
                         }

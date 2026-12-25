@@ -139,8 +139,7 @@ pub(in crate::runtime) fn evaluate_rule_collection_support(
                         collection_supported: true,
                         supported_collections,
                         mismatch_reason: None,
-                        digest_alert_reason: last_pull_mismatch
-                            .then(|| inventory::COLLECTION_MISMATCH_STATUS.to_owned()),
+                        digest_alert_reason: None,
                     }
                 }
                 Some(_) => RuleCollectionSupport {
@@ -1273,7 +1272,7 @@ impl Worker {
                     .await?
                 {
                     self.store
-                        .record_inventory_rule_collection_mismatch(account_id, collection)
+                        .record_inventory_rule_collection_mismatch(account_id, collection, false)
                         .await?;
                 }
                 return Err(collection_mismatch_error());
@@ -1287,31 +1286,61 @@ impl Worker {
         else {
             return Err(Error::Schema);
         };
-        let mismatch_detail = match collections.iter().find(|entry| entry.id == collection) {
-            Some(entry) if entry.mode == wire::InventoryMode::Remote => None,
-            Some(_) => Some("collection_not_remote"),
-            None => Some("collection_not_declared"),
-        };
-        if let Some(detail) = mismatch_detail {
-            tracing::warn!(
-                target: "trove::management",
-                provider_id = %session.access.provider.provider_id,
-                collection = %collection,
-                reason = inventory::COLLECTION_MISMATCH_STATUS,
-                detail,
-                diagnostic_label = inventory::COLLECTION_MISMATCH_DIAGNOSTIC,
-                "inventory refresh rejected: collection mismatches plugin descriptor"
-            );
-            if !self
-                .store
-                .is_scheduled_inventory_pull(id, account_id, collection)
-                .await?
-            {
-                self.store
-                    .record_inventory_rule_collection_mismatch(account_id, collection)
-                    .await?;
+        let is_scheduled = self
+            .store
+            .is_scheduled_inventory_pull(id, account_id, collection)
+            .await?;
+        match collections.iter().find(|entry| entry.id == collection) {
+            Some(entry) if entry.mode == wire::InventoryMode::Remote => {}
+            Some(_) => {
+                // Only mark a rule collection mismatch when the rule itself is configured for
+                // scheduled remote pulls. A manual Refresh against a valid unscheduled
+                // CandidateOnly rule fails without corrupting the rule's `last_pull` status.
+                let rule_expects_remote = is_scheduled
+                    || self
+                        .store
+                        .inventory_rule(account_id, collection)
+                        .await
+                        .ok()
+                        .is_some_and(|receipt| receipt.rule.pull.is_some());
+                if rule_expects_remote {
+                    tracing::warn!(
+                        target: "trove::management",
+                        provider_id = %session.access.provider.provider_id,
+                        collection = %collection,
+                        reason = inventory::COLLECTION_MISMATCH_STATUS,
+                        detail = "collection_not_remote",
+                        diagnostic_label = inventory::COLLECTION_MISMATCH_DIAGNOSTIC,
+                        "inventory refresh rejected: collection mismatches plugin descriptor"
+                    );
+                    if !is_scheduled {
+                        self.store
+                            .record_inventory_rule_collection_mismatch(account_id, collection, true)
+                            .await?;
+                    }
+                    return Err(collection_mismatch_error());
+                }
+                return Err(Error::IntegrationProtocol(Arc::new(
+                    wire::Error::Unsupported("remote inventory collection or page limit"),
+                )));
             }
-            return Err(collection_mismatch_error());
+            None => {
+                tracing::warn!(
+                    target: "trove::management",
+                    provider_id = %session.access.provider.provider_id,
+                    collection = %collection,
+                    reason = inventory::COLLECTION_MISMATCH_STATUS,
+                    detail = "collection_not_declared",
+                    diagnostic_label = inventory::COLLECTION_MISMATCH_DIAGNOSTIC,
+                    "inventory refresh rejected: collection mismatches plugin descriptor"
+                );
+                if !is_scheduled {
+                    self.store
+                        .record_inventory_rule_collection_mismatch(account_id, collection, false)
+                        .await?;
+                }
+                return Err(collection_mismatch_error());
+            }
         }
         let action = InventoryAction::Page {
             collection: collection.into(),

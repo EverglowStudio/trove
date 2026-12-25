@@ -3502,7 +3502,7 @@ fn make_billing_review(access: &p::AccountAccess, target: &str) -> BillingReview
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn inventory_refresh_rechecks_existing_and_legacy_v17_associations_against_live_catalog() {
+async fn inventory_refresh_rechecks_existing_associations_and_fails_closed_without_meta() {
     let mut host = TestHost::open().await;
     let meta = capable_metadata();
     host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
@@ -3692,7 +3692,8 @@ async fn inventory_refresh_rechecks_existing_and_legacy_v17_associations_against
         Err(Error::Conflict)
     ));
 
-    // Simulate a legacy v17 association lacking inventory-association-meta by deleting all meta rows.
+    // Missing inventory-association-meta on an existing association MUST fail closed with
+    // Error::Schema instead of silently fabricating a security baseline from live Catalog config.
     record_rows::Entity::delete_many()
         .filter(record_rows::Column::Kind.eq(KIND_INVENTORY_ASSOCIATION_META))
         .exec(host.platform.connection())
@@ -3727,30 +3728,24 @@ async fn inventory_refresh_rechecks_existing_and_legacy_v17_associations_against
         .apply_inventory_with_metadata(batch3, 2, Some(&meta))
         .await
         .unwrap();
-    host.management
+    let publish_err = host
+        .management
         .store
         .publish_inventory(batch3, &CancellationToken::new())
         .await
-        .unwrap();
-    let metas3 = host
-        .management
-        .store
-        .list_inventory_association_meta(&alice.account.id.to_string(), Some("memberships"))
-        .await
-        .unwrap();
-    assert_eq!(metas3.len(), 8);
-    let m201_legacy = metas3
-        .iter()
-        .find(|m| m.target_key == "creator/201")
-        .unwrap();
-    assert_eq!(
-        m201_legacy.ownership,
-        InventoryAssociationOwnership::AccountConflict
+        .unwrap_err();
+    assert!(
+        matches!(publish_err, Error::Schema),
+        "expected Error::Schema when association metadata is missing, got {publish_err:?}"
     );
-    assert!(m201_legacy.conflict);
-    assert_eq!(
-        m201_legacy.conflicting_account_id.as_deref(),
-        Some(bob.account.id.to_string().as_str())
+    assert!(
+        host.management
+            .store
+            .list_inventory_association_meta(&alice.account.id.to_string(), Some("memberships"))
+            .await
+            .unwrap()
+            .is_empty(),
+        "missing association metadata must not be synthesized from live config"
     );
 
     host.close().await;

@@ -8612,5 +8612,1270 @@ async fn inventory_collection_mismatch_alerts_list_disable_and_safe_delete() {
     check_offline_url(&url).await;
 }
 
+/// P0-1 regression: Replaying an older unfinished publication batch (batch A) after a later
+/// batch (batch B) established the association and a security-critical edit occurred on the
+/// live Catalog subscription MUST preserve batch B's original `created_config_revision`,
+/// `created_config_fingerprint`, and `RuleCreated` ownership so auto-cancel still alerts.
+#[tokio::test(start_paused = true)]
+async fn inventory_pending_publication_replay_preserves_existing_security_baseline() {
+    let now = base_time_ms();
+    let clock = VirtualClock::new(now);
+    let mut host = VirtualHost::open(clock.clone()).await;
+
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider(state.clone(), None).await;
+
+    let acc = host.create_account(PROVIDER, "remote-p01", "P01").await;
+    host.save_credential(acc, 0, "sid=p01").await;
+    host.set_rule(
+        acc,
+        COLLECTION_MEMBERSHIPS,
+        0,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: false,
+            target_overrides: BTreeMap::new(),
+        }),
+        None,
+    )
+    .await;
+
+    let cycle = now + 4 * 60 * 60 * 1000;
+    let membership = active_membership(
+        "creator/replay-p01",
+        "plan-p01",
+        "Monthly",
+        Some(cycle),
+        None,
+        false,
+    );
+    let obs = vec![p::InventoryObservation::Membership {
+        membership: membership.clone(),
+    }];
+    let terms = make_terms(
+        membership.clone(),
+        p::CancellationEffect::KeepAccessUntilExpiry,
+        vec![],
+        "$10",
+    );
+    {
+        let mut s = state.lock().await;
+        s.set_review("remote-p01", "creator/replay-p01", "plan-p01", Some(terms));
+    }
+
+    let (account_rec, creds) = host.management.store.inventory_account(acc).await.unwrap();
+    let access = p::AccountAccess {
+        account: p::RecordRef {
+            id: acc,
+            revision: creds.account_revision,
+        },
+        remote_account: typed_ref("account", &account_rec.remote_id),
+        provider: p::ProviderIdentity {
+            provider_id: PROVIDER.into(),
+            artifact: ARTIFACT.into(),
+        },
+        credential_revision: creds.credential_revision,
+    };
+
+    // Batch A applies (creates unfinished publication row), but does NOT run publish_inventory yet.
+    let batch_a = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(
+            batch_a,
+            p::digest(&batch_a).unwrap(),
+            &access,
+            COLLECTION_MEMBERSHIPS,
+        )
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(batch_a, &access, obs.clone())
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch_a, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory(batch_a, 0)
+        .await
+        .unwrap();
+
+    // Batch B applies AND publishes, establishing the association & original security baseline.
+    let batch_b = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(
+            batch_b,
+            p::digest(&batch_b).unwrap(),
+            &access,
+            COLLECTION_MEMBERSHIPS,
+        )
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(batch_b, &access, obs)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch_b, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory(batch_b, 1)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch_b, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let assoc_b = host
+        .management
+        .store
+        .list_inventory_association_meta(&acc.to_string(), Some(COLLECTION_MEMBERSHIPS))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.target_key == "creator/replay-p01")
+        .unwrap();
+    assert_eq!(
+        assoc_b.ownership,
+        InventoryAssociationOwnership::RuleCreated
+    );
+    let orig_rev = assoc_b.created_config_revision;
+    let orig_fp = assoc_b.created_config_fingerprint.clone();
+
+    // Mutate a security-critical field (`filters.exclude_tags`) on the live Catalog subscription.
+    let library = Library::local(host.owner.clone(), SPACE);
+    let live = library
+        .catalog()
+        .subscription(assoc_b.item_id.clone())
+        .await
+        .unwrap();
+    let mut edited_cfg = live.subscription.config.clone();
+    edited_cfg.filters.exclude_tags.push("restricted".into());
+    library
+        .catalog()
+        .update_subscription(
+            id(),
+            assoc_b.item_id.clone(),
+            live.revision,
+            edited_cfg,
+            false,
+        )
+        .await
+        .unwrap();
+    let live_after = library
+        .catalog()
+        .subscription(assoc_b.item_id.clone())
+        .await
+        .unwrap();
+    assert_ne!(
+        live_after
+            .subscription
+            .security_config_fingerprint()
+            .unwrap(),
+        orig_fp
+    );
+
+    // Now replay older Batch A's still-pending publication row!
+    host.management
+        .store
+        .publish_inventory(batch_a, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let assoc_after_replay = host
+        .management
+        .store
+        .list_inventory_association_meta(&acc.to_string(), Some(COLLECTION_MEMBERSHIPS))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.target_key == "creator/replay-p01")
+        .unwrap();
+    assert_eq!(assoc_after_replay.created_config_revision, orig_rev);
+    assert_eq!(assoc_after_replay.created_config_fingerprint, orig_fp);
+    assert_eq!(
+        assoc_after_replay.ownership,
+        InventoryAssociationOwnership::RuleCreated
+    );
+
+    // Advance to T-2h and run auto-cancel check: MUST alert on fingerprint change, NEVER cancel!
+    clock.reset(cycle - AUTO_CANCEL_LEAD_MS + 60_000);
+    host.inventory(Action::RunAutoCancelCheck {
+        account_id: Some(acc),
+    })
+    .await
+    .unwrap();
+    let list = host.list_auto_cancels(acc).await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].state, AutoCancelState::Alerted);
+    assert_eq!(
+        list[0].alert.as_deref(),
+        Some("subscription_config_fingerprint_changed")
+    );
+    assert!(state.lock().await.cancel_calls.is_empty());
+
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+/// P0-2 regression: `DeleteRule` refuses deletion while pending `AutoCancelCandidate` effects
+/// exist; missing rules fail closed in BOTH `save_auto_cancel_reservation` and
+/// `fence_auto_cancel_for_send`; and a stale worker holding a pre-opt-out candidate cannot
+/// schedule or send cancellation after `SetRule` opt-out + `DeleteRule`.
+#[tokio::test(start_paused = true)]
+async fn inventory_delete_rule_and_stale_worker_cannot_bypass_auto_cancel_opt_out() {
+    use sea_orm::EntityTrait;
+
+    const OPT_OUT_TARGET: &str = "creator/optout-p02";
+
+    let now = base_time_ms();
+    let clock = VirtualClock::new(now);
+    let mut host = VirtualHost::open(clock.clone()).await;
+
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider(state.clone(), None).await;
+
+    let acc = host.create_account(PROVIDER, "remote-p02", "P02").await;
+    host.save_credential(acc, 0, "sid=p02").await;
+    host.set_rule(
+        acc,
+        COLLECTION_MEMBERSHIPS,
+        0,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: false,
+            target_overrides: BTreeMap::new(),
+        }),
+        None,
+    )
+    .await;
+
+    let cycle = now + 4 * 60 * 60 * 1000;
+    let membership = active_membership(
+        OPT_OUT_TARGET,
+        "plan-p02",
+        "Monthly",
+        Some(cycle),
+        None,
+        false,
+    );
+    let terms = make_terms(
+        membership.clone(),
+        p::CancellationEffect::KeepAccessUntilExpiry,
+        vec![],
+        "$10",
+    );
+    {
+        let mut s = state.lock().await;
+        s.set_page(
+            "remote-p02",
+            COLLECTION_MEMBERSHIPS,
+            vec![p::InventoryObservation::Membership {
+                membership: membership.clone(),
+            }],
+            true,
+        );
+        s.set_review(
+            "remote-p02",
+            OPT_OUT_TARGET,
+            "plan-p02",
+            Some(terms.clone()),
+        );
+    }
+
+    // Apply & publish inventory directly without draining pending effects so the durable
+    // PendingInventoryEffect::AutoCancelCandidate remains pending on disk.
+    let Reply::Batch(batch) = host
+        .inventory(Action::Refresh {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            page_size: 32,
+            route: direct_route(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Batch");
+    };
+    host.management
+        .store
+        .apply_inventory(batch.batch_id, batch.base_revision)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch.batch_id, &CancellationToken::new())
+        .await
+        .unwrap();
+    let pending_key = crate::store::records::pending_auto_cancel_candidate_key(
+        &acc.to_string(),
+        OPT_OUT_TARGET,
+        "plan-p02",
+        cycle,
+    );
+    let pending = host
+        .management
+        .store
+        .list_pending_inventory_effects(Some(acc))
+        .await
+        .unwrap();
+    assert!(pending.iter().any(|e| e.effect_key == pending_key));
+
+    // (a) DeleteRule MUST fail closed while a pending AutoCancelCandidate exists.
+    let pending_err = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        pending_err.cause.code(),
+        connectrpc::ErrorCode::FailedPrecondition
+    );
+    assert_eq!(
+        pending_err.cause.primary_diagnostic(),
+        "inventory/delete_rule_pending_auto_cancel_candidates"
+    );
+
+    // Capture access as if a stale worker fetched the candidate before opt-out & delete.
+    let (account_rec, creds) = host.management.store.inventory_account(acc).await.unwrap();
+    let access = p::AccountAccess {
+        account: p::RecordRef {
+            id: acc,
+            revision: creds.account_revision,
+        },
+        remote_account: typed_ref("account", &account_rec.remote_id),
+        provider: p::ProviderIdentity {
+            provider_id: PROVIDER.into(),
+            artifact: ARTIFACT.into(),
+        },
+        credential_revision: creds.credential_revision,
+    };
+
+    // (b) Operator explicitly opts out the target via SetRule (deletes pending candidate),
+    //     then deletes the rule.
+    let mut opt_out_overrides = BTreeMap::new();
+    opt_out_overrides.insert(OPT_OUT_TARGET.to_owned(), false);
+    let mut disabled_rule = host.build_rule(
+        acc,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: false,
+            target_overrides: opt_out_overrides,
+        }),
+        None,
+    );
+    disabled_rule.enabled = false;
+    let Reply::Rule(opt_out_receipt) = host
+        .inventory(Action::SetRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: 1,
+            rule: Box::new(disabled_rule),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rule");
+    };
+    assert!(
+        host.management
+            .store
+            .list_pending_inventory_effects(Some(acc))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let Reply::RuleDeleted = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: opt_out_receipt.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::RuleDeleted");
+    };
+
+    // Stale worker tries to save reservation from the pre-opt-out candidate -> MUST fail closed!
+    let stale_after_delete = host
+        .management
+        .store
+        .save_auto_cancel_reservation(
+            None,
+            Some(&pending_key),
+            &access,
+            SPACE,
+            Some(COLLECTION_MEMBERSHIPS),
+            &terms,
+            direct_route(),
+            None,
+            false,
+        )
+        .await;
+    assert!(matches!(
+        stale_after_delete,
+        Err(crate::Error::Invalid("missing_inventory_rule"))
+    ));
+    // Manual reservation against the deleted rule also fails closed!
+    let manual_after_delete = host
+        .management
+        .store
+        .save_auto_cancel_reservation(
+            None,
+            None,
+            &access,
+            SPACE,
+            Some(COLLECTION_MEMBERSHIPS),
+            &terms,
+            direct_route(),
+            None,
+            false,
+        )
+        .await;
+    assert!(matches!(
+        manual_after_delete,
+        Err(crate::Error::Invalid("missing_inventory_rule"))
+    ));
+    assert!(host.list_auto_cancels(acc).await.is_empty());
+    assert!(state.lock().await.cancel_calls.is_empty());
+
+    // (c) Even if the rule is recreated without opt-out, a stale worker carrying the deleted
+    //     `pending_key` MUST STILL be rejected because the pending effect no longer exists!
+    let recreated = host.build_rule(
+        acc,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: false,
+            target_overrides: BTreeMap::new(),
+        }),
+        None,
+    );
+    host.inventory(Action::SetRule {
+        account_id: acc,
+        collection: COLLECTION_MEMBERSHIPS.into(),
+        expected_revision: 0,
+        rule: Box::new(recreated),
+    })
+    .await
+    .unwrap();
+    let stale_missing_effect = host
+        .management
+        .store
+        .save_auto_cancel_reservation(
+            None,
+            Some(&pending_key),
+            &access,
+            SPACE,
+            Some(COLLECTION_MEMBERSHIPS),
+            &terms,
+            direct_route(),
+            None,
+            false,
+        )
+        .await;
+    assert!(matches!(
+        stale_missing_effect,
+        Err(crate::Error::Invalid("stale_auto_cancel_candidate"))
+    ));
+    assert!(host.list_auto_cancels(acc).await.is_empty());
+
+    // (d) Defense in depth at `fence_auto_cancel_for_send`: if an active reservation's
+    //     originating rule row is absent, the fence MUST alert `"missing_inventory_rule"`
+    //     and refuse to send cancellation!
+    let Reply::AutoCancel(mut res) = host
+        .inventory(Action::ReserveAutoCancel {
+            account_id: acc,
+            workspace_id: SPACE.into(),
+            collection: Some(COLLECTION_MEMBERSHIPS.into()),
+            key: membership.key.clone(),
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::AutoCancel");
+    };
+    let assoc = host
+        .management
+        .store
+        .list_inventory_association_meta(&acc.to_string(), Some(COLLECTION_MEMBERSHIPS))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.target_key == OPT_OUT_TARGET)
+        .unwrap();
+    res.state = AutoCancelState::Reviewing;
+    res.subscription_item_id = Some(assoc.item_id.clone());
+    res.expected_config_fingerprint = Some(assoc.created_config_fingerprint.clone());
+    res.frozen_execution_node_id = Some(host.management.store.node_id.clone());
+    res.pull_settled = true;
+    res.pull_finished_at_ms = Some(now + 1000);
+    host.management
+        .store
+        .upsert_inventory_auto_cancel(SPACE, &res)
+        .await
+        .unwrap();
+
+    // Remove the rule row directly to simulate a missing rule reaching the send fence.
+    crate::account_inventory::schema::rule::Entity::delete_by_id((
+        acc.to_string(),
+        COLLECTION_MEMBERSHIPS.to_owned(),
+    ))
+    .exec(&host.management.store.connection)
+    .await
+    .unwrap();
+
+    let fence = host
+        .management
+        .store
+        .fence_auto_cancel_for_send(
+            SPACE,
+            &res,
+            &access,
+            &terms,
+            &direct_route(),
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    match fence {
+        crate::account_inventory::auto_cancel::AutoCancelFenceOutcome::AlreadyTerminal(done) => {
+            assert_eq!(done.state, AutoCancelState::Alerted);
+            assert_eq!(done.alert.as_deref(), Some("missing_inventory_rule"));
+        }
+        other => panic!("expected AlreadyTerminal(Alerted), got {other:?}"),
+    }
+    assert!(state.lock().await.cancel_calls.is_empty());
+
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+/// P1-7 regression: Updating or disabling a rule via `SetRule` while a scheduled pull is in
+/// flight MUST preserve `pull_command` so `DeleteRule` still fails with `in_flight_pull`,
+/// and completing or deferring that pull MUST clear `pull_command` without re-arming
+/// `next_pull_at_ms` on the disabled rule.
+#[tokio::test(start_paused = true)]
+async fn inventory_set_rule_preserves_in_flight_pull_guard_and_disables_rearm() {
+    let now = base_time_ms();
+    let clock = VirtualClock::new(now);
+    let mut host = VirtualHost::open(clock.clone()).await;
+
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider(state.clone(), None).await;
+
+    let acc = host.create_account(PROVIDER, "remote-p17", "P17").await;
+    host.save_credential(acc, 0, "sid=p17").await;
+
+    let scheduled = Some(ScheduledPull {
+        interval_secs: 600,
+        page_size: 32,
+        route: direct_route(),
+    });
+    for col in [COLLECTION_MEMBERSHIPS, COLLECTION_FOLLOWING] {
+        let rule = host.build_rule(
+            acc,
+            ReconciliationMode::Conservative,
+            None,
+            scheduled.clone(),
+        );
+        host.inventory(Action::SetRule {
+            account_id: acc,
+            collection: col.into(),
+            expected_revision: 0,
+            rule: Box::new(rule),
+        })
+        .await
+        .unwrap();
+    }
+
+    // Claim the due pull on COLLECTION_FOLLOWING (ordered before COLLECTION_MEMBERSHIPS).
+    let claim1 = host
+        .management
+        .store
+        .claim_inventory_pull(now)
+        .await
+        .unwrap()
+        .expect("claim1");
+    assert_eq!(claim1.collection, COLLECTION_FOLLOWING);
+
+    // Disable COLLECTION_FOLLOWING while pull is in flight!
+    let mut disabled1 = host.build_rule(acc, ReconciliationMode::Conservative, None, None);
+    disabled1.enabled = false;
+    let Reply::Rule(rev2) = host
+        .inventory(Action::SetRule {
+            account_id: acc,
+            collection: COLLECTION_FOLLOWING.into(),
+            expected_revision: 1,
+            rule: Box::new(disabled1),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rule");
+    };
+    assert!(!rev2.rule.enabled);
+    assert!(rev2.next_pull_at_ms.is_none());
+
+    // ListRules still reports `pull_in_flight = true`, and DeleteRule MUST still fail closed!
+    let Reply::Rules(rules_mid) = host
+        .inventory(Action::ListRules {
+            account_id: Some(acc),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rules");
+    };
+    let follow_mid = rules_mid
+        .iter()
+        .find(|r| r.collection == COLLECTION_FOLLOWING)
+        .unwrap();
+    assert!(follow_mid.pull_in_flight);
+    let del_err = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: COLLECTION_FOLLOWING.into(),
+            expected_revision: rev2.revision,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        del_err.cause.code(),
+        connectrpc::ErrorCode::FailedPrecondition
+    );
+    assert_eq!(
+        del_err.cause.primary_diagnostic(),
+        "inventory/delete_rule_in_flight_pull"
+    );
+
+    // Complete the in-flight pull -> clears pull_command AND MUST keep next_pull_at_ms = None!
+    host.management
+        .store
+        .complete_inventory_pull(claim1, now + 1000, None)
+        .await
+        .unwrap();
+    let follow_done = host
+        .management
+        .store
+        .inventory_rule(acc, COLLECTION_FOLLOWING)
+        .await
+        .unwrap();
+    assert!(
+        follow_done.next_pull_at_ms.is_none(),
+        "completing an in-flight pull must not re-arm a disabled rule"
+    );
+    // DeleteRule now succeeds cleanly!
+    let Reply::RuleDeleted = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: COLLECTION_FOLLOWING.into(),
+            expected_revision: rev2.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::RuleDeleted");
+    };
+
+    // Repeat with `defer_inventory_pull` on COLLECTION_MEMBERSHIPS disabled mid-flight:
+    // defer MUST clear pull_command and keep next_pull_at_ms = None so claim never hits Schema!
+    let claim2 = host
+        .management
+        .store
+        .claim_inventory_pull(now)
+        .await
+        .unwrap()
+        .expect("claim2");
+    assert_eq!(claim2.collection, COLLECTION_MEMBERSHIPS);
+    let mut disabled2 = host.build_rule(acc, ReconciliationMode::Conservative, None, None);
+    disabled2.enabled = false;
+    let Reply::Rule(mem_rev2) = host
+        .inventory(Action::SetRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: 1,
+            rule: Box::new(disabled2),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rule");
+    };
+    host.management
+        .store
+        .defer_inventory_pull(&claim2, now + 2000)
+        .await
+        .unwrap();
+    assert!(
+        host.management
+            .store
+            .claim_inventory_pull(now + 10_000)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let Reply::RuleDeleted = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: mem_rev2.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::RuleDeleted");
+    };
+
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+/// P1-8 regression: Deleting and recreating `(account_id, collection)` MUST advance the rule
+/// revision monotonically past the deleted revision so stale `DeleteRule(expected_revision = 1)`
+/// and stale staged batches targeting rev 1 BOTH fail with Conflict (no revision ABA).
+#[tokio::test(start_paused = true)]
+async fn inventory_delete_and_recreate_rule_prevents_revision_aba() {
+    let now = base_time_ms();
+    let clock = VirtualClock::new(now);
+    let mut host = VirtualHost::open(clock.clone()).await;
+
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider(state.clone(), None).await;
+
+    let acc = host.create_account(PROVIDER, "remote-p18", "P18").await;
+    host.save_credential(acc, 0, "sid=p18").await;
+    {
+        let mut s = state.lock().await;
+        s.set_page(
+            "remote-p18",
+            COLLECTION_MEMBERSHIPS,
+            vec![p::InventoryObservation::Follow {
+                target: typed_ref("creator", "creator/aba-1"),
+                label: "Creator ABA".into(),
+                target_handle: None,
+            }],
+            true,
+        );
+    }
+
+    // 1. Create rule -> revision == 1.
+    let rule_v1 = host.build_rule(acc, ReconciliationMode::Conservative, None, None);
+    let Reply::Rule(created) = host
+        .inventory(Action::SetRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: 0,
+            rule: Box::new(rule_v1.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rule");
+    };
+    assert_eq!(created.revision, 1);
+
+    // Stage & seal a batch against revision 1 (do NOT apply yet).
+    let Reply::Batch(stale_batch) = host
+        .inventory(Action::Refresh {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            page_size: 32,
+            route: direct_route(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Batch");
+    };
+    assert_eq!(stale_batch.rule_revision, 1);
+
+    // 2. Delete rule (rev 1) -> bumps durable revision floor to 1.
+    let Reply::RuleDeleted = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: 1,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::RuleDeleted");
+    };
+
+    // 3. Recreate rule with expected_revision == 0 -> new revision MUST be 2!
+    let Reply::Rule(recreated) = host
+        .inventory(Action::SetRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: 0,
+            rule: Box::new(rule_v1.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rule");
+    };
+    assert_eq!(recreated.revision, 2);
+
+    // Idempotent retry of recreate (expected_revision = 0, identical rule) replays rev 2.
+    let Reply::Rule(replayed) = host
+        .inventory(Action::SetRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: 0,
+            rule: Box::new(rule_v1.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rule");
+    };
+    assert_eq!(replayed.revision, 2);
+
+    // 4. Stale DeleteRule(expected_revision = 1) MUST fail with Conflict (Aborted).
+    let stale_delete = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stale_delete.cause.code(), connectrpc::ErrorCode::Aborted);
+
+    // 5. Stale batch staged against rev 1 MUST fail with Conflict (Aborted) on Apply!
+    let stale_apply = host
+        .inventory(Action::Apply {
+            batch_id: stale_batch.batch_id,
+            base_revision: stale_batch.base_revision,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stale_apply.cause.code(), connectrpc::ErrorCode::Aborted);
+
+    // 6. Delete rev 2 and recreate again -> monotonic revision 3.
+    let Reply::RuleDeleted = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: 2,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::RuleDeleted");
+    };
+    let Reply::Rule(recreated_v3) = host
+        .inventory(Action::SetRule {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+            expected_revision: 0,
+            rule: Box::new(rule_v1),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rule");
+    };
+    assert_eq!(recreated_v3.revision, 3);
+
+    // Offline DB check proves `KIND_INVENTORY_RULE_REVISION_FLOOR` validates cleanly.
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+/// P1-9 regression:
+/// (1) Manual `Refresh` against a valid unscheduled `CandidateOnly` rule rejects without
+///     corrupting `last_pull` to `"collection_mismatch"` and produces 0 alerts in `StatusDigest`.
+/// (2) A previously mismatched rule whose collection is restored in a live plugin descriptor
+///     produces 0 alerts in `StatusDigest` even while stale `last_pull == "collection_mismatch"`
+///     remains on disk.
+#[tokio::test(start_paused = true)]
+async fn inventory_status_digest_candidate_only_refresh_and_restored_collection() {
+    const CANDIDATE_COL: &str = "candidate_only_col";
+    const RESTORABLE_COL: &str = "restorable_remote_col";
+
+    let now = base_time_ms();
+    let clock = VirtualClock::new(now);
+    let mut host = VirtualHost::open(clock.clone()).await;
+
+    let state_v1 = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider_with_collections(
+        state_v1,
+        vec![
+            p::InventoryCollection {
+                id: COLLECTION_MEMBERSHIPS.into(),
+                mode: p::InventoryMode::Remote,
+            },
+            p::InventoryCollection {
+                id: CANDIDATE_COL.into(),
+                mode: p::InventoryMode::CandidateOnly,
+            },
+            p::InventoryCollection {
+                id: RESTORABLE_COL.into(),
+                mode: p::InventoryMode::Remote,
+            },
+        ],
+        None,
+    )
+    .await;
+
+    let acc = host.create_account(PROVIDER, "remote-p19", "P19").await;
+    host.save_credential(acc, 0, "sid=p19").await;
+
+    let candidate_rule = host.build_rule(acc, ReconciliationMode::Conservative, None, None);
+    host.inventory(Action::SetRule {
+        account_id: acc,
+        collection: CANDIDATE_COL.into(),
+        expected_revision: 0,
+        rule: Box::new(candidate_rule),
+    })
+    .await
+    .unwrap();
+
+    let restorable_rule = host.build_rule(
+        acc,
+        ReconciliationMode::Conservative,
+        None,
+        Some(ScheduledPull {
+            interval_secs: 3600,
+            page_size: 32,
+            route: direct_route(),
+        }),
+    );
+    host.inventory(Action::SetRule {
+        account_id: acc,
+        collection: RESTORABLE_COL.into(),
+        expected_revision: 0,
+        rule: Box::new(restorable_rule),
+    })
+    .await
+    .unwrap();
+
+    // (1) Manual Refresh on a valid unscheduled CandidateOnly rule fails with Unimplemented
+    //     WITHOUT setting `last_pull = "collection_mismatch"`, and StatusDigest has 0 alerts.
+    let refresh_err = host
+        .inventory(Action::Refresh {
+            account_id: acc,
+            collection: CANDIDATE_COL.into(),
+            page_size: 32,
+            route: direct_route(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refresh_err.cause.code(),
+        connectrpc::ErrorCode::Unimplemented
+    );
+    let candidate_after = host
+        .management
+        .store
+        .inventory_rule(acc, CANDIDATE_COL)
+        .await
+        .unwrap();
+    assert_eq!(candidate_after.last_pull, None);
+    let digest_after_cand_refresh = host
+        .management
+        .status_digest(StatusDigestRequest::default())
+        .await
+        .unwrap();
+    assert!(digest_after_cand_refresh.inventory_rule_alerts.is_empty());
+
+    // (2) Upgrade plugin to v2 removing `restorable_remote_col` -> Refresh stamps
+    //     `last_pull = "collection_mismatch"` and StatusDigest reports 1 alert.
+    let state_v2 = Arc::new(Mutex::new(MockState::new(
+        PROVIDER,
+        "fixture-p19-v2",
+        false,
+    )));
+    host.management.remove_plugin(PROVIDER).await.unwrap();
+    host.attach_provider_with_collections(
+        state_v2,
+        vec![
+            p::InventoryCollection {
+                id: COLLECTION_MEMBERSHIPS.into(),
+                mode: p::InventoryMode::Remote,
+            },
+            p::InventoryCollection {
+                id: CANDIDATE_COL.into(),
+                mode: p::InventoryMode::CandidateOnly,
+            },
+        ],
+        None,
+    )
+    .await;
+    let mismatch_err = host
+        .inventory(Action::Refresh {
+            account_id: acc,
+            collection: RESTORABLE_COL.into(),
+            page_size: 32,
+            route: direct_route(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mismatch_err.cause.code(),
+        connectrpc::ErrorCode::FailedPrecondition
+    );
+    assert_eq!(
+        host.management
+            .store
+            .inventory_rule(acc, RESTORABLE_COL)
+            .await
+            .unwrap()
+            .last_pull
+            .as_deref(),
+        Some(inventory::COLLECTION_MISMATCH_STATUS)
+    );
+    let digest_v2 = host
+        .management
+        .status_digest(StatusDigestRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(digest_v2.inventory_rule_alerts.len(), 1);
+    assert_eq!(
+        digest_v2.inventory_rule_alerts[0].collection,
+        RESTORABLE_COL
+    );
+
+    // (3) Upgrade plugin to v3 restoring `restorable_remote_col` as Remote -> even though
+    //     persisted `last_pull` is still `"collection_mismatch"`, live descriptor support wins
+    //     and StatusDigest produces 0 alerts!
+    let state_v3 = Arc::new(Mutex::new(MockState::new(
+        PROVIDER,
+        "fixture-p19-v3",
+        false,
+    )));
+    host.management.remove_plugin(PROVIDER).await.unwrap();
+    host.attach_provider_with_collections(
+        state_v3,
+        vec![
+            p::InventoryCollection {
+                id: COLLECTION_MEMBERSHIPS.into(),
+                mode: p::InventoryMode::Remote,
+            },
+            p::InventoryCollection {
+                id: CANDIDATE_COL.into(),
+                mode: p::InventoryMode::CandidateOnly,
+            },
+            p::InventoryCollection {
+                id: RESTORABLE_COL.into(),
+                mode: p::InventoryMode::Remote,
+            },
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        host.management
+            .store
+            .inventory_rule(acc, RESTORABLE_COL)
+            .await
+            .unwrap()
+            .last_pull
+            .as_deref(),
+        Some(inventory::COLLECTION_MISMATCH_STATUS)
+    );
+    let Reply::Rules(rules_v3) = host
+        .inventory(Action::ListRules {
+            account_id: Some(acc),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rules");
+    };
+    let restored = rules_v3
+        .iter()
+        .find(|r| r.collection == RESTORABLE_COL)
+        .unwrap();
+    assert!(restored.collection_supported);
+    assert!(restored.mismatch_reason.is_none());
+    let digest_v3 = host
+        .management
+        .status_digest(StatusDigestRequest::default())
+        .await
+        .unwrap();
+    assert!(
+        digest_v3.inventory_rule_alerts.is_empty(),
+        "restored collection must produce 0 alerts in StatusDigest, got {:?}",
+        digest_v3.inventory_rule_alerts
+    );
+
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+/// P1-10 regression: Keyset pagination in `list_persisted_inventory_rules_chunked` traverses
+/// every `(account_id, collection)` chunk without silent truncation across chunk boundaries,
+/// exact chunk-multiple totals, account filters, and workspace filters.
+#[tokio::test(start_paused = true)]
+async fn inventory_list_persisted_rules_keyset_pagination_returns_all_rules_across_chunks() {
+    const SECOND_SPACE: &str = "w3a-pagination-space";
+    const COLS: [&str; 4] = ["col_a", "col_b", "col_c", "col_d"];
+
+    let now = base_time_ms();
+    let clock = VirtualClock::new(now);
+    let mut host = VirtualHost::open(clock.clone()).await;
+
+    Library::local(host.owner.clone(), SECOND_SPACE)
+        .catalog()
+        .initialize()
+        .await
+        .unwrap();
+
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider_with_collections(
+        state,
+        COLS.iter()
+            .map(|id| p::InventoryCollection {
+                id: (*id).into(),
+                mode: p::InventoryMode::Remote,
+            })
+            .collect(),
+        None,
+    )
+    .await;
+
+    let acc1 = host
+        .create_account(PROVIDER, "remote-p110-1", "P110-1")
+        .await;
+    host.save_credential(acc1, 0, "sid=p110-1").await;
+    let acc2 = host
+        .create_account(PROVIDER, "remote-p110-2", "P110-2")
+        .await;
+    host.save_credential(acc2, 0, "sid=p110-2").await;
+
+    let plan = [
+        (acc1, "col_a", SPACE),
+        (acc1, "col_b", SECOND_SPACE),
+        (acc1, "col_c", SPACE),
+        (acc1, "col_d", SECOND_SPACE),
+        (acc2, "col_a", SECOND_SPACE),
+        (acc2, "col_b", SPACE),
+        (acc2, "col_c", SECOND_SPACE),
+    ];
+    for (account_id, collection, ws) in plan {
+        let mut rule = host.build_rule(account_id, ReconciliationMode::Conservative, None, None);
+        rule.workspace_id = ws.into();
+        host.inventory(Action::SetRule {
+            account_id,
+            collection: collection.into(),
+            expected_revision: 0,
+            rule: Box::new(rule),
+        })
+        .await
+        .unwrap();
+    }
+
+    let mut expected_all: Vec<(String, String, String)> = plan
+        .iter()
+        .map(|(a, c, w)| (a.to_string(), (*c).to_owned(), (*w).to_owned()))
+        .collect();
+    expected_all.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
+
+    for chunk_size in [1u64, 2, 3, 7, 16] {
+        let all = host
+            .management
+            .store
+            .list_persisted_inventory_rules_chunked(None, None, false, chunk_size)
+            .await
+            .unwrap();
+        let got_all: Vec<(String, String, String)> = all
+            .iter()
+            .map(|r| {
+                (
+                    r.account_id.to_string(),
+                    r.collection.clone(),
+                    r.workspace_id.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(got_all, expected_all, "chunk_size={chunk_size}");
+
+        let ws2 = host
+            .management
+            .store
+            .list_persisted_inventory_rules_chunked(None, Some(SECOND_SPACE), false, chunk_size)
+            .await
+            .unwrap();
+        let expected_ws2: Vec<_> = expected_all
+            .iter()
+            .filter(|(_, _, w)| w == SECOND_SPACE)
+            .cloned()
+            .collect();
+        let got_ws2: Vec<_> = ws2
+            .iter()
+            .map(|r| {
+                (
+                    r.account_id.to_string(),
+                    r.collection.clone(),
+                    r.workspace_id.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(got_ws2, expected_ws2, "ws2 chunk_size={chunk_size}");
+
+        let only_acc1 = host
+            .management
+            .store
+            .list_persisted_inventory_rules_chunked(Some(acc1), None, false, chunk_size)
+            .await
+            .unwrap();
+        let expected_acc1: Vec<_> = expected_all
+            .iter()
+            .filter(|(a, _, _)| *a == acc1.to_string())
+            .cloned()
+            .collect();
+        let got_acc1: Vec<_> = only_acc1
+            .iter()
+            .map(|r| {
+                (
+                    r.account_id.to_string(),
+                    r.collection.clone(),
+                    r.workspace_id.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(got_acc1, expected_acc1, "acc1 chunk_size={chunk_size}");
+    }
+
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
 mod artifact_pins;
 mod target_overrides;

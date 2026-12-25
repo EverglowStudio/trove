@@ -175,16 +175,32 @@ pub(super) async fn apply_target_overrides_in(
     Ok(())
 }
 
-async fn target_disabled_in(
+enum RuleOptOutState {
+    Allowed,
+    ExplicitlyDisabled,
+    MissingRule,
+}
+
+async fn target_opt_out_state_in(
     tx: &DatabaseTransaction,
     account_id: Uuid,
     collection: &str,
     target_key: &str,
-) -> Result<bool> {
-    Ok(super::publication::read_rule(tx, account_id, collection)
-        .await?
-        .and_then(|receipt| receipt.rule.auto_cancel)
-        .is_some_and(|policy| policy.explicitly_disabled(target_key)))
+) -> Result<RuleOptOutState> {
+    let Some(receipt) = super::publication::read_rule(tx, account_id, collection).await? else {
+        // Fail closed: without the originating rule row we cannot prove an explicit target
+        // opt-out was absent.
+        return Ok(RuleOptOutState::MissingRule);
+    };
+    if receipt
+        .rule
+        .auto_cancel
+        .is_some_and(|policy| policy.explicitly_disabled(target_key))
+    {
+        Ok(RuleOptOutState::ExplicitlyDisabled)
+    } else {
+        Ok(RuleOptOutState::Allowed)
+    }
 }
 
 fn membership_eligible_charge_ms(membership: &p::Membership, now_ms: i64) -> Option<i64> {
@@ -538,8 +554,10 @@ impl ManagementStore {
                 &terms.membership,
             )
             .await?;
-            // A worker may have fetched the pending effect before SetRule removed it.
-            if target_disabled_in(
+            // A worker may have fetched the pending effect before SetRule disabled the target
+            // or before the rule was deleted. Fail closed when the rule is missing, the target
+            // is opted out, or the pending candidate effect no longer exists.
+            match target_opt_out_state_in(
                 &tx,
                 access.account.id,
                 &authoritative_collection,
@@ -547,7 +565,42 @@ impl ManagementStore {
             )
             .await?
             {
-                return Err(Error::Invalid(TARGET_DISABLED));
+                RuleOptOutState::Allowed => {}
+                RuleOptOutState::ExplicitlyDisabled => {
+                    return Err(Error::Invalid(TARGET_DISABLED));
+                }
+                RuleOptOutState::MissingRule => {
+                    return Err(Error::Invalid("missing_inventory_rule"));
+                }
+            }
+            if let Some(effect_key) = pending_effect_key {
+                let Some(effect) =
+                    records::read_pending_effect_in(&tx, &access.provider.provider_id, effect_key)
+                        .await?
+                else {
+                    return Err(Error::Invalid("stale_auto_cancel_candidate"));
+                };
+                let matches_candidate = matches!(
+                    &effect.payload,
+                    records::PendingInventoryEffectPayload::AutoCancelCandidate {
+                        workspace_id: eff_ws,
+                        provider_id: eff_provider,
+                        account_id: eff_account,
+                        collection: eff_collection,
+                        membership: eff_membership,
+                        billing_cycle_at_ms: eff_cycle,
+                        ..
+                    } if eff_ws == workspace_id
+                        && eff_provider == &access.provider.provider_id
+                        && eff_account == &account_id
+                        && eff_collection == &authoritative_collection
+                        && eff_membership.key.target.key == *target_key
+                        && eff_membership.key.plan.key == *plan_key
+                        && *eff_cycle == charge_ms
+                );
+                if !matches_candidate {
+                    return Err(Error::Invalid("stale_auto_cancel_candidate"));
+                }
             }
             if let Some(existing) = records::read_inventory_auto_cancel_in(
                 &tx,
@@ -1728,15 +1781,31 @@ impl ManagementStore {
                         AutoCancelFenceOutcome::AlreadyTerminal(res),
                     ));
                 };
-                if target_disabled_in(&tx, access.account.id, &assoc.collection, &res.target_key)
-                    .await?
+                match target_opt_out_state_in(
+                    &tx,
+                    access.account.id,
+                    &assoc.collection,
+                    &res.target_key,
+                )
+                .await?
                 {
-                    res.state = AutoCancelState::Revoked;
-                    res.revoked_reason = Some(TARGET_DISABLED.into());
-                    records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &res).await?;
-                    return Ok(AttemptOutcome::Done(
-                        AutoCancelFenceOutcome::AlreadyTerminal(res),
-                    ));
+                    RuleOptOutState::Allowed => {}
+                    RuleOptOutState::ExplicitlyDisabled => {
+                        res.state = AutoCancelState::Revoked;
+                        res.revoked_reason = Some(TARGET_DISABLED.into());
+                        records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &res).await?;
+                        return Ok(AttemptOutcome::Done(
+                            AutoCancelFenceOutcome::AlreadyTerminal(res),
+                        ));
+                    }
+                    RuleOptOutState::MissingRule => {
+                        res.state = AutoCancelState::Alerted;
+                        res.alert = Some("missing_inventory_rule".into());
+                        records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &res).await?;
+                        return Ok(AttemptOutcome::Done(
+                            AutoCancelFenceOutcome::AlreadyTerminal(res),
+                        ));
+                    }
                 }
                 if assoc.item_id != item_id || assoc.created_config_fingerprint != expected_fp {
                     res.state = AutoCancelState::Alerted;

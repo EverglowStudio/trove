@@ -8,7 +8,6 @@ use crate::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
-    sea_query::Expr,
 };
 
 pub(crate) struct PullClaim {
@@ -172,16 +171,27 @@ impl ManagementStore {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
-            rule::Entity::update_many()
-                .col_expr(
-                    rule::Column::NextPullAtMs,
-                    Expr::value(now.saturating_add(2_000)),
-                )
-                .filter(rule::Column::AccountId.eq(claim.account_id.to_string()))
-                .filter(rule::Column::Collection.eq(&claim.collection))
-                .filter(rule::Column::PullCommand.eq(claim.command_id.to_string()))
-                .exec(&tx)
-                .await?;
+            let id = claim.command_id.to_string();
+            let Some(row) =
+                rule::Entity::find_by_id((claim.account_id.to_string(), claim.collection.clone()))
+                    .one(&tx)
+                    .await?
+                    .filter(|row| row.pull_command.as_deref() == Some(&id))
+            else {
+                return Ok(());
+            };
+            let current_rule: PublicationRule = decode(&row.payload)?;
+            if !current_rule.enabled || current_rule.pull.is_none() {
+                super::reconcile::discard_unfinished_pull(&tx, claim).await?;
+                let mut update = row.into_active_model();
+                update.next_pull_at_ms = Set(None);
+                update.pull_command = Set(None);
+                update.update(&tx).await?;
+            } else {
+                let mut update = row.into_active_model();
+                update.next_pull_at_ms = Set(Some(now.saturating_add(2_000)));
+                update.update(&tx).await?;
+            }
             Ok(())
         }
         .await;
@@ -192,6 +202,7 @@ impl ManagementStore {
         &self,
         account_id: Uuid,
         collection: &str,
+        require_scheduled_pull: bool,
     ) -> Result<()> {
         let tx = self.begin().await?;
         let result = async {
@@ -202,9 +213,12 @@ impl ManagementStore {
                     .await?
                 && row.pull_command.is_none()
             {
-                let mut update = row.into_active_model();
-                update.last_pull = Set(Some(COLLECTION_MISMATCH_STATUS.into()));
-                update.update(&tx).await?;
+                let current_rule: PublicationRule = decode(&row.payload)?;
+                if !require_scheduled_pull || current_rule.pull.is_some() {
+                    let mut update = row.into_active_model();
+                    update.last_pull = Set(Some(COLLECTION_MISMATCH_STATUS.into()));
+                    update.update(&tx).await?;
+                }
             }
             Ok(())
         }
@@ -246,24 +260,34 @@ impl ManagementStore {
             if failure.is_some() {
                 super::reconcile::discard_unfinished_pull(&tx, &claim).await?;
             }
+            let current_rule: PublicationRule = decode(&row.payload)?;
+            let still_scheduled = current_rule.enabled && current_rule.pull.is_some();
             // If a newer credential revision arrived while this pull was in flight, keep the
             // rule immediately due so the new credential revision gets its own fresh pull.
             let pending_wake_rev =
                 crate::store::records::read_account_identity_state_in(&tx, &account_str)
                     .await?
                     .map_or(0, |s| s.wake_credential_revision);
-            let needs_immediate_repull = pending_wake_rev > claim.credential_revision
+            let needs_immediate_repull = still_scheduled
+                && pending_wake_rev > claim.credential_revision
                 && failure.is_none_or(|(_, decision)| !decision.provider_delay);
-            let due = if needs_immediate_repull {
-                now
+            let next_pull_at_ms = if !still_scheduled {
+                None
+            } else if needs_immediate_repull {
+                Some(now)
             } else {
-                now.saturating_add(failure.map_or(
-                    i64::from(claim.pull.interval_secs) * 1000,
-                    |(_, decision)| decision.wait_ms,
+                let interval_secs = current_rule
+                    .pull
+                    .as_ref()
+                    .map_or(claim.pull.interval_secs, |p| p.interval_secs);
+                Some(now.saturating_add(
+                    failure.map_or(i64::from(interval_secs) * 1000, |(_, decision)| {
+                        decision.wait_ms
+                    }),
                 ))
             };
             let mut update = row.into_active_model();
-            update.next_pull_at_ms = Set(Some(due));
+            update.next_pull_at_ms = Set(next_pull_at_ms);
             update.pull_command = Set(None);
             // Keep the provider hold distinguishable from an ordinary interval
             // when a later credential update wakes this rule, even after restart.

@@ -11,7 +11,7 @@ use crate::{
     },
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait,
     IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set, sea_query::OnConflict,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +72,8 @@ fn failed_precondition(message: &'static str) -> Error {
     ))
 }
 
+const INVENTORY_RULE_PAGE_CHUNK: u64 = 512;
+
 async fn count_active_auto_cancels_in(
     db: &impl ConnectionTrait,
     account_id: &str,
@@ -88,6 +90,26 @@ async fn count_active_auto_cancels_in(
                         | records::AutoCancelState::Pulling
                         | records::AutoCancelState::Reviewing
                 )
+        })
+        .count() as u64)
+}
+
+async fn count_pending_auto_cancel_candidates_in(
+    db: &impl ConnectionTrait,
+    account_id: &str,
+    collection: &str,
+) -> Result<u64> {
+    let effects = records::list_pending_effects_in(db, Some(account_id)).await?;
+    Ok(effects
+        .into_iter()
+        .filter(|effect| {
+            matches!(
+                &effect.payload,
+                records::PendingInventoryEffectPayload::AutoCancelCandidate {
+                    collection: eff_col,
+                    ..
+                } if eff_col == collection
+            )
         })
         .count() as u64)
 }
@@ -177,31 +199,68 @@ impl ManagementStore {
         workspace_id: Option<&str>,
         include_cleanup_counts: bool,
     ) -> Result<Vec<PersistedInventoryRule>> {
+        self.list_persisted_inventory_rules_chunked(
+            account_id,
+            workspace_id,
+            include_cleanup_counts,
+            INVENTORY_RULE_PAGE_CHUNK,
+        )
+        .await
+    }
+
+    pub(crate) async fn list_persisted_inventory_rules_chunked(
+        &self,
+        account_id: Option<Uuid>,
+        workspace_id: Option<&str>,
+        include_cleanup_counts: bool,
+        chunk_size: u64,
+    ) -> Result<Vec<PersistedInventoryRule>> {
         if let Some(id) = account_id
             && id.is_nil()
         {
             return Err(Error::Invalid("account identity"));
         }
-        let mut query = rule::Entity::find()
-            .order_by_asc(rule::Column::AccountId)
-            .order_by_asc(rule::Column::Collection)
-            .limit(MAX_INVENTORY_ROWS as u64);
-        if let Some(id) = account_id {
-            query = query.filter(rule::Column::AccountId.eq(id.to_string()));
+        if chunk_size == 0 {
+            return Err(Error::Invalid("inventory rule page chunk size"));
         }
-        let rows = query.all(&self.connection).await?;
+        let account_filter = account_id.map(|id| id.to_string());
         let mut providers = BTreeMap::<String, String>::new();
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let parsed: PublicationRule = decode(&row.payload)?;
-            if let Some(expected_ws) = workspace_id
-                && parsed.workspace_id != expected_ws
-            {
-                continue;
+        let mut out = Vec::new();
+        let mut cursor: Option<(String, String)> = None;
+        loop {
+            let mut query = rule::Entity::find()
+                .order_by_asc(rule::Column::AccountId)
+                .order_by_asc(rule::Column::Collection)
+                .limit(chunk_size);
+            if let Some(ref owner) = account_filter {
+                query = query.filter(rule::Column::AccountId.eq(owner.clone()));
             }
-            let account_uuid = Uuid::parse_str(&row.account_id).map_err(|_| Error::Schema)?;
-            let provider_id =
-                match providers.get(&row.account_id) {
+            if let Some((ref last_account, ref last_collection)) = cursor {
+                query = query.filter(
+                    Condition::any()
+                        .add(rule::Column::AccountId.gt(last_account.clone()))
+                        .add(
+                            Condition::all()
+                                .add(rule::Column::AccountId.eq(last_account.clone()))
+                                .add(rule::Column::Collection.gt(last_collection.clone())),
+                        ),
+                );
+            }
+            let rows = query.all(&self.connection).await?;
+            let page_len = rows.len() as u64;
+            let Some(last) = rows.last() else {
+                break;
+            };
+            cursor = Some((last.account_id.clone(), last.collection.clone()));
+            for row in rows {
+                let parsed: PublicationRule = decode(&row.payload)?;
+                if let Some(expected_ws) = workspace_id
+                    && parsed.workspace_id != expected_ws
+                {
+                    continue;
+                }
+                let account_uuid = Uuid::parse_str(&row.account_id).map_err(|_| Error::Schema)?;
+                let provider_id = match providers.get(&row.account_id) {
                     Some(provider) => provider.clone(),
                     None => {
                         let provider =
@@ -219,38 +278,42 @@ impl ManagementStore {
                         provider
                     }
                 };
-            let (active_auto_cancel_count, pending_billing_fence_count) = if include_cleanup_counts
-            {
-                (
-                    count_active_auto_cancels_in(
-                        &self.connection,
-                        &row.account_id,
-                        &row.collection,
-                    )
-                    .await?,
-                    count_pending_billing_fences_in(
-                        &self.connection,
-                        account_uuid,
-                        &row.collection,
-                    )
-                    .await?,
-                )
-            } else {
-                (0, 0)
-            };
-            out.push(PersistedInventoryRule {
-                account_id: account_uuid,
-                provider_id,
-                workspace_id: parsed.workspace_id.clone(),
-                collection: row.collection,
-                revision: u64::try_from(row.revision).map_err(|_| Error::Schema)?,
-                rule: parsed,
-                next_pull_at_ms: row.next_pull_at_ms,
-                last_pull: row.last_pull,
-                pull_in_flight: row.pull_command.is_some(),
-                active_auto_cancel_count,
-                pending_billing_fence_count,
-            });
+                let (active_auto_cancel_count, pending_billing_fence_count) =
+                    if include_cleanup_counts {
+                        (
+                            count_active_auto_cancels_in(
+                                &self.connection,
+                                &row.account_id,
+                                &row.collection,
+                            )
+                            .await?,
+                            count_pending_billing_fences_in(
+                                &self.connection,
+                                account_uuid,
+                                &row.collection,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                out.push(PersistedInventoryRule {
+                    account_id: account_uuid,
+                    provider_id,
+                    workspace_id: parsed.workspace_id.clone(),
+                    collection: row.collection,
+                    revision: u64::try_from(row.revision).map_err(|_| Error::Schema)?,
+                    rule: parsed,
+                    next_pull_at_ms: row.next_pull_at_ms,
+                    last_pull: row.last_pull,
+                    pull_in_flight: row.pull_command.is_some(),
+                    active_auto_cancel_count,
+                    pending_billing_fence_count,
+                });
+            }
+            if page_len < chunk_size {
+                break;
+            }
         }
         Ok(out)
     }
@@ -288,6 +351,20 @@ impl ManagementStore {
             if count_active_auto_cancels_in(&tx, &owner, collection).await? > 0 {
                 return Err(failed_precondition(DELETE_RULE_ACTIVE_AUTO_CANCELS));
             }
+            if count_pending_auto_cancel_candidates_in(&tx, &owner, collection).await? > 0 {
+                return Err(failed_precondition(
+                    DELETE_RULE_PENDING_AUTO_CANCEL_CANDIDATES,
+                ));
+            }
+            // Persist a monotonic revision floor so recreating `(account_id, collection)` cannot
+            // reuse any deleted revision and match stale DeleteRule or staged batch revisions.
+            records::bump_inventory_rule_revision_floor_in(
+                &tx,
+                &owner,
+                collection,
+                current_revision,
+            )
+            .await?;
             rule::Entity::delete_by_id((owner, collection.to_owned()))
                 .exec(&tx)
                 .await?;
@@ -379,10 +456,14 @@ impl ManagementStore {
             if require_existing_disable && (prior.is_none() || rule.enabled) {
                 return Err(Error::Invalid("unknown inventory rule collection"));
             }
+            let revision_floor =
+                records::read_inventory_rule_revision_floor_in(&tx, &account, collection).await?;
+            let expected_created_revision = revision_floor.checked_add(1).ok_or(Error::Capacity)?;
             if let Some(prior) = &prior
                 && prior.rule == rule
                 && (prior.revision == expected_revision
-                    || prior.revision.checked_sub(1) == Some(expected_revision))
+                    || prior.revision.checked_sub(1) == Some(expected_revision)
+                    || (expected_revision == 0 && prior.revision == expected_created_revision))
             {
                 return Ok(prior.clone());
             }
@@ -399,12 +480,21 @@ impl ManagementStore {
                 )
                 .await?;
             }
-            let revision = expected_revision.checked_add(1).ok_or(Error::Capacity)?;
+            let revision = match &prior {
+                Some(prior) => prior
+                    .revision
+                    .max(revision_floor)
+                    .checked_add(1)
+                    .ok_or(Error::Capacity)?,
+                None => expected_created_revision,
+            };
             let next_pull_at_ms = if rule.enabled && rule.pull.is_some() {
                 Some(self.now_ms())
             } else {
                 None
             };
+            // Preserve any in-flight `pull_command` when updating an existing rule so
+            // `DeleteRule` cannot bypass the in-flight pull guard after disabling the rule.
             rule::Entity::insert(rule::ActiveModel {
                 account_id: Set(account),
                 collection: Set(collection.into()),
@@ -420,7 +510,6 @@ impl ManagementStore {
                         rule::Column::Revision,
                         rule::Column::Payload,
                         rule::Column::NextPullAtMs,
-                        rule::Column::PullCommand,
                         rule::Column::LastPull,
                     ])
                     .to_owned(),
@@ -547,32 +636,94 @@ impl ManagementStore {
                 } else {
                     (InventoryAssociationOwnership::Reused, false, None)
                 };
-                let created_config_fingerprint = item
+                let live_config_fingerprint = item
                     .subscription
                     .security_config_fingerprint()
                     .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
-                let meta = InventoryAssociationMeta {
-                    version: 1,
-                    workspace_id: row.workspace_id.clone(),
-                    provider_id: provider_id.clone(),
-                    account_id: row.account_id.clone(),
-                    collection: row.collection.clone(),
-                    rule_revision,
-                    target: row.target.clone(),
-                    target_key: draft.external_id.value.clone(),
-                    item_id: item.item_id.clone(),
-                    created_config_revision: item.revision,
-                    created_config_fingerprint,
-                    ownership,
-                    conflict,
-                    conflicting_account_id,
-                    display_name,
-                    author_username,
-                };
                 verified_targets.insert(row.target.clone());
                 let tx = self.begin().await?;
                 let result = async {
                     Self::lock(&tx).await?;
+                    let existing_assoc = association::Entity::find_by_id((
+                        row.account_id.clone(),
+                        row.collection.clone(),
+                        row.target.clone(),
+                    ))
+                    .one(&tx)
+                    .await?;
+                    let prior = records::read_inventory_association_meta_in(
+                        &tx,
+                        &row.workspace_id,
+                        &provider_id,
+                        &row.account_id,
+                        &row.collection,
+                        &row.target,
+                    )
+                    .await?;
+                    if let Some(existing) = &existing_assoc
+                        && existing.workspace_id == row.workspace_id
+                        && existing.item_id == item.item_id
+                        && prior.is_none()
+                    {
+                        return Err(Error::Schema);
+                    }
+                    if let Some(existing) = &existing_assoc
+                        && existing.workspace_id != row.workspace_id
+                    {
+                        records::delete_inventory_association_meta_in(
+                            &tx,
+                            &existing.workspace_id,
+                            &provider_id,
+                            &row.account_id,
+                            &row.collection,
+                            &row.target,
+                        )
+                        .await?;
+                    }
+                    // Never overwrite an established association's baseline security fingerprint
+                    // or creation revision if an older batch replays after a later batch and a
+                    // live Catalog edit.
+                    let matching_prior = prior.as_ref().filter(|m| m.item_id == item.item_id);
+                    let preserved_ownership = if conflict {
+                        ownership
+                    } else if let Some(prior_meta) = matching_prior {
+                        match prior_meta.ownership {
+                            InventoryAssociationOwnership::RuleCreated => {
+                                InventoryAssociationOwnership::RuleCreated
+                            }
+                            _ => ownership,
+                        }
+                    } else {
+                        ownership
+                    };
+                    let meta = InventoryAssociationMeta {
+                        version: 1,
+                        workspace_id: row.workspace_id.clone(),
+                        provider_id: provider_id.clone(),
+                        account_id: row.account_id.clone(),
+                        collection: row.collection.clone(),
+                        rule_revision: matching_prior
+                            .map(|m| m.rule_revision)
+                            .unwrap_or(rule_revision),
+                        target: row.target.clone(),
+                        target_key: draft.external_id.value.clone(),
+                        item_id: item.item_id.clone(),
+                        created_config_revision: matching_prior
+                            .map(|m| m.created_config_revision)
+                            .unwrap_or(item.revision),
+                        created_config_fingerprint: matching_prior
+                            .map(|m| m.created_config_fingerprint.clone())
+                            .unwrap_or_else(|| live_config_fingerprint.clone()),
+                        ownership: preserved_ownership,
+                        conflict,
+                        conflicting_account_id: conflicting_account_id.clone(),
+                        display_name: display_name
+                            .clone()
+                            .or_else(|| matching_prior.and_then(|m| m.display_name.clone())),
+                        author_username: author_username
+                            .clone()
+                            .or_else(|| matching_prior.and_then(|m| m.author_username.clone())),
+                    };
                     association::Entity::insert(association::ActiveModel {
                         account_id: Set(row.account_id.clone()),
                         collection: Set(row.collection.clone()),
@@ -611,9 +762,10 @@ impl ManagementStore {
             }
         }
 
-        // Recheck every pre-existing association (including legacy v17 links without
-        // inventory-association-meta) against the live Catalog binding so account moves,
-        // anonymous bindings, node moves, or deleted items mark conflict and block pulls/cancel.
+        // Recheck every pre-existing association against the live Catalog binding so account
+        // moves, anonymous bindings, node moves, or deleted items mark conflict and block
+        // pulls/cancel. Persisted associations must carry their baseline InventoryAssociationMeta;
+        // missing metadata fails closed instead of synthesizing a baseline from live config.
         let existing_associations = association::Entity::find()
             .filter(association::Column::AccountId.eq(&account_id))
             .filter(association::Column::Collection.eq(&collection))
@@ -663,8 +815,9 @@ impl ManagementStore {
                 &collection,
                 &assoc.target,
             )
-            .await?;
-            let (meta_opt, conflict) = match live {
+            .await?
+            .ok_or(Error::Schema)?;
+            let (meta, conflict) = match live {
                 Some(item) => {
                     let item_account = item.subscription.config.account_ref.as_deref();
                     let account_conflict = item_account != Some(account_id.as_str());
@@ -690,23 +843,13 @@ impl ManagementStore {
                     } else if binding_conflict {
                         (InventoryAssociationOwnership::Reused, true, None)
                     } else {
-                        let preserved = prior
-                            .as_ref()
-                            .map(|m| match m.ownership {
-                                InventoryAssociationOwnership::RuleCreated => {
-                                    InventoryAssociationOwnership::RuleCreated
-                                }
-                                _ => InventoryAssociationOwnership::Reused,
-                            })
-                            .unwrap_or(InventoryAssociationOwnership::Reused);
+                        let preserved = match prior.ownership {
+                            InventoryAssociationOwnership::RuleCreated => {
+                                InventoryAssociationOwnership::RuleCreated
+                            }
+                            _ => InventoryAssociationOwnership::Reused,
+                        };
                         (preserved, false, None)
-                    };
-                    let created_config_fingerprint = match prior.as_ref() {
-                        Some(m) => m.created_config_fingerprint.clone(),
-                        None => item
-                            .subscription
-                            .security_config_fingerprint()
-                            .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?,
                     };
                     let meta = InventoryAssociationMeta {
                         version: 1,
@@ -714,44 +857,32 @@ impl ManagementStore {
                         provider_id: provider_id.clone(),
                         account_id: account_id.clone(),
                         collection: collection.clone(),
-                        rule_revision: prior
-                            .as_ref()
-                            .map(|m| m.rule_revision)
-                            .unwrap_or(rule_revision),
+                        rule_revision: prior.rule_revision,
                         target: assoc.target.clone(),
                         target_key,
                         item_id: assoc.item_id.clone(),
-                        created_config_revision: prior
-                            .as_ref()
-                            .map(|m| m.created_config_revision)
-                            .unwrap_or(item.revision),
-                        created_config_fingerprint,
+                        created_config_revision: prior.created_config_revision,
+                        created_config_fingerprint: prior.created_config_fingerprint,
                         ownership,
                         conflict,
                         conflicting_account_id,
-                        display_name: obs_name
-                            .or_else(|| prior.as_ref().and_then(|m| m.display_name.clone())),
-                        author_username: obs_handle
-                            .or_else(|| prior.as_ref().and_then(|m| m.author_username.clone())),
+                        display_name: obs_name.or(prior.display_name),
+                        author_username: obs_handle.or(prior.author_username),
                     };
-                    (Some(meta), conflict)
+                    (meta, conflict)
                 }
                 None => {
-                    let meta = prior.map(|mut existing| {
-                        existing.ownership = InventoryAssociationOwnership::Reused;
-                        existing.conflict = true;
-                        existing.conflicting_account_id = None;
-                        existing
-                    });
-                    (meta, true)
+                    let mut existing = prior;
+                    existing.ownership = InventoryAssociationOwnership::Reused;
+                    existing.conflict = true;
+                    existing.conflicting_account_id = None;
+                    (existing, true)
                 }
             };
             let tx = self.begin().await?;
             let result = async {
                 Self::lock(&tx).await?;
-                if let Some(meta) = &meta_opt {
-                    records::upsert_inventory_association_meta_in(&tx, meta).await?;
-                }
+                records::upsert_inventory_association_meta_in(&tx, &meta).await?;
                 if conflict {
                     stop_rule_on_conflict_in(&tx, &account_id, &collection).await?;
                 }

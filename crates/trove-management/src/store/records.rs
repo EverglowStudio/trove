@@ -30,6 +30,7 @@ pub const KIND_INVENTORY_ASSOCIATION_META: &str = "inventory-association-meta";
 pub const KIND_INVENTORY_AUTO_CANCEL: &str = "inventory-auto-cancel";
 pub(crate) const KIND_INVENTORY_AUTO_CANCEL_CMD: &str = "inventory-auto-cancel-cmd";
 pub(crate) const KIND_INVENTORY_PENDING_EFFECT: &str = "inventory-pending-effect";
+pub(crate) const KIND_INVENTORY_RULE_REVISION_FLOOR: &str = "inventory-rule-revision-floor";
 pub(crate) const KIND_ACCOUNT_IDENTITY_STATE: &str = "account-identity-state";
 pub const KIND_LOCAL_MEMBER_IDENTITY: &str = "local-member-identity";
 pub const KIND_SUBSCRIPTION_PROJECTION_QUARANTINE: &str = "subscription-projection-quarantine";
@@ -1172,6 +1173,7 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
             | KIND_INVENTORY_AUTO_CANCEL
             | KIND_INVENTORY_AUTO_CANCEL_CMD
             | KIND_INVENTORY_PENDING_EFFECT
+            | KIND_INVENTORY_RULE_REVISION_FLOOR
             | KIND_ACCOUNT_IDENTITY_STATE
             | KIND_LOCAL_MEMBER_IDENTITY
             | KIND_SUBSCRIPTION_PROJECTION_QUARANTINE
@@ -1815,6 +1817,105 @@ pub(crate) fn pending_auto_cancel_candidate_key(
     ))
     .expect("auto cancel candidate key");
     blake3::hash(&encoded).to_hex().to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InventoryRuleRevisionFloor {
+    pub version: u32,
+    pub account_id: String,
+    pub collection: String,
+    pub revision_floor: u64,
+}
+
+impl InventoryRuleRevisionFloor {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        uuid(&self.account_id).map_err(|_| Error::Schema)?;
+        crate::account_inventory::collection_id(&self.collection).map_err(|_| Error::Schema)?;
+        if self.revision_floor == 0 || i64::try_from(self.revision_floor).is_err() {
+            return Err(Error::Schema);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn inventory_rule_revision_floor_remote_key(
+    account_id: &str,
+    collection: &str,
+) -> String {
+    let encoded = serde_json::to_vec(&("inventory-rule-revision-floor.v1", account_id, collection))
+        .expect("rule revision floor remote key");
+    blake3::hash(&encoded).to_hex().to_string()
+}
+
+pub(crate) async fn read_inventory_rule_revision_floor_in(
+    db: &impl ConnectionTrait,
+    account_id: &str,
+    collection: &str,
+) -> Result<u64> {
+    let remote_key = inventory_rule_revision_floor_remote_key(account_id, collection);
+    let value: Option<InventoryRuleRevisionFloor> =
+        read_ext_in(db, KIND_INVENTORY_RULE_REVISION_FLOOR, "", "", &remote_key).await?;
+    match value {
+        Some(record) => {
+            record.validate()?;
+            if record.account_id != account_id || record.collection != collection {
+                return Err(Error::Schema);
+            }
+            Ok(record.revision_floor)
+        }
+        None => Ok(0),
+    }
+}
+
+pub(crate) async fn bump_inventory_rule_revision_floor_in(
+    tx: &DatabaseTransaction,
+    account_id: &str,
+    collection: &str,
+    deleted_revision: u64,
+) -> Result<u64> {
+    let existing = read_inventory_rule_revision_floor_in(tx, account_id, collection).await?;
+    let floor = std::cmp::max(existing, deleted_revision);
+    let record = InventoryRuleRevisionFloor {
+        version: EXT_VERSION,
+        account_id: account_id.to_owned(),
+        collection: collection.to_owned(),
+        revision_floor: floor,
+    };
+    record.validate()?;
+    let remote_key = inventory_rule_revision_floor_remote_key(account_id, collection);
+    upsert_ext_in(
+        tx,
+        KIND_INVENTORY_RULE_REVISION_FLOOR,
+        "",
+        "",
+        &remote_key,
+        &record,
+    )
+    .await?;
+    Ok(floor)
+}
+
+pub(crate) async fn read_pending_effect_in(
+    db: &impl ConnectionTrait,
+    provider_id: &str,
+    effect_key: &str,
+) -> Result<Option<PendingInventoryEffect>> {
+    let value: Option<PendingInventoryEffect> = read_ext_in(
+        db,
+        KIND_INVENTORY_PENDING_EFFECT,
+        "",
+        provider_id,
+        effect_key,
+    )
+    .await?;
+    if let Some(effect) = &value {
+        effect.validate()?;
+    }
+    Ok(value)
 }
 
 pub(crate) async fn upsert_pending_effect_in(
@@ -3184,6 +3285,19 @@ pub(super) async fn validate_offline_row(
             if !row.workspace.is_empty()
                 || effect.provider_id() != row.provider
                 || effect.effect_key != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_INVENTORY_RULE_REVISION_FLOOR => {
+            let floor: InventoryRuleRevisionFloor = decode_ext(&row.payload)?;
+            floor.validate()?;
+            let expected_remote =
+                inventory_rule_revision_floor_remote_key(&floor.account_id, &floor.collection);
+            if !row.workspace.is_empty()
+                || !row.provider.is_empty()
+                || expected_remote != row.remote_key
             {
                 return Err(Error::Schema);
             }

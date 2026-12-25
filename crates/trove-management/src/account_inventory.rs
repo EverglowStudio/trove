@@ -26,6 +26,8 @@ pub const COLLECTION_MISMATCH_STATUS: &str = "collection_mismatch";
 pub(crate) const COLLECTION_MISMATCH_DIAGNOSTIC: &str = "inventory/collection_mismatch";
 pub(crate) const DELETE_RULE_IN_FLIGHT_PULL: &str = "in_flight_pull";
 pub(crate) const DELETE_RULE_ACTIVE_AUTO_CANCELS: &str = "active_auto_cancel_reservations";
+pub(crate) const DELETE_RULE_PENDING_AUTO_CANCEL_CANDIDATES: &str =
+    "pending_auto_cancel_candidates";
 pub(crate) const DELETE_RULE_PENDING_BILLING_FENCES: &str = "pending_billing_fences";
 
 impl Action {
