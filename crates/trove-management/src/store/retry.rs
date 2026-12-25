@@ -78,6 +78,35 @@ pub(crate) fn has_permission_denial_detail(label: &str) -> bool {
         .is_some_and(|detail| !detail.is_empty())
 }
 
+/// Recover the Connect error code from a persisted `plugin.rpc/<code>...` or
+/// `connect/<code>...` diagnostic label when settling a post-crash failed run.
+pub(crate) fn diagnostic_label_error_code(label: &str) -> Option<ErrorCode> {
+    let (base, _) = split_after(label);
+    let rest = base
+        .strip_prefix("plugin.rpc/")
+        .or_else(|| base.strip_prefix("connect/"))?;
+    let segment = rest.split('/').next()?;
+    match segment {
+        "canceled" | "cancelled" => Some(ErrorCode::Canceled),
+        "unknown" => Some(ErrorCode::Unknown),
+        "invalid_argument" => Some(ErrorCode::InvalidArgument),
+        "deadline_exceeded" => Some(ErrorCode::DeadlineExceeded),
+        "not_found" => Some(ErrorCode::NotFound),
+        "already_exists" => Some(ErrorCode::AlreadyExists),
+        "permission_denied" => Some(ErrorCode::PermissionDenied),
+        "resource_exhausted" => Some(ErrorCode::ResourceExhausted),
+        "failed_precondition" => Some(ErrorCode::FailedPrecondition),
+        "aborted" => Some(ErrorCode::Aborted),
+        "out_of_range" => Some(ErrorCode::OutOfRange),
+        "unimplemented" => Some(ErrorCode::Unimplemented),
+        "internal" => Some(ErrorCode::Internal),
+        "unavailable" => Some(ErrorCode::Unavailable),
+        "data_loss" => Some(ErrorCode::DataLoss),
+        "unauthenticated" => Some(ErrorCode::Unauthenticated),
+        _ => None,
+    }
+}
+
 /// Reconstruct a provider floor independently of the mutable next-check time.
 pub(crate) fn provider_wait_ms(label: &str) -> Option<i64> {
     let (base, after) = split_after(label);

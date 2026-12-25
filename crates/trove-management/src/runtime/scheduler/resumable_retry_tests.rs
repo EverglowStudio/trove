@@ -169,6 +169,7 @@ impl DemoProviderState {
 
 struct DemoPlugin {
     artifact: String,
+    metadata: Vec<u8>,
     state: Arc<Mutex<DemoProviderState>>,
 }
 
@@ -180,6 +181,7 @@ impl Plugin for DemoPlugin {
             artifact: self.artifact.clone(),
             capabilities: vec!["discover".into(), "read".into()],
             incremental_discovery: true,
+            metadata: self.metadata.clone(),
             ..Default::default()
         }
     }
@@ -616,6 +618,16 @@ impl ResumeCluster {
     }
 
     async fn attach_demo_plugin(&mut self, artifact: &str, state: Arc<Mutex<DemoProviderState>>) {
+        self.attach_demo_plugin_with_metadata(artifact, Vec::new(), state)
+            .await;
+    }
+
+    async fn attach_demo_plugin_with_metadata(
+        &mut self,
+        artifact: &str,
+        metadata: Vec<u8>,
+        state: Arc<Mutex<DemoProviderState>>,
+    ) {
         let socket = self
             .root
             .path()
@@ -623,6 +635,7 @@ impl ResumeCluster {
         let listener = UnixListener::bind(&socket).unwrap();
         let server = PluginServer::new(DemoPlugin {
             artifact: artifact.into(),
+            metadata,
             state,
         })
         .unwrap();
@@ -2044,31 +2057,40 @@ async fn drain_and_rolling_handoff_while_in_retry_wait_completes_immediately_and
         .create_subscription("source/batch", None, 3600)
         .await;
 
-    // Start the real background scheduler and wait for Attempt 1 to enter `retry_wait`.
+    // Start the real background scheduler and wait for Attempt 1 to commit `retry_wait`
+    // BEFORE reading the subscription entry's `next_check_at_ms` (avoiding cross-snapshot races).
     cluster.management.start_scheduler(SPACE);
-    let (cmd_1, due_2) = tokio::time::timeout(Duration::from_secs(10), async {
+    let cmd_1 = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let entry = cluster
+            let history = cluster
                 .management
-                .get_subscription(sub.clone())
+                .list_subscription_runs(SubscriptionHistoryRequest {
+                    key: Some(sub.clone()).into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
-            if let Some(ref cmd) = entry.runtime.active_command_id
-                && let Some(run) = cluster
-                    .management
-                    .store
-                    .subscription_run_by_command(cmd)
-                    .await
-                    .unwrap()
-                && run.state == "retry_wait"
-            {
-                return (cmd.clone(), entry.runtime.next_check_at_ms.unwrap());
+            if let Some(run) = history.runs.iter().find(|r| r.state == "retry_wait") {
+                return run.command_id.clone();
             }
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("scheduler must move attempt 1 into retry_wait");
+    let entry_at_wait = cluster
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        entry_at_wait.runtime.active_command_id.as_deref(),
+        Some(cmd_1.as_str())
+    );
+    let due_2 = entry_at_wait
+        .runtime
+        .next_check_at_ms
+        .expect("committed retry_wait must expose a durable next_check_at_ms");
 
     // 1. Drain counts must report 0 active transfers while in retry_wait.
     let counts = cluster
@@ -2148,4 +2170,1355 @@ async fn drain_and_rolling_handoff_while_in_retry_wait_completes_immediately_and
     verify_projected_media_exact_once(&cluster, "media-big", "work-big", &expected_big).await;
     assert!(staging_part_and_chunk_files(&cluster.staging_dir()).is_empty());
     let _ = cluster.close_gracefully().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p0_1_removed_plugin_while_in_retry_wait_abandons_and_reclaims_stages() {
+    let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+    let state = Arc::new(Mutex::new(DemoProviderState::new_standard_batch()));
+    let mut cluster = ResumeCluster::open(
+        tempfile::tempdir_in("/tmp").unwrap(),
+        clock.clone(),
+        BIG_BYTES as u64 + 512 * 1024,
+        None,
+    )
+    .await;
+    cluster.attach_demo_plugin("v1", state.clone()).await;
+    let sub = cluster
+        .create_subscription("source/batch", None, 3600)
+        .await;
+    let (cmd, due) = enter_retry_wait(&cluster, &state, &sub).await;
+
+    // Permanently remove the plugin while the job is retained in `retry_wait`.
+    cluster.management.remove_plugin(PROVIDER).await.unwrap();
+
+    // Checking the subscription (even while due time is still in the future) must treat
+    // the removed plugin as incompatible, abandon cleanly, and reclaim staging immediately.
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+
+    let after = cluster
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap();
+    assert!(
+        after.runtime.active_command_id.is_none(),
+        "removed plugin must abandon retry_wait rather than holding quota indefinitely"
+    );
+    let run = cluster
+        .management
+        .store
+        .subscription_run_by_command(&cmd)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, "failed");
+    assert!(run.finished_at_ms.is_some());
+    let ext = cluster
+        .management
+        .store
+        .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ext.resumable_retry.is_none());
+    assert!(ext.active_run_config.is_none());
+    assert!(
+        staging_part_and_chunk_files(&cluster.staging_dir()).is_empty(),
+        "abandoning removed-plugin retry_wait must reclaim .part/.chunks immediately"
+    );
+
+    // Also prove abandonment works when clock is already past `due` at removal time.
+    cluster.set_now(due);
+    cluster.attach_demo_plugin("v1", state.clone()).await;
+    let (cmd_2, due_2) = enter_retry_wait(&cluster, &state, &sub).await;
+    cluster.management.remove_plugin(PROVIDER).await.unwrap();
+    cluster.set_now(due_2);
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+    let after_2 = cluster.management.get_subscription(sub).await.unwrap();
+    assert!(after_2.runtime.active_command_id.is_none());
+    let run_2 = cluster
+        .management
+        .store
+        .subscription_run_by_command(&cmd_2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run_2.state, "failed");
+    assert!(run_2.finished_at_ms.is_some());
+    assert!(staging_part_and_chunk_files(&cluster.staging_dir()).is_empty());
+
+    let db_url = cluster.db_url();
+    let root = cluster.close_gracefully().await;
+    let offline = Store::open(&db_url).await.unwrap();
+    ManagementStore::check_offline(offline.connection())
+        .await
+        .unwrap();
+    offline.close().await.unwrap();
+    drop(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p1_1_crash_after_retry_attempt_failed_settles_without_redispatching() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+
+    // Part A: Crash AFTER attempt 2 durably failed with non-retryable true capacity error
+    // (no retry-after), BEFORE `finish_subscription` ran. Restart must settle & reclaim
+    // without dispatching attempt 3!
+    {
+        let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+        let state = Arc::new(Mutex::new(DemoProviderState::new_standard_batch()));
+        let mut cluster = ResumeCluster::open(
+            tempfile::tempdir_in("/tmp").unwrap(),
+            clock.clone(),
+            16 * 1024 * 1024,
+            None,
+        )
+        .await;
+        cluster.attach_demo_plugin("v1", state.clone()).await;
+        let sub = cluster
+            .create_subscription("source/batch", None, 3600)
+            .await;
+        let (cmd, due_2) = enter_retry_wait(&cluster, &state, &sub).await;
+
+        cluster.set_now(due_2);
+        let item = cluster
+            .management
+            .store
+            .library(SPACE)
+            .unwrap()
+            .catalog()
+            .subscription(sub.item_id.clone())
+            .await
+            .unwrap();
+        let run_1 = cluster
+            .management
+            .store
+            .subscription_run_by_command(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        let retrying = cluster
+            .management
+            .store
+            .resume_resumable_retry(&item, &run_1, due_2, storage::RunKind::Exclusive, None)
+            .await
+            .unwrap()
+            .expect("retry_wait -> retrying transition must succeed");
+        assert_eq!(retrying.state, "retrying");
+
+        state.lock().unwrap().push_plan(
+            "item/big",
+            ReadPlan::StreamThenError {
+                bytes_to_send: 0,
+                code: ErrorCode::ResourceExhausted,
+                retry_after_secs: None,
+                message: "quota exhausted on attempt 2",
+            },
+        );
+        let plugin = cluster
+            .management
+            .ensure_healthy_plugin(PROVIDER)
+            .await
+            .unwrap();
+        let key = store::job_key(&cmd).unwrap();
+        let handle = cluster
+            .ingest
+            .start_resumable(
+                &key,
+                plugin,
+                Arc::new(|_attempt, _stop| Box::pin(async { Ok(b"{}".to_vec()) })),
+                crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION,
+            )
+            .await
+            .unwrap();
+        let attempt_2_err = handle.wait().await.unwrap_err();
+        assert!(attempt_2_err.is_provider_failure());
+        cluster
+            .management
+            .store
+            .set_job_diagnostic(&cmd, Some("plugin.rpc/resource_exhausted"))
+            .await
+            .unwrap();
+
+        match cluster.ingest.jobs().query(&key).await.unwrap() {
+            JobRecord::Full(job) => {
+                assert_eq!(job.state, JobState::Failed);
+                assert_eq!(job.attempt, 2);
+            }
+            other => panic!("expected failed full job at attempt 2, got {other:?}"),
+        }
+
+        cluster = cluster.shutdown_for_restart(None).await;
+        cluster.attach_demo_plugin("v1", state.clone()).await;
+        let reads_before_recovery = state.lock().unwrap().recorded_reads.len();
+
+        cluster
+            .management
+            .check_subscription_for_test(SPACE, &sub.item_id)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state.lock().unwrap().recorded_reads.len(),
+            reads_before_recovery,
+            "post-crash failed attempt 2 must settle without dispatching attempt 3"
+        );
+        let after = cluster
+            .management
+            .get_subscription(sub.clone())
+            .await
+            .unwrap();
+        assert!(
+            after.runtime.active_command_id.is_none(),
+            "non-retryable crashed attempt 2 must settle permanently"
+        );
+        let settled_run = cluster
+            .management
+            .store
+            .subscription_run_by_command(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled_run.state, "failed");
+        assert!(settled_run.finished_at_ms.is_some());
+        assert!(
+            staging_part_and_chunk_files(&cluster.staging_dir()).is_empty(),
+            "settled non-retryable crashed attempt 2 must reclaim staging immediately"
+        );
+        let _ = cluster.close_gracefully().await;
+    }
+
+    // Part B: Crash AFTER attempt 2 durably failed with rate limit + retry-after: 15 (0 new bytes)
+    // BEFORE `finish_subscription`. Restart must account attempt 2 (attempts=2, zero_progress=1,
+    // last_failed_attempt=2, 2x cooldown) WITHOUT dispatching attempt 3!
+    {
+        let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+        let state = Arc::new(Mutex::new(DemoProviderState::new_standard_batch()));
+        let mut cluster = ResumeCluster::open(
+            tempfile::tempdir_in("/tmp").unwrap(),
+            clock.clone(),
+            16 * 1024 * 1024,
+            None,
+        )
+        .await;
+        cluster.attach_demo_plugin("v1", state.clone()).await;
+        let sub = cluster
+            .create_subscription("source/batch", None, 3600)
+            .await;
+        let (cmd, due_2) = enter_retry_wait(&cluster, &state, &sub).await;
+
+        cluster.set_now(due_2);
+        let item = cluster
+            .management
+            .store
+            .library(SPACE)
+            .unwrap()
+            .catalog()
+            .subscription(sub.item_id.clone())
+            .await
+            .unwrap();
+        let run_1 = cluster
+            .management
+            .store
+            .subscription_run_by_command(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = cluster
+            .management
+            .store
+            .resume_resumable_retry(&item, &run_1, due_2, storage::RunKind::Exclusive, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        state.lock().unwrap().push_plan(
+            "item/big",
+            ReadPlan::StreamThenError {
+                bytes_to_send: 0,
+                code: ErrorCode::ResourceExhausted,
+                retry_after_secs: Some(15),
+                message: "rate limit on attempt 2 before crash",
+            },
+        );
+        let plugin = cluster
+            .management
+            .ensure_healthy_plugin(PROVIDER)
+            .await
+            .unwrap();
+        let key = store::job_key(&cmd).unwrap();
+        let handle = cluster
+            .ingest
+            .start_resumable(
+                &key,
+                plugin,
+                Arc::new(|_attempt, _stop| Box::pin(async { Ok(b"{}".to_vec()) })),
+                crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION,
+            )
+            .await
+            .unwrap();
+        assert!(handle.wait().await.is_err());
+        let run_row = runs::Entity::find_by_id(&cmd)
+            .one(&cluster.management.store.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active_run = run_row.into_active_model();
+        active_run.diagnostic_label =
+            Set(Some("plugin.rpc/resource_exhausted/retry_after_15".into()));
+        active_run
+            .update(&cluster.management.store.connection)
+            .await
+            .unwrap();
+        cluster
+            .management
+            .store
+            .set_job_diagnostic(&cmd, Some("plugin.rpc/resource_exhausted/retry_after_15"))
+            .await
+            .unwrap();
+
+        cluster = cluster.shutdown_for_restart(None).await;
+        cluster.attach_demo_plugin("v1", state.clone()).await;
+        let reads_before_recovery = state.lock().unwrap().recorded_reads.len();
+
+        cluster
+            .management
+            .check_subscription_for_test(SPACE, &sub.item_id)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state.lock().unwrap().recorded_reads.len(),
+            reads_before_recovery,
+            "crashed rate-limited attempt 2 must settle into backoff without dispatching attempt 3"
+        );
+        let after = cluster
+            .management
+            .get_subscription(sub.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            after.runtime.active_command_id.as_deref(),
+            Some(cmd.as_str())
+        );
+        assert_eq!(
+            after.runtime.next_check_at_ms,
+            Some(due_2 + 2 * store::retry::COOLDOWN_MS)
+        );
+        let ext = cluster
+            .management
+            .store
+            .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let meta = ext
+            .resumable_retry
+            .expect("settled rate-limited attempt 2 must update resumable_retry");
+        assert_eq!(meta.attempts, 2);
+        assert_eq!(meta.zero_progress_attempts, 1);
+        assert_eq!(meta.last_failed_attempt, 2);
+        assert_eq!(meta.provider_wait_until_ms, Some(due_2 + 15_000));
+        let _ = cluster.close_gracefully().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p1_2_credential_pause_preserves_resumable_retry_caps_across_auth_refresh() {
+    let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+    let mut init = DemoProviderState::default();
+    let big = DemoTargetSpec {
+        id: "item/big".into(),
+        name: "big.bin".into(),
+        version: "v1".into(),
+        payload: deterministic_bytes(61, BIG_BYTES),
+        metadata: media_metadata("work-auth-cap", "media-auth-cap", "big.bin"),
+    };
+    init.targets.insert(big.id.clone(), big.clone());
+    init.batches
+        .insert("source/auth".into(), (vec![big], b"cp-auth".to_vec()));
+    init.push_plan(
+        "item/big",
+        ReadPlan::StreamThenError {
+            bytes_to_send: HALF_BIG_BYTES,
+            code: ErrorCode::ResourceExhausted,
+            retry_after_secs: Some(5),
+            message: "limit 1",
+        },
+    );
+    init.push_plan(
+        "item/big",
+        ReadPlan::StreamThenError {
+            bytes_to_send: 0,
+            code: ErrorCode::Unauthenticated,
+            retry_after_secs: None,
+            message: "session expired 1",
+        },
+    );
+    init.push_plan(
+        "item/big",
+        ReadPlan::StreamThenError {
+            bytes_to_send: 0,
+            code: ErrorCode::ResourceExhausted,
+            retry_after_secs: Some(5),
+            message: "zero progress 1",
+        },
+    );
+    init.push_plan(
+        "item/big",
+        ReadPlan::StreamThenError {
+            bytes_to_send: 0,
+            code: ErrorCode::Unauthenticated,
+            retry_after_secs: None,
+            message: "session expired 2",
+        },
+    );
+    init.push_plan(
+        "item/big",
+        ReadPlan::StreamThenError {
+            bytes_to_send: 0,
+            code: ErrorCode::ResourceExhausted,
+            retry_after_secs: Some(5),
+            message: "zero progress 2",
+        },
+    );
+
+    let state = Arc::new(Mutex::new(init));
+    let mut cluster = ResumeCluster::open(
+        tempfile::tempdir_in("/tmp").unwrap(),
+        clock.clone(),
+        16 * 1024 * 1024,
+        None,
+    )
+    .await;
+    cluster.attach_demo_plugin("v1", state.clone()).await;
+    let account = cluster
+        .create_account_with_credentials("acct-auth-cap")
+        .await;
+    let sub = cluster
+        .create_subscription("source/auth", Some(account.clone()), 3600)
+        .await;
+
+    // Attempt 1 -> retry_wait (attempts=1, zero_progress=0, last_failed_attempt=1).
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+    let e1 = cluster
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap();
+    let cmd = e1.runtime.active_command_id.clone().unwrap();
+    let due_2 = e1.runtime.next_check_at_ms.unwrap();
+
+    // Attempt 2 -> Unauthenticated -> credential pause on SAME command_id.
+    cluster.set_now(due_2);
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+    let e2 = cluster
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap();
+    assert_eq!(e2.runtime.active_command_id.as_deref(), Some(cmd.as_str()));
+    assert_eq!(e2.runtime.paused_reason.as_deref(), Some("credentials"));
+    let ext_2 = cluster
+        .management
+        .store
+        .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta_2 = ext_2
+        .resumable_retry
+        .expect("credential pause must preserve resumable_retry on the retained command");
+    assert_eq!(meta_2.command_id, cmd);
+    assert_eq!(meta_2.attempts, 1);
+    assert_eq!(meta_2.zero_progress_attempts, 0);
+    assert_eq!(meta_2.progress_bytes, HALF_BIG_BYTES as u64);
+    assert_eq!(meta_2.last_failed_attempt, 2);
+
+    ManagementStore::check_offline(cluster.platform.connection())
+        .await
+        .unwrap();
+
+    // Refresh credential (rev 1 -> 2) and run Attempt 3 -> rate limit with 0 progress.
+    cluster
+        .management
+        .store
+        .put_credential(&account, 1, br#"{"token":"demo-ok-2"}"#.to_vec(), &id())
+        .await
+        .unwrap();
+    cluster.advance_ms(10_000);
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+    let e3 = cluster
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap();
+    assert_eq!(e3.runtime.active_command_id.as_deref(), Some(cmd.as_str()));
+    assert!(e3.runtime.paused_reason.is_none());
+    let ext_3 = cluster
+        .management
+        .store
+        .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta_3 = ext_3.resumable_retry.unwrap();
+    assert_eq!(meta_3.attempts, 2);
+    assert_eq!(meta_3.zero_progress_attempts, 1);
+    assert_eq!(meta_3.last_failed_attempt, 3);
+    let due_4 = e3.runtime.next_check_at_ms.unwrap();
+
+    // Attempt 4 -> Unauthenticated again -> credential pause still preserves zero_progress=1!
+    cluster.set_now(due_4);
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+    let ext_4 = cluster
+        .management
+        .store
+        .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta_4 = ext_4.resumable_retry.unwrap();
+    assert_eq!(meta_4.attempts, 2);
+    assert_eq!(meta_4.zero_progress_attempts, 1);
+    assert_eq!(meta_4.last_failed_attempt, 4);
+
+    // Refresh credential (rev 2 -> 3) and run Attempt 5 -> 2nd zero-progress rate limit settles!
+    cluster
+        .management
+        .store
+        .put_credential(&account, 2, br#"{"token":"demo-ok-3"}"#.to_vec(), &id())
+        .await
+        .unwrap();
+    cluster.advance_ms(10_000);
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+
+    let e5 = cluster.management.get_subscription(sub).await.unwrap();
+    assert!(
+        e5.runtime.active_command_id.is_none(),
+        "alternating auth pauses must not bypass zero_progress cap"
+    );
+    let ext_5 = cluster
+        .management
+        .store
+        .read_subscription_ext(SPACE, PROVIDER, &e5.key.into_option().unwrap().item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ext_5.resumable_retry.is_none());
+    assert!(ext_5.active_run_config.is_none());
+    assert!(staging_part_and_chunk_files(&cluster.staging_dir()).is_empty());
+    let _ = cluster.close_gracefully().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p1_3_sub_chunk_failure_without_published_files_settles_and_reclaims_immediately() {
+    let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+    let mut init = DemoProviderState::default();
+    let sub_chunk_target = DemoTargetSpec {
+        id: "item/subchunk".into(),
+        name: "subchunk.bin".into(),
+        version: "v1".into(),
+        payload: deterministic_bytes(19, BIG_BYTES),
+        metadata: media_metadata("work-subchunk", "media-subchunk", "subchunk.bin"),
+    };
+    init.targets
+        .insert(sub_chunk_target.id.clone(), sub_chunk_target.clone());
+    init.batches.insert(
+        "source/subchunk".into(),
+        (vec![sub_chunk_target], b"cp-subchunk".to_vec()),
+    );
+    init.push_plan(
+        "item/subchunk",
+        ReadPlan::StreamThenError {
+            bytes_to_send: BLOCK / 2,
+            code: ErrorCode::ResourceExhausted,
+            retry_after_secs: Some(5),
+            message: "rate limit before first 256 KiB block",
+        },
+    );
+
+    let state = Arc::new(Mutex::new(init));
+    let mut cluster = ResumeCluster::open(
+        tempfile::tempdir_in("/tmp").unwrap(),
+        clock,
+        16 * 1024 * 1024,
+        None,
+    )
+    .await;
+    cluster.attach_demo_plugin("v1", state.clone()).await;
+    let sub = cluster
+        .create_subscription("source/subchunk", None, 3600)
+        .await;
+
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+
+    let entry = cluster
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap();
+    assert!(
+        entry.runtime.active_command_id.is_none(),
+        "sub-256 KiB failure with 0 published files must NOT enter retry_wait"
+    );
+    let history = cluster
+        .management
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(sub).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(history.runs.len(), 1);
+    assert_eq!(history.runs[0].state, "failed");
+    assert!(history.runs[0].finished_at_ms.is_some());
+    assert!(
+        staging_part_and_chunk_files(&cluster.staging_dir()).is_empty(),
+        "sub-chunk failure must reclaim partial stage immediately"
+    );
+    let _ = cluster.close_gracefully().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p1_4_p1_5_p1_7_initial_window_route_policy_override_and_disable_clear_active_proof() {
+    use trove_core::library::{
+        catalog::{
+            SubscriptionInitialWindow, SubscriptionInitialWindowKind, SubscriptionKind,
+            SubscriptionRoute,
+        },
+        views::{
+            ProviderManifestMetadata, ProviderSubscriptionCapabilities,
+            SubscriptionTargetCapabilities,
+        },
+    };
+
+    // Part A (P1-4): Editing `initial_window` (Since -> All) on an uncheckpointed retained run
+    // abandons `retry_wait`, reclaims stages, and clears `initial_window_frozen` via reconcile.
+    {
+        let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+        let state = Arc::new(Mutex::new(DemoProviderState::new_standard_batch()));
+        let manifest_meta = serde_json::to_vec(&ProviderManifestMetadata {
+            view: None,
+            discovery_stats: false,
+            quality_upgrade: false,
+            quality_views_only_v2: false,
+            diagnostics: Vec::new(),
+            subscriptions: Some(ProviderSubscriptionCapabilities {
+                targets: vec![SubscriptionTargetCapabilities {
+                    kind: SubscriptionKind::PublicIdentity,
+                    target_prefix: Some("source/".into()),
+                    initial_windows: vec![
+                        SubscriptionInitialWindowKind::Since,
+                        SubscriptionInitialWindowKind::All,
+                        SubscriptionInitialWindowKind::HeadOnly,
+                    ],
+                    default_initial_window: None,
+                    video_qualities: Vec::new(),
+                    filter_rebind: false,
+                    author_username: false,
+                    retry_scan: false,
+                    continuous_history: false,
+                    history_target: false,
+                    manual_only: false,
+                }],
+            }),
+        })
+        .unwrap();
+
+        let mut cluster = ResumeCluster::open(
+            tempfile::tempdir_in("/tmp").unwrap(),
+            clock,
+            16 * 1024 * 1024,
+            None,
+        )
+        .await;
+        cluster
+            .attach_demo_plugin_with_metadata("v1", manifest_meta, state.clone())
+            .await;
+
+        let mut draft = base_draft(
+            &cluster.management.store.node_id,
+            PROVIDER,
+            "source/batch",
+            None,
+        );
+        draft.config.initial_window = Some(SubscriptionInitialWindow::Since(
+            "2026-01-01T00:00:00Z".into(),
+        ));
+        let entry = cluster
+            .management
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: SPACE.into(),
+                command_id: id(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sub = entry.key.into_option().unwrap();
+        let (cmd, _) = enter_retry_wait(&cluster, &state, &sub).await;
+
+        let ext_before = cluster
+            .management
+            .store
+            .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ext_before.initial_window_frozen);
+
+        let current = cluster
+            .management
+            .get_subscription(sub.clone())
+            .await
+            .unwrap();
+        let mut edited: SubscriptionDraft = serde_json::from_slice(&current.draft_json).unwrap();
+        edited.config.initial_window = Some(SubscriptionInitialWindow::All);
+        let updated = cluster
+            .management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(sub.clone()).into(),
+                config_json: serde_json::to_vec(&edited.config).unwrap(),
+                expected_revision: current.revision,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            updated.runtime.active_command_id.is_none(),
+            "initial_window edit must abandon uncheckpointed retry_wait"
+        );
+        let run = cluster
+            .management
+            .store
+            .subscription_run_by_command(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.state, "failed");
+        assert!(run.finished_at_ms.is_some());
+        let ext_after = cluster
+            .management
+            .store
+            .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !ext_after.initial_window_frozen && ext_after.frozen_initial_window.is_none(),
+            "reconcile_initial_window must reset frozen window after abandoning retry_wait: {ext_after:?}"
+        );
+        assert!(ext_after.resumable_retry.is_none());
+        assert!(ext_after.active_run_config.is_none());
+        assert!(staging_part_and_chunk_files(&cluster.staging_dir()).is_empty());
+        let _ = cluster.close_gracefully().await;
+    }
+
+    // Part B (P1-5): Editing `route_policy` (Direct -> Pool) while a provider route override
+    // keeps the resolved RouteChoice identical must STILL invalidate & abandon `retry_wait`!
+    {
+        let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+        let state = Arc::new(Mutex::new(DemoProviderState::new_standard_batch()));
+        let mut cluster = ResumeCluster::open(
+            tempfile::tempdir_in("/tmp").unwrap(),
+            clock,
+            16 * 1024 * 1024,
+            None,
+        )
+        .await;
+        cluster.attach_demo_plugin("v1", state.clone()).await;
+
+        let policy_id = id();
+        cluster
+            .management
+            .store
+            .mutate(Mutation {
+                command_id: id(),
+                record: Some(Record {
+                    value: Some(record::Value::SubscriptionProviderRoute(
+                        SubscriptionProviderRoute {
+                            id: policy_id,
+                            workspace_id: SPACE.into(),
+                            provider: PROVIDER.into(),
+                            route: Some(RouteChoice {
+                                selection: Some(route_choice::Selection::Direct(true)),
+                                ..Default::default()
+                            })
+                            .into(),
+                            inherit: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let sub = cluster
+            .create_subscription("source/batch", None, 3600)
+            .await;
+        let (cmd, _) = enter_retry_wait(&cluster, &state, &sub).await;
+
+        let current = cluster
+            .management
+            .get_subscription(sub.clone())
+            .await
+            .unwrap();
+        let mut edited: SubscriptionDraft = serde_json::from_slice(&current.draft_json).unwrap();
+        assert_eq!(edited.config.route_policy, SubscriptionRoute::Direct);
+        edited.config.route_policy = SubscriptionRoute::Pool("pool-alpha".into());
+        let updated = cluster
+            .management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(sub.clone()).into(),
+                config_json: serde_json::to_vec(&edited.config).unwrap(),
+                expected_revision: current.revision,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            updated.runtime.active_command_id.is_none(),
+            "route_policy edit under provider override must abandon retry_wait"
+        );
+        let run = cluster
+            .management
+            .store
+            .subscription_run_by_command(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.state, "failed");
+        assert!(run.finished_at_ms.is_some());
+        assert!(staging_part_and_chunk_files(&cluster.staging_dir()).is_empty());
+        let _ = cluster.close_gracefully().await;
+    }
+
+    // Part C (P1-7): Disabling an account-backed subscription in `retry_wait` clears
+    // `ext.active_run_proof` (alongside `resumable_retry` and `active_run_config`).
+    {
+        let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+        let state = Arc::new(Mutex::new(DemoProviderState::new_standard_batch()));
+        let mut cluster = ResumeCluster::open(
+            tempfile::tempdir_in("/tmp").unwrap(),
+            clock,
+            16 * 1024 * 1024,
+            None,
+        )
+        .await;
+        cluster.attach_demo_plugin("v1", state.clone()).await;
+        let account = cluster
+            .create_account_with_credentials("acct-disable")
+            .await;
+        let sub = cluster
+            .create_subscription("source/batch", Some(account), 3600)
+            .await;
+        let (cmd, _) = enter_retry_wait(&cluster, &state, &sub).await;
+
+        let ext_before = cluster
+            .management
+            .store
+            .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ext_before
+                .active_run_proof
+                .as_ref()
+                .map(|p| p.command_id.as_str()),
+            Some(cmd.as_str()),
+            "account-backed retry_wait run must have active_run_proof before disable"
+        );
+
+        let disabled = cluster
+            .management
+            .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                command_id: id(),
+                key: Some(sub.clone()).into(),
+                enabled: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(disabled.runtime.active_command_id.is_none());
+
+        let ext_after = cluster
+            .management
+            .store
+            .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            ext_after.active_run_proof.is_none(),
+            "disabling account-backed retry_wait must clear ext.active_run_proof: {ext_after:?}"
+        );
+        assert!(ext_after.resumable_retry.is_none());
+        assert!(ext_after.active_run_config.is_none());
+        let protected = cluster
+            .management
+            .store
+            .protected_archived_run_commands_for(&std::collections::BTreeSet::from([cmd.clone()]))
+            .await
+            .unwrap();
+        assert!(
+            !protected.contains(&cmd),
+            "settled disabled command must no longer be pinned by active_run_proof"
+        );
+        assert!(staging_part_and_chunk_files(&cluster.staging_dir()).is_empty());
+
+        let db_url = cluster.db_url();
+        let root = cluster.close_gracefully().await;
+        let offline = Store::open(&db_url).await.unwrap();
+        ManagementStore::check_offline(offline.connection())
+            .await
+            .unwrap();
+        offline.close().await.unwrap();
+        drop(root);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p1_6_manual_only_interrupted_retrying_survives_observe_and_drain_rollback() {
+    let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+    let state = Arc::new(Mutex::new(DemoProviderState::new_standard_batch()));
+    let expected_big = state.lock().unwrap().targets["item/big"].payload.clone();
+    let mut cluster = ResumeCluster::open(
+        tempfile::tempdir_in("/tmp").unwrap(),
+        clock.clone(),
+        16 * 1024 * 1024,
+        None,
+    )
+    .await;
+    cluster.attach_demo_plugin("v1", state.clone()).await;
+
+    let mut draft = base_draft(
+        &cluster.management.store.node_id,
+        PROVIDER,
+        "source/batch",
+        None,
+    );
+    draft.config.manual_only = true;
+    let entry = cluster
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sub = entry.key.into_option().unwrap();
+
+    state.lock().unwrap().push_plan(
+        "item/big",
+        ReadPlan::StreamThenError {
+            bytes_to_send: HALF_BIG_BYTES,
+            code: ErrorCode::ResourceExhausted,
+            retry_after_secs: Some(5),
+            message: "manual_only rate limit",
+        },
+    );
+    let item = cluster
+        .management
+        .store
+        .library(SPACE)
+        .unwrap()
+        .catalog()
+        .subscription(sub.item_id.clone())
+        .await
+        .unwrap();
+    let receipt = cluster
+        .management
+        .store
+        .manual_attempt(
+            &RunSubscriptionNowRequest {
+                key: Some(sub.clone()).into(),
+                command_id: id(),
+                expected_revision: item.revision,
+                ..Default::default()
+            },
+            &item,
+            "v1",
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, "accepted");
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+
+    let after_1 = cluster
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap();
+    let cmd = after_1.runtime.active_command_id.clone().unwrap();
+    let due_2 = after_1
+        .runtime
+        .next_check_at_ms
+        .expect("manual_only retry_wait must keep next_check_at_ms");
+
+    cluster.set_now(due_2);
+    let run_1 = cluster
+        .management
+        .store
+        .subscription_run_by_command(&cmd)
+        .await
+        .unwrap()
+        .unwrap();
+    let retrying = cluster
+        .management
+        .store
+        .resume_resumable_retry(&item, &run_1, due_2, storage::RunKind::Exclusive, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retrying.state, "retrying");
+
+    // `observe_subscription` must NOT wipe `next_check_at_ms` for manual_only while `retrying`!
+    let observed = cluster
+        .management
+        .store
+        .observe_subscription(SPACE, &item, due_2)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed.next_check_at_ms,
+        Some(due_2),
+        "observe_subscription must preserve manual_only retry deadline in retrying state"
+    );
+
+    // Enter drain so `check_subscription_for_test` hits the drain fence and calls
+    // `revert_resumable_retry_to_wait(run, None)`. While still in `"retrying"`, drain
+    // counts 1 active run; rolling back to `"retry_wait"` immediately drops active to 0.
+    let drain = cluster.management.begin_drain(60_000).await.unwrap();
+    assert!(!drain.ready);
+    assert_eq!(drain.active, 1);
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+    let reverted = cluster
+        .management
+        .store
+        .subscription_run_by_command(&cmd)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reverted.state, "retry_wait");
+    let counts_after_rollback = cluster
+        .management
+        .store
+        .drain_counts_detailed()
+        .await
+        .unwrap();
+    assert_eq!(counts_after_rollback.active, 0);
+    let after_rollback = cluster
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap();
+    assert!(
+        after_rollback.runtime.next_check_at_ms.is_some(),
+        "drain rollback must never leave manual_only retry_wait unscheduled (next_check_at_ms=None)"
+    );
+
+    // Even if `next_check_at_ms` was explicitly cleared before rollback, `revert_resumable_retry_to_wait`
+    // must restore a non-None due timestamp!
+    let _ = cluster
+        .management
+        .store
+        .resume_resumable_retry(&item, &reverted, due_2, storage::RunKind::Exclusive, None)
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+        let row = states::Entity::find_by_id(&sub.item_id)
+            .one(&cluster.management.store.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active = row.into_active_model();
+        active.next_check_at_ms = Set(None);
+        active
+            .update(&cluster.management.store.connection)
+            .await
+            .unwrap();
+    }
+    let reverted_again = cluster
+        .management
+        .store
+        .revert_resumable_retry_to_wait(&retrying, None)
+        .await
+        .unwrap();
+    assert!(reverted_again);
+    let restored = cluster
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap();
+    assert!(
+        restored.runtime.next_check_at_ms.is_some(),
+        "revert_resumable_retry_to_wait must guarantee a valid due timestamp when rolling back"
+    );
+
+    // Resume drain and prove Attempt 2 completes cleanly from offset 1 MiB.
+    cluster.management.resume_drain(drain.token).await.unwrap();
+    state
+        .lock()
+        .unwrap()
+        .push_plan("item/big", ReadPlan::CompleteFromOffset);
+    cluster
+        .management
+        .check_subscription_for_test(SPACE, &sub.item_id)
+        .await
+        .unwrap();
+    let big_reads: Vec<_> = state
+        .lock()
+        .unwrap()
+        .recorded_reads
+        .iter()
+        .filter(|r| r.target_id == "item/big")
+        .cloned()
+        .collect();
+    assert_eq!(big_reads.len(), 2);
+    assert_eq!(big_reads[1].offset, HALF_BIG_BYTES as u64);
+    verify_projected_media_exact_once(&cluster, "media-big", "work-big", &expected_big).await;
+    let _ = cluster.close_gracefully().await;
+}
+
+async fn save_ext_for_test(cluster: &ResumeCluster, ext: &store::records::SubscriptionRuntimeExt) {
+    let tx = cluster.management.store.begin().await.unwrap();
+    store::records::upsert_subscription_ext_in(&tx, ext)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p1_8_offline_validation_and_resume_reject_orphaned_or_mismatched_resumable_retry() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+
+    // Part A: `ManagementStore::check_offline` rejects mismatched, missing, and orphaned
+    // `resumable_retry` rows while accepting a valid `retry_wait` snapshot.
+    {
+        let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+        let state = Arc::new(Mutex::new(DemoProviderState::new_standard_batch()));
+        let mut cluster = ResumeCluster::open(
+            tempfile::tempdir_in("/tmp").unwrap(),
+            clock,
+            16 * 1024 * 1024,
+            None,
+        )
+        .await;
+        cluster.attach_demo_plugin("v1", state.clone()).await;
+        let sub = cluster
+            .create_subscription("source/batch", None, 3600)
+            .await;
+        let (cmd, _) = enter_retry_wait(&cluster, &state, &sub).await;
+
+        ManagementStore::check_offline(cluster.platform.connection())
+            .await
+            .unwrap();
+
+        let original_ext = cluster
+            .management
+            .store
+            .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Tamper 1: mismatched `resumable_retry.command_id` -> MUST fail `check_offline`!
+        let mut mismatched = original_ext.clone();
+        mismatched.resumable_retry.as_mut().unwrap().command_id = id();
+        save_ext_for_test(&cluster, &mismatched).await;
+        assert!(
+            matches!(
+                ManagementStore::check_offline(cluster.platform.connection()).await,
+                Err(Error::Schema)
+            ),
+            "check_offline must reject mismatched resumable_retry.command_id"
+        );
+
+        // Tamper 2: missing `resumable_retry` on a `retry_wait` run -> MUST fail `check_offline`!
+        let mut missing = original_ext.clone();
+        missing.resumable_retry = None;
+        save_ext_for_test(&cluster, &missing).await;
+        assert!(
+            matches!(
+                ManagementStore::check_offline(cluster.platform.connection()).await,
+                Err(Error::Schema)
+            ),
+            "check_offline must reject retry_wait run missing resumable_retry metadata"
+        );
+
+        // Tamper 3: orphaned `resumable_retry` when `runtime.active_command_id == None` -> MUST fail!
+        save_ext_for_test(&cluster, &original_ext).await;
+        let runtime_row = states::Entity::find_by_id(&sub.item_id)
+            .one(cluster.platform.connection())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active_rt = runtime_row.into_active_model();
+        active_rt.active_command_id = Set(None);
+        active_rt
+            .update(cluster.platform.connection())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                ManagementStore::check_offline(cluster.platform.connection()).await,
+                Err(Error::Schema)
+            ),
+            "check_offline must reject orphaned resumable_retry when active_command_id is None"
+        );
+
+        // Restore valid state before closing gracefully.
+        let runtime_row = states::Entity::find_by_id(&sub.item_id)
+            .one(cluster.platform.connection())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active_rt = runtime_row.into_active_model();
+        active_rt.active_command_id = Set(Some(cmd));
+        active_rt
+            .update(cluster.platform.connection())
+            .await
+            .unwrap();
+        ManagementStore::check_offline(cluster.platform.connection())
+            .await
+            .unwrap();
+        let _ = cluster.close_gracefully().await;
+    }
+
+    // Part B: Live resume path fails closed (abandons & reclaims, NEVER resumes without
+    // its persisted provider floor) when `resumable_retry.command_id` is mismatched!
+    {
+        let clock = Arc::new(AtomicI64::new(START_TIME_MS));
+        let state = Arc::new(Mutex::new(DemoProviderState::new_standard_batch()));
+        let mut cluster = ResumeCluster::open(
+            tempfile::tempdir_in("/tmp").unwrap(),
+            clock.clone(),
+            16 * 1024 * 1024,
+            None,
+        )
+        .await;
+        cluster.attach_demo_plugin("v1", state.clone()).await;
+        let sub = cluster
+            .create_subscription("source/batch", None, 3600)
+            .await;
+        let (cmd, due_2) = enter_retry_wait(&cluster, &state, &sub).await;
+
+        let mut ext = cluster
+            .management
+            .store
+            .read_subscription_ext(SPACE, PROVIDER, &sub.item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        ext.resumable_retry.as_mut().unwrap().command_id = id();
+        save_ext_for_test(&cluster, &ext).await;
+
+        cluster.set_now(due_2);
+        let item = cluster
+            .management
+            .store
+            .library(SPACE)
+            .unwrap()
+            .catalog()
+            .subscription(sub.item_id.clone())
+            .await
+            .unwrap();
+        let run = cluster
+            .management
+            .store
+            .subscription_run_by_command(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            cluster
+                .management
+                .store
+                .resume_resumable_retry(&item, &run, due_2, storage::RunKind::Exclusive, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "resume_resumable_retry must refuse to resume when resumable_retry mismatches"
+        );
+
+        let reads_before = state.lock().unwrap().recorded_reads.len();
+        cluster
+            .management
+            .check_subscription_for_test(SPACE, &sub.item_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().recorded_reads.len(),
+            reads_before,
+            "mismatched resumable_retry must abandon instead of dispatching"
+        );
+        let after = cluster.management.get_subscription(sub).await.unwrap();
+        assert!(after.runtime.active_command_id.is_none());
+        let settled = cluster
+            .management
+            .store
+            .subscription_run_by_command(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, "failed");
+        assert!(settled.finished_at_ms.is_some());
+        assert!(staging_part_and_chunk_files(&cluster.staging_dir()).is_empty());
+        let _ = cluster.close_gracefully().await;
+    }
 }

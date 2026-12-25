@@ -630,6 +630,14 @@ impl Management {
                 return Err(catalog_error(error));
             }
         };
+        let reclaim_abandoned = self
+            .store
+            .abandon_mismatched_retry_wait_after_update(
+                &key.workspace_id,
+                &item,
+                self.store.now_ms(),
+            )
+            .await?;
         if needs_filter_rebind {
             self.store
                 .confirm_filter_rebind(
@@ -657,14 +665,6 @@ impl Management {
                     .await?;
             }
         }
-        let reclaim_abandoned = self
-            .store
-            .abandon_mismatched_retry_wait_after_update(
-                &key.workspace_id,
-                &item,
-                self.store.now_ms(),
-            )
-            .await?;
         let entry = self.subscription_receipt(&library, item).await?;
         drop(_gate);
         if let Some(command_id) = reclaim_abandoned {

@@ -447,7 +447,7 @@ impl ManagementStore {
                         order.defer("conflicting_run", "active_run", Some(command.into()));
                         return Ok(());
                     }
-                    let mut hold_until = records::read_subscription_ext_in(
+                    let Some(retry_meta) = records::read_subscription_ext_in(
                         tx,
                         &key.workspace_id,
                         &state.provider_id,
@@ -455,9 +455,11 @@ impl ManagementStore {
                     )
                     .await?
                     .and_then(|ext| ext.resumable_retry)
-                    .filter(|r| r.command_id == command)
-                    .and_then(|r| r.provider_wait_until_ms)
-                    .unwrap_or(0);
+                    .filter(|r| r.command_id == command) else {
+                        order.defer("conflicting_run", "active_run", Some(command.into()));
+                        return Ok(());
+                    };
+                    let mut hold_until = retry_meta.provider_wait_until_ms.unwrap_or(0);
                     if let Some(account) = config.account_ref.as_deref()
                         && let Some(until) = records::provider_hold_until(
                             tx,

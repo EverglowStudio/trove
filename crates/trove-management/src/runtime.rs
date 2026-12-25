@@ -2369,6 +2369,7 @@ impl Management {
         }
         let result = self.registry.remove(id).await;
         drop(guard);
+        self.store.schedule_changed.notify_one();
         // Removal changed the registry even when the original host close failed.
         // Wake its consumers after releasing registration, retaining both failures.
         Error::combine(result, self.store.notify_storage_changed().await)

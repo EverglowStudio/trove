@@ -354,6 +354,29 @@ impl ResumableRetryState {
     }
 }
 
+/// Subscription config fields frozen at live-run admission that are not
+/// independently recoverable from the resolved `RouteChoice` or `SubmitJob`
+/// (e.g. explicit `route_policy` under a provider override, and `initial_window`
+/// on uncheckpointed ordinary runs).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveRunConfigSnapshot {
+    pub command_id: String,
+    pub route_policy: trove_core::library::catalog::SubscriptionRoute,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_window: Option<SubscriptionInitialWindow>,
+}
+
+impl ActiveRunConfigSnapshot {
+    pub(crate) fn validate(&self) -> Result<()> {
+        uuid(&self.command_id)?;
+        if let Some(window) = &self.initial_window {
+            window.validate().map_err(|_| Error::Schema)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionRuntimeExt {
@@ -399,6 +422,10 @@ pub struct SubscriptionRuntimeExt {
     /// currently held in `retry_wait` / `retrying`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumable_retry: Option<ResumableRetryState>,
+    /// Frozen subscription route policy and initial window captured at live-run
+    /// admission for fail-closed binding validation across retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_config: Option<ActiveRunConfigSnapshot>,
 }
 
 impl SubscriptionRuntimeExt {
@@ -421,6 +448,7 @@ impl SubscriptionRuntimeExt {
             completed_targets: std::collections::BTreeMap::new(),
             quarantined_targets: std::collections::BTreeMap::new(),
             resumable_retry: None,
+            active_run_config: None,
         }
     }
 
@@ -507,6 +535,9 @@ impl SubscriptionRuntimeExt {
         }
         if let Some(retry) = &self.resumable_retry {
             retry.validate()?;
+        }
+        if let Some(cfg) = &self.active_run_config {
+            cfg.validate()?;
         }
         Ok(())
     }
@@ -3264,6 +3295,72 @@ pub(super) async fn validate_offline_row(
                 .ok_or(Error::Schema)?;
             if runtime.workspace_id != ext.workspace_id || runtime.provider_id != ext.provider_id {
                 return Err(Error::Schema);
+            }
+            if let Some(meta) = &ext.resumable_retry {
+                if runtime.active_command_id.as_deref() != Some(meta.command_id.as_str()) {
+                    return Err(Error::Schema);
+                }
+                let run = entities::subscription_run::Entity::find_by_id(&meta.command_id)
+                    .one(connection)
+                    .await?
+                    .ok_or(Error::Schema)?;
+                if run.subscription_item_id != ext.subscription_item_id
+                    || run.dry_request.is_some()
+                    || run.finished_at_ms.is_some()
+                {
+                    return Err(Error::Schema);
+                }
+                match run.state.as_str() {
+                    "retry_wait" => {
+                        if runtime.paused_reason.is_some()
+                            || runtime.paused_credential_revision.is_some()
+                        {
+                            return Err(Error::Schema);
+                        }
+                    }
+                    "failed" => {
+                        if runtime.paused_reason.as_deref() != Some("credentials") {
+                            return Err(Error::Schema);
+                        }
+                    }
+                    "retrying" | "paused" | "projecting" => {}
+                    _ => return Err(Error::Schema),
+                }
+                let weft_ingest::jobs::JobRecord::Full(job) =
+                    weft_ingest::jobs::JobStore::query_connection(
+                        connection,
+                        &job_key(&meta.command_id)?,
+                    )
+                    .await
+                    .map_err(|_| Error::Schema)?
+                else {
+                    return Err(Error::Schema);
+                };
+                if job.attempt < meta.last_failed_attempt {
+                    return Err(Error::Schema);
+                }
+                if run.state == "retry_wait"
+                    && (job.state != weft_ingest::JobState::Failed
+                        || job.paused_by_user
+                        || job.attempt != meta.last_failed_attempt)
+                {
+                    return Err(Error::Schema);
+                }
+            }
+            if let Some(cfg) = &ext.active_run_config {
+                if runtime.active_command_id.as_deref() != Some(cfg.command_id.as_str()) {
+                    return Err(Error::Schema);
+                }
+                let run = entities::subscription_run::Entity::find_by_id(&cfg.command_id)
+                    .one(connection)
+                    .await?
+                    .ok_or(Error::Schema)?;
+                if run.subscription_item_id != ext.subscription_item_id
+                    || run.dry_request.is_some()
+                    || run.finished_at_ms.is_some()
+                {
+                    return Err(Error::Schema);
+                }
             }
             Ok(())
         }

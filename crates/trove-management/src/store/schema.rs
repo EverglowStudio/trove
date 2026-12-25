@@ -262,8 +262,62 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
             after = row.command_id;
         }
     }
+    check_retry_wait_runs(connection).await?;
     check_receipts(connection).await?;
     browser_watch::check(connection).await?;
+    Ok(())
+}
+
+async fn check_retry_wait_runs(connection: &impl ConnectionTrait) -> Result<()> {
+    let mut after = String::new();
+    loop {
+        let batch = entities::subscription_run::Entity::find()
+            .filter(entities::subscription_run::Column::State.eq("retry_wait"))
+            .filter(entities::subscription_run::Column::CommandId.gt(&after))
+            .order_by_asc(entities::subscription_run::Column::CommandId)
+            .limit(u64::from(MAX_PAGE))
+            .all(connection)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        for run in batch {
+            after = run.command_id.clone();
+            if run.finished_at_ms.is_some() || run.dry_request.is_some() {
+                return Err(Error::Schema);
+            }
+            let runtime =
+                entities::subscription_runtime::Entity::find_by_id(&run.subscription_item_id)
+                    .one(connection)
+                    .await?
+                    .ok_or(Error::Schema)?;
+            if runtime.active_command_id.as_deref() != Some(run.command_id.as_str())
+                || runtime.paused_reason.is_some()
+                || runtime.paused_credential_revision.is_some()
+            {
+                return Err(Error::Schema);
+            }
+            let ext = records::read_subscription_ext_in(
+                connection,
+                &runtime.workspace_id,
+                &runtime.provider_id,
+                &runtime.subscription_item_id,
+            )
+            .await?
+            .ok_or(Error::Schema)?;
+            if ext
+                .resumable_retry
+                .as_ref()
+                .is_none_or(|meta| meta.command_id != run.command_id)
+                || ext
+                    .active_run_config
+                    .as_ref()
+                    .is_none_or(|cfg| cfg.command_id != run.command_id)
+            {
+                return Err(Error::Schema);
+            }
+        }
+    }
     Ok(())
 }
 

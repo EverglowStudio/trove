@@ -387,6 +387,7 @@ struct PreparedCheck {
     run: runs::Model,
     account_guard: Option<AccountRunGuard>,
     scratch: Option<ScratchReservation>,
+    allow_failed_retry: bool,
 }
 
 struct AdmissionScan<'a> {
@@ -1662,10 +1663,10 @@ impl Management {
             return true;
         }
         let table = self.plugins.lock().await;
-        table
-            .current
-            .get(&job.request.plugin_id)
-            .is_some_and(|registered| registered.handle.manifest().artifact != job.request.artifact)
+        match table.current.get(&job.request.plugin_id) {
+            None => true,
+            Some(registered) => registered.handle.manifest().artifact != job.request.artifact,
+        }
     }
 
     /// Fail-closed pre-resume validation and atomic `"retry_wait"` -> `"retrying"`
@@ -1701,8 +1702,17 @@ impl Management {
             .store
             .resumable_retry_binding_matches(workspace, item, state, run, &binding)
             .await?;
+        let ext = self
+            .store
+            .read_subscription_ext(&state.workspace_id, &state.provider_id, &item.item_id)
+            .await?;
+        let retry_meta = ext
+            .as_ref()
+            .and_then(|e| e.resumable_retry.as_ref())
+            .filter(|r| r.command_id == run.command_id);
         let (job, static_ok) = match &record {
             JobRecord::Full(job) if job.state == JobState::Failed && !job.paused_by_user => {
+                let meta_ok = retry_meta.is_some_and(|r| r.last_failed_attempt == job.attempt);
                 let artifact_changed = self.resumable_artifact_changed(job).await;
                 let progress = storage::resumable_job_progress_in(
                     &self.store.connection,
@@ -1711,7 +1721,7 @@ impl Management {
                 )
                 .await?;
                 let mut stages_ok = progress.has_recoverable_progress();
-                if stages_ok && !progress.staged_names.is_empty() {
+                if stages_ok && progress.published_files == 0 {
                     let mut any_recoverable = false;
                     for name in &progress.staged_names {
                         if self.ingest.jobs().stage_recoverable(name).await? {
@@ -1719,14 +1729,14 @@ impl Management {
                             break;
                         }
                     }
-                    if !any_recoverable
-                        && progress.published_files == 0
-                        && progress.sealed_unfinished_files == 0
-                    {
+                    if !any_recoverable {
                         stages_ok = false;
                     }
                 }
-                (Some(job), binding_ok && !artifact_changed && stages_ok)
+                (
+                    Some(job),
+                    meta_ok && binding_ok && !artifact_changed && stages_ok,
+                )
             }
             _ => (None, false),
         };
@@ -1745,6 +1755,7 @@ impl Management {
             });
         }
         let job = job.expect("validated full failed job");
+        let retry_meta = retry_meta.expect("validated resumable retry metadata");
 
         // Enforce backoff and shared provider holds BEFORE acquiring any AccountRunGuard
         // so sibling subscriptions on the same account run freely while waiting.
@@ -1773,15 +1784,7 @@ impl Management {
             }
             return Ok(ResumableRetryPrep::Waiting);
         }
-        let ext = self
-            .store
-            .read_subscription_ext(&state.workspace_id, &state.provider_id, &item.item_id)
-            .await?;
-        if let Some(until) = ext
-            .as_ref()
-            .and_then(|e| e.resumable_retry.as_ref())
-            .filter(|r| r.command_id == run.command_id)
-            .and_then(|r| r.provider_wait_until_ms)
+        if let Some(until) = retry_meta.provider_wait_until_ms
             && until > now
         {
             if run.state == "retrying" {
@@ -1849,10 +1852,18 @@ impl Management {
             .current
             .contains_key(&item.subscription.source_provider)
         {
-            if run.state == "retrying" {
-                let _ = self.store.revert_resumable_retry_to_wait(run, None).await?;
-            }
-            return Ok(ResumableRetryPrep::Waiting);
+            let abandoned = self
+                .store
+                .abandon_resumable_retry(Some(item), &run.command_id, now, false, false)
+                .await?;
+            return Ok(if abandoned {
+                ResumableRetryPrep::Abandoned {
+                    command_id: run.command_id.clone(),
+                    wake: false,
+                }
+            } else {
+                ResumableRetryPrep::Waiting
+            });
         }
 
         let process = self.recovery_process(run, job).await?;
@@ -1915,6 +1926,7 @@ impl Management {
             run: resumed_run,
             account_guard,
             scratch: None,
+            allow_failed_retry: true,
         })))
     }
 
@@ -2211,6 +2223,7 @@ impl Management {
                     run,
                     account_guard: None,
                     scratch: None,
+                    allow_failed_retry: false,
                 }));
             };
             let now = self.store.now_ms();
@@ -2293,6 +2306,7 @@ impl Management {
                     };
                     let mut pending = false;
                     let mut process = None;
+                    let mut allow_failed_retry = left_pause;
                     let needs_local_slot = if run.dry_request.is_some() {
                         true
                     } else if run.execution_node_id == self.store.node_id
@@ -2300,47 +2314,98 @@ impl Management {
                     {
                         let key = store::job_key(&run.command_id)?;
                         let record = self.ingest.jobs().query(&key).await?;
-                        // A restart can land after a resume committed to `retrying`
-                        // but before the failed job was claimed with its frozen artifact.
+                        // A restart can land either (a) after a resume committed to `retrying`
+                        // before claiming attempt N+1 (`job.attempt == last_failed_attempt`),
+                        // OR (b) after attempt N+1 already ran and durably failed in
+                        // `weft-ingest` before `finish_subscription` (`job.attempt > last_failed_attempt`).
+                        // Only (a) may re-dispatch; (b) must route straight to failure settlement.
                         if !left_pause
                             && run.state == "retrying"
                             && let JobRecord::Full(job) = &record
                             && job.state == JobState::Failed
                             && !job.paused_by_user
                         {
+                            let ext = self
+                                .store
+                                .read_subscription_ext(
+                                    &state.workspace_id,
+                                    &state.provider_id,
+                                    &item.item_id,
+                                )
+                                .await?;
+                            let resumable_meta = ext
+                                .as_ref()
+                                .and_then(|e| e.resumable_retry.as_ref())
+                                .filter(|r| r.command_id == run.command_id);
                             if let Some(revision) = state.paused_credential_revision {
-                                let changed = self.retry_artifact_changed(job).await;
-                                if !self
-                                    .store
-                                    .recheck_credential_retry(
-                                        &item,
-                                        &run,
-                                        revision,
-                                        changed,
-                                        &job.request,
-                                    )
-                                    .await?
+                                if resumable_meta
+                                    .is_some_and(|meta| job.attempt > meta.last_failed_attempt)
                                 {
-                                    if changed {
-                                        self.wake_subscription_scheduler();
+                                    allow_failed_retry = false;
+                                } else {
+                                    let changed = self.retry_artifact_changed(job).await;
+                                    if !self
+                                        .store
+                                        .recheck_credential_retry(
+                                            &item,
+                                            &run,
+                                            revision,
+                                            changed,
+                                            &job.request,
+                                        )
+                                        .await?
+                                    {
+                                        if changed {
+                                            self.wake_subscription_scheduler();
+                                        }
+                                        return Ok(None);
                                     }
-                                    return Ok(None);
+                                    allow_failed_retry = true;
                                 }
                             } else {
-                                drop(work);
-                                match self
-                                    .prepare_resumable_retry_check(
-                                        workspace, &item, &state, &run, now, admissions,
-                                    )
-                                    .await?
-                                {
-                                    ResumableRetryPrep::Ready(prepared) => {
-                                        return Ok(Some(*prepared));
+                                match resumable_meta {
+                                    Some(meta) if job.attempt == meta.last_failed_attempt => {
+                                        drop(work);
+                                        match self
+                                            .prepare_resumable_retry_check(
+                                                workspace, &item, &state, &run, now, admissions,
+                                            )
+                                            .await?
+                                        {
+                                            ResumableRetryPrep::Ready(prepared) => {
+                                                return Ok(Some(*prepared));
+                                            }
+                                            ResumableRetryPrep::Waiting => return Ok(None),
+                                            ResumableRetryPrep::Abandoned { command_id, wake } => {
+                                                reclaim_abandoned = Some(command_id);
+                                                wake_after_abandon = wake;
+                                                return Ok(None);
+                                            }
+                                        }
                                     }
-                                    ResumableRetryPrep::Waiting => return Ok(None),
-                                    ResumableRetryPrep::Abandoned { command_id, wake } => {
-                                        reclaim_abandoned = Some(command_id);
-                                        wake_after_abandon = wake;
+                                    Some(meta) if job.attempt > meta.last_failed_attempt => {
+                                        // Attempt N+1 already ran and durably failed before
+                                        // `finish_subscription`; settle without re-dispatching.
+                                        allow_failed_retry = false;
+                                    }
+                                    _ => {
+                                        // Missing or mismatched resumable metadata on a
+                                        // non-credential retrying failure: fail closed.
+                                        drop(work);
+                                        let abandoned = self
+                                            .store
+                                            .abandon_resumable_retry(
+                                                Some(&item),
+                                                &run.command_id,
+                                                now,
+                                                false,
+                                                false,
+                                            )
+                                            .await?;
+                                        if abandoned {
+                                            reclaim_abandoned = Some(run.command_id.clone());
+                                            wake_after_abandon = item.subscription.config.enabled;
+                                        }
                                         return Ok(None);
                                     }
                                 }
@@ -2348,7 +2413,12 @@ impl Management {
                         }
                         pending = record.state() == JobState::Pending;
                         if let JobRecord::Full(job) = &record
-                            && should_run_local_job(&run, job, &self.store.node_id)
+                            && should_run_local_job(
+                                &run,
+                                job,
+                                &self.store.node_id,
+                                allow_failed_retry,
+                            )
                         {
                             if account_guard.is_none() {
                                 process = self.recovery_process(&run, job).await?;
@@ -2408,6 +2478,7 @@ impl Management {
                         run,
                         account_guard,
                         scratch: None,
+                        allow_failed_retry,
                     }));
                 }
                 let work = match active_work.take() {
@@ -2614,6 +2685,7 @@ impl Management {
                         run,
                         account_guard,
                         scratch,
+                        allow_failed_retry: false,
                     }))
                 } else {
                     if let Some(mut guard) = account_guard.take() {
@@ -2648,6 +2720,7 @@ impl Management {
             run,
             mut account_guard,
             scratch,
+            allow_failed_retry,
         } = prepared;
         let id = run.subscription_item_id.as_str();
         let key = store::job_key(&run.command_id)?;
@@ -2752,10 +2825,12 @@ impl Management {
                     .with_projection_lock(
                         self.projection_lock(&binding.request.space.workspace_id),
                     );
+            let mut ran_local_job = false;
             if let JobRecord::Full(job) = &record
                 && !deleted
-                && should_run_local_job(&run, job, &self.store.node_id)
+                && should_run_local_job(&run, job, &self.store.node_id, allow_failed_retry)
             {
+                ran_local_job = true;
                 if epoch_stop.is_cancelled() {
                     if let Some(guard) = account_guard.as_mut() {
                         guard.suppress_wake();
@@ -2949,7 +3024,7 @@ impl Management {
             };
             let skipped = job.confirmed_skips;
             let published = job.published_files;
-            let failure = match job.state {
+            let mut failure = match job.state {
                 JobState::Failed => Some(failed_run_code(&job, &run, failure)),
                 JobState::Cancelled if !withdrew_unclaimed => Some(connectrpc::ErrorCode::Canceled),
                 JobState::Completed => None,
@@ -3044,13 +3119,16 @@ impl Management {
                 _ if failure == Some(connectrpc::ErrorCode::Canceled) => "cancelled",
                 _ => "failed",
             };
+            let mut recovered_diagnostic_label = None;
             if state == "failed"
                 && !deleted
                 && run.execution_node_id == self.store.node_id
-                && saved_projection_error(&run).is_some()
+                && (saved_projection_error(&run).is_some()
+                    || (!ran_local_job && run.state == "retrying"))
             {
-                // Only a frozen projection can reuse the worker's wait. A retrying
-                // command may still have the previous attempt's diagnostic.
+                // A frozen projection or post-crash failed retry (whose prior labels were
+                // cleared before claiming attempt N+1) preserves attempt N+1's persisted
+                // diagnostic label and wait floor.
                 let binding_label = self.store.job_diagnostic(&run.command_id).await?;
                 retry_after_ms = [run.diagnostic_label.as_deref(), binding_label.as_deref()]
                     .into_iter()
@@ -3058,6 +3136,16 @@ impl Management {
                     .filter_map(store::retry::provider_wait_ms)
                     .max()
                     .unwrap_or(0);
+                if failure == Some(connectrpc::ErrorCode::Unknown)
+                    && let Some(recovered_code) =
+                        [run.diagnostic_label.as_deref(), binding_label.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .find_map(store::retry::diagnostic_label_error_code)
+                {
+                    failure = Some(recovered_code);
+                }
+                recovered_diagnostic_label = run.diagnostic_label.clone().or(binding_label);
             }
             let runtime = states::Entity::find_by_id(id)
                 .one(&self.store.connection)
@@ -3088,10 +3176,11 @@ impl Management {
                 skip_counts: job.skip_counts.clone(),
                 published,
                 files,
-                diagnostic_label: job
-                    .failure
-                    .as_ref()
-                    .map(|f| crate::error::publication_label(&f.kind).to_owned()),
+                diagnostic_label: recovered_diagnostic_label.or_else(|| {
+                    job.failure
+                        .as_ref()
+                        .map(|f| crate::error::publication_label(&f.kind).to_owned())
+                }),
                 error: if state == "paused" { None } else { failure },
                 retry_after_ms,
                 paused_credential_revision: job
@@ -3206,14 +3295,19 @@ fn never_claimed(job: &JobSnapshot) -> bool {
         && !job.paused_by_user
 }
 
-fn should_run_local_job(run: &runs::Model, job: &JobSnapshot, local_node_id: &str) -> bool {
+fn should_run_local_job(
+    run: &runs::Model,
+    job: &JobSnapshot,
+    local_node_id: &str,
+    allow_failed_retry: bool,
+) -> bool {
     run.execution_node_id == local_node_id
         && run.state != "projecting"
         && !job.paused_by_user
         && (matches!(
             job.state,
             JobState::Pending | JobState::Paused | JobState::Running
-        ) || (job.state == JobState::Failed && run.state == "retrying"))
+        ) || (allow_failed_retry && job.state == JobState::Failed && run.state == "retrying"))
 }
 
 fn saved_projection_error(run: &runs::Model) -> Option<connectrpc::ErrorCode> {
@@ -3705,15 +3799,22 @@ mod tests {
             failure: None,
         };
 
-        assert!(should_run_local_job(&run, &job, "local-node"));
+        assert!(should_run_local_job(&run, &job, "local-node", true));
         assert_eq!(saved_projection_error(&run), None);
 
         run.diagnostic_label = Some("plugin.rpc/unavailable/retry_after_900".into());
         run.state = "retrying".into();
+        let mut failed_job = job.clone();
+        failed_job.state = JobState::Failed;
+        assert!(should_run_local_job(&run, &failed_job, "local-node", true));
+        assert!(
+            !should_run_local_job(&run, &failed_job, "local-node", false),
+            "post-crash failed retry must not re-dispatch when allow_failed_retry is false"
+        );
         assert_eq!(saved_projection_error(&run), None);
         run.state = "projecting".into();
         assert!(
-            !should_run_local_job(&run, &job, "local-node"),
+            !should_run_local_job(&run, &job, "local-node", true),
             "projecting runs must not re-enter local start_file execution"
         );
         assert_eq!(
