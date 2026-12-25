@@ -188,11 +188,47 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    pub(crate) async fn record_inventory_rule_collection_mismatch(
+        &self,
+        account_id: Uuid,
+        collection: &str,
+    ) -> Result<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            if let Some(row) =
+                rule::Entity::find_by_id((account_id.to_string(), collection.to_owned()))
+                    .one(&tx)
+                    .await?
+                && row.pull_command.is_none()
+            {
+                let mut update = row.into_active_model();
+                update.last_pull = Set(Some(COLLECTION_MISMATCH_STATUS.into()));
+                update.update(&tx).await?;
+            }
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn complete_inventory_pull(
         &self,
         claim: PullClaim,
         now: i64,
         failure: Option<(connectrpc::ErrorCode, Decision)>,
+    ) -> Result<()> {
+        self.complete_inventory_pull_with_status(claim, now, failure, None)
+            .await
+    }
+
+    pub(crate) async fn complete_inventory_pull_with_status(
+        &self,
+        claim: PullClaim,
+        now: i64,
+        failure: Option<(connectrpc::ErrorCode, Decision)>,
+        status_override: Option<&'static str>,
     ) -> Result<()> {
         let tx = self.begin().await?;
         let result = async {
@@ -233,7 +269,7 @@ impl ManagementStore {
             // when a later credential update wakes this rule, even after restart.
             let status = match failure {
                 Some((_, decision)) if decision.provider_delay => RATE_LIMITED,
-                Some((code, _)) => code.as_str(),
+                Some((code, _)) => status_override.unwrap_or(code.as_str()),
                 None => "ok",
             };
             update.last_pull = Set(Some(status.into()));

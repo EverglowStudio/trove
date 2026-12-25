@@ -601,7 +601,7 @@ impl ManagementStore {
                 membership_key: Some(terms.membership.key.clone()),
                 route: Some(route),
                 subscription_item_id: None,
-                expected_config_revision: None,
+                expected_config_fingerprint: None,
                 frozen_execution_node_id: None,
                 cancellation_effect: Some(effect_name(terms.effect).into()),
                 terms_summary: Some(terms_summary(terms)),
@@ -927,7 +927,7 @@ impl ManagementStore {
 
     /// Freeze subscription binding when `Scheduled` enters after T-15min with `anti_renewal_priority`.
     /// Enforces ALL auth, account revision, credential revision, originating collection association,
-    /// `created_config_revision`, live Catalog ownership/enabled, and unpaused checks — NEVER
+    /// `created_config_fingerprint`, live Catalog ownership/enabled, and unpaused checks — NEVER
     /// waiving authorization or paused state!
     pub(crate) async fn freeze_auto_cancel_for_timeout_override(
         &self,
@@ -1007,9 +1007,10 @@ impl ManagementStore {
                 records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &current).await?;
                 return Ok(current);
             }
-            if item.revision != assoc.created_config_revision {
+            let live_fp = subscription_security_fingerprint(item)?;
+            if live_fp != assoc.created_config_fingerprint {
                 current.state = AutoCancelState::Alerted;
-                current.alert = Some("subscription_config_revision_changed".into());
+                current.alert = Some("subscription_config_fingerprint_changed".into());
                 records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &current).await?;
                 return Ok(current);
             }
@@ -1032,7 +1033,7 @@ impl ManagementStore {
                 return Ok(current);
             }
             current.subscription_item_id = Some(item.item_id.clone());
-            current.expected_config_revision = Some(assoc.created_config_revision);
+            current.expected_config_fingerprint = Some(assoc.created_config_fingerprint.clone());
             current.frozen_execution_node_id = Some(config.execution_node_id.clone());
             records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &current).await?;
             Ok(current)
@@ -1041,8 +1042,8 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
-    /// Atomically freeze `(execution_node_id, subscription_item_id, expected_config_revision)`
-    /// bound to the originating association's `collection` + `created_config_revision`, verify
+    /// Atomically freeze `(execution_node_id, subscription_item_id, expected_config_fingerprint)`
+    /// bound to the originating association's `collection` + `created_config_fingerprint`, verify
     /// live account/credential revisions, and admit a FRESH ordinary incremental pull.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn trigger_auto_cancel_pull(
@@ -1123,7 +1124,7 @@ impl ManagementStore {
                 records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &current).await?;
                 return Ok((current, None));
             }
-            // Bind to originating association's collection AND created_config_revision.
+            // Bind to originating association's collection AND created_config_fingerprint.
             let Some(assoc) = records::find_valid_association_for_target_in(
                 &tx,
                 workspace_id,
@@ -1139,7 +1140,7 @@ impl ManagementStore {
                 records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &current).await?;
                 return Ok((current, None));
             };
-            // Verify live subscription ownership & originating/frozen config revision.
+            // Verify live subscription ownership & originating/frozen security config fingerprint.
             let config = &item.subscription.config;
             if item.item_id != assoc.item_id
                 || item.subscription.source_provider != current.provider_id
@@ -1152,9 +1153,10 @@ impl ManagementStore {
                 records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &current).await?;
                 return Ok((current, None));
             }
-            if item.revision != assoc.created_config_revision {
+            let live_fp = subscription_security_fingerprint(item)?;
+            if live_fp != assoc.created_config_fingerprint {
                 current.state = AutoCancelState::Alerted;
-                current.alert = Some("subscription_config_revision_changed".into());
+                current.alert = Some("subscription_config_fingerprint_changed".into());
                 records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &current).await?;
                 return Ok((current, None));
             }
@@ -1166,11 +1168,11 @@ impl ManagementStore {
                 records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &current).await?;
                 return Ok((current, None));
             }
-            if let Some(frozen_rev) = current.expected_config_revision
-                && frozen_rev != item.revision
+            if let Some(frozen_fp) = &current.expected_config_fingerprint
+                && frozen_fp != &live_fp
             {
                 current.state = AutoCancelState::Alerted;
-                current.alert = Some("subscription_config_revision_changed".into());
+                current.alert = Some("subscription_config_fingerprint_changed".into());
                 records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &current).await?;
                 return Ok((current, None));
             }
@@ -1214,7 +1216,7 @@ impl ManagementStore {
             }
             // Freeze binding on first pull entry.
             current.subscription_item_id = Some(item.item_id.clone());
-            current.expected_config_revision = Some(assoc.created_config_revision);
+            current.expected_config_fingerprint = Some(assoc.created_config_fingerprint.clone());
             current.frozen_execution_node_id = Some(config.execution_node_id.clone());
             current.state = AutoCancelState::Pulling;
             if current.pull_started_at_ms.is_none() {
@@ -1300,10 +1302,11 @@ impl ManagementStore {
                 reason: "missing_valid_subscription_association".into(),
             });
         };
+        let live_fp = subscription_security_fingerprint(live_item)?;
         if live_item.item_id != item_id
             || assoc.item_id != item_id
-            || Some(live_item.revision) != reservation.expected_config_revision
-            || live_item.revision != assoc.created_config_revision
+            || reservation.expected_config_fingerprint.as_deref() != Some(live_fp.as_str())
+            || live_fp != assoc.created_config_fingerprint
             || live_item.subscription.source_provider != reservation.provider_id
             || live_item.subscription.external_id.value != reservation.target_key
             || live_item.subscription.config.account_ref.as_deref()
@@ -1312,7 +1315,7 @@ impl ManagementStore {
                 != reservation.frozen_execution_node_id.as_deref()
         {
             return Ok(PullEvaluation::Invalidated {
-                reason: "subscription_binding_or_revision_changed".into(),
+                reason: "subscription_binding_or_fingerprint_changed".into(),
             });
         }
         let key = crate::api::SubscriptionKey {
@@ -1521,9 +1524,9 @@ impl ManagementStore {
     ///
     /// Computes `now_ms` and re-reads live Catalog subscription INSIDE the SQL transaction lock,
     /// unconditionally verifying authorization, account revision, credential revision, remote
-    /// identity, originating `collection` association + `created_config_revision`, live Catalog
-    /// ownership/enabled/revision, unpaused runtime, charge deadline, and terms match EVEN when
-    /// explicit per-contract `anti_renewal_priority` timeout override is active.
+    /// identity, originating `collection` association + `created_config_fingerprint`, live Catalog
+    /// ownership/enabled/security fingerprint, unpaused runtime, charge deadline, and terms match
+    /// EVEN when explicit per-contract `anti_renewal_priority` timeout override is active.
     ///
     /// Acquires the shared membership billing fence in `trove_management_inventory_cancel` +
     /// `PendingVerification` in ONE SQL transaction, matching billing cycle before adopting any
@@ -1680,7 +1683,7 @@ impl ManagementStore {
                 }
 
                 // 2. Always-enforced subscription binding, originating association, live Catalog
-                //    revision, enabled state, and unpaused runtime (NEVER waived by timeout override!).
+                //    security fingerprint, enabled state, and unpaused runtime (NEVER waived by timeout override!).
                 let Some(item_id) = res.subscription_item_id.as_deref() else {
                     res.state = AutoCancelState::Alerted;
                     res.alert = Some("missing_frozen_subscription".into());
@@ -1692,9 +1695,9 @@ impl ManagementStore {
                 if target_item_id.as_deref() != Some(item_id) {
                     return Ok(AttemptOutcome::RetryCatalog(Some(item_id.to_owned())));
                 }
-                let Some(expected_rev) = res.expected_config_revision else {
+                let Some(expected_fp) = res.expected_config_fingerprint.clone() else {
                     res.state = AutoCancelState::Alerted;
-                    res.alert = Some("missing_expected_config_revision".into());
+                    res.alert = Some("missing_expected_config_fingerprint".into());
                     records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &res).await?;
                     return Ok(AttemptOutcome::Done(
                         AutoCancelFenceOutcome::AlreadyTerminal(res),
@@ -1735,9 +1738,9 @@ impl ManagementStore {
                         AutoCancelFenceOutcome::AlreadyTerminal(res),
                     ));
                 }
-                if assoc.item_id != item_id || assoc.created_config_revision != expected_rev {
+                if assoc.item_id != item_id || assoc.created_config_fingerprint != expected_fp {
                     res.state = AutoCancelState::Alerted;
-                    res.alert = Some("subscription_config_revision_changed".into());
+                    res.alert = Some("subscription_config_fingerprint_changed".into());
                     records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &res).await?;
                     return Ok(AttemptOutcome::Done(
                         AutoCancelFenceOutcome::AlreadyTerminal(res),
@@ -1776,7 +1779,8 @@ impl ManagementStore {
                     }
                 };
                 let live_cfg = &live_item.subscription.config;
-                if live_item.revision != expected_rev
+                let live_fp = subscription_security_fingerprint(live_item)?;
+                if live_fp != expected_fp
                     || live_item.subscription.source_provider != res.provider_id
                     || live_item.subscription.external_id.value != res.target_key
                     || live_cfg.account_ref.as_deref() != Some(res.account_id.as_str())
@@ -1784,7 +1788,7 @@ impl ManagementStore {
                     || live_cfg.execution_node_id != self.node_id
                 {
                     res.state = AutoCancelState::Alerted;
-                    res.alert = Some("subscription_config_revision_changed".into());
+                    res.alert = Some("subscription_config_fingerprint_changed".into());
                     records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &res).await?;
                     return Ok(AttemptOutcome::Done(
                         AutoCancelFenceOutcome::AlreadyTerminal(res),
@@ -2101,6 +2105,12 @@ impl ManagementStore {
         .await;
         finish(tx, result).await
     }
+}
+
+fn subscription_security_fingerprint(item: &SubscriptionItem) -> Result<String> {
+    item.subscription
+        .security_config_fingerprint()
+        .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))
 }
 
 pub(crate) fn terms_match_reservation(

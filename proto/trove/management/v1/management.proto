@@ -1395,6 +1395,15 @@ message ActiveJobDigest {
   Job job = 1;
   JobProgress progress = 2;
 }
+message InventoryRuleAlert {
+  string account_id = 1;
+  string provider_id = 2;
+  string collection = 3;
+  bool enabled = 4;
+  optional string last_pull = 5;
+  string reason = 6;
+  repeated string supported_collections = 7;
+}
 message StatusDigest {
   WorkloadDigest workload = 1;
   RouteDigest routes = 2;
@@ -1409,6 +1418,7 @@ message StatusDigest {
   bool running_jobs_truncated = 11;
   bool queued_jobs_truncated = 12;
   bool subscriptions_truncated = 13;
+  repeated InventoryRuleAlert inventory_rule_alerts = 14;
 }
 
 // Typed Integration messages shared by configured sessions and external operations.

@@ -318,6 +318,7 @@ impl Management {
             received_bytes_per_second,
             ..Default::default()
         };
+        let inventory_rule_alerts = Box::pin(self.inventory_rule_alerts(workspace)).await?;
         if request.active {
             storage.store_sizes_omitted = true;
             return Ok(StatusDigest {
@@ -325,6 +326,7 @@ impl Management {
                 routes: Some(routes).into(),
                 storage: Some(storage).into(),
                 subscription_runtime_available: true,
+                inventory_rule_alerts,
                 ..self.active_digest(workspace, limit, live).await?
             });
         }
@@ -362,6 +364,7 @@ impl Management {
             subscription_runtime_available: true,
             credentials,
             next_account,
+            inventory_rule_alerts,
             ..Default::default()
         })
     }

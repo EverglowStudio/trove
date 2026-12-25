@@ -3,6 +3,171 @@ use crate::account_inventory as inventory;
 use inventory::{Action, BillingReview, BillingUpdate, CancellationReceipt, CancellationState};
 use wire::{AccountAccess, InventoryAction, InventoryRequest, InventoryResult};
 
+#[derive(Clone, Debug)]
+pub(in crate::runtime) enum PluginInventoryProbe {
+    NotRegistered,
+    Unavailable,
+    MissingCapability,
+    Collections(Vec<wire::InventoryCollection>),
+}
+
+pub(in crate::runtime) struct RuleCollectionSupport {
+    pub plugin_registered: bool,
+    pub collection_supported: bool,
+    pub supported_collections: Vec<String>,
+    pub mismatch_reason: Option<String>,
+    pub digest_alert_reason: Option<String>,
+}
+
+pub(in crate::runtime) async fn probe_inventory_plugins(
+    plugins: &RegisteredPlugins,
+    registry: &PluginRegistry,
+    providers: &BTreeSet<String>,
+    cancel: &CancellationToken,
+) -> BTreeMap<String, PluginInventoryProbe> {
+    let mut snapshot = Vec::with_capacity(providers.len());
+    {
+        let table = plugins.lock().await;
+        for provider in providers {
+            let entry = match table.current.get(provider) {
+                None => (provider.clone(), None),
+                Some(plugin) => {
+                    let healthy = registry.wire(plugin).healthy;
+                    let has_action = plugin
+                        .handle
+                        .manifest()
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap == "action");
+                    (
+                        provider.clone(),
+                        Some((healthy, has_action, plugin.handle.clone())),
+                    )
+                }
+            };
+            snapshot.push(entry);
+        }
+    }
+    let probes =
+        futures::future::join_all(snapshot.into_iter().map(|(provider, info)| async move {
+            let Some((healthy, has_action, handle)) = info else {
+                return (provider, PluginInventoryProbe::NotRegistered);
+            };
+            if !healthy {
+                return (provider, PluginInventoryProbe::Unavailable);
+            }
+            if !has_action {
+                return (provider, PluginInventoryProbe::MissingCapability);
+            }
+            let Ok(attempt) = Attempt::new(Uuid::now_v7().to_string(), 1) else {
+                return (provider, PluginInventoryProbe::Unavailable);
+            };
+            let pending = Client::attach(handle, &attempt, Duration::from_millis(1500));
+            tokio::pin!(pending);
+            let client = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    attempt.cancel();
+                    return (provider, PluginInventoryProbe::Unavailable);
+                }
+                res = &mut pending => match res {
+                    Ok(client) => client,
+                    Err(_) => return (provider, PluginInventoryProbe::Unavailable),
+                },
+            };
+            let probe = match client
+                .descriptor()
+                .capability(wire::Capability::AccountInventory)
+            {
+                Ok(wire::CapabilitySpec::AccountInventory { collections, .. }) => {
+                    PluginInventoryProbe::Collections(collections.clone())
+                }
+                _ => PluginInventoryProbe::MissingCapability,
+            };
+            (provider, probe)
+        }))
+        .await;
+    probes.into_iter().collect()
+}
+
+pub(in crate::runtime) fn evaluate_rule_collection_support(
+    collection: &str,
+    has_scheduled_pull: bool,
+    last_pull: Option<&str>,
+    probe: Option<&PluginInventoryProbe>,
+) -> RuleCollectionSupport {
+    let last_pull_mismatch = last_pull == Some(inventory::COLLECTION_MISMATCH_STATUS);
+    match probe {
+        None | Some(PluginInventoryProbe::NotRegistered) => RuleCollectionSupport {
+            plugin_registered: false,
+            collection_supported: false,
+            supported_collections: Vec::new(),
+            mismatch_reason: Some("plugin_not_registered".into()),
+            digest_alert_reason: last_pull_mismatch
+                .then(|| inventory::COLLECTION_MISMATCH_STATUS.to_owned()),
+        },
+        Some(PluginInventoryProbe::Unavailable) => RuleCollectionSupport {
+            plugin_registered: true,
+            collection_supported: false,
+            supported_collections: Vec::new(),
+            mismatch_reason: Some(if last_pull_mismatch {
+                inventory::COLLECTION_MISMATCH_STATUS.into()
+            } else {
+                "plugin_descriptor_unavailable".into()
+            }),
+            digest_alert_reason: last_pull_mismatch
+                .then(|| inventory::COLLECTION_MISMATCH_STATUS.to_owned()),
+        },
+        Some(PluginInventoryProbe::MissingCapability) => RuleCollectionSupport {
+            plugin_registered: true,
+            collection_supported: false,
+            supported_collections: Vec::new(),
+            mismatch_reason: Some("inventory_capability_missing".into()),
+            digest_alert_reason: Some("inventory_capability_missing".into()),
+        },
+        Some(PluginInventoryProbe::Collections(collections)) => {
+            let mut supported_collections: Vec<String> = collections
+                .iter()
+                .filter(|entry| !has_scheduled_pull || entry.mode == wire::InventoryMode::Remote)
+                .map(|entry| entry.id.clone())
+                .collect();
+            supported_collections.sort();
+            match collections.iter().find(|entry| entry.id == collection) {
+                Some(entry) if !has_scheduled_pull || entry.mode == wire::InventoryMode::Remote => {
+                    RuleCollectionSupport {
+                        plugin_registered: true,
+                        collection_supported: true,
+                        supported_collections,
+                        mismatch_reason: None,
+                        digest_alert_reason: last_pull_mismatch
+                            .then(|| inventory::COLLECTION_MISMATCH_STATUS.to_owned()),
+                    }
+                }
+                Some(_) => RuleCollectionSupport {
+                    plugin_registered: true,
+                    collection_supported: false,
+                    supported_collections,
+                    mismatch_reason: Some("collection_not_remote".into()),
+                    digest_alert_reason: Some("collection_not_remote".into()),
+                },
+                None => RuleCollectionSupport {
+                    plugin_registered: true,
+                    collection_supported: false,
+                    supported_collections,
+                    mismatch_reason: Some("collection_not_declared".into()),
+                    digest_alert_reason: Some("collection_not_declared".into()),
+                },
+            }
+        }
+    }
+}
+
+fn collection_mismatch_error() -> Error {
+    Error::Catalog(Arc::new(weft_core::ConnectError::failed_precondition(
+        inventory::COLLECTION_MISMATCH_STATUS,
+    )))
+}
+
 impl Management {
     pub(in crate::runtime) fn spawn_account_inventory_schedule(
         self: &Arc<Self>,
@@ -99,10 +264,10 @@ impl Management {
             return Ok(());
         }
         let now = self.store.now_ms();
-        let failure = match result {
+        let (failure, status_override) = match result {
             Ok(()) => {
                 failures.record(&claim, None, 0);
-                None
+                (None, None)
             }
             Err(error) if error.is_fenced() => return Ok(()),
             Err(error) => {
@@ -115,14 +280,19 @@ impl Management {
                     diagnostics: Some(self.diagnostics.clone()),
                 };
                 let (_, label) = Failure::record_for(error, "inventory_pull", Some(&log));
+                let status_override = (label == inventory::COLLECTION_MISMATCH_DIAGNOSTIC)
+                    .then_some(inventory::COLLECTION_MISMATCH_STATUS);
                 let fault = store::retry::Fault::classify(code, Some(&label));
-                failures
-                    .record(&claim, Some(fault), after)
-                    .map(|decision| (code, decision))
+                (
+                    failures
+                        .record(&claim, Some(fault), after)
+                        .map(|decision| (code, decision)),
+                    status_override,
+                )
             }
         };
         self.store
-            .complete_inventory_pull(claim, now, failure)
+            .complete_inventory_pull_with_status(claim, now, failure, status_override)
             .await
     }
 
@@ -247,6 +417,48 @@ impl Management {
         Ok(())
     }
 
+    pub(in crate::runtime) async fn inventory_rule_alerts(
+        &self,
+        workspace: Option<&str>,
+    ) -> Result<Vec<InventoryRuleAlert>> {
+        let rows = self
+            .store
+            .list_persisted_inventory_rules(None, workspace, false)
+            .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let providers: BTreeSet<String> = rows
+            .iter()
+            .filter(|row| !row.provider_id.is_empty())
+            .map(|row| row.provider_id.clone())
+            .collect();
+        let probes =
+            probe_inventory_plugins(&self.plugins, &self.registry, &providers, &self.stop).await;
+        let mut alerts = Vec::new();
+        for row in rows {
+            let support = evaluate_rule_collection_support(
+                &row.collection,
+                row.rule.pull.is_some(),
+                row.last_pull.as_deref(),
+                probes.get(&row.provider_id),
+            );
+            if let Some(reason) = support.digest_alert_reason {
+                alerts.push(InventoryRuleAlert {
+                    account_id: row.account_id.to_string(),
+                    provider_id: row.provider_id,
+                    collection: row.collection,
+                    enabled: row.rule.enabled,
+                    last_pull: row.last_pull,
+                    reason,
+                    supported_collections: support.supported_collections,
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(alerts)
+    }
+
     pub async fn account_inventory(
         &self,
         input: inventory::Command,
@@ -346,6 +558,23 @@ impl Worker {
                 .await
                 .map(Box::new)
                 .map(R::Rule),
+            Action::ListRules { account_id } => Box::pin(self.list_inventory_rules(account_id))
+                .await
+                .map(R::Rules),
+            Action::DeleteRule {
+                account_id,
+                collection,
+                expected_revision,
+            } => {
+                let _gate = self.store.subscription_gate.lock().await;
+                Box::pin(self.store.delete_inventory_rule(
+                    account_id,
+                    &collection,
+                    expected_revision,
+                ))
+                .await?;
+                Ok(R::RuleDeleted)
+            }
             Action::ListAssociations {
                 account_id,
                 collection,
@@ -540,6 +769,52 @@ impl Worker {
         }
     }
 
+    async fn list_inventory_rules(
+        &self,
+        account_id: Option<Uuid>,
+    ) -> Result<Vec<inventory::InventoryRuleSummary>> {
+        let rows = self
+            .store
+            .list_persisted_inventory_rules(account_id, None, true)
+            .await?;
+        let providers: BTreeSet<String> = rows
+            .iter()
+            .filter(|row| !row.provider_id.is_empty())
+            .map(|row| row.provider_id.clone())
+            .collect();
+        let probes =
+            probe_inventory_plugins(&self.plugins, &self.registry, &providers, &self.cancel).await;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let support = evaluate_rule_collection_support(
+                    &row.collection,
+                    row.rule.pull.is_some(),
+                    row.last_pull.as_deref(),
+                    probes.get(&row.provider_id),
+                );
+                inventory::InventoryRuleSummary {
+                    account_id: row.account_id,
+                    provider_id: row.provider_id,
+                    workspace_id: row.workspace_id,
+                    collection: row.collection,
+                    revision: row.revision,
+                    enabled: row.rule.enabled,
+                    pull: row.rule.pull,
+                    last_pull: row.last_pull,
+                    next_pull_at_ms: row.next_pull_at_ms,
+                    pull_in_flight: row.pull_in_flight,
+                    plugin_registered: support.plugin_registered,
+                    collection_supported: support.collection_supported,
+                    supported_collections: support.supported_collections,
+                    mismatch_reason: support.mismatch_reason,
+                    active_auto_cancel_count: row.active_auto_cancel_count,
+                    pending_billing_fence_count: row.pending_billing_fence_count,
+                }
+            })
+            .collect())
+    }
+
     async fn set_inventory_rule(
         &self,
         account_id: Uuid,
@@ -547,7 +822,65 @@ impl Worker {
         expected_revision: u64,
         rule: inventory::PublicationRule,
     ) -> Result<inventory::RuleReceipt> {
-        let session = self.inventory_session(account_id).await?;
+        let can_disable_existing = !rule.enabled && expected_revision > 0;
+        let session = match self.inventory_session(account_id).await {
+            Ok(session) => session,
+            Err(Error::NotFound) if can_disable_existing => {
+                let (account, credentials) = self.store.inventory_account(account_id).await?;
+                let access = AccountAccess {
+                    provider: wire::ProviderIdentity {
+                        provider_id: account.provider,
+                        artifact: "unregistered".into(),
+                    },
+                    account: wire::RecordRef {
+                        id: account_id,
+                        revision: credentials.account_revision,
+                    },
+                    credential_revision: credentials.credential_revision,
+                    remote_account: wire::TypedRef {
+                        format: wire::Format {
+                            name: "account".into(),
+                            version: 1,
+                        },
+                        key: account.remote_id,
+                    },
+                };
+                let _gate = self.store.subscription_gate.lock().await;
+                return self
+                    .store
+                    .set_inventory_rule_checked(&access, collection, expected_revision, rule, true)
+                    .await;
+            }
+            Err(Error::IntegrationProtocol(err))
+                if can_disable_existing && matches!(err.as_ref(), wire::Error::Unsupported(_)) =>
+            {
+                let (account, credentials) = self.store.inventory_account(account_id).await?;
+                let access = AccountAccess {
+                    provider: wire::ProviderIdentity {
+                        provider_id: account.provider,
+                        artifact: "unsupported".into(),
+                    },
+                    account: wire::RecordRef {
+                        id: account_id,
+                        revision: credentials.account_revision,
+                    },
+                    credential_revision: credentials.credential_revision,
+                    remote_account: wire::TypedRef {
+                        format: wire::Format {
+                            name: "account".into(),
+                            version: 1,
+                        },
+                        key: account.remote_id,
+                    },
+                };
+                let _gate = self.store.subscription_gate.lock().await;
+                return self
+                    .store
+                    .set_inventory_rule_checked(&access, collection, expected_revision, rule, true)
+                    .await;
+            }
+            Err(error) => return Err(error),
+        };
         let wire::CapabilitySpec::AccountInventory { collections, .. } = session
             .client
             .descriptor()
@@ -555,10 +888,24 @@ impl Worker {
         else {
             return Err(Error::Schema);
         };
-        if !collections.iter().any(|entry| {
+        let collection_supported = collections.iter().any(|entry| {
             entry.id == collection
                 && (rule.pull.is_none() || entry.mode == wire::InventoryMode::Remote)
-        }) {
+        });
+        if !collection_supported {
+            if can_disable_existing {
+                let _gate = self.store.subscription_gate.lock().await;
+                return self
+                    .store
+                    .set_inventory_rule_checked(
+                        &session.access,
+                        collection,
+                        expected_revision,
+                        rule,
+                        true,
+                    )
+                    .await;
+            }
             return Err(Error::Invalid("unknown inventory rule collection"));
         }
         let metadata = self
@@ -904,10 +1251,68 @@ impl Worker {
         route: &RouteChoice,
     ) -> Result<inventory::BatchReceipt> {
         inventory::collection_id(collection)?;
-        let session = match self.pull_session(id, fingerprint, account_id).await? {
-            PullSession::Open(session) => session,
-            PullSession::Finished(receipt) => return Ok(receipt),
+        let session = match self.pull_session(id, fingerprint, account_id).await {
+            Ok(PullSession::Open(session)) => session,
+            Ok(PullSession::Finished(receipt)) => return Ok(receipt),
+            Err(Error::IntegrationProtocol(err))
+                if matches!(err.as_ref(), wire::Error::Unsupported(_)) =>
+            {
+                if let Ok((account, _)) = self.store.inventory_account(account_id).await {
+                    tracing::warn!(
+                        target: "trove::management",
+                        provider_id = %account.provider,
+                        collection = %collection,
+                        reason = inventory::COLLECTION_MISMATCH_STATUS,
+                        diagnostic_label = inventory::COLLECTION_MISMATCH_DIAGNOSTIC,
+                        "inventory refresh rejected: plugin does not declare account_inventory capability"
+                    );
+                }
+                if !self
+                    .store
+                    .is_scheduled_inventory_pull(id, account_id, collection)
+                    .await?
+                {
+                    self.store
+                        .record_inventory_rule_collection_mismatch(account_id, collection)
+                        .await?;
+                }
+                return Err(collection_mismatch_error());
+            }
+            Err(error) => return Err(error),
         };
+        let wire::CapabilitySpec::AccountInventory { collections, .. } = session
+            .client
+            .descriptor()
+            .capability(wire::Capability::AccountInventory)?
+        else {
+            return Err(Error::Schema);
+        };
+        let mismatch_detail = match collections.iter().find(|entry| entry.id == collection) {
+            Some(entry) if entry.mode == wire::InventoryMode::Remote => None,
+            Some(_) => Some("collection_not_remote"),
+            None => Some("collection_not_declared"),
+        };
+        if let Some(detail) = mismatch_detail {
+            tracing::warn!(
+                target: "trove::management",
+                provider_id = %session.access.provider.provider_id,
+                collection = %collection,
+                reason = inventory::COLLECTION_MISMATCH_STATUS,
+                detail,
+                diagnostic_label = inventory::COLLECTION_MISMATCH_DIAGNOSTIC,
+                "inventory refresh rejected: collection mismatches plugin descriptor"
+            );
+            if !self
+                .store
+                .is_scheduled_inventory_pull(id, account_id, collection)
+                .await?
+            {
+                self.store
+                    .record_inventory_rule_collection_mismatch(account_id, collection)
+                    .await?;
+            }
+            return Err(collection_mismatch_error());
+        }
         let action = InventoryAction::Page {
             collection: collection.into(),
             after: None,

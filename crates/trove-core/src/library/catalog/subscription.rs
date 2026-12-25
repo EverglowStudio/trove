@@ -71,6 +71,34 @@ pub struct SubscriptionDraft {
 }
 
 impl SubscriptionDraft {
+    /// Compute a domain-separated BLAKE3 fingerprint (64-char lowercase hex) over all
+    /// security-critical subscription identity and configuration fields, excluding only
+    /// polling cadence (`interval_secs`) and display `title`.
+    pub fn security_config_fingerprint(&self) -> Result<String, ConnectError> {
+        let Self {
+            kind,
+            title: _,
+            external_id: ExternalId { namespace, value },
+            source_provider,
+            config,
+        } = self;
+        let canonical_config = config.canonical_security_config()?;
+        let mut hasher = blake3::Hasher::new();
+        serde_json::to_writer(
+            &mut hasher,
+            &(
+                "trove:subscription:security-config-fingerprint-v1",
+                kind,
+                source_provider,
+                namespace,
+                value,
+                canonical_config,
+            ),
+        )
+        .map_err(|_| ConnectError::invalid_argument("invalid subscription configuration"))?;
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
     /// Validate a proposed binding, including the whole encoded public property map.
     pub fn validate(&self) -> Result<(), ConnectError> {
         new_title(&self.title)?;
@@ -663,5 +691,229 @@ impl Catalog<'_> {
                 limit,
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::catalog::facts::MediaKind;
+
+    fn sample_draft() -> SubscriptionDraft {
+        SubscriptionDraft {
+            kind: SubscriptionKind::PublicIdentity,
+            title: "Creator A".into(),
+            external_id: ExternalId {
+                namespace: "provider.demo:creator".into(),
+                value: "creator/a".into(),
+            },
+            source_provider: "provider.demo".into(),
+            config: SubscriptionConfig {
+                enabled: true,
+                interval_secs: 3600,
+                manual_only: false,
+                filters: SubscriptionFilters {
+                    include_tags: vec!["art".into(), "sketch".into()],
+                    exclude_tags: vec!["wip".into()],
+                    title_include: Some("release".into()),
+                    title_exclude: Some("draft".into()),
+                    include_tag_mode: Some(IncludeTagMode::All),
+                    tag_match: Some(TagMatch::Exact),
+                    media_kinds: vec![MediaKind::Image, MediaKind::Video],
+                    r18: Some(SubscriptionRating::Include),
+                    accessible_only: Some(true),
+                    paid: Some(SubscriptionPrice::PaidOnly),
+                    include_attachments: Some(true),
+                    video_quality: Some(SubscriptionVideoQuality::Best),
+                },
+                route_policy: SubscriptionRoute::Direct,
+                execution_node_id: "node-a".into(),
+                parent_item_id: Some("01900000-0000-7000-8000-000000000001".into()),
+                account_ref: Some("01900000-0000-7000-8000-000000000002".into()),
+                initial_window: Some(SubscriptionInitialWindow::Since(
+                    "2026-01-15T12:30:00Z".into(),
+                )),
+            },
+        }
+    }
+
+    #[test]
+    fn security_config_fingerprint_is_64_char_lowercase_blake3_hex() {
+        let fp = sample_draft().security_config_fingerprint().unwrap();
+        assert_eq!(fp.len(), 64);
+        assert!(
+            fp.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        blake3::Hash::from_hex(&fp).unwrap();
+    }
+
+    #[test]
+    fn security_config_fingerprint_is_invariant_under_non_security_and_canonical_edits() {
+        let base = sample_draft();
+        let base_fp = base.security_config_fingerprint().unwrap();
+
+        // Polling interval change is ignored.
+        let mut interval_edited = base.clone();
+        interval_edited.config.interval_secs = 86_400;
+        assert_eq!(
+            interval_edited.security_config_fingerprint().unwrap(),
+            base_fp
+        );
+
+        // Display title change is ignored.
+        let mut title_edited = base.clone();
+        title_edited.title = "Renamed Display Title".into();
+        assert_eq!(title_edited.security_config_fingerprint().unwrap(), base_fp);
+
+        // Tag ordering, duplicates, ASCII case, whitespace, and NFC/NFD normalization are invariant.
+        let mut tags_base = base.clone();
+        tags_base.config.filters.include_tags = vec!["Caf\u{00e9}".into(), "art".into()];
+        tags_base.config.filters.exclude_tags = vec!["wip".into(), "notes".into()];
+        let tags_base_fp = tags_base.security_config_fingerprint().unwrap();
+
+        let mut tags_reordered = tags_base.clone();
+        tags_reordered.config.filters.include_tags = vec![
+            "  ART ".into(),
+            "Cafe\u{0301}".into(),
+            "art".into(),
+            "CAF\u{00e9}".into(),
+        ];
+        tags_reordered.config.filters.exclude_tags =
+            vec!["NOTES".into(), " wip ".into(), "notes".into()];
+        tags_reordered.config.filters.media_kinds =
+            vec![MediaKind::Video, MediaKind::Image, MediaKind::Video];
+        assert_eq!(
+            tags_reordered.security_config_fingerprint().unwrap(),
+            tags_base_fp
+        );
+
+        // Equivalent RFC3339 UTC timestamp spellings canonicalize to the same fingerprint.
+        for equivalent in [
+            "2026-01-15T12:30:00+00:00",
+            "2026-01-15T14:30:00+02:00",
+            "2026-01-15T12:30:00.000Z",
+        ] {
+            let mut equivalent_since = base.clone();
+            equivalent_since.config.initial_window =
+                Some(SubscriptionInitialWindow::Since(equivalent.into()));
+            assert_eq!(
+                equivalent_since.security_config_fingerprint().unwrap(),
+                base_fp,
+                "failed UTC canonicalization for {equivalent}"
+            );
+        }
+
+        // Invalid RFC3339 timestamp in Since fails closed.
+        let mut bad_since = base.clone();
+        bad_since.config.initial_window =
+            Some(SubscriptionInitialWindow::Since("not-a-date".into()));
+        assert!(bad_since.security_config_fingerprint().is_err());
+    }
+
+    #[test]
+    fn security_config_fingerprint_changes_on_every_security_critical_field() {
+        let base = sample_draft();
+        let base_fp = base.security_config_fingerprint().unwrap();
+
+        type DraftMutator = fn(&mut SubscriptionDraft);
+        let cases: &[(&str, DraftMutator)] = &[
+            ("kind", |d| d.kind = SubscriptionKind::Collection),
+            ("source_provider", |d| {
+                d.source_provider = "provider.other".into()
+            }),
+            ("external_id.namespace", |d| {
+                d.external_id.namespace = "provider.demo:collection".into()
+            }),
+            ("external_id.value", |d| {
+                d.external_id.value = "creator/b".into()
+            }),
+            ("enabled", |d| d.config.enabled = false),
+            ("manual_only", |d| d.config.manual_only = true),
+            ("filters.include_tags", |d| {
+                d.config.filters.include_tags.push("extra".into())
+            }),
+            ("filters.exclude_tags", |d| {
+                d.config.filters.exclude_tags.push("spoiler".into())
+            }),
+            ("filters.title_include", |d| {
+                d.config.filters.title_include = Some("final".into())
+            }),
+            ("filters.title_exclude", |d| {
+                d.config.filters.title_exclude = None
+            }),
+            ("filters.include_tag_mode", |d| {
+                d.config.filters.include_tag_mode = Some(IncludeTagMode::Any)
+            }),
+            ("filters.tag_match", |d| {
+                d.config.filters.tag_match = Some(TagMatch::Contains)
+            }),
+            ("filters.media_kinds", |d| {
+                d.config.filters.media_kinds = vec![MediaKind::Image]
+            }),
+            ("filters.r18", |d| {
+                d.config.filters.r18 = Some(SubscriptionRating::Exclude)
+            }),
+            ("filters.accessible_only", |d| {
+                d.config.filters.accessible_only = Some(false)
+            }),
+            ("filters.paid", |d| {
+                d.config.filters.paid = Some(SubscriptionPrice::FreeOnly)
+            }),
+            ("filters.include_attachments", |d| {
+                d.config.filters.include_attachments = Some(false)
+            }),
+            ("filters.video_quality", |d| {
+                d.config.filters.video_quality = Some(SubscriptionVideoQuality::All)
+            }),
+            ("route_policy.node", |d| {
+                d.config.route_policy = SubscriptionRoute::Node("edge-1".into())
+            }),
+            ("route_policy.pool", |d| {
+                d.config.route_policy = SubscriptionRoute::Pool("pool-1".into())
+            }),
+            ("route_policy.inherit", |d| {
+                d.config.route_policy = SubscriptionRoute::Inherit
+            }),
+            ("execution_node_id", |d| {
+                d.config.execution_node_id = "node-b".into()
+            }),
+            ("parent_item_id.none", |d| d.config.parent_item_id = None),
+            ("parent_item_id.other", |d| {
+                d.config.parent_item_id = Some("01900000-0000-7000-8000-000000000099".into())
+            }),
+            ("account_ref.none", |d| d.config.account_ref = None),
+            ("account_ref.other", |d| {
+                d.config.account_ref = Some("01900000-0000-7000-8000-000000000088".into())
+            }),
+            ("initial_window.none", |d| d.config.initial_window = None),
+            ("initial_window.current_month", |d| {
+                d.config.initial_window = Some(SubscriptionInitialWindow::CurrentMonth)
+            }),
+            ("initial_window.current_year", |d| {
+                d.config.initial_window = Some(SubscriptionInitialWindow::CurrentYear)
+            }),
+            ("initial_window.since_different", |d| {
+                d.config.initial_window = Some(SubscriptionInitialWindow::Since(
+                    "2026-01-15T12:30:01Z".into(),
+                ))
+            }),
+            ("initial_window.all", |d| {
+                d.config.initial_window = Some(SubscriptionInitialWindow::All)
+            }),
+            ("initial_window.head_only", |d| {
+                d.config.initial_window = Some(SubscriptionInitialWindow::HeadOnly)
+            }),
+        ];
+
+        for (label, mutate) in cases {
+            let mut mutated = base.clone();
+            mutate(&mut mutated);
+            let fp = mutated.security_config_fingerprint().unwrap();
+            assert_ne!(
+                fp, base_fp,
+                "security_config_fingerprint must change when {label} changes"
+            );
+        }
     }
 }

@@ -445,7 +445,7 @@ async fn reserve_pull(store: &ManagementStore, item: &SubscriptionItem) -> runs:
         billing_cycle_at_ms: NOW + 1,
         credential_revision: 1,
         subscription_item_id: Some(item.item_id.clone()),
-        expected_config_revision: Some(item.revision),
+        expected_config_fingerprint: Some(item.subscription.security_config_fingerprint().unwrap()),
         frozen_execution_node_id: Some(store.node_id.clone()),
         pull_command_ids: vec![run.command_id.clone()],
         state: records::AutoCancelState::Pulling,

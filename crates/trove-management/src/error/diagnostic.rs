@@ -239,6 +239,10 @@ pub(crate) fn validate_diagnostic_label<'a>(
                 | "plugin.rpc/aborted/sdk.cancelled_invocation"
                 | "plugin.rpc/aborted/sdk.duplicate_attempt"
                 | "plugin.rpc/aborted/sdk.echo_mismatch"
+                | "inventory/collection_mismatch"
+                | "inventory/delete_rule_in_flight_pull"
+                | "inventory/delete_rule_active_auto_cancel_reservations"
+                | "inventory/delete_rule_pending_billing_fences"
         )
         || known_http_label(label, "plugin.rpc/unavailable/browser.media_http")
     {
@@ -476,6 +480,25 @@ impl<'a> Node<'a> {
                         "management.credentials.bootstrapping"
                     }
                 })),
+                Error::Catalog(error)
+                    if error.code == connectrpc::ErrorCode::FailedPrecondition =>
+                {
+                    match error.message.as_deref() {
+                        Some(crate::account_inventory::COLLECTION_MISMATCH_STATUS) => {
+                            Leaf(Cause::plain("inventory/collection_mismatch"))
+                        }
+                        Some(crate::account_inventory::DELETE_RULE_IN_FLIGHT_PULL) => {
+                            Leaf(Cause::plain("inventory/delete_rule_in_flight_pull"))
+                        }
+                        Some(crate::account_inventory::DELETE_RULE_ACTIVE_AUTO_CANCELS) => Leaf(
+                            Cause::plain("inventory/delete_rule_active_auto_cancel_reservations"),
+                        ),
+                        Some(crate::account_inventory::DELETE_RULE_PENDING_BILLING_FENCES) => {
+                            Leaf(Cause::plain("inventory/delete_rule_pending_billing_fences"))
+                        }
+                        _ => Leaf(Cause::plain("management.subscription.catalog")),
+                    }
+                }
                 Error::Catalog(_) => Leaf(Cause::plain("management.subscription.catalog")),
                 Error::PrivateWake(_) => Leaf(Cause::plain("management.private.wake_after_commit")),
                 Error::PrivatePull(_) => Leaf(Cause::plain("management.private.pull")),

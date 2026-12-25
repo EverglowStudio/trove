@@ -229,7 +229,7 @@ pub(super) async fn owns_active_pull(
         || owner.pull_command_ids.last() != Some(&run.command_id)
         || owner.subscription_item_id.as_ref() != Some(&run.subscription_item_id)
         || owner.frozen_execution_node_id.as_ref() != Some(&run.execution_node_id)
-        || owner.expected_config_revision.is_none()
+        || owner.expected_config_fingerprint.is_none()
         || workspace != &state.workspace_id
         || owner.provider_id != state.provider_id
     {

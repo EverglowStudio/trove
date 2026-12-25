@@ -1,6 +1,6 @@
 //! Account-owned rules enqueue public collection intents alongside private reconciliation.
 use super::{
-    schema::{association, batch, observation, publication, rule},
+    schema::{association, batch, cancellation, observation, publication, rule},
     *,
 };
 use crate::{
@@ -51,6 +51,114 @@ pub(super) async fn read_rule(
         .transpose()
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PersistedInventoryRule {
+    pub account_id: Uuid,
+    pub provider_id: String,
+    pub workspace_id: String,
+    pub collection: String,
+    pub revision: u64,
+    pub rule: PublicationRule,
+    pub next_pull_at_ms: Option<i64>,
+    pub last_pull: Option<String>,
+    pub pull_in_flight: bool,
+    pub active_auto_cancel_count: u64,
+    pub pending_billing_fence_count: u64,
+}
+
+fn failed_precondition(message: &'static str) -> Error {
+    Error::Catalog(std::sync::Arc::new(
+        weft_core::ConnectError::failed_precondition(message),
+    ))
+}
+
+async fn count_active_auto_cancels_in(
+    db: &impl ConnectionTrait,
+    account_id: &str,
+    collection: &str,
+) -> Result<u64> {
+    let reservations = records::list_inventory_auto_cancels_in(db, Some(account_id), None).await?;
+    Ok(reservations
+        .into_iter()
+        .filter(|(_, res)| {
+            res.collection.as_deref() == Some(collection)
+                && matches!(
+                    res.state,
+                    records::AutoCancelState::Scheduled
+                        | records::AutoCancelState::Pulling
+                        | records::AutoCancelState::Reviewing
+                )
+        })
+        .count() as u64)
+}
+
+async fn count_pending_billing_fences_in(
+    db: &impl ConnectionTrait,
+    account_id: Uuid,
+    collection: &str,
+) -> Result<u64> {
+    let owner = account_id.to_string();
+    let fenced_rows = cancellation::Entity::find()
+        .filter(cancellation::Column::Fenced.eq(true))
+        .all(db)
+        .await?;
+    if fenced_rows.is_empty() {
+        return Ok(0);
+    }
+    let mut pending_reviews = Vec::new();
+    for row in fenced_rows {
+        let review = super::store::billing_model(&row)?;
+        if review.access.account.id == account_id
+            && review.receipt.state == CancellationState::PendingVerification
+        {
+            pending_reviews.push(review);
+        }
+    }
+    if pending_reviews.is_empty() {
+        return Ok(0);
+    }
+    let reservations = records::list_inventory_auto_cancels_in(db, Some(&owner), None).await?;
+    let assocs = records::list_inventory_association_meta_for_account_in(db, &owner, None).await?;
+    let mut count = 0u64;
+    for review in pending_reviews {
+        let preview_id = review.receipt.preview_id.to_string();
+        let mut linked_collections = BTreeSet::new();
+        for (_, res) in &reservations {
+            if res.review_preview_id.as_deref() == Some(preview_id.as_str())
+                && let Some(col) = &res.collection
+            {
+                linked_collections.insert(col.clone());
+            }
+        }
+        let obs_identity = p::InventoryObservation::Membership {
+            membership: review.receipt.terms.membership.clone(),
+        }
+        .identity()?
+        .to_hex();
+        let obs_rows = observation::Entity::find()
+            .filter(observation::Column::AccountId.eq(&owner))
+            .filter(observation::Column::Identity.eq(&obs_identity))
+            .all(db)
+            .await?;
+        for row in obs_rows {
+            linked_collections.insert(row.collection);
+        }
+        let target_key = &review.receipt.terms.membership.key.target.key;
+        for meta in &assocs {
+            if meta.provider_id == review.access.provider.provider_id
+                && meta.target_key == *target_key
+            {
+                linked_collections.insert(meta.collection.clone());
+            }
+        }
+        // Fail closed: if no collection explicitly owns this pending fence, block any rule on the account.
+        if linked_collections.is_empty() || linked_collections.contains(collection) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 impl ManagementStore {
     pub(crate) async fn inventory_rule(
         &self,
@@ -63,12 +171,154 @@ impl ManagementStore {
             .ok_or(Error::NotFound)
     }
 
+    pub(crate) async fn list_persisted_inventory_rules(
+        &self,
+        account_id: Option<Uuid>,
+        workspace_id: Option<&str>,
+        include_cleanup_counts: bool,
+    ) -> Result<Vec<PersistedInventoryRule>> {
+        if let Some(id) = account_id
+            && id.is_nil()
+        {
+            return Err(Error::Invalid("account identity"));
+        }
+        let mut query = rule::Entity::find()
+            .order_by_asc(rule::Column::AccountId)
+            .order_by_asc(rule::Column::Collection)
+            .limit(MAX_INVENTORY_ROWS as u64);
+        if let Some(id) = account_id {
+            query = query.filter(rule::Column::AccountId.eq(id.to_string()));
+        }
+        let rows = query.all(&self.connection).await?;
+        let mut providers = BTreeMap::<String, String>::new();
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let parsed: PublicationRule = decode(&row.payload)?;
+            if let Some(expected_ws) = workspace_id
+                && parsed.workspace_id != expected_ws
+            {
+                continue;
+            }
+            let account_uuid = Uuid::parse_str(&row.account_id).map_err(|_| Error::Schema)?;
+            let provider_id =
+                match providers.get(&row.account_id) {
+                    Some(provider) => provider.clone(),
+                    None => {
+                        let provider =
+                            match crate::store::read(&self.connection, "account", &row.account_id)
+                                .await
+                            {
+                                Ok(record) => match record.value {
+                                    Some(crate::api::record::Value::Account(acc)) => acc.provider,
+                                    _ => return Err(Error::Schema),
+                                },
+                                Err(Error::NotFound) => String::new(),
+                                Err(error) => return Err(error),
+                            };
+                        providers.insert(row.account_id.clone(), provider.clone());
+                        provider
+                    }
+                };
+            let (active_auto_cancel_count, pending_billing_fence_count) = if include_cleanup_counts
+            {
+                (
+                    count_active_auto_cancels_in(
+                        &self.connection,
+                        &row.account_id,
+                        &row.collection,
+                    )
+                    .await?,
+                    count_pending_billing_fences_in(
+                        &self.connection,
+                        account_uuid,
+                        &row.collection,
+                    )
+                    .await?,
+                )
+            } else {
+                (0, 0)
+            };
+            out.push(PersistedInventoryRule {
+                account_id: account_uuid,
+                provider_id,
+                workspace_id: parsed.workspace_id.clone(),
+                collection: row.collection,
+                revision: u64::try_from(row.revision).map_err(|_| Error::Schema)?,
+                rule: parsed,
+                next_pull_at_ms: row.next_pull_at_ms,
+                last_pull: row.last_pull,
+                pull_in_flight: row.pull_command.is_some(),
+                active_auto_cancel_count,
+                pending_billing_fence_count,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn delete_inventory_rule(
+        &self,
+        account_id: Uuid,
+        collection: &str,
+        expected_revision: u64,
+    ) -> Result<()> {
+        collection_id(collection)?;
+        if account_id.is_nil() {
+            return Err(Error::Invalid("account identity"));
+        }
+        let owner = account_id.to_string();
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(row) = rule::Entity::find_by_id((owner.clone(), collection.to_owned()))
+                .one(&tx)
+                .await?
+            else {
+                return Err(Error::NotFound);
+            };
+            let current_revision = u64::try_from(row.revision).map_err(|_| Error::Schema)?;
+            if current_revision != expected_revision {
+                return Err(Error::Conflict);
+            }
+            if row.pull_command.is_some() {
+                return Err(failed_precondition(DELETE_RULE_IN_FLIGHT_PULL));
+            }
+            if count_pending_billing_fences_in(&tx, account_id, collection).await? > 0 {
+                return Err(failed_precondition(DELETE_RULE_PENDING_BILLING_FENCES));
+            }
+            if count_active_auto_cancels_in(&tx, &owner, collection).await? > 0 {
+                return Err(failed_precondition(DELETE_RULE_ACTIVE_AUTO_CANCELS));
+            }
+            rule::Entity::delete_by_id((owner, collection.to_owned()))
+                .exec(&tx)
+                .await?;
+            Ok(())
+        }
+        .await;
+        let outcome = finish(tx, result).await;
+        if outcome.is_ok() {
+            self.paid_inventory.clear();
+        }
+        outcome
+    }
+
     pub(crate) async fn set_inventory_rule(
         &self,
         access: &p::AccountAccess,
         collection: &str,
         expected_revision: u64,
+        rule: PublicationRule,
+    ) -> Result<RuleReceipt> {
+        self.set_inventory_rule_checked(access, collection, expected_revision, rule, false)
+            .await
+    }
+
+    pub(crate) async fn set_inventory_rule_checked(
+        &self,
+        access: &p::AccountAccess,
+        collection: &str,
+        expected_revision: u64,
         mut rule: PublicationRule,
+        require_existing_disable: bool,
     ) -> Result<RuleReceipt> {
         collection_id(collection)?;
         self.library(&rule.workspace_id)?;
@@ -126,6 +376,9 @@ impl ManagementStore {
             Self::lock(&tx).await?;
             super::store::verify_access(self, &tx, access).await?;
             let prior = read_rule(&tx, access.account.id, collection).await?;
+            if require_existing_disable && (prior.is_none() || rule.enabled) {
+                return Err(Error::Invalid("unknown inventory rule collection"));
+            }
             if let Some(prior) = &prior
                 && prior.rule == rule
                 && (prior.revision == expected_revision
@@ -287,6 +540,10 @@ impl ManagementStore {
                 } else {
                     (InventoryAssociationOwnership::Reused, false, None)
                 };
+                let created_config_fingerprint = item
+                    .subscription
+                    .security_config_fingerprint()
+                    .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
                 let meta = InventoryAssociationMeta {
                     version: 1,
                     workspace_id: row.workspace_id.clone(),
@@ -298,6 +555,7 @@ impl ManagementStore {
                     target_key: draft.external_id.value.clone(),
                     item_id: item.item_id.clone(),
                     created_config_revision: item.revision,
+                    created_config_fingerprint,
                     ownership,
                     conflict,
                     conflicting_account_id,
@@ -429,6 +687,13 @@ impl ManagementStore {
                             .unwrap_or(InventoryAssociationOwnership::Reused);
                         (preserved, false, None)
                     };
+                    let created_config_fingerprint = match prior.as_ref() {
+                        Some(m) => m.created_config_fingerprint.clone(),
+                        None => item
+                            .subscription
+                            .security_config_fingerprint()
+                            .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?,
+                    };
                     let meta = InventoryAssociationMeta {
                         version: 1,
                         workspace_id: assoc.workspace_id.clone(),
@@ -446,6 +711,7 @@ impl ManagementStore {
                             .as_ref()
                             .map(|m| m.created_config_revision)
                             .unwrap_or(item.revision),
+                        created_config_fingerprint,
                         ownership,
                         conflict,
                         conflicting_account_id,

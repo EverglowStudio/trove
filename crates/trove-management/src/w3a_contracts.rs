@@ -414,6 +414,7 @@ struct MockProvider {
     artifact: String,
     supports_whoami: bool,
     supports_cancellation: bool,
+    collections: Vec<p::InventoryCollection>,
     metadata: Vec<u8>,
 }
 
@@ -439,6 +440,31 @@ fn mock_target_caps() -> SubscriptionTargetCapabilities {
 
 impl MockProvider {
     fn new(state: Arc<Mutex<MockState>>, provider_id: &str, artifact: &str, whoami: bool) -> Self {
+        Self::with_collections(
+            state,
+            provider_id,
+            artifact,
+            whoami,
+            vec![
+                p::InventoryCollection {
+                    id: COLLECTION_MEMBERSHIPS.into(),
+                    mode: p::InventoryMode::Remote,
+                },
+                p::InventoryCollection {
+                    id: COLLECTION_FOLLOWING.into(),
+                    mode: p::InventoryMode::Remote,
+                },
+            ],
+        )
+    }
+
+    fn with_collections(
+        state: Arc<Mutex<MockState>>,
+        provider_id: &str,
+        artifact: &str,
+        whoami: bool,
+        collections: Vec<p::InventoryCollection>,
+    ) -> Self {
         let metadata = serde_json::to_vec(&ProviderManifestMetadata {
             view: None,
             discovery_stats: false,
@@ -471,6 +497,7 @@ impl MockProvider {
             artifact: artifact.into(),
             supports_whoami: whoami,
             supports_cancellation: true,
+            collections,
             metadata,
         }
     }
@@ -498,16 +525,7 @@ impl Integration for MockProvider {
             capabilities: vec![p::CapabilitySpec::AccountInventory {
                 version: p::VERSION,
                 formats: vec![fmt("creator"), fmt("plan")],
-                collections: vec![
-                    p::InventoryCollection {
-                        id: COLLECTION_MEMBERSHIPS.into(),
-                        mode: p::InventoryMode::Remote,
-                    },
-                    p::InventoryCollection {
-                        id: COLLECTION_FOLLOWING.into(),
-                        mode: p::InventoryMode::Remote,
-                    },
-                ],
+                collections: self.collections.clone(),
                 cancellation: self.supports_cancellation,
                 whoami: self.supports_whoami,
             }],
@@ -1086,6 +1104,53 @@ impl VirtualHost {
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).unwrap();
         let provider = MockProvider::new(state, &provider_id, &artifact, whoami);
+        let server = PluginServer::new(provider).unwrap();
+        let stop = self.plugin_stop.clone();
+        self.plugin_tasks.push(tokio::spawn(
+            async move { server.serve(listener, stop).await },
+        ));
+        Registration {
+            plugin_id: provider_id,
+            artifact,
+            endpoint: Endpoint::DevelopmentSocket(socket),
+            startup_timeout: Duration::from_secs(10),
+            shutdown_timeout: Duration::from_secs(5),
+        }
+    }
+
+    async fn attach_provider_with_collections(
+        &mut self,
+        state: Arc<Mutex<MockState>>,
+        collections: Vec<p::InventoryCollection>,
+        browser_credentials: Option<Declaration>,
+    ) {
+        let reg = self
+            .spawn_provider_with_collections(state, collections)
+            .await;
+        let handle = self.host.register(reg).await.unwrap();
+        self.management
+            .attach_plugin(handle, browser_credentials)
+            .await
+            .unwrap();
+    }
+
+    async fn spawn_provider_with_collections(
+        &mut self,
+        state: Arc<Mutex<MockState>>,
+        collections: Vec<p::InventoryCollection>,
+    ) -> Registration {
+        let (provider_id, artifact, whoami) = {
+            let s = state.lock().await;
+            (s.provider_id.clone(), s.artifact.clone(), s.supports_whoami)
+        };
+        let socket = self
+            .root
+            .path()
+            .join(format!("p{}.sock", self.plugin_tasks.len()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let provider =
+            MockProvider::with_collections(state, &provider_id, &artifact, whoami, collections);
         let server = PluginServer::new(provider).unwrap();
         let stop = self.plugin_stop.clone();
         self.plugin_tasks.push(tokio::spawn(
@@ -2756,7 +2821,9 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
             membership_key: Some(membership_key(shared_target, plan_key)),
             route: Some(direct_route()),
             subscription_item_id: Some(shared_item_id.clone()),
-            expected_config_revision: Some(item_a.revision),
+            expected_config_fingerprint: Some(
+                item_a.subscription.security_config_fingerprint().unwrap(),
+            ),
             frozen_execution_node_id: Some(host.management.store.node_id.clone()),
             cancellation_effect: Some(
                 crate::account_inventory::auto_cancel::effect_name(effect).into(),
@@ -3443,8 +3510,21 @@ async fn w3a_auto_cancel_blocked_retry_keeps_the_admitted_batch_baseline() {
     suppress_expired_member(m, &deleted, clock.now_ms()).await;
 
     // Drive the scheduler explicitly so the peer owns the account across two billing ticks.
-    let tick = async || m.run_auto_cancel_tick(Some(account)).await.unwrap();
-    let check = async |id: &str| m.check_subscription_for_test(SPACE, id).await.unwrap();
+    // Run the nested subscription check in a spawned task to keep its debug polling stack
+    // off this test function's frame on default 2 MiB Rust test threads.
+    let tick = async || {
+        Box::pin(m.run_auto_cancel_tick(Some(account)))
+            .await
+            .unwrap()
+    };
+    let check = async |id: &str| {
+        let m = m.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move { m.check_subscription_for_test(SPACE, &id).await })
+            .await
+            .unwrap()
+            .unwrap()
+    };
     let runtime = async || m.get_subscription(key.clone()).await.unwrap().runtime;
     let reservation = async || host.list_auto_cancels(account).await.remove(0);
     clock.advance_to(cycle - AUTO_CANCEL_LEAD_MS).await;
@@ -3976,7 +4056,7 @@ async fn run_settlement_gates_for_effect(effect: p::CancellationEffect, clock: V
     assert_eq!(drift_res.state, AutoCancelState::Alerted);
     assert_eq!(
         drift_res.alert.as_deref(),
-        Some("subscription_config_revision_changed")
+        Some("subscription_config_fingerprint_changed")
     );
     let head_res = &host.list_auto_cancels(acc_head).await[0];
     assert_eq!(head_res.state, AutoCancelState::Alerted);
@@ -5483,7 +5563,7 @@ async fn w3a_p1_auth_revision_paused_and_collection_gates() {
         am.paused_credential_revision = Set(Some(1));
         am.update(&host.management.store.connection).await.unwrap();
     }
-    // Mutate config revision on `creator/late-drifted`!
+    // Mutate a security-critical config field on `creator/late-drifted`!
     {
         let drifted_item = item_a("creator/late-drifted");
         let sub = lib
@@ -5492,9 +5572,24 @@ async fn w3a_p1_auth_revision_paused_and_collection_gates() {
             .await
             .unwrap();
         let mut cfg = sub.subscription.config.clone();
-        cfg.interval_secs = 7200;
+        cfg.route_policy = SubscriptionRoute::Node("edge-other".into());
         lib.catalog()
             .update_subscription(id(), drifted_item, sub.revision, cfg, false)
+            .await
+            .unwrap();
+    }
+    // Mutate ONLY polling cadence (`interval_secs`) on `creator/late-valid` — must STILL succeed!
+    {
+        let valid_item = item_a("creator/late-valid");
+        let sub = lib
+            .catalog()
+            .subscription(valid_item.clone())
+            .await
+            .unwrap();
+        let mut cfg = sub.subscription.config.clone();
+        cfg.interval_secs = 7200;
+        lib.catalog()
+            .update_subscription(id(), valid_item, sub.revision, cfg, false)
             .await
             .unwrap();
     }
@@ -5636,7 +5731,7 @@ async fn w3a_p1_auth_revision_paused_and_collection_gates() {
     assert_eq!(r_ld.state, AutoCancelState::Alerted);
     assert_eq!(
         r_ld.alert.as_deref(),
-        Some("subscription_config_revision_changed")
+        Some("subscription_config_fingerprint_changed")
     );
 
     let r_wc = list_a
@@ -6021,13 +6116,13 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
             .await;
     }
 
-    // Item 7a: Call `fence_auto_cancel_for_send` directly AFTER mutating live Catalog revision
-    // on `creator/lock-rev-edit`!
+    // Item 7a: Call `fence_auto_cancel_for_send` directly AFTER mutating a security-critical
+    // Catalog field on `creator/lock-rev-edit`!
     {
         let lre_item = item_for("creator/lock-rev-edit");
         let sub = lib.catalog().subscription(lre_item.clone()).await.unwrap();
         let mut cfg = sub.subscription.config.clone();
-        cfg.interval_secs = 1800;
+        cfg.filters.include_tags.push("restricted".into());
         lib.catalog()
             .update_subscription(id(), lre_item, sub.revision, cfg, false)
             .await
@@ -6081,12 +6176,14 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
         let crate::account_inventory::auto_cancel::AutoCancelFenceOutcome::AlreadyTerminal(res) =
             outcome
         else {
-            panic!("expected AlreadyTerminal on live Catalog revision change inside send lock");
+            panic!(
+                "expected AlreadyTerminal on live Catalog security-config change inside send lock"
+            );
         };
         assert_eq!(res.state, AutoCancelState::Alerted);
         assert_eq!(
             res.alert.as_deref(),
-            Some("subscription_config_revision_changed")
+            Some("subscription_config_fingerprint_changed")
         );
     }
 
@@ -7553,6 +7650,965 @@ async fn w3a_p1_whoami_guards_inflight_wake_and_mirror_filter_exclusion() {
     assert_eq!(after_assocs[0].target_key, "creator/m-keep");
 
     let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+/// Track B3: Editing ONLY `interval_secs` before freeze, during active pull, AND right before
+/// `fence_auto_cancel_for_send` MUST allow auto-cancel to succeed and send cancellation, while
+/// editing any security-critical field (`filters`, `route_policy`, `execution_node_id`, etc.)
+/// MUST alert and send zero cancellations.
+#[tokio::test(start_paused = true)]
+async fn auto_cancel_tolerates_interval_edits_across_all_phases_but_blocks_security_edits() {
+    let now = base_time_ms();
+    let clock = VirtualClock::new(now);
+    let mut host = VirtualHost::open(clock.clone()).await;
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider(state.clone(), None).await;
+
+    let acc = host.create_account(PROVIDER, "remote-fp", "FP").await;
+    host.save_credential(acc, 0, "sid=fp").await;
+    let rule = host.build_rule(
+        acc,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            target_overrides: BTreeMap::new(),
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: false,
+        }),
+        None,
+    );
+    host.inventory(Action::SetRule {
+        account_id: acc,
+        collection: COLLECTION_MEMBERSHIPS.into(),
+        expected_revision: 0,
+        rule: Box::new(rule),
+    })
+    .await
+    .unwrap();
+
+    let cycle = now + 4 * 60 * 60 * 1000;
+    let m_ok = active_membership(
+        "creator/interval-only",
+        "plan-ok",
+        "Monthly",
+        Some(cycle),
+        None,
+        false,
+    );
+    let m_sec = active_membership(
+        "creator/security-edit",
+        "plan-sec",
+        "Monthly",
+        Some(cycle),
+        None,
+        false,
+    );
+    let effect = p::CancellationEffect::KeepAccessUntilExpiry;
+    let pull_entered = Arc::new(Notify::new());
+    let pull_release = Arc::new(Notify::new());
+    {
+        let mut s = state.lock().await;
+        s.whoami_by_cookie.insert(
+            "sid=fp".into(),
+            p::AccountIdentity {
+                remote_account: typed_ref("account", "remote-fp"),
+                display_name: None,
+                handle: None,
+            },
+        );
+        s.set_review(
+            "remote-fp",
+            "creator/interval-only",
+            "plan-ok",
+            Some(make_terms(m_ok.clone(), effect, vec![], "$10")),
+        );
+        s.set_review(
+            "remote-fp",
+            "creator/security-edit",
+            "plan-sec",
+            Some(make_terms(m_sec.clone(), effect, vec![], "$10")),
+        );
+        s.set_page(
+            "remote-fp",
+            COLLECTION_MEMBERSHIPS,
+            vec![
+                p::InventoryObservation::Membership { membership: m_ok },
+                p::InventoryObservation::Membership { membership: m_sec },
+            ],
+            true,
+        );
+        s.push_discover(
+            "creator/interval-only",
+            DiscoverStep::Block {
+                entered: pull_entered.clone(),
+                release: pull_release.clone(),
+                then: Box::new(DiscoverStep::Publish {
+                    items: vec![MockMedia::new("creator/interval-only", "p1")],
+                    checkpoint: b"cp-ok".to_vec(),
+                }),
+            },
+        );
+        s.push_discover(
+            "creator/security-edit",
+            DiscoverStep::Publish {
+                items: vec![MockMedia::new("creator/security-edit", "p2")],
+                checkpoint: b"cp-sec".to_vec(),
+            },
+        );
+    }
+
+    host.refresh_and_apply(acc, COLLECTION_MEMBERSHIPS).await;
+    host.defer_periodic_checks(acc, COLLECTION_MEMBERSHIPS, cycle + 86_400_000)
+        .await;
+
+    let Reply::Associations(assocs) = host
+        .inventory(Action::ListAssociations {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected associations");
+    };
+    let ok_assoc = assocs
+        .iter()
+        .find(|a| a.target_key == "creator/interval-only")
+        .unwrap();
+    let sec_assoc = assocs
+        .iter()
+        .find(|a| a.target_key == "creator/security-edit")
+        .unwrap();
+    let ok_item_id = ok_assoc.item_id.clone();
+    let sec_item_id = sec_assoc.item_id.clone();
+    let original_ok_fp = ok_assoc.created_config_fingerprint.clone();
+
+    let lib = host.library();
+
+    // 1. Edit ONLY `interval_secs` BEFORE freeze on `creator/interval-only`.
+    {
+        let sub = lib
+            .catalog()
+            .subscription(ok_item_id.clone())
+            .await
+            .unwrap();
+        let mut cfg = sub.subscription.config.clone();
+        cfg.interval_secs = 1800;
+        let updated = lib
+            .catalog()
+            .update_subscription(id(), ok_item_id.clone(), sub.revision, cfg, false)
+            .await
+            .unwrap();
+        assert_ne!(updated.revision, ok_assoc.created_config_revision);
+        assert_eq!(
+            updated.subscription.security_config_fingerprint().unwrap(),
+            original_ok_fp
+        );
+    }
+
+    // Re-applying inventory MUST preserve the stored `created_config_fingerprint` even when
+    // another target's security config changes!
+    {
+        let sub = lib
+            .catalog()
+            .subscription(sec_item_id.clone())
+            .await
+            .unwrap();
+        let mut cfg = sub.subscription.config.clone();
+        cfg.filters.exclude_tags.push("draft".into());
+        lib.catalog()
+            .update_subscription(id(), sec_item_id.clone(), sub.revision, cfg, false)
+            .await
+            .unwrap();
+    }
+    host.refresh_and_apply(acc, COLLECTION_MEMBERSHIPS).await;
+    let Reply::Associations(rechecked) = host
+        .inventory(Action::ListAssociations {
+            account_id: acc,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected associations");
+    };
+    assert_eq!(
+        rechecked
+            .iter()
+            .find(|a| a.target_key == "creator/security-edit")
+            .unwrap()
+            .created_config_fingerprint,
+        sec_assoc.created_config_fingerprint,
+        "recheck must NEVER overwrite stored created_config_fingerprint with mutated live config"
+    );
+
+    // Advance to T - 2h and trigger pulls.
+    clock.advance_to(cycle - AUTO_CANCEL_LEAD_MS).await;
+    host.management.start_scheduler(SPACE);
+    let tick1 = host
+        .management
+        .run_auto_cancel_tick(Some(acc))
+        .await
+        .unwrap();
+    assert_eq!(tick1.pulls_triggered, 1);
+    assert_eq!(tick1.alerted, 1);
+
+    // Wait for `creator/interval-only` pull to enter active execution, then edit `interval_secs`
+    // AGAIN while the pull is in flight!
+    pull_entered.notified().await;
+    {
+        let sub = lib
+            .catalog()
+            .subscription(ok_item_id.clone())
+            .await
+            .unwrap();
+        let mut cfg = sub.subscription.config.clone();
+        cfg.interval_secs = 900;
+        lib.catalog()
+            .update_subscription(id(), ok_item_id.clone(), sub.revision, cfg, false)
+            .await
+            .unwrap();
+    }
+    pull_release.notify_one();
+
+    let list_after_t1 = host.list_auto_cancels(acc).await;
+    let sec_res = list_after_t1
+        .iter()
+        .find(|r| r.target_key == "creator/security-edit")
+        .unwrap();
+    assert_eq!(sec_res.state, AutoCancelState::Alerted);
+    assert_eq!(
+        sec_res.alert.as_deref(),
+        Some("subscription_config_fingerprint_changed")
+    );
+    let ok_res = list_after_t1
+        .iter()
+        .find(|r| r.target_key == "creator/interval-only")
+        .unwrap();
+    assert_eq!(ok_res.state, AutoCancelState::Pulling);
+    assert_eq!(
+        ok_res.expected_config_fingerprint.as_deref(),
+        Some(original_ok_fp.as_str())
+    );
+    let pull_cmd = ok_res.pull_command_ids.last().unwrap().clone();
+    host.wait_for_run_finished(&ok_item_id, &pull_cmd).await;
+
+    // 3. Edit `interval_secs` a THIRD time right before `fence_auto_cancel_for_send`!
+    {
+        let sub = lib
+            .catalog()
+            .subscription(ok_item_id.clone())
+            .await
+            .unwrap();
+        let mut cfg = sub.subscription.config.clone();
+        cfg.interval_secs = 14_400;
+        lib.catalog()
+            .update_subscription(id(), ok_item_id.clone(), sub.revision, cfg, false)
+            .await
+            .unwrap();
+    }
+
+    let tick2 = host
+        .management
+        .run_auto_cancel_tick(Some(acc))
+        .await
+        .unwrap();
+    assert_eq!(tick2.cancels_sent, 1);
+    assert_eq!(tick2.verified, 1);
+
+    let final_list = host.list_auto_cancels(acc).await;
+    let ok_final = final_list
+        .iter()
+        .find(|r| r.target_key == "creator/interval-only")
+        .unwrap();
+    assert_eq!(ok_final.state, AutoCancelState::Completed);
+    assert_eq!(ok_final.verified_outcome.as_deref(), Some("renewal_off"));
+
+    let cancels = state.lock().await.cancel_calls.clone();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0].1, "creator/interval-only");
+
+    // Verify strict 64-char lowercase hex validation on both stored structs.
+    let mut bad_meta = ok_assoc.clone();
+    bad_meta.created_config_fingerprint = original_ok_fp.to_ascii_uppercase();
+    assert!(bad_meta.validate().is_err());
+    bad_meta.created_config_fingerprint = "not-a-blake3-hash".into();
+    assert!(bad_meta.validate().is_err());
+
+    let mut bad_res = ok_final.clone();
+    bad_res.expected_config_fingerprint = Some(original_ok_fp.to_ascii_uppercase());
+    assert!(bad_res.validate().is_err());
+    bad_res.expected_config_fingerprint = Some("short".into());
+    assert!(bad_res.validate().is_err());
+
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+/// Track B4: Mismatched inventory rule `collection` emits explicit `"collection_mismatch"`
+/// status & structured warning (for both scheduled pulls and manual Refresh), surfaces in
+/// `ListRules` and `StatusDigest` (full + active, strictly workspace-scoped), allows safe
+/// disable via `SetRule { enabled: false }`, and enforces all safety fences on `DeleteRule`
+/// (`expected_revision` CAS, `in_flight_pull`, `active_auto_cancel_reservations`,
+/// `pending_billing_fences`).
+#[tokio::test(start_paused = true)]
+async fn inventory_collection_mismatch_alerts_list_disable_and_safe_delete() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+
+    const LEGACY_COLLECTION: &str = "legacy_collection";
+    const DOWNGRADED_COLLECTION: &str = "downgraded_collection";
+    const CANDIDATE_COLLECTION: &str = "candidate_collection";
+
+    let now = base_time_ms();
+    let clock = VirtualClock::new(now);
+    let mut host = VirtualHost::open(clock.clone()).await;
+
+    let state_v1 = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider_with_collections(
+        state_v1.clone(),
+        vec![
+            p::InventoryCollection {
+                id: COLLECTION_MEMBERSHIPS.into(),
+                mode: p::InventoryMode::Remote,
+            },
+            p::InventoryCollection {
+                id: LEGACY_COLLECTION.into(),
+                mode: p::InventoryMode::Remote,
+            },
+            p::InventoryCollection {
+                id: DOWNGRADED_COLLECTION.into(),
+                mode: p::InventoryMode::Remote,
+            },
+            p::InventoryCollection {
+                id: CANDIDATE_COLLECTION.into(),
+                mode: p::InventoryMode::CandidateOnly,
+            },
+        ],
+        None,
+    )
+    .await;
+
+    let acc = host
+        .create_account(
+            PROVIDER,
+            "remote-secret-id-do-not-leak",
+            "Private Account Label",
+        )
+        .await;
+    host.save_credential(acc, 0, "sid=secret-cookie-value")
+        .await;
+
+    let scheduled_pull = Some(ScheduledPull {
+        interval_secs: 3600,
+        page_size: 32,
+        route: direct_route(),
+    });
+    for (collection, pull) in [
+        (COLLECTION_MEMBERSHIPS, None),
+        (LEGACY_COLLECTION, scheduled_pull.clone()),
+        (DOWNGRADED_COLLECTION, scheduled_pull.clone()),
+        (CANDIDATE_COLLECTION, None),
+    ] {
+        let rule = host.build_rule(acc, ReconciliationMode::Conservative, None, pull);
+        host.inventory(Action::SetRule {
+            account_id: acc,
+            collection: collection.into(),
+            expected_revision: 0,
+            rule: Box::new(rule),
+        })
+        .await
+        .unwrap();
+    }
+
+    // Initially all 4 rules match the v1 descriptor: zero alerts in StatusDigest and ListRules.
+    let Reply::Rules(initial_rules) = host
+        .inventory(Action::ListRules {
+            account_id: Some(acc),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rules");
+    };
+    assert_eq!(initial_rules.len(), 4);
+    for rule in &initial_rules {
+        assert!(rule.plugin_registered);
+        assert!(rule.collection_supported, "rule={rule:?}");
+        assert!(rule.mismatch_reason.is_none());
+        assert_eq!(rule.active_auto_cancel_count, 0);
+        assert_eq!(rule.pending_billing_fence_count, 0);
+    }
+    let clean_digest = host
+        .management
+        .status_digest(StatusDigestRequest::default())
+        .await
+        .unwrap();
+    assert!(clean_digest.inventory_rule_alerts.is_empty());
+
+    // Upgrade plugin to v2: remove `legacy_collection`, downgrade `downgraded_collection` to CandidateOnly.
+    let state_v2 = Arc::new(Mutex::new(MockState::new(
+        PROVIDER,
+        "fixture-w3a-v2",
+        false,
+    )));
+    let cycle = now + 4 * 60 * 60 * 1000;
+    let m_legacy = active_membership(
+        "creator/legacy-1",
+        "plan-legacy",
+        "Monthly",
+        Some(cycle),
+        None,
+        false,
+    );
+    let terms_legacy = make_terms(
+        m_legacy.clone(),
+        p::CancellationEffect::KeepAccessUntilExpiry,
+        vec![],
+        "$10",
+    );
+    {
+        let mut s = state_v2.lock().await;
+        s.set_review(
+            "remote-secret-id-do-not-leak",
+            "creator/legacy-1",
+            "plan-legacy",
+            Some(terms_legacy.clone()),
+        );
+        s.cancel_mode = CancelMode::LostResponseAfterEffect;
+    }
+    host.management.remove_plugin(PROVIDER).await.unwrap();
+    host.attach_provider_with_collections(
+        state_v2.clone(),
+        vec![
+            p::InventoryCollection {
+                id: COLLECTION_MEMBERSHIPS.into(),
+                mode: p::InventoryMode::Remote,
+            },
+            p::InventoryCollection {
+                id: DOWNGRADED_COLLECTION.into(),
+                mode: p::InventoryMode::CandidateOnly,
+            },
+            p::InventoryCollection {
+                id: CANDIDATE_COLLECTION.into(),
+                mode: p::InventoryMode::CandidateOnly,
+            },
+        ],
+        None,
+    )
+    .await;
+
+    // 1a. Scheduled pull on removed `legacy_collection` and non-remote `downgraded_collection`
+    //     records `last_pull = "collection_mismatch"` (NOT silent `"unimplemented"`), without deleting rules!
+    host.management.start_scheduler(SPACE);
+    host.management.store.inventory_wake.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let legacy = host
+                .management
+                .store
+                .inventory_rule(acc, LEGACY_COLLECTION)
+                .await
+                .unwrap();
+            let downgraded = host
+                .management
+                .store
+                .inventory_rule(acc, DOWNGRADED_COLLECTION)
+                .await
+                .unwrap();
+            if legacy.last_pull.is_some() && downgraded.last_pull.is_some() {
+                assert_eq!(
+                    legacy.last_pull.as_deref(),
+                    Some(inventory::COLLECTION_MISMATCH_STATUS)
+                );
+                assert_eq!(
+                    downgraded.last_pull.as_deref(),
+                    Some(inventory::COLLECTION_MISMATCH_STATUS)
+                );
+                break;
+            }
+            host.management.store.inventory_wake.notify_one();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 1b. Manual Refresh on removed `legacy_collection` also fails with FailedPrecondition and
+    //     clean diagnostic label `"inventory/collection_mismatch"`.
+    let err = host
+        .inventory(Action::Refresh {
+            account_id: acc,
+            collection: LEGACY_COLLECTION.into(),
+            page_size: 32,
+            route: direct_route(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.cause.code(), connectrpc::ErrorCode::FailedPrecondition);
+    assert_eq!(
+        err.cause.primary_diagnostic(),
+        "inventory/collection_mismatch"
+    );
+    let Reply::Rule(legacy_after_refresh) = host
+        .inventory(Action::GetRule {
+            account_id: acc,
+            collection: LEGACY_COLLECTION.into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rule");
+    };
+    assert_eq!(
+        legacy_after_refresh.last_pull.as_deref(),
+        Some(inventory::COLLECTION_MISMATCH_STATUS)
+    );
+
+    // 2. ListRules reports exact mismatch reasons and supported collections.
+    let Reply::Rules(rules_v2) = host
+        .inventory(Action::ListRules { account_id: None })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rules");
+    };
+    let legacy_summary = rules_v2
+        .iter()
+        .find(|r| r.collection == LEGACY_COLLECTION)
+        .unwrap();
+    assert!(legacy_summary.plugin_registered);
+    assert!(!legacy_summary.collection_supported);
+    assert_eq!(
+        legacy_summary.supported_collections,
+        vec![COLLECTION_MEMBERSHIPS.to_owned()]
+    );
+    assert_eq!(
+        legacy_summary.mismatch_reason.as_deref(),
+        Some("collection_not_declared")
+    );
+    assert_eq!(
+        legacy_summary.last_pull.as_deref(),
+        Some(inventory::COLLECTION_MISMATCH_STATUS)
+    );
+    let downgraded_summary = rules_v2
+        .iter()
+        .find(|r| r.collection == DOWNGRADED_COLLECTION)
+        .unwrap();
+    assert!(downgraded_summary.plugin_registered);
+    assert!(!downgraded_summary.collection_supported);
+    assert_eq!(
+        downgraded_summary.mismatch_reason.as_deref(),
+        Some("collection_not_remote")
+    );
+    assert_eq!(
+        downgraded_summary.supported_collections,
+        vec![COLLECTION_MEMBERSHIPS.to_owned()]
+    );
+    let candidate_summary = rules_v2
+        .iter()
+        .find(|r| r.collection == CANDIDATE_COLLECTION)
+        .unwrap();
+    assert!(candidate_summary.collection_supported);
+    assert!(candidate_summary.mismatch_reason.is_none());
+
+    // 3. StatusDigest (both full and active) surfaces mismatch alerts with ONLY safe metadata,
+    //    and strictly respects workspace scoping.
+    for active in [false, true] {
+        let digest = host
+            .management
+            .status_digest(StatusDigestRequest {
+                active,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(digest.inventory_rule_alerts.len(), 2);
+        let legacy_alert = digest
+            .inventory_rule_alerts
+            .iter()
+            .find(|a| a.collection == LEGACY_COLLECTION)
+            .unwrap();
+        assert_eq!(legacy_alert.account_id, acc.to_string());
+        assert_eq!(legacy_alert.provider_id, PROVIDER);
+        assert!(legacy_alert.enabled);
+        assert_eq!(
+            legacy_alert.last_pull.as_deref(),
+            Some(inventory::COLLECTION_MISMATCH_STATUS)
+        );
+        assert_eq!(legacy_alert.reason, "collection_not_declared");
+        assert_eq!(
+            legacy_alert.supported_collections,
+            vec![COLLECTION_MEMBERSHIPS.to_owned()]
+        );
+        let serialized = serde_json::to_string(&digest).unwrap();
+        assert!(!serialized.contains("remote-secret-id-do-not-leak"));
+        assert!(!serialized.contains("Private Account Label"));
+        assert!(!serialized.contains("secret-cookie-value"));
+    }
+    let other_ws_digest = host
+        .management
+        .status_digest(StatusDigestRequest {
+            workspace_id: Some("unrelated-workspace".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(other_ws_digest.inventory_rule_alerts.is_empty());
+
+    // 4. SetRule rejects creating new rules or enabling undeclared/non-remote collections,
+    //    but ALLOWS disabling an existing mismatched rule (and clearing pull).
+    for enabled in [true, false] {
+        let mut new_rule = host.build_rule(acc, ReconciliationMode::Conservative, None, None);
+        new_rule.enabled = enabled;
+        let create_err = host
+            .inventory(Action::SetRule {
+                account_id: acc,
+                collection: "never_declared".into(),
+                expected_revision: 0,
+                rule: Box::new(new_rule),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            create_err.cause.code(),
+            connectrpc::ErrorCode::InvalidArgument
+        );
+    }
+    let reenable_err = host
+        .inventory(Action::SetRule {
+            account_id: acc,
+            collection: LEGACY_COLLECTION.into(),
+            expected_revision: legacy_after_refresh.revision,
+            rule: Box::new(host.build_rule(
+                acc,
+                ReconciliationMode::Conservative,
+                None,
+                scheduled_pull.clone(),
+            )),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reenable_err.cause.code(),
+        connectrpc::ErrorCode::InvalidArgument
+    );
+
+    let mut disabled_rule = legacy_after_refresh.rule.clone();
+    disabled_rule.enabled = false;
+    disabled_rule.pull = None;
+    let Reply::Rule(disabled_receipt) = host
+        .inventory(Action::SetRule {
+            account_id: acc,
+            collection: LEGACY_COLLECTION.into(),
+            expected_revision: legacy_after_refresh.revision,
+            rule: Box::new(disabled_rule),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rule");
+    };
+    assert!(!disabled_receipt.rule.enabled);
+    assert!(disabled_receipt.rule.pull.is_none());
+    assert!(disabled_receipt.next_pull_at_ms.is_none());
+    assert_eq!(disabled_receipt.revision, legacy_after_refresh.revision + 1);
+
+    // 5. DeleteRule enforces CAS + in_flight_pull + active_auto_cancel_reservations + pending_billing_fences.
+    // 5a. Wrong expected_revision -> Conflict (Aborted).
+    let cas_err = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: LEGACY_COLLECTION.into(),
+            expected_revision: disabled_receipt.revision - 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(cas_err.cause.code(), connectrpc::ErrorCode::Aborted);
+
+    // 5b. In-flight pull -> FailedPrecondition ("in_flight_pull").
+    {
+        let row = crate::account_inventory::schema::rule::Entity::find_by_id((
+            acc.to_string(),
+            LEGACY_COLLECTION.to_owned(),
+        ))
+        .one(&host.management.store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+        let mut am = row.into_active_model();
+        am.pull_command = Set(Some(id()));
+        am.update(&host.management.store.connection).await.unwrap();
+    }
+    let Reply::Rules(rules_in_flight) = host
+        .inventory(Action::ListRules {
+            account_id: Some(acc),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rules");
+    };
+    assert!(
+        rules_in_flight
+            .iter()
+            .find(|r| r.collection == LEGACY_COLLECTION)
+            .unwrap()
+            .pull_in_flight
+    );
+    let inflight_err = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: LEGACY_COLLECTION.into(),
+            expected_revision: disabled_receipt.revision,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        inflight_err.cause.code(),
+        connectrpc::ErrorCode::FailedPrecondition
+    );
+    assert_eq!(
+        inflight_err.cause.primary_diagnostic(),
+        "inventory/delete_rule_in_flight_pull"
+    );
+    // Clear in-flight pull command.
+    {
+        let row = crate::account_inventory::schema::rule::Entity::find_by_id((
+            acc.to_string(),
+            LEGACY_COLLECTION.to_owned(),
+        ))
+        .one(&host.management.store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+        let mut am = row.into_active_model();
+        am.pull_command = Set(None);
+        am.update(&host.management.store.connection).await.unwrap();
+    }
+
+    // 5c. Active Scheduled auto-cancel reservation -> FailedPrecondition ("active_auto_cancel_reservations").
+    host.inventory(Action::ReserveAutoCancel {
+        account_id: acc,
+        workspace_id: SPACE.into(),
+        collection: Some(LEGACY_COLLECTION.into()),
+        key: m_legacy.key.clone(),
+        route: direct_route(),
+        reason_id: None,
+        anti_renewal_priority: false,
+    })
+    .await
+    .unwrap();
+    let Reply::Rules(rules_with_ac) = host
+        .inventory(Action::ListRules {
+            account_id: Some(acc),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rules");
+    };
+    assert_eq!(
+        rules_with_ac
+            .iter()
+            .find(|r| r.collection == LEGACY_COLLECTION)
+            .unwrap()
+            .active_auto_cancel_count,
+        1
+    );
+    let ac_err = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: LEGACY_COLLECTION.into(),
+            expected_revision: disabled_receipt.revision,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        ac_err.cause.code(),
+        connectrpc::ErrorCode::FailedPrecondition
+    );
+    assert_eq!(
+        ac_err.cause.primary_diagnostic(),
+        "inventory/delete_rule_active_auto_cancel_reservations"
+    );
+    // Revoke the active auto-cancel reservation.
+    host.inventory(Action::RevokeAutoCancel {
+        account_id: acc,
+        workspace_id: SPACE.into(),
+        provider_id: PROVIDER.into(),
+        target_key: "creator/legacy-1".into(),
+        plan_key: "plan-legacy".into(),
+        billing_cycle_at_ms: cycle,
+    })
+    .await
+    .unwrap();
+
+    // 5d. PendingVerification billing fence -> FailedPrecondition ("pending_billing_fences").
+    let Reply::Cancellation(reviewed) = host
+        .inventory(Action::ReviewCancellation {
+            account_id: acc,
+            key: m_legacy.key.clone(),
+            route: direct_route(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Cancellation");
+    };
+    let Reply::Cancellation(confirmed) = host
+        .inventory(Action::ConfirmCancellation {
+            preview_id: reviewed.preview_id,
+            digest: reviewed.digest.clone(),
+            reason: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Cancellation");
+    };
+    assert_eq!(
+        confirmed.state,
+        inventory::CancellationState::PendingVerification
+    );
+    let Reply::Rules(rules_with_fence) = host
+        .inventory(Action::ListRules {
+            account_id: Some(acc),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rules");
+    };
+    assert_eq!(
+        rules_with_fence
+            .iter()
+            .find(|r| r.collection == LEGACY_COLLECTION)
+            .unwrap()
+            .pending_billing_fence_count,
+        1
+    );
+    let fence_err = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: LEGACY_COLLECTION.into(),
+            expected_revision: disabled_receipt.revision,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        fence_err.cause.code(),
+        connectrpc::ErrorCode::FailedPrecondition
+    );
+    assert_eq!(
+        fence_err.cause.primary_diagnostic(),
+        "inventory/delete_rule_pending_billing_fences"
+    );
+
+    // Verify/settle the billing fence -> DeleteRule now succeeds!
+    let Reply::Cancellation(verified) = host
+        .inventory(Action::VerifyCancellation {
+            preview_id: confirmed.preview_id,
+            route: direct_route(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Cancellation");
+    };
+    assert_eq!(verified.state, inventory::CancellationState::RenewalOff);
+
+    let Reply::RuleDeleted = host
+        .inventory(Action::DeleteRule {
+            account_id: acc,
+            collection: LEGACY_COLLECTION.into(),
+            expected_revision: disabled_receipt.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::RuleDeleted");
+    };
+
+    // Deleted rule is gone from GetRule, ListRules, and StatusDigest!
+    assert_eq!(
+        host.inventory(Action::GetRule {
+            account_id: acc,
+            collection: LEGACY_COLLECTION.into(),
+        })
+        .await
+        .unwrap_err()
+        .cause
+        .code(),
+        connectrpc::ErrorCode::NotFound
+    );
+    let digest_after_delete = host
+        .management
+        .status_digest(StatusDigestRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(digest_after_delete.inventory_rule_alerts.len(), 1);
+    assert_eq!(
+        digest_after_delete.inventory_rule_alerts[0].collection,
+        DOWNGRADED_COLLECTION
+    );
+
+    // 6. Unregistered plugin resilience: removing the plugin keeps ListRules & StatusDigest fast
+    //    and non-failing (and still surfaces persisted `last_pull == "collection_mismatch"`).
+    host.management.remove_plugin(PROVIDER).await.unwrap();
+    let Reply::Rules(rules_unregistered) = host
+        .inventory(Action::ListRules {
+            account_id: Some(acc),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Rules");
+    };
+    for rule in &rules_unregistered {
+        assert!(!rule.plugin_registered);
+        assert!(!rule.collection_supported);
+        assert_eq!(
+            rule.mismatch_reason.as_deref(),
+            Some("plugin_not_registered")
+        );
+    }
+    let digest_unregistered = host
+        .management
+        .status_digest(StatusDigestRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(digest_unregistered.inventory_rule_alerts.len(), 1);
+    assert_eq!(
+        digest_unregistered.inventory_rule_alerts[0].collection,
+        DOWNGRADED_COLLECTION
+    );
+    assert_eq!(
+        digest_unregistered.inventory_rule_alerts[0].reason,
+        inventory::COLLECTION_MISMATCH_STATUS
+    );
+
+    let logging = host._logging.clone();
+    let (root, url) = host.close().await;
+    logging.close().await.unwrap();
+    let raw_logs = std::fs::read_to_string(
+        root.path()
+            .join("logs")
+            .join(weft_host_logging::ACTIVE_FILE),
+    )
+    .unwrap();
+    assert!(
+        raw_logs.contains("collection_mismatch"),
+        "structured warning must record collection_mismatch in logs"
+    );
+    assert!(
+        raw_logs.contains("inventory/collection_mismatch"),
+        "structured log must record clean diagnostic label"
+    );
+    assert!(!raw_logs.contains("remote-secret-id-do-not-leak"));
+    assert!(!raw_logs.contains("Private Account Label"));
+    assert!(!raw_logs.contains("secret-cookie-value"));
     check_offline_url(&url).await;
 }
 

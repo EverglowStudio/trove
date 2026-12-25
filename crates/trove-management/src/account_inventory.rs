@@ -22,6 +22,11 @@ use uuid::Uuid;
 
 const MAX_INVENTORY_ROWS: usize = 4096;
 pub const MAX_RESULT_ROWS: u32 = 64;
+pub const COLLECTION_MISMATCH_STATUS: &str = "collection_mismatch";
+pub(crate) const COLLECTION_MISMATCH_DIAGNOSTIC: &str = "inventory/collection_mismatch";
+pub(crate) const DELETE_RULE_IN_FLIGHT_PULL: &str = "in_flight_pull";
+pub(crate) const DELETE_RULE_ACTIVE_AUTO_CANCELS: &str = "active_auto_cancel_reservations";
+pub(crate) const DELETE_RULE_PENDING_BILLING_FENCES: &str = "pending_billing_fences";
 
 impl Action {
     /// Expose a fixed diagnostic without reflecting private identifiers or input.
@@ -83,6 +88,15 @@ pub enum Action {
     GetRule {
         account_id: Uuid,
         collection: String,
+    },
+    ListRules {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<Uuid>,
+    },
+    DeleteRule {
+        account_id: Uuid,
+        collection: String,
+        expected_revision: u64,
     },
     ListAssociations {
         account_id: Uuid,
@@ -302,6 +316,27 @@ pub struct RuleReceipt {
     pub last_pull: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryRuleSummary {
+    pub account_id: Uuid,
+    pub provider_id: String,
+    pub workspace_id: String,
+    pub collection: String,
+    pub revision: u64,
+    pub enabled: bool,
+    pub pull: Option<ScheduledPull>,
+    pub last_pull: Option<String>,
+    pub next_pull_at_ms: Option<i64>,
+    pub pull_in_flight: bool,
+    pub plugin_registered: bool,
+    pub collection_supported: bool,
+    pub supported_collections: Vec<String>,
+    pub mismatch_reason: Option<String>,
+    pub active_auto_cancel_count: u64,
+    pub pending_billing_fence_count: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
@@ -373,6 +408,8 @@ pub enum Reply {
     Batch(BatchReceipt),
     Preview(InventoryPreview),
     Rule(Box<RuleReceipt>),
+    Rules(Vec<InventoryRuleSummary>),
+    RuleDeleted,
     Associations(Vec<crate::InventoryAssociationMeta>),
     Observations(Observations),
     ReadCredential(reader::ReadCredential),

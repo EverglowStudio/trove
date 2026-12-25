@@ -753,3 +753,202 @@ async fn route_subscription_cli_fails_closed_and_preserves_other_leases() {
     lease.release_and_retire().await.unwrap();
     assert!(h.finish().await.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn inventory_rule_list_disable_delete_and_status_digest_cli_round_trip() {
+    use trove_core::library::catalog::{
+        SubscriptionConfig, SubscriptionFilters, SubscriptionKind, SubscriptionRoute,
+    };
+    use trove_management::account_inventory::{self as inv, PublicationRule, ReconciliationMode};
+
+    let h = Harness::open().await;
+    let node_id = h.platform.identity().await.unwrap();
+    let account_id = uuid::Uuid::now_v7();
+    let account_str = account_id.to_string();
+    let space = "cli-inv-space";
+    let library = Library::local(h.route_owner.clone(), space);
+    library.catalog().initialize().await.unwrap();
+
+    // Register account + ready credentials for an unregistered provider so we can persist a
+    // mismatched rule directly and exercise the real CLI end-to-end (`account-inventory --stdin`
+    // + `status-digest` + `status-digest --active`).
+    let acc_mutation = json!({
+        "commandId": id(),
+        "expectedRevision": 0,
+        "record": {
+            "account": {
+                "id": account_str,
+                "provider": "provider.demo",
+                "remoteId": "secret-remote-cli-id",
+                "label": "Secret CLI Label",
+                "enabled": true
+            }
+        }
+    });
+    let _ = json_output(
+        h.cli(
+            &["mutate"],
+            serde_json::to_vec(&acc_mutation).unwrap().as_slice(),
+        )
+        .await,
+    );
+    let _ = json_output(
+        h.cli(
+            &[
+                "credential",
+                "put",
+                &account_str,
+                "--expected-revision",
+                "0",
+                "--command-id",
+                &id(),
+            ],
+            br#"{"version":1,"credentials":{"cookie":"secret-cli-cookie"}}"#,
+        )
+        .await,
+    );
+
+    // Insert a persisted rule whose `last_pull == "collection_mismatch"` so status-digest
+    // exposes the alert through both protobuf JSON and `--active` CLI formatting.
+    let rule = PublicationRule {
+        enabled: true,
+        mode: ReconciliationMode::Conservative,
+        workspace_id: space.into(),
+        identity_namespace: "provider.demo:creator".into(),
+        kind: SubscriptionKind::PublicIdentity,
+        subscription: SubscriptionConfig {
+            enabled: true,
+            interval_secs: 3600,
+            manual_only: false,
+            filters: SubscriptionFilters::default(),
+            route_policy: SubscriptionRoute::Direct,
+            execution_node_id: node_id,
+            parent_item_id: None,
+            account_ref: Some(account_str.clone()),
+            initial_window: None,
+        },
+        paid_only: false,
+        include_targets: Default::default(),
+        exclude_targets: Default::default(),
+        pull: None,
+        auto_cancel: None,
+    };
+    {
+        use sea_orm::{
+            ConnectionTrait,
+            sea_query::{Alias, Query},
+        };
+        let payload = serde_json::to_vec(&rule).unwrap();
+        let insert = Query::insert()
+            .into_table(Alias::new("trove_management_inventory_rule"))
+            .columns([
+                Alias::new("account_id"),
+                Alias::new("collection"),
+                Alias::new("revision"),
+                Alias::new("next_pull_at_ms"),
+                Alias::new("pull_command"),
+                Alias::new("last_pull"),
+                Alias::new("payload"),
+            ])
+            .values_panic([
+                account_str.clone().into(),
+                "legacy_collection".into(),
+                1i64.into(),
+                Option::<i64>::None.into(),
+                Option::<String>::None.into(),
+                Some(inv::COLLECTION_MISMATCH_STATUS.to_owned()).into(),
+                payload.into(),
+            ])
+            .to_owned();
+        h.platform.connection().execute(&insert).await.unwrap();
+    }
+
+    // 1. CLI `account-inventory --stdin` with `list_rules`.
+    let list_req = serde_json::to_vec(&inv::Command {
+        command_id: uuid::Uuid::now_v7(),
+        action: inv::Action::ListRules {
+            account_id: Some(account_id),
+        },
+    })
+    .unwrap();
+    let list_out = json_output(h.cli(&["account-inventory", "--stdin"], &list_req).await);
+    assert_eq!(list_out["kind"], "rules");
+    let rules = list_out["value"].as_array().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0]["collection"], "legacy_collection");
+    assert_eq!(rules[0]["provider_id"], "provider.demo");
+    assert_eq!(rules[0]["plugin_registered"], false);
+    assert_eq!(rules[0]["collection_supported"], false);
+    assert_eq!(rules[0]["mismatch_reason"], "plugin_not_registered");
+    assert_eq!(rules[0]["last_pull"], "collection_mismatch");
+
+    // 2. CLI `status-digest` and `status-digest --active` expose the alert with ZERO private data.
+    let full_digest = json_output(h.cli(&["status-digest"], &[]).await);
+    let full_alerts = full_digest["inventoryRuleAlerts"].as_array().unwrap();
+    assert_eq!(full_alerts.len(), 1);
+    assert_eq!(full_alerts[0]["accountId"], account_str);
+    assert_eq!(full_alerts[0]["providerId"], "provider.demo");
+    assert_eq!(full_alerts[0]["collection"], "legacy_collection");
+    assert_eq!(full_alerts[0]["enabled"], true);
+    assert_eq!(full_alerts[0]["lastPull"], "collection_mismatch");
+    assert_eq!(full_alerts[0]["reason"], "collection_mismatch");
+
+    let active_digest = json_output(h.cli(&["status-digest", "--active"], &[]).await);
+    let active_alerts = active_digest["inventory_rule_alerts"].as_array().unwrap();
+    assert_eq!(active_alerts.len(), 1);
+    assert_eq!(active_alerts[0]["collection"], "legacy_collection");
+    assert_eq!(active_alerts[0]["reason"], "collection_mismatch");
+
+    for payload in [&list_out, &full_digest, &active_digest] {
+        let text = payload.to_string();
+        assert!(!text.contains("secret-remote-cli-id"));
+        assert!(!text.contains("Secret CLI Label"));
+        assert!(!text.contains("secret-cli-cookie"));
+    }
+
+    // 3. CLI `set_rule` disables the mismatched rule even though the plugin is unregistered.
+    let mut disabled = rule.clone();
+    disabled.enabled = false;
+    let disable_req = serde_json::to_vec(&inv::Command {
+        command_id: uuid::Uuid::now_v7(),
+        action: inv::Action::SetRule {
+            account_id,
+            collection: "legacy_collection".into(),
+            expected_revision: 1,
+            rule: Box::new(disabled),
+        },
+    })
+    .unwrap();
+    let disable_out = json_output(h.cli(&["account-inventory", "--stdin"], &disable_req).await);
+    assert_eq!(disable_out["kind"], "rule");
+    assert_eq!(disable_out["value"]["revision"], 2);
+    assert_eq!(disable_out["value"]["rule"]["enabled"], false);
+
+    // 4. CLI `delete_rule` removes the rule cleanly with matching revision.
+    let delete_req = serde_json::to_vec(&inv::Command {
+        command_id: uuid::Uuid::now_v7(),
+        action: inv::Action::DeleteRule {
+            account_id,
+            collection: "legacy_collection".into(),
+            expected_revision: 2,
+        },
+    })
+    .unwrap();
+    let delete_out = json_output(h.cli(&["account-inventory", "--stdin"], &delete_req).await);
+    assert_eq!(delete_out["kind"], "rule_deleted");
+
+    let list_after = json_output(
+        h.cli(
+            &["account-inventory", "--stdin"],
+            &serde_json::to_vec(&inv::Command {
+                command_id: uuid::Uuid::now_v7(),
+                action: inv::Action::ListRules { account_id: None },
+            })
+            .unwrap(),
+        )
+        .await,
+    );
+    assert!(list_after["value"].as_array().unwrap().is_empty());
+
+    assert!(h.finish().await.is_none());
+}

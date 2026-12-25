@@ -266,7 +266,90 @@ pub struct SubscriptionConfig {
     pub initial_window: Option<SubscriptionInitialWindow>,
 }
 
+#[derive(Serialize)]
+pub(super) struct CanonicalSecurityConfig<'a> {
+    pub enabled: bool,
+    pub manual_only: bool,
+    pub filters: SubscriptionFilters,
+    pub route_policy: &'a SubscriptionRoute,
+    pub execution_node_id: &'a str,
+    pub parent_item_id: Option<&'a str>,
+    pub account_ref: Option<&'a str>,
+    pub initial_window: Option<SubscriptionInitialWindow>,
+}
+
 impl SubscriptionConfig {
+    /// Canonical projection of all security-critical configuration fields, excluding only
+    /// polling cadence (`interval_secs`). Uses exhaustive struct and enum matching so any
+    /// newly added field or window variant must be explicitly classified.
+    pub(super) fn canonical_security_config(
+        &self,
+    ) -> Result<CanonicalSecurityConfig<'_>, ConnectError> {
+        let Self {
+            enabled,
+            interval_secs: _,
+            manual_only,
+            filters,
+            route_policy,
+            execution_node_id,
+            parent_item_id,
+            account_ref,
+            initial_window,
+        } = self;
+        let SubscriptionFilters {
+            include_tags,
+            exclude_tags,
+            title_include,
+            title_exclude,
+            include_tag_mode,
+            tag_match,
+            media_kinds,
+            r18,
+            accessible_only,
+            paid,
+            include_attachments,
+            video_quality,
+        } = filters.normalized();
+        let filters = SubscriptionFilters {
+            include_tags,
+            exclude_tags,
+            title_include,
+            title_exclude,
+            include_tag_mode,
+            tag_match,
+            media_kinds,
+            r18,
+            accessible_only,
+            paid,
+            include_attachments,
+            video_quality,
+        };
+        let initial_window = match initial_window {
+            None => None,
+            Some(SubscriptionInitialWindow::CurrentMonth) => {
+                Some(SubscriptionInitialWindow::CurrentMonth)
+            }
+            Some(SubscriptionInitialWindow::CurrentYear) => {
+                Some(SubscriptionInitialWindow::CurrentYear)
+            }
+            Some(SubscriptionInitialWindow::Since(ts)) => {
+                Some(SubscriptionInitialWindow::Since(canonical_rfc3339_utc(ts)?))
+            }
+            Some(SubscriptionInitialWindow::All) => Some(SubscriptionInitialWindow::All),
+            Some(SubscriptionInitialWindow::HeadOnly) => Some(SubscriptionInitialWindow::HeadOnly),
+        };
+        Ok(CanonicalSecurityConfig {
+            enabled: *enabled,
+            manual_only: *manual_only,
+            filters,
+            route_policy,
+            execution_node_id: execution_node_id.as_str(),
+            parent_item_id: parent_item_id.as_deref(),
+            account_ref: account_ref.as_deref(),
+            initial_window,
+        })
+    }
+
     pub fn validate(&self) -> Result<(), ConnectError> {
         if self.interval_secs == 0 {
             return Err(ConnectError::invalid_argument(

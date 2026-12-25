@@ -405,6 +405,22 @@ where
         })
         .collect();
 
+    let inventory_rule_alerts: Vec<_> = digest
+        .inventory_rule_alerts
+        .iter()
+        .map(|alert| {
+            serde_json::json!({
+                "account_id": alert.account_id,
+                "provider_id": alert.provider_id,
+                "collection": alert.collection,
+                "enabled": alert.enabled,
+                "last_pull": alert.last_pull,
+                "reason": alert.reason,
+                "supported_collections": alert.supported_collections,
+            })
+        })
+        .collect();
+
     let summary = serde_json::json!({
         "workload": format_workload(
             &digest.workload,
@@ -426,6 +442,7 @@ where
         "volumes": format_storage(&digest.storage),
         "plugins": plugins.plugins.iter().map(format_plugin).collect::<Vec<_>>(),
         "subscriptions": subscription_rows,
+        "inventory_rule_alerts": inventory_rule_alerts,
         "running_jobs": format_jobs(&digest.running_jobs),
         "queued_jobs": format_jobs(&digest.queued_jobs),
         "truncated": {

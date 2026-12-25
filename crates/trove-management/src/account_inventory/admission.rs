@@ -169,13 +169,17 @@ impl ManagementStore {
         };
         let reservation: records::InventoryAutoCancelReservation = decode(&row.payload)?;
         reservation.validate()?;
+        let live_fp = item
+            .subscription
+            .security_config_fingerprint()
+            .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
         Ok(reservation.state == records::AutoCancelState::Pulling
             && reservation.workspace_id == *workspace
             && reservation.provider_id == request.plugin_id
             && reservation.account_id == owner
             && reservation.target_key == request.source
             && reservation.subscription_item_id.as_ref() == Some(&item.item_id)
-            && reservation.expected_config_revision == Some(item.revision)
+            && reservation.expected_config_fingerprint.as_deref() == Some(live_fp.as_str())
             && reservation.frozen_execution_node_id.as_ref() == Some(&self.node_id)
             && reservation.pull_command_ids.contains(&start.command_id))
     }

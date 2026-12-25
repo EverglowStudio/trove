@@ -570,6 +570,23 @@ async fn partial_inventory_keeps_the_separately_authorized_settlement_pull() {
     let reservation = &host.list_auto_cancels(account).await[0];
     let item_id = reservation.subscription_item_id.as_ref().unwrap();
     let command = reservation.pull_command_ids.last().unwrap();
+    // Editing ONLY `interval_secs` while the settlement pull is active MUST NOT reject
+    // `inventory_allows_local_command_in` admission during partial inventory!
+    {
+        let sub = host
+            .library()
+            .catalog()
+            .subscription(item_id.clone())
+            .await
+            .unwrap();
+        let mut cfg = sub.subscription.config.clone();
+        cfg.interval_secs = 7200;
+        host.library()
+            .catalog()
+            .update_subscription(id(), item_id.clone(), sub.revision, cfg, false)
+            .await
+            .unwrap();
+    }
     management
         .check_subscription_for_test(SPACE, item_id)
         .await

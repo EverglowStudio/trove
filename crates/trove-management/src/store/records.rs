@@ -585,6 +585,7 @@ pub struct InventoryAssociationMeta {
     pub target_key: String,
     pub item_id: String,
     pub created_config_revision: u64,
+    pub created_config_fingerprint: String,
     pub ownership: InventoryAssociationOwnership,
     pub conflict: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,6 +594,18 @@ pub struct InventoryAssociationMeta {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_username: Option<String>,
+}
+
+fn validate_blake3_hex(value: &str) -> Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || blake3::Hash::from_hex(value).is_err()
+    {
+        return Err(Error::Schema);
+    }
+    Ok(())
 }
 
 impl InventoryAssociationMeta {
@@ -610,6 +623,7 @@ impl InventoryAssociationMeta {
         if self.created_config_revision == 0 {
             return Err(Error::Schema);
         }
+        validate_blake3_hex(&self.created_config_fingerprint)?;
         if self.ownership == InventoryAssociationOwnership::AccountConflict && !self.conflict {
             return Err(Error::Schema);
         }
@@ -675,7 +689,7 @@ pub struct InventoryAutoCancelReservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_config_revision: Option<u64>,
+    pub expected_config_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_execution_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -731,7 +745,7 @@ impl Default for InventoryAutoCancelReservation {
             membership_key: None,
             route: None,
             subscription_item_id: None,
-            expected_config_revision: None,
+            expected_config_fingerprint: None,
             frozen_execution_node_id: None,
             cancellation_effect: None,
             terms_summary: None,
@@ -785,8 +799,8 @@ impl InventoryAutoCancelReservation {
         if let Some(item_id) = &self.subscription_item_id {
             uuid(item_id)?;
         }
-        if self.expected_config_revision == Some(0) {
-            return Err(Error::Schema);
+        if let Some(fp) = &self.expected_config_fingerprint {
+            validate_blake3_hex(fp)?;
         }
         if let Some(node) = &self.frozen_execution_node_id {
             node_id(node)?;
