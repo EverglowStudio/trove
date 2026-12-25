@@ -1054,9 +1054,12 @@ final class UiHostController {
         self.actionCenterDriver = try appDriver.openActionCenterDriver()
         self.connectionDriver = try appDriver.openConnectionDriver()
         self.thumbnailsDriver = try appDriver.openThumbnailsDriver()
+        // P1-8: `workspaceDriver` is the sole disk persistence owner for `workspace-<workspaceId>.json`.
+        // Pass `workspaceStorePath: nil` to the auxiliary coordinator so two WorkspaceStore instances
+        // NEVER race or clobber the same workspace JSON file on disk.
         self.coordinatorDriver = try? appDriver.openCoordinatorDriver(
             persistedWorkspaceJson: persisted,
-            workspaceStorePath: storePath
+            workspaceStorePath: nil
         )
         self.commandJournalDriver = try? appDriver.openCommandJournalDriver(storageDir: nil)
 
@@ -3748,13 +3751,28 @@ final class UiHostController {
             } catch {
                 result = try await thumbnailsDriver.submit(identity, json: replyJson)
             }
+            // P0-4: Validate disposition identically to `UiWorkDriver.submit` BEFORE applying
+            // snapshot or mutating `stagedThumbnails` / `deliveredThumbnailReplies`, so `.busy` /
+            // rejected replies are NEVER adopted and remain preserved for reconciliation retry.
+            switch result.disposition {
+            case .accepted, .duplicate, .retired:
+                break
+            case .busy:
+                throw UiError(code: .resourceExhausted, message: "Too many unacknowledged work receipts")
+            default:
+                throw UiError(code: .failedPrecondition, message: "Host result did not match its active request")
+            }
             applyThumbnailEnvelope(result.state.snapshot)
             let staged = stagedThumbnails.removeValue(forKey: identity)
             if result.disposition != .retired {
                 // A newer revision may have already removed the accepted lease.
                 if let latest = try? thumbnailsDriver.snapshot() { applyThumbnailEnvelope(latest) }
                 if let staged { adoptThumbnail(staged) }
-                if result.state.unacknowledged.contains(where: { $0.taskId == identity.taskId && $0.generation == identity.generation }) {
+                if result.state.unacknowledged.contains(where: {
+                    $0.sessionId == identity.sessionId
+                        && $0.taskId == identity.taskId
+                        && $0.generation == identity.generation
+                }) {
                     _ = try thumbnailsDriver.acknowledgeWorkBatch(tasks: [identity.native])
                 }
             }
@@ -4977,13 +4995,14 @@ final class UiHostController {
                case let .bool(mayExclude) = dict["active_filter_may_exclude"] {
                 activeFilterMayExclude = mayExclude
             }
-            let coordCtx = resolveWorkRatingContext(workId: frozen.targetId)
+            // P1-8: Preserve `FrozenWriteTarget`'s `nil == unrated` invariant verbatim —
+            // NEVER substitute a stale coordinator rating when `frozen.previousRating100 == nil`!
             _ = await dispatchAction(.rateWork(
                 commandId: UUIDv7.generate(),
                 workId: frozen.targetId,
-                bindingId: frozen.bindingId ?? coordCtx?.bindingId,
-                expectedVersion: frozen.expectedVersion ?? coordCtx?.expectedVersion,
-                previousRating100: frozen.previousRating100 ?? coordCtx?.previousRating100,
+                bindingId: frozen.bindingId,
+                expectedVersion: frozen.expectedVersion,
+                previousRating100: frozen.previousRating100,
                 input: ratingInput,
                 activeFilterMayExclude: activeFilterMayExclude
             ))

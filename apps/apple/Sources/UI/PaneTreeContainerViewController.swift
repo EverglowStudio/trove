@@ -704,7 +704,7 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
             dropOverlay.frame = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height * 0.5)
         case .bottom:
             dropOverlay.frame = CGRect(x: 0, y: bounds.height * 0.5, width: bounds.width, height: bounds.height * 0.5)
-        case .center, nil:
+        case nil:
             dropOverlay.frame = bounds.insetBy(dx: 8, dy: 8)
         }
     }

@@ -822,7 +822,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
     private static func computeRenderedGroups(sections: [SectionSnapshot], rows: [ViewRow]) -> [RenderedRowGroup] {
         guard !rows.isEmpty else { return [] }
         guard !sections.isEmpty else {
-            return [RenderedRowGroup(id: "flat", flatRowOffset: 0, rowCount: rows.count)]
+            return [RenderedRowGroup(id: "flat", flatRowOffset: 0, rowCount: UInt64(rows.count))]
         }
         var sectionByPath: [[String]: SectionSnapshot] = [:]
         for sec in sections { sectionByPath[sec.path] = sec }
@@ -836,7 +836,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                 ancestorHeaders: ancestors,
                 header: leaf,
                 flatRowOffset: 0,
-                rowCount: rows.count
+                rowCount: UInt64(rows.count)
             )]
         }
         var result: [RenderedRowGroup] = []
@@ -869,7 +869,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             let secId = groupPath.isEmpty ? "ungrouped-\(result.count)" : "\(groupPath.joined(separator: "/"))#\(result.count)"
             result.append(RenderedRowGroup(
                 id: secId, groupPath: groupPath, ancestorHeaders: ancestors,
-                header: leaf, flatRowOffset: start, rowCount: count
+                header: leaf, flatRowOffset: UInt64(start), rowCount: UInt64(count)
             ))
         }
         return result
@@ -1664,7 +1664,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             let columnAnchorRestore: ColumnAnchorRestoreSnapshot? =
                 (!s.columnRestoreTargets.isEmpty || !s.columnRestoreReady.isEmpty)
                     ? ColumnAnchorRestoreSnapshot(
-                        pendingCount: s.columnRestoreTargets.count,
+                        pendingCount: UInt64(s.columnRestoreTargets.count),
                         roundsUsed: s.columnRestoreRounds,
                         maxRounds: 16,
                         readyAnchors: s.columnRestoreReady.keys.sorted().compactMap { s.columnRestoreReady[$0] }
@@ -2411,6 +2411,7 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, ReceiptContrac
         var memberIndex: Int = 0
         var deferActiveMediaOpen: Bool = false
         var seekTargets: [UInt64] = []
+        var pendingExplicitSeekTargetMs: UInt64? = nil
         var restoreTargetPositions: [UInt64] = []
         var restoreSettledCalls: [(generation: UInt64, positionMs: UInt64)] = []
         var onObservePositionHook: (@Sendable () async -> Void)?
@@ -2638,6 +2639,7 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, ReceiptContrac
                     s.sequence = .flat(items: [target])
                     s.groupIndex = 0
                     s.memberIndex = 0
+                    s.pendingExplicitSeekTargetMs = nil
                     let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
                         paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: target,
@@ -2659,6 +2661,7 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, ReceiptContrac
                     s.sequence = .flat(items: [target])
                     s.groupIndex = 0
                     s.memberIndex = 0
+                    s.pendingExplicitSeekTargetMs = nil
                     let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
                         paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: target,
@@ -2825,6 +2828,7 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, ReceiptContrac
             case "seek":
                 let targetMs = (obj["target_ms"] as? UInt64) ?? UInt64((obj["target_ms"] as? Int) ?? 0)
                 s.seekTargets.append(targetMs)
+                s.pendingExplicitSeekTargetMs = targetMs
                 cur = MediaStageSnapshot(
                     paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
@@ -2882,15 +2886,31 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, ReceiptContrac
                 let obsGen = (obj["media_generation"] as? UInt64) ?? UInt64((obj["media_generation"] as? Int) ?? 0)
                 if obsGen == cur.mediaGeneration {
                     let posMs = (obj["position_ms"] as? UInt64) ?? UInt64((obj["position_ms"] as? Int) ?? 0)
+                    // Gate 1 (Sink 8): mirror Rust `MediaStageSession::pending_explicit_seek_target_ms`.
+                    // Discard pre-seek observations until playback reaches the explicit target within 1500ms,
+                    // then clear the one-shot gate so subsequent playback (2x/4x, chapter jumps) advances freely!
+                    if let explicitTarget = s.pendingExplicitSeekTargetMs {
+                        let diff = posMs >= explicitTarget ? (posMs - explicitTarget) : (explicitTarget - posMs)
+                        if diff > 1_500 {
+                            break
+                        }
+                        s.pendingExplicitSeekTargetMs = nil
+                    }
                     let keepPending = cur.restorePendingPositionMs != nil && posMs == 0
+                    let nextPos = keepPending ? (cur.restorePendingPositionMs ?? cur.positionMs) : posMs
                     cur = MediaStageSnapshot(
                         paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                         playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
-                        positionMs: keepPending ? (cur.restorePendingPositionMs ?? cur.positionMs) : posMs,
+                        positionMs: nextPos,
+                        targetPositionMs: nextPos,
                         restorePendingPositionMs: keepPending ? cur.restorePendingPositionMs : nil,
                         positionIsExplicit: cur.positionIsExplicit,
+                        explicitSeekEpoch: cur.explicitSeekEpoch,
+                        firstFrameRendered: cur.firstFrameRendered,
                         durationMs: cur.durationMs,
-                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                        volume: cur.volume, userMuted: cur.userMuted,
+                        audioOwner: cur.audioOwner, effectiveMuted: cur.effectiveMuted,
+                        closePhase: cur.closePhase,
                         activeMediaGeneration: cur.activeMediaGeneration,
                         pendingWork: cur.pendingWork
                     )

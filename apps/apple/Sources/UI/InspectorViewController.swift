@@ -196,14 +196,16 @@ final class InspectorViewController: UIViewController {
         }
     }
 
-    /// Active undo token strictly owned and filtered by Rust `InspectorSession` (Sink 9a).
+    /// Active undo token gated on `ActionCenter.latestUndo` and filtered by Rust `InspectorSession` (P1-7 / Sink 9a).
     private var activeUndoToken: UndoToken? {
-        if let rustToken = currentSnapshot.activeUndoToken {
-            return rustToken
-        }
         guard let latest = currentActionCenter.latestUndo,
               !currentSnapshot.consumedUndoCommandIds.contains(latest.originalCommandId)
         else { return nil }
+        if let rustToken = currentSnapshot.activeUndoToken,
+           rustToken.originalCommandId == latest.originalCommandId
+        {
+            return rustToken
+        }
         return latest
     }
 
@@ -775,19 +777,21 @@ final class InspectorViewController: UIViewController {
             }
         }
 
-        if let undo = snapshot.latestUndo,
-           !currentSnapshot.consumedUndoCommandIds.contains(undo.originalCommandId),
-           currentSnapshot.activeUndoToken?.originalCommandId != undo.originalCommandId
-        {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = await self.host.dispatchInspector(paneId: self.paneId, .offerUndoToken(token: undo))
+        if let undo = snapshot.latestUndo {
+            if !currentSnapshot.consumedUndoCommandIds.contains(undo.originalCommandId),
+               currentSnapshot.activeUndoToken?.originalCommandId != undo.originalCommandId
+            {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    _ = await self.host.dispatchInspector(paneId: self.paneId, .offerUndoToken(token: undo))
+                }
             }
-        }
-
-        if snapshot.latestUndo == nil {
+        } else {
             inFlightUndoOriginalCommandId = nil
             inFlightUndoNewCommandId = nil
+            if let staleActive = currentSnapshot.activeUndoToken {
+                markUndoConsumedInRust(staleActive.originalCommandId)
+            }
         }
 
         refreshUndoBar()

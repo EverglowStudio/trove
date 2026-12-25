@@ -743,15 +743,7 @@ struct CursorSortKey: Sendable, Codable, Equatable, Hashable {
     let value: SortAtom
 }
 
-struct ViewAnchor: Sendable, Codable, Equatable, Hashable {
-    let rowId: String
-    let lastKnownKeys: [CursorSortKey]?
-
-    enum CodingKeys: String, CodingKey {
-        case rowId = "row_id"
-        case lastKnownKeys = "last_known_keys"
-    }
-}
+typealias ViewAnchor = TroveGeneratedModels.ViewAnchor
 
 // MARK: - Workspace & Layout Solver Models
 
@@ -1166,31 +1158,7 @@ struct ViewPaneState: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-struct MediaPaneBinding: Sendable, Codable, Equatable, Hashable {
-    let title: String
-    let rowId: String
-    let workId: String?
-    let artifactId: String?
-    let bindingId: String?
-    let fileId: String
-    let expectedHash: String
-    let expectedSize: UInt64
-    let aliasOccurrence: String?
-    let mediaKind: MediaItemKind
-
-    enum CodingKeys: String, CodingKey {
-        case title
-        case rowId = "row_id"
-        case workId = "work_id"
-        case artifactId = "artifact_id"
-        case bindingId = "binding_id"
-        case fileId = "file_id"
-        case expectedHash = "expected_hash"
-        case expectedSize = "expected_size"
-        case aliasOccurrence = "alias_occurrence"
-        case mediaKind = "media_kind"
-    }
-}
+typealias MediaPaneBinding = TroveGeneratedModels.MediaPaneBinding
 
 struct MediaPaneState: Sendable, Codable, Equatable, Hashable {
     let binding: MediaPaneBinding?
@@ -2173,32 +2141,8 @@ struct RowFieldValue: Sendable, Codable, Equatable, Hashable {
 
 typealias BadgeTone = TroveGeneratedModels.BadgeTone
 
-struct Badge: Sendable, Codable, Equatable, Hashable {
-    let key: String
-    let label: String
-    let tone: BadgeTone
-}
-
-struct MediaRef: Sendable, Codable, Equatable, Hashable {
-    let fileId: String
-    let expectedHash: String
-    let expectedSize: UInt64
-    let mediaType: String
-    let mediaKind: MediaItemKind
-    let width: Int64?
-    let height: Int64?
-    let durationMs: Int64?
-
-    enum CodingKeys: String, CodingKey {
-        case fileId = "file_id"
-        case expectedHash = "expected_hash"
-        case expectedSize = "expected_size"
-        case mediaType = "media_type"
-        case mediaKind = "media_kind"
-        case width, height
-        case durationMs = "duration_ms"
-    }
-}
+typealias Badge = TroveGeneratedModels.Badge
+typealias MediaRef = TroveGeneratedModels.MediaRef
 
 struct RowBinding: Sendable, Codable, Equatable, Hashable {
     let artifactId: String?
@@ -2298,85 +2242,8 @@ extension SectionSnapshot {
     }
 }
 
-/// Wire-safe `RenderedRowGroup` matching Rust `#[serde(default, skip_serializing_if = "Vec::is_empty")]` (Sink 6).
-struct RenderedRowGroup: Sendable, Codable, Equatable, Hashable {
-    let id: String
-    let groupPath: [String]
-    let ancestorHeaders: [SectionSnapshot]
-    let header: SectionSnapshot?
-    let flatRowOffset: Int
-    let rowCount: Int
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case groupPath = "group_path"
-        case ancestorHeaders = "ancestor_headers"
-        case header
-        case flatRowOffset = "flat_row_offset"
-        case rowCount = "row_count"
-    }
-
-    init(
-        id: String,
-        groupPath: [String] = [],
-        ancestorHeaders: [SectionSnapshot] = [],
-        header: SectionSnapshot? = nil,
-        flatRowOffset: Int = 0,
-        rowCount: Int = 0
-    ) {
-        self.id = id
-        self.groupPath = groupPath
-        self.ancestorHeaders = ancestorHeaders
-        self.header = header
-        self.flatRowOffset = flatRowOffset
-        self.rowCount = rowCount
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        groupPath = try c.decodeIfPresent([String].self, forKey: .groupPath) ?? []
-        ancestorHeaders = try c.decodeIfPresent([SectionSnapshot].self, forKey: .ancestorHeaders) ?? []
-        header = try c.decodeIfPresent(SectionSnapshot.self, forKey: .header)
-        flatRowOffset = try c.decode(Int.self, forKey: .flatRowOffset)
-        rowCount = try c.decode(Int.self, forKey: .rowCount)
-    }
-}
-
-/// Wire-safe `ColumnAnchorRestoreSnapshot` matching Rust `#[serde(default, skip_serializing_if = "Vec::is_empty")]` (Sink 7).
-struct ColumnAnchorRestoreSnapshot: Sendable, Codable, Equatable, Hashable {
-    let pendingCount: Int
-    let roundsUsed: UInt8
-    let maxRounds: UInt8
-    let readyAnchors: [ReadyColumnAnchor]
-
-    enum CodingKeys: String, CodingKey {
-        case pendingCount = "pending_count"
-        case roundsUsed = "rounds_used"
-        case maxRounds = "max_rounds"
-        case readyAnchors = "ready_anchors"
-    }
-
-    init(
-        pendingCount: Int = 0,
-        roundsUsed: UInt8 = 0,
-        maxRounds: UInt8 = 16,
-        readyAnchors: [ReadyColumnAnchor] = []
-    ) {
-        self.pendingCount = pendingCount
-        self.roundsUsed = roundsUsed
-        self.maxRounds = maxRounds
-        self.readyAnchors = readyAnchors
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        pendingCount = try c.decode(Int.self, forKey: .pendingCount)
-        roundsUsed = try c.decode(UInt8.self, forKey: .roundsUsed)
-        maxRounds = try c.decode(UInt8.self, forKey: .maxRounds)
-        readyAnchors = try c.decodeIfPresent([ReadyColumnAnchor].self, forKey: .readyAnchors) ?? []
-    }
-}
+typealias RenderedRowGroup = TroveGeneratedModels.RenderedRowGroup
+typealias ColumnAnchorRestoreSnapshot = TroveGeneratedModels.ColumnAnchorRestoreSnapshot
 
 typealias ViewSection = SectionSnapshot
 
@@ -2527,28 +2394,12 @@ struct SearchUiState: Sendable, Codable, Equatable, Hashable {
 
 typealias SearchState = SearchUiState
 
-struct ListColumnSpec: Sendable, Codable, Equatable, Hashable {
-    let fieldKey: String
-    let label: String
-    let width: Double
-    let minWidth: Double
-    let sortable: Bool
-    let compactPriority: UInt8
+typealias ListColumnSpec = TroveGeneratedModels.ListColumnSpec
+typealias ListColumnPreferences = TroveGeneratedModels.ListColumnPreferences
 
-    enum CodingKeys: String, CodingKey {
-        case fieldKey = "field_key"
-        case label, width
-        case minWidth = "min_width"
-        case sortable
-        case compactPriority = "compact_priority"
-    }
-}
-
-struct ListColumnPreferences: Sendable, Codable, Equatable, Hashable {
-    let columns: [ListColumnSpec]
-
-    init(columns: [ListColumnSpec] = []) {
-        self.columns = columns
+extension ListColumnPreferences {
+    init() {
+        self.init(columns: [])
     }
 }
 
@@ -2692,47 +2543,24 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-struct ListColumnsLayoutSnapshot: Sendable, Codable, Equatable, Hashable {
-    let isCompact: Bool
-    let showStickyHeader: Bool
-    let availableWidth: Double
-    let minWideWidth: Double
-    let visibleColumns: [ListColumnSpec]
-    let overflowToInspector: [String]
+typealias ListColumnsLayoutSnapshot = TroveGeneratedModels.ListColumnsLayoutSnapshot
 
-    enum CodingKeys: String, CodingKey {
-        case isCompact = "is_compact"
-        case showStickyHeader = "show_sticky_header"
-        case availableWidth = "available_width"
-        case minWideWidth = "min_wide_width"
-        case visibleColumns = "visible_columns"
-        case overflowToInspector = "overflow_to_inspector"
-    }
-
+extension ListColumnsLayoutSnapshot {
     init(
         isCompact: Bool = false,
         showStickyHeader: Bool = true,
         availableWidth: Double = 800,
         minWideWidth: Double = 494,
-        visibleColumns: [ListColumnSpec] = [],
-        overflowToInspector: [String] = []
+        visibleColumns: [ListColumnSpec] = []
     ) {
-        self.isCompact = isCompact
-        self.showStickyHeader = showStickyHeader
-        self.availableWidth = availableWidth
-        self.minWideWidth = minWideWidth
-        self.visibleColumns = visibleColumns
-        self.overflowToInspector = overflowToInspector
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        isCompact = try c.decode(Bool.self, forKey: .isCompact)
-        showStickyHeader = try c.decode(Bool.self, forKey: .showStickyHeader)
-        availableWidth = try c.decode(Double.self, forKey: .availableWidth)
-        minWideWidth = try c.decode(Double.self, forKey: .minWideWidth)
-        visibleColumns = try c.decodeIfPresent([ListColumnSpec].self, forKey: .visibleColumns) ?? []
-        overflowToInspector = try c.decodeIfPresent([String].self, forKey: .overflowToInspector) ?? []
+        self.init(
+            isCompact: isCompact,
+            showStickyHeader: showStickyHeader,
+            availableWidth: availableWidth,
+            minWideWidth: minWideWidth,
+            visibleColumns: visibleColumns,
+            overflowToInspector: []
+        )
     }
 }
 
@@ -2743,6 +2571,7 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
     let title: String
     let path: [String]
     let directoryKey: JSONValue?
+    let directoryIdentityKey: String
     let generation: UInt64
     fileprivate(set) var rows: [ViewRow]
     let selection: String?
@@ -2759,6 +2588,7 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
         case columnIndex = "column_index"
         case title, path
         case directoryKey = "directory_key"
+        case directoryIdentityKey = "directory_identity_key"
         case generation, rows, selection, cursor
         case hasMore = "has_more"
         case prevCursor = "prev_cursor"
@@ -2773,6 +2603,7 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
         title: String,
         path: [String] = [],
         directoryKey: JSONValue? = nil,
+        directoryIdentityKey: String = "",
         generation: UInt64 = 1,
         rows: [ViewRow] = [],
         selection: String? = nil,
@@ -2789,6 +2620,7 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
         self.title = title
         self.path = path
         self.directoryKey = directoryKey
+        self.directoryIdentityKey = directoryIdentityKey
         self.generation = generation
         self.rows = rows
         self.selection = selection
@@ -2808,6 +2640,7 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
         title = try c.decode(String.self, forKey: .title)
         path = try c.decodeIfPresent([String].self, forKey: .path) ?? []
         directoryKey = try c.decodeIfPresent(JSONValue.self, forKey: .directoryKey)
+        directoryIdentityKey = try c.decodeIfPresent(String.self, forKey: .directoryIdentityKey) ?? ""
         generation = try c.decode(UInt64.self, forKey: .generation)
         rows = try c.decodeIfPresent([ViewRow].self, forKey: .rows) ?? []
         selection = try c.decodeIfPresent(String.self, forKey: .selection)
@@ -3123,38 +2956,7 @@ struct SortRejectedFact: Sendable, Decodable, Equatable {
     }
 }
 
-enum PageRequestDirection: Sendable, Codable, Equatable {
-    case initial
-    case next
-    case prev
-    case relocate(anchor: ViewAnchor)
-
-    enum CodingKeys: String, CodingKey { case direction, anchor }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = try c.decode(String.self, forKey: .direction)
-        switch d {
-        case "initial": self = .initial
-        case "next": self = .next
-        case "prev": self = .prev
-        case "relocate": self = .relocate(anchor: try c.decode(ViewAnchor.self, forKey: .anchor))
-        default: throw DecodingError.dataCorruptedError(forKey: .direction, in: c, debugDescription: "Unknown PageRequestDirection \(d)")
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case .initial: try c.encode("initial", forKey: .direction)
-        case .next: try c.encode("next", forKey: .direction)
-        case .prev: try c.encode("prev", forKey: .direction)
-        case let .relocate(anchor):
-            try c.encode("relocate", forKey: .direction)
-            try c.encode(anchor, forKey: .anchor)
-        }
-    }
-}
+typealias PageRequestDirection = TroveGeneratedModels.PageRequestDirection
 
 enum ViewIntent: Sendable, Encodable, Equatable {
     case changeQuery(spec: ViewSpec, queryOverride: AppViewQuery?)
@@ -4119,35 +3921,9 @@ struct ActionCommandRejectedFact: Sendable, Decodable, Equatable {
 
 // MARK: - Media Stage Models
 
-struct MediaOpenTarget: Sendable, Codable, Equatable, Hashable {
-    let sessionId: String
-    let queryGeneration: UInt64
-    let rowId: String
-    let title: String
-    let workId: String?
-    let artifactId: String?
-    let bindingId: String?
-    let fileId: String
-    let expectedHash: String
-    let expectedSize: UInt64
-    let aliasOccurrence: String?
-    let mediaKind: MediaItemKind
+typealias MediaOpenTarget = TroveGeneratedModels.MediaOpenTarget
 
-    enum CodingKeys: String, CodingKey {
-        case sessionId = "session_id"
-        case queryGeneration = "query_generation"
-        case rowId = "row_id"
-        case title
-        case workId = "work_id"
-        case artifactId = "artifact_id"
-        case bindingId = "binding_id"
-        case fileId = "file_id"
-        case expectedHash = "expected_hash"
-        case expectedSize = "expected_size"
-        case aliasOccurrence = "alias_occurrence"
-        case mediaKind = "media_kind"
-    }
-
+extension MediaOpenTarget {
     var asPaneBinding: MediaPaneBinding {
         MediaPaneBinding(
             title: title,
@@ -4260,91 +4036,12 @@ typealias PlaybackIntent = TroveGeneratedModels.PlaybackIntent
 typealias PlaybackState = TroveGeneratedModels.PlaybackState
 typealias BoundaryNotice = TroveGeneratedModels.BoundaryNotice
 
-struct MediaStageCloseReport: Sendable, Codable, Equatable, Hashable {
-    let paneId: String
-    let readErrors: [UiError]
-    let backendErrors: [UiError]
-    let cleanupErrors: [UiError]
-    let coalescedCloseRequests: UInt32
-    let skippedRustReaderClose: Bool
+typealias MediaStageCloseReport = TroveGeneratedModels.MediaStageCloseReport
+typealias MediaStageClosePhase = TroveGeneratedModels.MediaStageClosePhase
 
-    enum CodingKeys: String, CodingKey {
-        case paneId = "pane_id"
-        case readErrors = "read_errors"
-        case backendErrors = "backend_errors"
-        case cleanupErrors = "cleanup_errors"
-        case coalescedCloseRequests = "coalesced_close_requests"
-        case skippedRustReaderClose = "skipped_rust_reader_close"
-    }
-
-    init(
-        paneId: String,
-        readErrors: [UiError] = [],
-        backendErrors: [UiError] = [],
-        cleanupErrors: [UiError] = [],
-        coalescedCloseRequests: UInt32 = 0,
-        skippedRustReaderClose: Bool = false
-    ) {
-        self.paneId = paneId
-        self.readErrors = readErrors
-        self.backendErrors = backendErrors
-        self.cleanupErrors = cleanupErrors
-        self.coalescedCloseRequests = coalescedCloseRequests
-        self.skippedRustReaderClose = skippedRustReaderClose
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        paneId = try c.decode(String.self, forKey: .paneId)
-        readErrors = try c.decodeIfPresent([UiError].self, forKey: .readErrors) ?? []
-        backendErrors = try c.decodeIfPresent([UiError].self, forKey: .backendErrors) ?? []
-        cleanupErrors = try c.decodeIfPresent([UiError].self, forKey: .cleanupErrors) ?? []
-        coalescedCloseRequests = try c.decodeIfPresent(UInt32.self, forKey: .coalescedCloseRequests) ?? 0
-        skippedRustReaderClose = try c.decodeIfPresent(Bool.self, forKey: .skippedRustReaderClose) ?? false
-    }
-
+extension MediaStageCloseReport {
     var isClean: Bool {
         !skippedRustReaderClose && readErrors.isEmpty && backendErrors.isEmpty && cleanupErrors.isEmpty
-    }
-}
-
-enum MediaStageClosePhase: Sendable, Codable, Equatable, Hashable {
-    case idle
-    case drainingReads
-    case stoppingAudio
-    case releasingSurfaces
-    case awaitingBackendAck
-    case awaitingRustClose
-    case closed(report: MediaStageCloseReport)
-
-    enum CodingKeys: String, CodingKey { case phase, report }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let phase = try c.decode(String.self, forKey: .phase)
-        switch phase {
-        case "idle": self = .idle
-        case "draining_reads": self = .drainingReads
-        case "stopping_audio": self = .stoppingAudio
-        case "releasing_surfaces": self = .releasingSurfaces
-        case "awaiting_backend_ack": self = .awaitingBackendAck
-        case "awaiting_rust_close": self = .awaitingRustClose
-        case "closed": self = .closed(report: try c.decode(MediaStageCloseReport.self, forKey: .report))
-        default: throw DecodingError.dataCorruptedError(forKey: .phase, in: c, debugDescription: "Unknown MediaStageClosePhase \(phase)")
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case .idle: try c.encode("idle", forKey: .phase)
-        case .drainingReads: try c.encode("draining_reads", forKey: .phase)
-        case .stoppingAudio: try c.encode("stopping_audio", forKey: .phase)
-        case .releasingSurfaces: try c.encode("releasing_surfaces", forKey: .phase)
-        case .awaitingBackendAck: try c.encode("awaiting_backend_ack", forKey: .phase)
-        case .awaitingRustClose: try c.encode("awaiting_rust_close", forKey: .phase)
-        case let .closed(report): try c.encode("closed", forKey: .phase); try c.encode(report, forKey: .report)
-        }
     }
 }
 
@@ -4570,6 +4267,9 @@ enum MediaStageReply: Sendable, Encodable, Equatable {
     }
 }
 
+/// Wire-compatible `MediaStageSnapshot` delegating all Rust-schema fields and `#[serde(default)]`
+/// decoding directly to `TroveGeneratedModels.MediaStageSnapshot`, while carrying the `trove-ffi`
+/// `JsonMediaStageSnapshot.pending_work` directives list alongside it.
 struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
     let paneId: String
     let mediaGeneration: UInt64
@@ -4594,6 +4294,7 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
     let hasPrevPage: Bool
     let hasNextPage: Bool
     let loadingBoundary: Bool
+    let boundaryRequest: JSONValue?
     let closePhase: MediaStageClosePhase
     let activeMediaGeneration: UInt64?
     let pendingWork: [PendingMediaStageWork]
@@ -4622,6 +4323,7 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         case hasPrevPage = "has_prev_page"
         case hasNextPage = "has_next_page"
         case loadingBoundary = "loading_boundary"
+        case boundaryRequest = "boundary_request"
         case closePhase = "close_phase"
         case activeMediaGeneration = "active_media_generation"
         case pendingWork = "pending_work"
@@ -4651,6 +4353,7 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         hasPrevPage: Bool = false,
         hasNextPage: Bool = false,
         loadingBoundary: Bool = false,
+        boundaryRequest: JSONValue? = nil,
         closePhase: MediaStageClosePhase = .idle,
         activeMediaGeneration: UInt64? = nil,
         pendingWork: [PendingMediaStageWork] = []
@@ -4678,42 +4381,41 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         self.hasPrevPage = hasPrevPage
         self.hasNextPage = hasNextPage
         self.loadingBoundary = loadingBoundary
+        self.boundaryRequest = boundaryRequest
         self.closePhase = closePhase
         self.activeMediaGeneration = activeMediaGeneration
         self.pendingWork = pendingWork
     }
 
     init(from decoder: Decoder) throws {
+        let core = try TroveGeneratedModels.MediaStageSnapshot(from: decoder)
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        paneId = try c.decode(String.self, forKey: .paneId)
-        mediaGeneration = try c.decode(UInt64.self, forKey: .mediaGeneration)
-        currentTarget = try c.decodeIfPresent(MediaOpenTarget.self, forKey: .currentTarget)
-        groupIndex = try c.decodeIfPresent(Int.self, forKey: .groupIndex)
-        memberIndex = try c.decodeIfPresent(Int.self, forKey: .memberIndex)
-        playbackState = try c.decode(PlaybackState.self, forKey: .playbackState)
-        playbackIntent = try c.decode(PlaybackIntent.self, forKey: .playbackIntent)
-        let decodedPos = try c.decodeIfPresent(UInt64.self, forKey: .positionMs) ?? 0
-        positionMs = decodedPos
-        let decodedRestore = try c.decodeIfPresent(UInt64.self, forKey: .restorePendingPositionMs)
-        restorePendingPositionMs = decodedRestore
-        targetPositionMs = try c.decodeIfPresent(UInt64.self, forKey: .targetPositionMs) ?? decodedRestore ?? decodedPos
-        positionIsExplicit = try c.decodeIfPresent(Bool.self, forKey: .positionIsExplicit) ?? false
-        explicitSeekEpoch = try c.decodeIfPresent(UInt64.self, forKey: .explicitSeekEpoch) ?? 0
-        firstFrameRendered = try c.decodeIfPresent(Bool.self, forKey: .firstFrameRendered) ?? false
-        durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs)
-        volume = try c.decodeIfPresent(Float.self, forKey: .volume) ?? 1.0
-        let decodedUserMuted = try c.decodeIfPresent(Bool.self, forKey: .userMuted) ?? false
-        userMuted = decodedUserMuted
-        let decodedAudioOwner = try c.decodeIfPresent(Bool.self, forKey: .audioOwner) ?? true
-        audioOwner = decodedAudioOwner
-        effectiveMuted = try c.decodeIfPresent(Bool.self, forKey: .effectiveMuted) ?? (decodedUserMuted || !decodedAudioOwner)
-        lastRenderedFrameGeneration = try c.decodeIfPresent(UInt64.self, forKey: .lastRenderedFrameGeneration)
-        boundaryNotice = try c.decodeIfPresent(BoundaryNotice.self, forKey: .boundaryNotice)
-        hasPrevPage = try c.decodeIfPresent(Bool.self, forKey: .hasPrevPage) ?? false
-        hasNextPage = try c.decodeIfPresent(Bool.self, forKey: .hasNextPage) ?? false
-        loadingBoundary = try c.decodeIfPresent(Bool.self, forKey: .loadingBoundary) ?? false
-        closePhase = try c.decode(MediaStageClosePhase.self, forKey: .closePhase)
-        activeMediaGeneration = try c.decodeIfPresent(UInt64.self, forKey: .activeMediaGeneration)
+        paneId = core.paneId
+        mediaGeneration = core.mediaGeneration
+        currentTarget = core.currentTarget
+        groupIndex = core.groupIndex.map { Int(clamping: $0) }
+        memberIndex = core.memberIndex.map { Int(clamping: $0) }
+        playbackState = core.playbackState
+        playbackIntent = core.playbackIntent
+        positionMs = core.positionMs
+        targetPositionMs = core.targetPositionMs
+        restorePendingPositionMs = core.restorePendingPositionMs
+        positionIsExplicit = core.positionIsExplicit
+        explicitSeekEpoch = core.explicitSeekEpoch
+        firstFrameRendered = core.firstFrameRendered
+        durationMs = core.durationMs
+        volume = core.volume
+        userMuted = core.userMuted
+        audioOwner = core.audioOwner
+        effectiveMuted = core.effectiveMuted
+        lastRenderedFrameGeneration = core.lastRenderedFrameGeneration
+        boundaryNotice = core.boundaryNotice
+        hasPrevPage = core.hasPrevPage
+        hasNextPage = core.hasNextPage
+        loadingBoundary = core.loadingBoundary
+        boundaryRequest = core.boundaryRequest
+        closePhase = core.closePhase
+        activeMediaGeneration = core.activeMediaGeneration
         pendingWork = try c.decodeIfPresent([PendingMediaStageWork].self, forKey: .pendingWork) ?? []
     }
 }

@@ -1157,7 +1157,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             _ = await host.dispatchMediaStage(paneId: paneId, .firstFrameRendered(mediaGeneration: gen))
         }
         let posMs = observedUs / 1_000
-        if let previous = preSeekBackendGeneration, state.generation <= previous { return }
+        if let previous = preSeekBackendGeneration {
+            if state.generation <= previous { return }
+            preSeekBackendGeneration = nil
+        }
         let durMs = state.capabilities?.durationUs.map { $0 / 1_000 }
         if state.phase == .ended {
             guard mediaSession?.snapshot().generation == state.generation,
@@ -1254,16 +1257,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                 restorePending: false
             ))
             return
-        }
-
-        // Discard stale pre-seek observations after an explicit user seek (when position is far from Rust's explicit target).
-        if beforeSnap.positionIsExplicit {
-            let target = beforeSnap.targetPositionMs
-            let diff = positionMs >= target ? (positionMs - target) : (target - positionMs)
-            if diff > 1_500 {
-                return
-            }
-            preSeekBackendGeneration = nil
         }
 
         let updated = await host.dispatchMediaStage(

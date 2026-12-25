@@ -2107,30 +2107,11 @@ final class ViewPaneViewController: UIViewController {
         return (targets, fallbacks)
     }
 
+    /// Consumes the canonical `directoryIdentityKey` emitted directly by Rust `ColumnState` (P1-6),
+    /// falling back only to `path:<index>:<path>` for synthetic mock columns that omit it.
     nonisolated static func rustColumnIdentityKey(for state: ColumnState) -> String {
-        if let dirKey = state.directoryKey {
-            if case let .object(map) = dirKey,
-               case let .object(lib)? = map["library"],
-               case let .string(appId)? = lib["app_id"],
-               case let .string(wsId)? = lib["workspace_id"],
-               case let .string(view)? = map["view"],
-               case let .string(node)? = map["node"]
-            {
-                var parts = [appId, wsId, view, node]
-                if case let .array(groups)? = map["groups"] {
-                    for g in groups {
-                        if let encoded = try? UiJson.encode(g) { parts.append(encoded) }
-                    }
-                }
-                return "dir:\(parts.joined(separator: "/"))"
-            }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            if let data = try? encoder.encode(dirKey),
-               let canonical = String(data: data, encoding: .utf8)
-            {
-                return "dirjson:\(canonical)"
-            }
+        if !state.directoryIdentityKey.isEmpty {
+            return state.directoryIdentityKey
         }
         return "path:\(state.columnIndex):\(state.path.joined(separator: "/"))"
     }
@@ -2154,8 +2135,10 @@ final class ViewPaneViewController: UIViewController {
         guard !snapshot.rows.isEmpty else { return [] }
         if !snapshot.renderedGroups.isEmpty {
             return snapshot.renderedGroups.compactMap { group in
-                let start = max(0, min(group.flatRowOffset, snapshot.rows.count))
-                let end = max(start, min(start + group.rowCount, snapshot.rows.count))
+                let rawStart = Int(clamping: group.flatRowOffset)
+                let rawCount = Int(clamping: group.rowCount)
+                let start = max(0, min(rawStart, snapshot.rows.count))
+                let end = max(start, min(start.addingReportingOverflow(rawCount).overflow ? snapshot.rows.count : start + rawCount, snapshot.rows.count))
                 guard end > start else { return nil }
                 return RenderedViewSection(
                     id: group.id,

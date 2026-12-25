@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 import TroveFfiApple
 
@@ -332,12 +331,21 @@ extension UiThumbnailsDriver {
 /// Unified Rust coordinator handle (Sinks 1–5, 8, 9a).
 protocol UiCoordinatorDriver: AnyObject, Sendable {
     func snapshotJson() throws -> String
+    func statesJson() -> UniFfiStream<String>
     func workspaceSnapshotJson() throws -> String
+    func workspaceStatesJson() -> UniFfiStream<String>
     func connectionSnapshotJson() throws -> String
     func actionCenterSnapshotJson() throws -> String
     func thumbnailsSnapshotJson() throws -> String
     func viewSnapshotJson(paneId: String) throws -> String
+    func viewStatesJson(paneId: String) throws -> UniFfiStream<String>
+    func viewRowUpdates(paneId: String) throws -> UniFfiStream<UiRowFrame>
     func mediaStageSnapshotJson(paneId: String) throws -> String
+    func mediaStageStatesJson(paneId: String) throws -> UniFfiStream<String>
+    func activeMediaForPane(paneId: String) -> TroveLibraryMedia?
+    func mediaStagePendingWorkJson(paneId: String) throws -> String
+    func completeMediaStageWorkJson(paneId: String, task: UiTaskRef, replyJson: String) async throws -> String
+    func acknowledgeMediaStageWork(paneId: String, task: UiTaskRef) throws -> Bool
     func inspectorSnapshotJson(paneId: String) throws -> String
     func reconcilePanesJson() async throws -> String
     func dispatchWorkspaceJson(intentJson: String) async throws -> String
@@ -943,535 +951,78 @@ private final class InMemoryColumnPrefsFallback: @unchecked Sendable {
     }
 }
 
-// MARK: - Portable Management Platform Transport Executor (Sink 10b)
+// MARK: - Portable Management Custom Transport Callback (Sink 10b / P0-1 & P0-3)
 
-/// Native Apple `UiManagementTransportCallback` bridging Rust's `TroveUiPortableManagement`
-/// to either local daemon Unix Domain Socket (`unix_uds`), paired remote HTTPS Connect RPC
-/// (`https_connect`), or an injected test closure, honoring `MediaReadCancellation` and
-/// strictly sanitizing errors so sensitive tokens/URLs never leak.
+/// Thin cooperative `UiManagementTransportCallback` for custom / test transport injection
+/// into Rust's `TroveUiPortableManagement`. Production UDS & paired HTTPS management sessions
+/// delegate directly to Rust's native Connect RPC clients (`openPortableManagementUnix`,
+/// `openPortableManagementPaired`, `openPortableManagementPairedLibrary`) with ZERO raw
+/// Swift BSD socket I/O or uncancelled `URLSessionTask`s.
 final class AppleManagementTransportAdapter: UiManagementTransportCallback, @unchecked Sendable {
-    enum Mode: Sendable {
-        case unixSocket(path: String)
-        case httpsConnect(endpointURL: URL?, managementToken: String, bearerToken: String?)
-        case custom(kind: ManagementTransportKind, handler: @Sendable (String, MediaReadCancellation) async throws -> String)
-    }
+    private let kind: ManagementTransportKind
+    private let handler: @Sendable (String, MediaReadCancellation) async throws -> String
 
-    private let mode: Mode
-    private let session: URLSession
-
-    init(mode: Mode, session: URLSession = .shared) {
-        self.mode = mode
-        self.session = session
-    }
-
-    static func unixSocket(path: String) -> AppleManagementTransportAdapter {
-        AppleManagementTransportAdapter(mode: .unixSocket(path: path))
-    }
-
-    static func httpsConnect(
-        endpointURL: URL?,
-        managementToken: String,
-        bearerToken: String? = nil,
-        session: URLSession = .shared
-    ) -> AppleManagementTransportAdapter {
-        AppleManagementTransportAdapter(
-            mode: .httpsConnect(endpointURL: endpointURL, managementToken: managementToken, bearerToken: bearerToken),
-            session: session
-        )
+    init(
+        kind: ManagementTransportKind = .httpsConnect,
+        handler: @escaping @Sendable (String, MediaReadCancellation) async throws -> String
+    ) {
+        self.kind = kind
+        self.handler = handler
     }
 
     static func custom(
         kind: ManagementTransportKind = .httpsConnect,
         handler: @escaping @Sendable (String, MediaReadCancellation) async throws -> String
     ) -> AppleManagementTransportAdapter {
-        AppleManagementTransportAdapter(mode: .custom(kind: kind, handler: handler))
+        AppleManagementTransportAdapter(kind: kind, handler: handler)
     }
 
     func transportKind() -> String {
-        switch mode {
-        case .unixSocket: return ManagementTransportKind.unixUds.rawValue
-        case .httpsConnect: return ManagementTransportKind.httpsConnect.rawValue
-        case let .custom(kind, _): return kind.rawValue
-        }
+        kind.rawValue
     }
 
     func executeJson(requestJson: String, cancellation: MediaReadCancellation) async throws -> String {
         if cancellation.isCancelled() || Task.isCancelled {
             throw UiFfiError.Unavailable(message: "Management request cancelled")
         }
-        switch mode {
-        case let .custom(_, handler):
-            return try await handler(requestJson, cancellation)
-        case let .unixSocket(path):
-            return try await executeConnectRpc(requestJson: requestJson, cancellation: cancellation) { method, body in
-                try Self.performUnixSocketConnectPost(socketPath: path, method: method, body: body, cancellation: cancellation)
+        return try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask { [handler] in
+                try await handler(requestJson, cancellation)
             }
-        case let .httpsConnect(endpointURL, managementToken, bearerToken):
-            guard let endpointURL else {
-                return try Self.encodeErrorResponse(
-                    for: requestJson,
-                    code: .unavailable,
-                    message: "Management HTTPS endpoint not configured"
-                )
-            }
-            return try await executeConnectRpc(requestJson: requestJson, cancellation: cancellation) { method, body in
-                try await self.performHttpsConnectPost(
-                    baseURL: endpointURL,
-                    method: method,
-                    body: body,
-                    managementToken: managementToken,
-                    bearerToken: bearerToken,
-                    cancellation: cancellation
-                )
-            }
-        }
-    }
-
-    private func executeConnectRpc(
-        requestJson: String,
-        cancellation: MediaReadCancellation,
-        send: @escaping @Sendable (String, Data) async throws -> (statusCode: Int, body: Data)
-    ) async throws -> String {
-        let req = try UiJson.decode(ManagementTransportRequest.self, from: requestJson)
-        guard !cancellation.isCancelled() else {
-            return try Self.encodeErrorResponse(for: req, code: .cancelled, message: "Management request cancelled")
-        }
-        do {
-            switch req {
-            case let .route(_, work):
-                return try await executeRouteWork(work: work, send: send)
-            case let .subscription(_, _, work):
-                return try await executeSubscriptionWork(work: work, send: send)
-            case let .activity(_, _, work):
-                return try await executeActivityWork(work: work, send: send)
-            }
-        } catch {
-            return try Self.encodeErrorResponse(
-                for: req,
-                code: cancellation.isCancelled() ? .cancelled : .unavailable,
-                message: cancellation.isCancelled()
-                    ? "Management request cancelled"
-                    : "Management transport request failed"
-            )
-        }
-    }
-
-    private func executeRouteWork(
-        work: JSONValue,
-        send: @Sendable (String, Data) async throws -> (statusCode: Int, body: Data)
-    ) async throws -> String {
-        guard case let .object(dict) = work, case let .string(kind) = dict["kind"] else {
-            return try Self.wrapReply(domain: "route", reply: ["kind": "failed", "error": Self.sanitizedError(.invalidArgument)])
-        }
-        let subId: String? = {
-            if case let .string(s) = dict["subscription_id"] { return s }
-            return nil
-        }()
-        let method: String
-        let payloadObj: [String: Any]
-        switch kind {
-        case "list_routes":
-            method = "ListRoutes"
-            payloadObj = [:]
-        case "enable_node":
-            method = "EnableRoute"
-            payloadObj = [
-                "nodeId": Self.stringValue(dict["route_node_id"]) ?? "",
-                "enabled": Self.boolValue(dict["enabled"]) ?? false,
-            ]
-        case "put_pool":
-            method = "PutRoutePool"
-            payloadObj = Self.jsonObject(from: dict["pool"]) ?? [:]
-        case "subscribe_feed":
-            method = "SubscribeRoutes"
-            payloadObj = [
-                "subscriptionId": subId ?? "",
-                "url": Self.stringValue(dict["url"]) ?? "",
-                "firstPort": Self.intValue(dict["first_port"]) ?? 0,
-            ]
-        case "import_feed":
-            method = "ImportRoutes"
-            let bytes = Self.bytesValue(dict["content"])
-            payloadObj = [
-                "subscriptionId": subId ?? "",
-                "url": Self.stringValue(dict["url"]) ?? "",
-                "content": bytes.base64EncodedString(),
-                "firstPort": Self.intValue(dict["first_port"]) ?? 0,
-            ]
-        case "refresh_feed":
-            method = "RefreshRoutes"
-            payloadObj = ["subscriptionId": subId ?? ""]
-        default:
-            return try Self.wrapReply(
-                domain: "route",
-                reply: ["kind": "failed", "subscription_id": subId as Any, "error": Self.sanitizedError(.unsupported)]
-            )
-        }
-        let body = try JSONSerialization.data(withJSONObject: payloadObj)
-        let (status, respBody) = try await send(method, body)
-        guard (200..<300).contains(status) else {
-            var reply: [String: Any] = ["kind": "failed", "error": Self.sanitizedConnectError(status: status, body: respBody)]
-            if let subId { reply["subscription_id"] = subId }
-            return try Self.wrapReply(domain: "route", reply: reply)
-        }
-        switch kind {
-        case "list_routes":
-            let parsed = (try? JSONSerialization.jsonObject(with: respBody) as? [String: Any]) ?? [:]
-            let catalog: [String: Any] = [
-                "subscriptions": parsed["subscriptions"] ?? [],
-                "nodes": parsed["nodes"] ?? [],
-                "pools": parsed["pools"] ?? [],
-            ]
-            return try Self.wrapReply(domain: "route", reply: ["kind": "routes_loaded", "catalog": catalog])
-        case "refresh_feed":
-            return try Self.wrapReply(domain: "route", reply: ["kind": "feed_refreshed", "subscription_id": subId ?? ""])
-        default:
-            var reply: [String: Any] = ["kind": "mutation_succeeded"]
-            if let subId { reply["subscription_id"] = subId }
-            return try Self.wrapReply(domain: "route", reply: reply)
-        }
-    }
-
-    private func executeSubscriptionWork(
-        work: JSONValue,
-        send: @Sendable (String, Data) async throws -> (statusCode: Int, body: Data)
-    ) async throws -> String {
-        guard case let .object(dict) = work, case let .string(kind) = dict["kind"] else {
-            return try Self.wrapReply(domain: "subscription", reply: ["kind": "failed", "error": Self.sanitizedError(.invalidArgument)])
-        }
-        let method: String
-        var payloadObj: [String: Any] = [:]
-        switch kind {
-        case "list_provider_groups":
-            method = "ListSubscriptionProviderGroups"
-            payloadObj["workspaceId"] = Self.stringValue(dict["workspace_id"]) ?? ""
-        case "list_group_subscriptions":
-            method = "ListSubscriptions"
-            payloadObj["workspaceId"] = Self.stringValue(dict["workspace_id"]) ?? ""
-            payloadObj["provider"] = Self.stringValue(dict["provider_id"]) ?? ""
-            payloadObj["after"] = Self.stringValue(dict["after"]) ?? ""
-            payloadObj["limit"] = Self.intValue(dict["limit"]) ?? 50
-        case "set_subscription_enabled":
-            method = "SetSubscriptionEnabled"
-            payloadObj["workspaceId"] = Self.stringValue(dict["workspace_id"]) ?? ""
-            payloadObj["subscriptionId"] = Self.stringValue(dict["subscription_id"]) ?? ""
-            payloadObj["enabled"] = Self.boolValue(dict["enabled"]) ?? false
-        case "run_subscription_now":
-            method = "RunSubscriptionNow"
-            payloadObj["workspaceId"] = Self.stringValue(dict["workspace_id"]) ?? ""
-            payloadObj["subscriptionId"] = Self.stringValue(dict["subscription_id"]) ?? ""
-            payloadObj["requestId"] = Self.stringValue(dict["request_id"]) ?? ""
-        case "list_subscription_runs":
-            method = "ListSubscriptionRuns"
-            payloadObj["workspaceId"] = Self.stringValue(dict["workspace_id"]) ?? ""
-            payloadObj["subscriptionId"] = Self.stringValue(dict["subscription_id"]) ?? ""
-        default:
-            return try Self.wrapReply(domain: "subscription", reply: ["kind": "failed", "error": Self.sanitizedError(.unsupported)])
-        }
-        let body = try JSONSerialization.data(withJSONObject: payloadObj)
-        let (status, respBody) = try await send(method, body)
-        guard (200..<300).contains(status) else {
-            return try Self.wrapReply(
-                domain: "subscription",
-                reply: ["kind": "failed", "error": Self.sanitizedConnectError(status: status, body: respBody)]
-            )
-        }
-        if kind == "list_provider_groups" {
-            return try Self.wrapReply(domain: "subscription", reply: ["kind": "provider_groups_loaded", "groups": []])
-        }
-        return try Self.wrapReply(domain: "subscription", reply: ["kind": "failed", "error": Self.sanitizedError(.unsupported)])
-    }
-
-    private func executeActivityWork(
-        work: JSONValue,
-        send: @Sendable (String, Data) async throws -> (statusCode: Int, body: Data)
-    ) async throws -> String {
-        guard case let .object(dict) = work, case let .string(kind) = dict["kind"] else {
-            return try Self.wrapReply(domain: "activity", reply: ["kind": "failed", "error": Self.sanitizedError(.invalidArgument)])
-        }
-        let method: String
-        var payloadObj: [String: Any] = [:]
-        switch kind {
-        case "list_jobs":
-            method = "ListJobs"
-            payloadObj["workspaceId"] = Self.stringValue(dict["workspace_id"]) ?? ""
-            payloadObj["after"] = Self.stringValue(dict["after"]) ?? ""
-            payloadObj["limit"] = Self.intValue(dict["limit"]) ?? 50
-        case "pause_job":
-            method = "PauseJob"
-            payloadObj["workspaceId"] = Self.stringValue(dict["workspace_id"]) ?? ""
-            payloadObj["commandId"] = Self.stringValue(dict["run_command_id"]) ?? ""
-        case "resume_job":
-            method = "ResumeJob"
-            payloadObj["workspaceId"] = Self.stringValue(dict["workspace_id"]) ?? ""
-            payloadObj["commandId"] = Self.stringValue(dict["run_command_id"]) ?? ""
-        case "cancel_job":
-            method = "CancelJob"
-            payloadObj["workspaceId"] = Self.stringValue(dict["workspace_id"]) ?? ""
-            payloadObj["commandId"] = Self.stringValue(dict["run_command_id"]) ?? ""
-        case "start_watch_job_progress", "stop_watch_job_progress":
-            if let keyObj = Self.jsonObject(from: dict["key"]) {
-                return try Self.wrapReply(domain: "activity", reply: ["kind": "watch_acknowledged", "key": keyObj])
-            }
-            return try Self.wrapReply(domain: "activity", reply: ["kind": "failed", "error": Self.sanitizedError(.invalidArgument)])
-        default:
-            return try Self.wrapReply(domain: "activity", reply: ["kind": "failed", "error": Self.sanitizedError(.unsupported)])
-        }
-        let body = try JSONSerialization.data(withJSONObject: payloadObj)
-        let (status, respBody) = try await send(method, body)
-        guard (200..<300).contains(status) else {
-            return try Self.wrapReply(
-                domain: "activity",
-                reply: ["kind": "failed", "error": Self.sanitizedConnectError(status: status, body: respBody)]
-            )
-        }
-        if kind == "list_jobs" {
-            return try Self.wrapReply(domain: "activity", reply: ["kind": "jobs_loaded", "jobs": [], "append": false])
-        }
-        return try Self.wrapReply(domain: "activity", reply: ["kind": "failed", "error": Self.sanitizedError(.unsupported)])
-    }
-
-    private func performHttpsConnectPost(
-        baseURL: URL,
-        method: String,
-        body: Data,
-        managementToken: String,
-        bearerToken: String?,
-        cancellation: MediaReadCancellation
-    ) async throws -> (statusCode: Int, body: Data) {
-        let endpoint = baseURL
-            .appendingPathComponent("trove.management.v1.ManagementService")
-            .appendingPathComponent(method)
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.httpBody = body
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
-        if !managementToken.isEmpty {
-            request.setValue(managementToken, forHTTPHeaderField: "x-trove-management")
-        }
-        if let bearerToken, !bearerToken.isEmpty {
-            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-        }
-        if cancellation.isCancelled() {
-            throw UiFfiError.Unavailable(message: "Management request cancelled")
-        }
-        let (data, response) = try await session.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 503
-        return (status, data)
-    }
-
-    private static func performUnixSocketConnectPost(
-        socketPath: String,
-        method: String,
-        body: Data,
-        cancellation: MediaReadCancellation
-    ) throws -> (statusCode: Int, body: Data) {
-        guard !cancellation.isCancelled() else {
-            throw UiFfiError.Unavailable(message: "Management request cancelled")
-        }
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            throw UiFfiError.Unavailable(message: "Management socket unavailable")
-        }
-        defer { Darwin.close(fd) }
-
-        var timeout = timeval(tv_sec: 15, tv_usec: 0)
-        _ = withUnsafePointer(to: &timeout) {
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
-        }
-        _ = withUnsafePointer(to: &timeout) {
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
-        }
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(socketPath.utf8)
-        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-        guard pathBytes.count < maxLen else {
-            throw UiFfiError.InvalidInput(message: "Management socket path too long")
-        }
-        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-            ptr.withMemoryRebound(to: UInt8.self, capacity: maxLen) { dest in
-                for (i, byte) in pathBytes.enumerated() { dest[i] = byte }
-                dest[pathBytes.count] = 0
-            }
-        }
-        let connectRes = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard connectRes == 0 else {
-            throw UiFfiError.Unavailable(message: "Management daemon socket unreachable")
-        }
-
-        let header = "POST /trove.management.v1.ManagementService/\(method) HTTP/1.1\r\nHost: trove.management\r\nContent-Type: application/json\r\nConnect-Protocol-Version: 1\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        var wire = Data(header.utf8)
-        wire.append(body)
-        try wire.withUnsafeBytes { raw in
-            var sent = 0
-            while sent < wire.count {
-                if cancellation.isCancelled() {
-                    throw UiFfiError.Unavailable(message: "Management request cancelled")
-                }
-                let n = Darwin.send(fd, raw.baseAddress!.advanced(by: sent), wire.count - sent, 0)
-                guard n > 0 else {
-                    throw UiFfiError.Unavailable(message: "Management socket write failed")
-                }
-                sent += n
-            }
-        }
-
-        var received = Data()
-        var buf = [UInt8](repeating: 0, count: 8192)
-        while true {
-            if cancellation.isCancelled() {
+            group.addTask {
+                try? await cancellation.cancelled()
                 throw UiFfiError.Unavailable(message: "Management request cancelled")
             }
-            let n = Darwin.recv(fd, &buf, buf.count, 0)
-            if n <= 0 { break }
-            received.append(buf, count: n)
-        }
-        guard let splitRange = received.range(of: Data("\r\n\r\n".utf8)) else {
-            throw UiFfiError.Unavailable(message: "Malformed management HTTP response")
-        }
-        let headerText = String(data: received.subdata(in: 0..<splitRange.lowerBound), encoding: .utf8) ?? ""
-        let statusLine = headerText.components(separatedBy: "\r\n").first ?? ""
-        let statusParts = statusLine.split(separator: " ")
-        let statusCode = statusParts.count >= 2 ? (Int(statusParts[1]) ?? 503) : 503
-        let rawBody = received.subdata(in: splitRange.upperBound..<received.count)
-        let decodedBody = headerText.lowercased().contains("transfer-encoding: chunked")
-            ? decodeChunkedHttpBody(rawBody)
-            : rawBody
-        return (statusCode, decodedBody)
-    }
-
-    private static func decodeChunkedHttpBody(_ data: Data) -> Data {
-        var out = Data()
-        var cursor = data.startIndex
-        let crlf = Data("\r\n".utf8)
-        while cursor < data.endIndex, let lineEnd = data.range(of: crlf, in: cursor..<data.endIndex) {
-            let sizeStr = (String(data: data.subdata(in: cursor..<lineEnd.lowerBound), encoding: .utf8) ?? "")
-                .split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? "0"
-            guard let chunkSize = Int(sizeStr, radix: 16), chunkSize > 0 else { break }
-            let chunkStart = lineEnd.upperBound
-            let chunkEnd = min(data.endIndex, chunkStart + chunkSize)
-            out.append(data.subdata(in: chunkStart..<chunkEnd))
-            cursor = min(data.endIndex, chunkEnd + 2)
-        }
-        return out
-    }
-
-    private static func wrapReply(domain: String, reply: [String: Any]) throws -> String {
-        let data = try JSONSerialization.data(withJSONObject: ["domain": domain, "reply": reply])
-        return String(data: data, encoding: .utf8) ?? "{}"
-    }
-
-    private static func encodeErrorResponse(for requestJson: String, code: UiErrorCode, message: String) throws -> String {
-        let req = try UiJson.decode(ManagementTransportRequest.self, from: requestJson)
-        return try encodeErrorResponse(for: req, code: code, message: message)
-    }
-
-    private static func encodeErrorResponse(for req: ManagementTransportRequest, code: UiErrorCode, message: String) throws -> String {
-        let errObj: [String: Any] = ["code": code.rawValue, "message": message, "retryable": code == .unavailable]
-        switch req {
-        case .route:
-            return try wrapReply(domain: "route", reply: ["kind": "failed", "error": errObj])
-        case .subscription:
-            return try wrapReply(domain: "subscription", reply: ["kind": "failed", "error": errObj])
-        case .activity:
-            return try wrapReply(domain: "activity", reply: ["kind": "failed", "error": errObj])
-        }
-    }
-
-    private static func sanitizedError(_ code: UiErrorCode) -> [String: Any] {
-        let message: String
-        switch code {
-        case .permissionDenied: message = "Management permission denied"
-        case .unauthenticated: message = "Management authentication required"
-        case .notFound: message = "Management resource not found"
-        case .invalidArgument: message = "Management request rejected: invalid argument"
-        case .cancelled: message = "Management request cancelled"
-        case .unsupported: message = "Management operation unsupported"
-        default: message = "Management service unavailable"
-        }
-        return ["code": code.rawValue, "message": message, "retryable": code == .unavailable]
-    }
-
-    private static func sanitizedConnectError(status: Int, body: Data) -> [String: Any] {
-        if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-           let codeStr = obj["code"] as? String
-        {
-            switch codeStr {
-            case "permission_denied": return sanitizedError(.permissionDenied)
-            case "unauthenticated": return sanitizedError(.unauthenticated)
-            case "not_found": return sanitizedError(.notFound)
-            case "invalid_argument": return sanitizedError(.invalidArgument)
-            case "canceled", "cancelled": return sanitizedError(.cancelled)
-            case "unimplemented": return sanitizedError(.unsupported)
-            default: break
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else {
+                throw UiFfiError.Unavailable(message: "Management request cancelled")
             }
+            return first
         }
-        switch status {
-        case 401: return sanitizedError(.unauthenticated)
-        case 403: return sanitizedError(.permissionDenied)
-        case 404: return sanitizedError(.notFound)
-        case 400: return sanitizedError(.invalidArgument)
-        default: return sanitizedError(.unavailable)
-        }
-    }
-
-    private static func stringValue(_ value: JSONValue?) -> String? {
-        if case let .string(s) = value { return s }
-        return nil
-    }
-
-    private static func boolValue(_ value: JSONValue?) -> Bool? {
-        if case let .bool(b) = value { return b }
-        return nil
-    }
-
-    private static func intValue(_ value: JSONValue?) -> Int? {
-        switch value {
-        case let .int(i): return Int(i)
-        case let .uint(u): return Int(u)
-        default: return nil
-        }
-    }
-
-    private static func bytesValue(_ value: JSONValue?) -> Data {
-        guard case let .array(arr) = value else { return Data() }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(arr.count)
-        for elem in arr {
-            if case let .uint(u) = elem, u <= 255 { bytes.append(UInt8(u)) }
-            else if case let .int(i) = elem, i >= 0, i <= 255 { bytes.append(UInt8(i)) }
-        }
-        return Data(bytes)
-    }
-
-    private static func jsonObject(from value: JSONValue?) -> [String: Any]? {
-        guard let value,
-              let data = try? JSONEncoder().encode(value),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        return obj
     }
 }
 
 /// Thin Apple `UiManagementDriver` adapter directly wrapping Rust's `TroveUiPortableManagement`
-/// (Sink 10b), supporting BOTH transport-executor mode AND R3 host-claim / batch-ack mode.
+/// (Sink 10b / P0-2), supporting native Connect RPC, foreign transport-executor mode, AND
+/// R3 host-claim / batch-ack mode, with live `portable.statesJson()` streaming into `rowUpdates()`.
 final class PortableManagementSessionDriver: UiManagementDriver, @unchecked Sendable {
     let portable: TroveUiPortableManagement
     private let streamId = UUID().uuidString
     private let lock = NSLock()
     private var revision: UInt64 = 1
+    private var isClosed = false
+    private var statesStream: UniFfiStream<String>?
+    private var statesPumpTask: Task<Void, Never>?
     private var frameContinuations: [UUID: AsyncStream<UiRowFrame>.Continuation] = [:]
     private var factContinuations: [UUID: AsyncStream<UiFactEvent>.Continuation] = [:]
 
     init(portable: TroveUiPortableManagement) {
         self.portable = portable
+    }
+
+    deinit {
+        statesStream?.cancel()
+        statesPumpTask?.cancel()
     }
 
     var transportKind: String {
@@ -1492,7 +1043,7 @@ final class PortableManagementSessionDriver: UiManagementDriver, @unchecked Send
 
     func completeWorkJson(domain: String, taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope {
         let portableJson = try await portable.completeWorkJson(domain: domain, taskId: taskId, replyJson: replyJson)
-        return try publishSnapshotJson(portableJson)
+        return try makeEnvelope(fromPortableJson: portableJson, incrementRevision: true)
     }
 
     func acknowledgeCancelledBatch(domain: String, taskIds: [UInt64]) throws -> UInt32 {
@@ -1520,7 +1071,13 @@ final class PortableManagementSessionDriver: UiManagementDriver, @unchecked Send
         let id = UUID()
         let stream = AsyncStream<UiRowFrame> { continuation in
             self.lock.lock()
+            if self.isClosed {
+                self.lock.unlock()
+                continuation.finish()
+                return
+            }
             self.frameContinuations[id] = continuation
+            self.startStatesPumpLocked()
             self.lock.unlock()
             continuation.onTermination = { [weak self] _ in
                 self?.lock.lock()
@@ -1531,10 +1088,31 @@ final class PortableManagementSessionDriver: UiManagementDriver, @unchecked Send
         return UniFfiStream(stream)
     }
 
+    private func startStatesPumpLocked() {
+        guard statesPumpTask == nil, !isClosed else { return }
+        let rustStates = portable.statesJson()
+        statesStream = rustStates
+        statesPumpTask = Task { [weak self] in
+            do {
+                for try await portableJson in rustStates {
+                    guard let self, !Task.isCancelled else { break }
+                    _ = try? self.publishSnapshotJson(portableJson)
+                }
+            } catch {
+                // Stream ended or cancelled during teardown.
+            }
+        }
+    }
+
     func facts() -> UniFfiStream<UiFactEvent> {
         let id = UUID()
         let stream = AsyncStream<UiFactEvent> { continuation in
             self.lock.lock()
+            if self.isClosed {
+                self.lock.unlock()
+                continuation.finish()
+                return
+            }
             self.factContinuations[id] = continuation
             self.lock.unlock()
             continuation.onTermination = { [weak self] _ in
@@ -1570,34 +1148,56 @@ final class PortableManagementSessionDriver: UiManagementDriver, @unchecked Send
 
     func dispatchSubscriptionJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         let portableJson = try await portable.dispatchSubscriptionsJson(intentJson: intentJson)
-        return try publishSnapshotJson(portableJson)
+        return try makeEnvelope(fromPortableJson: portableJson, incrementRevision: true)
     }
 
     func refreshSubscriptionClock() async throws -> UiSnapshotEnvelope {
-        let portableJson = try portable.snapshotJson()
-        return try publishSnapshotJson(portableJson)
+        let portableJson = try await portable.refreshSubscriptionClockJson()
+        return try makeEnvelope(fromPortableJson: portableJson, incrementRevision: true)
     }
 
     func dispatchRouteJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         let portableJson = try await portable.dispatchRoutesJson(intentJson: intentJson)
-        return try publishSnapshotJson(portableJson)
+        return try makeEnvelope(fromPortableJson: portableJson, incrementRevision: true)
     }
 
     func dispatchActivityJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         let portableJson = try await portable.dispatchActivityJson(intentJson: intentJson)
-        return try publishSnapshotJson(portableJson)
+        return try makeEnvelope(fromPortableJson: portableJson, incrementRevision: true)
+    }
+
+    func viewThisBatchContextJson() throws -> String? {
+        try portable.viewThisBatchContextJson()
     }
 
     func close() async throws -> UiCloseReport {
-        let (frames, facts): ([AsyncStream<UiRowFrame>.Continuation], [AsyncStream<UiFactEvent>.Continuation]) = {
+        let (stream, pumpTask, frames, facts): (
+            UniFfiStream<String>?,
+            Task<Void, Never>?,
+            [AsyncStream<UiRowFrame>.Continuation],
+            [AsyncStream<UiFactEvent>.Continuation]
+        ) = {
             lock.lock()
             defer { lock.unlock() }
+            isClosed = true
+            let s = statesStream
+            statesStream = nil
+            let p = statesPumpTask
+            statesPumpTask = nil
             let f = Array(frameContinuations.values)
             let e = Array(factContinuations.values)
             frameContinuations.removeAll()
             factContinuations.removeAll()
-            return (f, e)
+            return (s, p, f, e)
         }()
+        stream?.cancel()
+        pumpTask?.cancel()
+        if let pumpTask {
+            await pumpTask.value
+        }
+        if let stream {
+            try? await stream.close()
+        }
         for c in frames { c.finish() }
         for c in facts { c.finish() }
         return try await portable.close()
@@ -1934,13 +1534,19 @@ extension TroveUiApp: UiAppDriver {
     }
 
     func attachManagementUnixDriver(managementSock: String, workspaceId: String) throws -> any UiManagementDriver {
-        let transport = AppleManagementTransportAdapter.unixSocket(path: managementSock)
-        return try openPortableManagementWithTransportDriver(managementNodeId: nil, transport: transport)
+        let handle = try openPortableManagementUnix(
+            managementSock: managementSock,
+            workspaceId: workspaceId
+        )
+        return PortableManagementSessionDriver(portable: handle)
     }
 
     func attachManagementPairedDriver(managementToken: String, workspaceId: String) throws -> any UiManagementDriver {
-        let transport = AppleManagementTransportAdapter.httpsConnect(endpointURL: nil, managementToken: managementToken)
-        return try openPortableManagementWithTransportDriver(managementNodeId: nil, transport: transport)
+        let handle = try openPortableManagementPaired(
+            managementToken: managementToken,
+            workspaceId: workspaceId
+        )
+        return PortableManagementSessionDriver(portable: handle)
     }
 
     func attachManagementPairedLibraryDriver(
@@ -1949,8 +1555,13 @@ extension TroveUiApp: UiAppDriver {
         managementToken: String,
         workspaceId: String
     ) async throws -> any UiManagementDriver {
-        let transport = AppleManagementTransportAdapter.httpsConnect(endpointURL: nil, managementToken: managementToken)
-        return try openPortableManagementWithTransportDriver(managementNodeId: managementNodeId, transport: transport)
+        let handle = try await openPortableManagementPairedLibrary(
+            managementNodeId: managementNodeId,
+            pairedLibrary: pairedLibrary,
+            managementToken: managementToken,
+            workspaceId: workspaceId
+        )
+        return PortableManagementSessionDriver(portable: handle)
     }
 }
 
