@@ -5,6 +5,8 @@ mod discovery;
 mod history;
 pub(crate) mod publications;
 pub(super) mod quality;
+#[cfg(all(test, unix))]
+mod resumable_retry_tests;
 mod retry_scan;
 use super::*;
 use crate::scratch::ScratchReservation;
@@ -301,27 +303,37 @@ impl Drop for AccountRunGuard {
 struct DueRow {
     item_id: String,
     active_command_id: Option<String>,
+    active_run_state: Option<String>,
     next_check_at_ms: Option<i64>,
     paused_reason: Option<String>,
 }
 
 /// Deterministic scheduler order:
-/// 0. Already-active non-paused runs (oldest UUIDv7 command first) settle/execute before new admissions.
-/// 1. Due non-paused subscriptions (earliest `next_check_at_ms` first, then `item_id`) prevent starvation.
+/// 0. Already-active live non-paused runs (oldest UUIDv7 command first) settle/execute before new admissions.
+/// 1. Due non-paused subscriptions and resumable `retry_wait` runs (earliest `next_check_at_ms` first,
+///    then active command / `item_id`) prevent starvation without jumping ahead of live runs.
 /// 2. Credential-paused subscriptions run last so they never starve active/ready peers on the same account.
 fn schedule_order_key(row: &DueRow) -> (u8, i64, Option<&str>, &str) {
     if row.paused_reason.is_some() {
         (2, i64::MAX, row.active_command_id.as_deref(), &row.item_id)
-    } else if row.active_command_id.is_some() {
+    } else if row.active_command_id.is_some()
+        && row.active_run_state.as_deref() != Some("retry_wait")
+    {
         (0, i64::MIN, row.active_command_id.as_deref(), &row.item_id)
     } else {
         (
             1,
             row.next_check_at_ms.unwrap_or(i64::MAX),
-            None,
+            row.active_command_id.as_deref(),
             &row.item_id,
         )
     }
+}
+
+enum ResumableRetryPrep {
+    Ready(Box<PreparedCheck>),
+    Waiting,
+    Abandoned { command_id: String, wake: bool },
 }
 
 // A credential retry keeps the original command open. Only the pause UUID
@@ -669,53 +681,84 @@ impl Management {
                     let mut due_commands = BTreeMap::new();
                     let mut due_rows = Vec::new();
                     let mut upcoming = Vec::new();
+                    let mut min_retry_wait_due: Option<i64> = None;
                     let now = store.now_ms();
                     let scan = now >= rounds.due() && !stop.is_cancelled();
                     let ahead = turns.lookahead(now, scan || reserved.is_some());
                     let refreshed = async {
+                        use sea_orm::{
+                            ConnectionTrait,
+                            sea_query::{Cond, ExprTrait, JoinType, Order, Query},
+                        };
                         let mut after = String::new();
                         loop {
-                            use sea_orm::Condition;
                             let now = store.now_ms();
-                            let page = states::Entity::find()
-                                .select_only()
-                                .column(states::Column::SubscriptionItemId)
-                                .column(states::Column::ActiveCommandId)
-                                .column(states::Column::NextCheckAtMs)
-                                .column(states::Column::PausedReason)
-                                .filter(states::Column::WorkspaceId.eq(&workspace))
-                                .filter(states::Column::SubscriptionItemId.gt(&after))
-                                .filter(
-                                    Condition::any()
-                                        .add(states::Column::NextCheckAtMs.lte(now.saturating_add(ahead)))
-                                        .add(states::Column::ActiveCommandId.is_not_null())
-                                        .add(states::Column::PausedReason.is_not_null()),
+                            let query = Query::select()
+                                .column(("s", "subscription_item_id"))
+                                .column(("s", "active_command_id"))
+                                .column(("r", "state"))
+                                .column(("s", "next_check_at_ms"))
+                                .column(("s", "paused_reason"))
+                                .from_as(states::Entity, "s")
+                                .join_as(
+                                    JoinType::LeftJoin,
+                                    runs::Entity,
+                                    "r",
+                                    Expr::col(("s", "active_command_id"))
+                                        .equals(("r", "command_id")),
                                 )
-                                .order_by_asc(states::Column::SubscriptionItemId)
+                                .and_where(Expr::col(("s", "workspace_id")).eq(&workspace))
+                                .and_where(Expr::col(("s", "subscription_item_id")).gt(&after))
+                                .cond_where(
+                                    Cond::any()
+                                        .add(
+                                            Expr::col(("s", "next_check_at_ms"))
+                                                .lte(now.saturating_add(ahead)),
+                                        )
+                                        .add(Expr::col(("s", "active_command_id")).is_not_null())
+                                        .add(Expr::col(("s", "paused_reason")).is_not_null()),
+                                )
+                                .order_by(("s", "subscription_item_id"), Order::Asc)
                                 .limit(u64::from(store::MAX_PAGE))
-                                .into_tuple::<(String, Option<String>, Option<i64>, Option<String>)>()
-                                .all(&store.connection)
-                                .await?;
-                            let Some(last) = page.last() else {
+                                .to_owned();
+                            let page = store.connection.query_all(&query).await?;
+                            if page.is_empty() {
                                 break;
-                            };
-                            after = last.0.clone();
-                            for (item_id, active_command_id, next_check_at_ms, paused_reason) in
-                                page
-                            {
-                                if active_command_id.is_none() && paused_reason.is_none()
+                            }
+                            let full = page.len() == store::MAX_PAGE as usize;
+                            for row in page {
+                                let item_id: String = row.try_get_by_index(0)?;
+                                let active_command_id: Option<String> = row.try_get_by_index(1)?;
+                                let active_run_state: Option<String> = row.try_get_by_index(2)?;
+                                let next_check_at_ms: Option<i64> = row.try_get_by_index(3)?;
+                                let paused_reason: Option<String> = row.try_get_by_index(4)?;
+                                after = item_id.clone();
+                                if active_command_id.is_none()
+                                    && paused_reason.is_none()
                                     && let Some(due) = next_check_at_ms.filter(|due| *due > now)
                                 {
                                     upcoming.push((due, item_id));
                                     continue;
                                 }
+                                if active_run_state.as_deref() == Some("retry_wait")
+                                    && let Some(due) = next_check_at_ms.filter(|due| *due > now)
+                                {
+                                    min_retry_wait_due = Some(
+                                        min_retry_wait_due
+                                            .map_or(due, |existing| std::cmp::min(existing, due)),
+                                    );
+                                }
                                 due_commands.insert(item_id.clone(), active_command_id.clone());
                                 due_rows.push(DueRow {
                                     item_id,
                                     active_command_id,
+                                    active_run_state,
                                     next_check_at_ms,
                                     paused_reason,
                                 });
+                            }
+                            if !full {
+                                break;
                             }
                         }
                         Ok::<_, Error>(())
@@ -838,7 +881,8 @@ impl Management {
                     }
                     // Settlement can expose a nearer deadline even without a full scan.
                     // An early timer alone must not rearm the same deadline in a loop.
-                    let due = rounds.due();
+                    let due = min_retry_wait_due
+                        .map_or(rounds.due(), |retry_due| rounds.due().min(retry_due));
                     if scan || due != alarm_due {
                         alarm_due = due;
                         let wait = due
@@ -1613,6 +1657,267 @@ impl Management {
         }
     }
 
+    async fn resumable_artifact_changed(&self, job: &JobSnapshot) -> bool {
+        if self.retry_artifact_changed(job).await {
+            return true;
+        }
+        let table = self.plugins.lock().await;
+        table
+            .current
+            .get(&job.request.plugin_id)
+            .is_some_and(|registered| registered.handle.manifest().artifact != job.request.artifact)
+    }
+
+    /// Fail-closed pre-resume validation and atomic `"retry_wait"` -> `"retrying"`
+    /// transition for a retained rate-limited resumable job (and for an interrupted
+    /// pre-claim `"retrying"` job whose `paused_credential_revision` is absent).
+    async fn prepare_resumable_retry_check(
+        &self,
+        workspace: &str,
+        item: &SubscriptionItem,
+        state: &states::Model,
+        run: &runs::Model,
+        now: i64,
+        admissions: &mut AdmissionScan<'_>,
+    ) -> Result<ResumableRetryPrep> {
+        let key = store::job_key(&run.command_id)?;
+        let record = self.ingest.jobs().query(&key).await?;
+        if record.state() == JobState::Cancelled {
+            let abandoned = self
+                .store
+                .abandon_resumable_retry(Some(item), &run.command_id, now, true, false)
+                .await?;
+            return Ok(if abandoned {
+                ResumableRetryPrep::Abandoned {
+                    command_id: run.command_id.clone(),
+                    wake: false,
+                }
+            } else {
+                ResumableRetryPrep::Waiting
+            });
+        }
+        let binding = self.store.binding(&run.command_id).await?;
+        let binding_ok = self
+            .store
+            .resumable_retry_binding_matches(workspace, item, state, run, &binding)
+            .await?;
+        let (job, static_ok) = match &record {
+            JobRecord::Full(job) if job.state == JobState::Failed && !job.paused_by_user => {
+                let artifact_changed = self.resumable_artifact_changed(job).await;
+                let progress = storage::resumable_job_progress_in(
+                    &self.store.connection,
+                    &run.command_id,
+                    job,
+                )
+                .await?;
+                let mut stages_ok = progress.has_recoverable_progress();
+                if stages_ok && !progress.staged_names.is_empty() {
+                    let mut any_recoverable = false;
+                    for name in &progress.staged_names {
+                        if self.ingest.jobs().stage_recoverable(name).await? {
+                            any_recoverable = true;
+                            break;
+                        }
+                    }
+                    if !any_recoverable
+                        && progress.published_files == 0
+                        && progress.sealed_unfinished_files == 0
+                    {
+                        stages_ok = false;
+                    }
+                }
+                (Some(job), binding_ok && !artifact_changed && stages_ok)
+            }
+            _ => (None, false),
+        };
+        if !static_ok {
+            let abandoned = self
+                .store
+                .abandon_resumable_retry(Some(item), &run.command_id, now, false, false)
+                .await?;
+            return Ok(if abandoned {
+                ResumableRetryPrep::Abandoned {
+                    command_id: run.command_id.clone(),
+                    wake: item.subscription.config.enabled,
+                }
+            } else {
+                ResumableRetryPrep::Waiting
+            });
+        }
+        let job = job.expect("validated full failed job");
+
+        // Enforce backoff and shared provider holds BEFORE acquiring any AccountRunGuard
+        // so sibling subscriptions on the same account run freely while waiting.
+        let frozen = storage::selectors(run)?;
+        if let Some(account) = frozen.account_id.as_deref()
+            && let Some(until) = store::records::provider_hold_until(
+                &self.store.connection,
+                &state.workspace_id,
+                &state.provider_id,
+                account,
+            )
+            .await?
+            && until > now
+        {
+            self.store.observe_provider_hold(
+                &state.workspace_id,
+                &state.provider_id,
+                account,
+                until,
+            )?;
+            if run.state == "retrying" {
+                let _ = self
+                    .store
+                    .revert_resumable_retry_to_wait(run, Some(until))
+                    .await?;
+            }
+            return Ok(ResumableRetryPrep::Waiting);
+        }
+        let ext = self
+            .store
+            .read_subscription_ext(&state.workspace_id, &state.provider_id, &item.item_id)
+            .await?;
+        if let Some(until) = ext
+            .as_ref()
+            .and_then(|e| e.resumable_retry.as_ref())
+            .filter(|r| r.command_id == run.command_id)
+            .and_then(|r| r.provider_wait_until_ms)
+            && until > now
+        {
+            if run.state == "retrying" {
+                let _ = self
+                    .store
+                    .revert_resumable_retry_to_wait(run, Some(until))
+                    .await?;
+            }
+            return Ok(ResumableRetryPrep::Waiting);
+        }
+        if run.state == "retry_wait" && state.next_check_at_ms.is_none_or(|due| now < due) {
+            return Ok(ResumableRetryPrep::Waiting);
+        }
+
+        // Respect drain / rolling-handoff fences: never launch a new attempt while draining.
+        let Ok(work) = self.admit_work() else {
+            if run.state == "retrying" {
+                let _ = self.store.revert_resumable_retry_to_wait(run, None).await?;
+            }
+            return Ok(ResumableRetryPrep::Waiting);
+        };
+
+        // Re-verify live account readiness and inventory entitlement before claiming.
+        if let Some(account) = item.subscription.config.account_ref.as_deref()
+            && !self
+                .store
+                .subscription_account_ready_read(account, &state.provider_id)
+                .await?
+        {
+            let abandoned = self
+                .store
+                .abandon_resumable_retry(Some(item), &run.command_id, now, false, true)
+                .await?;
+            return Ok(if abandoned {
+                ResumableRetryPrep::Abandoned {
+                    command_id: run.command_id.clone(),
+                    wake: false,
+                }
+            } else {
+                ResumableRetryPrep::Waiting
+            });
+        }
+        if !self
+            .store
+            .inventory_allows_subscription_read(workspace, &item.subscription, now)
+            .await?
+        {
+            let abandoned = self
+                .store
+                .abandon_resumable_retry(Some(item), &run.command_id, now, false, true)
+                .await?;
+            return Ok(if abandoned {
+                ResumableRetryPrep::Abandoned {
+                    command_id: run.command_id.clone(),
+                    wake: false,
+                }
+            } else {
+                ResumableRetryPrep::Waiting
+            });
+        }
+        if !self
+            .plugins
+            .lock()
+            .await
+            .current
+            .contains_key(&item.subscription.source_provider)
+        {
+            if run.state == "retrying" {
+                let _ = self.store.revert_resumable_retry_to_wait(run, None).await?;
+            }
+            return Ok(ResumableRetryPrep::Waiting);
+        }
+
+        let process = self.recovery_process(run, job).await?;
+        let kind = if let Some(account_id) = frozen.account_id.as_deref() {
+            RunKind::recovery(
+                &self.store.connection,
+                state,
+                run,
+                account_id,
+                process.is_some(),
+            )
+            .await?
+        } else {
+            RunKind::Exclusive
+        };
+        let account_guard = if let Some(account_id) = frozen.account_id.as_deref() {
+            if admissions.deferred(account_id, kind) {
+                if run.state == "retrying" {
+                    let _ = self.store.revert_resumable_retry_to_wait(run, None).await?;
+                }
+                return Ok(ResumableRetryPrep::Waiting);
+            }
+            match self.try_acquire_account_slot(account_id, &item.item_id, kind, process.as_ref()) {
+                Ok(guard) => Some(guard),
+                Err(blocked) => {
+                    admissions
+                        .deferred_accounts
+                        .insert(account_id.to_owned(), blocked);
+                    if run.state == "retrying" {
+                        let _ = self.store.revert_resumable_retry_to_wait(run, None).await?;
+                    }
+                    return Ok(ResumableRetryPrep::Waiting);
+                }
+            }
+        } else {
+            None
+        };
+
+        let resumed_run = if run.state == "retry_wait" {
+            let Some(updated) = self
+                .store
+                .resume_resumable_retry(item, run, now, kind, process.as_ref())
+                .await?
+            else {
+                if let Some(mut guard) = account_guard {
+                    guard.suppress_wake();
+                }
+                return Ok(ResumableRetryPrep::Waiting);
+            };
+            updated
+        } else {
+            run.clone()
+        };
+
+        Ok(ResumableRetryPrep::Ready(Box::new(PreparedCheck {
+            recovered: true,
+            work,
+            provider_id: item.subscription.source_provider.clone(),
+            deleted: false,
+            run: resumed_run,
+            account_guard,
+            scratch: None,
+        })))
+    }
+
     async fn recovery_process(
         &self,
         run: &runs::Model,
@@ -1883,7 +2188,7 @@ impl Management {
         reservation: Option<history::Reserved>,
         epoch_stop: &CancellationToken,
     ) -> Result<Option<PreparedCheck>> {
-        let (reclaim_abandoned, prepared_result) = {
+        let (reclaim_abandoned, wake_after_abandon, prepared_result) = {
             let _gate = self.store.subscription_gate.lock().await;
             if self.is_epoch_stopped() {
                 return Ok(None);
@@ -1920,20 +2225,16 @@ impl Management {
             {
                 return Ok(None);
             }
-            // Only a frozen occurrence may cross the drain fence. Recheck
-            // under the subscription gate, never from the stale due scan.
-            let work = if state.active_command_id.is_some() && state.paused_reason.is_none() {
-                self.continue_work()?
-            } else {
+            let mut reclaim_abandoned = None;
+            let mut wake_after_abandon = false;
+            let mut left_pause = false;
+            let mut account_guard: Option<AccountRunGuard> = None;
+            let mut active_work: Option<TaskTrackerToken> = None;
+            if state.paused_reason.as_deref() == Some("credentials") {
                 let Ok(work) = self.admit_work() else {
                     return Ok(None);
                 };
-                work
-            };
-            let mut reclaim_abandoned = None;
-            let mut left_pause = false;
-            let mut account_guard: Option<AccountRunGuard> = None;
-            if state.paused_reason.as_deref() == Some("credentials") {
+                active_work = Some(work);
                 let (resumed, abandoned, guard) = self
                     .check_credential_pause(&item, &state, now, admissions)
                     .await?;
@@ -1965,6 +2266,31 @@ impl Management {
                         .one(&self.store.connection)
                         .await?
                         .ok_or(Error::Schema)?;
+                    if !left_pause
+                        && run.dry_request.is_none()
+                        && run.execution_node_id == self.store.node_id
+                        && run.state == "retry_wait"
+                    {
+                        match self
+                            .prepare_resumable_retry_check(
+                                workspace, &item, &state, &run, now, admissions,
+                            )
+                            .await?
+                        {
+                            ResumableRetryPrep::Ready(prepared) => return Ok(Some(*prepared)),
+                            ResumableRetryPrep::Waiting => return Ok(None),
+                            ResumableRetryPrep::Abandoned { command_id, wake } => {
+                                reclaim_abandoned = Some(command_id);
+                                wake_after_abandon = wake;
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    // Only a frozen active occurrence may cross the drain fence.
+                    let work = match active_work.take() {
+                        Some(work) => work,
+                        None => self.continue_work()?,
+                    };
                     let mut pending = false;
                     let mut process = None;
                     let needs_local_slot = if run.dry_request.is_some() {
@@ -1974,19 +2300,50 @@ impl Management {
                     {
                         let key = store::job_key(&run.command_id)?;
                         let record = self.ingest.jobs().query(&key).await?;
-                        // A restart can land after the credential resume committed but
-                        // before the failed job was claimed with its frozen artifact.
-                        if !left_pause && run.state == "retrying"
+                        // A restart can land after a resume committed to `retrying`
+                        // but before the failed job was claimed with its frozen artifact.
+                        if !left_pause
+                            && run.state == "retrying"
                             && let JobRecord::Full(job) = &record
-                            && job.state == JobState::Failed && !job.paused_by_user
+                            && job.state == JobState::Failed
+                            && !job.paused_by_user
                         {
-                            let revision = state.paused_credential_revision.ok_or(Error::Schema)?;
-                            let changed = self.retry_artifact_changed(job).await;
-                            if !self.store.recheck_credential_retry(&item, &run, revision, changed, &job.request).await? {
-                                if changed {
-                                    self.wake_subscription_scheduler();
+                            if let Some(revision) = state.paused_credential_revision {
+                                let changed = self.retry_artifact_changed(job).await;
+                                if !self
+                                    .store
+                                    .recheck_credential_retry(
+                                        &item,
+                                        &run,
+                                        revision,
+                                        changed,
+                                        &job.request,
+                                    )
+                                    .await?
+                                {
+                                    if changed {
+                                        self.wake_subscription_scheduler();
+                                    }
+                                    return Ok(None);
                                 }
-                                return Ok(None);
+                            } else {
+                                drop(work);
+                                match self
+                                    .prepare_resumable_retry_check(
+                                        workspace, &item, &state, &run, now, admissions,
+                                    )
+                                    .await?
+                                {
+                                    ResumableRetryPrep::Ready(prepared) => {
+                                        return Ok(Some(*prepared));
+                                    }
+                                    ResumableRetryPrep::Waiting => return Ok(None),
+                                    ResumableRetryPrep::Abandoned { command_id, wake } => {
+                                        reclaim_abandoned = Some(command_id);
+                                        wake_after_abandon = wake;
+                                        return Ok(None);
+                                    }
+                                }
                             }
                         }
                         pending = record.state() == JobState::Pending;
@@ -2053,6 +2410,18 @@ impl Management {
                         scratch: None,
                     }));
                 }
+                let work = match active_work.take() {
+                    Some(work) => work,
+                    None => match self.admit_work() {
+                        Ok(work) => work,
+                        Err(_) => {
+                            if let Some(mut guard) = account_guard.take() {
+                                guard.suppress_wake();
+                            }
+                            return Ok(None);
+                        }
+                    },
+                };
                 if !history && state.next_check_at_ms.is_none_or(|due| due > now) {
                     if let Some(mut guard) = account_guard.take() {
                         guard.suppress_wake();
@@ -2254,10 +2623,13 @@ impl Management {
                 }
             }
             .await;
-            (reclaim_abandoned, prepared_result)
+            (reclaim_abandoned, wake_after_abandon, prepared_result)
         };
         if let Some(command_id) = reclaim_abandoned {
             self.reclaim_settled_subscription_stages(&command_id).await;
+            if wake_after_abandon {
+                self.wake_subscription_scheduler();
+            }
         }
         prepared_result
     }
@@ -3209,36 +3581,49 @@ mod tests {
             DueRow {
                 item_id: "paused-b".into(),
                 active_command_id: Some("cmd-1".into()),
+                active_run_state: Some("failed".into()),
                 next_check_at_ms: None,
                 paused_reason: Some("credentials".into()),
             },
             DueRow {
                 item_id: "due-late".into(),
                 active_command_id: None,
+                active_run_state: None,
                 next_check_at_ms: Some(200),
+                paused_reason: None,
+            },
+            DueRow {
+                item_id: "retry-wait-mid".into(),
+                active_command_id: Some("cmd-0".into()),
+                active_run_state: Some("retry_wait".into()),
+                next_check_at_ms: Some(150),
                 paused_reason: None,
             },
             DueRow {
                 item_id: "due-tie-b".into(),
                 active_command_id: None,
+                active_run_state: None,
                 next_check_at_ms: Some(100),
                 paused_reason: None,
             },
             DueRow {
                 item_id: "due-tie-a".into(),
                 active_command_id: None,
+                active_run_state: None,
                 next_check_at_ms: Some(100),
                 paused_reason: None,
             },
             DueRow {
                 item_id: "active-2".into(),
                 active_command_id: Some("cmd-2".into()),
+                active_run_state: Some("running".into()),
                 next_check_at_ms: Some(300),
                 paused_reason: None,
             },
             DueRow {
                 item_id: "active-1".into(),
                 active_command_id: Some("cmd-1".into()),
+                active_run_state: Some("running".into()),
                 next_check_at_ms: Some(400),
                 paused_reason: None,
             },
@@ -3252,6 +3637,7 @@ mod tests {
                 "active-2",
                 "due-tie-a",
                 "due-tie-b",
+                "retry-wait-mid",
                 "due-late",
                 "paused-b",
             ]

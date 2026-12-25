@@ -422,7 +422,101 @@ impl ManagementStore {
                 && offered_filters(&run)?.normalized() == config.filters.normalized()
                 && check.matches_binding(tx, command, false).await?
             {
-                if retry && provider.is_none() {
+                if run.state == "retry_wait" {
+                    let Some(provider) = provider else {
+                        order.defer("provider_missing", "provider", None);
+                        return Ok(());
+                    };
+                    if !provider.route_ready {
+                        order.defer("route_unavailable", "route", None);
+                        return Ok(());
+                    }
+                    let binding = self.binding_connection(tx, command).await?;
+                    if binding.request.artifact != provider.artifact
+                        || !self
+                            .resumable_retry_binding_matches_in(
+                                tx,
+                                &key.workspace_id,
+                                item,
+                                state,
+                                &run,
+                                &binding,
+                            )
+                            .await?
+                    {
+                        order.defer("conflicting_run", "active_run", Some(command.into()));
+                        return Ok(());
+                    }
+                    let mut hold_until = records::read_subscription_ext_in(
+                        tx,
+                        &key.workspace_id,
+                        &state.provider_id,
+                        &key.item_id,
+                    )
+                    .await?
+                    .and_then(|ext| ext.resumable_retry)
+                    .filter(|r| r.command_id == command)
+                    .and_then(|r| r.provider_wait_until_ms)
+                    .unwrap_or(0);
+                    if let Some(account) = config.account_ref.as_deref()
+                        && let Some(until) = records::provider_hold_until(
+                            tx,
+                            &key.workspace_id,
+                            &state.provider_id,
+                            account,
+                        )
+                        .await?
+                    {
+                        hold_until = std::cmp::max(hold_until, until);
+                    }
+                    if hold_until > now {
+                        let reason = if run
+                            .error
+                            .and_then(|c| connectrpc::ErrorCode::from_grpc_code(c as u32))
+                            .is_some_and(|code| {
+                                matches!(
+                                    retry::Fault::classify(code, run.diagnostic_label.as_deref()),
+                                    retry::Fault::Limited(_)
+                                )
+                            }) {
+                            "rate_limited"
+                        } else {
+                            "retry_after"
+                        };
+                        order.decide(
+                            "deferred",
+                            reason,
+                            "provider",
+                            Some(hold_until),
+                            Some(command.into()),
+                        );
+                    } else if let Some(account) = &config.account_ref
+                        && config.execution_node_id == self.node_id
+                        && !self
+                            .subscription_account_ready(tx, account, &state.provider_id)
+                            .await?
+                    {
+                        order.reject("account_unavailable");
+                    } else if let Some(account) = &config.account_ref
+                        && let Some(blocker) = self
+                            .account_blocker(
+                                tx,
+                                &config.execution_node_id,
+                                account,
+                                &key.item_id,
+                                RunKind::Exclusive,
+                                None,
+                            )
+                            .await?
+                    {
+                        order.defer("account_busy", "account", Some(blocker));
+                    } else {
+                        let mut runtime = state.clone().into_active_model();
+                        runtime.next_check_at_ms = Set(Some(now));
+                        runtime.update(tx).await?;
+                        order.reuse(command, "retry_wait_resumed", now);
+                    }
+                } else if retry && provider.is_none() {
                     order.defer("provider_missing", "provider", None);
                 } else if retry && provider.as_ref().is_some_and(|p| !p.route_ready) {
                     order.defer("route_unavailable", "route", None);

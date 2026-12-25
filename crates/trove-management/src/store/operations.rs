@@ -305,6 +305,12 @@ impl ManagementStore {
                     .from_as(entities::subscription_runtime::Entity, "s")
                     .join_as(
                         JoinType::LeftJoin,
+                        entities::subscription_run::Entity,
+                        "r",
+                        Expr::col(("s", "active_command_id")).equals(("r", "command_id")),
+                    )
+                    .join_as(
+                        JoinType::LeftJoin,
                         "weft_ingest_job",
                         "j",
                         outstanding("j")
@@ -313,6 +319,11 @@ impl ManagementStore {
                     )
                     .and_where(Expr::col(("s", "active_command_id")).is_not_null())
                     .and_where(Expr::col(("s", "paused_reason")).is_null())
+                    .cond_where(
+                        Cond::any()
+                            .add(Expr::col(("r", "state")).is_null())
+                            .add(Expr::col(("r", "state")).ne("retry_wait")),
+                    )
                     .and_where(Expr::col(("j", "command_id")).is_null())
                     .to_owned(),
             )

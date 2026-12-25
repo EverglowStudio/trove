@@ -155,7 +155,10 @@ impl RunKind {
             || state.subscription_item_id != run.subscription_item_id
             || state.active_command_id.as_ref() != Some(&run.command_id)
             || run.finished_at_ms.is_some()
-            || !matches!(run.state.as_str(), "running" | "retrying" | "failed")
+            || !matches!(
+                run.state.as_str(),
+                "running" | "retrying" | "failed" | "retry_wait"
+            )
         {
             return Ok(Self::Exclusive);
         }

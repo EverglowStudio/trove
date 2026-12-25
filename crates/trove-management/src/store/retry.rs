@@ -6,7 +6,11 @@ pub(crate) const QUICK_RETRIES: u32 = 5;
 // Remember one more failure to distinguish the first slow retry from a sustained outage.
 pub(super) const SUBSCRIPTION_STREAK: u32 = QUICK_RETRIES + 1;
 pub(crate) const RATE_LIMITED: &str = "rate_limited";
-pub(super) const COOLDOWN_MS: i64 = 300_000;
+pub(crate) const COOLDOWN_MS: i64 = 300_000;
+/// Hard cumulative attempt cap for a single retained rate-limited subscription job.
+pub(crate) const MAX_RESUMABLE_ATTEMPTS: u32 = 12;
+/// Maximum consecutive zero-progress rate-limited retries before settling and reclaiming staging.
+pub(crate) const MAX_RESUMABLE_ZERO_PROGRESS_ATTEMPTS: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
@@ -42,6 +46,30 @@ pub(super) fn plugin_limit_wait_ms(
     let wait = after_ms.max(stored.unwrap_or(0));
     (code == ErrorCode::ResourceExhausted && base == "plugin.rpc/resource_exhausted" && wait > 0)
         .then_some(wait)
+}
+
+/// Return the server wait floor (ms) when a failure is a resumable provider
+/// rate limit (`plugin.rpc/resource_exhausted` with a positive `retry-after`,
+/// or a classified HTTP 429 rate limit on `ResourceExhausted`/`Unavailable`).
+///
+/// True capacity errors (`ResourceExhausted`/`OutOfRange` without retry-after,
+/// `publication/capacity`, `*.budget/used_X/limit_Y`), source/content changes,
+/// auth/permission denials, and protocol/argument failures always return `None`.
+pub(super) fn resumable_rate_limit_wait_ms(
+    code: ErrorCode,
+    label: Option<&str>,
+    after_ms: i64,
+) -> Option<i64> {
+    if !matches!(code, ErrorCode::ResourceExhausted | ErrorCode::Unavailable) {
+        return None;
+    }
+    if let Some(wait) = plugin_limit_wait_ms(code, label, after_ms) {
+        return Some(wait);
+    }
+    match Fault::classify(code, label) {
+        Fault::Limited(floor) => Some(COOLDOWN_MS.max(floor).max(after_ms)),
+        _ => None,
+    }
 }
 
 pub(crate) fn has_permission_denial_detail(label: &str) -> bool {
@@ -470,6 +498,77 @@ mod tests {
                 cleanup: Arc::new(Error::Ingest(provider("3600"))),
             };
             assert_eq!(server_wait_ms(&error, 0), expected);
+        }
+    }
+
+    #[test]
+    fn resumable_rate_limit_rejects_capacity_auth_and_non_retry_errors() {
+        use ErrorCode::*;
+        // Positive cases: explicit plugin rate limit with retry-after or HTTP 429.
+        assert_eq!(
+            resumable_rate_limit_wait_ms(
+                ResourceExhausted,
+                Some("plugin.rpc/resource_exhausted"),
+                5_000,
+            ),
+            Some(5_000)
+        );
+        assert_eq!(
+            resumable_rate_limit_wait_ms(
+                ResourceExhausted,
+                Some("plugin.rpc/resource_exhausted/retry_after_9"),
+                0,
+            ),
+            Some(9_000)
+        );
+        assert_eq!(
+            resumable_rate_limit_wait_ms(
+                ResourceExhausted,
+                Some("plugin.rpc/resource_exhausted/provider.http_429"),
+                15_000,
+            ),
+            Some(COOLDOWN_MS)
+        );
+        assert_eq!(
+            resumable_rate_limit_wait_ms(Unavailable, Some("provider.http_429/retry_after_600"), 0,),
+            Some(600_000)
+        );
+
+        // Negative cases: capacity without retry-after, budgets, OutOfRange, auth, source/data errors.
+        for (code, label, after) in [
+            (ResourceExhausted, None, 0),
+            (ResourceExhausted, None, 60_000),
+            (ResourceExhausted, Some("plugin.rpc/resource_exhausted"), 0),
+            (
+                ResourceExhausted,
+                Some("plugin.rpc/resource_exhausted/retry_after_0"),
+                0,
+            ),
+            (ResourceExhausted, Some("publication/capacity"), 60_000),
+            (
+                ResourceExhausted,
+                Some("provider.budget/used_10/limit_10"),
+                60_000,
+            ),
+            (
+                OutOfRange,
+                Some("plugin.rpc/resource_exhausted/retry_after_10"),
+                10_000,
+            ),
+            (DataLoss, Some("provider.http_429"), 10_000),
+            (NotFound, Some("provider.http_429"), 10_000),
+            (PermissionDenied, Some("provider.http_429"), 10_000),
+            (Unauthenticated, Some("provider.http_429"), 10_000),
+            (FailedPrecondition, Some("provider.http_429"), 10_000),
+            (InvalidArgument, Some("provider.http_429"), 10_000),
+            (Canceled, Some("provider.http_429"), 10_000),
+            (Unavailable, Some("plugin.rpc/unavailable"), 10_000),
+        ] {
+            assert_eq!(
+                resumable_rate_limit_wait_ms(code, label, after),
+                None,
+                "unexpectedly retained ({code:?}, {label:?}, {after})"
+            );
         }
     }
 }

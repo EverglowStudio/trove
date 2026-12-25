@@ -56,7 +56,7 @@ impl Management {
         for sub in &subscriptions {
             if let Some(command) = &sub.active_command_id
                 && !sub.paused_for_credentials
-                && sub.run_state.as_deref() != Some("projecting")
+                && !matches!(sub.run_state.as_deref(), Some("projecting" | "retry_wait"))
                 && let (Some(node), Some(account)) = (&sub.execution_node_id, &sub.account_id)
             {
                 let peers = owners.entry((node.clone(), account.clone())).or_default();

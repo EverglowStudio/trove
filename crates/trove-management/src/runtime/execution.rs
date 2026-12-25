@@ -740,6 +740,7 @@ impl Management {
         admission.execution_capacity(id)?;
         let store = self.store.clone();
         let ingest = self.ingest.clone();
+        let routes = self.routes_runtime().cloned();
         let placement_recovery = self
             .placement_recovery
             .lock()
@@ -769,7 +770,78 @@ impl Management {
                         let snapshot = ingest.submit(binding.request.clone()).await?;
                         retained_progress.durable(&snapshot);
                         retained_progress.draining();
-                        let _ = withdraw(&ingest, &binding).await?;
+                        let pre_cancel_retry_wait = if binding.request.incremental.is_some() {
+                            store
+                                .subscription_run_by_command(&command_id)
+                                .await?
+                                .is_some_and(|run| run.state == "retry_wait")
+                        } else {
+                            false
+                        };
+                        match withdraw(&ingest, &binding).await {
+                            Ok(_) => {}
+                            Err(Error::Ingest(error))
+                                if pre_cancel_retry_wait && error.is_provider_failure() =>
+                            {
+                                // `weft-ingest::cancel_and_wait` joins any prior completed
+                                // attempt still in its active table and replays its settled
+                                // provider failure even after durably committing `Cancelled`
+                                // and removing stages. Re-verify both invariants fail-closed.
+                                let record = ingest.jobs().query(&binding.request.key).await?;
+                                if record.state() != JobState::Cancelled {
+                                    return Err(Error::Ingest(error));
+                                }
+                                ingest.reclaim_settled_stages(&binding.request.key).await?;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        if binding.request.incremental.is_some() {
+                            let settled_retry_wait = {
+                                let _gate = store.subscription_gate.lock().await;
+                                let item = if let Ok(library) =
+                                    store.library(&binding.request.space.workspace_id)
+                                {
+                                    match library
+                                        .catalog()
+                                        .subscription(binding.source_id.clone())
+                                        .await
+                                    {
+                                        Ok(item) => Some(item),
+                                        Err(err) if err.code == connectrpc::ErrorCode::NotFound => {
+                                            None
+                                        }
+                                        Err(err) => {
+                                            return Err(super::subscriptions::catalog_error(err));
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                store
+                                    .settle_cancelled_retry_wait(
+                                        item.as_ref(),
+                                        &command_id,
+                                        store.now_ms(),
+                                    )
+                                    .await?
+                            };
+                            if settled_retry_wait
+                                && ingest.reclaim_settled_stages(&binding.request.key).await?
+                                && let Some(routes) = routes.as_ref()
+                                && let JobRecord::Full(snapshot) =
+                                    ingest.jobs().query(&binding.request.key).await?
+                                && snapshot.attempt > 0
+                            {
+                                routes
+                                    .retire_attempt(
+                                        snapshot.request.plugin_id,
+                                        binding.request.key.request_id()?,
+                                        snapshot.attempt,
+                                    )
+                                    .await?;
+                            }
+                            store.schedule_changed.notify_one();
+                        }
                         let (record, transfer) = ingest
                             .jobs()
                             .query_with_transfer(&binding.request.key)

@@ -657,7 +657,24 @@ impl Management {
                     .await?;
             }
         }
+        let reclaim_abandoned = self
+            .store
+            .abandon_mismatched_retry_wait_after_update(
+                &key.workspace_id,
+                &item,
+                self.store.now_ms(),
+            )
+            .await?;
         let entry = self.subscription_receipt(&library, item).await?;
+        drop(_gate);
+        if let Some(command_id) = reclaim_abandoned {
+            self.reclaim_settled_subscription_stages(&command_id).await;
+            self.admission
+                .lock()
+                .expect("management admission")
+                .executions
+                .remove(&command_id);
+        }
         self.wake_subscription_scheduler();
         Ok(entry)
     }
@@ -761,7 +778,8 @@ impl Management {
             return Ok(receipt);
         }
         let receipt = self.try_manual_check(&request, false).await?;
-        if receipt.pending || receipt.status == "accepted" {
+        if receipt.pending || receipt.status == "accepted" || receipt.reason == "retry_wait_resumed"
+        {
             self.wake_subscription_scheduler();
         }
         Ok(receipt)

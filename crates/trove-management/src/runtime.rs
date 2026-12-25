@@ -155,8 +155,18 @@ struct JobCompletion {
 
 impl JobCompletion {
     async fn persist(&self, label: &str, failure: &Failure) -> Result<bool> {
-        let provider =
-            matches!(&failure.cause, Error::Ingest(error) if error.is_provider_failure());
+        let provider = matches!(
+            &failure.cause,
+            Error::Ingest(error)
+                if error.is_provider_failure()
+                    || matches!(
+                        error,
+                        weft_ingest::Error::Job(
+                            weft_ingest::jobs::JobError::SourceChanged
+                                | weft_ingest::jobs::JobError::FileSizeLimit { .. }
+                        )
+                    )
+        );
         // Keep the response wait on the job until projection settles. Cancellation
         // must not turn an uncommitted wait into a new subscription hold.
         let binding_with_wait = if self.log.subscription_id.is_some() {

@@ -324,6 +324,38 @@ impl SubscriptionProjectionQuarantine {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ResumableRetryState {
+    pub command_id: String,
+    pub attempts: u32,
+    pub zero_progress_attempts: u32,
+    pub progress_bytes: u64,
+    pub published_files: u64,
+    pub last_failed_attempt: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_wait_until_ms: Option<i64>,
+}
+
+impl ResumableRetryState {
+    pub(crate) fn validate(&self) -> Result<()> {
+        uuid(&self.command_id)?;
+        if self.attempts == 0 || self.attempts >= super::retry::MAX_RESUMABLE_ATTEMPTS {
+            return Err(Error::Schema);
+        }
+        if self.zero_progress_attempts > super::retry::MAX_RESUMABLE_ZERO_PROGRESS_ATTEMPTS {
+            return Err(Error::Schema);
+        }
+        if self.last_failed_attempt == 0 {
+            return Err(Error::Schema);
+        }
+        if self.provider_wait_until_ms.is_some_and(|ms| ms < 0) {
+            return Err(Error::Schema);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubscriptionRuntimeExt {
     pub version: u32,
     pub subscription_item_id: String,
@@ -363,6 +395,10 @@ pub struct SubscriptionRuntimeExt {
     /// of the same target to project cleanly.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub quarantined_targets: std::collections::BTreeMap<String, QuarantinedTarget>,
+    /// Progress-gated bounded retry state for an active rate-limited resumable job
+    /// currently held in `retry_wait` / `retrying`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumable_retry: Option<ResumableRetryState>,
 }
 
 impl SubscriptionRuntimeExt {
@@ -384,6 +420,7 @@ impl SubscriptionRuntimeExt {
             retained_run_proofs: std::collections::BTreeMap::new(),
             completed_targets: std::collections::BTreeMap::new(),
             quarantined_targets: std::collections::BTreeMap::new(),
+            resumable_retry: None,
         }
     }
 
@@ -467,6 +504,9 @@ impl SubscriptionRuntimeExt {
             }
             text(&quarantined.diagnostic_label, 256)?;
             uuid(&quarantined.command_id)?;
+        }
+        if let Some(retry) = &self.resumable_retry {
+            retry.validate()?;
         }
         Ok(())
     }
