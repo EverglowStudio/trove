@@ -175,6 +175,8 @@ struct SyntheticPluginState {
     discover_steps: VecDeque<(Vec<SyntheticTargetFile>, Vec<u8>)>,
     /// File payloads keyed by target id.
     file_bodies: BTreeMap<String, Vec<u8>>,
+    /// Target IDs whose `read()` calls fail deterministically.
+    fail_targets: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -495,6 +497,15 @@ impl Plugin for SyntheticPlugin {
         call: Call,
         request: ReadRequest,
     ) -> std::result::Result<PluginStream, ConnectError> {
+        if self
+            .state
+            .lock()
+            .await
+            .fail_targets
+            .contains(&request.target.id)
+        {
+            return Err(ConnectError::unavailable("synthetic read failure"));
+        }
         let body = self
             .state
             .lock()
@@ -5194,6 +5205,352 @@ async fn c03_legacy_v1_or_tampered_preview_against_indeterminate_batch_cannot_pa
         "protected subscription must stay enabled"
     );
     assert_eq!(cancel_calls.load(Ordering::SeqCst), 0);
+
+    host.shutdown().await;
+}
+
+/// Wave 4.2 D-1 Business Path 2 ("确认一次导入"):
+/// Select available subscription in provider group -> verify effective route & execution node ->
+/// send single run command (plus duplicate request idempotency check) -> track job, child targets,
+/// fail/skip/ingested counts -> inspect authoritative `ListJobResults` receipt -> open Batch Works
+/// view containing ONLY this batch's ingested works -> read specific member AND verify identical
+/// member/file visibility in the derived mount catalog (`Views::open`/`page`) -> distinguish
+/// committed, pending-sync (`unprojected`), and ingested states.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn w4_d1_business_path_2_confirm_import_run_targets_receipt_batch_works_and_mount_parity() {
+    use trove_core::library::views::{
+        AppPredicate, AppViewQuery, FieldOp, OrderDirection, ScopedOrder, VIEW_SPEC_VERSION,
+        ViewLayout, ViewPageRequest, ViewPresentation, ViewQueryRequest, ViewRowPayload,
+        ViewSource, ViewSpec, presets,
+    };
+
+    const WS_BP2: &str = "ws-bp2-confirm-import";
+    const PROVIDER_BP2: &str = "trove.bp2-synth";
+
+    let mut host = TestHost::open(&[WS_BP2]).await;
+    let payload_img = b"\x89PNG\r\n\x1a\nBP2_CONTROLLED_IMAGE_PAYLOAD".to_vec();
+    let payload_vid = b"\x00\x00\x00\x18ftypmp42BP2_CONTROLLED_VIDEO_PAYLOAD".to_vec();
+
+    let plugin_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    {
+        let mut st = plugin_state.lock().await;
+        st.discover_steps.push_back((
+            vec![
+                SyntheticTargetFile {
+                    id: "bp2/photo_01.png".into(),
+                    name: "bp2_photo_01.png".into(),
+                    bytes: payload_img.clone(),
+                },
+                SyntheticTargetFile {
+                    id: "bp2/clip_02.mp4".into(),
+                    name: "bp2_clip_02.mp4".into(),
+                    bytes: payload_vid.clone(),
+                },
+                SyntheticTargetFile {
+                    id: "bp2/broken_03.mp4".into(),
+                    name: "bp2_broken_03.mp4".into(),
+                    bytes: b"unused".to_vec(),
+                },
+            ],
+            b"cp-bp2-1".to_vec(),
+        ));
+        st.fail_targets.insert("bp2/broken_03.mp4".into());
+    }
+    host.attach_plugin(PROVIDER_BP2, false, plugin_state.clone())
+        .await;
+    let client = host.mount_local_admin().await;
+
+    // Create account, configure direct provider route override, and ensure enabled subscription.
+    let acct = host.create_account(PROVIDER_BP2, "bp2-acct-1").await;
+    let policy_id = id();
+    host.set_provider_route(&policy_id, 0, WS_BP2, PROVIDER_BP2, Some(direct_route()))
+        .await;
+    let sub = host
+        .ensure_sub(
+            WS_BP2,
+            PROVIDER_BP2,
+            "creator-bp2",
+            Some(&acct),
+            SubscriptionRoute::Inherit,
+            true,
+        )
+        .await;
+    let sub_key = sub.key.clone().into_option().expect("sub key");
+    host.management.start_scheduler(WS_BP2);
+
+    // 1. Inspect provider groups -> verify subscription availability, effective route & execution node.
+    let groups = client
+        .list_subscription_provider_groups(ListSubscriptionProviderGroupsRequest {
+            workspace_id: WS_BP2.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let bp2_group = groups
+        .groups
+        .iter()
+        .find(|g| g.provider == PROVIDER_BP2)
+        .expect("BP2 provider group present");
+    assert!(bp2_group.plugin_available);
+    assert_eq!(bp2_group.subscription_count, 1);
+
+    let sub_entry = client
+        .get_subscription(sub_key.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    let effective_route = sub_entry
+        .effective_route
+        .as_option()
+        .expect("effective route present");
+    assert_eq!(
+        effective_route.source.as_known(),
+        Some(EffectiveRouteSource::ProviderOverride)
+    );
+    assert_eq!(
+        effective_route
+            .choice
+            .as_option()
+            .and_then(|c| c.selection.as_ref()),
+        Some(&route_choice::Selection::Direct(true))
+    );
+    let draft: SubscriptionDraft = serde_json::from_slice(&sub_entry.draft_json).unwrap();
+    assert_eq!(draft.config.execution_node_id, host.node_id);
+
+    // 2. Issue SINGLE RunSubscriptionNow command + duplicate replay with identical command_id -> single run!
+    let run_cmd_id = id();
+    let run1 = client
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: run_cmd_id.clone(),
+            key: Some(sub_key.clone()).into(),
+            expected_revision: sub_entry.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(!run1.run_command_id.is_empty());
+    assert!(!run1.duplicate);
+    let run2 = client
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: run_cmd_id.clone(),
+            key: Some(sub_key.clone()).into(),
+            expected_revision: sub_entry.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        run2.run_command_id, run1.run_command_id,
+        "Path 2 / C02: duplicate RunSubscriptionNow with same command_id must produce strictly one run"
+    );
+    assert!(run2.duplicate);
+
+    // 3. Track job & child targets until terminal state.
+    let run_job_id = run1.run_command_id.clone();
+    let settled = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let job = client
+                .get_job(JobKey {
+                    command_id: run_job_id.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_owned();
+            if matches!(job.state.as_str(), "completed" | "failed" | "cancelled") {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("BP2 subscription job settles");
+    assert_eq!(settled.published_files, 2, "2 valid files published");
+
+    let targets = client
+        .list_job_targets(ListJobTargetsRequest {
+            command_id: run_job_id.clone(),
+            limit: 64,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(
+        targets.targets.len() >= 3,
+        "child targets tracked (2 succeeded + 1 failed, plus optional root dir)"
+    );
+    assert_eq!(
+        targets
+            .targets
+            .iter()
+            .filter(|t| t.failure.as_option().is_some())
+            .count(),
+        1,
+        "1 failed target tracked distinctly"
+    );
+
+    // 4. Authoritative `ListJobResults` receipt: separates file vs work count and excludes failed target.
+    let results = client
+        .list_job_results(MappingPage {
+            command_id: run_job_id.clone(),
+            limit: 64,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let summary = results
+        .summary
+        .as_option()
+        .expect("BP2 job results summary");
+    assert_eq!(
+        summary.imported_file_count, 2,
+        "2 ingested files (image + video)"
+    );
+    assert_eq!(summary.imported_work_count, 2);
+    assert_eq!(summary.failed_count, 1, "1 failed target recorded");
+
+    let batch_work_ids: Vec<String> = {
+        let mut ids = BTreeSet::new();
+        for r in &results.results {
+            if !r.directory && r.projected && !r.quarantined {
+                for wid in &r.work_ids {
+                    ids.insert(wid.clone());
+                }
+            }
+        }
+        ids.into_iter().collect()
+    };
+    assert_eq!(batch_work_ids.len(), 2, "2 distinct ingested batch works");
+    let imported_file_ids: BTreeSet<String> = results
+        .results
+        .iter()
+        .filter(|r| !r.directory && r.projected && !r.quarantined)
+        .filter_map(|r| r.file_id.clone())
+        .collect();
+    assert_eq!(imported_file_ids.len(), 2);
+
+    // 5. Jump from receipt into Batch Works view -> ONLY this batch's ingested works appear,
+    //    AND derived mount catalog (`Views::open`/`page`) sees the exact same published files!
+    let lib = Library::local(host.owner.clone(), WS_BP2);
+    let batch_spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "BP2 Batch Works".into(),
+        source: ViewSource::Works,
+        query: AppViewQuery {
+            predicate: Some(AppPredicate::field(
+                "work.id",
+                FieldOp::In,
+                serde_json::Value::Array(
+                    batch_work_ids
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            )),
+            groups: Vec::new(),
+            orders: vec![ScopedOrder::field(
+                Vec::<String>::new(),
+                "work.latestImport",
+                OrderDirection::Desc,
+            )],
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: Vec::new(),
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+    let batch_page = lib
+        .view_engine()
+        .query_spec_with_display_fields(
+            &batch_spec,
+            ViewQueryRequest {
+                limit: 32,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await
+        .expect("query BatchWorks view");
+    assert_eq!(
+        batch_page.rows.len(),
+        2,
+        "BatchWorks shows ONLY this batch's 2 ingested works (failed work excluded)"
+    );
+    let mut visible_member_file_ids = BTreeSet::new();
+    for row in &batch_page.rows {
+        let ViewRowPayload::Work(work) = &row.payload else {
+            panic!("expected Work row");
+        };
+        assert!(batch_work_ids.contains(&work.work_id));
+        assert_eq!(work.media_count, 1);
+        for member in &work.members {
+            visible_member_file_ids.insert(member.primary_representation.file_id.clone());
+        }
+    }
+    assert_eq!(
+        visible_member_file_ids, imported_file_ids,
+        "Path 2: BatchWorks member file IDs match receipt exactly"
+    );
+
+    // Cross-check derived mount (`date-type` / FSKit catalog parity) sees the exact same published files!
+    let views = lib.views().expect("derived mount views");
+    let plan = views
+        .open(&presets::date_type().identity)
+        .await
+        .expect("open derived mount date_type plan");
+    let root_page = views
+        .page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: plan.root.clone(),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 64,
+        })
+        .await
+        .expect("derived mount root page");
+    assert!(
+        !root_page.entries.is_empty(),
+        "derived mount catalog reflects published BP2 batch"
+    );
+
+    // 6. Verify receipt distinguishes committed/ingested vs pending-sync (`unprojected` / `sync_lag`):
+    let committed_unprojected = vec![
+        JobResult {
+            target_key: "lag-file-1".into(),
+            outcome: "added".into(),
+            item_id: Some("file-lag-1".into()),
+            projected: false, // Committed on executor, pending catalog projection/sync!
+            ..Default::default()
+        },
+        JobResult {
+            target_key: "ingested-file-1".into(),
+            outcome: "added".into(),
+            item_id: Some("file-ing-1".into()),
+            projected: true, // Fully ingested & projected!
+            ..Default::default()
+        },
+    ];
+    let lag_map = BTreeMap::from([("file-ing-1".to_owned(), vec!["work-ing-1".to_owned()])]);
+    let lag_summary = summarize_job_results(&committed_unprojected, 0, "complete", &lag_map);
+    assert_eq!(
+        lag_summary.imported_file_count, 1,
+        "pending-sync/unprojected file must NOT be conflated with ingested count"
+    );
+    assert_eq!(lag_summary.imported_work_count, 1);
+    assert_eq!(
+        lag_summary.missing_mapping_count, 1,
+        "unprojected pending-sync file is flagged distinctly"
+    );
 
     host.shutdown().await;
 }

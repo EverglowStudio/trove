@@ -379,6 +379,9 @@ final class DualPlaybackSoak: XCTestCase {
         ))
         try require(opened?.tabs[id] != nil && opened?.activeTabId == tab, "Missing auxiliary or playback tab")
         let sessionID = try XCTUnwrap(opened?.tabs[id]?.root.collectPanes().first?.viewState?.sessionId)
+        // Unselected tabs defer opening until selected; open the auxiliary session explicitly
+        // so this soak still exercises live auxiliary view open + close drain without leaving playback.
+        _ = try await host.ensureViewSession(sessionId: sessionID, viewId: "recent_imports")
         try await waitFor("Auxiliary view did not open") { host.viewSnapshot(for: sessionID) != nil }
         if checkReceipt { try await checkLostReceipt() }
         let closed = await host.dispatchWorkspace(.closeTab(tabId: id))

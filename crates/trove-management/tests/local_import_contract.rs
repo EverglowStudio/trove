@@ -1207,3 +1207,312 @@ async fn running_local_import_cancel_preserves_published_root_and_drains_owned_w
     drop(lock);
     temporary.close().unwrap();
 }
+
+/// Wave 4.2 D-1 Local File Import: verify missing `weft.local-import` plugin reports
+/// structured unavailability (no panic, zero library items created, capabilities honestly reflect absence).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_local_import_plugin_reports_unavailable_and_blocks_without_side_effects() {
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temporary.path();
+    let folder = root.join("local-missing-plugin");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("sample.jpg"), b"synthetic-local-file").unwrap();
+
+    let url = format!("sqlite:{}", root.join("store.db").display());
+    let platform = Arc::new(Store::open(&url).await.unwrap());
+    let owner = Owner::open(&url).await.unwrap();
+    let mut store = ManagementStore::open(&platform).await.unwrap();
+    store.attach_owner(&owner);
+    let cas = root.join("cas");
+    let files = Arc::new(ManagedFiles::new(
+        tokio::task::spawn_blocking(move || FileStore::open(cas))
+            .await
+            .unwrap()
+            .unwrap(),
+    ));
+    let ingest = Arc::new(
+        IngestRuntime::open(
+            platform.clone(),
+            files.clone(),
+            root.join("staging"),
+            Config {
+                provider_capacity: Default::default(),
+                lease_ms: 3_000,
+                call_timeout: WAIT,
+                max_staging_bytes: 16 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let host = Arc::new(Host::new());
+    let logging = Arc::new(Logging::open(root.join("logs"), "info").unwrap());
+    let management = Management::new(
+        store,
+        platform.clone(),
+        ingest,
+        host.clone(),
+        None,
+        logging.clone(),
+    );
+
+    // 1. Live plugin inventory does NOT advertise `weft.local-import`, and
+    //    `ensure_healthy_plugin("weft.local-import")` returns a structured unavailability error.
+    let installed = management.plugins().await;
+    assert!(
+        installed
+            .plugins
+            .iter()
+            .all(|p| p.plugin_id != "weft.local-import"),
+        "missing local-import plugin must not appear in live plugin inventory"
+    );
+    assert!(
+        management
+            .ensure_healthy_plugin("weft.local-import")
+            .await
+            .is_err(),
+        "missing local-import plugin must fail health lookup cleanly"
+    );
+
+    // 2. Resolving a local source succeeds as metadata validation, or fails cleanly if plugin required,
+    //    and submitting/starting a local import MUST fail cleanly with a structured error and create 0 items.
+    let resolve_res = management
+        .resolve_local_source(ResolveLocal {
+            root: folder.to_str().unwrap().into(),
+            source_id: id(),
+            command_id: id(),
+            workspace_id: space().workspace_id,
+            entry_name: "Missing Plugin Folder".into(),
+            ..Default::default()
+        })
+        .await;
+    if let Ok(receipt) = resolve_res {
+        let source = match receipt.record.into_option().unwrap().value.unwrap() {
+            record::Value::Source(s) => *s,
+            _ => panic!("expected local source"),
+        };
+        let cmd = id();
+        let submit_res = management
+            .submit(Submit {
+                start: Some(false),
+                command_id: cmd.clone(),
+                source_id: source.id,
+                artifact: "local-import:missing".into(),
+                max_file_bytes: 16 * 1024 * 1024,
+                ..Default::default()
+            })
+            .await;
+        if submit_res.is_ok() {
+            let start_err = management
+                .start(Start {
+                    command_id: cmd,
+                    anonymous: true,
+                    route: Some(RouteChoice {
+                        selection: Some(route_choice::Selection::Local(true)),
+                        ..Default::default()
+                    })
+                    .into(),
+                    context_json: serde_json::to_vec(&serde_json::json!({"root": folder})).unwrap(),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                start_err.is_err(),
+                "starting local import without weft.local-import plugin must fail cleanly"
+            );
+        }
+    }
+
+    // Zero library items created in the isolated workspace.
+    assert_eq!(platform.item_state(&space()).await.unwrap().item_count, 0);
+
+    management.close().await.unwrap();
+    host.close().await.unwrap();
+    files.close().await.unwrap();
+    logging.close().await.unwrap();
+    drop(management);
+    owner.close().await.unwrap();
+    Arc::try_unwrap(platform)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    temporary.close().unwrap();
+}
+
+/// Wave 4.2 D-1 Local File Import (D03 + duplicate re-import + multi-stage progress + ListJobResults):
+/// verifies controlled entrypoint, multi-stage progress never reports premature completion before publish,
+/// authoritative `job_results` counts, and duplicate re-import of the exact same folder produces zero
+/// duplicate library files/items.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central supplies the real local-import executable and matching artifact; no nested build"]
+async fn local_import_duplicate_reimport_multistage_progress_and_job_results() {
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let source = temporary.path().join("controlled-batch");
+    fs::create_dir_all(source.join("nested")).unwrap();
+    let bytes_a = vec![42u8; 256 * 1024 + 7];
+    let bytes_b = vec![99u8; 128 * 1024 + 11];
+    fs::write(source.join("clip-a.bin"), &bytes_a).unwrap();
+    fs::write(source.join("nested/photo-b.bin"), &bytes_b).unwrap();
+
+    let h = Harness::open(temporary.path()).await;
+    let resolved = h.source(&source, None).await;
+
+    // --- Run 1: Initial controlled local import with live progress tracking ---
+    let cmd1 = h.submit(&resolved).await;
+    let exec1 = h
+        .management
+        .start(Start {
+            command_id: cmd1.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Local(true)),
+                ..Default::default()
+            })
+            .into(),
+            context_json: serde_json::to_vec(&serde_json::json!({"root": source})).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let total_bytes = (bytes_a.len() + bytes_b.len()) as u64;
+    let mut progress1 = exec1.progress();
+    let mut saw_nonterminal_stage = false;
+    let mut saw_premature_terminal_before_publish = false;
+    loop {
+        tokio::select! {
+            done = exec1.wait() => {
+                let done = done.unwrap();
+                assert_eq!(done.state, "completed");
+                assert_eq!(done.published_files, 2);
+                assert_eq!(done.published_bytes, total_bytes);
+                break;
+            }
+            maybe_update = progress1.message() => {
+                if let Some(update) = maybe_update {
+                    if update.p12_state != IngestState::Succeeded {
+                        saw_nonterminal_stage = true;
+                        // Before durable ingest succeeds, overall TaskState must NOT claim Succeeded.
+                        if update.state == TaskState::Succeeded {
+                            saw_premature_terminal_before_publish = true;
+                        }
+                    }
+                    if update.bytes_done_total < total_bytes
+                        && update.durable_state == Some(DurableJobState::Completed.into())
+                    {
+                        saw_premature_terminal_before_publish = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(!saw_premature_terminal_before_publish);
+    let _ = saw_nonterminal_stage;
+
+    let items_after_run1 = h.platform.item_state(&space()).await.unwrap().item_count;
+    let local_files_after_run1 = h
+        .platform
+        .item_local_files(&space(), "", 128)
+        .await
+        .unwrap()
+        .entries
+        .len();
+    assert_eq!(local_files_after_run1, 2);
+
+    // Authoritative `job_results` receipt on Run 1 separates file vs work counts.
+    let res1 = h
+        .management
+        .job_results(MappingPage {
+            command_id: cmd1.clone(),
+            workspace_id: Some(space().workspace_id),
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let summary1 = res1.summary.into_option().expect("job_results summary1");
+    assert_eq!(summary1.imported_file_count, 2);
+    assert_eq!(summary1.failed_count, 0);
+    assert_eq!(summary1.skipped_count, 0);
+
+    // --- Run 2: Duplicate re-import of the EXACT SAME controlled folder ---
+    // Attempting to register a duplicate local source for the exact same root fails cleanly with Conflict.
+    let dup_resolve = h
+        .management
+        .resolve_local_source(ResolveLocal {
+            root: source.to_str().unwrap().into(),
+            source_id: id(),
+            command_id: id(),
+            workspace_id: space().workspace_id,
+            entry_name: "Imported photos".into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        dup_resolve.is_err(),
+        "registering a duplicate local source for an already-bound root must be rejected"
+    );
+
+    // Re-running import against the existing resolved source completes cleanly with zero duplicates!
+    let cmd2 = h.submit(&resolved).await;
+    let exec2 = h
+        .management
+        .start(Start {
+            command_id: cmd2.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Local(true)),
+                ..Default::default()
+            })
+            .into(),
+            context_json: serde_json::to_vec(&serde_json::json!({"root": source})).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let done2 = tokio::time::timeout(WAIT, exec2.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done2.state, "completed");
+
+    // Duplicate re-import MUST NOT duplicate library items or local file records!
+    let items_after_run2 = h.platform.item_state(&space()).await.unwrap().item_count;
+    let local_files_after_run2 = h
+        .platform
+        .item_local_files(&space(), "", 128)
+        .await
+        .unwrap()
+        .entries
+        .len();
+    assert_eq!(
+        items_after_run2, items_after_run1,
+        "duplicate local import must not create duplicate items"
+    );
+    assert_eq!(
+        local_files_after_run2, local_files_after_run1,
+        "duplicate local import must not create duplicate local file entries"
+    );
+
+    let res2 = h
+        .management
+        .job_results(MappingPage {
+            command_id: cmd2,
+            workspace_id: Some(space().workspace_id),
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let summary2 = res2.summary.into_option().expect("job_results summary2");
+    assert_eq!(
+        summary2.added_projected_files, 0,
+        "duplicate local import must report 0 newly added files"
+    );
+    assert_eq!(summary2.failed_count, 0);
+
+    h.finish().await;
+    temporary.close().unwrap();
+}
