@@ -1823,32 +1823,66 @@ impl BridgeRuntime {
             .find(|p| p.plugin_id == origin_provider)
             .ok_or(BridgeErrorCode::MissingPlugin)?;
 
-        let (node_id, workspace_id, (account_ref, configured_remote_id, cred_rev)) = match target {
-            ExternalTarget::Local => (
-                &self.local_node_id,
-                &self.local_destination.workspace_id,
-                self.resolve_local_external_account(provider, params.account_id)
-                    .await?,
-            ),
-            ExternalTarget::Remote(remote) => (
-                &remote.node_id,
-                &remote.workspace_id,
-                self.resolve_remote_external_account(remote, provider, params.account_id)
-                    .await?,
-            ),
+        let (
+            node_id,
+            workspace_id,
+            (account_ref, configured_remote_id, cred_rev),
+            origin_account_ref,
+        ) = match target {
+            ExternalTarget::Local => {
+                let executor = self
+                    .resolve_local_external_account(provider, params.account_id)
+                    .await?;
+                let origin = if origin_provider == provider && params.origin_account_id.is_none() {
+                    executor.0.clone()
+                } else {
+                    self.resolve_local_origin_account(origin_provider, params.origin_account_id)
+                        .await?
+                };
+                (
+                    &self.local_node_id,
+                    &self.local_destination.workspace_id,
+                    executor,
+                    origin,
+                )
+            }
+            ExternalTarget::Remote(remote) => {
+                // Account records are global. Only use the workspace's scheduling snapshot.
+                let caps = tokio::time::timeout(
+                    RPC_TIMEOUT,
+                    remote
+                        .rpc
+                        .get_subscription_capabilities(SubscriptionCapabilitiesRequest {
+                            workspace_id: Self::remote_workspace_id(remote)
+                                .ok_or(BridgeErrorCode::InvalidRequest)?
+                                .to_owned(),
+                            provider_id: if provider == origin_provider {
+                                provider.to_owned()
+                            } else {
+                                String::new()
+                            },
+                            ..Default::default()
+                        }),
+                )
+                .await
+                .map_err(|_| BridgeErrorCode::NodeOffline)?
+                .map_err(map_connect_error)?
+                .into_owned();
+                if caps.node_id != remote.node_id {
+                    return Err(BridgeErrorCode::Conflict);
+                }
+                let executor = remote_relay_account(&caps, provider, params.account_id, true)?;
+                let origin = if origin_provider == provider && params.origin_account_id.is_none() {
+                    executor.0.clone()
+                } else {
+                    remote_relay_account(&caps, origin_provider, params.origin_account_id, false)?.0
+                };
+                (&remote.node_id, &remote.workspace_id, executor, origin)
+            }
         };
         let source_ref = self
             .resolve_select_source(target, provider, params.target, params.source_label)
             .await?;
-
-        // Preserve the producing provider's source and account across an executor handoff.
-        let origin_account_ref =
-            if origin_provider == provider && params.origin_account_id.is_none() {
-                account_ref.clone()
-            } else {
-                self.resolve_origin_account(target, origin_provider, params.origin_account_id)
-                    .await?
-            };
         let origin_target = params.origin_source_target.unwrap_or(params.target);
         let origin_source_ref = if origin_provider == provider && origin_target == params.target {
             source_ref.clone()
@@ -1963,9 +1997,8 @@ impl BridgeRuntime {
         })
     }
 
-    async fn resolve_origin_account(
+    async fn resolve_local_origin_account(
         &self,
-        target: ExternalTarget<'_>,
         provider: &str,
         explicit_account_id: Option<&str>,
     ) -> std::result::Result<IntegrationRecordRef, BridgeErrorCode> {
@@ -1980,21 +2013,12 @@ impl BridgeRuntime {
                 limit: 64,
                 ..Default::default()
             };
-            let records = match target {
-                ExternalTarget::Local => self
-                    .management
-                    .store
-                    .list(page)
-                    .await
-                    .map_err(|_| BridgeErrorCode::Failed)?,
-                ExternalTarget::Remote(remote) => {
-                    tokio::time::timeout(RPC_TIMEOUT, remote.rpc.list(page))
-                        .await
-                        .map_err(|_| BridgeErrorCode::NodeOffline)?
-                        .map_err(map_connect_error)?
-                        .into_owned()
-                }
-            };
+            let records = self
+                .management
+                .store
+                .list(page)
+                .await
+                .map_err(|_| BridgeErrorCode::Failed)?;
             for rec in records.records {
                 let Some(record::Value::Account(acc)) = rec.value else {
                     continue;
@@ -2068,81 +2092,6 @@ impl BridgeRuntime {
                     .credential_state(&acc.id)
                     .await
                     .map_err(|_| BridgeErrorCode::Failed)?;
-                if !status.present
-                    || status.revision == 0
-                    || !matches!(status.phase.to_i32(), 0 | 2)
-                {
-                    continue;
-                }
-                ready.push((
-                    IntegrationRecordRef {
-                        id: acc.id,
-                        revision: rec.revision.max(1),
-                        ..Default::default()
-                    },
-                    acc.remote_id,
-                    status.revision,
-                ));
-            }
-            if records.next.is_empty() {
-                return select_single_account(ready);
-            }
-            if records.next == after {
-                return Err(BridgeErrorCode::Failed);
-            }
-            after = records.next;
-        }
-        Err(BridgeErrorCode::Failed)
-    }
-
-    async fn resolve_remote_external_account(
-        &self,
-        remote: &RemoteBridgePeer,
-        provider: &str,
-        explicit_account_id: Option<&str>,
-    ) -> std::result::Result<(IntegrationRecordRef, String, u64), BridgeErrorCode> {
-        const MAX_ACCOUNT_PAGES: usize = 64;
-        let mut after = String::new();
-        let mut ready = Vec::new();
-        for _ in 0..MAX_ACCOUNT_PAGES {
-            let records = tokio::time::timeout(
-                RPC_TIMEOUT,
-                remote.rpc.list(Page {
-                    kind: "account".into(),
-                    provider: provider.into(),
-                    after: after.clone(),
-                    limit: 64,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .map_err(|_| BridgeErrorCode::NodeOffline)?
-            .map_err(map_connect_error)?
-            .into_owned();
-            for rec in records.records {
-                let Some(record::Value::Account(acc)) = rec.value else {
-                    continue;
-                };
-                if !acc.enabled || acc.provider != provider {
-                    continue;
-                }
-                if let Some(requested) = explicit_account_id
-                    && acc.id != requested
-                {
-                    continue;
-                }
-                // Fail closed if ANY enabled candidate account's credential lookup fails or times out.
-                let status = tokio::time::timeout(
-                    RPC_TIMEOUT,
-                    remote.rpc.credential_state(AccountKey {
-                        account_id: acc.id.clone(),
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .map_err(|_| BridgeErrorCode::NodeOffline)?
-                .map_err(map_connect_error)?
-                .into_owned();
                 if !status.present
                     || status.revision == 0
                     || !matches!(status.phase.to_i32(), 0 | 2)
@@ -2883,6 +2832,44 @@ struct SelectFormats {
     source: IntegrationFormat,
     selection: IntegrationFormat,
     identity: IntegrationFormat,
+}
+
+fn remote_relay_account(
+    caps: &SubscriptionCapabilities,
+    provider: &str,
+    requested: Option<&str>,
+    require_credential: bool,
+) -> std::result::Result<(IntegrationRecordRef, String, u64), BridgeErrorCode> {
+    let mut candidates = Vec::new();
+    for account in caps
+        .providers
+        .iter()
+        .filter(|p| p.provider_id == provider)
+        .flat_map(|p| &p.accounts)
+        .filter(|a| {
+            a.enabled && a.provider == provider && requested.is_none_or(|id| id == a.account_id)
+        })
+    {
+        if require_credential
+            && (!account.credential_ready || !matches!(account.credential_phase.to_i32(), 0 | 2))
+        {
+            continue;
+        }
+        if account.account_revision == 0 || (require_credential && account.credential_revision == 0)
+        {
+            return Err(BridgeErrorCode::Conflict);
+        }
+        candidates.push((
+            IntegrationRecordRef {
+                id: account.account_id.clone(),
+                revision: account.account_revision,
+                ..Default::default()
+            },
+            account.remote_id.clone(),
+            account.credential_revision,
+        ));
+    }
+    select_single_account(candidates)
 }
 
 fn select_single_account(
@@ -4502,6 +4489,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn remote_relay_requires_a_unique_versioned_account() {
+        let provider = "trove.relay-provider";
+        let account = |id: &str| api::SchedulingAccountStatus {
+            account_id: id.to_owned(),
+            provider: provider.into(),
+            enabled: true,
+            account_revision: 9,
+            credential_ready: true,
+            credential_phase: api::CredentialPhase::Ready.into(),
+            credential_revision: 4,
+            ..Default::default()
+        };
+        let mut caps = SubscriptionCapabilities {
+            providers: vec![ProviderSchedulingCapability {
+                provider_id: provider.into(),
+                accounts: vec![account("a"), account("b")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            remote_relay_account(&caps, provider, None, true).unwrap_err(),
+            BridgeErrorCode::AmbiguousAccount
+        );
+        assert_eq!(
+            remote_relay_account(&caps, provider, Some("b"), true)
+                .unwrap()
+                .0
+                .id,
+            "b"
+        );
+        caps.providers[0].accounts[0].enabled = false;
+        assert_eq!(
+            remote_relay_account(&caps, provider, Some("a"), true).unwrap_err(),
+            BridgeErrorCode::NoReadyAccount
+        );
+        caps.providers[0].accounts[1].credential_revision = 0;
+        assert_eq!(
+            remote_relay_account(&caps, provider, None, true).unwrap_err(),
+            BridgeErrorCode::Conflict
+        );
+        caps.providers[0].accounts[1].account_revision = 0;
+        assert_eq!(
+            remote_relay_account(&caps, provider, None, false).unwrap_err(),
+            BridgeErrorCode::Conflict
+        );
+    }
+
     #[tokio::test]
     async fn local_and_remote_external_operation_bridge_dispatch_validate_and_roundtrip() {
         use buffa::Message;
@@ -4638,8 +4674,62 @@ mod tests {
                                 "/trove.management.v1.ManagementService/ListRoutes" => {
                                     RouteList::default().encode_to_vec()
                                 }
-                                "/trove.management.v1.ManagementService/GetSubscriptionCapabilities" => {
-                                    SubscriptionCapabilities::default().encode_to_vec()
+                                "/trove.management.v1.ManagementService/GetSubscriptionCapabilities" =>
+                                {
+                                    let request =
+                                        SubscriptionCapabilitiesRequest::decode_from_slice(&raw)
+                                            .unwrap();
+                                    assert_eq!(request.workspace_id, "ws-remote");
+                                    if fail_cred.load(std::sync::atomic::Ordering::SeqCst) {
+                                        return Ok::<_, Infallible>(err_resp(
+                                            503,
+                                            "unavailable",
+                                            "credential store busy",
+                                        ));
+                                    }
+                                    SubscriptionCapabilities {
+                                        node_id: "nas-remote-1".into(),
+                                        providers: vec![
+                                            ProviderSchedulingCapability {
+                                                provider_id: "trove.site-a".into(),
+                                                accounts: vec![api::SchedulingAccountStatus {
+                                                    account_id: origin_acc_id,
+                                                    provider: "trove.site-a".into(),
+                                                    account_revision: 7,
+                                                    enabled: true,
+                                                    ..Default::default()
+                                                }],
+                                                ..Default::default()
+                                            },
+                                            ProviderSchedulingCapability {
+                                                provider_id: "trove.relay-provider".into(),
+                                                accounts: vec![
+                                                    api::SchedulingAccountStatus {
+                                                        account_id: acc_p2_id,
+                                                        provider: "trove.relay-provider".into(),
+                                                        account_revision: 1,
+                                                        enabled: true,
+                                                        ..Default::default()
+                                                    },
+                                                    api::SchedulingAccountStatus {
+                                                        account_id: acc_id,
+                                                        provider: "trove.relay-provider".into(),
+                                                        remote_id: "relay-user-1".into(),
+                                                        enabled: true,
+                                                        credential_ready: true,
+                                                        credential_phase:
+                                                            api::CredentialPhase::Ready.into(),
+                                                        account_revision: 2,
+                                                        credential_revision: 3,
+                                                        ..Default::default()
+                                                    },
+                                                ],
+                                                ..Default::default()
+                                            },
+                                        ],
+                                        ..Default::default()
+                                    }
+                                    .encode_to_vec()
                                 }
                                 "/trove.management.v1.ManagementService/ListPlugins" => {
                                     api::Plugins {
@@ -4665,97 +4755,11 @@ mod tests {
                                     .encode_to_vec()
                                 }
                                 "/trove.management.v1.ManagementService/List" => {
-                                    let page = Page::decode_from_slice(&raw).unwrap();
-                                    if page.kind == "account" && page.provider == "trove.site-a" {
-                                        api::Records {
-                                            records: vec![Record {
-                                                revision: 1,
-                                                value: Some(record::Value::Account(Box::new(
-                                                    api::Account {
-                                                        id: origin_acc_id,
-                                                        provider: "trove.site-a".into(),
-                                                        remote_id: "site-a-user-1".into(),
-                                                        label: "Origin Account".into(),
-                                                        enabled: true,
-                                                        ..Default::default()
-                                                    },
-                                                ))),
-                                                ..Default::default()
-                                            }],
-                                            ..Default::default()
-                                        }
-                                        .encode_to_vec()
-                                    } else if page.kind == "account" && page.after.is_empty() {
-                                        // Page 1 returns an account with NO ready credential + cursor to page 2!
-                                        api::Records {
-                                            records: vec![Record {
-                                                revision: 1,
-                                                value: Some(record::Value::Account(Box::new(
-                                                    api::Account {
-                                                        id: acc_p2_id.clone(),
-                                                        provider: "trove.relay-provider".into(),
-                                                        remote_id: "relay-unready".into(),
-                                                        label: "Unready Account".into(),
-                                                        enabled: true,
-                                                        ..Default::default()
-                                                    },
-                                                ))),
-                                                ..Default::default()
-                                            }],
-                                            next: acc_p2_id,
-                                            ..Default::default()
-                                        }
-                                        .encode_to_vec()
-                                    } else {
-                                        // Page 2 returns the ready relay account!
-                                        api::Records {
-                                            records: vec![Record {
-                                                revision: 2,
-                                                value: Some(record::Value::Account(Box::new(
-                                                    api::Account {
-                                                        id: acc_id,
-                                                        provider: "trove.relay-provider".into(),
-                                                        remote_id: "relay-user-1".into(),
-                                                        label: "Relay Account".into(),
-                                                        enabled: true,
-                                                        ..Default::default()
-                                                    },
-                                                ))),
-                                                ..Default::default()
-                                            }],
-                                            ..Default::default()
-                                        }
-                                        .encode_to_vec()
-                                    }
-                                }
-                                "/trove.management.v1.ManagementService/CredentialState" => {
-                                    let req_key = AccountKey::decode_from_slice(&raw).unwrap();
-                                    if fail_cred.load(std::sync::atomic::Ordering::SeqCst)
-                                        && req_key.account_id == acc_p2_id
-                                    {
-                                        return Ok::<_, Infallible>(err_resp(
-                                            503,
-                                            "unavailable",
-                                            "credential store busy",
-                                        ));
-                                    }
-                                    if req_key.account_id == acc_p2_id {
-                                        api::CredentialStatus {
-                                            present: false,
-                                            revision: 0,
-                                            ..Default::default()
-                                        }
-                                        .encode_to_vec()
-                                    } else {
-                                        api::CredentialStatus {
-                                            present: true,
-                                            revision: 3,
-                                            phase: api::CredentialPhase::CREDENTIAL_PHASE_READY
-                                                .into(),
-                                            ..Default::default()
-                                        }
-                                        .encode_to_vec()
-                                    }
+                                    return Ok::<_, Infallible>(err_resp(
+                                        403,
+                                        "permission_denied",
+                                        "global accounts",
+                                    ));
                                 }
                                 "/trove.management.v1.ManagementService/LookupRemote" => {
                                     let key = RemoteKey::decode_from_slice(&raw).unwrap();
@@ -4818,6 +4822,8 @@ mod tests {
                                     }
                                     assert_eq!(execution.binding.capability_version, 1);
                                     assert_eq!(execution.binding.account.id.to_string(), acc_id);
+                                    assert_eq!(execution.binding.account.revision, 2);
+                                    assert_eq!(execution.binding.credential_revision, 3);
                                     assert_eq!(execution.binding.source.id.to_string(), src_id);
                                     assert_eq!(execution.source.bytes, b"relay:target:99");
                                     assert_eq!(
@@ -4933,6 +4939,7 @@ mod tests {
                                         "trove.site-a"
                                     );
                                     assert_eq!(selection.origin.provider.artifact, "site-a-v1");
+                                    assert_eq!(selection.origin.account.revision, 7);
                                     assert_eq!(
                                         selection.origin.account.id.to_string(),
                                         origin_acc_id
@@ -5562,7 +5569,7 @@ mod tests {
         }
         assert!(server_state.lock().unwrap().is_empty());
 
-        // #5: Fail closed when ANY enabled candidate account's credential_state fails!
+        // #5: Fail closed when the scheduling snapshot cannot be read.
         fail_cred_lookup.store(true, std::sync::atomic::Ordering::SeqCst);
         let cred_err_sel = send(BridgeAction::ExternalOperation {
             target_node_id: "nas-remote-1".into(),
@@ -5596,7 +5603,7 @@ mod tests {
             }
         );
 
-        // 3) Full Remote lifecycle over Connect ManagementServiceClient (paginated account -> InspectSession -> Select -> Quote -> Confirm + Replay -> Uncertain Dispatch -> Dispatch -> List -> Inspect -> Publish -> Cancel)!
+        // 3) Full Remote lifecycle over Connect ManagementServiceClient (scoped accounts -> InspectSession -> Select -> Quote -> Confirm + Replay -> Uncertain Dispatch -> Dispatch -> List -> Inspect -> Publish -> Cancel)!
         let op_id = uuid::Uuid::now_v7().to_string();
         let mut full_sel = base_select("relay:target:99");
         if let ExternalOperationAction::Select { operation_id, .. } = &mut full_sel {

@@ -196,6 +196,8 @@ impl ManagementStore {
                     enabled: account.enabled,
                     credential_ready: status.present,
                     credential_phase: status.phase,
+                    account_revision: record.revision,
+                    credential_revision: status.revision,
                     ..Default::default()
                 });
             }

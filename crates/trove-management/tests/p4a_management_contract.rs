@@ -1916,6 +1916,18 @@ async fn e01_server_side_workspace_authorization_and_sql_pagination() {
         .await
         .unwrap()
         .into_owned();
+    let account = caps
+        .providers
+        .iter()
+        .find(|p| p.provider_id == BASIC_PROVIDER)
+        .unwrap()
+        .accounts
+        .iter()
+        .find(|a| a.account_id == global_account_id)
+        .unwrap();
+    assert!(account.enabled && account.credential_ready);
+    assert_eq!(account.account_revision, 1);
+    assert_eq!(account.credential_revision, 1);
     assert_eq!(caps.scheduled_workspace_id, None);
     assert!(!caps.scheduler_running);
 

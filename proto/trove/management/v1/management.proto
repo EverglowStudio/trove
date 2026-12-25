@@ -303,6 +303,8 @@ message SchedulingAccountStatus {
   bool enabled = 5;
   bool credential_ready = 6;
   CredentialPhase credential_phase = 7;
+  uint64 account_revision = 8;
+  uint64 credential_revision = 9;
 }
 message ProviderSchedulingCapability {
   string provider_id = 1;
