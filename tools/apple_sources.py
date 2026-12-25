@@ -172,6 +172,8 @@ def hashes_excluding_target(root: Path) -> dict[str, str]:
                 raise RuntimeError(f"Symlinked source input is not supported: {rel}")
             if not stat.S_ISREG(info.st_mode):
                 raise RuntimeError(f"Unsupported source input type: {rel}")
+            if name == ".DS_Store":
+                continue
             result[rel] = digest(candidate)
     return dict(sorted(result.items()))
 

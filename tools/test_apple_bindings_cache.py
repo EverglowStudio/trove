@@ -738,6 +738,20 @@ class AppleBindingsCacheTests(unittest.TestCase):
                 self.assertIn('["cargo_target_directory"]', text)
                 self.assertIn("owned_target(", text)
 
+    def test_hashes_excluding_target_ignores_regular_ds_store_but_rejects_symlink_ds_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src/lib.rs").write_text("pub fn ok() {}\n")
+            baseline = apple_sources.hashes_excluding_target(root)
+            (root / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+            (root / "src/.DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+            self.assertEqual(apple_sources.hashes_excluding_target(root), baseline)
+            (root / ".DS_Store").unlink()
+            (root / ".DS_Store").symlink_to(root / "src/lib.rs")
+            with self.assertRaisesRegex(RuntimeError, "Symlinked source input"):
+                apple_sources.hashes_excluding_target(root)
+
 
 if __name__ == "__main__":
     unittest.main()
