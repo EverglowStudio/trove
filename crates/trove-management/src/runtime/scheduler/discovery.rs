@@ -53,11 +53,17 @@ async fn refresh(
     indexes_installed: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<()> {
     if cursor.is_none() {
-        library
-            .catalog()
-            .initialize()
-            .await
-            .map_err(catalog_error)?;
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(()),
+            result = store.ensure_catalog_initialized_with_platform(
+                library,
+                Some(platform),
+                "discovery_watch",
+            ) => {
+                result.map_err(catalog_error)?;
+            }
+        }
         // No need to wait for the full subscription walk. On initialization
         // failure the next refresh still owns the signal.
         if let Some(ready) = indexes_installed.take() {

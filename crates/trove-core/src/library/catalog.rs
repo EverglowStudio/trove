@@ -37,7 +37,7 @@ pub use taxonomy::{
 
 use super::{
     Item, ItemList, ItemMutation, ItemMutationResult, ItemProperties, ItemQueryPage,
-    ItemQueryPageRequest, ItemRef, Library,
+    ItemQueryPageRequest, ItemReadVersion, ItemRef, ItemSpaceKey, Library,
 };
 use serde::{Deserialize, Serialize};
 use weft_core::{
@@ -386,6 +386,41 @@ fn external_id_filter(external_id: &ExternalId) -> Result<ItemFilter, ConnectErr
     })
 }
 
+/// Low-cardinality telemetry captured during verified Catalog schema initialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogInitStats {
+    /// Total schema definition query pages scanned across initial and post-apply checks.
+    pub definition_pages: u32,
+    /// Cross-page version-drift retries encountered while scanning schema definitions.
+    pub definition_scan_retries: u32,
+    /// Bounded change-summary pages checked when proving only non-definition items changed.
+    pub summary_pages: u32,
+    /// Whether a post-apply full definition verification pass was required.
+    pub reverified: bool,
+}
+
+/// Outcome of checking whether schema definitions changed across `(from, expected]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DefinitionsUnchangedOutcome {
+    /// Every commit in `(from, expected]` had `definitions_changed == false`.
+    Unchanged { pages: u32 },
+    /// At least one commit in `(from, expected]` mutated schema definitions.
+    DefinitionsChanged { pages: u32 },
+    /// Live space version moved past `expected` during the summary check.
+    StaleVersion { pages: u32 },
+    /// Epochs differed, history was compacted/overflowed, page cap reached, or no local owner.
+    Unavailable { pages: u32 },
+}
+
+/// Verified result of [`Catalog::initialize_verified`], pairing the durable schema receipt
+/// with the exact `ItemReadVersion` at which Catalog v4 compatibility is proven safe to cache.
+#[derive(Clone, Debug)]
+pub struct VerifiedCatalogInit {
+    pub result: ItemMutationResult,
+    pub verified_at: ItemReadVersion,
+    pub stats: CatalogInitStats,
+}
+
 /// Borrows the existing Library; it owns no database, worker or transport.
 pub struct Catalog<'a> {
     library: &'a Library,
@@ -419,41 +454,139 @@ impl<'a> Catalog<'a> {
     /// The final durable receipt carries the stable identities installed by the schema command.
     pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
         schema::assert_v4_compatible(self.library).await?;
+        let (result, _) = self.apply_schema_commands().await?;
+        Ok(result)
+    }
+
+    /// Install shared schema Items and prove the exact `ItemReadVersion` at which
+    /// Catalog v4 compatibility holds so callers can safely cache initialization.
+    pub async fn initialize_verified(&self) -> Result<VerifiedCatalogInit, ConnectError> {
+        const POST_APPLY_SUMMARY_MAX_PAGES: usize = 32;
+
+        let pre = schema::assert_v4_compatible_verified(self.library).await?;
+        let mut stats = CatalogInitStats {
+            definition_pages: pre.pages_read,
+            definition_scan_retries: pre.retries,
+            summary_pages: 0,
+            reverified: false,
+        };
+        let (result, any_applied_new) = self.apply_schema_commands().await?;
+        let after_version = ItemReadVersion::from(&self.library.state().await?);
+
+        let verified_at = if !any_applied_new
+            && after_version == pre.version
+            && !after_version.epoch.is_empty()
+        {
+            pre.version
+        } else if !any_applied_new
+            && !pre.version.epoch.is_empty()
+            && after_version.epoch == pre.version.epoch
+            && after_version.change_head > pre.version.change_head
+        {
+            match self
+                .definitions_unchanged_since(
+                    &pre.version,
+                    &after_version,
+                    POST_APPLY_SUMMARY_MAX_PAGES,
+                )
+                .await?
+            {
+                DefinitionsUnchangedOutcome::Unchanged { pages } => {
+                    stats.summary_pages = pages;
+                    after_version
+                }
+                DefinitionsUnchangedOutcome::DefinitionsChanged { pages }
+                | DefinitionsUnchangedOutcome::StaleVersion { pages }
+                | DefinitionsUnchangedOutcome::Unavailable { pages } => {
+                    stats.summary_pages = pages;
+                    let post = schema::assert_v4_compatible_verified(self.library).await?;
+                    stats.definition_pages = stats.definition_pages.saturating_add(post.pages_read);
+                    stats.definition_scan_retries =
+                        stats.definition_scan_retries.saturating_add(post.retries);
+                    stats.reverified = true;
+                    post.version
+                }
+            }
+        } else {
+            let post = schema::assert_v4_compatible_verified(self.library).await?;
+            stats.definition_pages = stats.definition_pages.saturating_add(post.pages_read);
+            stats.definition_scan_retries =
+                stats.definition_scan_retries.saturating_add(post.retries);
+            stats.reverified = true;
+            post.version
+        };
+
+        if verified_at.epoch.is_empty() {
+            return Err(ConnectError::internal(
+                "catalog initialization completed with an empty space epoch",
+            ));
+        }
+
+        Ok(VerifiedCatalogInit {
+            result,
+            verified_at,
+            stats,
+        })
+    }
+
+    /// Check whether any committed batch in `(from, expected]` mutated schema
+    /// definitions using this library's local `Owner` when available.
+    pub async fn definitions_unchanged_since(
+        &self,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+        max_pages: usize,
+    ) -> Result<DefinitionsUnchangedOutcome, ConnectError> {
+        if from == expected {
+            return Ok(DefinitionsUnchangedOutcome::Unchanged { pages: 0 });
+        }
+        let Some(owner) = self.library.local_owner() else {
+            return Ok(DefinitionsUnchangedOutcome::Unavailable { pages: 0 });
+        };
         let space = self.library.space();
-        self.library
-            .client
-            .item_apply(weft_core::items::schema::SchemaSet::directories().command(space.clone())?)
-            .await?;
-        self.library
-            .client
-            .item_apply(schema::subscriptions().command(space.clone())?)
-            .await?;
-        self.library
-            .client
-            .item_apply(schema::enrichment_properties().command(space.clone())?)
-            .await?;
-        self.library
-            .client
-            .item_apply(schema::media_similarity().command(space.clone())?)
-            .await?;
-        self.library
-            .client
-            .item_apply(schema::media_similarity_v2().command(space.clone())?)
-            .await?;
-        self.library
-            .client
-            .item_apply(schema::media_similarity_v3().command(space.clone())?)
-            .await?;
-        self.library
-            .client
-            .item_apply(schema::work_references().command(space.clone())?)
-            .await?;
+        let from = from.clone();
+        let expected = expected.clone();
+        owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    Ok(schema::check_definitions_unchanged_in_store(
+                        store, &space, &from, &expected, max_pages,
+                    )
+                    .await)
+                })
+            })
+            .await
+    }
+
+    async fn apply_schema_commands(&self) -> Result<(ItemMutationResult, bool), ConnectError> {
+        let space = self.library.space();
+        let mut any_applied_new = false;
+        for command in [
+            weft_core::items::schema::SchemaSet::directories().command(space.clone())?,
+            schema::subscriptions().command(space.clone())?,
+            schema::enrichment_properties().command(space.clone())?,
+            schema::media_similarity().command(space.clone())?,
+            schema::media_similarity_v2().command(space.clone())?,
+            schema::media_similarity_v3().command(space.clone())?,
+            schema::work_references().command(space.clone())?,
+        ] {
+            let applied = self.library.client.item_apply(command).await?;
+            if !applied.receipt.durable || !applied.receipt.applied {
+                return Err(ConnectError::internal(
+                    "catalog schema command was not durably applied",
+                ));
+            }
+            any_applied_new |= !applied.receipt.duplicate;
+        }
         let installed = self
             .library
             .client
             .item_apply(schema().command(space)?)
             .await?;
-        schema::index_presentation(self.library, installed).await
+        any_applied_new |= !installed.receipt.duplicate;
+        let indexed = schema::index_presentation(self.library, installed).await?;
+        any_applied_new |= !indexed.receipt.duplicate;
+        Ok((indexed, any_applied_new))
     }
 
     pub async fn create(

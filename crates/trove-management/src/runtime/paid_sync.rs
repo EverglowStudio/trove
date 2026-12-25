@@ -918,9 +918,8 @@ impl Management {
 
         {
             let _gate = self.store.subscription_gate.lock().await;
-            library
-                .catalog()
-                .initialize()
+            self.store
+                .ensure_catalog_initialized(&library, "paid_sync")
                 .await
                 .map_err(super::subscriptions::catalog_error)?;
 

@@ -359,9 +359,8 @@ impl Management {
         requested.validate().map_err(catalog_error)?;
         let library = self.store.library(&r.workspace_id)?;
         let _gate = self.store.subscription_gate.lock().await;
-        library
-            .catalog()
-            .initialize()
+        self.store
+            .ensure_catalog_initialized(&library, "ensure_subscription")
             .await
             .map_err(catalog_error)?;
         // Check idempotent replay against the raw caller payload BEFORE consulting

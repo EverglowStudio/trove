@@ -297,7 +297,15 @@ impl Publications {
                     self.local_root_scope = parse_local_import_root_scope(&root.source.id)
                         .map_err(ProjectionFailure::InvalidEnvelope)?;
                 }
-                if let Err(connect) = catalog.initialize().await {
+                if let Err(connect) = self
+                    .management
+                    .ensure_catalog_initialized_with_platform(
+                        library,
+                        Some(self.platform.as_ref()),
+                        "publications_drain",
+                    )
+                    .await
+                {
                     if connect.code == connectrpc::ErrorCode::FailedPrecondition
                         && self.management.verify_sidecar_writable().await.is_err()
                     {
@@ -7919,6 +7927,1093 @@ mod tests {
 
         drop((library, store));
         files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    fn work_media_metadata(provider: &str, work_id: &str, media_id: &str, name: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": provider, "value": work_id },
+                "title": format!("Title {work_id}")
+            },
+            "media": {
+                "external_id": { "namespace": provider, "value": media_id },
+                "name": name,
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn catalog_init_coalesces_observe_handoff_into_drain_with_retry_without_duplicate_init() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("init-handoff.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "ws-observe-handoff";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+
+        // Publish a real 2-target job WITHOUT pre-initializing the Catalog.
+        let path1 = dir.path().join("h1.mp4");
+        let path2 = dir.path().join("h2.mp4");
+        std::fs::write(&path1, b"handoff-video-one").unwrap();
+        std::fs::write(&path2, b"handoff-video-two").unwrap();
+        let m1 = files.import_file(&path1).await.unwrap();
+        let m2 = files.import_file(&path2).await.unwrap();
+        let f1 = ItemFile {
+            hash: m1.hash,
+            size: m1.size,
+            media_type: "video/mp4".into(),
+        };
+        let f2 = ItemFile {
+            hash: m2.hash,
+            size: m2.size,
+            media_type: "video/mp4".into(),
+        };
+        let meta1 = work_media_metadata("trove.alpha", "work:h1", "media:h1", "h1.mp4");
+        let meta2 = work_media_metadata("trove.alpha", "work:h2", "media:h2", "h2.mp4");
+
+        let request = SubmitJob {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+            publication_scope: format!("scope-{}", id()),
+            target_node: platform.identity().await.unwrap(),
+            plugin_id: "trove.alpha".into(),
+            artifact: "v1".into(),
+            space: space.clone(),
+            parent_item_id: None,
+            source: "root:handoff".into(),
+            incremental: None,
+            expected_root: None,
+            name: "handoff-root".into(),
+            max_file_bytes: 1024 * 1024,
+        };
+        jobs.submit(request.clone()).await.unwrap();
+        let claim = jobs
+            .claim(&request.key, &request.target_node, "worker", 60_000)
+            .await
+            .unwrap();
+        let root = jobs
+            .record_root(
+                &claim,
+                SourceTarget {
+                    id: "root:handoff".into(),
+                    name: "handoff-root".into(),
+                    version: "v1".into(),
+                    size: None,
+                    directory: true,
+                    public_metadata: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&claim, &root.key).await.unwrap();
+        jobs.prepare(&claim, &root.key, None).await.unwrap();
+        publish_job_target(&platform, &claim, &root.key)
+            .await
+            .unwrap();
+        let children = jobs
+            .record_page(
+                &claim,
+                &root.key,
+                &[],
+                DiscoveryPage {
+                    targets: &[
+                        SourceTarget {
+                            id: "item:h1".into(),
+                            name: "h1.mp4".into(),
+                            version: "v1".into(),
+                            size: Some(f1.size),
+                            directory: false,
+                            public_metadata: meta1,
+                        },
+                        SourceTarget {
+                            id: "item:h2".into(),
+                            name: "h2.mp4".into(),
+                            version: "v1".into(),
+                            size: Some(f2.size),
+                            directory: false,
+                            public_metadata: meta2,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut published_file_ids = Vec::new();
+        for (target, file) in children.iter().zip([&f1, &f2]) {
+            let stage = format!("{}.part", id());
+            jobs.pin_publication(&claim, &target.key).await.unwrap();
+            jobs.start_staging(&claim, &target.key, &stage)
+                .await
+                .unwrap();
+            jobs.progress(&claim, &target.key, &stage, file.size)
+                .await
+                .unwrap();
+            jobs.prepare(&claim, &target.key, Some(file.clone()))
+                .await
+                .unwrap();
+            jobs.sealed(&claim, &target.key, &file.hash, file.size)
+                .await
+                .unwrap();
+            let receipt = publish_job_target(&platform, &claim, &target.key)
+                .await
+                .unwrap();
+            published_file_ids.push(receipt.object.item_id);
+        }
+        jobs.complete(&claim).await.unwrap();
+
+        // Pause the single-flight init deterministically so `observe` drops its `drain`
+        // future mid-flight when `complete` resolves, and settlement coalesces onto it.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        store
+            .catalog_init
+            .set_flight_hook(Some(Arc::new(move |_ws| {
+                let entered_tx = Arc::clone(&entered_tx);
+                let release_rx = Arc::clone(&release_rx);
+                Box::pin(async move {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                })
+            })));
+
+        let (record, transfer) = jobs.query_with_transfer(&request.key).await.unwrap();
+        let progress_state =
+            crate::runtime::progress::ProgressState::new(&request.key, &store.node_id);
+        progress_state.restore(&record, &transfer);
+        let progress_stream = progress_state.consumer();
+        let (complete_tx, complete_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let mut publications = Publications::new(&store, &platform, None);
+        let obs_lib = Library::local(owner.clone(), workspace);
+        let obs_jobs = JobStore::new(&platform);
+        let obs_req = request.clone();
+        let observe_task = tokio::spawn(async move {
+            publications
+                .observe(
+                    progress_stream,
+                    async move {
+                        let _ = complete_rx.await;
+                    },
+                    &obs_lib,
+                    &obs_jobs,
+                    &obs_req,
+                )
+                .await;
+            publications
+        });
+
+        // Wait until `observe` has started the single-flight Catalog init.
+        entered_rx.await.unwrap();
+        assert_eq!(store.catalog_init.in_flight_count(), 1);
+
+        // Resolve `complete`: `observe` drops `self.drain` without cancelling single-flight.
+        complete_tx.send(()).unwrap();
+        let mut publications = observe_task.await.unwrap();
+        assert!(
+            !publications.initialized,
+            "observe dropped drain before init completed"
+        );
+        assert_eq!(store.catalog_init.in_flight_count(), 1);
+
+        // Immediately run settlement `drain_with_retry` and prove it coalesces onto the
+        // exact same in-flight init instead of launching a second scan.
+        let waiter_notify = store.catalog_init.waiter_attached_notify();
+        let attached = waiter_notify.notified();
+        tokio::pin!(attached);
+
+        let settle_lib = Library::local(owner.clone(), workspace);
+        let settle_jobs = JobStore::new(&platform);
+        let settle_req = request.clone();
+        let shutdown = CancellationToken::new();
+        let settle_task = tokio::spawn(async move {
+            publications
+                .drain_with_retry(&settle_lib, &settle_jobs, &settle_req, &shutdown)
+                .await
+                .unwrap();
+            publications
+        });
+
+        attached.await;
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .coalesced_waits
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        // Release the single-flight init and confirm full projection without misses/duplicates.
+        release_tx.send(()).unwrap();
+        let publications = settle_task.await.unwrap();
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .full_init_executions
+                .load(Ordering::SeqCst),
+            1,
+            "observe + drain_with_retry must execute Catalog::initialize_verified exactly ONCE"
+        );
+        assert_eq!(publications.confirmed_projected(), 2);
+        assert!(
+            jobs.pending_projections(&request.key, "", 16)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for (work_ext, file_id) in [
+            ("work:h1", &published_file_ids[0]),
+            ("work:h2", &published_file_ids[1]),
+        ] {
+            let found = library
+                .catalog()
+                .lookup(
+                    Some(WORK_TYPE.into()),
+                    ExternalId {
+                        namespace: "trove.alpha".into(),
+                        value: work_ext.into(),
+                    },
+                    String::new(),
+                    4,
+                )
+                .await
+                .unwrap();
+            assert_eq!(found.entries.len(), 1);
+            let works = library.catalog().works_for_file(file_id).await.unwrap();
+            assert_eq!(works.len(), 1);
+            assert_eq!(works[0].summary.id, found.entries[0].item.id);
+        }
+
+        // Subsequent job in the same workspace reuses the cached/summary-advanced init
+        // with ZERO additional full catalog initializations.
+        store.catalog_init.set_flight_hook(None);
+        let harness = PublishHarness {
+            root: dir.path(),
+            platform: &platform,
+            files: &files,
+            jobs: &jobs,
+            space: &space,
+        };
+        let (job2, file3) = harness
+            .publish(
+                "trove.alpha",
+                "item:h3",
+                "h3.mp4",
+                b"handoff-video-three",
+                work_media_metadata("trove.alpha", "work:h3", "media:h3", "h3.mp4"),
+            )
+            .await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &job2)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .full_init_executions
+                .load(Ordering::SeqCst),
+            1,
+            "second job must reuse verified catalog init via summary advance"
+        );
+        assert!(
+            store
+                .catalog_init
+                .metrics
+                .summary_advances
+                .load(Ordering::SeqCst)
+                >= 1
+        );
+        assert_eq!(
+            library
+                .catalog()
+                .works_for_file(&file3)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        store.shutdown_catalog_inits().await;
+        assert_eq!(store.catalog_init.active_task_count(), 0);
+        assert_eq!(store.catalog_init.in_flight_count(), 0);
+
+        drop((publications, library, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_init_invalidates_on_definition_change_and_rejects_incompatible_schema_before_write()
+     {
+        use std::sync::atomic::Ordering;
+        use trove_core::library::{
+            ItemFilter, ItemMutation, ItemReadVersion, ItemRef, catalog::FILE_TYPE,
+        };
+        use weft_core::items::{
+            ItemPropertyDefinition, ItemPropertyMutation, ItemPropertyValue, ItemSchemaCardinality,
+            ItemSchemaValueType, PROPERTY_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY,
+            schema::SchemaSet,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("init-def-change.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+
+        let workspace = "ws-def-change";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+        let harness = PublishHarness {
+            root: dir.path(),
+            platform: &platform,
+            files: &files,
+            jobs: &jobs,
+            space: &space,
+        };
+
+        // 1. Initial job initializes and caches the workspace.
+        let (job1, _) = harness
+            .publish(
+                "trove.alpha",
+                "t1",
+                "v1.mp4",
+                b"def-change-1",
+                work_media_metadata("trove.alpha", "work:d1", "media:d1", "v1.mp4"),
+            )
+            .await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &job1)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .full_init_executions
+                .load(Ordering::SeqCst),
+            1
+        );
+        assert!(store.catalog_init.cached_version(workspace).is_some());
+
+        // 2. Non-definition write (job 2) advances via summary without re-initializing.
+        let (job2, _) = harness
+            .publish(
+                "trove.alpha",
+                "t2",
+                "v2.mp4",
+                b"def-change-2",
+                work_media_metadata("trove.alpha", "work:d2", "media:d2", "v2.mp4"),
+            )
+            .await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &job2)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .full_init_executions
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        // 3. Compatible definition change sets `definitions_changed = true` -> invalidates
+        //    cache and re-verifies on job 3.
+        let mut compat = SchemaSet::new("fixture:compat-prop:v1");
+        compat.property(
+            "fixture:compat_prop",
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::One,
+            false,
+        );
+        library
+            .apply(
+                "fixture:compat-prop:v1".into(),
+                None,
+                compat.mutations().unwrap(),
+            )
+            .await
+            .unwrap();
+        let (job3, _) = harness
+            .publish(
+                "trove.alpha",
+                "t3",
+                "v3.mp4",
+                b"def-change-3",
+                work_media_metadata("trove.alpha", "work:d3", "media:d3", "v3.mp4"),
+            )
+            .await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &job3)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .full_init_executions
+                .load(Ordering::SeqCst),
+            2
+        );
+
+        // 4. Injecting retired relation `trove:file` invalidates cached init and rejects
+        //    with FailedPrecondition BEFORE any projection write occurs.
+        let mut retired = SchemaSet::new("fixture:retired-rel:v1");
+        retired.relation(
+            trove_core::library::catalog::WORK_FILE_RELATION,
+            &[WORK_TYPE],
+            &[FILE_TYPE],
+            ItemSchemaCardinality::Many,
+        );
+        library
+            .apply(
+                "fixture:retired-rel:v1".into(),
+                None,
+                retired.mutations().unwrap(),
+            )
+            .await
+            .unwrap();
+        let (job4, _) = harness
+            .publish(
+                "trove.alpha",
+                "t4",
+                "v4.mp4",
+                b"def-change-4",
+                work_media_metadata("trove.alpha", "work:d4", "media:d4", "v4.mp4"),
+            )
+            .await;
+        let version_before = ItemReadVersion::from(&library.state().await.unwrap());
+        let err = Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &job4)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProjectionFailure::Retry(Error::Catalog(ref connect))
+                    if connect.code == connectrpc::ErrorCode::FailedPrecondition
+            ),
+            "retired relation must fail closed with FailedPrecondition: {err:?}"
+        );
+        assert_eq!(
+            ItemReadVersion::from(&library.state().await.unwrap()),
+            version_before,
+            "incompatible schema must reject before any Catalog write"
+        );
+        assert!(
+            !jobs
+                .pending_projections(&job4.key, "", 8)
+                .await
+                .unwrap()
+                .is_empty(),
+            "rejected job target must stay unprojected"
+        );
+        assert!(
+            store.catalog_init.cached_version(workspace).is_none(),
+            "failed verification must clear cached version"
+        );
+
+        // 5. Tampering with an existing Catalog v4 property definition in a cached
+        //    workspace also invalidates cache and rejects with FailedPrecondition.
+        let tampered_ws = "ws-tampered-schema";
+        let tampered_lib = Library::local(owner.clone(), tampered_ws);
+        let tampered_space = tampered_lib.space();
+        let tampered_harness = PublishHarness {
+            root: dir.path(),
+            platform: &platform,
+            files: &files,
+            jobs: &jobs,
+            space: &tampered_space,
+        };
+        let (tjob1, _) = tampered_harness
+            .publish(
+                "trove.alpha",
+                "tt1",
+                "tv1.mp4",
+                b"tamper-1",
+                work_media_metadata("trove.alpha", "work:t1", "media:t1", "tv1.mp4"),
+            )
+            .await;
+        Publications::new(&store, &platform, None)
+            .drain(&tampered_lib, &jobs, &tjob1)
+            .await
+            .unwrap();
+        assert!(store.catalog_init.cached_version(tampered_ws).is_some());
+
+        let prop_pages = tampered_lib
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemFilter {
+                        types: vec![PROPERTY_SCHEMA_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                128,
+            )
+            .await
+            .unwrap();
+        let mut source_provider_item = None;
+        for entry in prop_pages.entries {
+            let item = tampered_lib.get(entry.item.id).await.unwrap();
+            if item.properties[SCHEMA_DEFINITION_PROPERTY]["name"] == facts::SOURCE_PROVIDER {
+                source_provider_item = Some(item.summary.id);
+                break;
+            }
+        }
+        let prop_id = source_provider_item.expect("source_provider schema item exists");
+        let tampered_def = serde_json::to_value(ItemPropertyDefinition {
+            name: facts::SOURCE_PROVIDER.into(),
+            value_type: ItemSchemaValueType::String,
+            cardinality: ItemSchemaCardinality::One,
+            ref_types: Vec::new(),
+            value_index: false,
+        })
+        .unwrap();
+        tampered_lib
+            .apply(
+                "fixture:tamper-source-provider".into(),
+                None,
+                vec![ItemMutation::EditProperties {
+                    item: ItemRef::Id(prop_id),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: SCHEMA_DEFINITION_PROPERTY.into(),
+                        value: ItemPropertyValue::Atomic(tampered_def),
+                    }],
+                }],
+            )
+            .await
+            .unwrap();
+
+        let (tjob2, _) = tampered_harness
+            .publish(
+                "trove.alpha",
+                "tt2",
+                "tv2.mp4",
+                b"tamper-2",
+                work_media_metadata("trove.alpha", "work:t2", "media:t2", "tv2.mp4"),
+            )
+            .await;
+        let tampered_before = ItemReadVersion::from(&tampered_lib.state().await.unwrap());
+        let tampered_err = Publications::new(&store, &platform, None)
+            .drain(&tampered_lib, &jobs, &tjob2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                tampered_err,
+                ProjectionFailure::Retry(Error::Catalog(ref connect))
+                    if connect.code == connectrpc::ErrorCode::FailedPrecondition
+            ),
+            "tampered schema must fail closed with FailedPrecondition: {tampered_err:?}"
+        );
+        assert_eq!(
+            ItemReadVersion::from(&tampered_lib.state().await.unwrap()),
+            tampered_before
+        );
+        assert!(store.catalog_init.cached_version(tampered_ws).is_none());
+
+        store.shutdown_catalog_inits().await;
+        drop((library, tampered_lib, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_init_coalesces_concurrent_callers_in_same_workspace_and_isolates_distinct_workspaces()
+     {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("init-coalesce.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+
+        let shared_ws = "ws-coalesce-shared";
+        let other_ws = "ws-coalesce-other";
+        let shared_lib = Library::local(owner.clone(), shared_ws);
+        let other_lib = Library::local(owner.clone(), other_ws);
+        let shared_space = shared_lib.space();
+
+        let harness = PublishHarness {
+            root: dir.path(),
+            platform: &platform,
+            files: &files,
+            jobs: &jobs,
+            space: &shared_space,
+        };
+        let mut published_jobs = Vec::new();
+        for idx in 0..3 {
+            let (job, file_id) = harness
+                .publish(
+                    "trove.alpha",
+                    &format!("ct-{idx}"),
+                    &format!("c{idx}.mp4"),
+                    format!("coalesce-bytes-{idx}").as_bytes(),
+                    work_media_metadata(
+                        "trove.alpha",
+                        &format!("work:c{idx}"),
+                        &format!("media:c{idx}"),
+                        &format!("c{idx}.mp4"),
+                    ),
+                )
+                .await;
+            published_jobs.push((job, file_id));
+        }
+
+        // Pause only `shared_ws` in flight so `other_ws` can run independently while
+        // all 6 concurrent `shared_ws` callers coalesce deterministically.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        store.catalog_init.set_flight_hook(Some(Arc::new(move |ws| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            Box::pin(async move {
+                if ws != shared_ws {
+                    return;
+                }
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = release_rx.lock().await.take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+            })
+        })));
+
+        let mut handles = Vec::new();
+        let proj_lock = Arc::new(tokio::sync::Mutex::new(()));
+        for (job, _) in &published_jobs {
+            let s = store.clone();
+            let p = platform.clone();
+            let l = Library::local(owner.clone(), shared_ws);
+            let j = JobStore::new(&platform);
+            let req = job.clone();
+            let lock = Arc::clone(&proj_lock);
+            handles.push(tokio::spawn(async move {
+                Publications::new(&s, &p, None)
+                    .with_projection_lock(lock)
+                    .drain(&l, &j, &req)
+                    .await
+                    .map_err(|e| format!("{e:?}"))
+            }));
+        }
+        for initiator in ["discovery_watch", "paid_sync", "ensure_subscription"] {
+            let s = store.clone();
+            let p = platform.clone();
+            let l = Library::local(owner.clone(), shared_ws);
+            handles.push(tokio::spawn(async move {
+                s.ensure_catalog_initialized_with_platform(&l, Some(p.as_ref()), initiator)
+                    .await
+                    .map_err(|e| format!("{e:?}"))
+            }));
+        }
+
+        entered_rx.await.unwrap();
+        let waiter_notify = store.catalog_init.waiter_attached_notify();
+        loop {
+            let notified = waiter_notify.notified();
+            tokio::pin!(notified);
+            if store
+                .catalog_init
+                .metrics
+                .coalesced_waits
+                .load(Ordering::SeqCst)
+                == 5
+            {
+                break;
+            }
+            notified.await;
+        }
+
+        // Distinct workspace initializes cleanly without blocking on `shared_ws`.
+        store
+            .ensure_catalog_initialized_with_platform(&other_lib, Some(platform.as_ref()), "other")
+            .await
+            .unwrap();
+        assert!(store.catalog_init.cached_version(other_ws).is_some());
+
+        // Release `shared_ws` and verify all 6 callers succeed with only 1 full init for `shared_ws`.
+        release_tx.send(()).unwrap();
+        for handle in handles {
+            handle.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .full_init_executions
+                .load(Ordering::SeqCst),
+            2,
+            "6 concurrent shared_ws callers + 1 other_ws caller must run exactly 2 full inits"
+        );
+        assert_eq!(
+            store
+                .catalog_init
+                .metrics
+                .coalesced_waits
+                .load(Ordering::SeqCst),
+            5
+        );
+        for (job, file_id) in &published_jobs {
+            assert!(
+                jobs.pending_projections(&job.key, "", 8)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                shared_lib
+                    .catalog()
+                    .works_for_file(file_id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        store.shutdown_catalog_inits().await;
+        drop((shared_lib, other_lib, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_init_never_caches_failed_fenced_or_cancelled_attempts_and_recovers() {
+        use trove_core::library::catalog::FILE_TYPE;
+        use weft_core::items::{ItemMutation, ItemRef, ItemSchemaCardinality, schema::SchemaSet};
+        use weft_storage::WriterFence;
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("init-failure.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+
+        // 1. Fenced Active stale epoch: Publications::drain must map FailedPrecondition to
+        //    Error::Fenced, NEVER cache the failure, and recover once fence matches epoch.
+        let fence_ws = "ws-fenced-init";
+        let fence_lib = Library::local(owner.clone(), fence_ws);
+        let fence_space = fence_lib.space();
+        let harness = PublishHarness {
+            root: dir.path(),
+            platform: &platform,
+            files: &files,
+            jobs: &jobs,
+            space: &fence_space,
+        };
+        let (fenced_job, fenced_file) = harness
+            .publish(
+                "trove.alpha",
+                "ft-1",
+                "f1.mp4",
+                b"fenced-video",
+                work_media_metadata("trove.alpha", "work:f1", "media:f1", "f1.mp4"),
+            )
+            .await;
+
+        let epoch1 = platform.promote_writer_epoch(None, "host-a").await.unwrap();
+        let peer_platform = weft_storage::Store::open(&url).await.unwrap();
+        let epoch2 = peer_platform
+            .promote_writer_epoch(Some(epoch1), "host-b")
+            .await
+            .unwrap();
+        peer_platform.close().await.unwrap();
+
+        let stale_fence = WriterFence::Active {
+            epoch: epoch1,
+            holder_id: "host-a".into(),
+        };
+        platform.set_writer_fence(stale_fence.clone());
+        store.set_writer_fence(stale_fence.clone());
+        owner
+            .storage(move |s| {
+                Box::pin(async move {
+                    s.set_writer_fence(stale_fence);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+
+        let fenced_err = Publications::new(&store, &platform, None)
+            .drain(&fence_lib, &jobs, &fenced_job)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(fenced_err, ProjectionFailure::Retry(Error::Fenced)),
+            "stale active writer epoch must map FailedPrecondition to Error::Fenced: {fenced_err:?}"
+        );
+        assert!(store.catalog_init.cached_version(fence_ws).is_none());
+        assert_eq!(store.catalog_init.in_flight_count(), 0);
+
+        // Update fence to active epoch2 -> subsequent drain initializes and projects cleanly.
+        let live_fence = WriterFence::Active {
+            epoch: epoch2,
+            holder_id: "host-b".into(),
+        };
+        platform.set_writer_fence(live_fence.clone());
+        store.set_writer_fence(live_fence.clone());
+        owner
+            .storage(move |s| {
+                Box::pin(async move {
+                    s.set_writer_fence(live_fence);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+
+        Publications::new(&store, &platform, None)
+            .drain(&fence_lib, &jobs, &fenced_job)
+            .await
+            .unwrap();
+        assert!(store.catalog_init.cached_version(fence_ws).is_some());
+        assert_eq!(
+            fence_lib
+                .catalog()
+                .works_for_file(&fenced_file)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Incompatible schema failure is never cached; after cleanup, init succeeds.
+        let repair_ws = "ws-repair-init";
+        let repair_lib = Library::local(owner.clone(), repair_ws);
+        let mut retired = SchemaSet::new("fixture:retired-before-init:v1");
+        retired.relation(
+            trove_core::library::catalog::WORK_FILE_RELATION,
+            &[WORK_TYPE],
+            &[FILE_TYPE],
+            ItemSchemaCardinality::Many,
+        );
+        let applied = repair_lib
+            .apply(
+                "fixture:retired-before-init:v1".into(),
+                None,
+                retired.mutations().unwrap(),
+            )
+            .await
+            .unwrap();
+        let retired_item_id = applied.created_items.values().next().unwrap().clone();
+        let err = store
+            .ensure_catalog_initialized(&repair_lib, "repair_test")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, connectrpc::ErrorCode::FailedPrecondition);
+        assert!(store.catalog_init.cached_version(repair_ws).is_none());
+
+        repair_lib
+            .apply(
+                "fixture:delete-retired-rel:v1".into(),
+                None,
+                vec![ItemMutation::Delete {
+                    item: ItemRef::Id(retired_item_id),
+                }],
+            )
+            .await
+            .unwrap();
+        store
+            .ensure_catalog_initialized(&repair_lib, "repair_test")
+            .await
+            .unwrap();
+        assert!(store.catalog_init.cached_version(repair_ws).is_some());
+
+        // 3. In-flight cancellation via reset_catalog_inits (demote/handoff) never caches
+        //    and lets the next generation initialize cleanly.
+        let cancel_ws = "ws-cancel-init";
+        let cancel_lib = Library::local(owner.clone(), cancel_ws);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_never_release_tx, never_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let never_release_rx = Arc::new(tokio::sync::Mutex::new(Some(never_release_rx)));
+        store
+            .catalog_init
+            .set_flight_hook(Some(Arc::new(move |_ws| {
+                let entered_tx = Arc::clone(&entered_tx);
+                let never_release_rx = Arc::clone(&never_release_rx);
+                Box::pin(async move {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = never_release_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                })
+            })));
+
+        let s = store.clone();
+        let l = Library::local(owner.clone(), cancel_ws);
+        let waiter =
+            tokio::spawn(async move { s.ensure_catalog_initialized(&l, "cancel_test").await });
+        entered_rx.await.unwrap();
+
+        store.reset_catalog_inits().await;
+        let canceled = waiter.await.unwrap().unwrap_err();
+        assert_eq!(canceled.code, connectrpc::ErrorCode::Canceled);
+        assert!(store.catalog_init.cached_version(cancel_ws).is_none());
+        assert_eq!(store.catalog_init.active_task_count(), 0);
+        assert_eq!(store.catalog_init.in_flight_count(), 0);
+
+        store.catalog_init.set_flight_hook(None);
+        store
+            .ensure_catalog_initialized(&cancel_lib, "cancel_recover")
+            .await
+            .unwrap();
+        assert!(store.catalog_init.cached_version(cancel_ws).is_some());
+
+        store.shutdown_catalog_inits().await;
+        drop((fence_lib, repair_lib, cancel_lib, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_init_shutdown_drains_in_flight_tasks_cleanly_with_zero_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("init-shutdown.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+
+        // Hold both in-flight tasks indefinitely so only coordinator shutdown can cancel them.
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        store.catalog_init.set_flight_hook(Some(Arc::new(move |ws| {
+            let entered_tx = entered_tx.clone();
+            Box::pin(async move {
+                let _ = entered_tx.send(ws);
+                futures::future::pending::<()>().await;
+            })
+        })));
+
+        // Task A: active waiter kept alive through shutdown.
+        let store_a = store.clone();
+        let lib_a = Library::local(owner.clone(), "ws-shutdown-a");
+        let waiter_a =
+            tokio::spawn(
+                async move { store_a.ensure_catalog_initialized(&lib_a, "waiter_a").await },
+            );
+
+        // Task B: waiter dropped immediately after flight starts (orphaned observe flight).
+        let store_b = store.clone();
+        let lib_b = Library::local(owner.clone(), "ws-shutdown-b");
+        let (drop_b_tx, drop_b_rx) = tokio::sync::oneshot::channel::<()>();
+        let waiter_b = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = drop_b_rx => {}
+                _ = store_b.ensure_catalog_initialized(&lib_b, "waiter_b") => {}
+            }
+        });
+
+        let mut entered = BTreeSet::new();
+        while entered.len() < 2 {
+            entered.insert(entered_rx.recv().await.unwrap());
+        }
+        assert_eq!(store.catalog_init.active_task_count(), 2);
+        assert_eq!(store.catalog_init.in_flight_count(), 2);
+
+        // Drop waiter B while its single-flight task stays active.
+        drop_b_tx.send(()).unwrap();
+        waiter_b.await.unwrap();
+        assert_eq!(store.catalog_init.active_task_count(), 2);
+
+        // Shutdown must cancel and drain BOTH tasks (active waiter + orphaned flight) cleanly.
+        store.shutdown_catalog_inits().await;
+        let err_a = waiter_a.await.unwrap().unwrap_err();
+        assert_eq!(err_a.code, connectrpc::ErrorCode::Canceled);
+        assert_eq!(store.catalog_init.active_task_count(), 0);
+        assert_eq!(store.catalog_init.in_flight_count(), 0);
+        assert!(store.catalog_init.cached_version("ws-shutdown-a").is_none());
+        assert!(store.catalog_init.cached_version("ws-shutdown-b").is_none());
+
+        // Post-shutdown calls fail immediately without spawning any tasks.
+        let lib_post = Library::local(owner.clone(), "ws-shutdown-a");
+        let post_err = store
+            .ensure_catalog_initialized(&lib_post, "post_shutdown")
+            .await
+            .unwrap_err();
+        assert_eq!(post_err.code, connectrpc::ErrorCode::Canceled);
+        assert_eq!(store.catalog_init.active_task_count(), 0);
+
+        drop((lib_post, store));
         owner.close().await.unwrap();
         Arc::try_unwrap(platform)
             .ok()

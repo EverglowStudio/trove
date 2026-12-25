@@ -1133,6 +1133,7 @@ impl Management {
         standby: bool,
     ) -> Arc<Self> {
         let plugins = registry.plugins.clone();
+        store.catalog_init.attach_platform(&platform);
         let routes_cell = std::sync::OnceLock::new();
         if let Some(routes) = routes {
             let _ = routes_cell.set(routes);
@@ -1565,6 +1566,7 @@ impl Management {
         if let Some(generation) = draining_gen {
             generation.drain().await;
         }
+        self.store.reset_catalog_inits().await;
         self.close_enrichment().await;
 
         let step_result: Result<HandoffQuiesceSummary> = async {
@@ -1763,6 +1765,7 @@ impl Management {
         if let Some(generation) = prior_gen {
             generation.drain().await;
         }
+        self.store.reset_catalog_inits().await;
 
         // Clear stale in-memory caches and hydrate persisted SQL provider holds
         // so 429 / Retry-After deadlines from previous generations stay enforced.
@@ -1921,6 +1924,7 @@ impl Management {
         if let Some(generation) = draining_gen {
             generation.drain().await;
         }
+        self.store.reset_catalog_inits().await;
         self.close_enrichment().await;
         self.clear_adopted_claims();
         self.store.clear_adopted_state();
@@ -4374,6 +4378,7 @@ impl Management {
         for execution in executions {
             self.join_owned(execution.done).await;
         }
+        self.store.shutdown_catalog_inits().await;
         let mut failures = self.failures.lock().expect("management failure");
         let slot = if shutdown {
             &mut failures.shutdown

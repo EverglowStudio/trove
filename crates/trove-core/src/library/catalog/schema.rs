@@ -37,11 +37,59 @@ const RETIRED_CATALOG_RELATIONS: &[&str] = &[WORK_FILE_RELATION, "trove:related_
 // identify a declaration. Preserve duplicates so conflicts cannot be masked.
 type Definitions = BTreeMap<(String, String), Vec<(String, serde_json::Value)>>;
 
+enum ReadDefinitionsOutcome {
+    Snapshot {
+        definitions: Definitions,
+        version: ItemReadVersion,
+        pages_read: u32,
+    },
+    VersionDrift {
+        pages_read: u32,
+    },
+}
+
+struct VerifiedDefinitions {
+    definitions: Definitions,
+    version: ItemReadVersion,
+    pages_read: u32,
+    retries: u32,
+}
+
+/// Exact snapshot version and scan telemetry produced by a verified v4 compatibility check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SchemaCheckReport {
+    pub(super) version: ItemReadVersion,
+    pub(super) pages_read: u32,
+    pub(super) retries: u32,
+}
+
 async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
+    definitions_with_version(library)
+        .await
+        .map(|verified| verified.definitions)
+}
+
+async fn definitions_with_version(library: &Library) -> Result<VerifiedDefinitions, ConnectError> {
     // A page is a snapshot. Restart once if a write split the declaration set.
-    for _ in 0..2 {
-        if let Some(definitions) = read_definitions(library).await? {
-            return Ok(definitions);
+    let mut total_pages = 0u32;
+    for attempt in 0..2u32 {
+        match read_definitions(library).await? {
+            ReadDefinitionsOutcome::Snapshot {
+                definitions,
+                version,
+                pages_read,
+            } => {
+                total_pages = total_pages.saturating_add(pages_read);
+                return Ok(VerifiedDefinitions {
+                    definitions,
+                    version,
+                    pages_read: total_pages,
+                    retries: attempt,
+                });
+            }
+            ReadDefinitionsOutcome::VersionDrift { pages_read } => {
+                total_pages = total_pages.saturating_add(pages_read);
+            }
         }
     }
     Err(ConnectError::aborted(
@@ -49,13 +97,15 @@ async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
     ))
 }
 
-async fn read_definitions(library: &Library) -> Result<Option<Definitions>, ConnectError> {
+async fn read_definitions(library: &Library) -> Result<ReadDefinitionsOutcome, ConnectError> {
     let mut definitions = Definitions::new();
     let mut version = None;
+    let mut pages_read = 0u32;
     // Schema kinds are mutually exclusive. Each lookup can use the type index.
     for kind in [TYPE_SCHEMA_TYPE, RELATION_SCHEMA_TYPE, PROPERTY_SCHEMA_TYPE] {
         let mut after = String::new();
         loop {
+            pages_read = pages_read.saturating_add(1);
             let page = library
                 .query_page(ItemQueryPageRequest {
                     query: ItemQuery {
@@ -73,7 +123,7 @@ async fn read_definitions(library: &Library) -> Result<Option<Definitions>, Conn
                 })
                 .await?;
             if version.as_ref().is_some_and(|v| v != &page.version) {
-                return Ok(None);
+                return Ok(ReadDefinitionsOutcome::VersionDrift { pages_read });
             }
             version = Some(page.version);
             for (entry, properties) in page.page.entries.into_iter().zip(page.properties) {
@@ -112,7 +162,13 @@ async fn read_definitions(library: &Library) -> Result<Option<Definitions>, Conn
             after = page.page.through;
         }
     }
-    Ok(Some(definitions))
+    let version =
+        version.ok_or_else(|| ConnectError::internal("missing schema definition version"))?;
+    Ok(ReadDefinitionsOutcome::Snapshot {
+        definitions,
+        version,
+        pages_read,
+    })
 }
 
 /// Each durable command creates all its declarations together. Keep their
@@ -235,21 +291,90 @@ async fn similarity_ready(
 }
 
 pub(super) async fn assert_v4_compatible(library: &Library) -> Result<(), ConnectError> {
-    let existing = definitions(library).await?;
+    assert_v4_compatible_verified(library).await.map(|_| ())
+}
+
+pub(super) async fn assert_v4_compatible_verified(
+    library: &Library,
+) -> Result<SchemaCheckReport, ConnectError> {
+    let verified = definitions_with_version(library).await?;
+    let existing = &verified.definitions;
     if RETIRED_CATALOG_RELATIONS
         .iter()
         .any(|name| existing.contains_key(&(RELATION_SCHEMA_TYPE.into(), (*name).into())))
     {
         return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
     }
-    installed_items(&existing, schema().mutations()?, INCOMPATIBLE_CATALOG)?;
+    installed_items(existing, schema().mutations()?, INCOMPATIBLE_CATALOG)?;
     installed_items(
-        &existing,
+        existing,
         work_references().mutations()?,
         INCOMPATIBLE_CATALOG,
     )?;
-    similarity_ready(library, &existing, true).await?;
-    Ok(())
+    similarity_ready(library, existing, true).await?;
+    Ok(SchemaCheckReport {
+        version: verified.version,
+        pages_read: verified.pages_read,
+        retries: verified.retries,
+    })
+}
+
+/// Walk bounded committed change summaries in `(from, expected]` on `store` and
+/// verify whether any commit mutated schema definitions. Always fails closed when
+/// epochs differ, summaries are unavailable/compacted, or the page bound is reached.
+pub async fn check_definitions_unchanged_in_store(
+    store: &weft_storage::Store,
+    space: &ItemSpaceKey,
+    from: &ItemReadVersion,
+    expected: &ItemReadVersion,
+    max_pages: usize,
+) -> DefinitionsUnchangedOutcome {
+    if from == expected {
+        return DefinitionsUnchangedOutcome::Unchanged { pages: 0 };
+    }
+    if from.epoch.is_empty()
+        || from.epoch != expected.epoch
+        || from.change_head > expected.change_head
+    {
+        return DefinitionsUnchangedOutcome::Unavailable { pages: 0 };
+    }
+    let mut cursor = from.clone();
+    let mut pages = 0u32;
+    while cursor != *expected {
+        if pages as usize >= max_pages {
+            return DefinitionsUnchangedOutcome::Unavailable { pages };
+        }
+        pages = pages.saturating_add(1);
+        match store
+            .item_change_summary_window_through_filtered(
+                space,
+                &cursor,
+                expected,
+                expected.change_head,
+                |_| false,
+            )
+            .await
+        {
+            Ok(Some(page)) => {
+                if page.summary.definitions_changed {
+                    return DefinitionsUnchangedOutcome::DefinitionsChanged { pages };
+                }
+                if page.through.epoch != expected.epoch
+                    || page.through.change_head <= cursor.change_head
+                    || page.through.change_head > expected.change_head
+                {
+                    return DefinitionsUnchangedOutcome::Unavailable { pages };
+                }
+                cursor = page.through;
+            }
+            Ok(None) => return DefinitionsUnchangedOutcome::Unavailable { pages },
+            Err(weft_storage::items::ItemError::StaleVersion) => {
+                return DefinitionsUnchangedOutcome::StaleVersion { pages };
+            }
+            Err(_) => return DefinitionsUnchangedOutcome::Unavailable { pages },
+        }
+    }
+    DefinitionsUnchangedOutcome::Unchanged { pages }
 }
 
 /// Check the complete current similarity contract without mutating the workspace.

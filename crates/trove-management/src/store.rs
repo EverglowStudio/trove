@@ -3,6 +3,7 @@ mod browser_credential;
 #[cfg(test)]
 mod browser_credential_contract;
 mod browser_watch;
+pub(crate) mod catalog_init;
 mod credential;
 #[cfg(test)]
 mod credential_contract;
@@ -112,6 +113,7 @@ pub struct ManagementStore {
     pub(crate) adopted_subscriptions:
         std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     pub(crate) body_conflict_resolution_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) catalog_init: std::sync::Arc<catalog_init::CatalogInitCoordinator>,
     clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
     #[cfg(test)]
     pub(crate) background_auto_cancel_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -243,6 +245,7 @@ impl ManagementStore {
             paid_inventory: Default::default(),
             inventory_wake: Default::default(),
             body_conflict_resolution_epoch: Default::default(),
+            catalog_init: Default::default(),
             clock: system_clock(),
             #[cfg(test)]
             background_auto_cancel_paused: Default::default(),
@@ -313,6 +316,7 @@ impl ManagementStore {
             paid_inventory: Default::default(),
             inventory_wake: Default::default(),
             body_conflict_resolution_epoch: Default::default(),
+            catalog_init: Default::default(),
             clock: system_clock(),
             #[cfg(test)]
             background_auto_cancel_paused: Default::default(),
@@ -375,6 +379,7 @@ impl ManagementStore {
             poll_connection: platform.read_connection().clone(),
             writer_fence: platform.writer_fence_handle(),
             publication_jobs: Some(weft_ingest::jobs::JobStore::new(&platform)),
+            catalog_init: catalog_init::CatalogInitCoordinator::with_platform(&platform),
             platform: Some(platform),
             node_id,
         })

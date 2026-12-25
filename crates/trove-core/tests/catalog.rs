@@ -1491,3 +1491,116 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn initialize_verified_proves_version_tracks_definition_changes_and_fails_closed() {
+    use trove_core::library::ItemReadVersion;
+    use weft_core::items::schema::SchemaSet;
+
+    let temp = tempfile::tempdir().unwrap();
+    let database = format!("sqlite:{}", temp.path().join("verified.db").display());
+    let owner = Owner::open(&database).await.unwrap();
+    let library = Library::local(owner.clone(), "verified-init-ws");
+    let catalog = library.catalog();
+
+    // 1. Fresh install writes all schema commands and re-verifies post-apply state.
+    let first = catalog.initialize_verified().await.unwrap();
+    assert_eq!(first.result.created_items.len(), 82);
+    assert!(first.result.receipt.applied && first.result.receipt.durable);
+    assert!(!first.result.receipt.duplicate);
+    assert!(first.stats.reverified);
+    assert!(first.stats.definition_pages >= 6);
+    assert!(!first.verified_at.epoch.is_empty());
+    let state_after_first = ItemReadVersion::from(&library.state().await.unwrap());
+    assert_eq!(first.verified_at, state_after_first);
+
+    // 2. Idempotent repeat with no intervening writes avoids post-apply rescan.
+    let second = catalog.initialize_verified().await.unwrap();
+    assert!(second.result.receipt.duplicate);
+    assert_eq!(second.result.created_items, first.result.created_items);
+    assert!(!second.stats.reverified);
+    assert_eq!(second.stats.definition_pages, 3);
+    assert_eq!(second.stats.summary_pages, 0);
+    assert_eq!(second.verified_at, first.verified_at);
+
+    // 3. Non-definition writes keep `definitions_unchanged_since` proving `Unchanged`.
+    catalog
+        .create(
+            "verified-init-work-1".into(),
+            record(WORK_TYPE, "Work One", "work-1"),
+        )
+        .await
+        .unwrap();
+    let after_work = ItemReadVersion::from(&library.state().await.unwrap());
+    assert!(after_work.change_head > first.verified_at.change_head);
+    assert!(matches!(
+        catalog
+            .definitions_unchanged_since(&first.verified_at, &after_work, 32)
+            .await
+            .unwrap(),
+        DefinitionsUnchangedOutcome::Unchanged { pages } if pages >= 1
+    ));
+
+    // 4. Compatible definition write sets `DefinitionsChanged`, and verified init advances cleanly.
+    let mut custom_schema = SchemaSet::new("fixture:custom-prop:v1");
+    custom_schema.property(
+        "fixture:extra_note",
+        ItemSchemaValueType::String,
+        ItemSchemaCardinality::One,
+        false,
+    );
+    library
+        .apply(
+            "fixture:custom-prop:v1".into(),
+            None,
+            custom_schema.mutations().unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_custom_def = ItemReadVersion::from(&library.state().await.unwrap());
+    assert!(matches!(
+        catalog
+            .definitions_unchanged_since(&after_work, &after_custom_def, 32)
+            .await
+            .unwrap(),
+        DefinitionsUnchangedOutcome::DefinitionsChanged { pages } if pages >= 1
+    ));
+    let third = catalog.initialize_verified().await.unwrap();
+    assert_eq!(third.verified_at, after_custom_def);
+
+    // 5. Injecting a retired relation (`trove:file`) invalidates summary checks and
+    //    rejects `initialize_verified` with FailedPrecondition before emitting any write.
+    let mut retired = SchemaSet::new("fixture:retired-rel:v1");
+    retired.relation(
+        WORK_FILE_RELATION,
+        &[WORK_TYPE],
+        &[FILE_TYPE],
+        ItemSchemaCardinality::Many,
+    );
+    library
+        .apply(
+            "fixture:retired-rel:v1".into(),
+            None,
+            retired.mutations().unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_retired = ItemReadVersion::from(&library.state().await.unwrap());
+    assert!(matches!(
+        catalog
+            .definitions_unchanged_since(&after_custom_def, &after_retired, 32)
+            .await
+            .unwrap(),
+        DefinitionsUnchangedOutcome::DefinitionsChanged { pages } if pages >= 1
+    ));
+    let err = catalog.initialize_verified().await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::FailedPrecondition);
+    assert_eq!(
+        ItemReadVersion::from(&library.state().await.unwrap()),
+        after_retired,
+        "incompatible schema rejection must not emit any write"
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
