@@ -501,7 +501,19 @@ impl ManagementStore {
                     .cloned()
                     .unwrap_or((None, None));
                 let library = self.library(&row.workspace_id)?;
-                let initialize = initialized.insert(row.workspace_id.clone());
+                if !initialized.contains(&row.workspace_id) {
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => return Err(Error::Closed),
+                        result = Box::pin(self.ensure_catalog_initialized(
+                            &library,
+                            "account_inventory_publication",
+                        )) => {
+                            result.map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
+                        }
+                    }
+                    initialized.insert(row.workspace_id.clone());
+                }
                 // The intent and its draft are pinned by the private transaction.
                 let command =
                     p::digest(&("trove.inventory.ensure.v1", &batch, &row.target))?.to_hex();
@@ -510,11 +522,6 @@ impl ManagementStore {
                 // polling stack, and join it before acknowledging this row.
                 let (item, created) = tokio::spawn(async move {
                     let catalog = library.catalog();
-                    if initialize {
-                        Box::pin(catalog.initialize())
-                            .await
-                            .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
-                    }
                     Box::pin(catalog.ensure_subscription_outcome(command, ensured_draft))
                         .await
                         .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))
@@ -625,15 +632,22 @@ impl ManagementStore {
                 return Err(Error::Closed);
             }
             let library = self.library(&assoc.workspace_id)?;
-            let initialize = initialized.insert(assoc.workspace_id.clone());
+            if !initialized.contains(&assoc.workspace_id) {
+                tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => return Err(Error::Closed),
+                    result = Box::pin(self.ensure_catalog_initialized(
+                        &library,
+                        "account_inventory_publication",
+                    )) => {
+                        result.map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
+                    }
+                }
+                initialized.insert(assoc.workspace_id.clone());
+            }
             let item_id = assoc.item_id.clone();
             let live = tokio::spawn(async move {
                 let catalog = library.catalog();
-                if initialize {
-                    Box::pin(catalog.initialize())
-                        .await
-                        .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
-                }
                 match Box::pin(catalog.subscription(item_id)).await {
                     Ok(item) => Ok(Some(item)),
                     Err(error) if error.code == connectrpc::ErrorCode::NotFound => Ok(None),
