@@ -5379,10 +5379,13 @@ async fn e05_scale_benchmark_1m_items_inner() {
     // Benchmark 4: Incremental Post-Rating & Post-Import Delta Refresh +
     // Concurrent Imports During 100-Page Scrolling (ZERO Full Cold Rebuilds!)
     // ========================================================================
+    // Recent Imports uses the SQLite RecentFacts fast path (0 full Work builds),
+    // `rated` builds the rating-filtered Work projection (1), Benchmark 2b builds
+    // the unfiltered Work projection (2), and `similar` builds the Similar projection (3).
     let proj_before_inc = node.service.projection_stats();
     assert_eq!(
-        proj_before_inc.full_builds, 2,
-        "only 1 Works + 1 Similar cold build before incremental benchmarks"
+        proj_before_inc.full_builds, 3,
+        "only 1 filtered Rated + 1 unfiltered Works + 1 Similar cold build before incremental benchmarks"
     );
 
     // 4a) 20 rounds of post-rating incremental delta refresh on real CRDT Works in the 1M-item DB:
