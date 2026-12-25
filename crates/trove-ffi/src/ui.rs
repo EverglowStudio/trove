@@ -4,7 +4,8 @@
 //! `trove_management` drivers across Swift (Mac Catalyst / iOS) and WASM hosts while keeping
 //! business state, optimistic concurrency, cancellation, persistence, and close drains in Rust.
 
-mod adjacent;
+// Generated Node/Wasm hosts refer to the defining modules of exported records.
+pub mod adjacent;
 pub mod coordinator;
 pub mod diagnostics;
 pub mod portable_management;
