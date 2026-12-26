@@ -143,6 +143,16 @@ impl TroveMediaBrowser {
     /// new trust decision can be supplied by a media source or a script.
     pub async fn paired_files(&self, pairing_id: String, all: bool) -> Result<(), LibraryError> {
         let ticket = self.lock().begin()?;
+        let peer = self.paired_library(pairing_id).await?;
+        self.list_saved(ticket, peer, String::new(), all).await
+    }
+}
+
+impl TroveMediaBrowser {
+    pub(super) async fn paired_library(
+        &self,
+        pairing_id: String,
+    ) -> Result<Arc<TroveLibrary>, LibraryError> {
         if self.library.is_remote_media() || self.library.is_closed() {
             return Err(LibraryError::Unsupported);
         }
@@ -171,11 +181,9 @@ impl TroveMediaBrowser {
                 peer
             }
         };
-        self.list_saved(ticket, peer, String::new(), all).await
+        Ok(peer)
     }
-}
 
-impl TroveMediaBrowser {
     async fn local_page(&self, all: bool) -> Result<(), LibraryError> {
         if cfg!(target_os = "tvos") || self.library.is_remote_media() {
             return Err(LibraryError::Unsupported);

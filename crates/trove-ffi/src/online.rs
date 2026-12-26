@@ -1,5 +1,7 @@
 //! Native browser projections. UI handles contain no media URL, credentials or byte payload.
 pub mod metadata;
+pub mod nas;
+pub use nas::*;
 #[cfg(target_vendor = "apple")]
 pub mod metal;
 pub use metadata::*;
@@ -268,6 +270,7 @@ struct ParentPage {
 
 #[derive(Default)]
 struct Browser {
+    imports: std::sync::Weak<TroveNasImports>,
     collection: Option<Arc<Entry>>,
     show_all_downloads: bool,
     saved_origin: Option<Arc<TroveLibrary>>,
@@ -896,6 +899,10 @@ impl TroveMediaBrowser {
     }
 
     async fn finish_close(&self) -> bool {
+        let imports = self.lock().imports.upgrade();
+        if let Some(imports) = imports {
+            imports.close().await;
+        }
         *self.authority.0.write().await = true;
         let mut store = self.store.lock().await;
         let (plugins, sessions) = {

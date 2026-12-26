@@ -1,0 +1,290 @@
+//! An explicit, short-lived management session for an already paired library.
+//! Only the server can resolve a ticket to an approved local feed and transfer.
+
+use super::{LibraryError, TroveLibrary, TroveMediaBrowser, catalog_task};
+use rust_runtime::BoxStream;
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use tokio::sync::{Mutex, watch};
+use trove_management::api::{self, ManagementServiceClient};
+use weft_core::{CancellationToken, transport::Transport};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum NasImportPhase {
+    Available,
+    Pending,
+    Published,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct NasImportEpisode {
+    pub title: String,
+    pub season: u32,
+    pub number: u32,
+    pub phase: NasImportPhase,
+}
+
+#[derive(Clone, Debug, Default, uniffi::Record)]
+pub struct NasImportPage {
+    pub revision: u64,
+    pub episodes: Vec<NasImportEpisode>,
+}
+
+struct Choice {
+    subscription: String,
+    ticket: String,
+    episode: NasImportEpisode,
+}
+
+impl TryFrom<api::MediaImport> for Choice {
+    type Error = LibraryError;
+
+    fn try_from(row: api::MediaImport) -> Result<Self, Self::Error> {
+        let phase = match row.state.as_str() {
+            "available" => NasImportPhase::Available,
+            "pending" => NasImportPhase::Pending,
+            "published" => NasImportPhase::Published,
+            "failed" => NasImportPhase::Failed,
+            _ => return Err(LibraryError::Integrity),
+        };
+        if [&row.subscription, &row.ticket, &row.title]
+            .into_iter()
+            .any(|s| s.trim().is_empty() || s.len() > 1024 || s.chars().any(char::is_control))
+        {
+            return Err(LibraryError::Integrity);
+        }
+        Ok(Self {
+            subscription: row.subscription,
+            ticket: row.ticket,
+            episode: NasImportEpisode {
+                title: row.title,
+                season: row.season,
+                number: row.number,
+                phase,
+            },
+        })
+    }
+}
+
+#[derive(Default)]
+struct Page {
+    revision: u64,
+    choices: Vec<Choice>,
+}
+
+impl Page {
+    fn replace(&mut self, values: Vec<api::MediaImport>) -> Result<(), LibraryError> {
+        if values.len() > 256 {
+            return Err(LibraryError::Integrity);
+        }
+        let choices = values
+            .into_iter()
+            .map(Choice::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut seen = BTreeSet::new();
+        if choices
+            .iter()
+            .any(|row| !seen.insert((&row.subscription, &row.ticket)))
+        {
+            return Err(LibraryError::Integrity);
+        }
+        self.choices = choices;
+        Ok(())
+    }
+
+    fn reserve(&mut self, revision: u64, index: u32) -> Result<&Choice, LibraryError> {
+        if self.revision != revision {
+            return Err(LibraryError::VersionChanged);
+        }
+        let row = self
+            .choices
+            .get(index as usize)
+            .ok_or(LibraryError::InvalidInput)?;
+        if row.episode.phase != NasImportPhase::Available {
+            return Err(LibraryError::NotReady);
+        }
+        // Invalidate the UI revision before dispatch. An interrupted write
+        // requires a read of the NAS receipt, never an automatic resubmission.
+        self.revision = self.revision.checked_add(1).ok_or(LibraryError::Busy)?;
+        Ok(row)
+    }
+
+    fn record(&mut self, index: usize, value: api::MediaImport) -> Result<(), LibraryError> {
+        let expected = &mut self.choices[index];
+        let result = Choice::try_from(value)?;
+        if result.ticket != expected.ticket
+            || result.subscription != expected.subscription
+            || result.episode.title != expected.episode.title
+            || result.episode.season != expected.episode.season
+            || result.episode.number != expected.episode.number
+            || result.episode.phase == NasImportPhase::Available
+        {
+            return Err(LibraryError::Integrity);
+        }
+        *expected = result;
+        Ok(())
+    }
+}
+
+struct Access {
+    client: ManagementServiceClient<Transport>,
+    page: Page,
+}
+
+#[derive(uniffi::Object)]
+pub struct TroveNasImports {
+    library: Arc<TroveLibrary>,
+    access: Mutex<Option<Access>>,
+    stop: CancellationToken,
+    tx: watch::Sender<NasImportPage>,
+}
+
+#[uniffi::export]
+impl TroveMediaBrowser {
+    /// A Library pairing alone never confers NAS administration rights.
+    pub async fn paired_imports(
+        &self,
+        pairing_id: String,
+        management_token: String,
+    ) -> Result<Arc<TroveNasImports>, LibraryError> {
+        let browser = self.clone();
+        catalog_task(move || async move {
+            let library = browser.paired_library(pairing_id).await?;
+            library.verify_pairing_live().await?;
+            let client = trove_host::browser_capture::paired_management_client(
+                library.client(),
+                &management_token,
+            )
+            .map_err(|_| LibraryError::InvalidInput)?;
+            drop(management_token);
+            let service = Arc::new(TroveNasImports {
+                stop: library.media_stop().child_token(),
+                library,
+                access: Mutex::new(Some(Access {
+                    client,
+                    page: Page::default(),
+                })),
+                tx: watch::channel(NasImportPage::default()).0,
+            });
+            {
+                let mut state = browser.lock();
+                if state.closed {
+                    return Err(LibraryError::Closed);
+                }
+                if state
+                    .imports
+                    .upgrade()
+                    .is_some_and(|s| !s.stop.is_cancelled())
+                {
+                    return Err(LibraryError::Busy);
+                }
+                state.imports = Arc::downgrade(&service);
+            }
+            service.exchange(None).await?;
+            Ok(service)
+        })
+        .await
+    }
+}
+
+impl TroveNasImports {
+    async fn exchange(&self, selection: Option<(u64, u32)>) -> Result<(), LibraryError> {
+        let mut guard = self.access.try_lock().map_err(|_| LibraryError::Busy)?;
+        let access = guard.as_mut().ok_or(LibraryError::Closed)?;
+        let result = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err(LibraryError::Closed),
+            result = tokio::time::timeout(Duration::from_secs(15), self.send(access, selection)) => {
+                result.unwrap_or(Err(LibraryError::Unavailable))
+            }
+        };
+        if matches!(
+            result,
+            Err(LibraryError::Closed | LibraryError::PermissionDenied)
+        ) {
+            self.stop.cancel();
+            guard.take();
+        }
+        result
+    }
+
+    async fn send(
+        &self,
+        access: &mut Access,
+        selection: Option<(u64, u32)>,
+    ) -> Result<(), LibraryError> {
+        let workspace_id = self.library.workspace_id().to_string();
+        self.library.verify_pairing_live().await?;
+        let page = &mut access.page;
+        if let Some((revision, index)) = selection {
+            let row = page.reserve(revision, index)?;
+            let request = api::RequestMediaImportRequest {
+                workspace_id,
+                subscription: row.subscription.clone(),
+                ticket: row.ticket.clone(),
+                ..Default::default()
+            };
+            let receipt = access
+                .client
+                .request_media_import(request)
+                .await?
+                .into_owned();
+            page.record(index as usize, receipt)?;
+        } else {
+            let query = api::ListMediaImportsRequest {
+                workspace_id,
+                ..Default::default()
+            };
+            let list = access.client.list_media_imports(query).await?.into_owned();
+            page.replace(list.candidates)?;
+        }
+        self.library.verify_pairing_live().await?;
+        page.revision = page.revision.checked_add(1).ok_or(LibraryError::Busy)?;
+        self.tx.send_replace(NasImportPage {
+            revision: page.revision,
+            episodes: page.choices.iter().map(|v| v.episode.clone()).collect(),
+        });
+        Ok(())
+    }
+}
+
+#[uniffi::export]
+impl TroveNasImports {
+    pub fn states(&self) -> BoxStream<'static, Result<NasImportPage, LibraryError>> {
+        let mut rx = self.tx.subscribe();
+        rx.mark_changed();
+        let stop = self.stop.clone();
+        let library = self.library.clone();
+        Box::pin(futures::stream::unfold(
+            (rx, stop, library),
+            |(mut rx, stop, library)| async move {
+                let result = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return None,
+                    value = rx.changed() => {
+                        value.ok()?;
+                        let value = rx.borrow_and_update().clone();
+                        library.verify_pairing_live().await.map(|_| value)
+                    },
+                };
+                if result.is_err() {
+                    stop.cancel();
+                }
+                Some((result, (rx, stop, library)))
+            },
+        ))
+    }
+
+    pub async fn reload(self: Arc<Self>) -> Result<(), LibraryError> {
+        catalog_task(move || async move { self.exchange(None).await }).await
+    }
+
+    pub async fn request(self: Arc<Self>, revision: u64, index: u32) -> Result<(), LibraryError> {
+        catalog_task(move || async move { self.exchange(Some((revision, index))).await }).await
+    }
+
+    pub async fn close(&self) {
+        self.stop.cancel();
+        self.access.lock().await.take();
+    }
+}
