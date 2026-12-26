@@ -24,6 +24,9 @@ _CACHE_ENV_EXACT = frozenset({
     "IPHONEOS_DEPLOYMENT_TARGET",
     "IPHONESIMULATOR_DEPLOYMENT_TARGET",
     "MACOSX_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET",
+    "LIBCLANG_PATH",
+    "BINDGEN_EXTRA_CLANG_ARGS",
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "RUSTC",
@@ -44,6 +47,7 @@ _CACHE_ENV_PREFIXES = (
     "CARGO_PROFILE_RELEASE_",
     "CARGO_TARGET_",
     "CARGO_UNSTABLE_",
+    "BINDGEN_EXTRA_CLANG_ARGS_",
     "CC_",
     "CXX_",
     "AR_",
@@ -57,10 +61,12 @@ _CACHE_ENV_EXCLUDE = frozenset({
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_BUILD_DIR",
 })
-_TARGET_SDKS = {
+TARGET_SDKS = {
     "aarch64-apple-ios-sim": "iphonesimulator",
     "aarch64-apple-ios-macabi": "macosx",
     "aarch64-apple-ios": "iphoneos",
+    "aarch64-apple-tvos": "appletvos",
+    "aarch64-apple-tvos-sim": "appletvsimulator",
 }
 _CACHE_KEY_RE = re.compile(r"[0-9a-f]{64}")
 _RENAME_SWAP = 0x00000002
@@ -326,7 +332,7 @@ def toolchain_identity(targets: list[str] | tuple[str, ...], env: dict[str, str]
     }
     if sys.platform == "darwin":
         info["swiftc"] = output(["xcrun", "swiftc", "--version"], env=env)
-        sdks = sorted({_TARGET_SDKS[target] for target in targets if target in _TARGET_SDKS})
+        sdks = sorted({TARGET_SDKS[target] for target in targets if target in TARGET_SDKS})
         info["sdks"] = {sdk: output(["xcrun", "--sdk", sdk, "--show-sdk-version"], env=env) for sdk in sdks}
     return info
 

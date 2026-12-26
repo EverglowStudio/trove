@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import time
 
 from apple_sources import (
     ROOT,
+    TARGET_SDKS,
     atomic_replace_dir,
     build_generator,
     checkout_bindings_lock,
@@ -37,7 +39,51 @@ OUT = ROOT / ".artifacts/apple"
 PACKAGE = OUT / "bindings/artifacts/apple"
 REPORT = OUT / "bindings.json"
 TARGETS = ("aarch64-apple-ios-sim", "aarch64-apple-ios-macabi")
-PLATFORMS = {"simulator": "IOSSIMULATOR", "maccatalyst": "MACCATALYST", "device": "IOS"}
+TV_TARGETS = ("aarch64-apple-tvos", "aarch64-apple-tvos-sim")
+SLICES = {
+    ("ios", "simulator"): TARGETS[0],
+    ("ios", "maccatalyst"): TARGETS[1],
+    ("ios", "device"): "aarch64-apple-ios",
+    ("tvos", "device"): TV_TARGETS[0],
+    ("tvos", "simulator"): TV_TARGETS[1],
+}
+PLATFORMS = {
+    TARGETS[0]: "IOSSIMULATOR",
+    TARGETS[1]: "MACCATALYST",
+    "aarch64-apple-ios": "IOS",
+    TV_TARGETS[0]: "TVOS",
+    TV_TARGETS[1]: "TVOSSIMULATOR",
+}
+DESTINATIONS = {
+    "simulator": (TARGETS[0], "iOS Simulator"),
+    "catalyst": (TARGETS[1], "macOS,variant=Mac Catalyst"),
+    "tvos": (TV_TARGETS[0], "tvOS"),
+    "tvos-simulator": (TV_TARGETS[1], "tvOS Simulator"),
+}
+
+
+def binding_targets(args) -> list[str]:
+    targets = list(TARGETS)
+    if args.device_slice:
+        targets.append("aarch64-apple-ios")
+    if getattr(args, "tvos", False):
+        targets.extend(TV_TARGETS)
+    return targets
+
+
+def bindgen_environment(targets: list[str], env: dict) -> None:
+    # A single artifacts invocation runs Cargo for multiple SDKs. Keep clang
+    # flags target-specific so host tools never inherit a mobile sysroot.
+    clang = Path(output(["xcrun", "--find", "clang"], env=env))
+    env["LIBCLANG_PATH"] = str(clang.parent.parent / "lib")
+    for target in targets:
+        sdk = TARGET_SDKS[target]
+        xcrun = ["xcrun", "--sdk", sdk]
+        sysroot = output([*xcrun, "--show-sdk-path"], env=env)
+        resource = output([*xcrun, "clang", "-print-resource-dir"], env=env)
+        env[f"BINDGEN_EXTRA_CLANG_ARGS_{target}"] = shlex.join(
+            ["-isysroot", sysroot, "-resource-dir", resource]
+        )
 
 
 def write(path: Path, data: dict) -> None:
@@ -128,19 +174,20 @@ def run(argv: list, evidence: Path, name: str, *, env: dict, cwd: Path = ROOT) -
     return (evidence / (name + ".log")).read_text()
 
 
-def check_binary(binary: Path, variant: str) -> None:
+def check_binary(binary: Path, target: str) -> None:
     if not binary.is_file():
         raise RuntimeError(f"缺少原生制品：{binary}")
     actual = output(["xcrun", "vtool", "-show-build", str(binary)])
-    if not re.search(r"\bplatform\s+" + PLATFORMS[variant] + r"\b", actual):
-        raise RuntimeError(f"制品平台错误（需要 {variant}）：{binary}\n{actual}")
+    if not re.search(r"\bplatform\s+" + PLATFORMS[target] + r"\b", actual):
+        raise RuntimeError(f"制品平台错误（需要 {target}）：{binary}\n{actual}")
 
 
-def check_package(package: Path) -> dict:
+def check_package(package: Path, targets: list[str] | None = None) -> dict:
     manifest = package / "Package.swift"
-    if not manifest.is_file() or "TroveFfiApple" not in manifest.read_text():
+    text = manifest.read_text() if manifest.is_file() else ""
+    if "TroveFfiApple" not in text:
         raise RuntimeError("需要 trove-ffi 真实生成的 TroveFfiApple Swift package")
-    if ".macCatalyst(" not in manifest.read_text():
+    if ".macCatalyst(" not in text:
         raise RuntimeError("生成的 Swift package 缺少 macCatalyst 平台声明")
     frameworks = list(package.glob("*.xcframework"))
     if len(frameworks) != 1:
@@ -150,15 +197,20 @@ def check_package(package: Path) -> dict:
     found = set()
     for library in libraries:
         variant = library.get("SupportedPlatformVariant", "device")
-        if library["SupportedPlatform"] != "ios" or variant not in PLATFORMS:
-            raise RuntimeError("Apple 包包含非 iOS/Catalyst slice")
+        target = SLICES.get((library["SupportedPlatform"], variant))
+        if target is None or target in found:
+            raise RuntimeError(f"未知或重复的 Apple slice：{library['LibraryIdentifier']}")
         if "arm64" not in library["SupportedArchitectures"]:
-            raise RuntimeError(f"{variant} slice 缺少 arm64")
+            raise RuntimeError(f"{target} slice 缺少 arm64")
         framework = frameworks[0] / library["LibraryIdentifier"] / library["LibraryPath"]
-        check_binary(framework / framework.stem, variant)
-        found.add(variant)
-    if not {"simulator", "maccatalyst"}.issubset(found):
+        check_binary(framework / framework.stem, target)
+        found.add(target)
+    if not found.issuperset(TARGETS):
         raise RuntimeError("需要真实 simulator 与 macabi 两种 slice")
+    if found.intersection(TV_TARGETS) and (not found.issuperset(TV_TARGETS) or ".tvOS(" not in text):
+        raise RuntimeError("需要 tvOS 平台声明、真机及模拟器 slice")
+    if targets is not None and found != set(targets):
+        raise RuntimeError(f"生成包与请求的目标不一致：{sorted(found ^ set(targets))}")
     return {"libraries": libraries, "sha256": hashes(package)}
 
 
@@ -174,7 +226,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
             write(evidence / "inputs-before.json", inputs)
             target = str(owned_target(before["cargo_target_directory"]))
             env.update(CARGO_TARGET_DIR=target, WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=target)
-            targets = [*TARGETS, *(["aarch64-apple-ios"] if args.device_slice else [])]
+            targets = binding_targets(args)
             cache_identity = shareable_cache_identity(before, targets, env)
             cache_key = shareable_cache_key(cache_identity)
             cache_dir = default_apple_cache_dir(env)
@@ -185,7 +237,8 @@ def bindings(args, evidence: Path, env: dict) -> None:
             cache_status = "disabled"
             if not getattr(args, "no_cache", False):
                 artifacts, cache_status = restore_apple_bindings_cache(
-                    cache_dir, cache_key, targets, staged_bindings, check_package, provenance_dir=provenance_dir
+                    cache_dir, cache_key, targets, staged_bindings,
+                    lambda path: check_package(path, targets), provenance_dir=provenance_dir
                 )
                 if cache_status.startswith("tampered:"):
                     print(
@@ -214,7 +267,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
                 for apple_target in targets:
                     command += ["--apple-target", apple_target]
                 run(command, evidence, "bindings", env=env)
-                artifacts = check_package(staged_package)
+                artifacts = check_package(staged_package, targets)
                 after = sources(args.offline)
                 write(evidence / "sources-after.json", after)
                 require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
@@ -249,6 +302,9 @@ def build(args, evidence: Path, env: dict) -> None:
         receipt = json.loads(REPORT.read_text())
         before = sources(args.offline)
         artifacts = check_package(PACKAGE)
+        target, platform = DESTINATIONS[args.platform]
+        if target in TV_TARGETS and not any(lib["SupportedPlatform"] == "tvos" for lib in artifacts["libraries"]):
+            raise RuntimeError("请先用 bindings --tvos 生成 tvOS 切片")
     write(evidence / "sources.json", before)
     stale = changes({"rust": rust_inputs(receipt["sources"]), "artifacts": receipt["artifacts"]},
                     {"rust": rust_inputs(before), "artifacts": artifacts})
@@ -274,24 +330,23 @@ def build(args, evidence: Path, env: dict) -> None:
     run(["xcodebuild", "-version"], evidence, "xcode-version", env=env)
     run(["tuist", "generate", "--path", APP, "--no-open"], evidence, "tuist-generate", env=env, cwd=APP)
     catalyst = args.platform == "catalyst"
-    variant = "maccatalyst" if catalyst else "simulator"
-    destination = "generic/platform=macOS,variant=Mac Catalyst" if catalyst else "generic/platform=iOS Simulator"
+    destination = f"generic/platform={platform}"
     derived = APP / f".build/DerivedData-{args.platform}"
     # Let the Catalyst destination specialize SwiftPM's SDKROOT/SDK_VARIANT=auto.
     # A global -sdk macosx override made the Aster host link Release/*.o while
     # SwiftPM emitted Release-maccatalyst/*.o with this same invocation.
-    sdk_args = [] if catalyst else ["-sdk", "iphonesimulator"]
+    sdk_args = [] if catalyst else ["-sdk", TARGET_SDKS[target]]
     run(["xcodebuild", "-workspace", APP / "Trove.xcworkspace", "-scheme", "Trove",
          "-configuration", "Release", *sdk_args,
          "-destination", destination, "-derivedDataPath", derived, "-jobs", "2",
          "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO",
          "CODE_SIGNING_REQUIRED=NO", "build"], evidence, "xcodebuild", env=env, cwd=APP)
-    suffix = "maccatalyst" if catalyst else "iphonesimulator"
+    suffix = "maccatalyst" if catalyst else TARGET_SDKS[target]
     product = derived / f"Build/Products/Release-{suffix}/Trove.app"
     binary = product / ("Contents/MacOS/Trove" if catalyst else "Trove")
-    check_binary(binary, variant)
+    check_binary(binary, target)
     frameworks = product / ("Contents/Frameworks" if catalyst else "Frameworks")
-    check_binary(frameworks / "trove_ffiFFI.framework/trove_ffiFFI", variant)
+    check_binary(frameworks / "trove_ffiFFI.framework/trove_ffiFFI", target)
     linked = run(["xcrun", "otool", "-L", binary], evidence, "linked-libraries", env=env)
     if "trove_ffiFFI.framework/" not in linked:
         raise RuntimeError("App 未链接实际生成的 Trove framework")
@@ -314,9 +369,10 @@ def main() -> None:
     dependency.add_argument("--bundle", type=Path, help="prepare 必填：完整封存依赖目录；不下载或构建")
     binding = sub.add_parser("bindings", help="生成 simulator 和 macabi Swift package")
     binding.add_argument("--device-slice", action="store_true", help="同时生成 iOS 真机 slice")
+    binding.add_argument("--tvos", action="store_true", help="同时生成 Apple TV 真机和模拟器 slice")
     binding.add_argument("--no-cache", action="store_true", help="Disable shared cross-worktree cache and cold-build")
     app = sub.add_parser("build", help="Tuist 生成工程并编译所选平台；运行必须另行验证")
-    app.add_argument("--platform", choices=("simulator", "catalyst"), required=True)
+    app.add_argument("--platform", choices=DESTINATIONS, required=True)
     args = parser.parse_args()
     if args.command == "sources":
         print(json.dumps(sources(args.offline), indent=2, ensure_ascii=False))
@@ -329,12 +385,15 @@ def main() -> None:
         return
     evidence = OUT / "evidence" / f"{time.time_ns()}-{args.command}"
     evidence.mkdir(parents=True)
-    env = {**os.environ, "CARGO_BUILD_JOBS": "2", "CARGO_INCREMENTAL": "0",
+    env = {**os.environ, "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_INCREMENTAL": "0",
            "IPHONEOS_DEPLOYMENT_TARGET": "16.0", "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0"}
     if args.offline:
         env["CARGO_NET_OFFLINE"] = "true"
     try:
         if args.command == "bindings":
+            if args.tvos:
+                env["TVOS_DEPLOYMENT_TARGET"] = "16.0"
+            bindgen_environment(binding_targets(args), env)
             bindings(args, evidence, env)
         else:
             build(args, evidence, env)
