@@ -25,7 +25,10 @@ use crate::{
         ThumbnailRequest, ThumbnailWindowSession,
     },
     view_session::{ViewFact, ViewIntent, ViewRow, ViewSession, ViewSnapshot},
-    workspace::{MediaPaneBinding, PaneKind, WorkspaceFact, WorkspaceIntent, WorkspaceSession},
+    workspace::{
+        MediaPaneBinding, PaneKind, ViewPaneContext, WorkspaceFact, WorkspaceIntent,
+        WorkspaceSession,
+    },
 };
 use futures::StreamExt;
 use rust_state::{
@@ -1733,7 +1736,11 @@ impl TroveUiCoordinator {
         mut spawn_inspector: FI,
     ) -> Result<PaneReconcileSummary, UiError>
     where
-        FV: FnMut(&PaneId, &ViewSessionId) -> Result<Arc<Engine<ViewSession>>, UiError>,
+        FV: FnMut(
+            &PaneId,
+            &ViewSessionId,
+            &ViewPaneContext,
+        ) -> Result<Arc<Engine<ViewSession>>, UiError>,
         FM: FnMut(&PaneId) -> Result<Arc<Engine<MediaStageSession>>, UiError>,
         FI: FnMut(&PaneId) -> Result<Arc<Engine<InspectorSession>>, UiError>,
     {
@@ -2115,7 +2122,16 @@ impl TroveUiCoordinator {
             .view_panes
             .reconcile(topo.view_panes.keys().cloned(), |pane_id| {
                 let sid = topo.view_panes.get(pane_id).expect("present");
-                spawn_view(pane_id, sid)
+                // Resolve the context from the same snapshot that supplied the topology.
+                let view = tab_for_pane
+                    .get(pane_id)
+                    .and_then(|tab_id| ws.tabs.get(tab_id))
+                    .and_then(|tab| tab.root.find_pane(pane_id))
+                    .and_then(|pane| pane.as_view())
+                    .ok_or_else(|| {
+                        UiError::conflict(format!("missing view context for pane `{pane_id}`"))
+                    })?;
+                spawn_view(pane_id, sid, &view.context)
             })
             .map_err(|_| UiError::new(UiErrorCode::Closed, "view group closed"))?;
         let media_change = self
@@ -3979,7 +3995,7 @@ mod tests {
         // 1. Reconcile panes from WorkspaceSession into R2 SessionGroups.
         coord
             .reconcile_panes(
-                |pane_id, session_id| {
+                |pane_id, session_id, _| {
                     let s = spec.clone();
                     let sid = session_id.clone();
                     let _ = pane_id;
@@ -4416,7 +4432,7 @@ mod tests {
 
         let summary = coord
             .reconcile_panes(
-                |_, sid| {
+                |_, sid, _| {
                     let spec = app_builtin_views().into_iter().next().unwrap().spec;
                     Ok(Arc::new(
                         Engine::builder(ViewSession::new(sid, "recent_imports", spec))
@@ -4729,7 +4745,7 @@ mod tests {
             .spec;
         coord
             .reconcile_panes(
-                move |pid, sid| {
+                move |pid, sid, _| {
                     Ok(Arc::new(
                         Engine::builder(ViewSession::new(sid.clone(), pid.clone(), spec.clone()))
                             .events(events)
@@ -4940,7 +4956,7 @@ mod tests {
         let _ = closed_inspector.begin_close().wait().await;
         let summary = coord2
             .reconcile_panes(
-                move |pid, sid| {
+                move |pid, sid, _| {
                     let eng = Arc::new(
                         Engine::builder(ViewSession::new(sid.clone(), pid.clone(), spec.clone()))
                             .events(events)

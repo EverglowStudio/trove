@@ -29,7 +29,7 @@ use std::{
 };
 use trove_core::{
     library::{
-        ItemVersion, Library,
+        Library,
         views::{
             ViewSpec,
             presets::{AppBuiltinMountRefs, app_builtin_views_with_refs},
@@ -440,57 +440,55 @@ impl TroveUiCoordinatorHandle {
             .snapshot()
             .ok_or(UiFfiError::Closed)?
             .view;
-        let mut view_refs: BTreeMap<PaneId, String> = BTreeMap::new();
-        let mut pending_batches = BTreeMap::new();
+        let mut view_refs = BTreeMap::new();
         for tab in ws.tabs.values() {
             tab.root.for_each_pane(&mut |pane| {
-                if let PaneKind::View(view) = &pane.kind {
-                    if let Ok(ViewReference::Batch { run_command_id }) =
-                        view.context.view_reference()
-                    {
-                        pending_batches.insert(pane.pane_id.clone(), run_command_id);
-                    } else {
-                        view_refs.insert(pane.pane_id.clone(), view.context.view_id.clone());
-                    }
+                if let PaneKind::View(view) = &pane.kind
+                    && !matches!(
+                        view.context.view_reference(),
+                        Ok(ViewReference::Batch { .. })
+                    )
+                {
+                    view_refs.insert(pane.pane_id.clone(), view.context.view_id.clone());
                 }
             });
         }
-        let mut resolved_specs: BTreeMap<PaneId, (String, ViewSpec, Option<ItemVersion>)> =
-            BTreeMap::new();
+        let mut resolved_specs = BTreeMap::new();
         for (pane_id, view_id) in view_refs {
             if self.inner.view_panes().get(&pane_id).is_some() {
                 continue;
             }
-            match resolve(view_id.clone()).await {
-                Ok(resolved) => {
-                    resolved_specs.insert(
-                        pane_id,
-                        (resolved.view_id, resolved.spec, resolved.definition_version),
-                    );
-                }
+            let result = match resolve(view_id.clone()).await {
+                Ok(resolved) => Ok((resolved.view_id, resolved.spec, resolved.definition_version)),
                 Err(UiFfiError::NotFound { .. } | UiFfiError::InvalidInput { .. }) => {
-                    resolved_specs
-                        .insert(pane_id, (view_id, Self::default_fallback_view_spec(), None));
+                    Ok((view_id.clone(), Self::default_fallback_view_spec(), None))
+                }
+                // Definition races affect one pane. Authorization and shutdown still fail the call.
+                Err(UiFfiError::Conflict { message }) => Err(UiError::conflict(message)),
+                Err(UiFfiError::VersionChanged { message }) => {
+                    Err(UiError::version_changed(message))
                 }
                 Err(error) => return Err(error),
-            }
+            };
+            resolved_specs.insert(pane_id, (view_id, result));
         }
         let summary = self
             .inner
             .reconcile_panes(
-                |pane_id, session_id| {
-                    if let Some(run_id) = pending_batches.remove(pane_id) {
-                        return self
-                            .spawn_view_engine(ViewSession::pending_batch(session_id, &run_id));
+                |pane_id, session_id, context| {
+                    // Resolution can yield while the workspace inserts a batch. Use the
+                    // context that produced the desired topology, never a default query.
+                    if let Ok(ViewReference::Batch { run_command_id }) = context.view_reference() {
+                        return self.spawn_view_engine(ViewSession::pending_batch(
+                            session_id,
+                            &run_command_id,
+                        ));
                     }
-                    let (view_id, spec, version) =
-                        resolved_specs.remove(pane_id).unwrap_or_else(|| {
-                            (
-                                "recent_imports".to_owned(),
-                                Self::default_fallback_view_spec(),
-                                None,
-                            )
-                        });
+                    let (_, result) = resolved_specs
+                        .remove(pane_id)
+                        .filter(|(requested, _)| requested == &context.view_id)
+                        .ok_or_else(|| UiError::conflict("view changed during resolution"))?;
+                    let (view_id, spec, version) = result?;
                     self.spawn_view_engine(
                         ViewSession::new(session_id, view_id, spec)
                             .with_definition_version(version),
@@ -1888,6 +1886,18 @@ mod reconcile_tests {
         assert_eq!(errors.len(), 1);
         let error = errors[0].as_str().unwrap();
         assert!(error.contains(&failed) && error.contains("definition changed"));
+        let changed = c
+            .reconcile_with(|_| async {
+                Err(UiFfiError::VersionChanged {
+                    message: "revision advanced".into(),
+                })
+            })
+            .await
+            .unwrap();
+        let changed: Value = serde_json::from_str(&changed).unwrap();
+        let error = changed["retirement_errors"][0].as_str().unwrap();
+        assert!(error.contains(&failed) && error.contains("revision advanced"));
+        assert!(c.inner.view_panes().get(&pending).is_some());
         assert!(matches!(
             c.reconcile_with(|_| async {
                 Err(UiFfiError::PermissionDenied {

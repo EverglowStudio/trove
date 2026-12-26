@@ -148,7 +148,7 @@ async fn reconcile(coord: &TroveUiCoordinator) -> trove_ui::coordinator::PaneRec
         .spec;
     coord
         .reconcile_panes(
-            move |pane_id, sid| {
+            move |pane_id, sid, _| {
                 let spec = default_spec.clone();
                 let engine = Engine::builder(ViewSession::new(sid.clone(), pane_id.clone(), spec))
                     .events(cap)
