@@ -526,6 +526,19 @@ async fn sync_catalog(
     let credits = b.metadata_credits(work).await.unwrap();
     assert!(credits.title.is_none());
     assert_eq!(credits.summary.unwrap().provider, "first");
+    // Undo on the other device using only the synchronized revision. The
+    // original provider must reappear without changing the manual title.
+    let undo = b.undo_metadata(work, &report.command_id).await.unwrap();
+    assert_eq!(undo.restored, ["summary"]);
+    converge(lib_a, lib_b).await;
+    for library in [lib_a, lib_b] {
+        let restored = library.get(work.clone()).await.unwrap();
+        assert_eq!(restored.summary.title, "Manual");
+        assert_eq!(restored.properties[SUMMARY_PROPERTY], "Second summary");
+        let credits = library.media().metadata_credits(work).await.unwrap();
+        assert!(credits.title.is_none());
+        assert_eq!(credits.summary.unwrap().provider, "second");
+    }
     assert_eq!(b.register(&source(), "Re-scraped").await.unwrap(), binding);
     assert_eq!(b.sources(work).await.unwrap().len(), 2);
     assert!(b.resume(&other.clip_id).await.unwrap().is_empty());
