@@ -284,6 +284,8 @@ impl Session {
             .map(PathBuf::from)
             .find(|p| p.is_file())
             .ok_or(LibraryError::Unsupported)?;
+            #[cfg(target_os = "macos")]
+            let probe = trove_management::media_schedule::VideoProbe::MacRss(probe);
 
             let schedule = MediaSchedule::open(&store, self.library.workspace_id(), &id)
                 .await

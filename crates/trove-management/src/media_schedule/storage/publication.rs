@@ -306,6 +306,17 @@ impl MediaSchedule {
         match verifier {
             #[cfg(not(target_os = "ios"))]
             VideoProbe::External(ffprobe) => Self::validate_video(ffprobe, path, stop).await?,
+            #[cfg(target_os = "macos")]
+            VideoProbe::MacRss(ffprobe) => {
+                use crate::media_schedule::mp4;
+                if matches!(
+                    mp4::probe(path, claim.release.length, stop, true).await?,
+                    mp4::Probe::External
+                ) {
+                    stopped(stop)?;
+                    Self::validate_video(ffprobe, path, stop).await?;
+                }
+            }
             #[cfg(any(target_os = "ios", test))]
             VideoProbe::Portable => {
                 crate::media_schedule::mp4::validate(path, claim.release.length, stop).await?

@@ -1,7 +1,9 @@
-//! Bounded validation for non-fragmented MP4 on hosts without process spawning.
+//! Bounded validation of non-fragmented MP4 in native subscriptions.
 //! Skip payloads using their declared extents. Only feed ftyp and moov to
 //! mp4parse, then check the video sample table against actual mdat boundaries.
 mod hevc;
+#[cfg(test)]
+mod tests;
 
 use crate::{Error, Result};
 use mp4parse::{SampleEntry, Track, TrackType};
@@ -32,13 +34,34 @@ impl Budget {
     }
 }
 
+pub(super) enum Probe {
+    Verified,
+    External,
+}
+
+#[cfg(any(target_os = "ios", test))]
 pub(super) async fn validate(path: &Path, expected: u64, stop: &CancellationToken) -> Result<()> {
+    match probe(path, expected, stop, false).await? {
+        Probe::Verified => Ok(()),
+        Probe::External => Err(BAD),
+    }
+}
+
+pub(super) async fn probe(
+    path: &Path,
+    expected: u64,
+    stop: &CancellationToken,
+    desktop: bool,
+) -> Result<Probe> {
     let budget = Budget {
         stop: stop.clone(),
         started: Instant::now(),
     };
     budget.check()?;
-    if !(24..=MAX_BYTES).contains(&expected) {
+    if expected > MAX_BYTES {
+        return Ok(Probe::External);
+    }
+    if expected < 24 {
         return Err(BAD);
     }
     let path = path.to_owned();
@@ -48,7 +71,7 @@ pub(super) async fn validate(path: &Path, expected: u64, stop: &CancellationToke
         if !metadata.is_file() || metadata.len() != expected {
             return Err(BAD);
         }
-        let result = inspect(file, expected, &budget);
+        let result = inspect(file, expected, &budget, desktop);
         budget.check()?;
         result
     })
@@ -68,7 +91,7 @@ impl Read for Cancellable<'_> {
     }
 }
 
-fn inspect(mut file: File, len: u64, budget: &Budget) -> Result<()> {
+fn inspect(mut file: File, len: u64, budget: &Budget, desktop: bool) -> Result<Probe> {
     let mut offset = 0;
     let mut metadata = Vec::new();
     let mut payload = None;
@@ -83,9 +106,10 @@ fn inspect(mut file: File, len: u64, budget: &Budget) -> Result<()> {
         file.read_exact(&mut header)?;
         let kind = &header[4..];
         if offset == 0 && kind != b"ftyp" {
-            return Err(BAD);
+            return Ok(Probe::External);
         }
         let (size, head) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
+            0 => return Ok(Probe::External),
             1 => {
                 let mut wide = [0; 8];
                 file.read_exact(&mut wide)?;
@@ -99,9 +123,12 @@ fn inspect(mut file: File, len: u64, budget: &Budget) -> Result<()> {
         match kind {
             b"ftyp" if offset != 0 => return Err(BAD),
             b"moov" if movie => return Err(BAD),
-            b"moof" => return Err(BAD),
+            b"moof" => return Ok(Probe::External),
             b"mdat" => {
-                if payload.is_some() || size == head {
+                if payload.is_some() {
+                    return Ok(Probe::External);
+                }
+                if size == head {
                     return Err(BAD);
                 }
                 payload = Some(offset + head..offset + size);
@@ -109,6 +136,9 @@ fn inspect(mut file: File, len: u64, budget: &Budget) -> Result<()> {
             b"ftyp" | b"moov" => {
                 movie |= kind == b"moov";
                 if size > MAX_METADATA - metadata.len() as u64 {
+                    if desktop {
+                        return Ok(Probe::External);
+                    }
                     return Err(Error::Capacity);
                 }
                 file.seek(SeekFrom::Start(offset))?;
@@ -127,20 +157,30 @@ fn inspect(mut file: File, len: u64, budget: &Budget) -> Result<()> {
         return Err(BAD);
     }
     let payload = payload.ok_or(BAD)?;
-    let context = mp4parse::read_mp4(&mut Cancellable {
+    let Ok(context) = mp4parse::read_mp4(&mut Cancellable {
         data: &metadata,
         budget,
-    })
-    .map_err(|_| BAD)?;
+    }) else {
+        return Ok(Probe::External);
+    };
     if context.mvex.is_some() || context.tracks.len() > 32 {
-        return Err(BAD);
+        return Ok(Probe::External);
+    }
+    if desktop {
+        if local_movie(&metadata, &context, budget).is_none() {
+            return Ok(Probe::External);
+        }
+        for track in context.tracks.iter() {
+            valid(track, &metadata, &payload, budget).ok_or(BAD)?;
+        }
+        return Ok(Probe::Verified);
     }
     for track in context.tracks.iter() {
         budget.check()?;
         if matches!(track.track_type, TrackType::Video)
             && valid(track, &metadata, &payload, budget).is_some()
         {
-            return Ok(());
+            return Ok(Probe::Verified);
         }
     }
     Err(BAD)
@@ -204,14 +244,22 @@ fn valid(
         }
         let description = run.sample_description_index.checked_sub(1)? as usize;
         match entries.get(description)? {
+            SampleEntry::Audio(audio)
+                if matches!(track.track_type, TrackType::Audio)
+                    && audio.channelcount > 0
+                    && audio.samplerate > 0.0
+                    && audio.protection_info.is_empty() => {}
             SampleEntry::Video(video)
-                if video.width != 0
+                if matches!(track.track_type, TrackType::Video)
+                    && video.width != 0
                     && video.height != 0
                     && !matches!(
                         video.codec_type,
                         mp4parse::CodecType::Unknown | mp4parse::CodecType::EncryptedVideo
                     ) => {}
-            SampleEntry::Unknown if *hevc_entries.get(description)? => {}
+            SampleEntry::Unknown
+                if matches!(track.track_type, TrackType::Video)
+                    && *hevc_entries.get(description)? => {}
             _ => return None,
         }
         for &chunk in chunks.get(first..next)? {
@@ -240,4 +288,71 @@ fn valid(
         }
     }
     (index == samples).then_some(())
+}
+
+// mp4parse keeps the sample data reference private and drops the movie duration.
+// Restrict the desktop shortcut to a single local description per track and a
+// video covering the movie timeline. Leave other layouts to the host verifier.
+fn local_movie(metadata: &[u8], context: &mp4parse::MediaContext, budget: &Budget) -> Option<()> {
+    use hevc::{child, next_box};
+    let mut movie = child(metadata, b"moov", budget)?;
+    let header = child(movie, b"mvhd", budget)?;
+    if header.first()? != &0 || context.timescale?.0 == 0 || !context.psshs.is_empty() {
+        return None;
+    }
+    let duration = u32::from_be_bytes(header.get(16..20)?.try_into().ok()?);
+    if duration == 0 || duration == u32::MAX {
+        return None;
+    }
+    let mut tracks = context.tracks.iter();
+    let mut video = false;
+    while !movie.is_empty() {
+        let (kind, trak) = next_box(&mut movie, budget)?;
+        if kind != b"trak" {
+            continue;
+        }
+        let track = tracks.next()?;
+        let media = child(trak, b"mdia", budget)?;
+        let info = child(media, b"minf", budget)?;
+        let refs = child(child(info, b"dinf", budget)?, b"dref", budget)?;
+        // One url entry, self-contained flag set, no external location.
+        let (header, mut urls) = refs.split_at_checked(8)?;
+        let (kind, flags) = next_box(&mut urls, budget)?;
+        if header != 1u64.to_be_bytes()
+            || !urls.is_empty()
+            || kind != b"url "
+            || flags != 1u32.to_be_bytes()
+        {
+            return None;
+        }
+        let desc = child(child(info, b"stbl", budget)?, b"stsd", budget)?;
+        let (head, mut entries) = desc.split_at_checked(8)?;
+        let (codec, entry) = next_box(&mut entries, budget)?;
+        if head != 1u64.to_be_bytes() || !entries.is_empty() || entry.get(6..8)? != [0, 1] {
+            return None;
+        }
+        match (&track.track_type, codec) {
+            (TrackType::Video, b"hvc1" | b"hev1" | b"avc1" | b"mp4v") if !video => {
+                let ticks = track.duration.as_ref()?.0;
+                let scale = track.timescale.as_ref()?.0;
+                if track.tkhd.as_ref()?.duration != u64::from(duration)
+                    || ticks.checked_mul(context.timescale?.0)?
+                        != u64::from(duration).checked_mul(scale)?
+                {
+                    return None;
+                }
+                video = true;
+            }
+            (TrackType::Audio, b"mp4a") => {
+                let SampleEntry::Audio(audio) = track.stsd.as_ref()?.descriptions.first()? else {
+                    return None;
+                };
+                if !matches!(audio.codec_type, mp4parse::CodecType::AAC) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    (video && tracks.next().is_none()).then_some(())
 }

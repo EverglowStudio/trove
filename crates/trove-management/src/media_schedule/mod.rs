@@ -1,6 +1,6 @@
 //! Local media decisions for a Catalog subscription. The transfer owner must
 //! reconcile durable commands by ID before starting or resuming any I/O.
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
 mod mp4;
 mod policy;
 mod storage;
@@ -24,6 +24,9 @@ pub use storage::{
 pub enum VideoProbe {
     #[cfg(not(target_os = "ios"))]
     External(std::path::PathBuf),
+    /// Local RSS only. Other desktop callers retain their explicit verifier.
+    #[cfg(target_os = "macos")]
+    MacRss(std::path::PathBuf),
     #[cfg(any(target_os = "ios", test))]
     Portable,
 }
@@ -47,6 +50,8 @@ impl VideoProbe {
         match self {
             #[cfg(not(target_os = "ios"))]
             Self::External(_) => size <= weft_core::files::MAX_FILE_SIZE,
+            #[cfg(target_os = "macos")]
+            Self::MacRss(_) => size <= weft_core::files::MAX_FILE_SIZE,
             #[cfg(any(target_os = "ios", test))]
             Self::Portable => size <= mp4::MAX_BYTES,
         }
@@ -55,6 +60,8 @@ impl VideoProbe {
         match self {
             #[cfg(not(target_os = "ios"))]
             Self::External(path) => path.is_absolute(),
+            #[cfg(target_os = "macos")]
+            Self::MacRss(path) => path.is_absolute(),
             #[cfg(any(target_os = "ios", test))]
             Self::Portable => true,
         }

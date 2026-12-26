@@ -2,7 +2,7 @@
 //! original stsd by the parser's zero-based trak ordinal and entry index.
 use super::Budget;
 
-fn next_box<'a>(data: &mut &'a [u8], budget: &Budget) -> Option<(&'a [u8], &'a [u8])> {
+pub(super) fn next_box<'a>(data: &mut &'a [u8], budget: &Budget) -> Option<(&'a [u8], &'a [u8])> {
     budget.check().ok()?;
     let tag = data.get(4..8)?;
     let (size, header) = match u32::from_be_bytes(data[..4].try_into().ok()?) {
@@ -17,7 +17,7 @@ fn next_box<'a>(data: &mut &'a [u8], budget: &Budget) -> Option<(&'a [u8], &'a [
     Some((tag, item.get(header..)?))
 }
 
-fn child<'a>(mut data: &'a [u8], tag: &[u8; 4], budget: &Budget) -> Option<&'a [u8]> {
+pub(super) fn child<'a>(mut data: &'a [u8], tag: &[u8; 4], budget: &Budget) -> Option<&'a [u8]> {
     let mut found = None;
     while !data.is_empty() {
         let (kind, body) = next_box(&mut data, budget)?;
