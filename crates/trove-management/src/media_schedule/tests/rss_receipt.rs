@@ -200,7 +200,10 @@ async fn manual_submission(interrupted: bool) {
         .await
         .is_err()
     );
-    assert_eq!(schedule.pending().await.unwrap(), [claim.clone()]);
+    assert_eq!(
+        schedule.pending().await.unwrap(),
+        std::slice::from_ref(&claim)
+    );
     assert!(part.exists());
     // A different command for the same episode cannot use this ticket.
     schedule
