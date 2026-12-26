@@ -269,12 +269,14 @@ impl ManagementStore {
         self.scalar(&query).await
     }
 
-    /// One snapshot covers remote leases, previews without an ingest row,
+    /// The main snapshot covers remote leases, previews without an ingest row,
     /// subscription settlement after the original ingest job became terminal,
     /// fenced external dispatches, active inventory pulls, and in-flight billing fences.
+    /// Validate media tickets separately against the current local catalog.
     pub(crate) async fn drain_counts(&self) -> Result<(u64, u64)> {
         let counts = self.drain_counts_detailed().await?;
-        Ok((counts.active, counts.queued))
+        let imports = crate::media_schedule::LocalRss::queued_imports(self).await?;
+        Ok((counts.active, counts.queued + imports))
     }
 
     pub(crate) async fn drain_counts_detailed(&self) -> Result<DrainCounts> {

@@ -74,6 +74,17 @@ fn schema_error(error: weft_storage::StoreError) -> Error {
     }
 }
 
+impl ManagementStore {
+    // Media schedules are created lazily. A drain must also work on stores
+    // which have never installed a feed.
+    pub(crate) async fn has_table(&self, table: &str) -> Result<bool> {
+        Ok(table_names(&self.connection)
+            .await?
+            .iter()
+            .any(|name| name == table))
+    }
+}
+
 async fn table_names(connection: &impl ConnectionTrait) -> Result<Vec<String>> {
     let mut query = Query::select();
     if connection.get_database_backend() == DbBackend::Sqlite {

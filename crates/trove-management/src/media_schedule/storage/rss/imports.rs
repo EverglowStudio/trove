@@ -209,6 +209,8 @@ impl LocalRss {
         Ok(result)
     }
 
+    const PENDING_HINT: &str = r#"%"request":"Pending"%"#;
+
     // An unlocked hint only. Revalidate the grant and the exact ticket under
     // the subscription gate before admission and again before any network I/O.
     pub(super) async fn pending_imports(
@@ -222,26 +224,58 @@ impl LocalRss {
                     .column("subscription")
                     .from(super::super::TABLE)
                     .and_where(Expr::col("workspace").eq(workspace))
-                    .and_where(Expr::col("state").like("%\"request\":\"Pending\"%"))
+                    .and_where(Expr::col("state").like(Self::PENDING_HINT))
                     .limit(1),
             )
             .await?;
-        let mut pending = Vec::new();
-        if hint.is_some() {
-            Self::visit(store, workspace, |s, state, item, grant, now| {
-                for choice in &grant.imports {
-                    if choice.request == Some(Request::Pending)
-                        && choice
-                            .candidate(state, item, now)
-                            .is_ok_and(|c| c.state == ImportState::Pending)
-                    {
-                        pending.push((s.subscription.clone(), choice.ticket.clone()));
-                    }
-                }
-                Ok(())
-            })
-            .await?;
+        if hint.is_none() {
+            return Ok(Vec::new());
         }
+        Self::collect_pending(store, workspace).await
+    }
+
+    // Drain reads the primary after fencing admissions. Count the same live
+    // tickets as the NAS driver, without the calendar response size limit.
+    pub(crate) async fn queued_imports(store: &ManagementStore) -> Result<u64> {
+        if !store.has_table(super::super::TABLE).await? {
+            return Ok(0);
+        }
+        let workspaces = store
+            .connection
+            .query_all(
+                Query::select()
+                    .distinct()
+                    .column("workspace")
+                    .from(super::super::TABLE)
+                    .and_where(Expr::col("state").like(Self::PENDING_HINT)),
+            )
+            .await?;
+        let mut queued = 0;
+        for row in workspaces {
+            let workspace = row.try_get_by_index::<String>(0)?;
+            queued += Self::collect_pending(store, &workspace).await?.len() as u64;
+        }
+        Ok(queued)
+    }
+
+    async fn collect_pending(
+        store: &ManagementStore,
+        workspace: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let mut pending = Vec::new();
+        Self::visit(store, workspace, |s, state, item, grant, now| {
+            for choice in &grant.imports {
+                if choice.request == Some(Request::Pending)
+                    && choice
+                        .candidate(state, item, now)
+                        .is_ok_and(|c| c.state == ImportState::Pending)
+                {
+                    pending.push((s.subscription.clone(), choice.ticket.clone()));
+                }
+            }
+            Ok(())
+        })
+        .await?;
         Ok(pending)
     }
 }
