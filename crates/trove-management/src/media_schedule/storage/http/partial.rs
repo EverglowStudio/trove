@@ -195,8 +195,10 @@ impl Stream {
 
     pub(super) fn finish(self, stop: &CancellationToken) -> Result<(OwnedFile, Partial)> {
         stopped(stop)?;
-        self.partial.hashes.sync_all()?;
-        let owned = self.writer.finish(stop).map_err(stream_error)?;
+        let owned = self
+            .writer
+            .finish_with_journal(stop, Some(&self.partial.hashes))
+            .map_err(stream_error)?;
         Ok((owned, self.partial))
     }
 }

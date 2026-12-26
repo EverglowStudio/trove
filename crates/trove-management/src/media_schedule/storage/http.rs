@@ -12,7 +12,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio_util::bytes::Bytes;
 use weft_core::CancellationToken;
 
 mod partial;
@@ -544,20 +543,31 @@ impl HttpFeed {
         start: u64,
         tag: &str,
         stop: &CancellationToken,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<Vec<u8>>> {
         if start == e.length {
             return Ok(None);
         }
         let end = (start + CHUNK - 1).min(e.length - 1);
+        let length = (end - start + 1) as usize;
         let bytes = tokio::select! {
             biased;
             _ = stop.cancelled() => return Err(Error::Closed),
             result = async {
-                let (r, _) = self.range(e, start, end, Some(tag)).await?;
-                r.bytes().await.map_err(network)
+                let (mut response, _) = self.range(e, start, end, Some(tag)).await?;
+                // Copy into the bounded write buffer as each chunk arrives.
+                // Never pass an unfinished conditional range to the writer.
+                let mut bytes = Vec::with_capacity(length);
+                while let Some(part) = response.chunk().await.map_err(network)? {
+                    stopped(stop)?;
+                    if part.len() > length - bytes.len() {
+                        return Err(Error::Evidence("oversized enclosure range"));
+                    }
+                    bytes.extend_from_slice(&part);
+                }
+                Ok::<_, Error>(bytes)
             } => result?,
         };
-        if bytes.len() as u64 != end - start + 1 {
+        if bytes.len() != length {
             return Err(Error::Evidence("short enclosure range"));
         }
         Ok(Some(bytes))
