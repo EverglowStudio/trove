@@ -1,0 +1,417 @@
+//! NAS requests refer only to locally observed, unambiguous calendar entries.
+use super::*;
+use crate::media_schedule::{EpisodeMatch, FeedEntry, Release, Target, VideoProbe};
+use sea_orm::{
+    ConnectionTrait,
+    sea_query::{Expr, ExprTrait, Query},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportState {
+    Available,
+    Pending,
+    Published,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportCandidate {
+    pub subscription: String,
+    pub title: String,
+    pub season: u32,
+    pub number: u32,
+    pub ticket: String,
+    pub state: ImportState,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Choice {
+    target: Target,
+    release: Release,
+    fingerprint: String,
+    ticket: String,
+    seen_ms: i64,
+    request: Option<Request>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Request {
+    Pending,
+    Failed,
+}
+
+impl Grant {
+    pub(super) fn reset_requests(&mut self) {
+        self.manual_imports = None;
+        for choice in &mut self.imports {
+            choice.ticket = id();
+            choice.request = None;
+        }
+    }
+
+    pub(in crate::media_schedule::storage) fn acknowledge(&mut self, target: &Target) {
+        for choice in &mut self.imports {
+            if choice.target == *target {
+                choice.request = None;
+            }
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.manual_imports.is_some()
+            && self.next_poll_ms.is_none()
+            && self.scope != RssScope::Paused
+            && !self.baseline_pending
+    }
+
+    fn current(&self, ticket: &str) -> Result<&Choice> {
+        self.imports
+            .iter()
+            .find(|c| c.ticket == ticket)
+            .ok_or(Error::Disabled)
+    }
+}
+
+impl HttpFeed {
+    pub(in crate::media_schedule::storage) fn record_choices(
+        state: &mut State,
+        matched: &[(FeedEntry, EpisodeMatch)],
+        now: i64,
+    ) -> Result<()> {
+        record(
+            state,
+            matched
+                .iter()
+                .map(|(entry, m)| (m.target.episode, entry.published_at_ms)),
+            now,
+        )?;
+        let Some(grant) = state.rss.as_mut() else {
+            return Ok(());
+        };
+        let mut entries = BTreeMap::new();
+        for (entry, m) in matched {
+            // The protocol names an episode, never an edition or transport.
+            entries
+                .entry(m.target.episode)
+                .and_modify(|v| *v = None)
+                .or_insert(Some((entry, m)));
+        }
+        let mut choices = Vec::new();
+        for row in &grant.calendar {
+            let Some(Some((entry, m))) = entries.get(&row.episode) else {
+                continue;
+            };
+            if entry.published_at_ms.is_some_and(|date| date > now) {
+                continue;
+            }
+            let fingerprint = entry.fingerprint()?;
+            let mut choice = grant
+                .imports
+                .iter()
+                .find(|c| c.fingerprint == fingerprint && c.target == m.target)
+                .cloned()
+                .unwrap_or_else(|| Choice {
+                    target: m.target.clone(),
+                    release: Self::candidate(SOURCE, entry, m),
+                    fingerprint,
+                    ticket: id(),
+                    seen_ms: now,
+                    request: None,
+                });
+            if choice.request.is_none() && now.saturating_sub(choice.seen_ms) > RSS_INTERVAL_MS {
+                choice.ticket = id();
+            }
+            choice.seen_ms = now;
+            if state
+                .slots
+                .get(&m.target.key()?)
+                .is_some_and(|slot| slot.published.is_some())
+            {
+                choice.request = None;
+            }
+            choices.push(choice);
+        }
+        grant.imports = choices;
+        Ok(())
+    }
+}
+
+impl Choice {
+    fn candidate(
+        &self,
+        state: &State,
+        item: &SubscriptionItem,
+        now: i64,
+    ) -> Result<ImportCandidate> {
+        let grant = binding(state, item)?;
+        let prefs = state.preferences.as_ref().ok_or(Error::Disabled)?;
+        let episode = self.target.episode;
+        if !grant.enabled()
+            || !(1..=999).contains(&episode.season)
+            || !(1..=99_999).contains(&episode.number)
+            || !grant.calendar.iter().any(|r| r.episode == episode)
+            || !prefs.includes(episode)
+            || prefs.select(std::slice::from_ref(&self.release)).is_none()
+        {
+            return Err(Error::Disabled);
+        }
+        let slot = state.slots.get(&self.target.key()?);
+        let status = if slot.is_some_and(|slot| slot.published.is_some()) {
+            ImportState::Published
+        } else if self.request == Some(Request::Pending) {
+            ImportState::Pending
+        } else if self.request == Some(Request::Failed) {
+            ImportState::Failed
+        } else if now < self.seen_ms || now.saturating_sub(self.seen_ms) > RSS_INTERVAL_MS {
+            return Err(Error::Disabled);
+        } else {
+            ImportState::Available
+        };
+        Ok(ImportCandidate {
+            subscription: item.item_id.clone(),
+            title: item.subscription.title.clone(),
+            season: episode.season,
+            number: episode.number,
+            ticket: self.ticket.clone(),
+            state: status,
+        })
+    }
+}
+
+impl LocalRss {
+    pub async fn import_candidates(
+        store: &ManagementStore,
+        workspace: &str,
+    ) -> Result<Vec<ImportCandidate>> {
+        let mut result = Vec::new();
+        Self::visit(store, workspace, |_, state, item, grant, now| {
+            for choice in &grant.imports {
+                match choice.candidate(state, item, now) {
+                    Err(Error::Disabled) => continue,
+                    Err(error) => return Err(error),
+                    Ok(candidate) => {
+                        if result.len() == CALENDAR_LIMIT {
+                            return Err(Error::Capacity);
+                        }
+                        result.push(candidate);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(result)
+    }
+
+    // An unlocked hint only. Revalidate the grant and the exact ticket under
+    // the subscription gate before admission and again before any network I/O.
+    pub(super) async fn pending_imports(
+        store: &ManagementStore,
+        workspace: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let hint = store
+            .poll_connection
+            .query_one(
+                Query::select()
+                    .column("subscription")
+                    .from(super::super::TABLE)
+                    .and_where(Expr::col("workspace").eq(workspace))
+                    .and_where(Expr::col("state").like("%\"request\":\"Pending\"%"))
+                    .limit(1),
+            )
+            .await?;
+        let mut pending = Vec::new();
+        if hint.is_some() {
+            Self::visit(store, workspace, |s, state, item, grant, now| {
+                for choice in &grant.imports {
+                    if choice.request == Some(Request::Pending)
+                        && choice
+                            .candidate(state, item, now)
+                            .is_ok_and(|c| c.state == ImportState::Pending)
+                    {
+                        pending.push((s.subscription.clone(), choice.ticket.clone()));
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(pending)
+    }
+}
+
+impl MediaSchedule {
+    /// Explicit local consent for individual requests without scheduling a
+    /// whole-feed poll. Scope and filter edits revoke this consent.
+    pub async fn set_rss_imports(&self, enabled: bool) -> Result<()> {
+        self.change(|state, item, _| {
+            self.local_executor(item)?;
+            binding(state, item)?;
+            let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
+            if grant.next_poll_ms.is_some() || (enabled && grant.scope == RssScope::Paused) {
+                return Err(Error::Disabled);
+            }
+            if grant.manual_imports.is_some() != enabled {
+                grant.reset_requests();
+                grant.manual_imports = enabled.then(id);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Explicit local discovery. Never claims a poll deadline, opens a
+    /// partial, probes an enclosure or reconciles a publication.
+    pub async fn refresh_rss_calendar(&self, stop: &CancellationToken) -> Result<()> {
+        let approved = |state: &State, item: &SubscriptionItem| {
+            self.authorize_source(SOURCE, state, item)?;
+            super::super::publication::stopped(stop)?;
+            let grant = binding(state, item)?;
+            if grant.next_poll_ms.is_some() {
+                return Err(Error::Disabled);
+            }
+            Ok((
+                endpoint(&grant.url)?,
+                item.subscription.title.clone(),
+                grant.manual_imports.clone().ok_or(Error::Disabled)?,
+            ))
+        };
+        let snapshot = self.change(|state, item, _| approved(state, item)).await?;
+        let client = HttpFeed::client()?;
+        let instance = id();
+        let entries = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(Error::Closed),
+            result = HttpFeed::read_feed(&client, &snapshot.0, &instance, |n| n <= weft_core::files::MAX_FILE_SIZE) => result?,
+        };
+        let matched = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let m = EpisodeMatch::from_release_name(&snapshot.1, None, &entry.title)?;
+                Some((entry, m))
+            })
+            .collect::<Vec<_>>();
+        self.change(|state, item, now| {
+            if approved(state, item)? != snapshot {
+                return Err(Error::Disabled);
+            }
+            HttpFeed::record_choices(state, &matched, now)
+        })
+        .await
+    }
+
+    pub async fn request_episode(&self, ticket: &str) -> Result<ImportCandidate> {
+        self.change(|state, item, now| {
+            self.authorize_source(SOURCE, state, item)?;
+            let mut candidate = binding(state, item)?
+                .current(ticket)?
+                .candidate(state, item, now)?;
+            if candidate.state == ImportState::Available {
+                let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
+                let choice = grant
+                    .imports
+                    .iter_mut()
+                    .find(|c| c.ticket == ticket)
+                    .ok_or(Error::Disabled)?;
+                choice.request = Some(Request::Pending);
+                candidate.state = ImportState::Pending;
+            }
+            Ok(candidate)
+        })
+        .await
+    }
+
+    pub(in crate::media_schedule::storage) fn check_import(
+        &self,
+        state: &State,
+        item: &SubscriptionItem,
+        ticket: &str,
+    ) -> Result<()> {
+        let choice = binding(state, item)?.current(ticket)?;
+        if choice.candidate(state, item, self.store.now_ms())?.state != ImportState::Pending {
+            return Err(Error::Disabled);
+        }
+        Ok(())
+    }
+
+    /// Called by the exclusive NAS driver after resource admission.
+    pub async fn refresh_requested_rss(
+        mut self,
+        ticket: String,
+        staging: PathBuf,
+        probe: impl Into<VideoProbe>,
+        stop: &CancellationToken,
+    ) -> Result<RefreshReport> {
+        self.import_ticket = Some(ticket.clone());
+        let (url, series, choice) = self
+            .change(|state, item, _| {
+                self.authorize_source(SOURCE, state, item)?;
+                super::super::publication::stopped(stop)?;
+                let grant = binding(state, item)?;
+                Ok((
+                    endpoint(&grant.url)?,
+                    item.subscription.title.clone(),
+                    grant.current(&ticket)?.clone(),
+                ))
+            })
+            .await?;
+        let feed = HttpFeed::new(&self, SOURCE, url, staging, probe)?;
+        let result = async {
+            self.store
+                .library(&self.workspace)?
+                .media()
+                .initialize()
+                .await
+                .map_err(catalog)?;
+            let published = feed.recover_rss(&self, stop, Some(&choice.target)).await?;
+            if !published.is_empty() {
+                return Ok(RefreshReport {
+                    published,
+                    ..Default::default()
+                });
+            }
+            let entries = feed.poll(&self, stop).await?;
+            let mut matches = entries.iter().filter_map(|entry| {
+                let m = EpisodeMatch::from_release_name(&series, None, &entry.title)?;
+                (m.target.episode == choice.target.episode).then_some((entry, m))
+            });
+            let (entry, m) = matches.next().ok_or(Error::Conflict)?;
+            if matches.next().is_some()
+                || m.target != choice.target
+                || entry.fingerprint()? != choice.fingerprint
+                || entry
+                    .published_at_ms
+                    .is_some_and(|date| date > self.store.now_ms())
+            {
+                return Err(Error::Conflict);
+            }
+            let download = feed.download_selected(&self, entry, &m, stop).await?;
+            if download == crate::media_schedule::Download::Skipped {
+                return Err(Error::Conflict);
+            }
+            Ok(RefreshReport {
+                discovered: 1,
+                published: vec![download],
+                ..Default::default()
+            })
+        }
+        .await;
+        if !stop.is_cancelled()
+            && result.is_err()
+            && !matches!(result, Err(Error::Closed | Error::Fenced))
+        {
+            self.change(|state, _, _| {
+                if let Some(choice) = state
+                    .rss
+                    .as_mut()
+                    .and_then(|g| g.imports.iter_mut().find(|c| c.ticket == ticket))
+                {
+                    choice.request = Some(Request::Failed);
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        result
+    }
+}

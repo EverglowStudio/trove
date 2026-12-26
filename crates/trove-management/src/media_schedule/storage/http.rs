@@ -7,7 +7,7 @@ use crate::media_schedule::{
 };
 use reqwest::{Client, Response, Url, header};
 use serde::Deserialize;
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::io::AsyncWriteExt;
 use weft_core::CancellationToken;
 
@@ -44,7 +44,7 @@ pub struct HttpFeed {
     client: Client,
     url: Url,
     subscription: String,
-    source: String,
+    pub(super) source: String,
     staging: PathBuf,
     verifier: crate::media_schedule::VideoProbe,
     instance: String,
@@ -58,6 +58,21 @@ pub struct FeedEntry {
     length: u64,
     instance: String,
     object: String,
+}
+
+impl FeedEntry {
+    // Keep only a digest of the full enclosure, including any query string.
+    pub(super) fn fingerprint(&self) -> Result<String> {
+        let bytes = serde_json::to_vec(&(
+            &self.guid,
+            &self.title,
+            self.url.as_str(),
+            self.length,
+            self.published_at_ms,
+        ))
+        .map_err(|_| Error::Schema)?;
+        Ok(blake3::hash(&bytes).to_hex().to_string())
+    }
 }
 
 /// Resolved by the host after an unambiguous series and installment match.
@@ -103,13 +118,7 @@ impl HttpFeed {
         if !safe_url(&url) || !staging.is_absolute() || !verifier.valid() {
             return Err(Error::Invalid("unauthorized media feed or host path"));
         }
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(network)?;
+        let client = Self::client()?;
         Ok(Self {
             client,
             url,
@@ -119,6 +128,16 @@ impl HttpFeed {
             verifier,
             instance: id(),
         })
+    }
+
+    pub(super) fn client() -> Result<Client> {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(network)
     }
 
     pub(super) fn authorized(
@@ -151,17 +170,17 @@ impl HttpFeed {
         tokio::select! {
             biased;
             _=stop.cancelled()=>Err(Error::Closed),
-            result=self.read_feed()=>result,
+            result=Self::read_feed(&self.client, &self.url, &self.instance, |n| self.verifier.accepts_size(n))=>result,
         }
     }
 
-    async fn read_feed(&self) -> Result<Vec<FeedEntry>> {
-        let mut response = self
-            .client
-            .get(self.url.clone())
-            .send()
-            .await
-            .map_err(network)?;
+    pub(super) async fn read_feed(
+        client: &Client,
+        feed: &Url,
+        instance: &str,
+        accepts_size: impl Fn(u64) -> bool,
+    ) -> Result<Vec<FeedEntry>> {
+        let mut response = client.get(feed.clone()).send().await.map_err(network)?;
         if response.status() != 200 {
             return Err(Error::Evidence("RSS response rejected"));
         }
@@ -177,7 +196,7 @@ impl HttpFeed {
         if rss.channel.item.len() > 1024 {
             return Err(Error::Capacity);
         }
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeMap::new();
         let mut entries = Vec::new();
         for entry in rss.channel.item {
             let (Some(guid), Some(enc)) = (entry.guid, entry.enclosure) else {
@@ -185,13 +204,13 @@ impl HttpFeed {
             };
             if enc.mime != "video/mp4"
                 || enc.length == 0
-                || !self.verifier.accepts_size(enc.length)
+                || !accepts_size(enc.length)
                 || guid.trim().is_empty()
             {
                 continue;
             }
             let url = Url::parse(&enc.url).map_err(|_| Error::Invalid("invalid enclosure URL"))?;
-            if !safe_url(&url) || url.origin() != self.url.origin() {
+            if !safe_url(&url) || url.origin() != feed.origin() {
                 return Err(Error::Disabled);
             }
             let object = blake3::hash(
@@ -205,21 +224,27 @@ impl HttpFeed {
             )
             .to_hex()
             .to_string();
-            if seen.insert(object.clone()) {
-                let published_at_ms = entry
-                    .pub_date
-                    .as_deref()
-                    .and_then(|date| rc_zip::chrono::DateTime::parse_from_rfc2822(date.trim()).ok())
-                    .map(|date| date.timestamp_millis());
-                entries.push(FeedEntry {
-                    published_at_ms,
-                    title: entry.title,
-                    guid,
-                    url,
-                    length: enc.length,
-                    instance: self.instance.clone(),
-                    object,
-                });
+            let published_at_ms = entry
+                .pub_date
+                .as_deref()
+                .and_then(|date| rc_zip::chrono::DateTime::parse_from_rfc2822(date.trim()).ok())
+                .map(|date| date.timestamp_millis());
+            let parsed = FeedEntry {
+                published_at_ms,
+                title: entry.title,
+                guid,
+                url,
+                length: enc.length,
+                instance: instance.to_owned(),
+                object,
+            };
+            let fingerprint = parsed.fingerprint()?;
+            if let Some(previous) = seen.insert(parsed.object.clone(), fingerprint.clone()) {
+                if previous != fingerprint {
+                    return Err(Error::Conflict);
+                }
+            } else {
+                entries.push(parsed);
             }
         }
         Ok(entries)
@@ -274,9 +299,9 @@ impl HttpFeed {
         Ok(tag)
     }
 
-    pub(super) fn candidate(&self, e: &FeedEntry, m: &EpisodeMatch) -> Release {
+    pub(super) fn candidate(source: &str, e: &FeedEntry, m: &EpisodeMatch) -> Release {
         Release {
-            source: self.source.clone(),
+            source: source.to_owned(),
             object: e.object.clone(),
             revision: String::new(),
             length: e.length,
@@ -395,7 +420,7 @@ impl HttpFeed {
         stop: &CancellationToken,
     ) -> Result<Download> {
         stopped(stop)?;
-        let mut release = self.candidate(e, m);
+        let mut release = Self::candidate(&self.source, e, m);
         let eligible = s.eligible(m, &release).await?;
         if !eligible {
             return Ok(Download::Skipped);

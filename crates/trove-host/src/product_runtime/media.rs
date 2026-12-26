@@ -3,7 +3,6 @@ use std::{
     path::PathBuf,
     sync::{Arc, OnceLock},
 };
-use tokio::sync::Notify;
 use tracing::instrument::WithSubscriber;
 use trove_management::{
     Error, Management, Result,
@@ -35,7 +34,7 @@ impl Driver {
         let _ = self.first_failure.set(error);
     }
 
-    async fn refresh(&self, id: String) {
+    async fn refresh(&self, id: String, ticket: Option<String>) {
         let Ok(_work) = self.management.admit_work() else {
             // Draining or paused. Leave the deadline available for a later round.
             return;
@@ -47,9 +46,20 @@ impl Driver {
                 .map_err(|error| Error::Catalog(error.into()))?;
             let schedule =
                 MediaSchedule::open(&self.management.store, &self.workspace, &id).await?;
-            schedule
-                .refresh_due_rss(self.staging.clone(), self.probe.clone(), &self.stop)
-                .await
+            if let Some(ticket) = ticket {
+                schedule
+                    .refresh_requested_rss(
+                        ticket,
+                        self.staging.clone(),
+                        self.probe.clone(),
+                        &self.stop,
+                    )
+                    .await
+            } else {
+                schedule
+                    .refresh_due_rss(self.staging.clone(), self.probe.clone(), &self.stop)
+                    .await
+            }
         }
         .await;
         // One failed feed must not stop other subscriptions.
@@ -68,13 +78,11 @@ impl Driver {
 
     async fn run(self) -> Result<()> {
         let epoch = self.management.owner_epoch_token();
-        let wake = Notify::new();
-        let run = LocalRss::run(
+        let run = LocalRss::run_nas(
             &self.management.store,
             &self.workspace,
             &self.stop,
-            &wake,
-            |id| self.refresh(id),
+            |id, ticket| self.refresh(id, ticket),
         );
         tokio::pin!(run);
         tokio::select! {

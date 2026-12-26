@@ -19,6 +19,7 @@ pub struct MediaSchedule {
     store: ManagementStore,
     workspace: String,
     subscription: String,
+    import_ticket: Option<String>,
 }
 
 impl MediaSchedule {
@@ -29,6 +30,16 @@ impl MediaSchedule {
     ) -> Result<Self> {
         store::text(workspace, 256)?;
         store::uuid(subscription)?;
+        Self::ensure_table(store).await?;
+        Ok(Self {
+            store: store.clone(),
+            workspace: workspace.to_owned(),
+            subscription: subscription.to_owned(),
+            import_ticket: None,
+        })
+    }
+
+    async fn ensure_table(store: &ManagementStore) -> Result<()> {
         let tx = store.begin().await?;
         let result = async {
             ManagementStore::lock(&tx).await?;
@@ -41,11 +52,7 @@ impl MediaSchedule {
                     .col(ColumnDef::new("state").text().not_null()),
             )
             .await?;
-            Ok(Self {
-                store: store.clone(),
-                workspace: workspace.to_owned(),
-                subscription: subscription.to_owned(),
-            })
+            Ok(())
         }
         .await;
         store::finish(tx, result).await
@@ -276,6 +283,9 @@ impl MediaSchedule {
             }
             slot.pending = None;
             if outcome == Outcome::Published {
+                if let Some(grant) = &mut state.rss {
+                    grant.acknowledge(&claim.target);
+                }
                 slot.published = Some(claim.command.clone());
                 slot.hold = None;
             } else {

@@ -125,13 +125,7 @@ impl HttpFeed {
                 if item.subscription.title != series {
                     return Err(Error::Conflict);
                 }
-                super::rss::record(
-                    state,
-                    matched
-                        .iter()
-                        .map(|(entry, m)| (m.target.episode, entry.published_at_ms)),
-                    now,
-                )?;
+                Self::record_choices(state, &matched, now)?;
                 Ok((state.preferences.clone().ok_or(Error::Disabled)?, now))
             })
             .await?;
@@ -139,7 +133,9 @@ impl HttpFeed {
         for (entry, m) in matched {
             if entry.published_at_ms.is_some_and(|date| date > now)
                 || !prefs.includes(m.target.episode)
-                || prefs.select(&[self.candidate(&entry, &m)]).is_none()
+                || prefs
+                    .select(&[Self::candidate(&self.source, &entry, &m)])
+                    .is_none()
             {
                 report.skipped += 1;
                 continue;

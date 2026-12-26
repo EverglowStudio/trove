@@ -24,6 +24,9 @@ use trove_core::library::catalog::{
 };
 use weft_core::CancellationToken;
 
+mod imports;
+pub use imports::{ImportCandidate, ImportState};
+
 pub const RSS_INTERVAL_MS: i64 = 15 * 60 * 1000;
 const CALENDAR_LIMIT: usize = 256;
 pub(super) const SOURCE: &str = "media-rss";
@@ -50,6 +53,8 @@ pub(in crate::media_schedule) struct Grant {
     highest: BTreeMap<u32, u32>,
     #[serde(default)]
     calendar: Vec<RssEpisode>,
+    manual_imports: Option<String>,
+    imports: Vec<imports::Choice>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -67,6 +72,7 @@ pub struct LocalRss {
     pub origin: String,
     pub scope: RssScope,
     pub next_poll_ms: Option<i64>,
+    pub manual_imports: bool,
     pub height: Option<u16>,
     pub subtitle_group: Option<String>,
     pub simplified_chinese: bool,
@@ -210,6 +216,8 @@ impl LocalRss {
                     next_poll_ms: None,
                     highest: Default::default(),
                     calendar: vec![],
+                    manual_imports: None,
+                    imports: vec![],
                 });
                 state.preferences = Some(prefs);
             }
@@ -219,9 +227,43 @@ impl LocalRss {
     }
 
     pub async fn list(store: &ManagementStore, workspace: &str) -> Result<Vec<Self>> {
+        let mut result = vec![];
+        Self::visit(store, workspace, |s, state, item, grant, _| {
+            let prefs = state.preferences.as_ref().ok_or(Error::Schema)?;
+            let mut calendar = grant.calendar.clone();
+            for row in &mut calendar {
+                let prefix = format!("{}:{}:", row.episode.season, row.episode.number);
+                row.published = state
+                    .slots
+                    .range(prefix.clone()..)
+                    .take_while(|(key, _)| key.starts_with(&prefix))
+                    .any(|(_, slot)| slot.published.is_some());
+            }
+            result.push(Self {
+                id: s.subscription.clone(),
+                title: item.subscription.title.clone(),
+                origin: endpoint(&grant.url)?.origin().ascii_serialization(),
+                scope: grant.scope.clone(),
+                next_poll_ms: grant.next_poll_ms,
+                manual_imports: grant.manual_imports.is_some(),
+                height: prefs.height,
+                subtitle_group: prefs.subtitle_group.clone(),
+                simplified_chinese: prefs.simplified_chinese,
+                calendar,
+            });
+            Ok(())
+        })
+        .await?;
+        Ok(result)
+    }
+
+    async fn visit(
+        store: &ManagementStore,
+        workspace: &str,
+        mut visit: impl FnMut(&MediaSchedule, &State, &SubscriptionItem, &Grant, i64) -> Result<()>,
+    ) -> Result<()> {
         let library = store.library(workspace)?;
         library.catalog().initialize().await.map_err(catalog)?;
-        let mut result = vec![];
         let mut after = String::new();
         loop {
             let page = library
@@ -234,41 +276,18 @@ impl LocalRss {
                     continue;
                 }
                 let s = MediaSchedule::open(store, workspace, &entry.item_id).await?;
-                let row = s
-                    .change(|state, item, _| {
-                        if s.local_executor(item).is_err() {
-                            return Ok(None);
-                        }
-                        let Ok(grant) = binding(state, item) else {
-                            return Ok(None);
-                        };
-                        let prefs = state.preferences.as_ref().ok_or(Error::Schema)?;
-                        let mut calendar = grant.calendar.clone();
-                        for row in &mut calendar {
-                            let prefix = format!("{}:{}:", row.episode.season, row.episode.number);
-                            row.published = state
-                                .slots
-                                .range(prefix.clone()..)
-                                .take_while(|(key, _)| key.starts_with(&prefix))
-                                .any(|(_, slot)| slot.published.is_some());
-                        }
-                        Ok(Some(Self {
-                            id: item.item_id.clone(),
-                            title: item.subscription.title.clone(),
-                            origin: endpoint(&grant.url)?.origin().ascii_serialization(),
-                            scope: grant.scope.clone(),
-                            next_poll_ms: grant.next_poll_ms,
-                            height: prefs.height,
-                            subtitle_group: prefs.subtitle_group.clone(),
-                            simplified_chinese: prefs.simplified_chinese,
-                            calendar,
-                        }))
-                    })
-                    .await?;
-                result.extend(row);
+                s.change(|state, item, now| {
+                    if s.local_executor(item).is_ok()
+                        && let Ok(grant) = binding(state, item)
+                    {
+                        visit(&s, state, item, grant, now)?;
+                    }
+                    Ok(())
+                })
+                .await?;
             }
             if !page.has_more {
-                return Ok(result);
+                return Ok(());
             }
             after = page.through;
         }
@@ -343,37 +362,88 @@ impl LocalRss {
         F: FnMut(String) -> Fut,
         Fut: Future<Output = ()>,
     {
+        Self::drive(store, workspace, stop, Some(wake), |id, _| refresh(id)).await
+    }
+
+    /// The exclusive NAS owner serializes explicit requests with automatic polls.
+    pub async fn run_nas<F, Fut>(
+        store: &ManagementStore,
+        workspace: &str,
+        stop: &CancellationToken,
+        refresh: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String, Option<String>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        Self::drive(store, workspace, stop, None, refresh).await
+    }
+
+    async fn drive<F, Fut>(
+        store: &ManagementStore,
+        workspace: &str,
+        stop: &CancellationToken,
+        foreground: Option<&Notify>,
+        mut refresh: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String, Option<String>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
         if cfg!(target_os = "tvos") {
             return Err(Error::Disabled);
         }
+        if foreground.is_none() {
+            MediaSchedule::ensure_table(store).await?;
+        }
+        let mut next_scan = i64::MIN;
         while !stop.is_cancelled() {
-            let rows = Self::list(store, workspace).await?;
-            let mut deadline = store.now_ms().saturating_add(RSS_INTERVAL_MS);
-            for row in rows {
-                if stop.is_cancelled() {
-                    return Ok(());
-                }
-                if row.scope == RssScope::Paused {
-                    continue;
-                }
-                let Some(due) = row.next_poll_ms else {
-                    continue;
-                };
-                let now = store.now_ms();
-                if due <= now {
-                    refresh(row.id).await;
-                    deadline = deadline.min(now.saturating_add(RSS_INTERVAL_MS));
-                } else {
-                    deadline = deadline.min(due)
+            if foreground.is_none() {
+                for (subscription, ticket) in Self::pending_imports(store, workspace).await? {
+                    if stop.is_cancelled() {
+                        return Ok(());
+                    }
+                    refresh(subscription, Some(ticket)).await;
                 }
             }
-            let wait = deadline
+            if store.now_ms() >= next_scan {
+                let rows = Self::list(store, workspace).await?;
+                let mut deadline = store.now_ms().saturating_add(RSS_INTERVAL_MS);
+                for row in rows {
+                    if stop.is_cancelled() {
+                        return Ok(());
+                    }
+                    if row.scope == RssScope::Paused {
+                        continue;
+                    }
+                    let Some(due) = row.next_poll_ms else {
+                        continue;
+                    };
+                    let now = store.now_ms();
+                    if due <= now {
+                        refresh(row.id, None).await;
+                        deadline = deadline.min(now.saturating_add(RSS_INTERVAL_MS));
+                    } else {
+                        deadline = deadline.min(due)
+                    }
+                }
+                next_scan = deadline;
+            }
+            let wait = next_scan
                 .saturating_sub(store.now_ms())
                 .clamp(1, RSS_INTERVAL_MS) as u64;
-            tokio::select! {biased;
-                _=stop.cancelled()=>break,
-                _=wake.notified()=>{},
-                _=tokio::time::sleep(Duration::from_millis(wait))=>{},
+            if let Some(wake) = foreground {
+                tokio::select! {biased;
+                    _=stop.cancelled()=>break,
+                    _=wake.notified()=>{},
+                    _=tokio::time::sleep(Duration::from_millis(wait))=>{},
+                }
+                next_scan = i64::MIN;
+            } else {
+                tokio::select! {biased;
+                    _=stop.cancelled()=>break,
+                    _=tokio::time::sleep(Duration::from_millis(wait.min(10_000)))=>{},
+                }
             }
         }
         Ok(())
@@ -395,6 +465,7 @@ impl MediaSchedule {
                 // Automatic checks require fresh consent for the changed scope.
                 grant.next_poll_ms = None;
                 grant.scope = scope;
+                grant.reset_requests();
             }
             Ok(())
         })
@@ -410,8 +481,12 @@ impl MediaSchedule {
                 if grant.scope == RssScope::Paused {
                     return Err(Error::Disabled);
                 }
-                grant.next_poll_ms.get_or_insert(now);
-            } else {
+                if grant.next_poll_ms.is_none() {
+                    grant.reset_requests();
+                    grant.next_poll_ms = Some(now);
+                }
+            } else if grant.next_poll_ms.is_some() {
+                grant.reset_requests();
                 grant.next_poll_ms = None;
             }
             Ok(())
@@ -432,12 +507,17 @@ impl MediaSchedule {
             self.local_executor(item)?;
             binding(state, item)?;
             let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
+            let previous = prefs.clone();
             prefs.height = height;
             prefs.subtitle_group = subtitle_group
                 .map(|g| g.trim().to_owned())
                 .filter(|g| !g.is_empty());
             prefs.simplified_chinese = simplified_chinese;
-            prefs.validate()
+            prefs.validate()?;
+            if *prefs != previous {
+                state.rss.as_mut().ok_or(Error::Disabled)?.reset_requests();
+            }
+            Ok(())
         })
         .await
     }
