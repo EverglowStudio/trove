@@ -20,6 +20,8 @@ mod preview;
 mod ready;
 pub mod remux;
 pub(crate) mod runtime;
+#[cfg(feature = "ui-smoke")]
+pub mod smoke;
 pub mod thumbnails;
 pub mod types;
 pub mod web;

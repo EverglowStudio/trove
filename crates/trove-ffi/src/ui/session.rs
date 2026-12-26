@@ -348,6 +348,8 @@ impl Output {
 }
 
 pub(super) struct UiSession<S: RuntimeFeature> {
+    #[cfg(feature = "ui-smoke")]
+    pub(super) smoke: Arc<OnceLock<super::smoke_action::Recorder<S::Intent>>>,
     engine: Arc<Engine<S>>,
     session: Arc<str>,
     owner: u64,
@@ -361,6 +363,8 @@ pub(super) struct UiSession<S: RuntimeFeature> {
 impl<S: RuntimeFeature> Clone for UiSession<S> {
     fn clone(&self) -> Self {
         Self {
+            #[cfg(feature = "ui-smoke")]
+            smoke: self.smoke.clone(),
             engine: self.engine.clone(),
             session: self.session.clone(),
             owner: self.owner,
@@ -637,6 +641,8 @@ where
             facts,
             acknowledged: watch::channel(()).0,
             republish: None,
+            #[cfg(feature = "ui-smoke")]
+            smoke: Arc::default(),
             close: Arc::default(),
         })
     }
@@ -827,6 +833,8 @@ where
             facts,
             acknowledged: watch::channel(()).0,
             republish: None,
+            #[cfg(feature = "ui-smoke")]
+            smoke: Arc::default(),
             close: Arc::default(),
         })
     }
@@ -933,6 +941,8 @@ where
             facts,
             acknowledged: watch::channel(()).0,
             republish: Some(republish),
+            #[cfg(feature = "ui-smoke")]
+            smoke: Arc::default(),
             close: Arc::default(),
         })
     }
@@ -1117,14 +1127,7 @@ where
                 let mut disposition = None;
                 if let Some(result) = decision {
                     if host.is_none() && result.admission != Admission::Applied {
-                        return Err(match result.admission {
-                            Admission::Busy => UiFfiError::Unavailable {
-                                message: "acknowledge outstanding work before dispatch".into(),
-                            },
-                            other => {
-                                UiFfiError::invalid_input(format!("rejected intent: {other:?}"))
-                            }
-                        });
+                        return Err(rejected_intent(result.admission));
                     }
                     snapshot.respond(&result)?;
                     disposition = result.disposition.map(Into::into);
@@ -1155,10 +1158,35 @@ where
         }
         result?
     }
+    #[cfg(feature = "ui-smoke")]
+    pub(super) fn smoke_engine(&self) -> Result<&Arc<Engine<S>>, UiFfiError> {
+        if self.close.get().is_some() {
+            return Err(UiFfiError::Closed);
+        }
+        Ok(&self.engine)
+    }
+
     pub(super) async fn dispatch(
         &self,
         intent: S::Intent,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        // Engine::request has no metadata parameter. Only the internal action
+        // driver uses this path, so there are no host receipts to collect.
+        #[cfg(feature = "ui-smoke")]
+        if let Some(recorder) = self.smoke.get()
+            && let Some(meta) = recorder.user_action(&intent)
+            && let Some(_recording) = recorder.active().await
+        {
+            let decision = self.engine.dispatch_with_meta(intent, meta).await?;
+            if decision.admission != Admission::Applied {
+                return Err(rejected_intent(decision.admission));
+            }
+            let mut snapshot = self.snapshot()?;
+            let sequence = snapshot.sequence;
+            snapshot.respond(&decision)?;
+            snapshot.sequence = sequence.max(decision.sequence);
+            return Ok(snapshot);
+        }
         Ok(self.request(Command::Send(intent)).await?.0.snapshot)
     }
     pub(super) async fn cleanup(
@@ -1320,8 +1348,14 @@ where
             }
         })
         .await;
-        let report = self.engine.begin_close().wait().await;
         let mut errors = Vec::new();
+        #[cfg(feature = "ui-smoke")]
+        if let Some(recorder) = self.smoke.get()
+            && recorder.drain(&self.engine).await.is_err()
+        {
+            errors.push("smoke recording revocation failed".into());
+        }
+        let report = self.engine.begin_close().wait().await;
         if let Some(fault) = report.first_failure {
             errors.push(format!("executor input failed: {:?}", fault.failure));
         }
@@ -1341,6 +1375,15 @@ where
             clean: errors.is_empty(),
             errors,
         }
+    }
+}
+
+fn rejected_intent(admission: Admission) -> UiFfiError {
+    match admission {
+        Admission::Busy => UiFfiError::Unavailable {
+            message: "acknowledge outstanding work before dispatch".into(),
+        },
+        other => UiFfiError::invalid_input(format!("rejected intent: {other:?}")),
     }
 }
 

@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[example]]
+name = "ui_smoke"
+required-features = ["ui-smoke"]
+
 [features]
+ui-smoke = ["trove-ui/ui-smoke"]
 native-file-bindings = ["weft-archive/native-libarchive"]
 owned-byte-bindings = []
 library-example = [

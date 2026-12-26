@@ -20,6 +20,10 @@ pub mod save_as;
 pub use save_as::UiSaveAsCheckpoint;
 pub mod schema;
 mod session;
+#[cfg(feature = "ui-smoke")]
+mod smoke_action;
+#[cfg(feature = "ui-smoke")]
+mod smoke_recording;
 pub mod storage;
 pub use storage::{TroveUiCommandJournal, UiStoragePort};
 mod workspace_store;

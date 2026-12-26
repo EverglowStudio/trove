@@ -147,6 +147,8 @@ pub struct TroveUiCoordinatorHandle {
     thumb_owner: u64,
     media_meta: Arc<Mutex<BTreeMap<PaneId, CoordMediaPaneMeta>>>,
     close_once: Arc<OnceLock<rust_runtime::SharedTask<UiCloseReport>>>,
+    #[cfg(feature = "ui-smoke")]
+    pub(super) smoke_generation: Arc<futures::lock::Mutex<Option<u64>>>,
 }
 
 impl TroveUiCoordinatorHandle {
@@ -358,7 +360,18 @@ impl TroveUiCoordinatorHandle {
             thumb_owner,
             media_meta: Arc::new(Mutex::new(BTreeMap::new())),
             close_once: Arc::default(),
+            #[cfg(feature = "ui-smoke")]
+            smoke_generation: Arc::default(),
         }))
+    }
+
+    #[cfg(feature = "ui-smoke")]
+    pub(super) fn smoke_context(&self) -> (&Arc<TroveUiCoordinator>, &AppCoordinator, bool) {
+        (
+            &self.inner,
+            &self.app_coordinator,
+            self.close_once.get().is_some(),
+        )
     }
 
     pub(super) async fn sync_live_permissions(&self) {
@@ -1308,6 +1321,16 @@ impl TroveUiCoordinatorHandle {
     pub async fn dispatch_workspace_json(&self, intent_json: String) -> Result<String, UiFfiError> {
         let intent: WorkspaceIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        #[cfg(feature = "ui-smoke")]
+        {
+            let meta = super::smoke_recording::workspace_action(&intent);
+            let _ = self
+                .inner
+                .workspace()
+                .dispatch_with_meta(intent, meta)
+                .await?;
+        }
+        #[cfg(not(feature = "ui-smoke"))]
         let _ = self.inner.workspace().dispatch(intent).await?;
         self.workspace_snapshot_json()
     }
@@ -1331,6 +1354,16 @@ impl TroveUiCoordinatorHandle {
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         // P0-3: Enforce authoritative AppCoordinator read-only, view-write, and management ceilings.
         enforce_action_intent_permissions(&mut intent, &self.app_coordinator)?;
+        #[cfg(feature = "ui-smoke")]
+        {
+            let meta = super::smoke_recording::rating_action(&intent);
+            let _ = self
+                .inner
+                .action_center()
+                .dispatch_with_meta(intent, meta)
+                .await?;
+        }
+        #[cfg(not(feature = "ui-smoke"))]
         let _ = self.inner.action_center().dispatch(intent).await?;
         self.action_center_snapshot_json()
     }
@@ -1371,6 +1404,12 @@ impl TroveUiCoordinatorHandle {
             }
             _ => {}
         }
+        #[cfg(feature = "ui-smoke")]
+        {
+            let meta = super::smoke_recording::view_action(&intent);
+            let _ = engine.dispatch_with_meta(intent, meta).await?;
+        }
+        #[cfg(not(feature = "ui-smoke"))]
         let _ = engine.dispatch(intent).await?;
         self.view_snapshot_json(pane_id)
     }
@@ -1441,6 +1480,12 @@ impl TroveUiCoordinatorHandle {
                 }
             }
         }
+        #[cfg(feature = "ui-smoke")]
+        {
+            let meta = super::smoke_recording::inspector_action(&intent);
+            let _ = engine.dispatch_with_meta(intent, meta).await?;
+        }
+        #[cfg(not(feature = "ui-smoke"))]
         let _ = engine.dispatch(intent).await?;
         self.inspector_snapshot_json(pane_id)
     }
@@ -1589,9 +1634,22 @@ impl TroveUiCoordinatorHandle {
         let workspace_store = self.workspace_store.clone();
         let workspace_persist_errors = self.workspace_persist_errors.clone();
         let media_meta = self.media_meta.clone();
+        #[cfg(feature = "ui-smoke")]
+        let smoke_generation = self.smoke_generation.clone();
         let task = self.close_once.get_or_init(|| {
             rust_runtime::spawn(async move {
+                #[cfg(feature = "ui-smoke")]
+                let revoke_failed = {
+                    let mut generation = smoke_generation.lock().await;
+                    generation.take().is_some() && inner.revoke_flight_recording().await.is_err()
+                };
                 let mut report = barrier_report_to_ui_close(inner.close().await);
+                #[cfg(feature = "ui-smoke")]
+                if revoke_failed {
+                    report
+                        .errors
+                        .push("smoke recording revocation failed".into());
+                }
                 for err in inner.retained_close_errors() {
                     if !report.errors.contains(&err) {
                         report.errors.push(err);

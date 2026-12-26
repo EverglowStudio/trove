@@ -91,6 +91,16 @@ pub(super) async fn open_opfs(
     workspace_id: String,
     create: bool,
 ) -> Result<Arc<TroveLibrary>, LibraryError> {
+    open_opfs_store(storage_key, workspace_id, create, false).await
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn open_opfs_store(
+    storage_key: String,
+    workspace_id: String,
+    create: bool,
+    require_empty: bool,
+) -> Result<Arc<TroveLibrary>, LibraryError> {
     if !super::valid_scope(&storage_key) || !super::valid_scope(&workspace_id) {
         return Err(LibraryError::InvalidInput);
     }
@@ -99,6 +109,9 @@ pub(super) async fn open_opfs(
     let prepared = async {
         let library = trove_core::library::Library::new(client.clone(), workspace_id.clone());
         let state = library.state().await?;
+        if require_empty && state.head != 0 {
+            return Err(LibraryError::InvalidInput);
+        }
         if state.head == 0 {
             if !create {
                 return Err(LibraryError::NotFound);

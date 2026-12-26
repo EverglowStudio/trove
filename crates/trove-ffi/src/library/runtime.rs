@@ -551,6 +551,13 @@ impl Runtime {
                 None,
             );
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Backing::Web(super::web::Web::Opfs { owner, .. }) = self.backing.as_ref() {
+            return (
+                Library::local(owner.clone(), self.space.workspace_id.clone()),
+                None,
+            );
+        }
         let independent = self.client.independent();
         (
             Library::new(independent.clone(), self.space.workspace_id.clone()),
