@@ -13,7 +13,11 @@ use weft_core::proto::weft::items::v1::{ItemSpaceKey, PairRequest};
 #[path = "../library_media_support/mod.rs"]
 mod support;
 
-async fn seed_clip(h: &support::Harness, library: &Library, fixtures: &std::path::Path) -> String {
+async fn seed_clip(
+    h: &support::Harness,
+    library: &Library,
+    fixtures: &std::path::Path,
+) -> (String, String) {
     let media = library.media();
     media.initialize().await.unwrap();
     let source = MediaSource {
@@ -25,7 +29,8 @@ async fn seed_clip(h: &support::Harness, library: &Library, fixtures: &std::path
         source: "main".into(),
         revision: "v1".into(),
     };
-    let clip = media.register(&source, "Episode").await.unwrap().clip_id;
+    let binding = media.register(&source, "Episode").await.unwrap();
+    let clip = binding.clip_id;
     for (name, mime, role) in [
         ("e1.mp4", "video/mp4", MediaFileRole::Primary),
         ("e1.srt", "application/x-subrip", MediaFileRole::Subtitle),
@@ -55,7 +60,25 @@ async fn seed_clip(h: &support::Harness, library: &Library, fixtures: &std::path
             .unwrap();
         media.bind_clip_file(&clip, id, role).await.unwrap();
     }
-    clip
+    (binding.work_id, clip)
+}
+
+async fn converged(a: &Library, b: &Library) {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let left = a.state().await.unwrap();
+            let right = b.state().await.unwrap();
+            if left.pending == 0
+                && right.pending == 0
+                && left.applied_version == right.applied_version
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("local and paired Item states did not converge");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -235,7 +258,7 @@ async fn paired_clip_resume_and_revocation() {
     let original = std::fs::read(fixtures.join("e1.mp4")).unwrap();
     let h = support::Harness::open().await;
     let authority = Library::local(h.host.files().owner(), WORKSPACE);
-    let clip = seed_clip(&h, &authority, &fixtures).await;
+    let (work, clip) = seed_clip(&h, &authority, &fixtures).await;
     let pair = serve_peer(&h.host, h.temporary.path(), false, false).await;
     let local = TroveLibrary::from_host(pair.mac.clone(), WORKSPACE.into(), LibraryLocation::Local)
         .await
@@ -262,6 +285,16 @@ async fn paired_clip_resume_and_revocation() {
     assert_eq!(heads.len(), 1);
     assert_eq!(heads[0].device, "phone");
     assert_eq!(heads[0].position_ms, 4200);
+    // A direct read of the peer cannot establish local Item convergence.
+    let replica = Library::local(pair.mac.files().owner(), WORKSPACE);
+    Box::pin(converged(&authority, &replica)).await;
+    assert_eq!(replica.media().resume(&clip).await.unwrap(), heads);
+    Box::pin(replica.media().set_favorite(&work, true))
+        .await
+        .unwrap();
+    Box::pin(converged(&authority, &replica)).await;
+    assert!(authority.media().is_favorite(&work).await.unwrap());
+    drop(replica);
     assert!(first.media().close().await.unwrap().first_error.is_none());
     browser.close().await;
     drop((first, browser));

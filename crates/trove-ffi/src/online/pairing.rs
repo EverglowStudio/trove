@@ -119,6 +119,14 @@ async fn enroll(
     stop: CancellationToken,
 ) -> Result<(), LibraryError> {
     let _grant = browser.authority.enter().await?;
+    // The shelf and its Library can close in either order. The native Client
+    // must drain this worker before the borrowed or owned Host is released.
+    let _child = browser
+        .library
+        .client()
+        .child_guard()
+        .map_err(|_| LibraryError::Closed)?;
+    let library_stop = browser.library.media_stop();
     if browser.lock().closed || browser.library.is_closed() {
         return Err(LibraryError::Closed);
     }
@@ -146,6 +154,7 @@ async fn enroll(
     };
     let result = tokio::select! {
         biased;
+        _ = library_stop.cancelled() => Err(LibraryError::Cancelled),
         _ = browser.pairing_stop.cancelled() => Err(LibraryError::Cancelled),
         _ = stop.cancelled() => Err(LibraryError::Cancelled),
         reply = tokio::time::timeout(Duration::from_secs(12), peer.item_state(scope.clone())) =>
