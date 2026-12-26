@@ -272,17 +272,20 @@ impl MediaLibrary<'_> {
             revision.capture(field, text, &candidate.provider, &candidate.revision)?;
         }
         let command_id = revision.append(&mut mutations);
-        self.0
-            .catalog()
-            .patch_work_metadata_with_extra_mutations_and_command_id(
-                work_id,
-                &patch,
-                mutations,
-                Some(version),
-                None,
-                command_id,
-            )
-            .await
+        // Keep the Catalog transaction out of the enclosing sync/FFI future.
+        Box::pin(
+            self.0
+                .catalog()
+                .patch_work_metadata_with_extra_mutations_and_command_id(
+                    work_id,
+                    &patch,
+                    mutations,
+                    Some(version),
+                    None,
+                    command_id,
+                ),
+        )
+        .await
     }
 }
 
