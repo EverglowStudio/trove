@@ -97,6 +97,9 @@ pub struct WorkMetadataPatch {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Keep body writes independent when the summary has its own decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_body_summary: bool,
     /// Explicit operation on the Work's `trove:work_body` document (`Unchanged` by default).
     #[serde(default)]
     pub body: WorkBodyPatch,
@@ -675,7 +678,10 @@ impl Catalog<'_> {
         let effective_inline_summary: Option<String> = if !summary_locked {
             if let Some(summary) = &patch.summary {
                 Some(facts::truncate_summary(summary).to_owned())
-            } else if !body_locked && let WorkBodyPatch::Set { text } = &patch.body {
+            } else if !patch.suppress_body_summary
+                && !body_locked
+                && let WorkBodyPatch::Set { text } = &patch.body
+            {
                 Some(facts::truncate_summary(text).to_owned())
             } else {
                 None

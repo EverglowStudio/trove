@@ -139,7 +139,13 @@ impl EnrichmentEngine {
             .collect();
 
         let mut decisions_by_work: BTreeMap<String, Vec<decision::Model>> = BTreeMap::new();
+        // A skipped or already landed summary is still a decision. A body
+        // write must not implicitly replace it, including on resume.
+        let mut summary_decisions = BTreeSet::new();
         for dec in all_decisions {
+            if dec.field_path == "summary" {
+                summary_decisions.insert(dec.work_item_id.clone());
+            }
             if dec.applied_run_id.is_some() {
                 continue;
             }
@@ -198,6 +204,7 @@ impl EnrichmentEngine {
                 &request,
                 limits,
                 &lane_a_work_ids,
+                &summary_decisions,
                 &decisions_by_work,
                 &candidates_by_id,
                 &targets_by_work,
@@ -230,6 +237,7 @@ impl EnrichmentEngine {
                 management,
                 &request,
                 &promote_work_ids,
+                &summary_decisions,
                 &decisions_by_work,
                 &candidates_by_id,
                 &mut report,
@@ -702,6 +710,7 @@ impl EnrichmentEngine {
         request: &ApplyRequest,
         limits: ChangeSummaryBudgetLimits,
         lane_a_work_ids: &[String],
+        summary_decisions: &BTreeSet<String>,
         decisions_by_work: &BTreeMap<String, Vec<decision::Model>>,
         candidates_by_id: &BTreeMap<String, candidate::Model>,
         targets_by_work: &BTreeMap<String, super::entities::target::Model>,
@@ -816,7 +825,8 @@ impl EnrichmentEngine {
                     continue;
                 }
 
-                let (patch, dec_writes) = build_lane_a_patch(&lane_a_decs, candidates_by_id)?;
+                let (mut patch, dec_writes) = build_lane_a_patch(&lane_a_decs, candidates_by_id)?;
+                patch.suppress_body_summary = summary_decisions.contains(work_id);
                 let temp_prefix = format!("ea-{cas_attempt}-{idx}");
                 let mut planned = match catalog
                     .plan_work_metadata_patch(
@@ -1682,6 +1692,7 @@ impl EnrichmentEngine {
         management: Option<&Management>,
         request: &ApplyRequest,
         promote_work_ids: &[String],
+        summary_decisions: &BTreeSet<String>,
         decisions_by_work: &BTreeMap<String, Vec<decision::Model>>,
         candidates_by_id: &BTreeMap<String, candidate::Model>,
         report: &mut ApplyReport,
@@ -1714,8 +1725,9 @@ impl EnrichmentEngine {
             // post-promotion metadata landing (covering BOTH Branch 2 & Branch 3!).
             let non_promo_decs: Vec<&decision::Model> =
                 decs.iter().filter(|d| d.field_path != "promote").collect();
-            let (post_patch, dec_writes, tags, authors) =
+            let (mut post_patch, dec_writes, tags, authors) =
                 build_combined_patch(&non_promo_decs, candidates_by_id)?;
+            post_patch.suppress_body_summary = summary_decisions.contains(work_id);
             let artifact_map = request
                 .promotion_artifact_maps
                 .get(work_id)
@@ -2076,6 +2088,7 @@ fn split_lane_a_patch(patch: &WorkMetadataPatch) -> Vec<(Vec<String>, WorkMetada
             fields,
             WorkMetadataPatch {
                 body: patch.body.clone(),
+                suppress_body_summary: patch.suppress_body_summary,
                 body_format: patch.body_format.clone(),
                 ..Default::default()
             },

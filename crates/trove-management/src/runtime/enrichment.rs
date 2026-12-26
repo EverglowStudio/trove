@@ -884,6 +884,7 @@ impl Management {
         let patch = WorkMetadataPatch {
             title: request.title,
             summary: request.summary,
+            suppress_body_summary: false,
             body,
             body_format: request.body_format,
             published_at: request.published_at,
