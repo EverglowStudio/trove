@@ -542,7 +542,8 @@ pub enum RouteOpsMetric {
 }
 
 /// Portable `rust-state` feature owning node-scoped route catalogs and precedence rules.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteOps {
     node_id: String,
     workspace_id: String,

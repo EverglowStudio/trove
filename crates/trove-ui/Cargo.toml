@@ -10,7 +10,7 @@ publish.workspace = true
 blake3 = "1"
 futures.workspace = true
 rust-runtime.workspace = true
-rust-state.workspace = true
+rust-state = { workspace = true, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -25,5 +25,6 @@ weft-ui.workspace = true
 trove-management = { path = "../trove-management" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rust-state = { workspace = true, features = ["runtime-recording"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

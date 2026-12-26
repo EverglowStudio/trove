@@ -469,6 +469,19 @@ impl PaneNode {
         }
     }
 
+    fn split_ratio_exists(&self, split_id: &str) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Split {
+                id, first, second, ..
+            } => {
+                id == split_id
+                    || first.split_ratio_exists(split_id)
+                    || second.split_ratio_exists(split_id)
+            }
+        }
+    }
+
     fn split_ratio_mut(&mut self, split_id: &str) -> Option<&mut f64> {
         match self {
             Self::Leaf(_) => None,
@@ -1500,7 +1513,8 @@ pub enum WorkspaceMetric {
 
 /// Portable `rust-state` feature owning workspace tabs, sidebar 3-state pinning,
 /// pane trees, recovery state, and dual-playback audio ownership.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceSession {
     workspace_id: String,
     active_tab_id: TabId,
@@ -1526,7 +1540,8 @@ pub struct WorkspaceSession {
 
 /// Only work that can start playback or install a child belongs to a scope.
 /// Pause, mute, stop and resource drains must survive removal of their owner.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkspaceChildren {
     resumes: rust_state::Scope<TabId>,
     audible: rust_state::Scope<PaneId>,
@@ -1797,6 +1812,14 @@ impl WorkspaceSession {
 
     pub fn active_audio_pane_id(&self) -> Option<&str> {
         self.active_audio_pane_id.as_deref()
+    }
+
+    /// Discard any active transient split-divider drag preview without altering committed ratios.
+    pub fn discard_preview(&mut self) {
+        self.split_preview = None;
+        for tab in self.tabs.values_mut() {
+            tab.discard_preview();
+        }
     }
 
     /// Compute layout for the currently active tab inside `bounds`.
@@ -2199,6 +2222,25 @@ impl Feature for WorkspaceSession {
     }
 
     const SCHEMA: &'static str = "trove.ui.workspace/v2";
+
+    fn check(&self) -> Result<(), &'static str> {
+        if self.tabs.values().any(|tab| tab.committed_ratio.is_some()) {
+            return Err("workspace.committed_ratio_leaked");
+        }
+        if let Some((tab_id, split_id, ratio)) = &self.split_preview {
+            if !ratio.is_finite() || !(0.1..=0.9).contains(ratio) {
+                return Err("workspace.split_preview_ratio");
+            }
+            if !self
+                .tabs
+                .get(tab_id)
+                .is_some_and(|tab| tab.root.split_ratio_exists(split_id))
+            {
+                return Err("workspace.split_preview_target");
+            }
+        }
+        Ok(())
+    }
 
     type Intent = WorkspaceIntent;
     type Reply = WorkspaceReply;
