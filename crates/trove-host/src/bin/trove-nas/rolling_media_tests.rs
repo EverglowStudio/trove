@@ -380,11 +380,37 @@ async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
     );
     let error = controller.handoff_prepare(10_000).await.err().unwrap();
     assert_eq!(error.code, trove_management::Error::Fenced.code());
+    list(&rpc, workspace).await.unwrap();
     let status = controller.resume().await.unwrap();
     assert_eq!(status.role, "active");
     assert_eq!(status.writer_epoch, epoch as u64);
     assert!(old.is_cancelled());
     list(&rpc, workspace).await.unwrap();
+    // A separate interrupted handoff may leave the active slot drained.
+    controller.drain_media().await.unwrap();
+    assert_eq!(
+        list(&rpc, workspace).await,
+        Err(ErrorCode::PermissionDenied)
+    );
+    assert_eq!(controller.resume().await.unwrap().role, "active");
+    list(&rpc, workspace).await.unwrap();
+    // If the durable writer has changed, even a matching local fence must
+    // not authorize a fresh consumer or return a successful active resume.
+    controller.drain_media().await.unwrap();
+    let local = store.writer_fence();
+    store
+        .promote_writer_epoch_from(Some(epoch), Some(&controller.instance_id), "green")
+        .await
+        .unwrap();
+    store.set_writer_fence(local);
+    assert!(controller.resume().await.is_err());
+    assert_eq!(controller.host_status().await.unwrap().role, "demoted");
+    assert!(!controller.health_state.is_active.load(Ordering::Acquire));
+    assert!(!controller.layout.holds_exclusive());
+    assert_eq!(
+        list(&rpc, workspace).await,
+        Err(ErrorCode::PermissionDenied)
+    );
     controller.close_media().await.unwrap();
     drop(rpc);
     drop(controller);

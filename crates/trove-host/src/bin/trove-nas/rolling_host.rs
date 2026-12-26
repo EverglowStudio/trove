@@ -1080,6 +1080,15 @@ impl RollingController {
                 .await
                 .map_err(nas_err_to_connect)?;
         }
+        self.start_media(act, management, epoch)
+    }
+
+    fn start_media(
+        &self,
+        act: &mut ActivationState,
+        management: Arc<Management>,
+        epoch: u64,
+    ) -> std::result::Result<(), ConnectError> {
         if let Some(media) = &mut act.media {
             media
                 .start(
@@ -1100,6 +1109,43 @@ impl RollingController {
             media.drain().await?;
         }
         Ok(())
+    }
+
+    // The lifecycle lock serializes this with activation and shutdown. A
+    // failed drain precedes Management quiescence, so only media needs to
+    // restart. Never adopt transfers or reissue work on this path.
+    async fn restore_active_media(&self, epoch: u64) -> std::result::Result<(), ConnectError> {
+        let mut act = self.activation.lock().await;
+        let Some(media) = &mut act.media else {
+            return Ok(());
+        };
+        if media.driver.is_some()
+            && media
+                .consumer
+                .borrow()
+                .as_ref()
+                .is_some_and(|token| !token.is_cancelled())
+        {
+            return Ok(());
+        }
+        // A cancelled drain observer may have left a join outstanding.
+        let drained = media.drain().await.map_err(nas_err_to_connect);
+        let restored = async {
+            let (current, holder) = self.authoritative_pg_epoch().await?;
+            if current != epoch || holder != self.instance_id {
+                return Err(ConnectError::failed_precondition(
+                    "writer changed during media recovery",
+                ));
+            }
+            self.start_media(&mut act, self.current_management(), epoch)
+        }
+        .await;
+        if restored.is_err() {
+            drop(act);
+            let _ = self.current_management().demote_owner().await;
+            self.demote_after_fenced_handoff_prepare().await;
+        }
+        drained.and(restored)
     }
 
     pub(super) async fn close_media(&self) -> Result<()> {
@@ -4161,7 +4207,13 @@ impl HostRolloutController for RollingController {
             };
 
             let management = self.current_management();
-            self.drain_media().await.map_err(nas_err_to_connect)?;
+            if let Err(error) = self.drain_media().await {
+                if let Err(recovery) = self.restore_active_media(my_epoch).await {
+                    tracing::warn!(target: "trove::nas", code = recovery.code.as_str(),
+                        "media recovery failed after handoff drain");
+                }
+                return Err(nas_err_to_connect(error));
+            }
             let quiesce = match management.prepare_handoff_for_host(timeout_ms).await {
                 Ok(quiesce) => quiesce,
                 Err(error) => {
@@ -4327,7 +4379,9 @@ impl HostRolloutController for RollingController {
                 (st.role, st.writer_epoch, st.reader_gate)
             };
             if role == HostRole::Active {
-                return Ok(self.status_snapshot().await);
+                let status = self.status_snapshot().await;
+                self.restore_active_media(my_epoch).await?;
+                return Ok(status);
             }
             if role != HostRole::Demoted || my_epoch == 0 {
                 return Err(ConnectError::failed_precondition(
