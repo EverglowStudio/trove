@@ -15,7 +15,8 @@ pub struct MediaMetadata {
 }
 
 /// Provider names in decreasing priority. Omitted providers cannot supply that field.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetadataPriority {
     pub title: Vec<String>,
     pub summary: Vec<String>,

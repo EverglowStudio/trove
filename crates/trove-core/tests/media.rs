@@ -168,6 +168,14 @@ async fn media_reopen() {
     );
     assert!(media.save(&handoff, 2, 100000, true).await.unwrap());
     assert!(media.continue_watching().await.unwrap().is_empty());
+    assert!(
+        media
+            .continue_page(String::new())
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
     let fresh = media.start(&binding.clip_id, "mac", Rewatch).await.unwrap();
     assert_eq!(fresh.position_ms, 0);
     assert_ne!(fresh.round_id, phone.round_id);
@@ -199,7 +207,7 @@ async fn disconnected_playback() {
     let owner = Owner::open(&format!("sqlite:{}", dir.path().join("node.db").display()))
         .await
         .unwrap();
-    sync_playback(owner).await;
+    scenario(|| sync_playback(owner)).await;
 }
 
 #[cfg(feature = "postgres")]
@@ -208,7 +216,14 @@ async fn disconnected_playback() {
 async fn disconnected_postgres_playback() {
     let url = std::env::var("TROVE_MEDIA_TEST_DATABASE_URL").unwrap();
     Owner::migrate(&url).await.unwrap();
-    sync_playback(Owner::open_existing(&url).await.unwrap()).await;
+    let owner = Owner::open_existing(&url).await.unwrap();
+    scenario(|| sync_playback(owner)).await;
+}
+
+// Construct large test futures outside the poll frame on the default test stack.
+#[inline(never)]
+fn scenario<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
 }
 
 async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
@@ -301,6 +316,9 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
     assert!(b.save(&mac, 2, 50000, false).await.is_err());
     pair.enabled = false;
     owner_b.item_pair(pair.clone()).await.unwrap();
+    let conflict = b.continue_page(String::new()).await.unwrap();
+    assert_eq!(conflict.rows.len(), 1);
+    assert_eq!(conflict.rows[0].sessions, heads);
     let selected = b
         .start(clip, "tv", Choose(mac.session_id.clone()))
         .await
@@ -324,6 +342,22 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
     converge(&lib_a, &lib_b).await;
     assert!(b.is_favorite(&binding.work_id).await.unwrap());
 
+    scenario(|| sync_catalog(&lib_a, &lib_b, binding)).await;
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    drop((lib_a, lib_b));
+    owner_b.close().await.unwrap();
+    owner_a.close().await.unwrap();
+}
+
+async fn sync_catalog(
+    lib_a: &Library,
+    lib_b: &Library,
+    binding: trove_core::library::media::MediaBinding,
+) {
+    let clip = &binding.clip_id;
+    let a = lib_a.media();
+    let b = lib_b.media();
     use trove_core::library::{
         catalog::{facts::SUMMARY_PROPERTY, projection::WorkMetadataPatch},
         media::{MediaMetadata, MetadataPriority},
@@ -345,6 +379,54 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
         title: Some("Alternate".into()),
         summary: Some("Second summary".into()),
     };
+    use trove_core::library::media::PluginReference;
+    let reference = PluginReference {
+        id: "demo.meta".into(),
+        version: "1.2.0".into(),
+        digest: "a".repeat(64),
+        repository: "https://media.example/index.json".into(),
+    };
+    for invalid in [
+        "https://media.example/index.json?token=bad",
+        "https://account:@media.example/index.json",
+        "https://localhost/index.json",
+        "http://media.example/index.json",
+        "https://media.example/%61pi",
+        "https://media.example/index.json#key",
+    ] {
+        assert!(
+            a.put_plugin(&PluginReference {
+                repository: invalid.into(),
+                ..reference.clone()
+            })
+            .await
+            .is_err()
+        );
+    }
+    assert!(a.plugins().await.unwrap().is_empty());
+    assert!(
+        a.put_plugin(&PluginReference {
+            digest: "bad".into(),
+            ..reference.clone()
+        })
+        .await
+        .is_err()
+    );
+    a.put_plugin(&reference).await.unwrap();
+    a.set_metadata_priority(&priority).await.unwrap();
+    let person = a
+        .bind_person(work, "credits", "id1", "Name", "director")
+        .await
+        .unwrap();
+    assert_eq!(
+        a.bind_person(work, "credits", "id1", "Name", "director")
+            .await
+            .unwrap(),
+        person
+    );
+    a.bind_person(work, "credits", "id1", "Name", "actor")
+        .await
+        .unwrap();
     let before = a.resume(clip).await.unwrap();
     let other = a
         .register(
@@ -361,10 +443,38 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
     a.apply_metadata(work, &[second.clone(), first.clone()], &priority)
         .await
         .unwrap();
-    converge(&lib_a, &lib_b).await;
+    converge(lib_a, lib_b).await;
     let actual = lib_b.get(work.clone()).await.unwrap();
     assert_eq!(actual.summary.title, "Original");
     assert_eq!(actual.properties[SUMMARY_PROPERTY], "Second summary");
+    assert_eq!(b.plugins().await.unwrap(), [reference.clone()]);
+    assert_eq!(b.metadata_priority().await.unwrap(), priority);
+    assert_eq!(b.season(work, "s1").await.unwrap().len(), 2);
+    assert!(b.season(work, "s2").await.unwrap().is_empty());
+    let people = b.people(work).await.unwrap();
+    assert_eq!(people.len(), 2);
+    assert!(people.iter().all(|p| p.person_id == person));
+    assert_eq!(
+        lib_b
+            .catalog()
+            .works_by_author(person, Some("actor".into()), String::new(), 10)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    let updated = PluginReference {
+        version: "2".into(),
+        digest: "b".repeat(64),
+        ..reference
+    };
+    b.put_plugin(&updated).await.unwrap();
+    converge(lib_a, lib_b).await;
+    assert_eq!(a.plugins().await.unwrap(), [updated.clone()]);
+    a.remove_plugin(&updated.id).await.unwrap();
+    converge(lib_a, lib_b).await;
+    assert!(b.plugins().await.unwrap().is_empty());
     let credits = b.metadata_credits(work).await.unwrap();
     assert_eq!(credits.title.unwrap().provider, "first");
     assert_eq!(credits.summary.unwrap().provider, "second");
@@ -382,10 +492,10 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
         )
         .await
         .unwrap();
-    converge(&lib_a, &lib_b).await;
+    converge(lib_a, lib_b).await;
     let report = a.apply_metadata(work, &[first], &priority).await.unwrap();
     assert!(report.skipped_locked_fields.contains(&"title".to_owned()));
-    converge(&lib_a, &lib_b).await;
+    converge(lib_a, lib_b).await;
     let actual = lib_b.get(work.clone()).await.unwrap();
     assert_eq!(actual.summary.title, "Manual");
     assert_eq!(actual.properties[SUMMARY_PROPERTY], "First summary");
@@ -397,9 +507,4 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
     assert!(b.resume(&other.clip_id).await.unwrap().is_empty());
     assert_eq!(b.resume(clip).await.unwrap(), before);
     assert_eq!(a.resume(clip).await.unwrap(), before);
-    stop.cancel();
-    server.await.unwrap().unwrap();
-    drop((lib_a, lib_b));
-    owner_b.close().await.unwrap();
-    owner_a.close().await.unwrap();
 }

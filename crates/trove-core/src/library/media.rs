@@ -1,4 +1,8 @@
 //! Online media and playback in the existing Trove Item space.
+mod browse;
+mod preferences;
+pub use browse::{ContinuePage, ContinueRow, MediaClip, MediaPerson};
+pub use preferences::PluginReference;
 mod metadata;
 mod playback;
 pub use metadata::{MediaCredits, MediaMetadata, MetadataOrigin, MetadataPriority};
@@ -128,7 +132,9 @@ impl MediaLibrary<'_> {
             .client
             .item_apply(schema.command(self.0.space())?)
             .await?;
-        self.initialize_metadata().await
+        self.initialize_metadata().await?;
+        self.initialize_preferences().await?;
+        self.initialize_browse().await
     }
 
     async fn write(
@@ -278,6 +284,13 @@ impl MediaLibrary<'_> {
                 ),
             )
             .await?;
+        if matches!(clip, ItemRef::Temp(_)) {
+            batch.push(ItemMutation::SetProperty {
+                item: clip.clone(),
+                key: browse::SEASON.into(),
+                value: Some(season.clone().into()),
+            });
+        }
         let location = self
             .ensure(
                 &mut batch,

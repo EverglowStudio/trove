@@ -26,15 +26,24 @@ pub struct PlaybackSession {
 }
 
 fn checkpoint(item: &Item) -> Result<PlaybackSession, ConnectError> {
+    decode(
+        item.summary.id.clone(),
+        item.properties.get(CHECKPOINT).cloned(),
+    )
+}
+
+pub(super) fn decode(
+    item_id: String,
+    value: Option<serde_json::Value>,
+) -> Result<PlaybackSession, ConnectError> {
     let invalid = || ConnectError::failed_precondition("invalid playback checkpoint");
     let mut session: PlaybackSession =
-        serde_json::from_value(item.properties.get(CHECKPOINT).ok_or_else(invalid)?.clone())
-            .map_err(|_| invalid())?;
-    session.item_id = item.summary.id.clone();
+        serde_json::from_value(value.ok_or_else(invalid)?).map_err(|_| invalid())?;
+    session.item_id = item_id;
     Ok(session)
 }
 
-fn current_filter(clip: Option<String>) -> ItemPredicate {
+pub(super) fn current_filter(clip: Option<String>) -> ItemPredicate {
     let mut properties = vec![ItemPropertyFilter {
         path: vec![CURRENT.into()],
         operator: ItemPropertyOperator::Eq,
@@ -52,6 +61,18 @@ fn current_filter(clip: Option<String>) -> ItemPredicate {
         properties,
     }
     .into()
+}
+
+fn touch(clip: &str) -> ItemMutation {
+    let ms = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    ItemMutation::SetProperty {
+        item: ItemRef::Id(clip.into()),
+        key: browse::PLAYED.into(),
+        value: Some(ms.into()),
+    }
 }
 
 impl MediaLibrary<'_> {
@@ -153,9 +174,21 @@ impl MediaLibrary<'_> {
             properties: [
                 (CLIP_KEY.into(), key.into()),
                 (CURRENT.into(), true.into()),
+                (browse::FINISHED.into(), session.completed.into()),
                 (CHECKPOINT.into(), serde_json::json!(session)),
             ]
             .into(),
+        });
+        batch.push(touch(clip_id));
+        batch.push(ItemMutation::Link {
+            temp_id: "session-edge".into(),
+            parent: ItemRef::Id(clip_id.into()),
+            child: ItemRef::Temp("session".into()),
+            relation: browse::SESSIONS.into(),
+            types: vec![],
+            name: String::new(),
+            properties: Default::default(),
+            order: ItemOrderTarget::End,
         });
         session.item_id = self.write(state, batch).await?.created_items["session"].clone();
         Ok(session)
@@ -192,14 +225,22 @@ impl MediaLibrary<'_> {
         stored.completed = completed;
         self.write(
             state,
-            vec![ItemMutation::EditProperties {
-                item: ItemRef::Id(session.item_id.clone()),
-                mutations: vec![ItemPropertyMutation::MapSet {
-                    path: vec![],
-                    key: CHECKPOINT.into(),
-                    value: ItemPropertyValue::Atomic(serde_json::json!(stored)),
-                }],
-            }],
+            vec![
+                touch(&stored.clip_id),
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(session.item_id.clone()),
+                    key: browse::FINISHED.into(),
+                    value: Some(completed.into()),
+                },
+                ItemMutation::EditProperties {
+                    item: ItemRef::Id(session.item_id.clone()),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: vec![],
+                        key: CHECKPOINT.into(),
+                        value: ItemPropertyValue::Atomic(serde_json::json!(stored)),
+                    }],
+                },
+            ],
         )
         .await?;
         Ok(true)
