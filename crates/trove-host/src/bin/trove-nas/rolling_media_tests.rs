@@ -296,18 +296,20 @@ async fn rolling_media_drains_before_unlock_and_rebinds_only_to_the_current_writ
     services.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let config = input(dir.path());
-    fs::write(
-        dir.path().join(".trove-volume-id"),
-        config.volume.id.to_string(),
-    )
-    .unwrap();
+async fn active_media_host(
+    dir: &Path,
+) -> (
+    super::super::Services,
+    Arc<RollingController>,
+    i64,
+    watch::Receiver<Option<CancellationToken>>,
+) {
+    let config = input(dir);
+    fs::write(dir.join(".trove-volume-id"), config.volume.id.to_string()).unwrap();
     let layout = Arc::new(Layout::open(config.data_root.clone(), true, &config.volume).unwrap());
-    let files = FileStore::open(layout.root.join("cas")).unwrap();
-    let services = sqlite_services(dir.path()).await;
+    let _cas = FileStore::open(layout.root.join("cas")).unwrap();
+    fs::create_dir_all(layout.root.join("transfers")).unwrap();
+    let services = sqlite_services(dir).await;
     let manager = services.current_management();
     let store = services.platform.as_ref().unwrap();
     layout
@@ -318,7 +320,7 @@ async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
         layout,
         store.clone(),
         services.owner.as_ref().unwrap().clone(),
-        files,
+        services.files.as_ref().unwrap().store(),
         services.ingest.as_ref().unwrap().clone(),
         manager.clone(),
     );
@@ -328,9 +330,18 @@ async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
         .await
         .unwrap();
     activate(&services, epoch, workspace).await;
+    controller
+        .file_store
+        .advance_writer_epoch(None, epoch as u64, &controller.instance_id)
+        .unwrap();
+    controller
+        .attribution
+        .writer_epoch
+        .store(epoch as u64, Ordering::Release);
     {
         let mut state = controller.role_state.lock().unwrap();
         state.role = HostRole::Active;
+        state.standby_ready = false;
         state.writer_epoch = epoch as u64;
         state.reader_gate = ReaderGate::Active {
             epoch: epoch as u64,
@@ -340,29 +351,38 @@ async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
         .health_state
         .is_active
         .store(true, Ordering::Release);
-    let mut media = RollingMedia {
-        probe: dir.path().join("unused"),
+    let media = RollingMedia {
+        probe: dir.join("unused"),
         admission: Arc::new(|| Ok(())),
         dispatch: services.logging.as_ref().unwrap().dispatch(),
         consumer: watch::channel(None).0,
         driver: None,
     };
-    let rpc = Rpc::new(manager.clone(), Arc::new(|_| Ok(())))
+    let consumer = media.consumer.subscribe();
+    {
+        let mut act = controller.activation.lock().await;
+        act.ever_activated = true;
+        act.media = Some(media);
+        controller
+            .finish_activation(&mut act, manager, epoch as u64)
+            .await
+            .unwrap();
+    }
+    (services, controller, epoch, consumer)
+}
+
+#[tokio::test]
+async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (services, controller, epoch, consumer) = active_media_host(dir.path()).await;
+    let workspace = &controller.config.workspace_id;
+    let store = &controller.platform;
+    let rpc = Rpc::new(services.current_management(), Arc::new(|_| Ok(())))
         .with_workspace_scope(workspace)
-        .with_rolling_media_imports(Arc::new(|_| Ok(())), media.consumer.subscribe());
+        .with_rolling_media_imports(Arc::new(|_| Ok(())), consumer.clone());
+    let old = consumer.borrow().clone().unwrap();
     // On this current-thread runtime the driver first polls after the fence
     // changes. Fail its initial storage transaction, then restore the writer.
-    media
-        .start(
-            manager.clone(),
-            &controller.config,
-            &controller.process_stop,
-            epoch as u64,
-            &controller.instance_id,
-            &controller.layout,
-        )
-        .unwrap();
-    let old = media.consumer.borrow().clone().unwrap();
     let fence = store.writer_fence();
     store.set_writer_fence(WriterFence::ReadOnly);
     timeout(Duration::from_secs(20), old.cancelled())
@@ -370,17 +390,30 @@ async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
         .unwrap();
     store.set_writer_fence(fence);
     assert!(matches!(
-        media.driver.as_ref().unwrap().first_failure(),
+        controller
+            .activation
+            .lock()
+            .await
+            .media
+            .as_ref()
+            .unwrap()
+            .driver
+            .as_ref()
+            .unwrap()
+            .first_failure(),
         Some(trove_management::Error::Fenced)
     ));
-    controller.activation.lock().await.media = Some(media);
     assert_eq!(
         list(&rpc, workspace).await,
         Err(ErrorCode::PermissionDenied)
     );
     let error = controller.handoff_prepare(10_000).await.err().unwrap();
     assert_eq!(error.code, trove_management::Error::Fenced.code());
-    list(&rpc, workspace).await.unwrap();
+    assert_eq!(controller.host_status().await.unwrap().role, "demoted");
+    assert_eq!(
+        list(&rpc, workspace).await,
+        Err(ErrorCode::PermissionDenied)
+    );
     let status = controller.resume().await.unwrap();
     assert_eq!(status.role, "active");
     assert_eq!(status.writer_epoch, epoch as u64);
@@ -392,6 +425,8 @@ async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
         list(&rpc, workspace).await,
         Err(ErrorCode::PermissionDenied)
     );
+    assert!(controller.resume().await.is_err());
+    assert_eq!(controller.host_status().await.unwrap().role, "demoted");
     assert_eq!(controller.resume().await.unwrap().role, "active");
     list(&rpc, workspace).await.unwrap();
     // If the durable writer has changed, even a matching local fence must
@@ -407,6 +442,8 @@ async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
     assert_eq!(controller.host_status().await.unwrap().role, "demoted");
     assert!(!controller.health_state.is_active.load(Ordering::Acquire));
     assert!(!controller.layout.holds_exclusive());
+    assert!(controller.resume().await.is_err());
+    assert!(consumer.borrow().is_none());
     assert_eq!(
         list(&rpc, workspace).await,
         Err(ErrorCode::PermissionDenied)
@@ -414,5 +451,147 @@ async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
     controller.close_media().await.unwrap();
     drop(rpc);
     drop(controller);
+    services.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_scan_failure_revokes_active_until_locked_resume() {
+    scan_failure(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demote_scan_failure_cannot_resume_after_writer_change() {
+    scan_failure(true).await;
+}
+
+async fn scan_failure(explicit_demote: bool) {
+    use weft_storage::sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Query, Table},
+    };
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (services, controller, epoch, consumer) = active_media_host(dir.path()).await;
+    let platform = &controller.platform;
+    let management = services.current_management();
+    let green = Layout::open_standby(
+        controller.config.data_root.clone(),
+        &controller.config.volume,
+    )
+    .unwrap();
+    let old = consumer.borrow().clone().unwrap();
+    let db = platform.connection();
+    let wait = Duration::from_secs(25);
+    // Wait for the driver's initial table creation, then break the actual
+    // pending-ticket SELECT without affecting the persisted writer epoch.
+    timeout(wait, async {
+        while db
+            .query_one(
+                Query::select()
+                    .column("state")
+                    .from("trove_media_schedule")
+                    .limit(1),
+            )
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rename = |from: &'static str, to: &'static str| {
+        Table::rename()
+            .table(Alias::new(from), Alias::new(to))
+            .to_owned()
+    };
+    db.execute(&rename("trove_media_schedule", "saved_schedule"))
+        .await
+        .unwrap();
+    timeout(wait, old.cancelled()).await.unwrap();
+    let expected = {
+        let act = controller.activation.lock().await;
+        let driver = act.media.as_ref().unwrap().driver.as_ref().unwrap();
+        nas_err_to_connect(driver.first_failure().unwrap().clone().into())
+    };
+    let result = if explicit_demote {
+        controller.demote(10_000).await
+    } else {
+        controller.handoff_prepare(10_000).await
+    };
+    let error = result.unwrap_err();
+    assert_eq!(error.code, expected.code);
+    assert_eq!(error.to_string(), expected.to_string());
+    let status = controller.host_status().await.unwrap();
+    assert_eq!(status.role, "demoted");
+    assert!(!status.drained_cleanly && !status.holds_root_lock);
+    assert!(!controller.health_state.is_active.load(Ordering::Acquire));
+    assert_eq!(controller.reader_admitted_epoch(), None);
+    assert!(consumer.borrow().is_none());
+    assert!(matches!(platform.writer_fence(), WriterFence::ReadOnly));
+    assert!(matches!(
+        controller.file_store.writer_fence(),
+        FileWriterFence::ReadOnly
+    ));
+    assert_eq!(
+        management.owner_lifecycle(),
+        trove_management::OwnerLifecycle::Demoted
+    );
+    green.acquire_exclusive().unwrap();
+    db.execute(&rename("saved_schedule", "trove_media_schedule"))
+        .await
+        .unwrap();
+    assert!(controller.resume().await.is_err());
+    if explicit_demote {
+        let successor = Store::open_existing(&format!(
+            "sqlite:{}",
+            dir.path().join("nas-unit.db").display()
+        ))
+        .await
+        .unwrap();
+        successor
+            .promote_writer_epoch_from(Some(epoch), Some(&controller.instance_id), "green")
+            .await
+            .unwrap();
+        successor.close().await.unwrap();
+    }
+    green.release_exclusive().unwrap();
+    if explicit_demote {
+        assert!(controller.resume().await.is_err());
+        assert!(consumer.borrow().is_none());
+        assert!(!controller.layout.holds_exclusive());
+        assert!(matches!(platform.writer_fence(), WriterFence::ReadOnly));
+        assert!(matches!(
+            controller.file_store.writer_fence(),
+            FileWriterFence::ReadOnly
+        ));
+        assert!(!controller.health_state.is_active.load(Ordering::Acquire));
+    } else {
+        // Model a partial teardown that retained the local lease. It must
+        // not count as a fresh acquisition during resume.
+        controller.layout.acquire_exclusive().unwrap();
+        assert!(controller.resume().await.is_err());
+        assert!(controller.layout.holds_exclusive());
+        assert!(consumer.borrow().is_none());
+        assert!(matches!(platform.writer_fence(), WriterFence::ReadOnly));
+        controller.layout.release_exclusive().unwrap();
+        let status = controller.resume().await.unwrap();
+        assert_eq!(status.role, "active");
+        assert!(
+            status.holds_root_lock && controller.health_state.is_active.load(Ordering::Acquire)
+        );
+        assert!(old.is_cancelled());
+        assert!(!consumer.borrow().as_ref().unwrap().is_cancelled());
+        assert_eq!(controller.resume().await.unwrap().role, "active");
+        // Simulate an observer cancelling after drain but before demotion.
+        controller.drain_media().await.unwrap();
+        assert!(controller.resume().await.is_err());
+        assert_eq!(controller.host_status().await.unwrap().role, "demoted");
+        assert!(!controller.health_state.is_active.load(Ordering::Acquire));
+        assert_eq!(controller.resume().await.unwrap().role, "active");
+        let demoted = controller.demote(10_000).await.unwrap();
+        assert_eq!(demoted.role, "demoted");
+        assert!(demoted.drained_cleanly && !demoted.holds_root_lock);
+    }
+    controller.close_rolling().await.unwrap();
     services.close().await.unwrap();
 }

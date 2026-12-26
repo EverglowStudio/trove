@@ -338,6 +338,15 @@ struct RollingMedia {
 }
 
 impl RollingMedia {
+    fn has_consumer(&self) -> bool {
+        self.driver.is_some()
+            && self
+                .consumer
+                .borrow()
+                .as_ref()
+                .is_some_and(|token| !token.is_cancelled())
+    }
+
     fn start(
         &mut self,
         management: Arc<Management>,
@@ -573,7 +582,7 @@ impl Drop for PromoteGuard {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let controller = self.controller.clone();
             handle.spawn(async move {
-                controller.fence_all_readonly().await;
+                let _ = controller.fence_all_readonly().await;
                 let _ = deactivate_ingest_writer_for_handoff(controller.ingest.clone()).await;
                 if let Ok(mut act) = controller.activation.try_lock() {
                     if let Some((stop, task)) = act.root_policy_bridge.take() {
@@ -1080,15 +1089,6 @@ impl RollingController {
                 .await
                 .map_err(nas_err_to_connect)?;
         }
-        self.start_media(act, management, epoch)
-    }
-
-    fn start_media(
-        &self,
-        act: &mut ActivationState,
-        management: Arc<Management>,
-        epoch: u64,
-    ) -> std::result::Result<(), ConnectError> {
         if let Some(media) = &mut act.media {
             media
                 .start(
@@ -1109,43 +1109,6 @@ impl RollingController {
             media.drain().await?;
         }
         Ok(())
-    }
-
-    // The lifecycle lock serializes this with activation and shutdown. A
-    // failed drain precedes Management quiescence, so only media needs to
-    // restart. Never adopt transfers or reissue work on this path.
-    async fn restore_active_media(&self, epoch: u64) -> std::result::Result<(), ConnectError> {
-        let mut act = self.activation.lock().await;
-        let Some(media) = &mut act.media else {
-            return Ok(());
-        };
-        if media.driver.is_some()
-            && media
-                .consumer
-                .borrow()
-                .as_ref()
-                .is_some_and(|token| !token.is_cancelled())
-        {
-            return Ok(());
-        }
-        // A cancelled drain observer may have left a join outstanding.
-        let drained = media.drain().await.map_err(nas_err_to_connect);
-        let restored = async {
-            let (current, holder) = self.authoritative_pg_epoch().await?;
-            if current != epoch || holder != self.instance_id {
-                return Err(ConnectError::failed_precondition(
-                    "writer changed during media recovery",
-                ));
-            }
-            self.start_media(&mut act, self.current_management(), epoch)
-        }
-        .await;
-        if restored.is_err() {
-            drop(act);
-            let _ = self.current_management().demote_owner().await;
-            self.demote_after_fenced_handoff_prepare().await;
-        }
-        drained.and(restored)
     }
 
     pub(super) async fn close_media(&self) -> Result<()> {
@@ -1562,18 +1525,18 @@ impl RollingController {
         Ok(Some(loaded))
     }
 
-    async fn fence_all_readonly(&self) {
+    async fn fence_all_readonly(&self) -> std::result::Result<(), ConnectError> {
         self.platform.set_writer_fence(WriterFence::ReadOnly);
         self.file_store.set_writer_fence(FileWriterFence::ReadOnly);
-        let _ = self
-            .owner
+        self.owner
             .storage(|store| {
                 Box::pin(async move {
                     store.set_writer_fence(WriterFence::ReadOnly);
                     Ok(())
                 })
             })
-            .await;
+            .await?;
+        Ok(())
     }
 
     async fn rollback_failed_promote(
@@ -1595,7 +1558,7 @@ impl RollingController {
         ) {
             let _ = management.demote_owner().await;
         }
-        self.fence_all_readonly().await;
+        let _ = self.fence_all_readonly().await;
         let _ = self.layout.release_exclusive();
         self.health_state.is_active.store(false, Ordering::Release);
         self.health_state
@@ -1714,7 +1677,7 @@ impl RollingController {
             })
             .await
         {
-            self.fence_all_readonly().await;
+            let _ = self.fence_all_readonly().await;
             return Err(error);
         }
 
@@ -1733,7 +1696,7 @@ impl RollingController {
             .await
             .map_err(|_| ConnectError::internal("CAS epoch advance worker failed"))?;
         if let Err(error) = cas_advance {
-            self.fence_all_readonly().await;
+            let _ = self.fence_all_readonly().await;
             return Err(match error {
                 FileError::Fenced => ConnectError::failed_precondition("CAS writer epoch fenced"),
                 other => ConnectError::failed_precondition(format!(
@@ -2810,13 +2773,13 @@ impl RollingController {
     /// Restore Active ownership after a non-fenced error inside `handoff_prepare`
     /// by running full transfer reconciliation, lease adoption/reclaim, and
     /// Management recovery redispatch (or demoting cleanly if ownership was fenced).
-    async fn unwind_failed_handoff_prepare(&self, my_epoch: u64, management: &Arc<Management>) {
+    async fn unwind_failed_handoff_prepare(&self, my_epoch: u64) {
         // Verify PG ownership before restoring Active fences; if another host took over,
         // demote cleanly instead of re-arming a stale epoch.
         match self.authoritative_pg_epoch().await {
             Ok((pg_epoch, pg_holder)) if pg_epoch == my_epoch && pg_holder == self.instance_id => {}
             _ => {
-                self.demote_after_fenced_handoff_prepare().await;
+                self.fail_closed_after_handoff().await;
                 return;
             }
         }
@@ -2828,7 +2791,7 @@ impl RollingController {
                 .and_then(Result::ok)
                 .is_some();
             if !reacquired {
-                self.demote_after_fenced_handoff_prepare().await;
+                self.fail_closed_after_handoff().await;
                 return;
             }
         }
@@ -2876,8 +2839,7 @@ impl RollingController {
             Err(error) => {
                 tracing::warn!(target: "trove::nas", code = error.code.as_str(), "writer recovery failed after handoff");
                 drop(act);
-                let _ = management.demote_owner().await;
-                self.demote_after_fenced_handoff_prepare().await;
+                self.fail_closed_after_handoff().await;
                 return;
             }
         };
@@ -2891,8 +2853,40 @@ impl RollingController {
         }
     }
 
-    async fn demote_after_fenced_handoff_prepare(&self) {
-        self.set_reader_gate(ReaderGate::Closed);
+    // Called under lifecycle. A failed join still consumes the old driver.
+    // Leave recovery to resume(), which verifies the persisted writer both
+    // before and under host.lock before launching a new consumer generation.
+    async fn drain_media_for_handoff(&self) -> std::result::Result<(), ConnectError> {
+        if let Err(error) = self.drain_media().await {
+            self.fail_closed_after_handoff().await;
+            return Err(nas_err_to_connect(error));
+        }
+        Ok(())
+    }
+
+    async fn fail_closed_after_handoff(&self) {
+        if let Err(error) = self.finish_demotion(false).await {
+            tracing::warn!(target: "trove::nas", code = error.code.as_str(),
+                "failed to finish demotion after handoff failure");
+        }
+    }
+
+    async fn finish_demotion(&self, clean: bool) -> std::result::Result<(), ConnectError> {
+        self.health_state.is_active.store(false, Ordering::Release);
+        self.health_state
+            .standby_ready
+            .store(false, Ordering::Release);
+        // Detach live transfers before closing their reader gate. Even if the
+        // detach fails, revoke ownership and fence writes before returning.
+        let ingest = deactivate_ingest_writer_for_handoff(self.ingest.clone()).await;
+        {
+            let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.role = HostRole::Demoted;
+            st.reader_gate = ReaderGate::Closed;
+            st.standby_ready = false;
+            st.drained_cleanly = false;
+            st.adopted_transfers = 0;
+        }
         {
             let mut act = self.activation.lock().await;
             Self::unbind_root_policy_bridge(&mut act).await;
@@ -2900,21 +2894,29 @@ impl RollingController {
                 handle.unbind_root_management().await;
             }
         }
-        let _ = deactivate_ingest_writer_for_handoff(self.ingest.clone()).await;
+        let owner = self.current_management().demote_owner().await;
         self.clear_tracked_transfers();
-        self.fence_all_readonly().await;
+        let fenced = self.fence_all_readonly().await;
+
+        // Retain host.lock on incomplete teardown. A retry can finish the
+        // drain without admitting another writer in the meantime.
+        ingest.map_err(|e| {
+            ConnectError::failed_precondition(format!(
+                "ingest deactivate_writer_for_handoff failed: {e}"
+            ))
+        })?;
+        owner.map_err(|e| ConnectError::new(e.code(), format!("demote_owner failed: {e}")))?;
+        fenced?;
         let layout = self.layout.clone();
-        let _ = tokio::task::spawn_blocking(move || layout.release_exclusive()).await;
-        self.health_state.is_active.store(false, Ordering::Release);
-        self.health_state
-            .standby_ready
-            .store(false, Ordering::Release);
-        let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.role = HostRole::Demoted;
-        st.reader_gate = ReaderGate::Closed;
-        st.standby_ready = false;
-        st.drained_cleanly = false;
-        st.adopted_transfers = 0;
+        tokio::task::spawn_blocking(move || layout.release_exclusive())
+            .await
+            .map_err(|_| ConnectError::internal("root lock release worker failed"))?
+            .map_err(nas_err_to_connect)?;
+        self.role_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drained_cleanly = clean;
+        Ok(())
     }
 
     /// Graceful host shutdown cleanup of rolling-owned resources (never terminates
@@ -4207,23 +4209,16 @@ impl HostRolloutController for RollingController {
             };
 
             let management = self.current_management();
-            if let Err(error) = self.drain_media().await {
-                if let Err(recovery) = self.restore_active_media(my_epoch).await {
-                    tracing::warn!(target: "trove::nas", code = recovery.code.as_str(),
-                        "media recovery failed after handoff drain");
-                }
-                return Err(nas_err_to_connect(error));
-            }
+            self.drain_media_for_handoff().await?;
             let quiesce = match management.prepare_handoff_for_host(timeout_ms).await {
                 Ok(quiesce) => quiesce,
                 Err(error) => {
                     let connect_err =
                         ConnectError::new(error.code(), format!("prepare_handoff failed: {error}"));
                     if error.is_fenced() {
-                        self.demote_after_fenced_handoff_prepare().await;
+                        self.fail_closed_after_handoff().await;
                     } else {
-                        self.unwind_failed_handoff_prepare(my_epoch, &management)
-                            .await;
+                        self.unwind_failed_handoff_prepare(my_epoch).await;
                     }
                     return Err(connect_err);
                 }
@@ -4250,7 +4245,7 @@ impl HostRolloutController for RollingController {
                     })?;
 
                 self.clear_tracked_transfers();
-                self.fence_all_readonly().await;
+                self.fence_all_readonly().await?;
 
                 #[cfg(test)]
                 if let Some(marker_path) =
@@ -4274,8 +4269,7 @@ impl HostRolloutController for RollingController {
             .await;
 
             if let Err(err) = prepare_tail {
-                self.unwind_failed_handoff_prepare(my_epoch, &management)
-                    .await;
+                self.unwind_failed_handoff_prepare(my_epoch).await;
                 return Err(err);
             }
 
@@ -4324,49 +4318,8 @@ impl HostRolloutController for RollingController {
     fn demote(&self, _timeout_ms: u64) -> HostRolloutFuture<'_, HostStatus> {
         Box::pin(async move {
             let _guard = self.lifecycle.lock().await;
-            self.drain_media().await.map_err(nas_err_to_connect)?;
-            // Detach any live detached transfers first so their proxy route leases
-            // transfer cleanly before clearing `active_transfers` and demoting.
-            deactivate_ingest_writer_for_handoff(self.ingest.clone())
-                .await
-                .map_err(|e| {
-                    ConnectError::failed_precondition(format!(
-                        "ingest deactivate_writer_for_handoff failed: {e}"
-                    ))
-                })?;
-            self.set_reader_gate(ReaderGate::Closed);
-            {
-                let mut act = self.activation.lock().await;
-                Self::unbind_root_policy_bridge(&mut act).await;
-                if let Some(handle) = &act.transport_handle {
-                    handle.unbind_root_management().await;
-                }
-            }
-            let management = self.current_management();
-            management
-                .demote_owner()
-                .await
-                .map_err(|e| ConnectError::new(e.code(), format!("demote_owner failed: {e}")))?;
-            self.clear_tracked_transfers();
-            self.fence_all_readonly().await;
-            let layout = self.layout.clone();
-            tokio::task::spawn_blocking(move || layout.release_exclusive())
-                .await
-                .map_err(|_| ConnectError::internal("root lock release worker failed"))?
-                .map_err(nas_err_to_connect)?;
-
-            self.health_state.is_active.store(false, Ordering::Release);
-            self.health_state
-                .standby_ready
-                .store(false, Ordering::Release);
-            {
-                let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
-                st.role = HostRole::Demoted;
-                st.reader_gate = ReaderGate::Closed;
-                st.standby_ready = false;
-                st.drained_cleanly = true;
-                st.adopted_transfers = 0;
-            }
+            self.drain_media_for_handoff().await?;
+            self.finish_demotion(true).await?;
             Ok(self.status_snapshot().await)
         })
     }
@@ -4380,7 +4333,22 @@ impl HostRolloutController for RollingController {
             };
             if role == HostRole::Active {
                 let status = self.status_snapshot().await;
-                self.restore_active_media(my_epoch).await?;
+                // An exited driver or interrupted drain invalidates the
+                // idempotent success path even before a role change.
+                let ready = self
+                    .activation
+                    .lock()
+                    .await
+                    .media
+                    .as_ref()
+                    .is_none_or(RollingMedia::has_consumer);
+                if !ready {
+                    self.drain_media_for_handoff().await?;
+                    self.fail_closed_after_handoff().await;
+                    return Err(ConnectError::failed_precondition(
+                        "active host lost its media consumer",
+                    ));
+                }
                 return Ok(status);
             }
             if role != HostRole::Demoted || my_epoch == 0 {
@@ -4393,6 +4361,12 @@ impl HostRolloutController for RollingController {
                 .get()
                 .and_then(std::sync::Weak::upgrade)
                 .ok_or_else(|| ConnectError::failed_precondition("rolling controller closed"))?;
+
+            if self.layout.holds_exclusive() {
+                return Err(ConnectError::failed_precondition(
+                    "finish demotion before resuming a host that retained its lock",
+                ));
+            }
 
             // Confirm PG writer_epoch has not advanced before re-acquiring host.lock.
             let (pg_epoch, pg_holder) = self.authoritative_pg_epoch().await?;
