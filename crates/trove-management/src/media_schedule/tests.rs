@@ -604,6 +604,11 @@ async fn rss_resume_import_and_replay() {
         r#"<item><title>Creator S01E04 [1080p] [简中]</title><guid>release4</guid><enclosure url="{origin}/clip.mp4" type="video/mp4" length="{length}"/></item>"#
     );
     let rss = format!("<rss version=\"2.0\"><channel>{enclosure}{enclosure}</channel></rss>");
+    let other = enclosure
+        .replace("E04", "E05")
+        .replace("release4", "release5")
+        .replace("clip.mp4", "other.mp4");
+    let two = format!("<rss><channel>{enclosure}{other}</channel></rss>");
     let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
     let requests = hits.clone();
     let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -625,8 +630,11 @@ async fn rss_resume_import_and_replay() {
                 request.push(socket.read_u8().await.unwrap());
             }
             let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
-            if request.starts_with("get /feed ") {
-                let rss = if serve_low.load(Ordering::SeqCst) {
+            assert!(!request.starts_with("get /other.mp4 "));
+            if request.starts_with("get /feed ") || request.starts_with("get /two ") {
+                let rss = if request.starts_with("get /two ") {
+                    &two
+                } else if serve_low.load(Ordering::SeqCst) {
                     &rss_low
                 } else {
                     &rss
@@ -907,6 +915,84 @@ async fn rss_resume_import_and_replay() {
     assert_eq!(hits.lock().unwrap().len(), count);
     drop(local);
     drop((library, s));
+    let key = LocalRss::approve(
+        &f.store,
+        "media",
+        "Creator".into(),
+        format!("{origin}/two"),
+        RssScope::All,
+    )
+    .await
+    .unwrap();
+    let schedule = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
+    schedule.set_rss_imports(true).await.unwrap();
+    schedule.refresh_rss_calendar(&stop).await.unwrap();
+    assert_eq!(hits.lock().unwrap().len(), count);
+    let rows = LocalRss::import_candidates(&f.store, "media")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let ticket = rows.iter().find(|r| r.number == 4).unwrap().ticket.clone();
+    let (a, b) = tokio::join!(
+        schedule.request_episode(&ticket),
+        schedule.request_episode(&ticket)
+    );
+    let pending = a.unwrap();
+    assert_eq!(pending.state, ImportState::Pending);
+    assert_eq!(pending, b.unwrap());
+    assert_eq!(hits.lock().unwrap().len(), count);
+    drop(schedule);
+    f.close().await;
+
+    let mut f = Fixture::open(&db).await;
+    let cas = root.join("cas");
+    f.owner
+        .attach_files(weft_core::files::FileStore::open(&cas).unwrap())
+        .unwrap();
+    f.store.attach_host_operations(root.join("logs"), cas);
+    let store = &f.store;
+    let cancel = &stop;
+    let expected_ticket = &ticket;
+    let verifier = &probe;
+    let run = LocalRss::run_nas(store, "media", cancel, |subscription, request| async move {
+        assert_eq!(request.as_ref(), Some(expected_ticket));
+        let schedule = MediaSchedule::open(store, "media", &subscription)
+            .await
+            .unwrap();
+        let report = schedule
+            .refresh_requested_rss(request.unwrap(), root.into(), verifier.clone(), cancel)
+            .await
+            .unwrap();
+        assert_eq!(report.published.len(), 1);
+        cancel.cancel();
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(15), run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hits.lock().unwrap().len(), count + 3);
+    f.close().await;
+
+    let f = Fixture::open(&db).await;
+    let schedule = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
+    assert_eq!(
+        schedule.request_episode(&ticket).await.unwrap().state,
+        ImportState::Published
+    );
+    let rows = LocalRss::import_candidates(&f.store, "media")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().find(|r| r.number == 5).unwrap().state,
+        ImportState::Available
+    );
+    assert!(matches!(
+        schedule
+            .refresh_requested_rss(ticket, root.into(), probe, &CancellationToken::new())
+            .await,
+        Err(Error::Disabled)
+    ));
+    assert_eq!(hits.lock().unwrap().len(), count + 3);
     f.close().await;
     server.abort();
     let _ = server.await;
@@ -1274,4 +1360,166 @@ async fn portable_mp4_probe_checks_video_duration_size_samples_and_cancellation(
         mp4::validate(&path, 512, &stop).await,
         Err(Error::Closed)
     ));
+}
+
+#[tokio::test]
+async fn rss_episode_requests_recheck_consent_and_enclosure_before_transfer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use weft_core::CancellationToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::open(&format!(
+        "sqlite:{}",
+        dir.path().join("imports.db").display()
+    ))
+    .await;
+    let stop = CancellationToken::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let approve = |path: &str| {
+        LocalRss::approve(
+            &f.store,
+            "media",
+            "Series".into(),
+            format!("{origin}/{path}"),
+            RssScope::NewEpisodes,
+        )
+    };
+    let key = approve("feed").await.unwrap();
+    let other = approve("other").await.unwrap();
+    let open = || MediaSchedule::open(&f.store, "media", &key);
+    let schedule = open().await.unwrap();
+    let respond = |version: u32| {
+        let listener = &listener;
+        let body = format!(
+            r#"<rss><channel><item><guid>release</guid><title>Series S01E01 [1080p]</title><enclosure type="video/mp4" length="5000" url="{origin}/file.mp4?v={version}"/></item></channel></rss>"#
+        );
+        async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![];
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"GET /feed "));
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let list = || LocalRss::import_candidates(&f.store, "media");
+    assert!(matches!(
+        schedule.refresh_rss_calendar(&stop).await,
+        Err(Error::Disabled)
+    ));
+    schedule.set_rss_imports(true).await.unwrap();
+    let (refresh, _) = tokio::join!(schedule.refresh_rss_calendar(&stop), respond(1));
+    refresh.unwrap();
+    assert!(list().await.unwrap().is_empty());
+    schedule.set_rss_scope(RssScope::All).await.unwrap();
+    assert!(list().await.unwrap().is_empty());
+    schedule.set_rss_imports(true).await.unwrap();
+    let before = list().await.unwrap().pop().unwrap().ticket;
+    schedule.request_episode(&before).await.unwrap();
+    schedule.set_rss_automatic(true).await.unwrap();
+    assert!(list().await.unwrap().is_empty());
+    assert!(matches!(
+        schedule.set_rss_imports(true).await,
+        Err(Error::Disabled)
+    ));
+    assert!(matches!(
+        schedule.refresh_rss_calendar(&stop).await,
+        Err(Error::Disabled)
+    ));
+    schedule.set_rss_automatic(false).await.unwrap();
+    assert!(list().await.unwrap().is_empty());
+    schedule.set_rss_imports(true).await.unwrap();
+    assert!(matches!(
+        schedule.request_episode(&before).await,
+        Err(Error::Disabled)
+    ));
+    let ticket = list().await.unwrap().pop().unwrap().ticket;
+    let wrong = MediaSchedule::open(&f.store, "media", &other)
+        .await
+        .unwrap();
+    assert!(matches!(
+        wrong.request_episode(&ticket).await,
+        Err(Error::Disabled)
+    ));
+    assert!(matches!(
+        schedule.request_episode(&id()).await,
+        Err(Error::Disabled)
+    ));
+    assert_eq!(
+        schedule.request_episode(&ticket).await.unwrap().state,
+        ImportState::Pending
+    );
+    schedule.set_rss_imports(false).await.unwrap();
+    assert!(matches!(
+        schedule.request_episode(&ticket).await,
+        Err(Error::Disabled)
+    ));
+    schedule.set_rss_imports(true).await.unwrap();
+    assert!(matches!(
+        open()
+            .await
+            .unwrap()
+            .refresh_requested_rss(ticket, dir.path().into(), VideoProbe::Portable, &stop)
+            .await,
+        Err(Error::Disabled)
+    ));
+    let ticket = list().await.unwrap().pop().unwrap().ticket;
+    schedule.request_episode(&ticket).await.unwrap();
+    let driver = open().await.unwrap();
+    let (result, _) = tokio::join!(
+        driver.refresh_requested_rss(
+            ticket.clone(),
+            dir.path().into(),
+            VideoProbe::Portable,
+            &stop
+        ),
+        respond(2)
+    );
+    assert!(matches!(result, Err(Error::Conflict)));
+    assert_eq!(
+        schedule.request_episode(&ticket).await.unwrap().state,
+        ImportState::Failed
+    );
+    assert!(schedule.pending().await.unwrap().is_empty());
+    schedule
+        .set_rss_filters(Some(720), None, false)
+        .await
+        .unwrap();
+    schedule.set_rss_imports(true).await.unwrap();
+    assert!(list().await.unwrap().is_empty());
+    schedule.set_rss_filters(None, None, false).await.unwrap();
+    schedule.set_rss_imports(true).await.unwrap();
+    let ticket = list().await.unwrap().pop().unwrap().ticket;
+    f.tick(RSS_INTERVAL_MS + 1);
+    assert!(matches!(
+        schedule.request_episode(&ticket).await,
+        Err(Error::Disabled)
+    ));
+    schedule.set_rss_scope(RssScope::Paused).await.unwrap();
+    assert!(matches!(
+        schedule.set_rss_imports(true).await,
+        Err(Error::Disabled)
+    ));
+    assert!(matches!(
+        schedule.request_episode(&ticket).await,
+        Err(Error::Disabled)
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    drop((schedule, wrong));
+    f.close().await;
 }
