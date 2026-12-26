@@ -77,18 +77,34 @@ final class MediaNasImportsController: UITableViewController {
         updates = nil
         if let service {
             self.service = nil
-            Task { await service.close() }
+            drain(service)
         }
         #if os(tvOS)
         if let app = managementApp {
             managementApp = nil
             // Rust seals new calls and drains the panel browser, including any pending open.
-            Task { _ = await app.close() }
+            Task { @MainActor [weak self] in
+                if (try? await app.close().clean) != true { self?.unconfirmedClose() }
+            }
         }
         #endif
         page = nil
         needsRefresh = false
         message = "Session closed. Authorize again to check NAS status before requesting a download."
+        tableView.reloadData()
+    }
+
+    // The opener can be cancelled as Rust returns the service. Close it in its own task.
+    private func drain(_ service: TroveNasImports) {
+        Task { @MainActor [weak self] in
+            do { try await service.close() }
+            catch { self?.unconfirmedClose() }
+        }
+    }
+
+    private func unconfirmedClose() {
+        guard service == nil, action == nil, prompt == nil else { return }
+        message = "Could not confirm session closure. Check NAS status before requesting another download."
         tableView.reloadData()
     }
 
@@ -139,7 +155,7 @@ final class MediaNasImportsController: UITableViewController {
                 #endif
                 let service = try await browser.pairedImports(pairingId: pairingId, managementToken: token)
                 guard !Task.isCancelled else {
-                    await service.close()
+                    drain(service)
                     return
                 }
                 action = nil

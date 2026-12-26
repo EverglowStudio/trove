@@ -41,6 +41,18 @@ class TvNasImports(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertEqual(panel.count("remoteManagement: true"), 1)
 
+    def test_panel_drain_outlives_cancelled_opener_and_checks_close_result(self):
+        for tv in (True, False):
+            panel = source("Sources/Online/MediaNasImportsController.swift", tv)
+            opener = panel.split("private func open(token:", 1)[1].split("private func observe", 1)[0]
+            self.assertIn("drain(service)", opener)
+            self.assertNotIn("await service.close()", opener)
+            self.assertIn("try await service.close()", panel)
+            drain = panel.split("private func drain(", 1)[1].split("private func authorize()", 1)[0]
+            self.assertIn("Task { @MainActor [weak self]", drain)
+            self.assertIn("self?.unconfirmedClose()", drain)
+            self.assertEqual("(try? await app.close().clean) != true" in panel, tv)
+
     def test_panel_releases_tv_authority_on_exit_background_and_open_failure(self):
         panel = source("Sources/Online/MediaNasImportsController.swift", True)
         exit_paths, cleanup = panel.split("private func close()")
