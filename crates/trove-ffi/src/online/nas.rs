@@ -5,7 +5,7 @@ use super::{LibraryError, TroveLibrary, TroveMediaBrowser, catalog_task};
 use crate::library::authorized::LivePairingAuth;
 use rust_runtime::BoxStream;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use trove_management::api::{self, ManagementServiceClient};
 use weft_core::{CancellationToken, transport::Transport};
 
@@ -139,13 +139,15 @@ struct Access {
 // an opening panel. The management client is released on either close path.
 #[derive(Default)]
 pub(crate) struct NasImportSession {
-    access: Mutex<Option<Access>>,
+    access: Arc<Mutex<Option<Access>>>,
     stop: CancellationToken,
 }
 
 impl NasImportSession {
     pub(crate) fn is_closed(&self) -> bool {
-        self.stop.is_cancelled()
+        // A regrant must not replace the weak registration while an old
+        // opening still owns the token or its unpublished client.
+        self.stop.is_cancelled() && self.access.try_lock().is_ok()
     }
 
     pub(crate) fn revoke(&self) {
@@ -158,16 +160,24 @@ impl NasImportSession {
     }
 }
 
+// Drop the token before unlocking, even if the catalog task never starts.
 struct Opening {
     management_token: String,
+    access: OwnedMutexGuard<Option<Access>>,
     session: Arc<NasImportSession>,
 }
 
 impl Opening {
     fn new(management_token: String) -> Self {
+        let session = Arc::new(NasImportSession::default());
         Self {
             management_token,
-            session: Arc::new(NasImportSession::default()),
+            access: session
+                .access
+                .clone()
+                .try_lock_owned()
+                .expect("a new import session has no other owners"),
+            session,
         }
     }
 }
@@ -207,7 +217,7 @@ impl TroveMediaBrowser {
 
 impl Opening {
     async fn connect(
-        self,
+        mut self,
         library: Arc<TroveLibrary>,
         pairing_id: String,
     ) -> Result<Arc<TroveNasImports>, LibraryError> {
@@ -222,16 +232,14 @@ impl Opening {
             trove_host::browser_capture::paired_management_client(&peer, &self.management_token);
         drop(self.management_token);
         peer.close().await;
-        {
-            let mut access = self.session.access.lock().await;
-            if self.session.is_closed() || closing.is_cancelled() {
-                return Err(LibraryError::Closed);
-            }
-            *access = Some(Access {
-                client: client.map_err(|_| LibraryError::InvalidInput)?,
-                page: Page::default(),
-            });
+        if self.session.stop.is_cancelled() || closing.is_cancelled() {
+            return Err(LibraryError::Closed);
         }
+        *self.access = Some(Access {
+            client: client.map_err(|_| LibraryError::InvalidInput)?,
+            page: Page::default(),
+        });
+        drop(self.access);
         let service = Arc::new(TroveNasImports {
             session: self.session,
             library,
@@ -277,7 +285,7 @@ impl TroveNasImports {
     ) -> Result<(), LibraryError> {
         let workspace_id = self.library.workspace_id().to_string();
         self.pairing.verify_active_timed().await?;
-        if self.session.is_closed() {
+        if self.session.stop.is_cancelled() {
             return Err(LibraryError::Closed);
         }
         let page = &mut access.page;
@@ -304,7 +312,7 @@ impl TroveNasImports {
             page.replace(list.candidates)?;
         }
         self.pairing.verify_active_timed().await?;
-        if self.session.is_closed() {
+        if self.session.stop.is_cancelled() {
             return Err(LibraryError::Closed);
         }
         page.revision = page.revision.checked_add(1).ok_or(LibraryError::Busy)?;
@@ -369,9 +377,11 @@ mod tests {
         // Cancellation has been requested, but the worker still owns the
         // token and has not yet published a client to the session.
         session.revoke();
+        assert!(!session.is_closed());
         let mut close = std::pin::pin!(session.close());
         assert!(futures::poll!(&mut close).is_pending());
         drop(opening);
         assert!(futures::poll!(&mut close).is_ready());
+        assert!(session.is_closed());
     }
 }
