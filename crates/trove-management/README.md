@@ -10,6 +10,33 @@ The native implementation is Unix-only; non-Unix targets retain the generated
 protocol types. Weft, Connect and UniFFI dependencies use the repository's fixed
 Weft source; central assembly owns the pin and lockfile.
 
+## Local RSS calendar administration
+
+Run `trove --socket /path/to/management.sock media-feed --stdin` on the NAS.
+Send one JSON object per invocation through private stdin (16 KiB maximum).
+Remote management credentials and forwarded requests cannot grant this access.
+
+```json
+{"action":"preview","workspace_id":"library","title":"Series","url":"https://feed.example/rss"}
+```
+
+Preview validates locally and returns the origin and proposed scope. Use a
+public series title suitable for the synced Catalog and a stable HTTPS URL
+without credentials, query or fragment. Keep the URL path private. Change
+`preview` to `approve` to create a manual feed and allow individual requests
+across all episodes. Save the returned subscription UUID. Approval performs no
+fetch, schedules no polls and rejects existing local approvals.
+
+```json
+{"action":"refresh","workspace_id":"library","subscription":"SUBSCRIPTION_UUID"}
+```
+
+Refresh reads the authorized calendar only. A separate paired request is
+required to import an episode. With the same UUID use `disable` to revoke
+individual imports or `enable` to grant them explicitly. These actions leave
+the selection rules and automatic schedule intact. Automatic feeds reject
+manual calendar administration.
+
 ## Remote Management CLI
 
 Use the NAS HTTPS endpoint and two distinct token files owned by the invoking

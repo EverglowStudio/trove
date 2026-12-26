@@ -1468,6 +1468,14 @@ message ReplicaReclamationRequest {
 }
 message ReplicaReclamationPage { bytes json = 1; }
 
+message MediaFeedAdminInput { bytes private_json = 1; }
+message MediaFeedAdminReceipt {
+  string action = 1;
+  string subscription = 2;
+  string origin = 3;
+  string scope = 4;
+}
+
 message ListMediaImportsRequest { string workspace_id = 1; }
 message MediaImports { repeated MediaImport candidates = 1; }
 message RequestMediaImportRequest {
@@ -1485,6 +1493,8 @@ message MediaImport {
 }
 
 service ManagementService {
+  // Private local management socket only. Never returns feed paths or titles.
+  rpc MediaFeedAdmin(MediaFeedAdminInput) returns (MediaFeedAdminReceipt);
   // Direct, independently authorized NAS requests for existing calendar entries.
   rpc ListMediaImports(ListMediaImportsRequest) returns (MediaImports);
   rpc RequestMediaImport(RequestMediaImportRequest) returns (MediaImport);

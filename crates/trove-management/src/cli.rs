@@ -17,6 +17,8 @@ mod connection;
 mod enrich;
 #[path = "cli/inventory_read.rs"]
 mod inventory_read;
+#[path = "cli/media_feed.rs"]
+mod media_feed;
 #[path = "cli/operations.rs"]
 mod operations;
 #[path = "cli/private_pull.rs"]
@@ -66,7 +68,13 @@ impl Cli {
                 "route subscription URLs are accepted only on stdin",
             ));
         }
-        let cli = <Self as Parser>::try_parse_from(args)?;
+        let feed = args.iter().any(|arg| arg == "media-feed");
+        let cli = <Self as Parser>::try_parse_from(args).map_err(|error| {
+            if feed && error.use_stderr() {
+                return Self::command().error(error.kind(), "media-feed 仅接受 --stdin");
+            }
+            error
+        })?;
         let sync = matches!(
             cli.command,
             Command::Credential(CredentialCommand::Private(
@@ -91,7 +99,9 @@ impl Cli {
             && (matches!(&cli.command, Command::Catalog(args) if !args.remote_readable())
                 || matches!(
                     &cli.command,
-                    Command::AccountInventory { .. } | Command::Maintenance { .. }
+                    Command::AccountInventory { .. }
+                        | Command::MediaFeed { .. }
+                        | Command::Maintenance { .. }
                 ))
         {
             return Err(
@@ -135,6 +145,11 @@ enum Command {
     #[command(about = "从 stdin 读取账号清单、对账或套餐级命令；使用本机管理 socket")]
     AccountInventory {
         #[arg(long, required = true, help = "读取包含 command_id 和 action 的 JSON")]
+        stdin: bool,
+    },
+    #[command(about = "从 stdin 读取 RSS 单集导入授权或日历刷新命令；使用本机管理 socket")]
+    MediaFeed {
+        #[arg(long, required = true)]
         stdin: bool,
     },
     #[command(about = "在 NAS 的私有账号端点分页读取获授权的账号清单")]
@@ -807,6 +822,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
             .await
             .map_err(Failure::Sync),
         Command::Catalog(args) => catalog::run(&cli.connection, args, workspace).await,
+        Command::MediaFeed { .. } => media_feed::run(cli.connection.local_socket()?).await,
         Command::AccountInventoryRead(args) => inventory_read::run(args).await,
         Command::Credential(CredentialCommand::Browser {
             account_id,
@@ -946,6 +962,7 @@ where
         }
         Command::Logs(LogCommand::Tail(filters)) => operations::tail(&client, filters).await,
         Command::Catalog(_)
+        | Command::MediaFeed { .. }
         | Command::AccountInventoryRead(_)
         | Command::Profile(_)
         | Command::Credential(

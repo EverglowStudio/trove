@@ -952,3 +952,137 @@ async fn inventory_rule_list_disable_delete_and_status_digest_cli_round_trip() {
 
     assert!(h.finish().await.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn media_feed_admin_is_local_explicit_and_calendar_only() {
+    use tokio::io::AsyncReadExt;
+    use trove_management::media_schedule::{ImportState, LocalRss, MediaSchedule, RssScope};
+
+    let h = Harness::open().await;
+    let local = rpc::connect(&h.socket).await.unwrap();
+    for header in ["x-weft-remote", "x-weft-pair"] {
+        let error = local
+            .media_feed_admin_with_options(
+                MediaFeedAdminInput::default(),
+                connectrpc::client::CallOptions::default().with_header(header, "forwarded"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, connectrpc::ErrorCode::PermissionDenied);
+    }
+    drop(local);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let source = |action: &str| {
+        json!({
+            "workspace_id": "media", "action": action, "title":"Series",
+            "url":format!("{origin}/private-marker")
+        })
+    };
+    let feed = |input: Value| {
+        let h = &h;
+        async move {
+            let out = h
+                .cli(
+                    &["media-feed", "--stdin"],
+                    &serde_json::to_vec(&input).unwrap(),
+                )
+                .await;
+            for data in [&out.stdout, &out.stderr] {
+                let text = String::from_utf8_lossy(data);
+                assert!(!text.contains("private-marker") && !text.contains("Series"));
+            }
+            out
+        }
+    };
+    let store = &h.management.store;
+    let mut invalid = source("preview");
+    invalid["url"] = json!("https://private-marker:@feed.invalid/rss");
+    assert!(!feed(invalid).await.status.success());
+    let mut invalid = source("approve");
+    invalid["automatic"] = json!(true);
+    assert!(!feed(invalid).await.status.success());
+    let preview = json_output(feed(source("preview")).await);
+    assert_eq!(preview["origin"], origin);
+    assert_eq!(preview["scope"], "all_episodes_on_request");
+    assert!(LocalRss::list(store, "media").await.unwrap().is_empty());
+
+    let approved = json_output(feed(source("approve")).await);
+    let id = approved["subscription"].as_str().unwrap();
+    let by_id = |action: &str| json!({"action":action,"workspace_id":"media","subscription":id});
+    let sources = LocalRss::list(store, "media").await.unwrap();
+    assert_eq!(sources.len(), 1);
+    assert!(sources[0].scope == RssScope::All);
+    assert!(sources[0].next_poll_ms.is_none() && sources[0].calendar.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let respond = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = vec![];
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        assert!(request.starts_with(b"GET /private-marker "));
+        let body = format!(
+            r#"<rss><channel><item><guid>release</guid><title>Series S01E01 [1080p]</title><enclosure type="video/mp4" length="5000" url="{origin}/video.mp4"/></item></channel></rss>"#
+        );
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    };
+    let (refresh, served) = tokio::join!(
+        feed(by_id("refresh")),
+        tokio::time::timeout(Duration::from_secs(10), respond)
+    );
+    served.unwrap();
+    assert_eq!(json_output(refresh)["subscription"], id);
+    let candidates = || LocalRss::import_candidates(store, "media");
+    let rows = candidates().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, ImportState::Available);
+    assert_eq!(rows[0].subscription, id);
+    assert_eq!(
+        json_output(feed(by_id("disable")).await)["action"],
+        "disable"
+    );
+    assert!(!feed(source("approve")).await.status.success());
+    assert!(candidates().await.unwrap().is_empty());
+    assert!(!feed(by_id("refresh")).await.status.success());
+    assert_eq!(json_output(feed(by_id("enable")).await)["action"], "enable");
+    assert_eq!(candidates().await.unwrap().len(), 1);
+
+    let schedule = MediaSchedule::open(store, "media", id).await.unwrap();
+    schedule.set_rss_scope(RssScope::Paused).await.unwrap();
+    assert!(!feed(source("approve")).await.status.success());
+    assert!(!feed(by_id("enable")).await.status.success());
+    assert!(LocalRss::list(store, "media").await.unwrap()[0].scope == RssScope::Paused);
+    schedule.set_rss_scope(RssScope::All).await.unwrap();
+    schedule.set_rss_automatic(true).await.unwrap();
+    drop(schedule);
+    for action in ["enable", "disable", "refresh"] {
+        assert!(!feed(by_id(action)).await.status.success());
+    }
+    assert!(!feed(source("approve")).await.status.success());
+    assert!(
+        LocalRss::list(store, "media").await.unwrap()[0]
+            .next_poll_ms
+            .is_some()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    assert!(h.finish().await.is_none());
+}

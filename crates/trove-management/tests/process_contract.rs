@@ -1582,6 +1582,17 @@ async fn ordinary_authorizer_cannot_issue_accept_or_revoke_private_configuration
     // Even invalid secret-bearing input must be denied before parsing or SQL.
     for error in [
         client
+            .media_feed_admin_with_options(
+                MediaFeedAdminInput {
+                    private_json: b"synthetic-must-not-be-parsed".to_vec(),
+                    ..Default::default()
+                },
+                connectrpc::client::CallOptions::default()
+                    .with_header("x-trove-management", "synthetic"),
+            )
+            .await
+            .unwrap_err(),
+        client
             .issue_private_grant(PrivateAccountInput {
                 private_json: b"synthetic-must-not-be-parsed".to_vec(),
                 ..Default::default()

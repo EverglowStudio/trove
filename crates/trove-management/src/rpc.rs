@@ -1,6 +1,7 @@
 //! The typed service plugs into the host's existing authenticated Connect router.
 //! The private Unix helper admits local callers only and owns no product workers.
 mod media;
+mod media_feed;
 
 use crate::{Error, Failure, Management, Result, api::*, recently_deleted::TrashScope};
 use connectrpc::{
@@ -10,6 +11,7 @@ use std::{future::Future, path::Path, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
 
+pub const MEDIA_FEED_MAX_BYTES: usize = 16 * 1024;
 pub const MAX_CONTROL_BYTES: usize = 1024 * 1024;
 /// The host supplies its existing authenticated management authorization boundary.
 /// This callback is mandatory when adding the service to a remote router.
@@ -396,6 +398,13 @@ impl ManagementService for Rpc {
         })
         .await
     }
+
+    local_admin_unary!(
+        media_feed_admin,
+        MediaFeedAdminInput,
+        MediaFeedAdminReceipt,
+        media_feed::admin
+    );
 
     local_admin_unary!(
         maintenance,
