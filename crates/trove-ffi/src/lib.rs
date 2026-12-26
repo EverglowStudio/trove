@@ -5,6 +5,8 @@ mod convert;
 pub mod file_thumbnails;
 pub mod images;
 pub mod library;
+#[cfg(unix)]
+mod online;
 pub mod reader;
 pub mod resources;
 pub mod source;
@@ -15,6 +17,8 @@ pub use comics::*;
 pub use file_thumbnails::*;
 pub use images::*;
 pub use library::*;
+#[cfg(unix)]
+pub use online::*;
 pub use reader::*;
 pub use resources::*;
 pub use source::{MediaByteSource, MediaReadCancellation};

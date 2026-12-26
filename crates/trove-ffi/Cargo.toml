@@ -48,6 +48,8 @@ web-sys = { version = "0.3", optional = true, features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
+trove-media-library = { path = "../trove-media-library" }
+base64 = "0.22"
 tempfile = { version = "3", optional = true }
 trove-management = { path = "../trove-management" }
 trove-browser-contract = { path = "../trove-browser-contract" }
