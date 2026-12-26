@@ -23,6 +23,8 @@ pub struct MediaSchedule {
     subscription: String,
     import_ticket: Option<String>,
     #[cfg(test)]
+    pub(super) after_import_marker: Option<fn(&weft_core::CancellationToken) -> Result<()>>,
+    #[cfg(test)]
     pub(super) hold_blob_after_commit:
         Option<std::sync::Arc<std::sync::OnceLock<std::path::PathBuf>>>,
 }
@@ -41,6 +43,8 @@ impl MediaSchedule {
             workspace: workspace.to_owned(),
             subscription: subscription.to_owned(),
             import_ticket: None,
+            #[cfg(test)]
+            after_import_marker: None,
             #[cfg(test)]
             hold_blob_after_commit: None,
         })

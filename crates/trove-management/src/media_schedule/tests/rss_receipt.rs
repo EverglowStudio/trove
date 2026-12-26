@@ -16,6 +16,16 @@ async fn open(root: &Path) -> Fixture {
 #[tokio::test]
 #[ignore = "requires ffmpeg and ffprobe on PATH and 40 GiB of free space"]
 async fn rss_manual_receipt_survives_calendar_and_restart() {
+    Box::pin(manual_submission(false)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe on PATH and 40 GiB of free space"]
+async fn rss_manual_interrupted_marker_leaves_drain_after_restart() {
+    Box::pin(manual_submission(true)).await;
+}
+
+async fn manual_submission(interrupted: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (_, bytes, _) = synthetic_mp4(root);
@@ -73,6 +83,9 @@ async fn rss_manual_receipt_survives_calendar_and_restart() {
                 );
                 socket.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{length}\r\nETag: \"r1\"\r\nConnection: close\r\n\r\n",end-start+1).as_bytes()).await.unwrap();
                 socket.write_all(&bytes[start..=end]).await.unwrap();
+                if interrupted && ranges == 3 {
+                    return;
+                }
             }
         }
     });
@@ -93,6 +106,16 @@ async fn rss_manual_receipt_survives_calendar_and_restart() {
     schedule.request_episode(&ticket).await.unwrap();
     let mut driver = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
     let held = Arc::new(std::sync::OnceLock::new());
+    // Cancellation becomes visible as the marker transaction returns. A
+    // process interruption instead leaves only that transaction on disk.
+    driver.after_import_marker = if interrupted {
+        Some(|_| Err(Error::Closed))
+    } else {
+        Some(|stop| {
+            stop.cancel();
+            Ok(())
+        })
+    };
     driver.hold_blob_after_commit = Some(held.clone());
     assert!(
         Box::pin(driver.refresh_requested_rss(
@@ -110,6 +133,39 @@ async fn rss_manual_receipt_survives_calendar_and_restart() {
     assert_eq!(
         schedule.request_episode(&ticket).await.unwrap().state,
         ImportState::Pending
+    );
+    assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 1);
+    if interrupted {
+        server.await.unwrap();
+        drop(schedule);
+        f.close().await;
+        let f = open(root).await;
+        let schedule = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
+        let driver = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
+        assert!(matches!(
+            Box::pin(driver.refresh_requested_rss(
+                ticket.clone(),
+                root.into(),
+                VideoProbe::Portable,
+                &stop
+            ))
+            .await,
+            Err(Error::Conflict)
+        ));
+        assert_eq!(
+            schedule.request_episode(&ticket).await.unwrap().state,
+            ImportState::Failed
+        );
+        assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 0);
+        assert!(schedule.pending().await.unwrap().is_empty());
+        assert!(!part.exists());
+        drop(schedule);
+        f.close().await;
+        return;
+    }
+    assert!(
+        held.get().is_some(),
+        "cancellation stranded the marker before apply_intent"
     );
     for _ in 0..3 {
         schedule.refresh_rss_calendar(&stop).await.unwrap();

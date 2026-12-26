@@ -356,6 +356,10 @@ impl MediaSchedule {
             self.submitting_import(state, claim)
         })
         .await?;
+        #[cfg(test)]
+        if let Some(interrupt) = self.after_import_marker {
+            interrupt(stop)?;
+        }
         stopped(stop)?;
         // Once submitted, await the durable receipt even if cancellation arrives.
         let receipt = library
