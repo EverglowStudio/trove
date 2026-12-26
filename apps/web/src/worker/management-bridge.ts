@@ -252,6 +252,10 @@ export function parseAndSanitizeSubscriptionsSnapshot(rawJson: string): Projecte
 
 export function parseAndSanitizeRoutesSnapshot(rawJson: string): ProjectedRoutesSnapshot {
   const p = JSON.parse(rawJson) as Record<string, unknown>;
+  const frozen = p.frozen_active_routes;
+  if (!frozen || typeof frozen !== "object" || Array.isArray(frozen)) {
+    throw new TypeError("Expected frozen_active_routes in route snapshot");
+  }
   const pending = Array.isArray(p.pending_work) ? (p.pending_work as RedactedPendingWorkSummary[]) : [];
   const rawCat = (p.catalog as RouteCatalogSnapshot | undefined) ?? {
     generation: 0, direct_enabled: false, active_leases: 0, queued_leases: 0,
@@ -272,11 +276,7 @@ export function parseAndSanitizeRoutesSnapshot(rawJson: string): ProjectedRoutes
         })),
       },
       provider_overrides: (p.provider_overrides as Readonly<Record<string, RouteChoiceValue>> | undefined) ?? {},
-      frozen_run_routes: (p.frozen_run_routes as Readonly<Record<string, RouteChoiceValue>> | undefined) ?? {},
-      frozen_active_routes:
-        (p.frozen_active_routes as Readonly<Record<string, RouteChoiceValue>> | undefined) ??
-        (p.frozen_run_routes as Readonly<Record<string, RouteChoiceValue>> | undefined) ??
-        {},
+      frozen_active_routes: frozen as RouteOpsSnapshot["frozen_active_routes"],
       refreshing_subscriptions: Array.isArray(p.refreshing_subscriptions)
         ? (p.refreshing_subscriptions as string[])
         : [],
