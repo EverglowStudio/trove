@@ -377,8 +377,9 @@ impl Default for ArchiveLimits {
 
 pub(crate) struct CoordinatorRecording {
     pub enabled: bool,
-    pub enabling: bool,
     pub auth_generation: Arc<AtomicU64>,
+    pub last_lifecycle_seq: u64,
+    pub last_lifecycle_task: Option<rust_runtime::SharedTask<()>>,
     pub topology_version: u64,
     pub config: FlightConfig,
     pub global_sequence: Arc<AtomicU64>,
@@ -423,8 +424,9 @@ impl CoordinatorRecording {
         let thumbnails = mk_core(alloc(&next_instance_id), "thumbnails");
         Self {
             enabled: false,
-            enabling: false,
             auth_generation: Arc::new(AtomicU64::new(1)),
+            last_lifecycle_seq: 0,
+            last_lifecycle_task: None,
             topology_version: 0,
             config,
             global_sequence,
@@ -559,7 +561,6 @@ impl CoordinatorRecording {
     pub fn revoke_sync(&mut self) -> u64 {
         let next = self.auth_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.enabled = false;
-        self.enabling = false;
         self.causal_edges.clear();
         self.causal_edges_evicted = false;
         self.retiring_sessions.clear();

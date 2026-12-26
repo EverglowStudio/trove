@@ -154,8 +154,32 @@ async fn reconcile(coord: &TroveUiCoordinator) -> trove_ui::coordinator::PaneRec
             |pane_id| {
                 let engine = Engine::builder(MediaStageSession::new(pane_id.clone()))
                     .events(cap)
-                    .start(|_, _, _| async {
-                        Ok::<MediaStageReply, _>(MediaStageReply::AudioStopped { error: None })
+                    .start(|_, work, _| async move {
+                        Ok::<MediaStageReply, _>(match work {
+                            trove_ui::media_stage::MediaStageWork::OpenMedia {
+                                media_generation,
+                                ..
+                            } => MediaStageReply::MediaOpened {
+                                media_generation,
+                                duration_ms: None,
+                            },
+                            trove_ui::media_stage::MediaStageWork::DrainReads { .. } => {
+                                MediaStageReply::ReadsDrained { error: None }
+                            }
+                            trove_ui::media_stage::MediaStageWork::ReleaseSurfaces { .. } => {
+                                MediaStageReply::SurfacesReleased { error: None }
+                            }
+                            trove_ui::media_stage::MediaStageWork::AwaitBackendClose { .. } => {
+                                MediaStageReply::BackendClosed {
+                                    acknowledged: true,
+                                    error: None,
+                                }
+                            }
+                            trove_ui::media_stage::MediaStageWork::CloseRustReader { .. } => {
+                                MediaStageReply::RustReaderClosed { error: None }
+                            }
+                            _ => MediaStageReply::AudioStopped { error: None },
+                        })
                     })
                     .expect("start media engine");
                 Ok(Arc::new(engine))
@@ -645,6 +669,254 @@ async fn cancelled_revocation_drains_all_engines_and_retired_idle_panes_release_
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+
+    let _ = coord.close().await;
+}
+
+#[tokio::test]
+async fn p0_1_stale_reconcile_cannot_reenable_after_revocation() {
+    use futures::FutureExt;
+
+    let coord = start_coordinator();
+    coord
+        .enable_flight_recording(FlightConfig::default())
+        .await
+        .expect("enable gen 1");
+
+    // Start reconciliation (7 initial view panes) and suspend right after its first poll.
+    let mut rec_fut = Box::pin(reconcile(&coord));
+    let _ = rec_fut.as_mut().now_or_never();
+
+    // Complete revocation while reconciliation is suspended.
+    coord
+        .revoke_flight_recording()
+        .await
+        .expect("revoke while reconcile suspended");
+    assert!(!coord.is_flight_recording_enabled());
+
+    // Resume reconciliation to completion.
+    let _ = rec_fut.await;
+    assert!(!coord.is_flight_recording_enabled());
+
+    // Dispatch a probe input to every live view pane and prove ZERO panes are recording.
+    let live_views = coord.view_panes().entries();
+    assert!(!live_views.is_empty());
+    for (pid, eng) in live_views {
+        let _ = eng
+            .dispatch_with_meta(
+                trove_ui::view_session::ViewIntent::SortByField {
+                    field_key: "title".into(),
+                    direction: None,
+                },
+                DispatchMeta::user().with_action("post_revocation_probe"),
+            )
+            .await;
+        assert!(
+            eng.export_flight_tape(None, TapeMeta::default())
+                .await
+                .is_err(),
+            "pane `{pid}` remained recordable after revocation"
+        );
+    }
+
+    let _ = coord.close().await;
+}
+
+#[tokio::test]
+async fn p1_1_stale_enable_rollback_cannot_disable_newer_generation() {
+    use futures::FutureExt;
+
+    let coord = start_coordinator();
+    reconcile(&coord).await;
+
+    // Suspend generation-1 enablement after its first poll.
+    let mut gen1_enable = Box::pin(coord.enable_flight_recording(FlightConfig::default()));
+    let _ = gen1_enable.as_mut().now_or_never();
+
+    // Revoke generation 1 and successfully enable generation 2.
+    coord
+        .revoke_flight_recording()
+        .await
+        .expect("revoke gen 1");
+    coord
+        .enable_flight_recording(FlightConfig::default())
+        .await
+        .expect("enable gen 2");
+    assert!(coord.is_flight_recording_enabled());
+
+    // Resume generation-1 future: MUST fail closed without disturbing generation 2.
+    let gen1_res = gen1_enable.await;
+    assert!(
+        gen1_res.is_err(),
+        "stale gen-1 enable must fail closed, got {gen1_res:?}"
+    );
+    assert!(coord.is_flight_recording_enabled());
+    let bundle = coord
+        .export_bundle(TapeMeta::default())
+        .await
+        .expect("gen-2 bundle export must succeed after stale gen-1 finishes");
+    assert!(
+        bundle.manifest.sessions.len() >= 4,
+        "gen-2 bundle must retain core and pane sessions"
+    );
+
+    let _ = coord.close().await;
+}
+
+#[tokio::test]
+async fn p1_2_concurrent_export_during_reconcile_never_certifies_m2() {
+    use futures::FutureExt;
+
+    let coord = start_coordinator();
+    coord
+        .enable_flight_recording(FlightConfig::default())
+        .await
+        .expect("enable gen 1");
+
+    // Suspend reconciliation mid-flight after live view panes are spawned in `view_panes`.
+    let mut rec_fut = Box::pin(reconcile(&coord));
+    let _ = rec_fut.as_mut().now_or_never();
+    assert!(!coord.view_panes().entries().is_empty());
+
+    let bundle = coord
+        .export_bundle(TapeMeta::default())
+        .await
+        .expect("concurrent export succeeds");
+    assert_eq!(
+        bundle.manifest.consistency,
+        ConsistencyMode::M1Parallel,
+        "export during active reconciliation MUST NOT certify M2CausalClosed"
+    );
+
+    let _ = rec_fut.await;
+    let _ = coord.close().await;
+}
+
+#[tokio::test]
+async fn p1_3_cancelled_retirement_cleans_primary_pane_groups_and_allows_revoke() {
+    use futures::FutureExt;
+
+    let coord = start_coordinator();
+    reconcile(&coord).await;
+    coord
+        .enable_flight_recording(FlightConfig::default())
+        .await
+        .expect("enable flight recording");
+
+    let (tab_to_close, retiring_pane) = coord
+        .workspace()
+        .snapshot()
+        .expect("ws snap")
+        .view
+        .tabs
+        .iter()
+        .find_map(|(tab_id, tab)| {
+            let mut ids = Vec::new();
+            tab.root.collect_pane_ids(&mut ids);
+            ids.into_iter().next().map(|pid| (tab_id.clone(), pid))
+        })
+        .expect("pane to retire");
+
+    let _ = coord
+        .workspace()
+        .dispatch(WorkspaceIntent::CloseTab {
+            tab_id: tab_to_close,
+        })
+        .await
+        .expect("close tab");
+
+    // Cancel retirement immediately after first poll.
+    {
+        let mut rec_fut = Box::pin(reconcile(&coord));
+        let _ = rec_fut.as_mut().now_or_never();
+        drop(rec_fut);
+    }
+
+    // Primary pane group MUST immediately stop exposing the retired pane, and revoke MUST succeed.
+    assert!(
+        coord.view_panes().get(&retiring_pane).is_none(),
+        "cancelled retirement left closed engine in view_panes"
+    );
+    coord
+        .revoke_flight_recording()
+        .await
+        .expect("revoke after cancelled retirement must succeed cleanly");
+
+    let _ = coord.close().await;
+}
+
+#[tokio::test]
+async fn p1_4_cancelled_reconcile_recovers_queued_media_open_target() {
+    use futures::FutureExt;
+    use trove_ui::{error::MediaItemKind, media_stage::MediaOpenTarget};
+
+    let coord = start_coordinator();
+    reconcile(&coord).await;
+    coord
+        .enable_flight_recording(FlightConfig::default())
+        .await
+        .expect("enable flight recording");
+
+    let (tab_id, view_pane_id) = coord
+        .workspace()
+        .snapshot()
+        .expect("ws snap")
+        .view
+        .tabs
+        .iter()
+        .find_map(|(tab_id, tab)| {
+            let mut ids = Vec::new();
+            tab.root.collect_pane_ids(&mut ids);
+            ids.into_iter().next().map(|pid| (tab_id.clone(), pid))
+        })
+        .expect("view pane");
+
+    let target = MediaOpenTarget {
+        session_id: "vs-1".into(),
+        query_generation: 1,
+        row_id: "row-1".into(),
+        title: "sample.mp4".into(),
+        work_id: Some("work-1".into()),
+        artifact_id: Some("art-1".into()),
+        binding_id: None,
+        file_id: "file-1".into(),
+        expected_hash: "sha256:0000".into(),
+        expected_size: 4096,
+        alias_occurrence: None,
+        media_kind: MediaItemKind::Video,
+    };
+
+    let media_pane_id = coord
+        .open_media_from_view(tab_id, view_pane_id, target.clone())
+        .await
+        .expect("queue media open")
+        .expect("spawned media pane id");
+
+    // Cancel reconciliation right after first poll (media pane spawned, recording setup interrupted).
+    {
+        let mut rec_fut = Box::pin(reconcile(&coord));
+        let _ = rec_fut.as_mut().now_or_never();
+        drop(rec_fut);
+    }
+    assert!(
+        coord.media_panes().get(&media_pane_id).is_some(),
+        "media pane should already exist in media_panes before interruption"
+    );
+
+    // Subsequent reconciliation MUST still deliver the queued `MediaOpenTarget`.
+    reconcile(&coord).await;
+    let media_snap = coord
+        .media_panes()
+        .get(&media_pane_id)
+        .expect("live media pane")
+        .snapshot()
+        .expect("media snapshot");
+    assert!(
+        media_snap.view.media_generation >= 1,
+        "queued MediaOpenTarget was dropped after cancelled reconcile: gen={}",
+        media_snap.view.media_generation
+    );
+    assert_eq!(media_snap.view.current_target.as_ref(), Some(&target));
 
     let _ = coord.close().await;
 }

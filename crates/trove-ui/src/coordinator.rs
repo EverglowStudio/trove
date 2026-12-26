@@ -436,6 +436,8 @@ pub struct TroveUiCoordinator {
     #[cfg(feature = "flight-recording")]
     recording: Arc<Mutex<crate::coordinator_recording::CoordinatorRecording>>,
     #[cfg(feature = "flight-recording")]
+    active_reconciliations: Arc<AtomicU64>,
+    #[cfg(feature = "flight-recording")]
     export_semaphore: tokio::sync::Semaphore,
     closed: AtomicBool,
 }
@@ -811,6 +813,8 @@ impl TroveUiCoordinator {
             #[cfg(feature = "flight-recording")]
             recording,
             #[cfg(feature = "flight-recording")]
+            active_reconciliations: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "flight-recording")]
             export_semaphore: tokio::sync::Semaphore::new(
                 crate::coordinator_recording::MAX_CONCURRENT_EXPORTS,
             ),
@@ -889,79 +893,161 @@ impl TroveUiCoordinator {
     }
 
     #[cfg(feature = "flight-recording")]
-    fn spawn_engine_revocations(
-        targets: Vec<crate::coordinator_recording::CoordinatorEngineRef>,
-    ) -> rust_runtime::TaskHandle<Result<(), rust_state::recording::FlightError>> {
-        rust_runtime::spawn(async move {
-            let mut first_err = None;
-            for target in targets {
-                if let Err(err) = target.revoke().await
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-            }
-            match first_err {
-                Some(err) => Err(err),
-                None => Ok(()),
-            }
-        })
-    }
-
-    #[cfg(feature = "flight-recording")]
-    fn collect_all_recording_targets(
+    fn all_live_sessions_recorded(
         &self,
         rec: &crate::coordinator_recording::CoordinatorRecording,
-    ) -> Vec<crate::coordinator_recording::CoordinatorEngineRef> {
-        use crate::coordinator_recording::CoordinatorEngineRef;
-
-        let mut targets = vec![
-            CoordinatorEngineRef::Connection(Arc::clone(&self.connection)),
-            CoordinatorEngineRef::Workspace(Arc::clone(&self.workspace)),
-            CoordinatorEngineRef::ActionCenter(Arc::clone(&self.action_center)),
-            CoordinatorEngineRef::Thumbnails(Arc::clone(&self.thumbnails)),
-        ];
-        for retiring in rec.retiring_sessions.values() {
-            targets.push(retiring.engine.clone());
+    ) -> bool {
+        if self.active_reconciliations.load(Ordering::Acquire) != 0 {
+            return false;
         }
-        for (_, engine) in self.view_panes.entries() {
-            targets.push(CoordinatorEngineRef::View(engine));
+        if !(rec.connection.recorded
+            && rec.workspace.recorded
+            && rec.action_center.recorded
+            && rec.thumbnails.recorded)
+        {
+            return false;
         }
-        for (_, engine) in self.media_panes.entries() {
-            targets.push(CoordinatorEngineRef::Media(engine));
+        let live_views = self.view_panes.entries();
+        if live_views.len() != rec.active_views.len()
+            || !live_views.iter().all(|(pid, live)| {
+                rec.active_views.get(pid).is_some_and(|m| {
+                    m.recorded
+                        && self
+                            .view_route_group
+                            .get(&m.instance_id)
+                            .is_some_and(|rg| Arc::ptr_eq(&rg, live))
+                })
+            })
+        {
+            return false;
         }
-        for (_, engine) in self.inspector_panes.entries() {
-            targets.push(CoordinatorEngineRef::Inspector(engine));
+        let live_media = self.media_panes.entries();
+        if live_media.len() != rec.active_media.len()
+            || !live_media.iter().all(|(pid, live)| {
+                rec.active_media.get(pid).is_some_and(|m| {
+                    m.recorded
+                        && self
+                            .media_route_group
+                            .get(&m.instance_id)
+                            .is_some_and(|rg| Arc::ptr_eq(&rg, live))
+                })
+            })
+        {
+            return false;
         }
-        for (_, engine) in self.view_route_group.entries() {
-            targets.push(CoordinatorEngineRef::View(engine));
+        let live_inspectors = self.inspector_panes.entries();
+        if live_inspectors.len() != rec.active_inspectors.len()
+            || !live_inspectors.iter().all(|(pid, live)| {
+                rec.active_inspectors.get(pid).is_some_and(|m| {
+                    m.recorded
+                        && self
+                            .inspector_route_group
+                            .get(&m.instance_id)
+                            .is_some_and(|rg| Arc::ptr_eq(&rg, live))
+                })
+            })
+        {
+            return false;
         }
-        for (_, engine) in self.media_route_group.entries() {
-            targets.push(CoordinatorEngineRef::Media(engine));
-        }
-        for (_, engine) in self.inspector_route_group.entries() {
-            targets.push(CoordinatorEngineRef::Inspector(engine));
-        }
-        targets
+        true
     }
 
     /// Synchronously invalidate active exports, disable Bridge edge collection, wipe
-    /// retired archives/retiring entries/causal edges, and revoke every live engine
-    /// recorder (R13). Revocation runs in an independently owned `rust_runtime::spawn`
-    /// task so cancelling the caller future never leaves any engine recording.
+    /// retired archives/retiring entries/causal edges, and enqueue an independently owned,
+    /// FIFO-serialized revocation task across every live engine recorder (R13).
+    /// Neither caller suspension nor caller cancellation can block or abort revocation,
+    /// and no stale reconciliation or enablement can re-enable after revocation.
     #[cfg(feature = "flight-recording")]
     pub async fn revoke_flight_recording(&self) -> Result<(), rust_state::recording::FlightError> {
-        let targets = {
+        use crate::coordinator_recording::CoordinatorEngineRef;
+
+        let err_rx = {
             let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-            let targets = self.collect_all_recording_targets(&rec);
+            let initial_retiring: Vec<CoordinatorEngineRef> = rec
+                .retiring_sessions
+                .values()
+                .map(|r| r.engine.clone())
+                .collect();
+            let prev = rec.last_lifecycle_task.take();
             rec.revoke_sync();
-            targets
+            rec.last_lifecycle_seq = rec.last_lifecycle_seq.saturating_add(1);
+            let my_seq = rec.last_lifecycle_seq;
+
+            let recording = Arc::clone(&self.recording);
+            let connection = Arc::clone(&self.connection);
+            let workspace = Arc::clone(&self.workspace);
+            let action_center = Arc::clone(&self.action_center);
+            let thumbnails = Arc::clone(&self.thumbnails);
+            let view_panes = self.view_panes.clone();
+            let media_panes = self.media_panes.clone();
+            let inspector_panes = self.inspector_panes.clone();
+            let view_route_group = self.view_route_group.clone();
+            let media_route_group = self.media_route_group.clone();
+            let inspector_route_group = self.inspector_route_group.clone();
+            let (err_tx, err_rx) =
+                futures::channel::oneshot::channel::<Result<(), rust_state::recording::FlightError>>();
+
+            let shared = rust_runtime::spawn(async move {
+                if let Some(prev_task) = prev {
+                    let _ = prev_task.wait().await;
+                }
+                let mut targets: Vec<(bool, CoordinatorEngineRef)> = vec![
+                    (true, CoordinatorEngineRef::Connection(connection)),
+                    (true, CoordinatorEngineRef::Workspace(workspace)),
+                    (true, CoordinatorEngineRef::ActionCenter(action_center)),
+                    (true, CoordinatorEngineRef::Thumbnails(thumbnails)),
+                ];
+                for eng in initial_retiring {
+                    targets.push((false, eng));
+                }
+                for (_, engine) in view_panes.entries() {
+                    targets.push((false, CoordinatorEngineRef::View(engine)));
+                }
+                for (_, engine) in media_panes.entries() {
+                    targets.push((false, CoordinatorEngineRef::Media(engine)));
+                }
+                for (_, engine) in inspector_panes.entries() {
+                    targets.push((false, CoordinatorEngineRef::Inspector(engine)));
+                }
+                for (_, engine) in view_route_group.entries() {
+                    targets.push((false, CoordinatorEngineRef::View(engine)));
+                }
+                for (_, engine) in media_route_group.entries() {
+                    targets.push((false, CoordinatorEngineRef::Media(engine)));
+                }
+                for (_, engine) in inspector_route_group.entries() {
+                    targets.push((false, CoordinatorEngineRef::Inspector(engine)));
+                }
+
+                let mut first_err = None;
+                for (is_core, target) in targets {
+                    if let Err(err) = target.revoke().await {
+                        if !is_core && matches!(err, rust_state::recording::FlightError::Closed) {
+                            continue;
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+                {
+                    let mut rec = recording.lock().unwrap_or_else(|e| e.into_inner());
+                    if rec.last_lifecycle_seq == my_seq {
+                        rec.last_lifecycle_task = None;
+                    }
+                }
+                let _ = err_tx.send(match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                });
+            })
+            .shared();
+            rec.last_lifecycle_task = Some(shared);
+            err_rx
         };
 
-        // Independently owned task: dropping `task.wait()` detaches it so every engine
-        // finishes revoking even if the caller cancels `revoke_flight_recording()`.
-        let task = Self::spawn_engine_revocations(targets);
-        match task.wait().await {
+        // Dropping `err_rx.await` detaches the caller without cancelling the FIFO revocation task.
+        match err_rx.await {
             Ok(res) => res,
             Err(_) => Err(rust_state::recording::FlightError::Revoked),
         }
@@ -969,45 +1055,18 @@ impl TroveUiCoordinator {
 
     /// Transactionally enable unified `RST4` flight recording across all coordinator-owned
     /// core and active pane sessions using one shared monotonic `global_sequence` (R11/R12).
-    /// Publishes `enabled = true` only after every engine (including any panes spawned
-    /// concurrently during enablement) succeeds; any error or cancellation rolls back and
-    /// revokes every potentially enabled engine via an independently owned, WASM-safe task.
-    /// Management sessions (`RouteOps`, `SubscriptionOps`, `PortableManagementCore`)
-    /// are never owned here and remain strictly `MetadataOnly`.
+    /// Runs on the coordinator's FIFO lifecycle chain (`rust_runtime::spawn`), so:
+    /// - Caller suspension never blocks a subsequent revocation or newer generation;
+    /// - Caller cancellation rolls back cleanly inside the FIFO chain before any later
+    ///   generation starts (P0-1 / P1-1);
+    /// - Publishes `enabled = true` only after every live engine (including concurrently
+    ///   spawned panes) succeeds.
     #[cfg(feature = "flight-recording")]
     pub async fn enable_flight_recording(
         &self,
-        mut config: rust_state::recording::FlightConfig,
+        config: rust_state::recording::FlightConfig,
     ) -> Result<(), rust_state::recording::FlightError> {
         use crate::coordinator_recording::CoordinatorEngineRef;
-
-        struct EnableRollbackGuard {
-            recording: Arc<Mutex<crate::coordinator_recording::CoordinatorRecording>>,
-            auth_gen: u64,
-            enabled: Vec<CoordinatorEngineRef>,
-            committed: bool,
-        }
-
-        impl Drop for EnableRollbackGuard {
-            fn drop(&mut self) {
-                if self.committed {
-                    return;
-                }
-                {
-                    let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                    if rec.auth_generation.load(Ordering::Acquire) == self.auth_gen {
-                        rec.revoke_sync();
-                    } else {
-                        rec.enabling = false;
-                    }
-                }
-                let to_revoke = std::mem::take(&mut self.enabled);
-                if !to_revoke.is_empty() {
-                    // Dropping the `TaskHandle` detaches the task on both native and wasm32.
-                    drop(TroveUiCoordinator::spawn_engine_revocations(to_revoke));
-                }
-            }
-        }
 
         #[derive(Clone, Copy)]
         enum TargetSlot {
@@ -1020,266 +1079,318 @@ impl TroveUiCoordinator {
             Inspector,
         }
 
-        let (auth_gen, mut pending_plan) = {
-            let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-            if rec.enabled {
-                return Err(rust_state::recording::FlightError::PolicyRejected(
-                    "flight recording already enabled",
-                ));
-            }
-            if rec.enabling {
-                return Err(rust_state::recording::FlightError::PolicyRejected(
-                    "flight recording enablement already in progress",
-                ));
-            }
-            let auth_gen = rec.auth_generation.load(Ordering::Acquire);
-            let mut plan: Vec<(
-                TargetSlot,
-                Option<PaneId>,
-                crate::coordinator_recording::SessionMeta,
-                CoordinatorEngineRef,
-            )> = vec![
-                (
-                    TargetSlot::Connection,
-                    None,
-                    rec.connection.clone(),
-                    CoordinatorEngineRef::Connection(Arc::clone(&self.connection)),
-                ),
-                (
-                    TargetSlot::Workspace,
-                    None,
-                    rec.workspace.clone(),
-                    CoordinatorEngineRef::Workspace(Arc::clone(&self.workspace)),
-                ),
-                (
-                    TargetSlot::ActionCenter,
-                    None,
-                    rec.action_center.clone(),
-                    CoordinatorEngineRef::ActionCenter(Arc::clone(&self.action_center)),
-                ),
-                (
-                    TargetSlot::Thumbnails,
-                    None,
-                    rec.thumbnails.clone(),
-                    CoordinatorEngineRef::Thumbnails(Arc::clone(&self.thumbnails)),
-                ),
-            ];
-            for (pid, m) in &rec.active_views {
-                if let Some(e) = self.view_panes.get(pid) {
-                    plan.push((
-                        TargetSlot::View,
-                        Some(pid.clone()),
-                        m.clone(),
-                        CoordinatorEngineRef::View(e),
-                    ));
-                }
-            }
-            for (pid, m) in &rec.active_media {
-                if let Some(e) = self.media_panes.get(pid) {
-                    plan.push((
-                        TargetSlot::Media,
-                        Some(pid.clone()),
-                        m.clone(),
-                        CoordinatorEngineRef::Media(e),
-                    ));
-                }
-            }
-            for (pid, m) in &rec.active_inspectors {
-                if let Some(e) = self.inspector_panes.get(pid) {
-                    plan.push((
-                        TargetSlot::Inspector,
-                        Some(pid.clone()),
-                        m.clone(),
-                        CoordinatorEngineRef::Inspector(e),
-                    ));
-                }
-            }
-            let session_count = plan.len().max(1);
-            let per_session_bytes =
-                (rec.archive_limits.max_retired_bytes / session_count).max(config.page_bytes.max(1));
-            config.max_session_bytes = config.max_session_bytes.min(per_session_bytes);
-            config.max_frame_bytes = config.max_frame_bytes.min(config.max_session_bytes);
-            let per_session_uncomp = (rec.archive_limits.max_retired_bytes / session_count)
-                .max(config.max_session_bytes);
-            config.max_retained_uncompressed_bytes = config
-                .max_retained_uncompressed_bytes
-                .min(per_session_uncomp);
-            let per_session_events =
-                usize::try_from((rec.archive_limits.max_retired_events / session_count as u64).max(1))
-                    .unwrap_or(usize::MAX);
-            config.max_retained_events = config.max_retained_events.min(per_session_events);
-            config.global_sequence = Some(Arc::clone(&rec.global_sequence));
-            rec.enabling = true;
-            (auth_gen, plan)
-        };
-
-        let mut guard = EnableRollbackGuard {
-            recording: Arc::clone(&self.recording),
-            auth_gen,
-            enabled: Vec::with_capacity(pending_plan.len()),
-            committed: false,
-        };
-        let mut enabled_meta: Vec<(TargetSlot, Option<PaneId>, u64, bool)> =
-            Vec::with_capacity(pending_plan.len());
-        let mut enabled_instances: BTreeSet<u64> = BTreeSet::new();
-
-        loop {
-            for (slot, pid_opt, meta, eng) in pending_plan {
-                if self
-                    .recording
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .auth_generation
-                    .load(Ordering::Acquire)
-                    != auth_gen
-                {
-                    let to_revoke = std::mem::take(&mut guard.enabled);
-                    guard.committed = true;
-                    {
-                        let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                        rec.enabling = false;
-                    }
-                    let _ = Self::spawn_engine_revocations(to_revoke).wait().await;
-                    return Err(rust_state::recording::FlightError::Revoked);
-                }
-                let zero_facts = eng.has_zero_facts();
-                // Register `eng` BEFORE awaiting `enable()` so cancellation during this await
-                // still revokes `eng` even if its enable completes asynchronously (P0-1).
-                guard.enabled.push(eng.clone());
-                if let Err(err) = eng.enable(&config, &meta).await {
-                    let to_revoke = std::mem::take(&mut guard.enabled);
-                    guard.committed = true;
-                    {
-                        let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                        if rec.auth_generation.load(Ordering::Acquire) == auth_gen {
-                            rec.revoke_sync();
-                        } else {
-                            rec.enabling = false;
-                        }
-                    }
-                    let _ = Self::spawn_engine_revocations(to_revoke).wait().await;
-                    return Err(err);
-                }
-                enabled_instances.insert(meta.instance_id);
-                enabled_meta.push((slot, pid_opt, meta.instance_id, zero_facts));
-            }
-
-            // Re-check under lock for panes created concurrently during enablement (P1-4).
-            let follow_up = {
-                let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                if rec.auth_generation.load(Ordering::Acquire) != auth_gen {
-                    rec.enabling = false;
-                    None
-                } else {
-                    let mut missing = Vec::new();
-                    for (pid, m) in &rec.active_views {
-                        if !enabled_instances.contains(&m.instance_id)
-                            && let Some(e) = self.view_panes.get(pid)
-                        {
-                            missing.push((
-                                TargetSlot::View,
-                                Some(pid.clone()),
-                                m.clone(),
-                                CoordinatorEngineRef::View(e),
-                            ));
-                        }
-                    }
-                    for (pid, m) in &rec.active_media {
-                        if !enabled_instances.contains(&m.instance_id)
-                            && let Some(e) = self.media_panes.get(pid)
-                        {
-                            missing.push((
-                                TargetSlot::Media,
-                                Some(pid.clone()),
-                                m.clone(),
-                                CoordinatorEngineRef::Media(e),
-                            ));
-                        }
-                    }
-                    for (pid, m) in &rec.active_inspectors {
-                        if !enabled_instances.contains(&m.instance_id)
-                            && let Some(e) = self.inspector_panes.get(pid)
-                        {
-                            missing.push((
-                                TargetSlot::Inspector,
-                                Some(pid.clone()),
-                                m.clone(),
-                                CoordinatorEngineRef::Inspector(e),
-                            ));
-                        }
-                    }
-                    if !missing.is_empty() {
-                        Some(Ok(missing))
-                    } else {
-                        rec.config = config.clone();
-                        rec.enabling = false;
-                        rec.enabled = true;
-                        for (slot, pid_opt, instance_id, zero_facts) in &enabled_meta {
-                            match (slot, pid_opt) {
-                                (TargetSlot::Connection, _) => {
-                                    rec.connection.recorded = true;
-                                    rec.connection.fact_cursor_baseline_zero = *zero_facts;
-                                }
-                                (TargetSlot::Workspace, _) => {
-                                    rec.workspace.recorded = true;
-                                    rec.workspace.fact_cursor_baseline_zero = *zero_facts;
-                                }
-                                (TargetSlot::ActionCenter, _) => {
-                                    rec.action_center.recorded = true;
-                                    rec.action_center.fact_cursor_baseline_zero = *zero_facts;
-                                }
-                                (TargetSlot::Thumbnails, _) => {
-                                    rec.thumbnails.recorded = true;
-                                    rec.thumbnails.fact_cursor_baseline_zero = *zero_facts;
-                                }
-                                (TargetSlot::View, Some(pid)) => {
-                                    if let Some(entry) = rec.active_views.get_mut(pid)
-                                        && entry.instance_id == *instance_id
-                                    {
-                                        entry.recorded = true;
-                                        entry.fact_cursor_baseline_zero = *zero_facts;
-                                    }
-                                }
-                                (TargetSlot::Media, Some(pid)) => {
-                                    if let Some(entry) = rec.active_media.get_mut(pid)
-                                        && entry.instance_id == *instance_id
-                                    {
-                                        entry.recorded = true;
-                                        entry.fact_cursor_baseline_zero = *zero_facts;
-                                    }
-                                }
-                                (TargetSlot::Inspector, Some(pid)) => {
-                                    if let Some(entry) = rec.active_inspectors.get_mut(pid)
-                                        && entry.instance_id == *instance_id
-                                    {
-                                        entry.recorded = true;
-                                        entry.fact_cursor_baseline_zero = *zero_facts;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        Some(Err(()))
-                    }
-                }
-            };
-
-            match follow_up {
-                Some(Ok(missing)) => {
-                    pending_plan = missing;
-                }
-                Some(Err(())) => {
-                    guard.committed = true;
-                    return Ok(());
-                }
-                None => {
-                    let to_revoke = std::mem::take(&mut guard.enabled);
-                    guard.committed = true;
-                    let _ = Self::spawn_engine_revocations(to_revoke).wait().await;
-                    return Err(rust_state::recording::FlightError::Revoked);
-                }
+        struct CallerCancelFlag(Arc<AtomicBool>);
+        impl Drop for CallerCancelFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
             }
         }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_guard = CallerCancelFlag(Arc::clone(&cancelled));
+
+        let res_rx = {
+            let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+            let auth_gen = rec.auth_generation.load(Ordering::Acquire);
+            let prev = rec.last_lifecycle_task.take();
+            rec.last_lifecycle_seq = rec.last_lifecycle_seq.saturating_add(1);
+            let my_seq = rec.last_lifecycle_seq;
+
+            let recording = Arc::clone(&self.recording);
+            let connection = Arc::clone(&self.connection);
+            let workspace = Arc::clone(&self.workspace);
+            let action_center = Arc::clone(&self.action_center);
+            let thumbnails = Arc::clone(&self.thumbnails);
+            let view_panes = self.view_panes.clone();
+            let media_panes = self.media_panes.clone();
+            let inspector_panes = self.inspector_panes.clone();
+            let cancelled_task = Arc::clone(&cancelled);
+            let (res_tx, res_rx) =
+                futures::channel::oneshot::channel::<Result<(), rust_state::recording::FlightError>>();
+
+            let shared = rust_runtime::spawn(async move {
+                if let Some(prev_task) = prev {
+                    let _ = prev_task.wait().await;
+                }
+
+                let mut config = config;
+                let init_plan = {
+                    let rec = recording.lock().unwrap_or_else(|e| e.into_inner());
+                    if cancelled_task.load(Ordering::Acquire)
+                        || rec.auth_generation.load(Ordering::Acquire) != auth_gen
+                    {
+                        Err(rust_state::recording::FlightError::Revoked)
+                    } else if rec.enabled {
+                        Err(rust_state::recording::FlightError::PolicyRejected(
+                            "flight recording already enabled",
+                        ))
+                    } else {
+                        let mut plan: Vec<(
+                            TargetSlot,
+                            Option<PaneId>,
+                            crate::coordinator_recording::SessionMeta,
+                            CoordinatorEngineRef,
+                        )> = vec![
+                            (
+                                TargetSlot::Connection,
+                                None,
+                                rec.connection.clone(),
+                                CoordinatorEngineRef::Connection(Arc::clone(&connection)),
+                            ),
+                            (
+                                TargetSlot::Workspace,
+                                None,
+                                rec.workspace.clone(),
+                                CoordinatorEngineRef::Workspace(Arc::clone(&workspace)),
+                            ),
+                            (
+                                TargetSlot::ActionCenter,
+                                None,
+                                rec.action_center.clone(),
+                                CoordinatorEngineRef::ActionCenter(Arc::clone(&action_center)),
+                            ),
+                            (
+                                TargetSlot::Thumbnails,
+                                None,
+                                rec.thumbnails.clone(),
+                                CoordinatorEngineRef::Thumbnails(Arc::clone(&thumbnails)),
+                            ),
+                        ];
+                        for (pid, m) in &rec.active_views {
+                            if let Some(e) = view_panes.get(pid) {
+                                plan.push((
+                                    TargetSlot::View,
+                                    Some(pid.clone()),
+                                    m.clone(),
+                                    CoordinatorEngineRef::View(e),
+                                ));
+                            }
+                        }
+                        for (pid, m) in &rec.active_media {
+                            if let Some(e) = media_panes.get(pid) {
+                                plan.push((
+                                    TargetSlot::Media,
+                                    Some(pid.clone()),
+                                    m.clone(),
+                                    CoordinatorEngineRef::Media(e),
+                                ));
+                            }
+                        }
+                        for (pid, m) in &rec.active_inspectors {
+                            if let Some(e) = inspector_panes.get(pid) {
+                                plan.push((
+                                    TargetSlot::Inspector,
+                                    Some(pid.clone()),
+                                    m.clone(),
+                                    CoordinatorEngineRef::Inspector(e),
+                                ));
+                            }
+                        }
+                        let session_count = plan.len().max(1);
+                        let per_session_bytes = (rec.archive_limits.max_retired_bytes
+                            / session_count)
+                            .max(config.page_bytes.max(1));
+                        config.max_session_bytes = config.max_session_bytes.min(per_session_bytes);
+                        config.max_frame_bytes =
+                            config.max_frame_bytes.min(config.max_session_bytes);
+                        let per_session_uncomp = (rec.archive_limits.max_retired_bytes
+                            / session_count)
+                            .max(config.max_session_bytes);
+                        config.max_retained_uncompressed_bytes = config
+                            .max_retained_uncompressed_bytes
+                            .min(per_session_uncomp);
+                        let per_session_events = usize::try_from(
+                            (rec.archive_limits.max_retired_events / session_count as u64).max(1),
+                        )
+                        .unwrap_or(usize::MAX);
+                        config.max_retained_events =
+                            config.max_retained_events.min(per_session_events);
+                        config.global_sequence = Some(Arc::clone(&rec.global_sequence));
+                        Ok(plan)
+                    }
+                };
+
+                let mut pending_plan = match init_plan {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let mut rec = recording.lock().unwrap_or_else(|e| e.into_inner());
+                        if rec.last_lifecycle_seq == my_seq {
+                            rec.last_lifecycle_task = None;
+                        }
+                        let _ = res_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                let mut enabled_engines: Vec<CoordinatorEngineRef> =
+                    Vec::with_capacity(pending_plan.len());
+                let mut enabled_meta: Vec<(TargetSlot, Option<PaneId>, u64, bool)> =
+                    Vec::with_capacity(pending_plan.len());
+                let mut enabled_instances: BTreeSet<u64> = BTreeSet::new();
+
+                let outcome: Result<(), rust_state::recording::FlightError> = 'enable: loop {
+                    for (slot, pid_opt, meta, eng) in pending_plan {
+                        let stale_or_cancelled = cancelled_task.load(Ordering::Acquire)
+                            || recording
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .auth_generation
+                                .load(Ordering::Acquire)
+                                != auth_gen;
+                        if stale_or_cancelled {
+                            break 'enable Err(rust_state::recording::FlightError::Revoked);
+                        }
+                        let zero_facts = eng.has_zero_facts();
+                        enabled_engines.push(eng.clone());
+                        if let Err(err) = eng.enable(&config, &meta).await {
+                            break 'enable Err(err);
+                        }
+                        enabled_instances.insert(meta.instance_id);
+                        enabled_meta.push((slot, pid_opt, meta.instance_id, zero_facts));
+                    }
+
+                    // Re-check under lock for panes spawned concurrently during enablement.
+                    let follow_up = {
+                        let mut rec = recording.lock().unwrap_or_else(|e| e.into_inner());
+                        if cancelled_task.load(Ordering::Acquire)
+                            || rec.auth_generation.load(Ordering::Acquire) != auth_gen
+                        {
+                            None
+                        } else {
+                            let mut missing = Vec::new();
+                            for (pid, m) in &rec.active_views {
+                                if !enabled_instances.contains(&m.instance_id)
+                                    && let Some(e) = view_panes.get(pid)
+                                {
+                                    missing.push((
+                                        TargetSlot::View,
+                                        Some(pid.clone()),
+                                        m.clone(),
+                                        CoordinatorEngineRef::View(e),
+                                    ));
+                                }
+                            }
+                            for (pid, m) in &rec.active_media {
+                                if !enabled_instances.contains(&m.instance_id)
+                                    && let Some(e) = media_panes.get(pid)
+                                {
+                                    missing.push((
+                                        TargetSlot::Media,
+                                        Some(pid.clone()),
+                                        m.clone(),
+                                        CoordinatorEngineRef::Media(e),
+                                    ));
+                                }
+                            }
+                            for (pid, m) in &rec.active_inspectors {
+                                if !enabled_instances.contains(&m.instance_id)
+                                    && let Some(e) = inspector_panes.get(pid)
+                                {
+                                    missing.push((
+                                        TargetSlot::Inspector,
+                                        Some(pid.clone()),
+                                        m.clone(),
+                                        CoordinatorEngineRef::Inspector(e),
+                                    ));
+                                }
+                            }
+                            if !missing.is_empty() {
+                                Some(Ok(missing))
+                            } else {
+                                rec.config = config.clone();
+                                rec.enabled = true;
+                                for (slot, pid_opt, instance_id, zero_facts) in &enabled_meta {
+                                    match (slot, pid_opt) {
+                                        (TargetSlot::Connection, _) => {
+                                            rec.connection.recorded = true;
+                                            rec.connection.fact_cursor_baseline_zero = *zero_facts;
+                                        }
+                                        (TargetSlot::Workspace, _) => {
+                                            rec.workspace.recorded = true;
+                                            rec.workspace.fact_cursor_baseline_zero = *zero_facts;
+                                        }
+                                        (TargetSlot::ActionCenter, _) => {
+                                            rec.action_center.recorded = true;
+                                            rec.action_center.fact_cursor_baseline_zero =
+                                                *zero_facts;
+                                        }
+                                        (TargetSlot::Thumbnails, _) => {
+                                            rec.thumbnails.recorded = true;
+                                            rec.thumbnails.fact_cursor_baseline_zero = *zero_facts;
+                                        }
+                                        (TargetSlot::View, Some(pid)) => {
+                                            if let Some(entry) = rec.active_views.get_mut(pid)
+                                                && entry.instance_id == *instance_id
+                                            {
+                                                entry.recorded = true;
+                                                entry.fact_cursor_baseline_zero = *zero_facts;
+                                            }
+                                        }
+                                        (TargetSlot::Media, Some(pid)) => {
+                                            if let Some(entry) = rec.active_media.get_mut(pid)
+                                                && entry.instance_id == *instance_id
+                                            {
+                                                entry.recorded = true;
+                                                entry.fact_cursor_baseline_zero = *zero_facts;
+                                            }
+                                        }
+                                        (TargetSlot::Inspector, Some(pid)) => {
+                                            if let Some(entry) = rec.active_inspectors.get_mut(pid)
+                                                && entry.instance_id == *instance_id
+                                            {
+                                                entry.recorded = true;
+                                                entry.fact_cursor_baseline_zero = *zero_facts;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Some(Err(()))
+                            }
+                        }
+                    };
+
+                    match follow_up {
+                        Some(Ok(missing)) => {
+                            pending_plan = missing;
+                        }
+                        Some(Err(())) => break 'enable Ok(()),
+                        None => break 'enable Err(rust_state::recording::FlightError::Revoked),
+                    }
+                };
+
+                if outcome.is_err() {
+                    {
+                        let mut rec = recording.lock().unwrap_or_else(|e| e.into_inner());
+                        if rec.auth_generation.load(Ordering::Acquire) == auth_gen {
+                            rec.revoke_sync();
+                        }
+                    }
+                    // Roll back every engine we touched BEFORE releasing the FIFO lifecycle chain
+                    // so no later generation can ever be disturbed by this rollback (P1-1).
+                    for target in enabled_engines {
+                        let _ = target.revoke().await;
+                    }
+                }
+                {
+                    let mut rec = recording.lock().unwrap_or_else(|e| e.into_inner());
+                    if rec.last_lifecycle_seq == my_seq {
+                        rec.last_lifecycle_task = None;
+                    }
+                }
+                let _ = res_tx.send(outcome);
+            })
+            .shared();
+            rec.last_lifecycle_task = Some(shared);
+            res_rx
+        };
+
+        let result = match res_rx.await {
+            Ok(res) => res,
+            Err(_) => Err(rust_state::recording::FlightError::Revoked),
+        };
+        std::mem::forget(cancel_guard);
+        result
     }
 
     #[cfg(feature = "flight-recording")]
@@ -1361,11 +1472,8 @@ impl TroveUiCoordinator {
         ) = {
             let rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
             rec.validate_enabled_generation(expected_auth_gen)?;
+            let all_active_recorded = self.all_live_sessions_recorded(&rec);
             let mut to_export = Vec::new();
-            let mut all_active_recorded = rec.connection.recorded
-                && rec.workspace.recorded
-                && rec.action_center.recorded
-                && rec.thumbnails.recorded;
             if rec.connection.recorded {
                 to_export.push((
                     rec.connection.clone(),
@@ -1391,30 +1499,24 @@ impl TroveUiCoordinator {
                 ));
             }
             for (pid, m) in &rec.active_views {
-                if let Some(e) = self.view_panes.get(pid) {
-                    if m.recorded {
-                        to_export.push((m.clone(), CoordinatorEngineRef::View(e)));
-                    } else {
-                        all_active_recorded = false;
-                    }
+                if m.recorded
+                    && let Some(e) = self.view_panes.get(pid)
+                {
+                    to_export.push((m.clone(), CoordinatorEngineRef::View(e)));
                 }
             }
             for (pid, m) in &rec.active_media {
-                if let Some(e) = self.media_panes.get(pid) {
-                    if m.recorded {
-                        to_export.push((m.clone(), CoordinatorEngineRef::Media(e)));
-                    } else {
-                        all_active_recorded = false;
-                    }
+                if m.recorded
+                    && let Some(e) = self.media_panes.get(pid)
+                {
+                    to_export.push((m.clone(), CoordinatorEngineRef::Media(e)));
                 }
             }
             for (pid, m) in &rec.active_inspectors {
-                if let Some(e) = self.inspector_panes.get(pid) {
-                    if m.recorded {
-                        to_export.push((m.clone(), CoordinatorEngineRef::Inspector(e)));
-                    } else {
-                        all_active_recorded = false;
-                    }
+                if m.recorded
+                    && let Some(e) = self.inspector_panes.get(pid)
+                {
+                    to_export.push((m.clone(), CoordinatorEngineRef::Inspector(e)));
                 }
             }
             for retiring in rec.retiring_sessions.values() {
@@ -1453,22 +1555,7 @@ impl TroveUiCoordinator {
             let gseq_end = rec.global_sequence.load(Ordering::Acquire);
             let retiring_end_empty = rec.retiring_sessions.is_empty();
             let archive_end_ok = rec.archive_failures.is_empty();
-            let all_active_end_recorded = rec.connection.recorded
-                && rec.workspace.recorded
-                && rec.action_center.recorded
-                && rec.thumbnails.recorded
-                && rec
-                    .active_views
-                    .iter()
-                    .all(|(pid, m)| self.view_panes.get(pid).is_none() || m.recorded)
-                && rec
-                    .active_media
-                    .iter()
-                    .all(|(pid, m)| self.media_panes.get(pid).is_none() || m.recorded)
-                && rec
-                    .active_inspectors
-                    .iter()
-                    .all(|(pid, m)| self.inspector_panes.get(pid).is_none() || m.recorded);
+            let all_active_end_recorded = self.all_live_sessions_recorded(&rec);
             let causal_edges: Vec<_> = rec.causal_edges.iter().cloned().collect();
             let conditions = CutConditions {
                 topology_unchanged: topo_start == topo_end,
@@ -1550,6 +1637,21 @@ impl TroveUiCoordinator {
         if self.closed.load(Ordering::Acquire) {
             return Err(UiError::new(UiErrorCode::Closed, "coordinator closed"));
         }
+
+        #[cfg(feature = "flight-recording")]
+        struct ReconcileActiveGuard(Arc<AtomicU64>);
+        #[cfg(feature = "flight-recording")]
+        impl Drop for ReconcileActiveGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        #[cfg(feature = "flight-recording")]
+        let _reconcile_active_guard = {
+            self.active_reconciliations.fetch_add(1, Ordering::AcqRel);
+            ReconcileActiveGuard(Arc::clone(&self.active_reconciliations))
+        };
+
         let ws = self
             .workspace
             .snapshot()
@@ -1566,68 +1668,117 @@ impl TroveUiCoordinator {
 
         let mut retirement_errors = Vec::new();
 
-        // Generation-keyed retirement with final barrier, terminal export, and cancellation
-        // safety (R12/R13): stops new Bridge admissions before waiting for in-flight deliveries,
-        // keeps retiring sessions visible to concurrent exporters while awaiting terminal export,
-        // and records any archive failure or cancellation into `archive_failures` so M2 is never
-        // falsely certified.
         #[cfg(feature = "flight-recording")]
-        {
-            use crate::coordinator_recording::{CoordinatorEngineRef, RetiringSessionMeta};
+        #[derive(Clone, Copy)]
+        enum RetireKind {
+            View,
+            Media,
+            Inspector,
+        }
 
-            #[derive(Clone, Copy)]
-            enum RetireKind {
-                View,
-                Media,
-                Inspector,
-            }
+        #[cfg(feature = "flight-recording")]
+        struct RetireDropGuard {
+            recording: Arc<Mutex<crate::coordinator_recording::CoordinatorRecording>>,
+            auth_gen: u64,
+            pending_ids: BTreeSet<u64>,
+            pending_route_keys: Vec<(RetireKind, u64)>,
+            pending_primary_keys: Vec<(
+                RetireKind,
+                PaneId,
+                crate::coordinator_recording::CoordinatorEngineRef,
+            )>,
+            view_panes: SessionGroup<PaneId, Arc<Engine<ViewSession>>>,
+            media_panes: SessionGroup<PaneId, Arc<Engine<MediaStageSession>>>,
+            inspector_panes: SessionGroup<PaneId, Arc<Engine<InspectorSession>>>,
+            view_route_group: SessionGroup<u64, Arc<Engine<ViewSession>>>,
+            media_route_group: SessionGroup<u64, Arc<Engine<MediaStageSession>>>,
+            inspector_route_group: SessionGroup<u64, Arc<Engine<InspectorSession>>>,
+        }
 
-            struct RetireDropGuard {
-                recording: Arc<Mutex<crate::coordinator_recording::CoordinatorRecording>>,
-                auth_gen: u64,
-                pending_ids: BTreeSet<u64>,
-                pending_route_keys: Vec<(RetireKind, u64)>,
-                view_route_group: SessionGroup<u64, Arc<Engine<ViewSession>>>,
-                media_route_group: SessionGroup<u64, Arc<Engine<MediaStageSession>>>,
-                inspector_route_group: SessionGroup<u64, Arc<Engine<InspectorSession>>>,
-            }
+        #[cfg(feature = "flight-recording")]
+        impl Drop for RetireDropGuard {
+            fn drop(&mut self) {
+                use crate::coordinator_recording::CoordinatorEngineRef;
 
-            impl Drop for RetireDropGuard {
-                fn drop(&mut self) {
-                    if !self.pending_ids.is_empty() {
-                        let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                        if rec.auth_generation.load(Ordering::Acquire) == self.auth_gen {
-                            for id in self.pending_ids.iter() {
-                                rec.retiring_sessions.remove(id);
-                                rec.archive_failures.push(format!(
-                                    "retirement cancelled for session instance {id}"
-                                ));
-                            }
-                        }
-                    }
-                    let route_keys = std::mem::take(&mut self.pending_route_keys);
-                    if !route_keys.is_empty() {
-                        let mut closings = Vec::with_capacity(route_keys.len());
-                        for (kind, id) in route_keys {
-                            let closing = match kind {
-                                RetireKind::View => self.view_route_group.close_key(&id),
-                                RetireKind::Media => self.media_route_group.close_key(&id),
-                                RetireKind::Inspector => self.inspector_route_group.close_key(&id),
-                            };
-                            if let Some(c) = closing {
-                                closings.push(c);
-                            }
-                        }
-                        if !closings.is_empty() {
-                            drop(rust_runtime::spawn(async move {
-                                for c in closings {
-                                    let _ = c.wait().await;
-                                }
-                            }));
+                if !self.pending_ids.is_empty() {
+                    let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                    if rec.auth_generation.load(Ordering::Acquire) == self.auth_gen {
+                        for id in self.pending_ids.iter() {
+                            rec.retiring_sessions.remove(id);
+                            rec.archive_failures.push(format!(
+                                "retirement cancelled for session instance {id}"
+                            ));
                         }
                     }
                 }
+                let route_keys = std::mem::take(&mut self.pending_route_keys);
+                let mut route_closings = Vec::with_capacity(route_keys.len());
+                for (kind, id) in route_keys {
+                    let closing = match kind {
+                        RetireKind::View => self.view_route_group.close_key(&id),
+                        RetireKind::Media => self.media_route_group.close_key(&id),
+                        RetireKind::Inspector => self.inspector_route_group.close_key(&id),
+                    };
+                    if let Some(c) = closing {
+                        route_closings.push(c);
+                    }
+                }
+                // Remove closed/retiring engines from primary pane groups too (P1-3),
+                // matching exact `Arc::ptr_eq` identity so newly respawned panes are never touched.
+                let primary_keys = std::mem::take(&mut self.pending_primary_keys);
+                let mut primary_closings = Vec::with_capacity(primary_keys.len());
+                for (kind, pid, expected) in primary_keys {
+                    let closing = match (kind, expected) {
+                        (RetireKind::View, CoordinatorEngineRef::View(eng))
+                            if self
+                                .view_panes
+                                .get(&pid)
+                                .is_some_and(|live| Arc::ptr_eq(&live, &eng)) =>
+                        {
+                            self.view_panes.close_key(&pid)
+                        }
+                        (RetireKind::Media, CoordinatorEngineRef::Media(eng))
+                            if self
+                                .media_panes
+                                .get(&pid)
+                                .is_some_and(|live| Arc::ptr_eq(&live, &eng)) =>
+                        {
+                            self.media_panes.close_key(&pid)
+                        }
+                        (RetireKind::Inspector, CoordinatorEngineRef::Inspector(eng))
+                            if self
+                                .inspector_panes
+                                .get(&pid)
+                                .is_some_and(|live| Arc::ptr_eq(&live, &eng)) =>
+                        {
+                            self.inspector_panes.close_key(&pid)
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = closing {
+                        primary_closings.push(c);
+                    }
+                }
+                if !route_closings.is_empty() || !primary_closings.is_empty() {
+                    drop(rust_runtime::spawn(async move {
+                        for c in route_closings {
+                            let _ = c.wait().await;
+                        }
+                        for c in primary_closings {
+                            let _ = c.wait().await;
+                        }
+                    }));
+                }
             }
+        }
+
+        // Generation-keyed retirement with final barrier, terminal export, and cancellation
+        // safety (R12/R13): stops new Bridge admissions before waiting for in-flight deliveries,
+        // keeps retiring sessions visible to concurrent exporters while awaiting terminal export,
+        // and keeps primary-group cancellation cleanup alive until `reconcile(...)` removes them.
+        #[cfg(feature = "flight-recording")]
+        let mut retire_guard = {
+            use crate::coordinator_recording::{CoordinatorEngineRef, RetiringSessionMeta};
 
             let retiring_views: Vec<_> = self
                 .view_panes
@@ -1719,7 +1870,7 @@ impl TroveUiCoordinator {
             };
 
             // Install `RetireDropGuard` BEFORE awaiting bridge close so cancellation during
-            // `b.close().await` cleans `retiring_sessions` and drains route-group keys (P1-3).
+            // `b.close().await` cleans `retiring_sessions`, route groups, and primary groups (P1-3).
             let mut guard = RetireDropGuard {
                 recording: Arc::clone(&self.recording),
                 auth_gen,
@@ -1732,6 +1883,13 @@ impl TroveUiCoordinator {
                     .iter()
                     .map(|(k, _, m, _, _)| (*k, m.instance_id))
                     .collect(),
+                pending_primary_keys: retiring_plan
+                    .iter()
+                    .map(|(k, pid, _, eng, _)| (*k, pid.clone(), eng.clone()))
+                    .collect(),
+                view_panes: self.view_panes.clone(),
+                media_panes: self.media_panes.clone(),
+                inspector_panes: self.inspector_panes.clone(),
                 view_route_group: self.view_route_group.clone(),
                 media_route_group: self.media_route_group.clone(),
                 inspector_route_group: self.inspector_route_group.clone(),
@@ -1841,7 +1999,8 @@ impl TroveUiCoordinator {
                     .await;
                 }
             }
-        }
+            guard
+        };
 
         let view_change = self
             .view_panes
@@ -1862,6 +2021,11 @@ impl TroveUiCoordinator {
                 spawn_inspector(pane_id)
             })
             .map_err(|_| UiError::new(UiErrorCode::Closed, "inspector group closed"))?;
+        #[cfg(feature = "flight-recording")]
+        {
+            retire_guard.pending_primary_keys.clear();
+            drop(retire_guard);
+        }
 
         // Register/repair R12 session metadata and route-group entries for ALL active panes
         // (not only `change.spawned`), surface dynamic-pane enablement failures, and ensure
@@ -2064,135 +2228,231 @@ impl TroveUiCoordinator {
                 }
             }
 
-            if enabled {
-                struct PaneEnableDropGuard(Option<CoordinatorEngineRef>);
-                impl Drop for PaneEnableDropGuard {
+            if enabled && !to_enable.is_empty() {
+                // Run dynamic pane enablement inside the coordinator's FIFO lifecycle chain
+                // (`rust_runtime::spawn`) with an explicit caller cancellation flag:
+                // - Suspending `reconcile_panes` never blocks `revoke_flight_recording()`;
+                // - Revocation synchronously bumps `auth_generation` so no subsequent pane can
+                //   ever call `enable()` after revocation (P0-1), and any pane finishing mid-revoke
+                //   is revoked immediately inside the FIFO chain before the next generation starts (P1-1).
+                struct PaneCallerCancel(Arc<AtomicBool>);
+                impl Drop for PaneCallerCancel {
                     fn drop(&mut self) {
-                        if let Some(eng) = self.0.take() {
-                            drop(TroveUiCoordinator::spawn_engine_revocations(vec![eng]));
-                        }
+                        self.0.store(true, Ordering::Release);
                     }
                 }
 
-                for (kind, pid, meta, eng_ref) in to_enable {
-                    let zero_facts = eng_ref.has_zero_facts();
-                    let mut pane_guard = PaneEnableDropGuard(Some(eng_ref.clone()));
-                    match eng_ref.enable(&cfg, &meta).await {
-                        Ok(()) => {
-                            let still_matches = {
-                                let mut rec =
-                                    self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                                if !rec.enabled
-                                    || rec.auth_generation.load(Ordering::Acquire) != auth_gen
-                                {
-                                    false
-                                } else {
-                                    match (kind, &eng_ref) {
-                                        (ActiveKind::View, CoordinatorEngineRef::View(e)) => {
-                                            let same_live = self
-                                                .view_panes
-                                                .get(&pid)
-                                                .is_some_and(|live| Arc::ptr_eq(&live, e));
-                                            if same_live
-                                                && let Some(entry) = rec.active_views.get_mut(&pid)
-                                                && entry.instance_id == meta.instance_id
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancel_guard = PaneCallerCancel(Arc::clone(&cancelled));
+
+                let err_rx = {
+                    let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                    if !rec.enabled || rec.auth_generation.load(Ordering::Acquire) != auth_gen {
+                        None
+                    } else {
+                        let prev = rec.last_lifecycle_task.take();
+                        rec.last_lifecycle_seq = rec.last_lifecycle_seq.saturating_add(1);
+                        let my_seq = rec.last_lifecycle_seq;
+                        let recording = Arc::clone(&self.recording);
+                        let view_panes = self.view_panes.clone();
+                        let media_panes = self.media_panes.clone();
+                        let inspector_panes = self.inspector_panes.clone();
+                        let cancelled_task = Arc::clone(&cancelled);
+                        let (err_tx, err_rx) = futures::channel::oneshot::channel::<Vec<String>>();
+
+                        let shared = rust_runtime::spawn(async move {
+                            if let Some(prev_task) = prev {
+                                let _ = prev_task.wait().await;
+                            }
+                            let mut errs = Vec::new();
+                            for (kind, pid, meta, eng_ref) in to_enable {
+                                let still_authorized = !cancelled_task.load(Ordering::Acquire)
+                                    && {
+                                        let rec =
+                                            recording.lock().unwrap_or_else(|e| e.into_inner());
+                                        rec.enabled
+                                            && rec.auth_generation.load(Ordering::Acquire)
+                                                == auth_gen
+                                    };
+                                if !still_authorized {
+                                    break;
+                                }
+                                let zero_facts = eng_ref.has_zero_facts();
+                                match eng_ref.enable(&cfg, &meta).await {
+                                    Ok(()) => {
+                                        let still_matches = {
+                                            let mut rec = recording
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if cancelled_task.load(Ordering::Acquire)
+                                                || !rec.enabled
+                                                || rec.auth_generation.load(Ordering::Acquire)
+                                                    != auth_gen
                                             {
-                                                entry.recorded = true;
-                                                entry.fact_cursor_baseline_zero = zero_facts;
-                                                true
-                                            } else {
                                                 false
+                                            } else {
+                                                match (kind, &eng_ref) {
+                                                    (
+                                                        ActiveKind::View,
+                                                        CoordinatorEngineRef::View(e),
+                                                    ) => {
+                                                        let same_live = view_panes
+                                                            .get(&pid)
+                                                            .is_some_and(|live| Arc::ptr_eq(&live, e));
+                                                        if same_live
+                                                            && let Some(entry) =
+                                                                rec.active_views.get_mut(&pid)
+                                                            && entry.instance_id == meta.instance_id
+                                                        {
+                                                            entry.recorded = true;
+                                                            entry.fact_cursor_baseline_zero =
+                                                                zero_facts;
+                                                            true
+                                                        } else {
+                                                            false
+                                                        }
+                                                    }
+                                                    (
+                                                        ActiveKind::Media,
+                                                        CoordinatorEngineRef::Media(e),
+                                                    ) => {
+                                                        let same_live = media_panes
+                                                            .get(&pid)
+                                                            .is_some_and(|live| Arc::ptr_eq(&live, e));
+                                                        if same_live
+                                                            && let Some(entry) =
+                                                                rec.active_media.get_mut(&pid)
+                                                            && entry.instance_id == meta.instance_id
+                                                        {
+                                                            entry.recorded = true;
+                                                            entry.fact_cursor_baseline_zero =
+                                                                zero_facts;
+                                                            true
+                                                        } else {
+                                                            false
+                                                        }
+                                                    }
+                                                    (
+                                                        ActiveKind::Inspector,
+                                                        CoordinatorEngineRef::Inspector(e),
+                                                    ) => {
+                                                        let same_live = inspector_panes
+                                                            .get(&pid)
+                                                            .is_some_and(|live| Arc::ptr_eq(&live, e));
+                                                        if same_live
+                                                            && let Some(entry) =
+                                                                rec.active_inspectors.get_mut(&pid)
+                                                            && entry.instance_id == meta.instance_id
+                                                        {
+                                                            entry.recorded = true;
+                                                            entry.fact_cursor_baseline_zero =
+                                                                zero_facts;
+                                                            true
+                                                        } else {
+                                                            false
+                                                        }
+                                                    }
+                                                    _ => false,
+                                                }
+                                            }
+                                        };
+                                        if !still_matches {
+                                            let _ = eng_ref.revoke().await;
+                                            let still_auth = !cancelled_task.load(Ordering::Acquire)
+                                                && {
+                                                    let rec = recording
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    rec.enabled
+                                                        && rec.auth_generation.load(Ordering::Acquire)
+                                                            == auth_gen
+                                                };
+                                            if !still_auth {
+                                                break;
                                             }
                                         }
-                                        (ActiveKind::Media, CoordinatorEngineRef::Media(e)) => {
-                                            let same_live = self
-                                                .media_panes
-                                                .get(&pid)
-                                                .is_some_and(|live| Arc::ptr_eq(&live, e));
-                                            if same_live
-                                                && let Some(entry) = rec.active_media.get_mut(&pid)
-                                                && entry.instance_id == meta.instance_id
-                                            {
-                                                entry.recorded = true;
-                                                entry.fact_cursor_baseline_zero = zero_facts;
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        }
-                                        (
-                                            ActiveKind::Inspector,
-                                            CoordinatorEngineRef::Inspector(e),
-                                        ) => {
-                                            let same_live = self
-                                                .inspector_panes
-                                                .get(&pid)
-                                                .is_some_and(|live| Arc::ptr_eq(&live, e));
-                                            if same_live
-                                                && let Some(entry) =
-                                                    rec.active_inspectors.get_mut(&pid)
-                                                && entry.instance_id == meta.instance_id
-                                            {
-                                                entry.recorded = true;
-                                                entry.fact_cursor_baseline_zero = zero_facts;
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        }
-                                        _ => false,
+                                    }
+                                    Err(err) => {
+                                        let _ = eng_ref.revoke().await;
+                                        let kind_name = match kind {
+                                            ActiveKind::View => "view",
+                                            ActiveKind::Media => "media",
+                                            ActiveKind::Inspector => "inspector",
+                                        };
+                                        let msg = format!(
+                                            "enable recording for {kind_name} pane `{pid}` (instance {}): {err}",
+                                            meta.instance_id
+                                        );
+                                        recording
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .archive_failures
+                                            .push(msg.clone());
+                                        errs.push(msg);
                                     }
                                 }
-                            };
-                            pane_guard.0 = None;
-                            if !still_matches {
-                                let _ = Self::spawn_engine_revocations(vec![eng_ref]).wait().await;
                             }
-                        }
-                        Err(err) => {
-                            pane_guard.0 = None;
-                            let _ = Self::spawn_engine_revocations(vec![eng_ref]).wait().await;
-                            let kind_name = match kind {
-                                ActiveKind::View => "view",
-                                ActiveKind::Media => "media",
-                                ActiveKind::Inspector => "inspector",
-                            };
-                            let msg = format!(
-                                "enable recording for {kind_name} pane `{pid}` (instance {}): {err}",
-                                meta.instance_id
-                            );
-                            self.recording
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .archive_failures
-                                .push(msg.clone());
-                            retirement_errors.push(msg);
-                        }
+                            {
+                                let mut rec = recording.lock().unwrap_or_else(|e| e.into_inner());
+                                if rec.last_lifecycle_seq == my_seq {
+                                    rec.last_lifecycle_task = None;
+                                }
+                            }
+                            let _ = err_tx.send(errs);
+                        })
+                        .shared();
+                        rec.last_lifecycle_task = Some(shared);
+                        Some(err_rx)
                     }
+                };
+
+                if let Some(rx) = err_rx
+                    && let Ok(errs) = rx.await
+                {
+                    retirement_errors.extend(errs);
                 }
+                std::mem::forget(cancel_guard);
             }
         }
 
-        // Deliver any queued initial MediaOpenTarget (P1-12) and active audio ownership to
-        // newly spawned MediaStage panes immediately after spawning!
-        for pane_id in &media_change.spawned {
-            if let Some(media_engine) = self.media_panes.get(pane_id) {
-                let is_owner = ws.active_audio_pane_id.as_deref() == Some(pane_id.as_str());
+        // Deliver any queued initial MediaOpenTarget (P1-12) and active audio ownership across
+        // ALL live MediaStage panes (not only `media_change.spawned`) so cancellation during
+        // earlier async steps never permanently drops queued media initialization (P1-4).
+        for (pane_id, media_engine) in self.media_panes.entries() {
+            let is_owner = ws.active_audio_pane_id.as_deref() == Some(pane_id.as_str());
+            let queued = self
+                .pending_media_opens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pane_id)
+                .cloned();
+            let needs_audio_sync = media_change.spawned.contains(&pane_id)
+                || queued.is_some()
+                || media_engine
+                    .snapshot()
+                    .is_some_and(|s| s.view.audio_owner != is_owner);
+            if needs_audio_sync {
                 let _ = media_engine
                     .dispatch(MediaStageIntent::SetAudioOwnership {
                         is_owner,
                         muted_by_coordinator: !is_owner,
                     })
                     .await;
-                let queued = self
+            }
+            if let Some(target) = queued
+                && media_engine
+                    .dispatch(MediaStageIntent::OpenTarget {
+                        target: target.clone(),
+                    })
+                    .await
+                    .is_ok()
+            {
+                let mut pending = self
                     .pending_media_opens
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(pane_id);
-                if let Some(target) = queued {
-                    let _ = media_engine
-                        .dispatch(MediaStageIntent::OpenTarget { target })
-                        .await;
+                    .unwrap_or_else(|e| e.into_inner());
+                if pending.get(&pane_id) == Some(&target) {
+                    pending.remove(&pane_id);
                 }
             }
         }
