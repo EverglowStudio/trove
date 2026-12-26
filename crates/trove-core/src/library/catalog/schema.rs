@@ -163,8 +163,7 @@ async fn read_definitions(library: &Library) -> Result<ReadDefinitionsOutcome, C
     })
 }
 
-/// Each durable command creates all its declarations together. Keep their
-/// identities so an interrupted installation can be matched to its manifest.
+/// A durable command creates all of its declarations together or none at all.
 fn installed_items(
     existing: &Definitions,
     mutations: Vec<ItemMutation>,
@@ -219,35 +218,55 @@ fn similarity_sets() -> [SchemaSet; 3] {
     ]
 }
 
+/// Match the complete declaration and its fixed receipt identity before
+/// installing anything. Equal names alone never authorize a second seed.
+fn group_installed(
+    library: &Library,
+    existing: &Definitions,
+    set: &SchemaSet,
+    message: &'static str,
+) -> Result<bool, ConnectError> {
+    let actual = installed_items(existing, set.mutations()?, message)?;
+    if actual.is_empty() {
+        return Ok(false);
+    }
+    if actual != set.created_items(library.space())? {
+        return Err(ConnectError::failed_precondition(message));
+    }
+    Ok(true)
+}
+
 async fn similarity_ready(
     library: &Library,
     existing: &Definitions,
     allow_resume: bool,
 ) -> Result<bool, ConnectError> {
-    let mut commands = Vec::new();
-    let mut prefix = 0;
-    for set in similarity_sets() {
-        let command = set.command(library.space())?;
-        let items = installed_items(existing, command.mutations, INCOMPATIBLE_SIMILARITY)?;
-        if !items.is_empty() {
-            if commands.len() != prefix {
+    let mut present = 0;
+    let groups = similarity_sets();
+    for (index, set) in groups.iter().enumerate() {
+        if group_installed(library, existing, set, INCOMPATIBLE_SIMILARITY)? {
+            if index != present {
                 return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
             }
-            prefix += 1;
+            present += 1;
         }
-        commands.push((command.command_id, items));
     }
-    if prefix == 0 || prefix == commands.len() {
-        return Ok(prefix != 0);
+    if present == 0 || present == groups.len() {
+        return Ok(present != 0);
     }
     if !allow_resume {
         return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
     }
 
-    // Only an interrupted install needs the journal. Replaying an unknown
-    // command ID would create duplicates, so verify the live IDs before writing.
+    // IDs prove identity, but only the journal distinguishes an interrupted
+    // prefix from reversed commands or deleted later groups with live receipts.
+    let commands = [
+        MEDIA_SIMILARITY_SCHEMA_ID,
+        MEDIA_SIMILARITY_SCHEMA_V2_ID,
+        MEDIA_SIMILARITY_SCHEMA_V3_ID,
+    ];
+    let mut expected = commands[..present].iter().copied();
     let state = library.state().await?;
-    let mut matched = 0;
     let mut after = 0;
     while after < state.head {
         let page = library
@@ -260,23 +279,17 @@ async fn similarity_ready(
             })
             .await?;
         for batch in page.entries {
-            let manifest = batch.manifest;
-            if !commands.iter().any(|(id, _)| id == &manifest.command_id) {
-                continue;
-            }
-            if matched == prefix
-                || commands[matched] != (manifest.command_id, manifest.created_items)
-            {
+            let id = batch.manifest.command_id.as_str();
+            if commands.contains(&id) && expected.next() != Some(id) {
                 return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
             }
-            matched += 1;
         }
         if page.through <= after {
             return Err(ConnectError::internal("schema journal did not advance"));
         }
         after = page.through;
     }
-    if matched != prefix {
+    if expected.next().is_some() {
         return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
     }
     Ok(false)
@@ -311,15 +324,14 @@ async fn check_v4_definitions(
         return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
     }
     let mut complete = true;
-    for mutations in [
-        schema().mutations()?,
-        SchemaSet::directories().mutations()?,
-        subscriptions().mutations()?,
-        enrichment_properties().mutations()?,
-        work_references().mutations()?,
+    for set in [
+        schema(),
+        SchemaSet::directories(),
+        subscriptions(),
+        enrichment_properties(),
+        work_references(),
     ] {
-        let items = installed_items(existing, mutations, INCOMPATIBLE_CATALOG)?;
-        if items.is_empty() {
+        if !group_installed(library, existing, &set, INCOMPATIBLE_CATALOG)? {
             if require_complete {
                 return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
             }

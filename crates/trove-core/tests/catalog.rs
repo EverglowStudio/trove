@@ -90,6 +90,10 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     // five directory, subscription and enrichment declarations, 40 similarity
     // declarations and three work reference properties.
     assert_eq!(initialized.created_items.len(), 82);
+    assert_eq!(
+        initialized.created_items,
+        schema().created_items(library.space()).unwrap()
+    );
     assert_eq!(initialized.state.item_count, 130);
     assert!(schema::similarity_schema_installed(&library).await.unwrap());
     let registered_types = library
@@ -1897,6 +1901,46 @@ async fn same_declarations_from_an_unrelated_seed_cannot_be_adopted_or_duplicate
     assert_eq!(
         library.catalog().initialize().await.unwrap_err().code,
         weft_core::ErrorCode::FailedPrecondition
+    );
+    assert_eq!(library.state().await.unwrap(), before);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn deleted_similarity_group_is_not_an_interrupted_install() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "deleted-similarity-group");
+    for set in [media_similarity(), media_similarity_v2()] {
+        let command = set.command(library.space()).unwrap();
+        library
+            .apply(command.command_id, None, command.mutations)
+            .await
+            .unwrap();
+    }
+    let deletes = media_similarity_v2()
+        .created_items(library.space())
+        .unwrap()
+        .into_values()
+        .map(|id| ItemMutation::Delete {
+            item: ItemRef::Id(id),
+        })
+        .collect();
+    library
+        .apply("fixture:delete-similarity-v2".into(), None, deletes)
+        .await
+        .unwrap();
+    let before = library.state().await.unwrap();
+    assert_eq!(
+        schema::ensure_similarity_schema(&library)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::FailedPrecondition
+    );
+    assert_eq!(
+        library.catalog().initialize().await.unwrap_err().code,
+        ErrorCode::FailedPrecondition
     );
     assert_eq!(library.state().await.unwrap(), before);
     drop(library);
