@@ -12,6 +12,8 @@ pub mod action_center;
 pub mod command_journal;
 pub mod connection;
 pub mod coordinator;
+#[cfg(feature = "flight-recording")]
+mod coordinator_recording;
 pub mod driver;
 pub mod error;
 pub mod inspector;
@@ -177,6 +179,10 @@ pub use coordinator::{
     build_pane_thumbnail_requests, connection_to_action_center_routes, connection_to_view_routes,
     desired_pane_topology, frozen_write_to_action_intent, inspector_to_action_center_routes,
     view_to_media_stage_routes, view_to_workspace_routes,
+};
+#[cfg(feature = "flight-recording")]
+pub use coordinator_recording::{
+    MAX_CAUSAL_EDGES, MAX_RETIRED_SESSIONS, a1_to_synthetic_action_script,
 };
 pub use error::{
     MediaItemKind, PaneId, SplitId, TabId, UiDebounceDeadline, UiError, UiErrorCode, ViewSessionId,

@@ -127,7 +127,7 @@ pub struct CacheEntry {
 /// Maximum automatic retry attempts per generation for transient retryable decode failures.
 pub const MAX_RETRYABLE_DECODE_ATTEMPTS: u8 = 2;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct InFlightDecode {
     task_id: TaskId,
     request: ThumbnailRequest,
@@ -278,7 +278,7 @@ pub enum ThumbnailMetric {
 }
 
 /// Portable `rust-state` feature owning thumbnail scheduling, leases, and budget isolation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThumbnailWindowSession {
     viewport_id: String,
     generation: u64,

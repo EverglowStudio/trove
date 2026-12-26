@@ -631,7 +631,7 @@ fn unresolved_from_records(
 
 /// Portable `rust-state` feature owning per-entity serialized commands, receipts,
 /// reconciliation, and Work rating + Undo semantics.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActionCenter {
     commands: BTreeMap<String, ActionRecord>,
     active_by_entity: BTreeMap<String, String>,

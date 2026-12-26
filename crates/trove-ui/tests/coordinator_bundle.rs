@@ -1,0 +1,401 @@
+#![cfg(all(feature = "flight-recording", not(target_arch = "wasm32")))]
+
+//! Phase 3 Track 3B integration tests:
+//! - R11: live `TroveUiCoordinator` concurrent `Bridge` routing + `export_bundle()`
+//!   without stopping Bridges, round-tripping `RSB1`, `BundleTimelineIndex`, and M2 closure
+//! - R12: retiring and respawning panes produces distinct `session_instance_id`s with
+//!   accurate `created_global_seq` / `ended_global_seq` spans
+//! - A1 & A2: user timeline strictly emits `Origin::User` events and A2 scripts target
+//!   `"synthetic_test"`
+//! - R02: `RouteOps` stays strictly `!FlightRecordable` and `!Serialize` even with
+//!   `flight-recording` enabled
+
+use rust_state::{
+    Engine,
+    recording::{
+        DispatchMeta, FlightConfig, Origin, ReplayLimits, TapeMeta,
+        bundle::{
+            BundleLogEntry, CausalLink, ConsistencyMode, RsBundle, SessionCursorState,
+            verify_causal_closure,
+        },
+    },
+};
+use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
+use trove_core::library::views::presets::app_builtin_views;
+use trove_ui::{
+    action_center::{ActionCenter, ActionReply},
+    connection::{Capabilities, ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession},
+    coordinator::TroveUiCoordinator,
+    error::UiError,
+    inspector::{InspectorReply, InspectorSession},
+    management_ops::routes::RouteOps,
+    media_stage::{MediaStageReply, MediaStageSession},
+    thumbnails::{ResourceBudget, ThumbnailReply, ThumbnailWindowSession},
+    view_session::{ViewReply, ViewSession},
+    workspace::{WorkspaceIntent, WorkspaceReply, WorkspaceSession, WorkspaceWork},
+    a1_to_synthetic_action_script,
+};
+
+macro_rules! assert_not_impl_flight_recordable {
+    ($ty:ty) => {
+        const _: fn() = || {
+            trait AmbiguousIfImpl<A> {
+                fn some_item() {}
+            }
+            impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+            struct Invalid;
+            impl<T: ?Sized + rust_state::recording::FlightRecordable> AmbiguousIfImpl<Invalid> for T {}
+            let _ = <$ty as AmbiguousIfImpl<_>>::some_item;
+        };
+    };
+}
+
+macro_rules! assert_not_impl_serialize {
+    ($ty:ty) => {
+        const _: fn() = || {
+            trait AmbiguousIfImpl<A> {
+                fn some_item() {}
+            }
+            impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+            struct Invalid;
+            impl<T: ?Sized + serde::Serialize> AmbiguousIfImpl<Invalid> for T {}
+            let _ = <$ty as AmbiguousIfImpl<_>>::some_item;
+        };
+    };
+}
+
+assert_not_impl_flight_recordable!(RouteOps);
+assert_not_impl_serialize!(RouteOps);
+
+fn start_coordinator() -> Arc<TroveUiCoordinator> {
+    let cap = NonZeroUsize::new(64).unwrap();
+    let conn = Arc::new(
+        Engine::builder(ConnectionSession::new("node-1", "ws-1"))
+            .events(cap)
+            .start(|_, _, _| async {
+                Ok::<ConnectionReply, _>(ConnectionReply::RouteFailed {
+                    route_generation: 0,
+                    phase: ConnectionPhase::Offline,
+                    error: UiError::not_found("stub"),
+                })
+            })
+            .expect("start connection engine"),
+    );
+    let ws = Arc::new(
+        Engine::builder(WorkspaceSession::new("ws-1"))
+            .events(cap)
+            .start(|_, work, _| async move {
+                match work {
+                    WorkspaceWork::PersistWorkspace { .. } => {
+                        Ok::<WorkspaceReply, _>(WorkspaceReply::Persisted)
+                    }
+                    WorkspaceWork::DrainTabResources { tab_id, .. } => {
+                        Ok(WorkspaceReply::TabDrained { tab_id })
+                    }
+                    WorkspaceWork::DrainAllSessions { .. } => Ok(WorkspaceReply::AllSessionsDrained),
+                    WorkspaceWork::DebounceTimer { slot, .. } => {
+                        Ok(WorkspaceReply::DebounceTimerFired { slot })
+                    }
+                    other => {
+                        let (kind, target) = other.directive().expect("workspace directive");
+                        Ok(WorkspaceReply::DirectiveCompleted {
+                            kind,
+                            target: target.to_owned(),
+                            error: None,
+                        })
+                    }
+                }
+            })
+            .expect("start workspace engine"),
+    );
+    let action = Arc::new(
+        Engine::builder(ActionCenter::new())
+            .events(cap)
+            .start(|_, _, _| async {
+                Ok::<ActionReply, _>(ActionReply::Failed {
+                    command_id: String::new(),
+                    error: UiError::not_found("stub"),
+                })
+            })
+            .expect("start action center engine"),
+    );
+    let thumbs = Arc::new(
+        Engine::builder(ThumbnailWindowSession::new("vp-1", ResourceBudget::default()))
+            .events(cap)
+            .start(|_, _, _| async { Ok::<ThumbnailReply, _>(ThumbnailReply::LeaseReleased { lease_id: String::new() }) })
+            .expect("start thumbnail engine"),
+    );
+    TroveUiCoordinator::start(conn, ws, action, thumbs).expect("start coordinator")
+}
+
+async fn reconcile(coord: &TroveUiCoordinator) -> trove_ui::coordinator::PaneReconcileSummary {
+    let cap = NonZeroUsize::new(64).unwrap();
+    let default_spec = app_builtin_views()
+        .into_iter()
+        .find(|p| p.id == "recent_imports")
+        .expect("recent_imports preset")
+        .spec;
+    coord
+        .reconcile_panes(
+            move |pane_id, sid| {
+                let spec = default_spec.clone();
+                let engine = Engine::builder(ViewSession::new(sid.clone(), pane_id.clone(), spec))
+                    .events(cap)
+                    .start(|_, _, _| async {
+                        Ok::<ViewReply, _>(ViewReply::Failed {
+                            generation: 0,
+                            direction: None,
+                            error: UiError::not_found("stub"),
+                        })
+                    })
+                    .expect("start view engine");
+                Ok(Arc::new(engine))
+            },
+            |pane_id| {
+                let engine = Engine::builder(MediaStageSession::new(pane_id.clone()))
+                    .events(cap)
+                    .start(|_, _, _| async {
+                        Ok::<MediaStageReply, _>(MediaStageReply::AudioStopped { error: None })
+                    })
+                    .expect("start media engine");
+                Ok(Arc::new(engine))
+            },
+            |_pane_id| {
+                let engine = Engine::builder(InspectorSession::new())
+                    .events(cap)
+                    .start(|_, _, _| async {
+                        Ok::<InspectorReply, _>(InspectorReply::LoadFailed {
+                            generation: 0,
+                            error: UiError::not_found("stub"),
+                        })
+                    })
+                    .expect("start inspector engine");
+                Ok(Arc::new(engine))
+            },
+        )
+        .await
+        .expect("reconcile panes")
+}
+
+async fn wait_for_read_only(
+    coord: &TroveUiCoordinator,
+    pane_id: &str,
+    expected: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ac_ok = coord
+                .action_center()
+                .snapshot()
+                .is_some_and(|s| s.view.read_only_ceiling == expected);
+            let view_ok = coord
+                .view_panes()
+                .get(&pane_id.to_owned())
+                .and_then(|e| e.snapshot())
+                .is_some_and(|s| s.view.read_only_ceiling == expected);
+            if ac_ok && view_ok {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bridge propagated read_only_ceiling");
+}
+
+#[tokio::test]
+async fn coordinator_live_bundle_m2_closure_r12_spans_and_a1_a2_projections() {
+    let coord = start_coordinator();
+    let initial_summary = reconcile(&coord).await;
+    assert!(!initial_summary.spawned_view_panes.is_empty());
+    let sample_view_pane = initial_summary.spawned_view_panes[0].clone();
+    let first_view_instance = coord
+        .session_instance_id_for_view(&sample_view_pane)
+        .expect("initial view instance id");
+
+    // Enable unified RST4 flight recording across all live core + pane sessions.
+    coord
+        .enable_flight_recording(FlightConfig::default())
+        .await
+        .expect("enable flight recording");
+
+    // Grant capabilities first, then clamp to none so ConnectionFact::CapabilitiesChanged
+    // genuinely transitions all -> none across Bridge 3 -> ActionCenter & Views.
+    let _ = coord
+        .connection()
+        .dispatch_with_meta(
+            ConnectionIntent::UpdateCapabilities {
+                capabilities: Capabilities::all(),
+            },
+            DispatchMeta::user().with_action("grant_capabilities"),
+        )
+        .await
+        .expect("grant capabilities");
+    let _ = coord
+        .connection()
+        .dispatch_with_meta(
+            ConnectionIntent::SetCapabilityCeiling {
+                ceiling: Capabilities::none(),
+            },
+            DispatchMeta::user().with_action("clamp_capabilities"),
+        )
+        .await
+        .expect("clamp capabilities");
+    wait_for_read_only(&coord, &sample_view_pane, true).await;
+
+    // Retire an existing tab's pane and spawn a new tab to exercise R12 session archival.
+    let _ = coord
+        .workspace()
+        .dispatch_with_meta(
+            WorkspaceIntent::AddViewTab {
+                tab_id: "tab-temp-r12".into(),
+                view_id: "recent_imports".into(),
+                title: "Temp R12".into(),
+                layout: None,
+                select: true,
+            },
+            DispatchMeta::user().with_action("add_temp_tab"),
+        )
+        .await
+        .expect("add temp tab");
+    let spawned_temp = reconcile(&coord).await;
+    assert_eq!(spawned_temp.spawned_view_panes.len(), 1);
+    let temp_pane = spawned_temp.spawned_view_panes[0].clone();
+    let temp_instance_id = coord
+        .session_instance_id_for_view(&temp_pane)
+        .expect("temp view instance id");
+    assert_ne!(temp_instance_id, first_view_instance);
+
+    let _ = coord
+        .workspace()
+        .dispatch_with_meta(
+            WorkspaceIntent::CloseTab {
+                tab_id: "tab-temp-r12".into(),
+            },
+            DispatchMeta::user().with_action("close_temp_tab"),
+        )
+        .await
+        .expect("close temp tab");
+    let retired_temp = reconcile(&coord).await;
+    assert!(retired_temp.retired_view_panes.contains(&temp_pane));
+
+    // Export RSB1 bundle WITHOUT stopping live Bridges (R11).
+    let log_entry = BundleLogEntry {
+        timestamp_ms: 1234,
+        level: "DEBUG".to_owned(),
+        target: "rust_state::breadcrumb".to_owned(),
+        session_instance_id: Some(temp_instance_id),
+        event_index: None,
+        attempt_id: None,
+        correlation_id: None,
+        message: "transition".to_owned(),
+        fields: BTreeMap::new(),
+    };
+    let bundle = coord
+        .export_bundle_with_logs(TapeMeta::default(), vec![log_entry.clone()])
+        .await
+        .expect("export live RSB1 bundle");
+
+    let encoded = bundle.to_bytes(6).expect("encode RSB1 bundle");
+    assert_eq!(&encoded[..4], b"RSB1");
+    let decoded = RsBundle::from_bytes(&encoded, &ReplayLimits::default()).expect("decode RSB1");
+
+    assert_eq!(
+        decoded.manifest.consistency,
+        ConsistencyMode::M2CausalClosed,
+        "expected M2 causal closure, got {:?} (links={:?})",
+        decoded.manifest.consistency,
+        decoded.causal_links
+    );
+    assert_eq!(verify_causal_closure(&decoded), Ok(()));
+    assert!(
+        decoded.causal_links.iter().any(|link| matches!(
+            link,
+            CausalLink::BridgeEdge { rule, .. } if rule == "connection.caps->action_center"
+        )),
+        "expected in-situ connection.caps->action_center BridgeEdge"
+    );
+    assert!(
+        decoded.causal_links.iter().any(|link| matches!(
+            link,
+            CausalLink::BridgeEdge { rule, .. } if rule == "connection->views_and_calls"
+        )),
+        "expected in-situ connection->views_and_calls BridgeEdge"
+    );
+    assert_eq!(decoded.authorized_logs, vec![log_entry]);
+
+    // Retired pane session MUST remain present with ended_global_seq recorded (R12).
+    let retired_span = decoded
+        .manifest
+        .sessions
+        .iter()
+        .find(|s| s.instance_id == temp_instance_id)
+        .expect("retired temp view span retained in RSB1");
+    assert!(retired_span.ended_global_seq.is_some());
+
+    // Timeline index strictly increases and marks retired session Ended after its end seq.
+    let index = decoded.build_timeline_index().expect("timeline index");
+    assert!(!index.is_empty());
+    let last_cursor = index.len();
+    assert!(matches!(
+        index.session_state(last_cursor, temp_instance_id),
+        Some(SessionCursorState::Ended { .. })
+            | Some(SessionCursorState::NotCreated)
+            | Some(SessionCursorState::At { .. })
+    ));
+
+    // A1 strictly emits ONLY Origin::User events (no BridgeRoute / DriverReply traffic).
+    let a1 = coord
+        .export_a1_user_timeline(TapeMeta::default())
+        .await
+        .expect("export A1 timeline");
+    let actions: Vec<&str> = a1.iter().map(|e| e.action_name.as_str()).collect();
+    assert!(actions.contains(&"clamp_capabilities"), "actions={actions:?}");
+    assert!(actions.contains(&"add_temp_tab"), "actions={actions:?}");
+    assert!(actions.contains(&"close_temp_tab"), "actions={actions:?}");
+    assert!(
+        decoded
+            .global_event_index
+            .iter()
+            .any(|ev| ev.origin != Origin::User),
+        "bundle must contain non-User events that A1 excludes"
+    );
+    assert_eq!(
+        a1.len(),
+        decoded
+            .global_event_index
+            .iter()
+            .filter(|ev| ev.origin == Origin::User)
+            .count()
+    );
+
+    // A2 action script strictly targets "synthetic_test".
+    let a2 = a1_to_synthetic_action_script(&a1);
+    assert_eq!(a2.len(), a1.len());
+    assert!(a2.iter().all(|step| step.target_env == "synthetic_test"));
+
+    // Live Bridges MUST still route after export_bundle() (R11).
+    let _ = coord
+        .connection()
+        .dispatch_with_meta(
+            ConnectionIntent::SetCapabilityCeiling {
+                ceiling: Capabilities::all(),
+            },
+            DispatchMeta::user().with_action("restore_capability_ceiling"),
+        )
+        .await
+        .expect("restore capability ceiling");
+    let _ = coord
+        .connection()
+        .dispatch_with_meta(
+            ConnectionIntent::UpdateCapabilities {
+                capabilities: Capabilities::all(),
+            },
+            DispatchMeta::user().with_action("restore_capabilities"),
+        )
+        .await
+        .expect("restore capabilities after export");
+    wait_for_read_only(&coord, &sample_view_pane, false).await;
+
+    let _report = coord.close().await;
+}

@@ -353,7 +353,7 @@ pub enum InspectorMetric {
 }
 
 /// Portable `rust-state` feature owning the Inspector panel for a view pane.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InspectorSession {
     generation: u64,
     phase: InspectorPhase,

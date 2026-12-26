@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+flight-recording = ["rust-state/runtime-recording"]
+
 [dependencies]
 blake3 = "1"
 futures.workspace = true
@@ -28,3 +31,7 @@ trove-management = { path = "../trove-management" }
 rust-state = { workspace = true, features = ["runtime-recording"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
+
+[[test]]
+name = "coordinator_bundle"
+required-features = ["flight-recording"]

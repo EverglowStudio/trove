@@ -1939,7 +1939,7 @@ pub enum ViewMetric {
 }
 
 /// A replacement window is published only once all its pages share one read version.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct PageRecovery {
     forward: bool,
     attempts: u8,
@@ -1950,7 +1950,7 @@ struct PageRecovery {
 
 // A mount cursor belongs to one generation. Stage all visible directories together
 // so a parent can never resume with a cursor from the previous mount.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ColumnRecovery {
     requested: usize,
     direction: PageRequestDirection,
@@ -1967,7 +1967,7 @@ fn row_anchor(row: &ViewRow) -> ViewAnchor {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct PendingColumnAnchorRestore {
     targets: BTreeMap<String, ColumnAnchorRestoreTarget>,
     ready: BTreeMap<usize, ReadyColumnAnchor>,
@@ -1975,7 +1975,7 @@ struct PendingColumnAnchorRestore {
     rounds_used: u8,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct PreviousPage {
     cursor: Option<String>,
     // Search and directory page zero have a valid checkpoint with no cursor.
@@ -1983,7 +1983,7 @@ struct PreviousPage {
 }
 
 /// Portable `rust-state` feature owning one independent view session instance.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ViewSession {
     session_id: ViewSessionId,
     view_id: String,

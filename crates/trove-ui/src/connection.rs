@@ -316,7 +316,7 @@ pub enum ConnectionMetric {
 
 /// Portable `rust-state` feature owning connection lifecycle, route generation,
 /// granular capabilities, and local-vs-remote commit confirmation watermarks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionSession {
     node_id: String,
     workspace_id: String,

@@ -610,7 +610,7 @@ impl MediaSequenceWindow {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingBoundaryRequest {
     request_id: u64,
     direction: SequenceContinuationDirection,
@@ -935,7 +935,7 @@ pub enum MediaStageIntent {
     Close,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingMediaOpen {
     media_generation: u64,
     target: MediaOpenTarget,
@@ -1109,7 +1109,7 @@ pub enum MediaStageMetric {
 }
 
 /// Portable `rust-state` feature owning one media pane's sequence, generation, playback, and close drain.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MediaStageSession {
     pane_id: PaneId,
     sequence: MediaSequence,
