@@ -5994,3 +5994,155 @@ async fn lane_b_reuses_author_within_batch_across_splits_and_on_next_run() {
         harness.close().await;
     }
 }
+
+#[tokio::test]
+async fn shared_author_survives_lane_b_packing_and_per_work_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = TestHarness::open(dir.path()).await;
+    let library = harness.library();
+    let fixture = Arc::new(FixtureMetadataLookup::new());
+    fixture.register_provider(provider_a_info(MetadataLookupAuthMode::Anonymous, 20));
+    let mut works = vec![];
+    for i in 0..3 {
+        let name = format!("shared-{i}.mp4");
+        let file = harness
+            .import_bytes(dir.path(), &name, "video/mp4", name.as_bytes())
+            .await;
+        let key = format!("work:shared-{i}");
+        let (work, _, _) = seed_canonical_work(
+            &library,
+            PROVIDER_A,
+            &key,
+            &format!("media:shared-{i}"),
+            "Original",
+            "Original author",
+            "2026-07-01T00:00:00Z",
+            &file,
+            &name,
+            None,
+        )
+        .await;
+        works.push(work);
+        let authors = ["actor", "director"]
+            .into_iter()
+            .map(|role| NormalizedMetadataAuthor {
+                external_id: Some("shared-lee".into()),
+                display_name: "Lee".into(),
+                username: None,
+                role: role.into(),
+                aliases: vec![],
+                source_url: None,
+                ext: None,
+            })
+            .collect();
+        fixture
+            .insert_response(
+                PROVIDER_A,
+                Some(AuthScopeKey::Anonymous),
+                &MetadataLookupKey::CanonicalExternalId {
+                    provider: PROVIDER_A.into(),
+                    key: key.clone(),
+                },
+                FixtureLookupEntry {
+                    status: MetadataLookupStatus::Verified,
+                    candidates: vec![sample_candidate(
+                        PROVIDER_A,
+                        &key,
+                        MetadataLookupKeyKind::CanonicalExternalId,
+                        MetadataSourceTier::Official,
+                        10_000,
+                        NormalizedMetadataPatch {
+                            title: Some("Updated".into()),
+                            authors,
+                            ..Default::default()
+                        },
+                    )],
+                    retry_after_ms: None,
+                    auth_required: false,
+                    diagnostic: None,
+                },
+            )
+            .unwrap();
+    }
+    let engine =
+        EnrichmentEngine::new(harness.enrichment_store.clone()).with_lookup_backend(fixture);
+    let scan = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: works.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let preview = engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.lane_b_view_fields.len(), 3);
+    // Each standalone plan counts one Work, one new identity and one revision.
+    let applied = engine
+        .apply(
+            &library,
+            None,
+            ApplyRequest {
+                run_id: scan.run_id,
+                budget_limits: Some(ChangeSummaryBudgetLimits {
+                    max_distinct_ids: 6,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.lane_b_batches_committed, 2);
+    let media = library.media();
+    let mut shared = None;
+    for work in &works {
+        let people = media.people(work).await.unwrap();
+        let roles: Vec<_> = people.iter().filter(|p| p.name == "Lee").collect();
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[0].role, "actor");
+        assert_eq!(roles[1].role, "director");
+        for role in roles {
+            assert_eq!(
+                &role.person_id,
+                shared.get_or_insert_with(|| role.person_id.clone())
+            );
+        }
+    }
+    let command = media
+        .metadata_credits(&works[0])
+        .await
+        .unwrap()
+        .title
+        .unwrap()
+        .command_id;
+    assert!(media.undo_metadata(&works[1], &command).await.is_err());
+    let undo = media.undo_metadata(&works[0], &command).await.unwrap();
+    assert_eq!(undo.restored, ["title", "authors"]);
+    let original = media.people(&works[0]).await.unwrap();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].name, "Original author");
+    assert_eq!(media.people(&works[1]).await.unwrap().len(), 3);
+    assert!(library.get(shared.unwrap()).await.unwrap().summary.alive);
+    harness.close().await;
+}
