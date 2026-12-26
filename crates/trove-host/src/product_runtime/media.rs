@@ -6,7 +6,7 @@ use std::{
 use tokio::sync::Notify;
 use tracing::instrument::WithSubscriber;
 use trove_management::{
-    Error, ManagementStore, Result,
+    Error, Management, Result,
     media_schedule::{LocalRss, MediaSchedule},
 };
 use weft_core::{CancellationToken, task::Owned};
@@ -17,7 +17,8 @@ pub struct NasMedia {
 }
 
 struct Driver {
-    store: ManagementStore,
+    management: Arc<Management>,
+    admission: weft_ingest::DownloadAdmission,
     workspace: String,
     staging: PathBuf,
     probe: PathBuf,
@@ -35,8 +36,17 @@ impl Driver {
     }
 
     async fn refresh(&self, id: String) {
+        let Ok(_work) = self.management.admit_work() else {
+            // Draining or paused. Leave the deadline available for a later round.
+            return;
+        };
         let result = async {
-            let schedule = MediaSchedule::open(&self.store, &self.workspace, &id).await?;
+            let admission = self.admission.clone();
+            tokio::task::spawn_blocking(move || admission())
+                .await?
+                .map_err(|error| Error::Catalog(error.into()))?;
+            let schedule =
+                MediaSchedule::open(&self.management.store, &self.workspace, &id).await?;
             schedule
                 .refresh_due_rss(self.staging.clone(), self.probe.clone(), &self.stop)
                 .await
@@ -57,14 +67,24 @@ impl Driver {
     }
 
     async fn run(self) -> Result<()> {
-        LocalRss::run(
-            &self.store,
+        let epoch = self.management.owner_epoch_token();
+        let wake = Notify::new();
+        let run = LocalRss::run(
+            &self.management.store,
             &self.workspace,
             &self.stop,
-            &Notify::new(),
+            &wake,
             |id| self.refresh(id),
-        )
-        .await
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = epoch.cancelled() => {
+                self.stop.cancel();
+                run.await
+            }
+            result = &mut run => result,
+        }
         .inspect_err(|error| self.record(error.clone()))
     }
 }
@@ -73,7 +93,8 @@ impl NasMedia {
     /// Start once after exclusive admission. The caller supplies the active
     /// workspace, private staging directory and operator-approved verifier.
     pub fn start(
-        store: ManagementStore,
+        management: Arc<Management>,
+        admission: weft_ingest::DownloadAdmission,
         workspace: String,
         staging: PathBuf,
         probe: PathBuf,
@@ -84,7 +105,8 @@ impl NasMedia {
         }
         let first_failure = Arc::new(OnceLock::new());
         let driver = Driver {
-            store,
+            management,
+            admission,
             workspace,
             staging,
             probe,

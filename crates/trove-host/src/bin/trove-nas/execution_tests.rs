@@ -785,3 +785,71 @@ fn shutdown_diagnostic_keeps_correlation_and_redacts_both_failure_branches() {
     assert!(text.contains("ingest.completion"));
     assert!(!text.contains("private"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_requires_trusted_tools_and_drains_before_the_owner() {
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+    use trove_management::media_schedule::{LocalRss, MediaSchedule, RssScope};
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let mut services = sqlite_services(root.path()).await;
+    let mut config = input(root.path());
+    config.data_root = root.path().to_owned();
+    let manager = services.current_management();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id = LocalRss::approve(
+        &manager.store,
+        &config.workspace_id,
+        "Series".into(),
+        format!("http://{}/feed", server.local_addr().unwrap()),
+        RssScope::All,
+    )
+    .await
+    .unwrap();
+    MediaSchedule::open(&manager.store, &config.workspace_id, &id)
+        .await
+        .unwrap()
+        .set_rss_automatic(true)
+        .await
+        .unwrap();
+
+    let admission: weft_ingest::DownloadAdmission = Arc::new(|| Ok(()));
+    services
+        .start_media(&config, None, admission.clone())
+        .unwrap();
+    assert!(services.media.is_none());
+    let verifier = Some(root.path().join("unused"));
+    services
+        .start_media(&config, verifier.clone(), admission.clone())
+        .unwrap();
+    assert!(services.start_media(&config, verifier, admission).is_err());
+    let host = NasHost::finish_spawn(services, CancellationToken::new());
+    timeout(WAIT, async {
+        let (mut stream, _) = server.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+            assert!(request.len() < 16384);
+        }
+        assert!(request.starts_with(b"GET /feed "));
+        let status = manager.begin_drain(30_000).await.unwrap();
+        assert!(!status.ready && status.active > 0);
+        let owner = host.owner();
+        // Dropping the first close observer must leave the real join running.
+        assert!(host.close().now_or_never().is_none());
+        host.wait_stopped().await.unwrap();
+        assert!(owner.lifetime().is_cancelled());
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        assert!(
+            host.services
+                .media
+                .as_ref()
+                .unwrap()
+                .first_failure()
+                .is_none()
+        );
+        host.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

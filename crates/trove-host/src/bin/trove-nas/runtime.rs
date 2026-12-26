@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
 use trove_host::image_preview::{ImagePreview, TrustedImageTools, host_error};
+use trove_host::product_runtime::NasMedia;
 use trove_host::remote_remux::{RemoteRemux, TrustedVideoTools};
 use trove_management::{Management, ManagementStore};
 use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
@@ -100,6 +101,7 @@ struct Services {
     management: Option<Arc<Management>>,
     preview: Option<Arc<ImagePreview>>,
     remux: Option<Arc<RemoteRemux>>,
+    media: Option<NasMedia>,
     transport: Option<Transport>,
     receiver: Option<Arc<crate::writeback::receiver::Receiver>>,
     mac_pair: Option<crate::pair::Pair>,
@@ -512,7 +514,7 @@ impl Services {
             self.plugins.as_ref().expect("opened plugins").clone(),
             Some(routes),
             logging.clone(),
-            Some(admission),
+            Some(admission.clone()),
             Some(scratch_admission),
         );
         management.set_enrichment_data_root(layout.root.clone());
@@ -573,6 +575,7 @@ impl Services {
                     .await
                     .map_err(host_error)?;
             }
+            let probe = video_tools.as_ref().map(|tools| tools.ffprobe.clone());
             if let Some(tools) = video_tools {
                 self.remux = Some(
                     RemoteRemux::start_with_admission(
@@ -716,11 +719,39 @@ impl Services {
                         preview: self.preview.clone(),
                         remux: self.remux.clone(),
                     },
-                    stop,
+                    stop.clone(),
                 )
                 .await?,
             );
+            // Only the exclusive owner reaches this point, after transport and
+            // operator-supplied video tools have completed startup.
+            if !stop.is_cancelled() {
+                self.start_media(&config, probe, admission)?;
+            }
         }
+        Ok(())
+    }
+
+    fn start_media(
+        &mut self,
+        config: &Config,
+        probe: Option<std::path::PathBuf>,
+        admission: weft_ingest::DownloadAdmission,
+    ) -> Result<()> {
+        let Some(probe) = probe else {
+            return Ok(());
+        };
+        if self.media.is_some() || self.rolling.is_some() {
+            return Err(Error::Invalid("media requires a single exclusive owner"));
+        }
+        self.media = Some(NasMedia::start(
+            self.management.as_ref().expect("opened Management").clone(),
+            admission,
+            config.workspace_id.clone(),
+            config.data_root.clone(),
+            probe,
+            self.logging.as_ref().expect("opened logs").dispatch(),
+        )?);
         Ok(())
     }
 
@@ -791,6 +822,10 @@ impl Services {
         if let Some(receiver) = &self.receiver {
             receiver.begin_close();
         }
+        let media = match &self.media {
+            Some(media) => media.close().await.map_err(Error::from),
+            None => Ok(()),
+        };
         // Transport may already have aborted a LAN handler after its grace period.
         // The adapter owns media derivation independently and must still join
         // its withdrawal/reap before Management.close or ingest.begin_close.
@@ -810,7 +845,7 @@ impl Services {
                 .map_err(Error::from),
             None => Ok(()),
         };
-        let preview = Error::combine(preview, remux);
+        let preview = Error::combine(media, Error::combine(preview, remux));
         if let Some(ingest) = &self.ingest {
             ingest.begin_close();
         }

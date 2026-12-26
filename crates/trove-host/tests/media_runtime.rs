@@ -73,7 +73,8 @@ impl Fixture {
 
     fn start(&self, probe: PathBuf) -> NasMedia {
         NasMedia::start(
-            self.host.management().store.clone(),
+            self.host.management(),
+            Arc::new(|| Ok(())),
             WORKSPACE.into(),
             self.dir.path().to_owned(),
             probe,
@@ -82,7 +83,7 @@ impl Fixture {
         .unwrap()
     }
 
-    async fn request(&self) -> (TcpStream, String) {
+    async fn request(&self, service: &NasMedia) -> (TcpStream, String) {
         timeout(WAIT, async {
             let (mut stream, _) = self.server.accept().await.unwrap();
             let mut request = vec![];
@@ -96,7 +97,12 @@ impl Fixture {
             )
         })
         .await
-        .unwrap()
+        .unwrap_or_else(|_| {
+            panic!(
+                "no loopback request, first failure: {:?}",
+                service.first_failure()
+            )
+        })
     }
 
     async fn quiet(&self) {
@@ -156,7 +162,7 @@ async fn only_local_automatic_runs_once_and_drains_a_blocked_request() {
     f.approve("eligible", true).await;
     let a = start();
     let b = start();
-    let (mut stream, request) = f.request().await;
+    let (mut stream, request) = f.request(&a).await;
     assert!(request.starts_with("get /eligible "));
     f.quiet().await;
     timeout(WAIT, async {
@@ -180,17 +186,49 @@ async fn failed_feed_is_observable_and_does_not_block_another() {
     f.approve("one", true).await;
     f.approve("two", true).await;
     let service = f.start(f.dir.path().join("unused"));
-    let (mut stream, first) = f.request().await;
+    let (mut stream, first) = f.request(&service).await;
     stream
         .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
-    let (_stream, second) = f.request().await;
+    let (_stream, second) = f.request(&service).await;
     assert_ne!(first, second);
     assert!(matches!(service.first_failure(), Some(Error::Evidence(_))));
     timeout(WAIT, service.close()).await.unwrap().unwrap();
     service.close().await.unwrap();
     assert!(matches!(service.first_failure(), Some(Error::Evidence(_))));
+    f.host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_volume_admission_never_consumes_the_deadline() {
+    let f = Fixture::new().await;
+    f.approve("due", true).await;
+    let manager = f.host.management();
+    let before = LocalRss::list(&manager.store, WORKSPACE).await.unwrap()[0].next_poll_ms;
+    let service = NasMedia::start(
+        manager.clone(),
+        Arc::new(|| Err(weft_core::ConnectError::resource_exhausted("reserve"))),
+        WORKSPACE.into(),
+        f.dir.path().to_owned(),
+        f.dir.path().join("unused"),
+        f.host.files().logging().dispatch(),
+    )
+    .unwrap();
+    timeout(WAIT, async {
+        while service.first_failure().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(service.first_failure(), Some(Error::Catalog(_))));
+    service.close().await.unwrap();
+    f.quiet().await;
+    assert_eq!(
+        LocalRss::list(&manager.store, WORKSPACE).await.unwrap()[0].next_poll_ms,
+        before
+    );
     f.host.close().await.unwrap();
 }
 
@@ -213,7 +251,7 @@ async fn automatic_feed_publishes_a_verified_episode() {
     let f = Fixture::new().await;
     f.approve("feed", true).await;
     let service = f.start(probe);
-    let (mut stream, request) = f.request().await;
+    let (mut stream, request) = f.request(&service).await;
     assert!(request.starts_with("get /feed "));
     let len = data.len();
     let file = f.url("episode");
@@ -231,7 +269,7 @@ async fn automatic_feed_publishes_a_verified_episode() {
         .await
         .unwrap();
     for size in [4096, len] {
-        let (mut stream, request) = f.request().await;
+        let (mut stream, request) = f.request(&service).await;
         assert!(request.starts_with("get /episode "));
         let end = size - 1;
         assert!(request.contains(&format!("range: bytes=0-{end}\r\n")));
