@@ -872,7 +872,10 @@ extension SidebarViewController: UICollectionViewDragDelegate, UICollectionViewD
         dropSessionDidUpdate session: any UIDropSession,
         withDestinationIndexPath destinationIndexPath: IndexPath?
     ) -> UICollectionViewDropProposal {
-        guard session.localDragSession != nil else {
+        guard session.localDragSession != nil,
+              let payload = session.items.first?.localObject as? WorkspaceDragPayload,
+              case .sidebarTab = payload
+        else {
             return UICollectionViewDropProposal(operation: .forbidden)
         }
         if let dest = destinationIndexPath,
@@ -888,22 +891,9 @@ extension SidebarViewController: UICollectionViewDragDelegate, UICollectionViewD
         _ collectionView: UICollectionView,
         performDropWith coordinator: any UICollectionViewDropCoordinator
     ) {
-        guard let dropItem = coordinator.items.first else {
-            return
-        }
-        let tabId: String
-        let sourcePin: SidebarPinState
-        if let payload = dropItem.dragItem.localObject as? WorkspaceDragPayload,
-           case let .sidebarTab(id, pin, _) = payload
-        {
-            tabId = id
-            sourcePin = pin
-        } else if let sourceItem = dropItem.dragItem.localObject as? Item,
-                  case let .tab(id, pin) = sourceItem
-        {
-            tabId = id
-            sourcePin = pin
-        } else {
+        guard let payload = coordinator.items.first?.dragItem.localObject as? WorkspaceDragPayload,
+              case let .sidebarTab(tabId, sourcePin, _) = payload
+        else {
             return
         }
 

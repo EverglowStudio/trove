@@ -14,11 +14,6 @@ import UIKit.UIGestureRecognizerSubclass
 ///    switching (`SelectStackedPane`), and drag-to-split / merge (`SplitPaneAtEdge` / `MergePaneToCenter`).
 @MainActor
 final class PaneTreeContainerViewController: UIViewController {
-    struct DragPayload: Sendable {
-        let sourceTabId: String
-        let sourcePaneId: String
-    }
-
     let host: UiHostController
     var layoutChrome: LayoutChrome = .net {
         didSet {
@@ -232,7 +227,7 @@ final class PaneTreeContainerViewController: UIViewController {
         ontoPaneId targetPaneId: String,
         edge: DropEdge?
     ) async -> Bool {
-        guard let payload = Self.extractDragPayload(from: dragItem),
+        guard let payload = dragItem.localObject as? WorkspaceDragPayload,
               let targetWrapper = paneWrappers[targetPaneId]
         else {
             return false
@@ -244,26 +239,6 @@ final class PaneTreeContainerViewController: UIViewController {
             edge: edge
         )
         return true
-    }
-
-    static func extractDragPayload(from dragItem: UIDragItem) -> WorkspaceDragPayload? {
-        if let unified = dragItem.localObject as? WorkspaceDragPayload {
-            return unified
-        }
-        if let legacy = dragItem.localObject as? DragPayload {
-            return .pane(sourceTabId: legacy.sourceTabId, sourcePaneId: legacy.sourcePaneId)
-        }
-        if let sidebarItem = dragItem.localObject as? SidebarViewController.Item {
-            switch sidebarItem {
-            case let .tab(tabId, pinState):
-                return .sidebarTab(tabId: tabId, pinState: pinState, primaryPaneId: nil)
-            case let .catalogView(viewId, title):
-                return .catalogView(viewId: viewId, title: title)
-            case .newViewAction:
-                return nil
-            }
-        }
-        return nil
     }
 
     // MARK: - Registry Reconciliation & Rust Layout Application
@@ -645,12 +620,7 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
     // MARK: UIDropInteractionDelegate
 
     func dropInteraction(_ interaction: UIDropInteraction, canHandle session: any UIDropSession) -> Bool {
-        if let first = session.items.first,
-           PaneTreeContainerViewController.extractDragPayload(from: first) != nil
-        {
-            return true
-        }
-        return session.localDragSession != nil
+        session.items.first?.localObject is WorkspaceDragPayload
     }
 
     func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: any UIDropSession) -> UIDropProposal {
@@ -667,7 +637,7 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
     func dropInteraction(_ interaction: UIDropInteraction, performDrop session: any UIDropSession) {
         dropOverlay.isHidden = true
         guard let first = session.items.first,
-              let payload = PaneTreeContainerViewController.extractDragPayload(from: first)
+              let payload = first.localObject as? WorkspaceDragPayload
         else {
             return
         }

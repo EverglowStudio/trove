@@ -5257,22 +5257,18 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let originalBackend = try XCTUnwrap(mediaVC.videoBackend)
 
         // Drag-to-split at bottom edge -> pane tree restructures to vertical split while preserving EXACT object identity!
-        await treeVC.handleDrop(
-            sourceTabId: "tab-main", sourcePaneId: "pane-media-1",
-            targetTabId: "tab-main", targetPaneId: "pane-view-1",
-            edge: .bottom
-        )
+        let item = UIDragItem(itemProvider: NSItemProvider())
+        item.localObject = WorkspaceDragPayload.pane(sourceTabId: "tab-main", sourcePaneId: "pane-media-1")
+        let split = await treeVC.handleDragItemDrop(item, ontoPaneId: "pane-view-1", edge: .bottom)
+        XCTAssertTrue(split)
         XCTAssertTrue(treeVC.mediaStageController(for: "pane-media-1") === mediaVC)
         XCTAssertTrue(mediaVC.videoSurfaceView === originalSurface)
         XCTAssertTrue(mediaVC.videoBackend === originalBackend)
         XCTAssertEqual(mediaVC.backendOpenCount, 1, "Split reorganization must NEVER reopen NativeVideoBackend")
 
         // Merge back to center -> still EXACT same MediaStageViewController & VideoSurface.SurfaceView!
-        await treeVC.handleDrop(
-            sourceTabId: "tab-main", sourcePaneId: "pane-media-1",
-            targetTabId: "tab-main", targetPaneId: "pane-view-1",
-            edge: nil
-        )
+        let merged = await treeVC.handleDragItemDrop(item, ontoPaneId: "pane-view-1", edge: nil)
+        XCTAssertTrue(merged)
         XCTAssertTrue(treeVC.mediaStageController(for: "pane-media-1") === mediaVC)
         XCTAssertTrue(mediaVC.videoSurfaceView === originalSurface)
         XCTAssertTrue(mediaVC.videoBackend === originalBackend)
@@ -6728,6 +6724,12 @@ final class WorkspaceUIKitContracts: XCTestCase {
         try await eventually { showsSelection("tab-b", over: "tab-a") }
         _ = await host.dispatchWorkspace(.selectTab(tabId: "tab-a"))
         try await eventually { showsSelection("tab-a", over: "tab-b") }
+
+        let rawItem = UIDragItem(itemProvider: NSItemProvider())
+        rawItem.localObject = SidebarViewController.Item.tab(tabId: "tab-b", pinState: .normal)
+        let rawDropped = await root.paneTreeController.handleDragItemDrop(rawItem, ontoPaneId: "pane-a", edge: .right)
+        XCTAssertFalse(rawDropped)
+        XCTAssertEqual(host.workspaceSnapshot?.tabs["tab-a"]?.root.collectPanes().count, 1)
 
         // 1. Drag open sidebar tab (`tab-b`) directly onto `pane-a`'s right drop edge!
         let tabDragItem = try XCTUnwrap(root.sidebarController.dragItem(for: .tab(tabId: "tab-b", pinState: .normal)))
