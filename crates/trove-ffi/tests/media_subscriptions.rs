@@ -46,6 +46,11 @@ async fn foreground_catalog_work_stays_off_the_swift_polling_stack() {
                     .await
                     .unwrap();
                 assert!(view.close().await.clean);
+                let coordinator = sidebar.open_coordinator(None, None).unwrap();
+                let panes = coordinator.reconcile_panes_json().await.unwrap();
+                let panes: serde_json::Value = serde_json::from_str(&panes).unwrap();
+                assert!(!panes["spawned_view_panes"].as_array().unwrap().is_empty());
+                assert!(coordinator.close().await.clean);
                 ui.downloads().await.unwrap();
                 ui.metadata_priority().await.unwrap();
                 feeds.stop_scheduler().await.unwrap();

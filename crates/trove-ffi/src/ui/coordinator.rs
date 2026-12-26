@@ -48,7 +48,7 @@ use trove_ui::{
     WorkspaceSnapshot, WorkspaceWork, canonical_category_for_action_key,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, execute_connection_work, execute_inspector_work,
-        execute_view_work, resolve_view_reference,
+        execute_view_work,
     },
 };
 
@@ -1276,17 +1276,18 @@ impl TroveUiCoordinatorHandle {
             if self.inner.view_panes().get(&pane_id).is_some() {
                 continue;
             }
-            match resolve_view_reference(&self.core_library, &view_id).await {
+            match self.app_coordinator.resolve_view_for_host(&view_id).await {
                 Ok(resolved) => {
                     resolved_specs.insert(
                         pane_id,
                         (resolved.view_id, resolved.spec, resolved.definition_version),
                     );
                 }
-                Err(_) => {
+                Err(UiFfiError::NotFound { .. } | UiFfiError::InvalidInput { .. }) => {
                     resolved_specs
                         .insert(pane_id, (view_id, Self::default_fallback_view_spec(), None));
                 }
+                Err(error) => return Err(error),
             }
         }
         let summary = self

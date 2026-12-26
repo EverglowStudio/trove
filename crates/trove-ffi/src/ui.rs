@@ -1634,6 +1634,28 @@ impl AppCoordinator {
         Ok(())
     }
 
+    // Resolving a built-in view can run predicate normalization and the
+    // complete local SQL query on the caller's first poll.
+    async fn resolve_view_for_host(
+        &self,
+        view_id: &str,
+    ) -> Result<trove_ui::driver::ResolvedViewReference, UiFfiError> {
+        let library = self.core_library.clone();
+        let view_id = view_id.to_owned();
+        let guard = self.registry.enter_factory(&self.library)?;
+        let task = rust_runtime::spawn(async move {
+            let _guard = guard;
+            Box::pin(resolve_view_reference(&library, &view_id)).await
+        });
+        let _cancel = task.cancellation_token().drop_guard();
+        task.wait()
+            .await
+            .map_err(|_| UiFfiError::Internal {
+                message: "view resolution task stopped".into(),
+            })?
+            .map_err(UiFfiError::from)
+    }
+
     async fn verify_library_pairing_ffi(&self) -> Result<(), UiFfiError> {
         self.library
             .verify_pairing_live()
@@ -2664,7 +2686,7 @@ impl TroveUiApp {
                 (view_id, spec, None, alias)
             }
             None => {
-                let resolved = self.resolve_view_for_host(&view_id).await?;
+                let resolved = self.coordinator.resolve_view_for_host(&view_id).await?;
                 let alias = match resolved.reference {
                     ViewReference::BuiltinAlias { alias } => Some(alias),
                     _ => None,
@@ -2715,7 +2737,7 @@ impl TroveUiApp {
                 (view_id, spec, None, alias)
             }
             None => {
-                let resolved = self.resolve_view_for_host(&view_id).await?;
+                let resolved = self.coordinator.resolve_view_for_host(&view_id).await?;
                 let alias = match resolved.reference {
                     ViewReference::BuiltinAlias { alias } => Some(alias),
                     _ => None,
@@ -2966,7 +2988,7 @@ impl TroveUiApp {
                         "existing_view_id must be non-empty when provided",
                     ));
                 }
-                let resolved = self.resolve_view_for_host(&view_ref).await?;
+                let resolved = self.coordinator.resolve_view_for_host(&view_ref).await?;
                 match resolved.persisted_item_id {
                     Some(item_id) => {
                         let (record, version) =
@@ -2993,7 +3015,11 @@ impl TroveUiApp {
                 }
             }
             None => {
-                let mut template = self.resolve_view_for_host("recent_imports").await?.spec;
+                let mut template = self
+                    .coordinator
+                    .resolve_view_for_host("recent_imports")
+                    .await?
+                    .spec;
                 template.name = "Untitled View".into();
                 template.mount = None;
                 let key = PendingSaveAsKey::new(workspace_id, None);
@@ -4277,7 +4303,7 @@ impl TroveUiApp {
     ) -> Result<String, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
         self.coordinator.verify_library_pairing_ffi().await?;
-        let resolved = self.resolve_view_for_host(&view_ref).await?;
+        let resolved = self.coordinator.resolve_view_for_host(&view_ref).await?;
         let wire = ResolvedViewReferenceWire {
             view_id: resolved.view_id,
             persisted_item_id: resolved.persisted_item_id,
@@ -5267,28 +5293,6 @@ impl TroveUiApp {
             })
             .await?;
         Ok(handle)
-    }
-
-    // Resolving a built-in view can run predicate normalization and the
-    // complete local SQL query on the caller's first poll.
-    async fn resolve_view_for_host(
-        &self,
-        view_id: &str,
-    ) -> Result<trove_ui::driver::ResolvedViewReference, UiFfiError> {
-        let library = self.core_library.clone();
-        let view_id = view_id.to_owned();
-        let guard = self.registry.enter_factory(&self.library)?;
-        let task = rust_runtime::spawn(async move {
-            let _guard = guard;
-            Box::pin(resolve_view_reference(&library, &view_id)).await
-        });
-        let _cancel = task.cancellation_token().drop_guard();
-        task.wait()
-            .await
-            .map_err(|_| UiFfiError::Internal {
-                message: "view resolution task stopped".into(),
-            })?
-            .map_err(UiFfiError::from)
     }
 
     async fn open_view_session(
