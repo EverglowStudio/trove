@@ -1,7 +1,7 @@
 //! One immutable revision Item per accepted batch, committed with its Work.
 use super::*;
 
-const REVISION: &str = "trove:media_metadata_revision";
+pub(crate) const REVISION: &str = "trove:media_metadata_revision";
 const COMMAND: &str = "trove:media_metadata_command";
 const CHANGES: &str = "trove:media_metadata_changes";
 

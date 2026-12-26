@@ -10,6 +10,7 @@ pub mod scoring;
 pub use candidate::{EnrichmentAuthor, EnrichmentCandidatePatch, EnrichmentTag, field_rank};
 mod revision;
 pub use revision::MetadataUndo;
+pub(crate) use revision::REVISION as REVISION_TYPE;
 use revision::{Revision, atomic};
 
 const TITLE_ORIGIN: &str = "trove:media_title_origin";

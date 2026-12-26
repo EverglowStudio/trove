@@ -125,35 +125,28 @@ impl ViewFootprint {
         if !summary.relations.is_disjoint(&self.relations) {
             return true;
         }
-        let body_only_types = |types: &BTreeSet<String>| {
-            !types.is_empty()
-                && !self.types.contains(crate::library::catalog::CATALOG_TYPE)
-                && types
-                    .iter()
-                    .any(|ty| ty != crate::library::catalog::CATALOG_TYPE)
+        let auxiliary_only = |types: &BTreeSet<String>| {
+            use crate::library::{catalog, media::metadata::REVISION_TYPE};
+            !self.types.contains(catalog::CATALOG_TYPE)
+                && types.is_disjoint(&self.types)
+                && types.iter().any(|ty| ty != catalog::CATALOG_TYPE)
                 && types.iter().all(|ty| {
-                    ty == crate::library::catalog::CATALOG_TYPE
-                        || (ty == crate::library::catalog::WORK_BODY_TYPE
-                            && !self.types.contains(crate::library::catalog::WORK_BODY_TYPE))
-                        || (ty == crate::library::catalog::SIMILARITY_CLUSTER_TYPE
-                            && !self
-                                .types
-                                .contains(crate::library::catalog::SIMILARITY_CLUSTER_TYPE))
-                        || (ty == crate::library::catalog::SIMILARITY_IGNORE_TYPE
-                            && !self
-                                .types
-                                .contains(crate::library::catalog::SIMILARITY_IGNORE_TYPE))
-                        || (ty == crate::library::catalog::SIMILARITY_CANONICALIZE_TYPE
-                            && !self
-                                .types
-                                .contains(crate::library::catalog::SIMILARITY_CANONICALIZE_TYPE))
+                    matches!(
+                        ty.as_str(),
+                        catalog::CATALOG_TYPE
+                            | catalog::WORK_BODY_TYPE
+                            | REVISION_TYPE
+                            | catalog::SIMILARITY_CLUSTER_TYPE
+                            | catalog::SIMILARITY_IGNORE_TYPE
+                            | catalog::SIMILARITY_CANONICALIZE_TYPE
+                    )
                 })
         };
         if !summary.membership_item_ids.is_empty() {
             let touches_type_or_id = !summary.membership_types.is_disjoint(&self.types)
                 || !summary.membership_item_ids.is_disjoint(&self.item_ids);
             let touches_lifecycle = summary.lifecycle_membership
-                && (summary.untyped_membership || !body_only_types(&summary.membership_types));
+                && (summary.untyped_membership || !auxiliary_only(&summary.membership_types));
             if touches_type_or_id || touches_lifecycle {
                 return true;
             }
@@ -164,7 +157,7 @@ impl ViewFootprint {
             let touches_title = summary.untyped_titles
                 || !summary.title_types.is_disjoint(&self.types)
                 || !summary.title_item_ids.is_disjoint(&self.item_ids)
-                || !body_only_types(&summary.title_types);
+                || !auxiliary_only(&summary.title_types);
             if touches_title {
                 return true;
             }
@@ -759,6 +752,32 @@ fn member_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn revision_lifecycle_only_invalidates_interested_views() {
+        use crate::library::media::metadata::REVISION_TYPE;
+        let mut change = ItemChangeSummary {
+            membership_item_ids: ["revision".to_owned()].into(),
+            title_item_ids: ["revision".to_owned()].into(),
+            membership_types: [REVISION_TYPE.to_owned()].into(),
+            title_types: [REVISION_TYPE.to_owned()].into(),
+            lifecycle_membership: true,
+            ..Default::default()
+        };
+        let mut view = ViewFootprint {
+            reads_work_titles: true,
+            ..Default::default()
+        };
+        assert!(!view.matches_change_summary(&change));
+        view.types.insert(REVISION_TYPE.into());
+        assert!(view.matches_change_summary(&change));
+        view.types.clear();
+        view.item_ids.insert("revision".into());
+        assert!(view.matches_change_summary(&change));
+        view.item_ids.clear();
+        change.membership_types.insert("other".into());
+        assert!(view.matches_change_summary(&change));
+    }
+
     #[test]
     fn binding_page_order_is_local_only_when_no_structural_reader_uses_it() {
         let tree = presets::date_type().tree;

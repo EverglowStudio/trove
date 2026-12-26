@@ -264,6 +264,7 @@ impl ViewPlan {
             && summary.membership_types.iter().all(|ty| {
                 ty == crate::library::catalog::CATALOG_TYPE
                     || ty == crate::library::catalog::WORK_BODY_TYPE
+                    || ty == crate::library::media::metadata::REVISION_TYPE
                     || ty == crate::library::catalog::SIMILARITY_CLUSTER_TYPE
             });
         if summary.lifecycle_membership && !auxiliary_only_membership {
