@@ -138,7 +138,6 @@ async fn remote_management_revocation_blocks_nas_imports_but_keeps_browsing() {
             .await,
         Err(LibraryError::PermissionDenied)
     ));
-    standalone.close().await;
 
     app.set_management_authorization(true, true, None)
         .await
@@ -150,7 +149,43 @@ async fn remote_management_revocation_blocks_nas_imports_but_keeps_browsing() {
     reopened.close().await;
     fresh.paired_files("authority".into(), true).await.unwrap();
     assert!(app.close().await.clean);
-    drop((stream, panel, browser, standalone, reopened, fresh, app));
+    drop((stream, panel, browser, reopened, fresh, app));
+
+    // tvOS retains an independent shelf while the panel owns its UI app.
+    // Closing one panel must not grant its successor access or close the library.
+    for _ in 0..2 {
+        let app = TroveUiApp::from_library(local.clone(), "apple-local".into(), None).unwrap();
+        let browser = app.online_media().await.unwrap().unwrap();
+        assert!(matches!(
+            browser
+                .paired_imports("authority".into(), MANAGEMENT.into())
+                .await,
+            Err(LibraryError::PermissionDenied)
+        ));
+        app.set_management_authorization(true, true, None)
+            .await
+            .unwrap();
+        let imports = browser
+            .paired_imports("authority".into(), MANAGEMENT.into())
+            .await
+            .unwrap();
+        let mut updates = imports.states();
+        assert_eq!(updates.next().await.unwrap().unwrap().episodes.len(), 2);
+        assert!(app.close().await.clean);
+        assert_eq!(imports.reload().await, Err(LibraryError::Closed));
+        assert!(
+            timeout(super::WAIT, updates.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        standalone
+            .paired_files("authority".into(), true)
+            .await
+            .unwrap();
+    }
+    standalone.close().await;
+    drop(standalone);
     support::drained(&local.close().await, false);
     drop(local);
     stop.cancel();
