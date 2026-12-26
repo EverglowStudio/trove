@@ -102,7 +102,7 @@ impl TroveMediaPairing {
         record.bearer_token = library_token;
         record.validate().map_err(|_| LibraryError::InvalidInput)?;
         let browser = self.browser.clone();
-        let stop = browser.pairing_stop.child_token();
+        let stop = CancellationToken::new();
         let _cancel = stop.clone().drop_guard();
         Owned::observe(
             async move { Box::pin(enroll(browser, record, stop)).await },
@@ -146,6 +146,7 @@ async fn enroll(
     };
     let result = tokio::select! {
         biased;
+        _ = browser.pairing_stop.cancelled() => Err(LibraryError::Cancelled),
         _ = stop.cancelled() => Err(LibraryError::Cancelled),
         reply = tokio::time::timeout(Duration::from_secs(12), peer.item_state(scope.clone())) =>
             reply.map_err(|_| LibraryError::Unavailable).and_then(|r| r.map_err(LibraryError::from)),
