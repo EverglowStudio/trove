@@ -4744,6 +4744,90 @@ mod tests {
         assert_eq!(values, vec!["10", "300", "45"]);
     }
 
+    pub(super) fn test_controller(
+        config: Config,
+        layout: Arc<Layout>,
+        platform: Arc<Store>,
+        owner: Arc<Owner>,
+        file_store: FileStore,
+        ingest: Arc<IngestRuntime>,
+        management: Arc<Management>,
+    ) -> Arc<RollingController> {
+        let slots_dir = layout.root.parent().unwrap().join("slots");
+        let shared_management = Arc::new(RwLock::new(management.clone()));
+        let (promoted_tx, _promoted_rx) = watch::channel(false);
+        let stop = CancellationToken::new();
+        let controller = Arc::new(RollingController {
+            self_weak: std::sync::OnceLock::new(),
+            slot: "blue".into(),
+            slots_dir,
+            instance_id: "host-new".into(),
+            build_digest: "test-digest".into(),
+            binary_sha256: "test-sha".into(),
+            worker_binary: PathBuf::from("/bin/true"),
+            shared_capacity_limit: DEFAULT_SHARED_CAPACITY_LIMIT,
+            config,
+            layout: layout.clone(),
+            platform: platform.clone(),
+            owner: owner.clone(),
+            file_store,
+            ingest: ingest.clone(),
+            preview: None,
+            remux: None,
+            account_private: Arc::new(|_| Ok(())),
+            management_authorizer: None,
+            account_pull_issuer: None,
+            shared_management,
+            plugin_endpoints: RwLock::new(BTreeMap::new()),
+            active_transfers: Mutex::new(BTreeMap::new()),
+            attribution: Arc::new(AttributionState {
+                instance_id: "host-new".into(),
+                build_digest: "test-digest".into(),
+                writer_epoch: Arc::new(AtomicU64::new(0)),
+                inflight_requests: Arc::new(AtomicU64::new(0)),
+                active_connections: Arc::new(AtomicU64::new(0)),
+            }),
+            health_state: Arc::new(health::RollingHealthState {
+                management: Arc::new(RwLock::new(management.clone())),
+                is_active: Arc::new(AtomicBool::new(false)),
+                standby_ready: Arc::new(AtomicBool::new(false)),
+            }),
+            worker_supervisor_socket: Arc::new(RwLock::new(None)),
+            promoted_tx,
+            process_stop: stop.clone(),
+            lifecycle: AsyncMutex::new(()),
+            role_state: Mutex::new(RoleState {
+                role: HostRole::Standby,
+                reader_gate: ReaderGate::Closed,
+                writer_epoch: 0,
+                last_observed_pg_epoch: 0,
+                last_observed_pg_holder_id: String::new(),
+                standby_ready: true,
+                drained_cleanly: false,
+                adopted_transfers: 0,
+            }),
+            activation: AsyncMutex::new(ActivationState {
+                media: None,
+                ever_activated: false,
+                standby_routes: None,
+                active_routes: None,
+                pending_manifest: None,
+                pull_peer: None,
+                transport_handle: None,
+                slot_policy_bridge: None,
+                root_policy_bridge: None,
+                mac_pair: None,
+                retention_pair: None,
+                execution_pairs: Vec::new(),
+                receiver: None,
+                execution: None,
+            }),
+        });
+        let _ = controller.self_weak.set(Arc::downgrade(&controller));
+
+        controller
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rolling_promotion_settles_compacted_and_compacting_unsuccessful_transfers_without_lease_adoption()
      {
@@ -5008,76 +5092,16 @@ mod tests {
             legacy_import_shells: Vec::new(),
         };
 
-        let shared_management = Arc::new(RwLock::new(management.clone()));
-        let (promoted_tx, _promoted_rx) = watch::channel(false);
-        let stop = CancellationToken::new();
-        let controller = Arc::new(RollingController {
-            self_weak: std::sync::OnceLock::new(),
-            slot: "blue".into(),
-            slots_dir,
-            instance_id: "host-new".into(),
-            build_digest: "test-digest".into(),
-            binary_sha256: "test-sha".into(),
-            worker_binary: PathBuf::from("/bin/true"),
-            shared_capacity_limit: DEFAULT_SHARED_CAPACITY_LIMIT,
+        let controller = test_controller(
             config,
-            layout: layout.clone(),
-            platform: platform.clone(),
-            owner: owner.clone(),
+            layout,
+            platform.clone(),
+            owner.clone(),
             file_store,
-            ingest: ingest.clone(),
-            preview: None,
-            remux: None,
-            account_private: Arc::new(|_| Ok(())),
-            management_authorizer: None,
-            account_pull_issuer: None,
-            shared_management,
-            plugin_endpoints: RwLock::new(BTreeMap::new()),
-            active_transfers: Mutex::new(BTreeMap::new()),
-            attribution: Arc::new(AttributionState {
-                instance_id: "host-new".into(),
-                build_digest: "test-digest".into(),
-                writer_epoch: Arc::new(AtomicU64::new(0)),
-                inflight_requests: Arc::new(AtomicU64::new(0)),
-                active_connections: Arc::new(AtomicU64::new(0)),
-            }),
-            health_state: Arc::new(health::RollingHealthState {
-                management: Arc::new(RwLock::new(management.clone())),
-                is_active: Arc::new(AtomicBool::new(false)),
-                standby_ready: Arc::new(AtomicBool::new(false)),
-            }),
-            worker_supervisor_socket: Arc::new(RwLock::new(None)),
-            promoted_tx,
-            process_stop: stop.clone(),
-            lifecycle: AsyncMutex::new(()),
-            role_state: Mutex::new(RoleState {
-                role: HostRole::Standby,
-                reader_gate: ReaderGate::Closed,
-                writer_epoch: 0,
-                last_observed_pg_epoch: 0,
-                last_observed_pg_holder_id: String::new(),
-                standby_ready: true,
-                drained_cleanly: false,
-                adopted_transfers: 0,
-            }),
-            activation: AsyncMutex::new(ActivationState {
-                media: None,
-                ever_activated: false,
-                standby_routes: None,
-                active_routes: None,
-                pending_manifest: None,
-                pull_peer: None,
-                transport_handle: None,
-                slot_policy_bridge: None,
-                root_policy_bridge: None,
-                mac_pair: None,
-                retention_pair: None,
-                execution_pairs: Vec::new(),
-                receiver: None,
-                execution: None,
-            }),
-        });
-        let _ = controller.self_weak.set(Arc::downgrade(&controller));
+            ingest.clone(),
+            management.clone(),
+        );
+        let stop = controller.process_stop.clone();
 
         let submit_adoptable = |cmd_id: &str| {
             let mgmt = management.clone();

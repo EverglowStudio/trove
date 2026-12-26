@@ -295,3 +295,98 @@ async fn rolling_media_drains_before_unlock_and_rebinds_only_to_the_current_writ
     );
     services.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn rolling_media_resume_restores_consumption_after_failed_driver_drain() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let config = input(dir.path());
+    fs::write(
+        dir.path().join(".trove-volume-id"),
+        config.volume.id.to_string(),
+    )
+    .unwrap();
+    let layout = Arc::new(Layout::open(config.data_root.clone(), true, &config.volume).unwrap());
+    let files = FileStore::open(layout.root.join("cas")).unwrap();
+    let services = sqlite_services(dir.path()).await;
+    let manager = services.current_management();
+    let store = services.platform.as_ref().unwrap();
+    layout
+        .finish_initialize(store.identity().await.unwrap())
+        .unwrap();
+    let controller = tests::test_controller(
+        config,
+        layout,
+        store.clone(),
+        services.owner.as_ref().unwrap().clone(),
+        files,
+        services.ingest.as_ref().unwrap().clone(),
+        manager.clone(),
+    );
+    let workspace = &controller.config.workspace_id;
+    let epoch = store
+        .promote_writer_epoch_from(None, None, &controller.instance_id)
+        .await
+        .unwrap();
+    activate(&services, epoch, workspace).await;
+    {
+        let mut state = controller.role_state.lock().unwrap();
+        state.role = HostRole::Active;
+        state.writer_epoch = epoch as u64;
+        state.reader_gate = ReaderGate::Active {
+            epoch: epoch as u64,
+        };
+    }
+    controller
+        .health_state
+        .is_active
+        .store(true, Ordering::Release);
+    let mut media = RollingMedia {
+        probe: dir.path().join("unused"),
+        admission: Arc::new(|| Ok(())),
+        dispatch: services.logging.as_ref().unwrap().dispatch(),
+        consumer: watch::channel(None).0,
+        driver: None,
+    };
+    let rpc = Rpc::new(manager.clone(), Arc::new(|_| Ok(())))
+        .with_workspace_scope(workspace)
+        .with_rolling_media_imports(Arc::new(|_| Ok(())), media.consumer.subscribe());
+    // On this current-thread runtime the driver first polls after the fence
+    // changes. Fail its initial storage transaction, then restore the writer.
+    media
+        .start(
+            manager.clone(),
+            &controller.config,
+            &controller.process_stop,
+            epoch as u64,
+            &controller.instance_id,
+            &controller.layout,
+        )
+        .unwrap();
+    let old = media.consumer.borrow().clone().unwrap();
+    let fence = store.writer_fence();
+    store.set_writer_fence(WriterFence::ReadOnly);
+    timeout(Duration::from_secs(20), old.cancelled())
+        .await
+        .unwrap();
+    store.set_writer_fence(fence);
+    assert!(matches!(
+        media.driver.as_ref().unwrap().first_failure(),
+        Some(trove_management::Error::Fenced)
+    ));
+    controller.activation.lock().await.media = Some(media);
+    assert_eq!(
+        list(&rpc, workspace).await,
+        Err(ErrorCode::PermissionDenied)
+    );
+    let error = controller.handoff_prepare(10_000).await.err().unwrap();
+    assert_eq!(error.code, trove_management::Error::Fenced.code());
+    let status = controller.resume().await.unwrap();
+    assert_eq!(status.role, "active");
+    assert_eq!(status.writer_epoch, epoch as u64);
+    assert!(old.is_cancelled());
+    list(&rpc, workspace).await.unwrap();
+    controller.close_media().await.unwrap();
+    drop(rpc);
+    drop(controller);
+    services.close().await.unwrap();
+}
