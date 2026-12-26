@@ -270,7 +270,7 @@ struct ParentPage {
 
 #[derive(Default)]
 struct Browser {
-    imports: std::sync::Weak<TroveNasImports>,
+    imports: std::sync::Weak<NasImportSession>,
     collection: Option<Arc<Entry>>,
     show_all_downloads: bool,
     saved_origin: Option<Arc<TroveLibrary>>,
@@ -384,6 +384,7 @@ impl Browser {
 #[derive(Clone)]
 #[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveMediaBrowser {
+    management: std::sync::Weak<crate::ui::AppCoordinator>,
     peers: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<TroveLibrary>>>>,
     shutdown: Arc<std::sync::OnceLock<weft_core::task::Owned<bool>>>,
     authority: Arc<MediaAuthority>,
@@ -426,6 +427,23 @@ fn title_key(title: String) -> Result<host::MetadataLookupKey, LibraryError> {
 }
 
 impl TroveMediaBrowser {
+    pub(crate) fn with_management(
+        library: Arc<TroveLibrary>,
+        management: std::sync::Weak<crate::ui::AppCoordinator>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            management,
+            peers: Arc::default(),
+            shutdown: Arc::default(),
+            authority: Arc::default(),
+            store: Arc::default(),
+            subscriptions: TroveSubscriptions::new(library.clone()),
+            library,
+            inner: Arc::default(),
+            tx: watch::channel(MediaBrowserState::default()).0,
+        })
+    }
+
     async fn store(
         &self,
     ) -> Result<tokio::sync::MutexGuard<'_, Option<Installations>>, LibraryError> {
@@ -528,16 +546,7 @@ impl TroveMediaBrowser {
 impl TroveMediaBrowser {
     #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
     pub fn new(library: Arc<TroveLibrary>) -> Arc<Self> {
-        Arc::new(Self {
-            peers: Arc::default(),
-            shutdown: Arc::default(),
-            authority: Arc::default(),
-            store: Arc::default(),
-            subscriptions: TroveSubscriptions::new(library.clone()),
-            library,
-            inner: Arc::default(),
-            tx: watch::channel(MediaBrowserState::default()).0,
-        })
+        Self::with_management(library, std::sync::Weak::new())
     }
 
     pub fn snapshot(&self) -> MediaBrowserState {

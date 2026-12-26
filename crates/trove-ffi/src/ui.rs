@@ -1047,6 +1047,8 @@ struct AppTargetState {
     management_authority_epoch: u64,
     #[cfg(unix)]
     live_managements: BTreeMap<u64, LiveManagementRecord>,
+    #[cfg(unix)]
+    live_imports: Weak<crate::online::nas::NasImportSession>,
     remote_sync: Option<RemoteSyncPeer>,
     read_only_ceiling: bool,
     can_write_views: bool,
@@ -1593,7 +1595,7 @@ impl SaveAsLedgerStore {
 
 /// Cross-session coordinator shared weakly/downward by `TroveUiApp` and session drivers
 /// without forming `Arc` cycles back to `TroveUiApp`.
-struct AppCoordinator {
+pub(crate) struct AppCoordinator {
     node_id: String,
     workspace_id: String,
     library_identity: String,
@@ -1609,6 +1611,29 @@ struct AppCoordinator {
 }
 
 impl AppCoordinator {
+    #[cfg(unix)]
+    pub(crate) fn register_imports(
+        &self,
+        session: &Arc<crate::online::nas::NasImportSession>,
+    ) -> Result<(), LibraryError> {
+        let mut state = self
+            .target_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if state.read_only_ceiling
+            || !state.can_write_views
+            || state.explicit_local_mgmt == Some(false)
+            || state.explicit_remote_mgmt != Some(true)
+        {
+            return Err(LibraryError::PermissionDenied);
+        }
+        if state.live_imports.upgrade().is_some_and(|s| !s.is_closed()) {
+            return Err(LibraryError::Busy);
+        }
+        state.live_imports = Arc::downgrade(session);
+        Ok(())
+    }
+
     async fn verify_library_pairing_ffi(&self) -> Result<(), UiFfiError> {
         self.library
             .verify_pairing_live()
@@ -2295,7 +2320,12 @@ impl TroveUiApp {
         }
         Ok(Some(
             browser
-                .get_or_insert_with(|| crate::TroveMediaBrowser::new(self.library.clone()))
+                .get_or_insert_with(|| {
+                    crate::TroveMediaBrowser::with_management(
+                        self.library.clone(),
+                        Arc::downgrade(&self.coordinator),
+                    )
+                })
                 .clone(),
         ))
     }
@@ -2369,6 +2399,8 @@ impl TroveUiApp {
                 management_authority_epoch: 1,
                 #[cfg(unix)]
                 live_managements: BTreeMap::new(),
+                #[cfg(unix)]
+                live_imports: Weak::new(),
                 remote_sync: None,
                 read_only_ceiling: false,
                 can_write_views: true,
@@ -4474,6 +4506,8 @@ impl TroveUiApp {
         });
         #[cfg(unix)]
         let mut to_close: Vec<Arc<TroveUiPortableManagement>> = Vec::new();
+        #[cfg(unix)]
+        let mut imports_to_close = None;
         let status_json = {
             let mut state = self
                 .coordinator
@@ -4484,6 +4518,12 @@ impl TroveUiApp {
             state.explicit_remote_mgmt = Some(remote_management);
             #[cfg(unix)]
             {
+                if (!local_management || !remote_management)
+                    && let Some(session) = state.live_imports.upgrade()
+                {
+                    session.revoke();
+                    imports_to_close = Some(session);
+                }
                 let disabled_ids: Vec<u64> = state
                     .live_managements
                     .iter()
@@ -4514,6 +4554,10 @@ impl TroveUiApp {
                 self.coordinator.library_is_remote,
             )?
         };
+        #[cfg(unix)]
+        if let Some(session) = imports_to_close {
+            session.close().await;
+        }
         #[cfg(unix)]
         let media_close = if !local_management {
             self.revoke_online_media().await

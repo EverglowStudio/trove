@@ -134,11 +134,33 @@ struct Access {
     page: Page,
 }
 
+// Register before resolving the pairing so a revoke/regrant cannot revive
+// an opening panel. The management client is released on either close path.
+#[derive(Default)]
+pub(crate) struct NasImportSession {
+    access: Mutex<Option<Access>>,
+    stop: CancellationToken,
+}
+
+impl NasImportSession {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.stop.cancel();
+    }
+
+    pub(crate) async fn close(&self) {
+        self.revoke();
+        self.access.lock().await.take();
+    }
+}
+
 #[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveNasImports {
     library: Arc<TroveLibrary>,
-    access: Mutex<Option<Access>>,
-    stop: CancellationToken,
+    session: Arc<NasImportSession>,
     tx: watch::Sender<NasImportPage>,
 }
 
@@ -150,39 +172,50 @@ impl TroveMediaBrowser {
         pairing_id: String,
         management_token: String,
     ) -> Result<Arc<TroveNasImports>, LibraryError> {
+        let session = Arc::new(NasImportSession::default());
+        {
+            let mut state = self.lock();
+            if state.closed {
+                return Err(LibraryError::Closed);
+            }
+            self.management
+                .upgrade()
+                .ok_or(LibraryError::PermissionDenied)?
+                .register_imports(&session)?;
+            state.imports = Arc::downgrade(&session);
+        }
         let browser = self.clone();
         catalog_task(move || async move {
-            let library = browser.paired_library(pairing_id).await?;
-            library.verify_pairing_live().await?;
-            let client = trove_host::browser_capture::paired_management_client(
-                library.client(),
-                &management_token,
-            )
-            .map_err(|_| LibraryError::InvalidInput)?;
-            drop(management_token);
-            let service = Arc::new(TroveNasImports {
-                stop: CancellationToken::new(),
-                library,
-                access: Mutex::new(Some(Access {
-                    client,
-                    page: Page::default(),
-                })),
-                tx: watch::channel(NasImportPage::default()).0,
-            });
+            let library = tokio::select! {
+                biased;
+                _ = session.stop.cancelled() => return Err(LibraryError::Closed),
+                result = async {
+                    let library = browser.paired_library(pairing_id).await?;
+                    library.verify_pairing_live().await?;
+                    Ok::<_, LibraryError>(library)
+                } => result?,
+            };
             {
-                let mut state = browser.lock();
-                if state.closed {
+                let mut access = session.access.lock().await;
+                if session.is_closed() {
                     return Err(LibraryError::Closed);
                 }
-                if state
-                    .imports
-                    .upgrade()
-                    .is_some_and(|s| !s.stop.is_cancelled())
-                {
-                    return Err(LibraryError::Busy);
-                }
-                state.imports = Arc::downgrade(&service);
+                let client = trove_host::browser_capture::paired_management_client(
+                    library.client(),
+                    &management_token,
+                )
+                .map_err(|_| LibraryError::InvalidInput)?;
+                drop(management_token);
+                *access = Some(Access {
+                    client,
+                    page: Page::default(),
+                });
             }
+            let service = Arc::new(TroveNasImports {
+                session,
+                library,
+                tx: watch::channel(NasImportPage::default()).0,
+            });
             service.exchange(None).await?;
             Ok(service)
         })
@@ -192,13 +225,17 @@ impl TroveMediaBrowser {
 
 impl TroveNasImports {
     async fn exchange(&self, selection: Option<(u64, u32)>) -> Result<(), LibraryError> {
-        let mut guard = self.access.try_lock().map_err(|_| LibraryError::Busy)?;
+        let mut guard = self
+            .session
+            .access
+            .try_lock()
+            .map_err(|_| LibraryError::Busy)?;
         let access = guard.as_mut().ok_or(LibraryError::Closed)?;
         let closing = self.library.media_stop();
         let result = tokio::select! {
             biased;
             _ = closing.cancelled() => Err(LibraryError::Closed),
-            _ = self.stop.cancelled() => Err(LibraryError::Closed),
+            _ = self.session.stop.cancelled() => Err(LibraryError::Closed),
             result = tokio::time::timeout(Duration::from_secs(15), self.send(access, selection)) => {
                 result.unwrap_or(Err(LibraryError::Unavailable))
             }
@@ -207,7 +244,7 @@ impl TroveNasImports {
             result,
             Err(LibraryError::Closed | LibraryError::PermissionDenied)
         ) {
-            self.stop.cancel();
+            self.session.revoke();
             guard.take();
         }
         result
@@ -220,6 +257,9 @@ impl TroveNasImports {
     ) -> Result<(), LibraryError> {
         let workspace_id = self.library.workspace_id().to_string();
         self.library.verify_pairing_live().await?;
+        if self.session.is_closed() {
+            return Err(LibraryError::Closed);
+        }
         let page = &mut access.page;
         if let Some((revision, index)) = selection {
             let row = page.reserve(revision, index)?;
@@ -244,6 +284,9 @@ impl TroveNasImports {
             page.replace(list.candidates)?;
         }
         self.library.verify_pairing_live().await?;
+        if self.session.is_closed() {
+            return Err(LibraryError::Closed);
+        }
         page.revision = page.revision.checked_add(1).ok_or(LibraryError::Busy)?;
         self.tx.send_replace(NasImportPage {
             revision: page.revision,
@@ -258,7 +301,7 @@ impl TroveNasImports {
     pub fn states(&self) -> BoxStream<'static, Result<NasImportPage, LibraryError>> {
         let mut rx = self.tx.subscribe();
         rx.mark_changed();
-        let stop = self.stop.clone();
+        let stop = self.session.stop.clone();
         let library = self.library.clone();
         Box::pin(futures::stream::unfold(
             (rx, stop, library),
@@ -268,11 +311,11 @@ impl TroveNasImports {
                     biased;
                     _ = closing.cancelled() => return None,
                     _ = stop.cancelled() => return None,
-                    value = rx.changed() => {
-                        value.ok()?;
+                    result = async {
+                        rx.changed().await.ok()?;
                         let value = rx.borrow_and_update().clone();
-                        library.verify_pairing_live().await.map(|_| value)
-                    },
+                        Some(library.verify_pairing_live().await.map(|_| value))
+                    } => result?,
                 };
                 if result.is_err() {
                     stop.cancel();
@@ -291,7 +334,6 @@ impl TroveNasImports {
     }
 
     pub async fn close(&self) {
-        self.stop.cancel();
-        self.access.lock().await.take();
+        self.session.close().await;
     }
 }
