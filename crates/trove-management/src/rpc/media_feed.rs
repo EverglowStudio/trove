@@ -115,3 +115,42 @@ pub(super) async fn admin(
     }
     Ok(reply)
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_media_changes_hold_the_original_generation_through_drain() {
+        let host = crate::w2s_contracts::TestHost::open_with_time(
+            tempfile::tempdir_in("/tmp").unwrap(),
+            None,
+        )
+        .await;
+        let management = &host.management;
+        let request = MediaFeedAdminInput {
+            private_json: serde_json::to_vec(&serde_json::json!({
+                "action": "disable",
+                "workspace_id": "media",
+                "subscription": uuid::Uuid::now_v7().to_string()
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        let gate = management.store.subscription_gate.lock().await;
+        let mut edit = Box::pin(admin(management.clone(), request.clone()));
+        assert!(futures::poll!(&mut edit).is_pending());
+        let (_, generation) = management.owner_gate.begin_preparing_handoff().unwrap();
+        let generation = generation.unwrap();
+        let mut draining = Box::pin(generation.drain());
+        assert!(futures::poll!(&mut draining).is_pending());
+        assert!(matches!(
+            admin(management.clone(), request).await,
+            Err(Error::Fenced)
+        ));
+        drop(gate);
+        assert!(matches!(edit.await, Err(Error::Fenced)));
+        draining.await;
+        host.close().await;
+    }
+}
