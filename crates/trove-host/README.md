@@ -613,22 +613,6 @@ later selection fails.
 Startup publication errors, signals and host failures all await normal close,
 retaining both the operation and cleanup errors.
 
-### Isolated legacy view migration rehearsal
-
-```sh
-trove-daemon views migrate-rehearsal \
-  --snapshot /private/path/legacy-views.json \
-  --target-root /private/path/empty-rehearsal-dir \
-  --workspace rehearsal-workspace
-```
-
-`views migrate-rehearsal` exercises `trove_core::library::views::migration_tool`
-against an isolated fresh database (strictly refusing non-empty directories, symlinks,
-default daily data roots, or any ancestor containing an existing library). It plans,
-executes, verifies idempotent replay, reconciles every converted `trove:view` item and
-optional recovery map (`--recovery`), cleanly closes the rehearsal host, and prints a
-JSON verification report.
-
 ### Daily Mac: local library and CAS, remote reads
 
 Both `mount` and `mount-init` accept `--remote-read-config /absolute/path/read.json`.
