@@ -3,6 +3,9 @@ fn main() {
     for message in [
         "AccountResolve",
         "Submit",
+        "ListMediaImportsRequest",
+        "RequestMediaImportRequest",
+        "MediaFeedAdminInput",
         "Page",
         "TrashMember",
         "TrashOrigin",
