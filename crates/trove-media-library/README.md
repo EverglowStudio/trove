@@ -23,6 +23,8 @@ Copy [script](examples/script/main.js) and its manifest for a catalog, or [scrap
 
 The default script budget is five seconds, eight requests, a 16 MiB heap, a 256 KiB stack and 1 MiB per JSON or response buffer. The host admits four runtimes at a time. Expect a fresh runtime on each call. An instance is scoped to the package ID, approved base and selected account label. The device stores approval receipts separately from account credentials.
 
+Use a separate public label for each account. Basic sign-in also binds the username, so changing the password preserves progress. API keys and bearer tokens have no verified account endpoint. A different token requires a new approval and opens a separate scope. Only the scoped identifier is retained. Credentials stay out of the manifest, script and saved receipt.
+
 ## Publish a directory
 
 From this crate's `examples` directory, run the index generator on the package directories you intend to distribute.

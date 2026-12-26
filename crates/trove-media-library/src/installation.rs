@@ -35,7 +35,7 @@ impl Authentication {
             None => Self::None,
             Some(Credential::ApiKey(_)) => Self::ApiKey,
             Some(Credential::Bearer(_)) => Self::Bearer,
-            Some(Credential::Basic(_)) => Self::Basic,
+            Some(Credential::Basic { .. }) => Self::Basic,
         }
     }
 }
@@ -59,13 +59,41 @@ pub struct Receipt {
 
 pub struct Installed {
     pub key: String,
+    pub label: String,
     pub info: Preview,
     pub source: Arc<Source>,
 }
 
-fn scope_key(id: &str, url: &url::Url, instance: &str) -> String {
-    let scope = format!("{id}\0{url}\0{instance}");
-    blake3::hash(scope.as_bytes()).to_hex().to_string()
+/// Scope opaque credentials to this origin and alias. A rotated opaque
+/// credential needs a fresh approval. A Basic password never affects identity.
+pub(super) fn scope_key(
+    id: &str,
+    url: &str,
+    instance: &str,
+    credential: Option<&Credential>,
+) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(format!("{id}\0{url}\0{instance}").as_bytes());
+    match credential {
+        Some(Credential::Basic { username, .. }) => {
+            hash.update(b"\0basic\0").update(username.as_bytes());
+        }
+        Some(Credential::ApiKey(key)) => {
+            hash.update(b"\0api\0").update(key.as_bytes());
+        }
+        Some(Credential::Bearer(token)) => {
+            hash.update(b"\0bearer\0").update(token.as_bytes());
+        }
+        None => {}
+    }
+    hash.finalize().to_hex().to_string()
+}
+
+impl Approval {
+    pub fn account_key(&self, id: &str, credential: Option<&Credential>) -> Result<String> {
+        let url = url::Url::parse(&self.base).map_err(|_| Error::Invalid)?;
+        Ok(scope_key(id, url.as_str(), &self.instance, credential))
+    }
 }
 
 impl Receipt {
@@ -87,7 +115,9 @@ impl Receipt {
 
     fn validate(&self) -> Result<()> {
         let url = url::Url::parse(&self.base).map_err(|_| Error::Denied)?;
-        if self.key != scope_key(&self.id, &url, &self.instance)
+        if blake3::Hash::from_hex(&self.key).is_err()
+            || (self.authentication == Authentication::None
+                && self.key != scope_key(&self.id, url.as_str(), &self.instance, None))
             || !crate::public_id(&self.instance)
             || !crate::public_id(&self.id)
             || !crate::public_id(&self.version)
@@ -114,7 +144,17 @@ impl Receipt {
         if info.id != self.id || info.version != self.version || info.digest != self.digest {
             return Err(Error::Denied);
         }
-        if Authentication::of(&credential) != self.authentication {
+        if Authentication::of(&credential) != self.authentication
+            || self.key
+                != scope_key(
+                    &self.id,
+                    url::Url::parse(&self.base)
+                        .map_err(|_| Error::Denied)?
+                        .as_str(),
+                    &self.instance,
+                    credential.as_ref(),
+                )
+        {
             return Err(Error::Login);
         }
         let source = package.with_credential(self.approval(), credential)?;
@@ -123,6 +163,7 @@ impl Receipt {
         }
         Ok(Installed {
             key: self.key.clone(),
+            label: self.instance.clone(),
             info,
             source,
         })
@@ -427,11 +468,24 @@ impl Installations {
         credential: Option<Credential>,
         trial: Trial,
     ) -> Result<Installed> {
+        self.install_until(package, grant, credential, trial, std::future::pending())
+            .await
+    }
+
+    /// A caller can revoke a trial until the local publication begins.
+    /// The account lane owns the commit and cleanup once the trial succeeds.
+    pub async fn install_until(
+        &self,
+        package: Package,
+        grant: Approval,
+        credential: Option<Credential>,
+        trial: Trial,
+        cancelled: impl Future<Output = ()> + Send,
+    ) -> Result<Installed> {
         let info = package.preview();
         let bytes = archive(&package)?;
         let authentication = Authentication::of(&credential);
-        let url = url::Url::parse(&grant.base).map_err(|_| Error::Invalid)?;
-        let key = scope_key(&info.id, &url, &grant.instance);
+        let key = grant.account_key(&info.id, credential.as_ref())?;
         let receipt = Receipt {
             key: key.clone(),
             id: info.id.clone(),
@@ -447,8 +501,22 @@ impl Installations {
         receipt.validate()?;
         let installed = receipt.bind(package, credential)?;
         let source = installed.source.clone();
-        let mut lane = self.0.lane(&key)?.lock_owned().await;
-        Slot::default().install(source.clone(), trial).await?;
+        let ready = async {
+            let lane = self.0.lane(&key)?.lock_owned().await;
+            Slot::default().install(source.clone(), trial).await?;
+            Result::Ok(lane)
+        };
+        let mut lane = match tokio::select! {
+            biased;
+            _ = cancelled => None,
+            result = ready => Some(result?),
+        } {
+            Some(lane) => lane,
+            None => {
+                source.disable().await;
+                return Err(Error::Disabled);
+            }
+        };
         let store = self.0.clone();
         // Once publication begins, abandoning the observer must not strand
         // the previous source or let a later disable race the DB commit.
@@ -638,7 +706,13 @@ mod tests {
         assert!(matches!(store.reopen(&key, None).await, Err(Error::Login)));
         assert!(matches!(
             store
-                .reopen(&key, Some(Credential::Basic("unused".into())))
+                .reopen(
+                    &key,
+                    Some(Credential::Basic {
+                        username: "other".into(),
+                        password: "unused".into()
+                    })
+                )
                 .await,
             Err(Error::Login)
         ));
@@ -748,7 +822,12 @@ mod tests {
         let package = Package::parse(&manifest, None).unwrap();
         let bytes = archive(&package).unwrap();
         let receipt = Receipt {
-            key: scope_key("files", &url::Url::parse(BASE).unwrap(), "home"),
+            key: scope_key(
+                "files",
+                url::Url::parse(BASE).unwrap().as_str(),
+                "home",
+                None,
+            ),
             id: "files".into(),
             version: "1".into(),
             digest: package.preview().digest.clone(),

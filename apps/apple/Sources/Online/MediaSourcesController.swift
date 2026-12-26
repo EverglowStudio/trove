@@ -289,6 +289,11 @@ final class MediaSourcesController: UITableViewController {
         }
         panel.addTextField { $0.placeholder = "Test query (if required)" }
         panel.addTextField { $0.placeholder = "Server scraper ID (optional)" }
+        panel.addTextField {
+            $0.placeholder = "Account label (no secrets)"
+            $0.autocapitalizationType = .none
+            $0.autocorrectionType = .no
+        }
         for (name, post, login) in [
             ("Install and test", false, false), ("Sign in and test", false, true),
             ("Allow POST and test", true, false), ("Sign in and allow POST", true, true),
@@ -297,9 +302,17 @@ final class MediaSourcesController: UITableViewController {
                 guard let self, let fields = panel?.textFields, let base = fields[0].text else { return }
                 let scraper = fields[2].text ?? ""
                 let query = fields[1].text ?? ""
+                let label = (fields[3].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !login || !label.isEmpty else {
+                    let alert = UIAlertController(title: "Name this account",
+                        message: "Use a different label for each account, for example home or work.", preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .cancel))
+                    self.present(alert, animated: true)
+                    return
+                }
                 let install: (MediaPluginAccess?) -> Void = { [weak self] access in
                     guard let self else { return }
-                    let grant = MediaPluginGrant(digest: info.digest, instance: "personal", base: base,
+                    let grant = MediaPluginGrant(digest: info.digest, instance: label.isEmpty ? "public" : label, base: base,
                                                  allowLocal: local, allowPost: post,
                                                  scraperId: scraper.isEmpty ? nil : scraper, access: access)
                     perform { [self] in

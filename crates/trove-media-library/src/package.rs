@@ -251,9 +251,8 @@ impl Package {
             return Err(Error::Denied);
         }
         let cancel = CancellationToken::new();
+        let instance = grant.account_key(&self.id, credential.as_ref())?;
         let http = Transport::new(&grant, &self.preview.domains, cancel.clone(), credential)?;
-        let scope = format!("{}\0{}\0{}", self.id, http.base(), grant.instance);
-        let instance = blake3::hash(scope.as_bytes()).to_hex().to_string();
         Ok(Arc::new(Source {
             instance,
             scraper_id: grant.scraper_id,

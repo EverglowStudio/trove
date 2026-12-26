@@ -17,7 +17,7 @@ use weft_media::{
 pub enum Credential {
     ApiKey(String),
     Bearer(String),
-    Basic(String),
+    Basic { username: String, password: String },
 }
 
 pub(super) struct Transport {
@@ -132,7 +132,15 @@ impl Transport {
             let (name, value) = match credential {
                 Credential::ApiKey(key) => (HeaderName::from_static("apikey"), key),
                 Credential::Bearer(token) => (AUTHORIZATION, format!("Bearer {token}")),
-                Credential::Basic(encoded) => (AUTHORIZATION, format!("Basic {encoded}")),
+                Credential::Basic { username, password } => {
+                    use base64::Engine;
+                    if username.is_empty() || username.contains(':') || password.is_empty() {
+                        return Err(Error::Invalid);
+                    }
+                    let encoded = base64::engine::general_purpose::STANDARD
+                        .encode(format!("{username}:{password}"));
+                    (AUTHORIZATION, format!("Basic {encoded}"))
+                }
             };
             let mut value = HeaderValue::from_str(&value).map_err(|_| Error::Invalid)?;
             value.set_sensitive(true);

@@ -9,7 +9,6 @@ mod subscriptions;
 pub use subscriptions::*;
 mod tracks;
 use crate::{LibraryError, TroveLibrary, TroveMediaSession};
-use base64::Engine;
 use host::installation::{Authentication, Installations, Installed as Active, Receipt};
 pub use offline::TroveOfflineDownload;
 use rust_runtime::BoxStream;
@@ -125,10 +124,7 @@ impl MediaPluginAccess {
             Self::Basic { username, password }
                 if !username.is_empty() && !username.contains(':') && !password.is_empty() =>
             {
-                Ok(host::Credential::Basic(
-                    base64::engine::general_purpose::STANDARD
-                        .encode(format!("{username}:{password}")),
-                ))
+                Ok(host::Credential::Basic { username, password })
             }
             _ => Err(LibraryError::InvalidInput),
         }
@@ -269,6 +265,7 @@ struct Browser {
     sessions: Vec<std::sync::Weak<weft_media::MediaSession>>,
     parents: Vec<ParentPage>,
     next: u64,
+    trials: BTreeMap<String, weft_core::CancellationToken>,
     installed: BTreeMap<String, Installed>,
     inactive: BTreeMap<String, Receipt>,
     revision: u64,
@@ -284,6 +281,7 @@ impl Browser {
     fn activate(&mut self, active: Active) {
         let mut info: MediaPluginInfo = (&active.info).into();
         info.key.clone_from(&active.key);
+        info.name = format!("{} · {}", info.name, active.label);
         self.inactive.remove(&active.key);
         if self.selected.as_ref() == Some(&active.key) {
             self.clear();
@@ -356,7 +354,7 @@ impl Browser {
                 .map(|r| MediaPluginInfo {
                     key: r.key.clone(),
                     id: r.id.clone(),
-                    name: r.id.clone(),
+                    name: format!("{} · {}", r.id, r.instance),
                     version: r.version.clone(),
                     digest: r.digest.clone(),
                     base: Some(r.base.clone()),
@@ -593,8 +591,6 @@ impl TroveMediaBrowser {
         grant: MediaPluginGrant,
         trial_title: String,
     ) -> Result<String, LibraryError> {
-        let guard = self.store().await?;
-        let store = guard.as_ref().ok_or(LibraryError::Closed)?;
         let info = preview.info();
         let trial = if info.capabilities.iter().any(|s| s == "catalog") {
             if trial_title.is_empty() {
@@ -625,16 +621,50 @@ impl TroveMediaBrowser {
             allow_post: grant.allow_post,
             scraper_id: grant.scraper_id,
         };
-        let active = store.install(package, approval, credential, trial).await?;
-        let key = active.key.clone();
-        let mut b = self.lock();
-        b.begin()?;
-        b.activate(active);
-        b.publish(&self.tx);
-        Ok(key)
+        let key = approval.account_key(&info.id, credential.as_ref())?;
+        let stop = weft_core::CancellationToken::new();
+        let _cancel = stop.clone().drop_guard();
+        {
+            let mut state = self.lock();
+            if state.closed {
+                return Err(LibraryError::Closed);
+            }
+            if state.trials.contains_key(&key) {
+                return Err(LibraryError::Busy);
+            }
+            state.trials.insert(key.clone(), stop.clone());
+        }
+        // The owner drains the trial even if the Swift observer disappears.
+        // Only opening the local store needs the global lock.
+        let owner = self.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let _admission = owner.authority.enter().await?;
+                let store = owner.store().await?.clone().ok_or(LibraryError::Closed)?;
+                let active = store
+                    .install_until(package, approval, credential, trial, stop.cancelled())
+                    .await?;
+                let mut b = owner.lock();
+                b.begin()?;
+                if !active.source.is_active() {
+                    return Err(LibraryError::Cancelled);
+                }
+                b.activate(active);
+                b.publish(&owner.tx);
+                Ok(key.clone())
+            }
+            .await;
+            owner.lock().trials.remove(&key);
+            result
+        })
+        .await
+        .map_err(|_| LibraryError::Worker)?
     }
 
     pub async fn disable(&self, id: String) -> Result<(), LibraryError> {
+        if let Some(stop) = self.lock().trials.get(&id) {
+            stop.cancel();
+        }
         let guard = self.store().await?;
         let store = guard.as_ref().ok_or(LibraryError::Closed)?;
         store.disable(&id).await?;
@@ -841,7 +871,13 @@ impl TroveMediaBrowser {
     pub(crate) async fn drain(&self) -> bool {
         self.shutdown
             .get_or_init(|| {
-                self.lock().closed = true;
+                {
+                    let mut state = self.lock();
+                    state.closed = true;
+                    for stop in state.trials.values() {
+                        stop.cancel();
+                    }
+                }
                 let owner = self.clone();
                 weft_core::task::Owned::observe(async move { owner.finish_close().await }, || false)
             })
@@ -850,6 +886,7 @@ impl TroveMediaBrowser {
     }
 
     async fn finish_close(&self) -> bool {
+        *self.authority.0.write().await = true;
         let mut store = self.store.lock().await;
         let (plugins, sessions) = {
             let mut b = self.lock();
@@ -860,7 +897,6 @@ impl TroveMediaBrowser {
             b.publish(&self.tx);
             (plugins, std::mem::take(&mut b.sessions))
         };
-        *self.authority.0.write().await = true;
         let mut clean = self.subscriptions.shutdown().await.is_ok();
         for plugin in plugins.into_values() {
             plugin.source.disable().await;
