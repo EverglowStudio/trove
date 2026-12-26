@@ -15,6 +15,47 @@ use tokio::{
 use trove_ffi::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_catalog_work_stays_off_the_swift_polling_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = TroveLibrary::initialize_local(
+        dir.path().join("host").display().to_string(),
+        "default".into(),
+    )
+    .await
+    .unwrap();
+    let browser = TroveMediaBrowser::new(library.clone());
+    let app = TroveUiApp::from_library(library.clone(), "phone".into(), None).unwrap();
+    let sidebar = app.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let ui = browser.clone();
+    // Poll from a foreign executor with the same stack budget as the iOS
+    // cooperative worker that crashed while opening an empty library.
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            runtime.block_on(async move {
+                let feeds = ui.subscriptions();
+                feeds.start_scheduler().await.unwrap();
+                assert!(feeds.snapshot().scheduler_running);
+                assert!(feeds.snapshot().subscriptions.is_empty());
+                let views = sidebar.list_views_json().await.unwrap();
+                let lists: serde_json::Value = serde_json::from_str(&views).unwrap();
+                assert!(!lists["builtin"].as_array().unwrap().is_empty());
+                ui.downloads().await.unwrap();
+                ui.metadata_priority().await.unwrap();
+                feeds.stop_scheduler().await.unwrap();
+                assert!(!feeds.snapshot().scheduler_running);
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    browser.close().await;
+    assert!(app.close().await.clean);
+    assert!(library.close().await.media_drained);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_grant_survives_reopen_without_network() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("host").display().to_string();

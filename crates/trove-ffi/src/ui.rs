@@ -365,6 +365,35 @@ struct ViewListEnvelope {
     persisted: Vec<ViewRecord>,
 }
 
+impl ViewListEnvelope {
+    async fn load(library: &Library) -> Result<String, UiFfiError> {
+        let persisted = match list_persisted_views(library).await {
+            Ok(records) => records,
+            Err(err)
+                if matches!(
+                    err.code,
+                    ErrorCode::NotFound | ErrorCode::FailedPrecondition
+                ) =>
+            {
+                Vec::new()
+            }
+            Err(err) => return Err(UiFfiError::from(err)),
+        };
+        let mut builtin = app_builtin_views_with_refs(
+            &AppBuiltinMountRefs::default(),
+            CANONICAL_BUILTIN_SIMILAR_SEED.to_owned(),
+        );
+        for preset in &mut builtin {
+            if let Some(alias) = BuiltinViewAlias::from_alias(&preset.id) {
+                let resolved = resolve_view_reference(library, alias.canonical_id()).await?;
+                preset.spec = resolved.spec;
+            }
+        }
+        serde_json::to_string(&ViewListEnvelope { builtin, persisted })
+            .map_err(UiFfiError::serialization)
+    }
+}
+
 #[derive(Serialize)]
 struct ResolvedViewReferenceWire {
     view_id: String,
@@ -4637,33 +4666,19 @@ impl TroveUiApp {
     /// Resolves every built-in preset strictly through `trove_ui::driver::resolve_view_reference`
     /// so user-created views with matching names or sources can NEVER hijack canonical built-in IDs.
     pub async fn list_views_json(&self) -> Result<String, UiFfiError> {
-        let _guard = self.registry.enter_factory(&self.library)?;
+        let guard = self.registry.enter_factory(&self.library)?;
         self.coordinator.verify_library_pairing_ffi().await?;
-        let persisted = match list_persisted_views(&self.core_library).await {
-            Ok(records) => records,
-            Err(err)
-                if matches!(
-                    err.code,
-                    ErrorCode::NotFound | ErrorCode::FailedPrecondition
-                ) =>
-            {
-                Vec::new()
-            }
-            Err(err) => return Err(UiFfiError::from(err)),
-        };
-        let mut builtin = app_builtin_views_with_refs(
-            &AppBuiltinMountRefs::default(),
-            CANONICAL_BUILTIN_SIMILAR_SEED.to_owned(),
-        );
-        for preset in &mut builtin {
-            if let Some(alias) = BuiltinViewAlias::from_alias(&preset.id) {
-                let resolved =
-                    resolve_view_reference(&self.core_library, alias.canonical_id()).await?;
-                preset.spec = resolved.spec;
-            }
-        }
-        serde_json::to_string(&ViewListEnvelope { builtin, persisted })
-            .map_err(UiFfiError::serialization)
+        // A local SQL query can exceed the Swift cooperative executor's stack.
+        // Keep factory admission until the Rust task (including cancellation) exits.
+        let library = self.core_library.clone();
+        let task = rust_runtime::spawn(async move {
+            let _guard = guard;
+            Box::pin(ViewListEnvelope::load(&library)).await
+        });
+        let _cancel = task.cancellation_token().drop_guard();
+        task.wait().await.map_err(|_| UiFfiError::Internal {
+            message: "view list task stopped".into(),
+        })?
     }
 
     /// Query `CatalogSearch/Readiness` over the active library connection and return JSON.
