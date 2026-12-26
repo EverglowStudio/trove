@@ -728,7 +728,7 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
                 )
                 routes = RouteOpsSnapshot(
                     nodeId: routes.nodeId, catalog: cat, providerOverrides: routes.providerOverrides,
-                    frozenRunRoutes: routes.frozenRunRoutes, refreshingSubscriptions: routes.refreshingSubscriptions,
+                    frozenActiveRoutes: routes.frozenActiveRoutes, refreshingSubscriptions: routes.refreshingSubscriptions,
                     loading: false, lastError: nil, closed: false
                 )
 
@@ -753,7 +753,7 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
                     )
                     routes = RouteOpsSnapshot(
                         nodeId: routes.nodeId, catalog: cat, providerOverrides: routes.providerOverrides,
-                        frozenRunRoutes: routes.frozenRunRoutes, refreshingSubscriptions: Array(refreshing),
+                        frozenActiveRoutes: routes.frozenActiveRoutes, refreshingSubscriptions: Array(refreshing),
                         loading: false, lastError: nil, closed: false
                     )
                 }
@@ -772,7 +772,7 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
                     )
                     routes = RouteOpsSnapshot(
                         nodeId: routes.nodeId, catalog: cat, providerOverrides: routes.providerOverrides,
-                        frozenRunRoutes: routes.frozenRunRoutes, refreshingSubscriptions: routes.refreshingSubscriptions,
+                        frozenActiveRoutes: routes.frozenActiveRoutes, refreshingSubscriptions: routes.refreshingSubscriptions,
                         loading: false, lastError: nil, closed: false
                     )
                 }
@@ -792,7 +792,7 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
                     // Frozen run routes remain STRICTLY UNTOUCHED!
                     routes = RouteOpsSnapshot(
                         nodeId: routes.nodeId, catalog: routes.catalog, providerOverrides: overrides,
-                        frozenRunRoutes: routes.frozenRunRoutes, frozenActiveRoutes: routes.frozenActiveRoutes,
+                        frozenActiveRoutes: routes.frozenActiveRoutes,
                         refreshingSubscriptions: routes.refreshingSubscriptions,
                         loading: false, lastError: nil, closed: false
                     )
@@ -804,7 +804,7 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
                     overrides.removeValue(forKey: providerId)
                     routes = RouteOpsSnapshot(
                         nodeId: routes.nodeId, catalog: routes.catalog, providerOverrides: overrides,
-                        frozenRunRoutes: routes.frozenRunRoutes, frozenActiveRoutes: routes.frozenActiveRoutes,
+                        frozenActiveRoutes: routes.frozenActiveRoutes,
                         refreshingSubscriptions: routes.refreshingSubscriptions,
                         loading: false, lastError: nil, closed: false
                     )
@@ -1967,6 +1967,23 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
 
     // MARK: - P4 Routes Contracts (C04)
 
+    func testRoutesSnapshotRequiresExplicitFrozenActiveRoutesAfterRelease() throws {
+        let snapshot = RouteOpsSnapshot(frozenActiveRoutes: ["run-9": .node(nodeId: "edge-jp-1")])
+        let data = try JSONEncoder().encode(snapshot)
+        var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(payload.keys.filter { $0.hasPrefix("frozen_") }, ["frozen_active_routes"])
+        XCTAssertEqual(try JSONDecoder().decode(RouteOpsSnapshot.self, from: data).frozenActiveRoutes,
+                       snapshot.frozenActiveRoutes)
+
+        payload["frozen_active_routes"] = [String: Any]()
+        let released = try JSONSerialization.data(withJSONObject: payload)
+        XCTAssertTrue(try JSONDecoder().decode(RouteOpsSnapshot.self, from: released).frozenActiveRoutes.isEmpty)
+
+        payload.removeValue(forKey: "frozen_active_routes")
+        let incomplete = try JSONSerialization.data(withJSONObject: payload)
+        XCTAssertThrowsError(try JSONDecoder().decode(RouteOpsSnapshot.self, from: incomplete))
+    }
+
     func testRoutesWriteOnlyUrlClearedNeverRenderedPrecedenceAndFrozenActiveRoute() async throws {
         let initialRoutes = RouteOpsSnapshot(
             nodeId: "nas-node-1",
@@ -1980,7 +1997,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
                 pools: [RoutePoolDisplay(id: "pool-fast", nodeIds: ["edge-jp-1"], selectedNode: "edge-jp-1")]
             ),
             providerOverrides: [:],
-            frozenRunRoutes: ["run-inflight-9": .node(nodeId: "edge-jp-1")]
+            frozenActiveRoutes: ["run-inflight-9": .node(nodeId: "edge-jp-1")]
         )
         let mgmtSnap = ManagementSnapshot(
             subscriptions: SubscriptionOpsSnapshot(groups: [

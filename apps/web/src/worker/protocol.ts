@@ -846,7 +846,6 @@ export function createInitialRoutesSnapshot(nodeId = "web-worker"): RouteOpsSnap
       pools: [],
     },
     provider_overrides: {},
-    frozen_run_routes: {},
     frozen_active_routes: {},
     refreshing_subscriptions: [],
     loading: false,

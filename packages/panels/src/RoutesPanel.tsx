@@ -7,7 +7,6 @@ import {
   selectValueToRouteChoice,
 } from "./format.ts";
 import type {
-  RouteChoiceValue,
   RouteOpsIntent,
   RouteOpsSnapshot,
   RoutePoolDisplay,
@@ -122,16 +121,10 @@ export function RoutesPanel(props: RoutesPanelProps) {
       .map(([provider_id, label]) => ({ provider_id, label }));
   }, [providers, snapshot.provider_overrides, snapshot.source_overrides]);
 
-  const mergedFrozenRoutes = useMemo<ReadonlyArray<readonly [string, RouteChoiceValue]>>(() => {
-    const merged = new Map<string, RouteChoiceValue>();
-    for (const [k, v] of Object.entries(snapshot.frozen_run_routes ?? {})) {
-      merged.set(k, v);
-    }
-    for (const [k, v] of Object.entries(snapshot.frozen_active_routes ?? {})) {
-      merged.set(k, v);
-    }
-    return Array.from(merged.entries()).sort(([a], [b]) => a.localeCompare(b));
-  }, [snapshot.frozen_active_routes, snapshot.frozen_run_routes]);
+  const frozenActiveRoutes = useMemo(
+    () => Object.entries(snapshot.frozen_active_routes).sort(([a], [b]) => a.localeCompare(b)),
+    [snapshot.frozen_active_routes],
+  );
 
   const openPoolEditor = (pool?: RoutePoolDisplay) => {
     if (pool) {
@@ -677,15 +670,15 @@ export function RoutesPanel(props: RoutesPanelProps) {
 
       {/* 5. Frozen Active Run Routes Indicator */}
       <div className="trove-editor-section" data-testid="route-frozen-active-runs">
-        <h4>Frozen active run routes ({mergedFrozenRoutes.length})</h4>
-        {mergedFrozenRoutes.length === 0 ? (
+        <h4>Frozen active run routes ({frozenActiveRoutes.length})</h4>
+        {frozenActiveRoutes.length === 0 ? (
           <div className="trove-disabled-reason">
             No in-flight runs with frozen routes. Active runs retain their launch route even if
             overrides change.
           </div>
         ) : (
           <div className="trove-chips">
-            {mergedFrozenRoutes.map(([runId, route]) => (
+            {frozenActiveRoutes.map(([runId, route]) => (
               <span
                 key={runId}
                 className="trove-chip"

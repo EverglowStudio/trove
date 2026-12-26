@@ -222,10 +222,7 @@ pub struct RouteOpsSnapshot {
     pub node_id: String,
     pub catalog: RouteCatalogSnapshot,
     pub provider_overrides: BTreeMap<String, RouteChoiceValue>,
-    /// Frozen active routes for in-flight runs; immune to subsequent config/override edits!
-    pub frozen_run_routes: BTreeMap<String, RouteChoiceValue>,
-    /// Canonical alias exposing live frozen active routes for in-flight runs (Wave 3B P1 #13).
-    #[serde(default)]
+    /// In-flight routes remain frozen across configuration and override edits.
     pub frozen_active_routes: BTreeMap<String, RouteChoiceValue>,
     pub refreshing_subscriptions: BTreeSet<String>,
     pub loading: bool,
@@ -550,7 +547,7 @@ pub struct RouteOps {
     workspace_id: String,
     catalog: RouteCatalogSnapshot,
     provider_overrides: BTreeMap<String, RouteChoiceValue>,
-    frozen_run_routes: BTreeMap<String, RouteChoiceValue>,
+    frozen_active_routes: BTreeMap<String, RouteChoiceValue>,
     refreshing_subscriptions: BTreeSet<String>,
     node_scope: rust_state::Scope<String>,
     list_slot: Option<TaskId>,
@@ -570,7 +567,7 @@ impl RouteOps {
             workspace_id: workspace_id.into(),
             catalog: RouteCatalogSnapshot::default(),
             provider_overrides: BTreeMap::new(),
-            frozen_run_routes: BTreeMap::new(),
+            frozen_active_routes: BTreeMap::new(),
             refreshing_subscriptions: BTreeSet::new(),
             node_scope: rust_state::Scope::default(),
             list_slot: None,
@@ -627,7 +624,7 @@ impl RouteOps {
 
     /// Look up the frozen active route for an in-flight run (unaffected by subsequent edits!).
     pub fn active_route_for_run(&self, run_command_id: &str) -> Option<&RouteChoiceValue> {
-        self.frozen_run_routes.get(run_command_id)
+        self.frozen_active_routes.get(run_command_id)
     }
 }
 
@@ -718,8 +715,7 @@ impl Feature for RouteOps {
             node_id: self.node_id.clone(),
             catalog,
             provider_overrides: self.provider_overrides.clone(),
-            frozen_run_routes: self.frozen_run_routes.clone(),
-            frozen_active_routes: self.frozen_run_routes.clone(),
+            frozen_active_routes: self.frozen_active_routes.clone(),
             refreshing_subscriptions: self.refreshing_subscriptions.clone(),
             loading: self.loading,
             last_error: self.last_error.clone(),
@@ -872,7 +868,7 @@ impl Feature for RouteOps {
                 }
                 RouteOpsIntent::SetProviderOverride { provider_id, route } => {
                     // Persists override via ManagementBackend; ONLY affects future commands and
-                    // NEVER mutates `frozen_run_routes` (C04, Wave 3B P1 #13)!
+                    // NEVER mutates `frozen_active_routes` (C04, Wave 3B P1 #13)!
                     let persisted_route = match route {
                         RouteChoiceValue::Inherit => None,
                         other => Some(other.clone()),
@@ -904,16 +900,16 @@ impl Feature for RouteOps {
                     run_command_id,
                     route,
                 } => {
-                    self.frozen_run_routes
+                    self.frozen_active_routes
                         .entry(run_command_id.clone())
                         .or_insert_with(|| route.clone());
                 }
                 RouteOpsIntent::ReleaseRunRoute { run_command_id } => {
-                    self.frozen_run_routes.remove(run_command_id);
+                    self.frozen_active_routes.remove(run_command_id);
                 }
                 RouteOpsIntent::SyncFrozenActiveRoutes { active_routes } => {
                     for (run_id, route) in active_routes {
-                        self.frozen_run_routes
+                        self.frozen_active_routes
                             .entry(run_id.clone())
                             .or_insert_with(|| route.clone());
                     }
@@ -959,7 +955,7 @@ impl Feature for RouteOps {
                         }
                         if let Some(frozen) = frozen_active_routes {
                             for (run_id, route) in frozen {
-                                self.frozen_run_routes
+                                self.frozen_active_routes
                                     .entry(run_id.clone())
                                     .or_insert_with(|| route.clone());
                             }

@@ -690,7 +690,6 @@ function makeBaseBackend(overrides: {
             node_id: nId,
             catalog: null,
             provider_overrides: {},
-            frozen_run_routes: {},
             frozen_active_routes: {},
             refreshing_subscriptions: [],
             loading: false,

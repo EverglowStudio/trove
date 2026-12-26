@@ -179,7 +179,7 @@ function createInitialRoutesSnapshot(): RouteOpsSnapshot {
   return {
     node_id: "",
     catalog: { generation: 0, direct_enabled: true, active_leases: 0, queued_leases: 0, closed: false, candidate_pending: false, failure: null, subscriptions: [], nodes: [], pools: [] },
-    provider_overrides: {}, frozen_run_routes: {}, refreshing_subscriptions: [], loading: false, last_error: null, closed: false,
+    provider_overrides: {}, frozen_active_routes: {}, refreshing_subscriptions: [], loading: false, last_error: null, closed: false,
   };
 }
 

@@ -219,7 +219,7 @@ final class RoutesViewController: UIViewController {
         renderNodes(routes)
         renderPools(routes)
         renderProviderOverrides(routes: routes, subscriptions: mgmt.subscriptions)
-        renderFrozenRunRoutes(routes)
+        renderFrozenActiveRoutes(routes)
     }
 
     /// Rebuilds explicit feed fetch route choices: ONLY `Direct` (when `directEnabled`) + enabled route nodes (NEVER `.local`!) (3B-P0-2).
@@ -482,10 +482,9 @@ final class RoutesViewController: UIViewController {
         }
     }
 
-    private func renderFrozenRunRoutes(_ routes: RouteOpsSnapshot) {
+    private func renderFrozenActiveRoutes(_ routes: RouteOpsSnapshot) {
         frozenRunsListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        // 3B-P1-13: Render Rust-populated `frozenActiveRoutes` authoritatively.
-        let frozen = !routes.frozenActiveRoutes.isEmpty ? routes.frozenActiveRoutes : routes.frozenRunRoutes
+        let frozen = routes.frozenActiveRoutes
         if frozen.isEmpty {
             frozenRunsListStack.addArrangedSubview(makeEmptyLabel("No active runs with frozen route snapshots."))
             return

@@ -361,9 +361,6 @@ function makeRoutesSnap(overrides: Partial<RouteOpsSnapshot> = {}): RouteOpsSnap
     provider_overrides: {
       "provider.alpha": { kind: "pool", pool_id: "pool-jp" },
     },
-    frozen_run_routes: {
-      "run-active-77": { kind: "node", node_id: "rn-tokyo" },
-    },
     frozen_active_routes: {
       "run-active-77": { kind: "node", node_id: "rn-tokyo" },
     },

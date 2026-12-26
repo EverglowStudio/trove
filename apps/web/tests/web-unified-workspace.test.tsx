@@ -1134,7 +1134,6 @@ function makeFullAppleParityBackend(options: {
               pools: [],
             },
             provider_overrides: {},
-            frozen_run_routes: {},
             frozen_active_routes: {},
             refreshing_subscriptions: [],
             loading: false,
@@ -1741,6 +1740,16 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
 // ---------------------------------------------------------------------------
 
 describe("Management bridge fail-closed gating, secret isolation, and claim-vs-close race safety", () => {
+  it("projects one frozen route map and requires an explicit empty map after release", () => {
+    const active = { "run-9": { kind: "node", node_id: "rn-1" } };
+    for (const routes of [active, {}]) {
+      const { snapshot } = parseAndSanitizeRoutesSnapshot(JSON.stringify({ frozen_active_routes: routes }));
+      expect(Object.keys(snapshot).filter((key) => key.startsWith("frozen_"))).toEqual(["frozen_active_routes"]);
+      expect(snapshot.frozen_active_routes).toEqual(routes);
+    }
+    expect(() => parseAndSanitizeRoutesSnapshot("{}")).toThrow(TypeError);
+  });
+
   it("enforces fail-closed OPFS-only / read-only / insecure-endpoint gating and NEVER leaks write-only URLs or import payloads into snapshots or errors", async () => {
     // 1. Endpoint validation rejects non-loopback HTTP & embedded credentials; allows HTTPS & loopback HTTP
     expect(validateRemoteManagementEndpoint("https://nas.example.test").ok).toBe(true);
@@ -1835,7 +1844,6 @@ describe("Management bridge fail-closed gating, secret isolation, and claim-vs-c
             pools: [],
           },
           provider_overrides: {},
-          frozen_run_routes: {},
           frozen_active_routes: {},
           refreshing_subscriptions: [],
           loading: false,

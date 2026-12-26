@@ -1092,8 +1092,7 @@ export interface RouteOpsSnapshot {
   readonly catalog: RouteCatalogSnapshot;
   readonly provider_overrides: Readonly<Record<string, RouteChoiceValue>>;
   readonly source_overrides?: readonly SourceRouteOverride[];
-  readonly frozen_run_routes: Readonly<Record<string, RouteChoiceValue>>;
-  readonly frozen_active_routes?: Readonly<Record<string, RouteChoiceValue>>;
+  readonly frozen_active_routes: Readonly<Record<string, RouteChoiceValue>>;
   readonly refreshing_subscriptions: readonly string[];
   readonly loading: boolean;
   readonly last_error?: UiError | null;

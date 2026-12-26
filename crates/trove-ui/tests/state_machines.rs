@@ -3158,11 +3158,25 @@ fn management_route_ops_write_only_precedence_and_frozen_runs() {
         route: RouteChoiceValue::Direct,
     });
     assert_eq!(
-        after_override.view.frozen_run_routes["run-9"],
+        after_override.view.frozen_active_routes["run-9"],
         RouteChoiceValue::Node {
             node_id: "rn-1".into()
         }
     );
+    let wire = serde_json::to_value(&after_override.view).unwrap();
+    let frozen_fields: Vec<_> = wire
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .filter(|key| key.starts_with("frozen_"))
+        .collect();
+    assert_eq!(frozen_fields, ["frozen_active_routes"]);
+    let released = store.send(RouteOpsIntent::ReleaseRunRoute {
+        run_command_id: "run-9".into(),
+    });
+    let wire = serde_json::to_value(&released.view).unwrap();
+    assert_eq!(wire["frozen_active_routes"], json!({}));
 }
 
 // ============================================================================

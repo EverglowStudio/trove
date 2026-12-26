@@ -5997,7 +5997,6 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
     let nodeId: String
     let catalog: RouteCatalogSnapshot
     let providerOverrides: [String: RouteChoiceValue]
-    let frozenRunRoutes: [String: RouteChoiceValue]
     let frozenActiveRoutes: [String: RouteChoiceValue]
     let refreshingSubscriptions: [String]
     let loading: Bool
@@ -6008,7 +6007,6 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
         case nodeId = "node_id"
         case catalog
         case providerOverrides = "provider_overrides"
-        case frozenRunRoutes = "frozen_run_routes"
         case frozenActiveRoutes = "frozen_active_routes"
         case refreshingSubscriptions = "refreshing_subscriptions"
         case loading
@@ -6020,8 +6018,7 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
         nodeId: String = "local",
         catalog: RouteCatalogSnapshot = .init(),
         providerOverrides: [String: RouteChoiceValue] = [:],
-        frozenRunRoutes: [String: RouteChoiceValue] = [:],
-        frozenActiveRoutes: [String: RouteChoiceValue]? = nil,
+        frozenActiveRoutes: [String: RouteChoiceValue] = [:],
         refreshingSubscriptions: [String] = [],
         loading: Bool = false,
         lastError: UiError? = nil,
@@ -6030,8 +6027,7 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
         self.nodeId = nodeId
         self.catalog = catalog
         self.providerOverrides = providerOverrides
-        self.frozenRunRoutes = frozenRunRoutes
-        self.frozenActiveRoutes = frozenActiveRoutes ?? frozenRunRoutes
+        self.frozenActiveRoutes = frozenActiveRoutes
         self.refreshingSubscriptions = refreshingSubscriptions
         self.loading = loading
         self.lastError = lastError
@@ -6043,10 +6039,7 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
         nodeId = try c.decode(String.self, forKey: .nodeId)
         catalog = try c.decodeIfPresent(RouteCatalogSnapshot.self, forKey: .catalog) ?? .init()
         providerOverrides = try c.decodeIfPresent([String: RouteChoiceValue].self, forKey: .providerOverrides) ?? [:]
-        let legacyFrozen = try c.decodeIfPresent([String: RouteChoiceValue].self, forKey: .frozenRunRoutes) ?? [:]
-        let canonicalFrozen = try c.decodeIfPresent([String: RouteChoiceValue].self, forKey: .frozenActiveRoutes) ?? legacyFrozen
-        frozenRunRoutes = legacyFrozen.isEmpty ? canonicalFrozen : legacyFrozen
-        frozenActiveRoutes = canonicalFrozen.isEmpty ? legacyFrozen : canonicalFrozen
+        frozenActiveRoutes = try c.decode([String: RouteChoiceValue].self, forKey: .frozenActiveRoutes)
         refreshingSubscriptions = try c.decodeIfPresent([String].self, forKey: .refreshingSubscriptions) ?? []
         loading = try c.decodeIfPresent(Bool.self, forKey: .loading) ?? false
         lastError = try c.decodeIfPresent(UiError.self, forKey: .lastError)

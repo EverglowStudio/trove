@@ -785,7 +785,7 @@ fn catalog_cannot_roll_back_and_node_switch_invalidates_in_flight_mutations() {
     assert_eq!(failed.metrics, [RouteOpsMetric::RouteError]);
     assert_eq!(failed.view.catalog.generation, 4);
     assert_eq!(
-        failed.view.frozen_run_routes["run"],
+        failed.view.frozen_active_routes["run"],
         RouteChoiceValue::Direct
     );
     assert!(
