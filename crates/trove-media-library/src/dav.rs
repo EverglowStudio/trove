@@ -2,7 +2,10 @@
 //! issues requests. Keep the original href and validator inside the native handle.
 use super::{Episode, Error, Opened, Result, Source, Transport, validate_label};
 use quick_xml::{NsReader, escape::resolve_xml_entity, events::Event, name::ResolveResult};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use url::Url;
 use weft_media::SourceIdentity;
 
@@ -24,6 +27,12 @@ struct File {
 }
 
 impl DavEntry {
+    /// Access companion tracks for a file. Use DavEntry::open for playback
+    /// so the original is checked against the listing's validators.
+    pub fn episode(&self) -> Option<&super::Episode> {
+        self.file.as_ref().map(|file| &file.episode)
+    }
+
     /// Probe the original through the normal versioned media transport. If the
     /// listing supplied a validator or size it must still match the first 206.
     pub async fn open(&self) -> Result<Opened> {
@@ -263,7 +272,61 @@ fn listing(
     if !collection_seen && entries.is_empty() {
         return Err(Error::Invalid);
     }
+    associate_tracks(&mut entries);
     Ok(entries)
+}
+
+// Match only direct siblings from this validated listing. Keep the server's
+// original URLs, including its escaping. Display labels are not identities.
+fn associate_tracks(entries: &mut [DavEntry]) {
+    #[derive(Default)]
+    struct Group<'a> {
+        videos: Vec<&'a mut Episode>,
+        subtitles: Vec<&'a Url>,
+        comments: Vec<&'a Url>,
+    }
+
+    let mut groups = HashMap::<&str, Group<'_>>::new();
+    for entry in entries {
+        let Some(file) = &mut entry.file else {
+            continue;
+        };
+        let leaf = entry.path.rsplit('/').next().unwrap_or_default();
+        let Some((stem, ext)) = leaf.rsplit_once('.') else {
+            continue;
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        let episode = &mut file.episode;
+        match ext.to_ascii_lowercase().as_str() {
+            // Same video suffixes as the native directory reader.
+            "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "mpeg" | "mpg" | "ts" | "m2ts"
+            | "ogv" => groups.entry(stem).or_default().videos.push(episode),
+            "srt" => groups
+                .entry(stem)
+                .or_default()
+                .subtitles
+                .extend(episode.stream.as_ref()),
+            "xml" => groups
+                .entry(stem)
+                .or_default()
+                .comments
+                .extend(episode.stream.as_ref()),
+            _ => (),
+        }
+    }
+    for mut group in groups.into_values() {
+        let [video] = group.videos.as_mut_slice() else {
+            continue;
+        };
+        if let [url] = group.subtitles.as_slice() {
+            video.subtitle = Some((*url).clone());
+        }
+        if let [url] = group.comments.as_slice() {
+            video.danmaku = Some((*url).clone());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -496,6 +559,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ambiguous_and_lookalike_companions_are_not_selected() {
+        let owner = source("http://127.0.0.1:1/media/", true);
+        let parent = collection(&owner.http, "").unwrap();
+        let rows = [
+            "one.mp4",
+            "one.mkv",
+            "one.xml",
+            "one.srt",
+            "two.mov",
+            "two.srt",
+            "two.SRT",
+            "two.xml",
+            "three.webm",
+            "three.XML",
+            "three.xml",
+            "three.srt",
+            "four.mp4",
+            "four.zh.srt",
+            "Four.xml",
+            "four.xml/",
+            "four.mp4.srt",
+            "five.jpg",
+            "five.srt",
+            "five.xml",
+        ]
+        .map(|href| row(href, "<D:displayname>four.srt</D:displayname>"))
+        .concat();
+        let entries = listing(&owner, &parent, "", document(&rows).as_bytes()).unwrap();
+        for entry in &entries {
+            let Some(episode) = entry.episode() else {
+                assert!(entry.is_dir);
+                assert_eq!(entry.path, "four.xml");
+                continue;
+            };
+            assert_eq!(episode.subtitle.is_some(), entry.path == "three.webm");
+            assert_eq!(episode.danmaku.is_some(), entry.path == "two.mov");
+        }
+    }
+
+    #[tokio::test]
     async fn nested_original_uses_propfind_then_pinned_byte_ranges() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/media", listener.local_addr().unwrap());
@@ -505,7 +608,7 @@ mod tests {
             let original = format!("{folder}ep%231%3F.mp4");
             let collection = "<D:resourcetype><D:collection/></D:resourcetype>";
             let file = "<D:resourcetype/><D:getcontentlength>4</D:getcontentlength><D:getetag>&quot;v1&quot;</D:getetag><D:displayname>A &amp; B</D:displayname>";
-            for i in [0, 0, 1, 2, 3, 4, 5] {
+            for i in [0, 0, 1, 2, 3, 4, 5, 6, 7] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut raw = Vec::new();
                 while !raw.ends_with(b"\r\n\r\n") {
@@ -531,6 +634,10 @@ mod tests {
                         row(folder, collection)
                     } else {
                         row("ep%231%3F.mp4", file)
+                            + &row("ep%231%3F.SrT", "<D:displayname>other.srt</D:displayname>")
+                            + &row("ep%231%3f.xml", "<D:displayname>other.xml</D:displayname>")
+                            + &row("other.srt", "<D:displayname>ep#1?.srt</D:displayname>")
+                            + &row("other.xml", "<D:displayname>ep#1?.xml</D:displayname>")
                     };
                     (
                         "207 Multi-Status",
@@ -538,6 +645,20 @@ mod tests {
                         document(&(row(path, collection) + &member)),
                     )
                 } else if i == 5 {
+                    assert_eq!(request, format!("GET {folder}ep%231%3F.SrT HTTP/1.1"));
+                    (
+                        "200 OK",
+                        String::new(),
+                        "1\n00:00:00,000 --> 00:00:01,000\nHello\n".into(),
+                    )
+                } else if i == 6 {
+                    assert_eq!(request, format!("GET {folder}ep%231%3f.xml HTTP/1.1"));
+                    (
+                        "200 OK",
+                        String::new(),
+                        "<i><d p='1,1,25,0'>Hi</d></i>".into(),
+                    )
+                } else if i == 7 {
                     ("403 Forbidden", String::new(), String::new())
                 } else {
                     assert_eq!(request, format!("GET {original} HTTP/1.1"));
@@ -568,10 +689,11 @@ mod tests {
         let dirs = owner.dav_list("").await.unwrap();
         assert_eq!(dirs.len(), 1);
         assert!(dirs[0].is_dir);
+        assert!(dirs[0].episode().is_none());
         assert_eq!(dirs[0].path, "剧 +%");
         assert!(matches!(dirs[0].open().await, Err(Error::Unsupported)));
         let files = owner.dav_list(&dirs[0].path).await.unwrap();
-        assert_eq!(files.len(), 1);
+        assert_eq!(files.len(), 5);
         let entry = &files[0];
         assert_eq!(entry.path, "剧 +%/ep#1?.mp4");
         assert_eq!(entry.name, "A & B");
@@ -589,9 +711,23 @@ mod tests {
         drop(read);
         assert!(session.close().await.unwrap().first_error.is_none());
         assert!(matches!(entry.open().await, Err(Error::Unversioned)));
+        let episode = entry.episode().unwrap();
+        assert_eq!(
+            episode.subtitle().await.unwrap().unwrap(),
+            "1\n00:00:00,000 --> 00:00:01,000\nHello\n"
+        );
+        let track = episode.sidecar("clip").await.unwrap().unwrap();
+        let mut timeline = crate::timeline::Timeline::new("clip").unwrap();
+        timeline.set_track(track, 0).unwrap();
+        assert_eq!(timeline.range("clip", 0, u64::MAX).unwrap()[0].text, "Hi");
         assert!(matches!(owner.dav_list("").await, Err(Error::Login)));
         server.await.unwrap();
         slot.disable().await;
         assert!(matches!(entry.open().await, Err(Error::Disabled)));
+        assert!(matches!(episode.subtitle().await, Err(Error::Disabled)));
+        assert!(matches!(
+            episode.sidecar("clip").await,
+            Err(Error::Disabled)
+        ));
     }
 }
