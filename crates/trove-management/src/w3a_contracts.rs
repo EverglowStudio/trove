@@ -2937,6 +2937,25 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
     // Mirror Case (b): Two valid associations (`memberships` + `following`) on acc_a pointing to
     // creator/two-bind -> removing from `following` keeps it enabled; removing last binding pauses & drains!
     let two_target = "creator/two-bind";
+    // Queue the pre-barrier BEFORE exposing `two_target` to the live background scheduler so
+    // an early background admission blocks deterministically instead of completing with the mock
+    // default checkpoint or advancing `next_check_at_ms` past Case (e).
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+    state.lock().await.push_discover(
+        two_target,
+        DiscoverStep::Block {
+            entered: entered.clone(),
+            release: release.clone(),
+            then: Box::new(DiscoverStep::Publish {
+                items: Vec::new(),
+                checkpoint: b"cp-two".to_vec(),
+            }),
+        },
+    );
     host.set_rule(
         acc_a,
         COLLECTION_FOLLOWING,
@@ -3041,21 +3060,9 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
             .enabled
     );
 
-    // Mirror Case (e): Start an active in-flight job on creator/two-bind, then remove the LAST
-    // valid `RuleCreated` binding in a complete snapshot -> MUST pause by revision AND drain active job!
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    state.lock().await.push_discover(
-        two_target,
-        DiscoverStep::Block {
-            entered: entered.clone(),
-            release: release.clone(),
-            then: Box::new(DiscoverStep::Publish {
-                items: Vec::new(),
-                checkpoint: b"cp-two".to_vec(),
-            }),
-        },
-    );
+    // Mirror Case (e): Ensure `creator/two-bind` is actively blocked in-flight (whether
+    // admitted by the background scheduler or explicitly below), then remove the LAST valid
+    // `RuleCreated` binding in a complete snapshot -> MUST pause by revision AND drain active job!
     let two_item = lib
         .catalog()
         .subscription(two_item_id.clone())
@@ -3066,7 +3073,7 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
         .observe_subscription(SPACE, &two_item, clock.now_ms())
         .await
         .unwrap();
-    let active_cmd_id = if let Some(run) = host
+    let admitted = host
         .management
         .store
         .admit_subscription_with_options(
@@ -3079,9 +3086,12 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
             true,
         )
         .await
-        .unwrap()
-    {
-        host.management.store.schedule_changed.notify_one();
+        .unwrap();
+    host.management.store.schedule_changed.notify_one();
+    // Wait for the pre-barrier before querying active runs so an `account_blocker` contention
+    // with `manual_item` or a scheduler race can never observe an empty/finished run list.
+    entered_wait.await;
+    let active_cmd_id = if let Some(run) = admitted {
         run.command_id
     } else {
         let hist = host
@@ -3104,7 +3114,6 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
             .expect("expected active subscription run")
             .command_id
     };
-    entered.notified().await;
 
     state.lock().await.set_page(
         "remote-a",
