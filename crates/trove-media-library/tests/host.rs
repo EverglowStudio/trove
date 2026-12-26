@@ -140,7 +140,8 @@ impl Server {
                             let fixtures = PathBuf::from(std::env::var_os("TROVE_MEDIA_FIXTURES").unwrap());
                             std::fs::read(fixtures.join(&path[1..])).unwrap()
                         }
-                        "/catalog" | "/search?q=a%26b" => json!({"items":[
+                        "/catalog" | "/catalog?q=a%26b&page=" | "/catalog?page=&q=a%26b"
+                        | "/search?q=a%26b" => json!({"items":[
                             {"id":"e1","name":"First","work":"show","file":"e1.mp4","comments":"e1.xml","subs":"e1.srt"},
                             {"id":"e2","name":"Next","work":"show","file":"e2.mp4","comments":"e2.xml","subs":"e2.srt"}]})
                         .to_string()
@@ -214,6 +215,49 @@ async fn content(opened: &Opened) -> weft_media::MediaResult<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn authoring_examples_use_stable_identifiers_across_all_combinations() {
+    let server = Server::start([b"alpha".to_vec(), b"beta".to_vec()]).await;
+    let install = |manifest: &str, script: Option<&str>| {
+        let text = manifest.replace("https://media.example.org/", &server.base);
+        server.approve(Package::parse(&text, script).unwrap())
+    };
+    let sources = [
+        install(include_str!("../examples/series/manifest.json"), None),
+        install(
+            include_str!("../examples/script/manifest.json"),
+            Some(include_str!("../examples/script/main.js")),
+        ),
+    ];
+    let scrapers = [
+        install(include_str!("../examples/metadata/manifest.json"), None),
+        install(
+            include_str!("../examples/scraper/manifest.json"),
+            Some(include_str!("../examples/scraper/main.js")),
+        ),
+    ];
+    for source in sources {
+        for scraper in &scrapers {
+            let rows = source.catalog("A&B", None).await.unwrap();
+            let matches = scraper.lookup(key()).await.unwrap();
+            assert_eq!(rows.items[1].key, matches[1].id);
+            assert_eq!(matches[1].title, "Next");
+            let playback = rows.items[1].open().await.unwrap();
+            assert_eq!(content(&playback).await.unwrap(), b"beta");
+            assert!(
+                playback
+                    .session
+                    .close()
+                    .await
+                    .unwrap()
+                    .first_error
+                    .is_none()
+            );
+        }
+        source.disable().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repository_trials_and_cross_product() {
     let server = Server::start([b"alpha".to_vec(), b"beta".to_vec()]).await;
     let repo = Repository::new(&format!("{}/index", server.base), true).unwrap();

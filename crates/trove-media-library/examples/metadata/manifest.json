@@ -1,0 +1,13 @@
+{
+  "id": "example.metadata",
+  "version": "1",
+  "type": "http-json",
+  "base": "https://media.example.org/",
+  "lookup": "/search?q={title}",
+  "rows": "/items",
+  "map": {
+    "id": "/id",
+    "title": "/name",
+    "summary": "/description"
+  }
+}

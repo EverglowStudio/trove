@@ -1,0 +1,15 @@
+{
+  "id": "example.scraper",
+  "version": "1",
+  "apiVersion": 1,
+  "entry": "main.js",
+  "permissions": {
+    "network": []
+  },
+  "capabilities": [
+    "lookupMetadata"
+  ],
+  "lookupKeys": [
+    "title_hints"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "id": "example.script",
+  "version": "1",
+  "apiVersion": 1,
+  "entry": "main.js",
+  "permissions": {
+    "network": []
+  },
+  "capabilities": [
+    "catalog",
+    "resolveStream"
+  ]
+}

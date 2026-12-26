@@ -1,0 +1,17 @@
+{
+  "id": "example.series",
+  "version": "1",
+  "type": "http-json",
+  "base": "https://media.example.org/",
+  "list": "/catalog?q={title}&page={cursor}",
+  "rows": "/items",
+  "cursor": "/next",
+  "map": {
+    "key": "/id",
+    "title": "/name",
+    "work": "/work",
+    "stream": "/file",
+    "subtitle": "/subs",
+    "danmaku": "/comments"
+  }
+}
