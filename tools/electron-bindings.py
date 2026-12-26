@@ -18,13 +18,14 @@ sys.dont_write_bytecode = True
 from apple_sources import (  # noqa: E402
     NODE_FEATURES,
     ROOT,
+    binding_check_inputs,
+    binding_sources,
     build_generator,
     checkout_bindings_lock,
     digest,
     hashes,
     metadata,
     owned_target,
-    sources,
     unique,
     verify_node_exports,
 )
@@ -520,7 +521,7 @@ def build(args: argparse.Namespace) -> None:
     with checkout_bindings_lock(RECEIPT.parent, exclusive=True):
         RECEIPT.unlink(missing_ok=True)
         try:
-            origin = sources(args.offline)
+            origin = binding_sources(__file__, args.offline)
             evidence = RECEIPT.parent / f"bindings-{time.time_ns()}"
             evidence.mkdir(parents=True)
             write(evidence / "sources.json", origin)
@@ -552,7 +553,7 @@ def build(args: argparse.Namespace) -> None:
             plan = build_plan(profile, args.offline, command)
             generated = artifacts(origin, args.offline, plan)
             ws_inputs = workspace_inputs(plan["host_metadata"])
-            if sources(args.offline) != origin:
+            if binding_sources(__file__, args.offline) != origin:
                 raise RuntimeError("Workspace or platform sources changed during build; refusing to issue receipt")
             for rel_path, sha in ws_inputs["files"].items():
                 if rel_path in pre_build_files and pre_build_files[rel_path] != sha:
@@ -584,13 +585,13 @@ def check(offline: bool) -> None:
                 "Missing Electron bindings receipt at .artifacts/electron/bindings.json; run the build subcommand first"
             )
         receipt = json.loads(RECEIPT.read_text())
-        origin = sources(offline)
+        origin = binding_sources(__file__, offline)
         if receipt.get("schema") != RECEIPT_SCHEMA or receipt.get("build") != "passed":
             raise RuntimeError("Electron bindings receipt schema or status is invalid; rebuild bindings")
         generated = artifacts(origin, offline, receipt["plan"])
         ws_inputs = workspace_inputs(receipt["plan"]["host_metadata"])
         if (
-            receipt.get("sources") != origin
+            binding_check_inputs(receipt.get("sources")) != binding_check_inputs(origin)
             or receipt.get("workspace_inputs") != ws_inputs
             or receipt.get("artifacts") != generated
         ):
@@ -645,7 +646,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if args.command == "sources":
-        print(json.dumps(sources(args.offline), ensure_ascii=False, indent=2))
+        print(json.dumps(binding_sources(__file__, args.offline), ensure_ascii=False, indent=2))
     elif args.command == "check":
         check(args.offline)
     else:

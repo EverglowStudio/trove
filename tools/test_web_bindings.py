@@ -34,7 +34,7 @@ class WebBindings(unittest.TestCase):
         self.origin = {"trove": {"root": str(root), "revision": "a" * 40},
                        "trove_inputs": {"Cargo.lock": "lock"}, "platform": {"revision": "c" * 40},
                        "cargo_target_directory": str(root / "target"), "generator_manifest": "manifest"}
-        self.enterContext(patch.object(web, "sources", side_effect=lambda offline: deepcopy(self.origin)))
+        self.enterContext(patch.object(apple_sources, "sources", side_effect=lambda offline: deepcopy(self.origin)))
         self.metadata = self.enterContext(patch.object(web, "metadata"))
         self.build_generator = self.enterContext(patch.object(web, "build_generator", return_value="weft-bindgen"))
         self.real_artifacts = web.artifacts

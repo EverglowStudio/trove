@@ -376,6 +376,27 @@ def sources(offline: bool = False) -> dict:
             "cargo_target_directory": data["target_directory"], "trove_inputs": inputs}
 
 
+def binding_sources(entrypoint: str, offline: bool) -> dict:
+    origin = sources(offline)
+    for name in (f"tools/{Path(entrypoint).name}", "tools/apple_sources.py"):
+        path = ROOT / name
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"缺少正式生成脚本或使用了符号链接：{name}")
+        origin["trove_inputs"][name] = digest(path)
+    return origin
+
+
+def binding_check_inputs(origin: dict) -> dict:
+    # Keep the build commit in evidence, but compare the actual inputs across UI commits.
+    if not isinstance(origin, dict) or not isinstance(origin.get("trove"), dict):
+        raise RuntimeError("Missing Trove binding sources")
+    trove = origin["trove"].copy()
+    revision = trove.pop("revision", None)
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RuntimeError("Trove revision 必须是完整的 Git SHA")
+    return origin | {"trove": trove}
+
+
 def _strip_checkout_root(info: dict) -> dict:
     cleaned = {k: v for k, v in info.items() if k != "root"}
     if isinstance(cleaned.get("libraries"), dict):

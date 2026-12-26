@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+    import apple_sources
     node_smoke = importlib.import_module("node-smoke")
     electron_bindings = importlib.import_module("electron-bindings")
 
@@ -282,6 +283,11 @@ class ElectronBindingsTests(unittest.TestCase):
         self.platform.mkdir(parents=True)
 
         self.origin = make_origin(self.root, self.platform, self.target)
+        (self.root / "tools").mkdir()
+        for name in ("electron-bindings.py", "apple_sources.py"):
+            (self.root / "tools" / name).write_text(name)
+        self.enterContext(patch.object(apple_sources, "ROOT", self.root))
+        self.enterContext(patch.object(apple_sources, "sources", side_effect=lambda offline: copy.deepcopy(self.origin)))
         self.raw_metadata = make_raw_host_metadata(self.root, self.platform, self.origin)
 
         self.enterContext(patch.object(electron_bindings, "ROOT", self.root))
@@ -570,7 +576,6 @@ class ElectronBindingsTests(unittest.TestCase):
             electron_bindings.write(evidence / "bindings.json", {"argv": argv, "exit_code": 0})
 
         with (
-            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
             patch.object(electron_bindings, "owned_target", return_value=self.target),
             patch.object(electron_bindings, "build_generator", return_value=fake_generator),
             patch.object(electron_bindings, "run_build", side_effect=fake_run_build),
@@ -608,7 +613,6 @@ class ElectronBindingsTests(unittest.TestCase):
 
         # Clean check passes.
         with (
-            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
             patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
             patch.object(sys, "stdout", io.StringIO()) as stdout,
         ):
@@ -620,7 +624,6 @@ class ElectronBindingsTests(unittest.TestCase):
         original_mgmt = mgmt_src.read_text()
         mgmt_src.write_text(original_mgmt + "// uncommitted edit\n")
         with (
-            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
             patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
             self.assertRaises(RuntimeError),
         ):
@@ -632,7 +635,6 @@ class ElectronBindingsTests(unittest.TestCase):
         original_proto = proto_file.read_text()
         proto_file.write_text(original_proto + "// proto schema edit\n")
         with (
-            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
             patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
             self.assertRaises(RuntimeError),
         ):
@@ -644,7 +646,6 @@ class ElectronBindingsTests(unittest.TestCase):
         original_addon = addon_path.read_bytes()
         addon_path.write_bytes(original_addon + b"tampered")
         with (
-            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
             patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
             self.assertRaises(RuntimeError),
         ):
@@ -655,7 +656,7 @@ class ElectronBindingsTests(unittest.TestCase):
         drifted_origin = copy.deepcopy(self.origin)
         drifted_origin["trove_inputs"]["Cargo.toml"] = "0" * 64
         with (
-            patch.object(electron_bindings, "sources", return_value=drifted_origin),
+            patch.object(self, "origin", drifted_origin),
             patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
             self.assertRaises(RuntimeError),
         ):
@@ -665,7 +666,6 @@ class ElectronBindingsTests(unittest.TestCase):
         extra_addon = self.package / "artifacts/node/extra.node"
         extra_addon.write_bytes(b"extra")
         with (
-            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
             patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
             self.assertRaises(RuntimeError),
         ):
@@ -690,7 +690,6 @@ class ElectronBindingsTests(unittest.TestCase):
             proto_file.write_text(proto_file.read_text() + "// mutated mid-build\n")
 
         with (
-            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
             patch.object(electron_bindings, "owned_target", return_value=self.target),
             patch.object(electron_bindings, "build_generator", return_value=fake_generator),
             patch.object(electron_bindings, "run_build", side_effect=mutate_proto_during_build),
@@ -742,7 +741,6 @@ class ElectronBindingsTests(unittest.TestCase):
 
         worker = threading.Thread(target=run_concurrent_check)
         with (
-            patch.object(electron_bindings, "sources", return_value=copy.deepcopy(self.origin)),
             patch.object(electron_bindings, "owned_target", return_value=self.target),
             patch.object(electron_bindings, "build_generator", return_value=fake_generator),
             patch.object(electron_bindings, "run_build", side_effect=blocked_run_build),
