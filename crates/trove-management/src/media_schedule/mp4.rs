@@ -1,6 +1,8 @@
 //! Bounded validation for non-fragmented MP4 on hosts without process spawning.
 //! Skip payloads using their declared extents. Only feed ftyp and moov to
 //! mp4parse, then check the video sample table against actual mdat boundaries.
+mod hevc;
+
 use crate::{Error, Result};
 use mp4parse::{SampleEntry, Track, TrackType};
 use std::{
@@ -135,7 +137,8 @@ fn inspect(mut file: File, len: u64, budget: &Budget) -> Result<()> {
     }
     for track in context.tracks.iter() {
         budget.check()?;
-        if matches!(track.track_type, TrackType::Video) && valid(track, &payload, budget).is_some()
+        if matches!(track.track_type, TrackType::Video)
+            && valid(track, &metadata, &payload, budget).is_some()
         {
             return Ok(());
         }
@@ -143,7 +146,12 @@ fn inspect(mut file: File, len: u64, budget: &Budget) -> Result<()> {
     Err(BAD)
 }
 
-fn valid(track: &Track, payload: &std::ops::Range<u64>, budget: &Budget) -> Option<()> {
+fn valid(
+    track: &Track,
+    metadata: &[u8],
+    payload: &std::ops::Range<u64>,
+    budget: &Budget,
+) -> Option<()> {
     let scale = track.timescale.as_ref()?.0;
     let duration = track.duration.as_ref()?.0;
     if track.tkhd.as_ref()?.disabled
@@ -176,6 +184,14 @@ fn valid(track: &Track, payload: &std::ops::Range<u64>, budget: &Budget) -> Opti
     {
         return None;
     }
+    let hevc_entries = if entries
+        .iter()
+        .any(|entry| matches!(entry, SampleEntry::Unknown))
+    {
+        hevc::descriptions(metadata, track.id, entries.len(), budget)?
+    } else {
+        Vec::new()
+    };
     let mut index = 0;
     let mut end = payload.start;
     for (i, run) in runs.iter().enumerate() {
@@ -186,19 +202,17 @@ fn valid(track: &Track, payload: &std::ops::Range<u64>, budget: &Budget) -> Opti
         if first >= next || run.samples_per_chunk == 0 {
             return None;
         }
-        let SampleEntry::Video(video) =
-            entries.get(run.sample_description_index.checked_sub(1)? as usize)?
-        else {
-            return None;
-        };
-        if video.width == 0
-            || video.height == 0
-            || matches!(
-                video.codec_type,
-                mp4parse::CodecType::Unknown | mp4parse::CodecType::EncryptedVideo
-            )
-        {
-            return None;
+        let description = run.sample_description_index.checked_sub(1)? as usize;
+        match entries.get(description)? {
+            SampleEntry::Video(video)
+                if video.width != 0
+                    && video.height != 0
+                    && !matches!(
+                        video.codec_type,
+                        mp4parse::CodecType::Unknown | mp4parse::CodecType::EncryptedVideo
+                    ) => {}
+            SampleEntry::Unknown if *hevc_entries.get(description)? => {}
+            _ => return None,
         }
         for &chunk in chunks.get(first..next)? {
             if chunk < end {
