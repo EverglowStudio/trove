@@ -3857,7 +3857,8 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
 });
 
 describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal restart & lost-receipt recovery", () => {
-  test("coordinator keeps the ready media URL across late dispatch and stream snapshots", async () => {
+  test.each(["omitted", "null"])("coordinator keeps the ready media URL across late dispatch and stream snapshots (%s)", async (format) => {
+    const inactive = { active_media_generation: format === "omitted" ? undefined : null };
     const hostFailure = createSignal();
     const harness = createMockFfiHarness({ enableCoordinator: true });
     const mediaProtocol = createMediaProtocolController({ releaseReference: harness.bindings.releaseReference });
@@ -3877,7 +3878,7 @@ describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal r
       const release = createSignal();
       const target = { row_id: "clip-2", file_id: "clip-2", media_kind: "video" };
       let current = {
-        media_generation: 2, active_media_generation: null, current_target: target,
+        media_generation: 2, ...inactive, current_target: target,
         close_phase: { phase: "idle" }, playback_state: { state: "playing" },
       };
       const earlier = JSON.stringify(current);
@@ -3935,14 +3936,14 @@ describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal r
       }
 
       const error = JSON.stringify({
-        ...current, active_media_generation: null, playback_state: { state: "error" },
+        ...current, ...inactive, playback_state: { state: "error" },
       });
       await deliver(error);
       expect(snapshot().payloadJson).toBe(error);
 
       // Rust may retire a pane while its final state is still in the JS stream.
       const closing = JSON.stringify({
-        ...current, active_media_generation: null, close_phase: { phase: "draining_reads" },
+        ...current, ...inactive, close_phase: { phase: "draining_reads" },
       });
       current = null;
       await deliver(closing);

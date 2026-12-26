@@ -798,8 +798,8 @@ export function createElectronRustHost({
           // Rust retries advance the generation. Within it an opening snapshot
           // precedes readiness. Errors and teardown still need to reach the host.
           if (
-            state?.active_media_generation === null &&
-            state.current_target &&
+            state?.active_media_generation == null &&
+            state?.current_target &&
             state.close_phase?.phase === "idle" &&
             state.playback_state?.state !== "error"
           ) return false;
