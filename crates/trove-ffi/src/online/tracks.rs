@@ -46,6 +46,23 @@ impl Tracks {
             timeline: Mutex::new(timeline),
         })
     }
+
+    #[cfg(target_vendor = "apple")]
+    pub(super) async fn xml(&self) -> Result<Option<String>, LibraryError> {
+        let timeline = self.timeline.lock().await;
+        if timeline
+            .visible(timeline.clip_id(), 0, u64::MAX)
+            .map_err(|_| LibraryError::Integrity)?
+            .next()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        timeline
+            .to_xml()
+            .map(Some)
+            .map_err(|_| LibraryError::Integrity)
+    }
 }
 
 #[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
