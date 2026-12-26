@@ -166,6 +166,8 @@ async fn initialize_local_schema(host: &TroveHost, workspace: &str) -> Result<()
     {
         return Err(LibraryError::Storage);
     }
+    // Replicas must share the media schema journal before their first offline playback.
+    library.media().initialize().await?;
     Ok(())
 }
 
@@ -483,5 +485,175 @@ impl Native {
             }
         }
         report
+    }
+}
+
+#[cfg(test)]
+mod media_replica_init {
+    use super::{Arc, Duration, LibraryLocation, TroveHost, TroveLibrary, config};
+    use futures::StreamExt;
+    use trove_core::library::{Library, media::MediaSource};
+    use weft_core::{
+        CancellationToken, lan,
+        proto::weft::items::v1::{ItemSpaceKey, PairRequest, PeerRequest},
+    };
+
+    const WORKSPACE: &str = "personal";
+
+    async fn sync(origin: &TroveLibrary, replica: &TroveHost) -> String {
+        let owner = origin.native_host().unwrap().files().owner();
+        let peer = replica.files().owner();
+        let space = Library::local(owner.clone(), WORKSPACE).space();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut pair = PairRequest {
+            pairing_id: "media".into(),
+            scope: Some(ItemSpaceKey {
+                app_id: space.app_id.clone(),
+                workspace_id: space.workspace_id.clone(),
+                ..Default::default()
+            })
+            .into(),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            bearer_token: uuid::Uuid::now_v7().to_string(),
+            ssh_loopback: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(lan::serve_ssh_loopback(
+            listener,
+            owner,
+            Arc::new(move |_, requested| {
+                assert_eq!(requested, &space);
+                Ok(())
+            }),
+            stop.clone(),
+            lan::AccessConfig::new(&pair.bearer_token).unwrap(),
+        ));
+        peer.item_pair(pair.clone()).await.unwrap();
+        let mut states = peer.item_watch_peer(PeerRequest {
+            pairing_id: pair.pairing_id.clone(),
+            scope: pair.scope.clone(),
+            ..Default::default()
+        });
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let status = states.next().await.unwrap().unwrap();
+                if status.phase == "Ready" || !status.error.is_empty() {
+                    break status.error;
+                }
+            }
+        })
+        .await;
+        pair.enabled = false;
+        peer.item_pair(pair).await.unwrap();
+        stop.cancel();
+        server.await.unwrap().unwrap();
+        error.unwrap()
+    }
+
+    #[tokio::test]
+    async fn opening_an_independent_catalog_neither_upgrades_nor_overwrites_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("catalog").display().to_string();
+        let host = TroveHost::initialize(config(root.clone())).await.unwrap();
+        let library = Library::local(host.files().owner(), WORKSPACE);
+        library.catalog().initialize().await.unwrap();
+        library.view_store().initialize().await.unwrap();
+        let before = library.state().await.unwrap();
+        drop(library);
+        host.close().await.unwrap();
+
+        let existing = TroveLibrary::open_existing(root, WORKSPACE.into(), LibraryLocation::Local)
+            .await
+            .unwrap();
+        existing.refresh().await.unwrap();
+        let host = existing.native_host().unwrap();
+        let library = Library::local(host.files().owner(), WORKSPACE);
+        assert_eq!(library.state().await.unwrap(), before);
+
+        let origin = TroveLibrary::initialize_local(
+            dir.path().join("origin").display().to_string(),
+            WORKSPACE.into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync(&origin, &host).await, "Aborted");
+        assert_eq!(library.state().await.unwrap(), before);
+        drop(library);
+        assert!(existing.close().await.first_error.is_none());
+        assert!(origin.close().await.first_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn first_offline_registration_after_native_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = |name: &str| dir.path().join(name).display().to_string();
+        let origin = TroveLibrary::initialize_local(root("origin"), WORKSPACE.into())
+            .await
+            .unwrap();
+        let replica = TroveHost::initialize(config(root("replica")))
+            .await
+            .unwrap();
+        let a = Library::local(origin.native_host().unwrap().files().owner(), WORKSPACE);
+        let b = Library::local(replica.files().owner(), WORKSPACE);
+        assert_eq!(sync(&origin, &replica).await, "");
+        assert_eq!(
+            a.state().await.unwrap().applied_version,
+            b.state().await.unwrap().applied_version
+        );
+
+        let source = MediaSource {
+            instance: "demo.library".into(),
+            work: "show".into(),
+            season: "s1".into(),
+            episode: "e1".into(),
+            cut: "full".into(),
+            source: "main".into(),
+            revision: "v1".into(),
+        };
+        for library in [&a, &b] {
+            let before = library.state().await.unwrap();
+            library.media().initialize().await.unwrap();
+            assert_eq!(library.state().await.unwrap(), before);
+        }
+        let left = a.media().register(&source, "Episode").await.unwrap();
+        let right = b.media().register(&source, "Episode").await.unwrap();
+        assert_ne!(left.clip_id, right.clip_id);
+        assert_eq!(sync(&origin, &replica).await, "");
+        let merged = b.state().await.unwrap();
+        assert_eq!(
+            a.state().await.unwrap().applied_version,
+            merged.applied_version
+        );
+        let binding = a.media().register(&source, "Episode").await.unwrap();
+        assert!(binding == left || binding == right);
+        assert_eq!(
+            binding,
+            b.media().register(&source, "Episode").await.unwrap()
+        );
+        drop((a, b));
+        assert!(origin.close().await.first_error.is_none());
+        replica.close().await.unwrap();
+
+        let reopened =
+            TroveLibrary::open_existing(root("replica"), WORKSPACE.into(), LibraryLocation::Local)
+                .await
+                .unwrap();
+        let library = Library::local(reopened.native_host().unwrap().files().owner(), WORKSPACE);
+        reopened.refresh().await.unwrap();
+        assert_eq!(library.state().await.unwrap(), merged);
+        library.media().initialize().await.unwrap();
+        assert!(
+            library
+                .media()
+                .sources(&binding.work_id)
+                .await
+                .unwrap()
+                .contains(&(binding, source))
+        );
+        assert_eq!(library.state().await.unwrap(), merged);
+        drop(library);
+        assert!(reopened.close().await.first_error.is_none());
     }
 }
