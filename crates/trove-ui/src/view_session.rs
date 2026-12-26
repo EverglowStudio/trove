@@ -2061,6 +2061,9 @@ pub struct ViewSession {
     resolved_media: Option<MediaOpenTarget>,
     media_error: Option<UiError>,
     last_refresh_error: Option<UiError>,
+    /// Only workspace-allocated batch panes wait for a separate context.
+    /// Direct callers can supply a fully scoped spec without a highlight context.
+    deferred_batch_run: Option<String>,
     batch_context: Option<BatchViewOpenContext>,
     search_debounce: rust_state::DebounceSlot<String>,
     pending_column_restore: Option<PendingColumnAnchorRestore>,
@@ -2076,6 +2079,7 @@ impl ViewSession {
             format!("batch:{run_id}"),
             batch_works_spec(run_id, None),
         );
+        session.deferred_batch_run = Some(run_id.to_owned());
         session.phase = ViewPhase::Empty;
         session
     }
@@ -2153,6 +2157,7 @@ impl ViewSession {
             resolved_media: None,
             media_error: None,
             last_refresh_error: None,
+            deferred_batch_run: None,
             batch_context: None,
             search_debounce: rust_state::DebounceSlot::new(DEFAULT_SEARCH_DEBOUNCE_MS),
             pending_column_restore: None,
@@ -3102,7 +3107,7 @@ impl Feature for ViewSession {
             return;
         }
         if self.batch_context.is_none()
-            && self.view_id.starts_with("batch:")
+            && self.deferred_batch_run.is_some()
             && let Input::Send(intent) = input
             && !matches!(
                 intent,
@@ -3856,7 +3861,7 @@ impl Feature for ViewSession {
                     );
                 }
                 ViewIntent::SetBatchContext { context } => {
-                    if let Some(run_id) = self.view_id.strip_prefix("batch:") {
+                    if let Some(run_id) = self.deferred_batch_run.as_deref() {
                         if matches!(self.phase, ViewPhase::PermissionDenied) {
                             return;
                         }
