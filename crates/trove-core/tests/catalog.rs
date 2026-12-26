@@ -1609,7 +1609,7 @@ async fn deleted_base_with_incompatible_seed_receipt_rejects_before_any_write() 
 async fn rejects_incompatible_presentation_definition_or_seed_digest_without_writes() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let library = Library::local(owner.clone(), "incompatible-presentation");
-    let (_, id, indexed) = install_unindexed_base(&library).await;
+    let (installed, id, indexed) = install_unindexed_base(&library).await;
     let before = library.state().await.unwrap();
     let catalog = library.catalog();
     assert_eq!(
@@ -1639,17 +1639,22 @@ async fn rejects_incompatible_presentation_definition_or_seed_digest_without_wri
         .await
         .unwrap();
     assert_eq!(
-        library.get(id).await.unwrap().properties[SCHEMA_DEFINITION_PROPERTY],
+        library.get(id.clone()).await.unwrap().properties[SCHEMA_DEFINITION_PROPERTY],
         indexed
     );
+    // Editing a property cannot turn an unrelated declaration into a fixed
+    // seed. Reject its identity before attempting a command replay.
+    let expected = schema().created_items(library.space()).unwrap();
+    assert_ne!(installed.created_items, expected);
+    assert!(!expected.values().any(|expected_id| expected_id == &id));
     let before = library.state().await.unwrap();
     assert_eq!(
         catalog.initialize().await.unwrap_err().code,
-        ErrorCode::Aborted
+        ErrorCode::FailedPrecondition
     );
     assert_eq!(
         catalog.initialize_verified().await.unwrap_err().code,
-        ErrorCode::Aborted
+        ErrorCode::FailedPrecondition
     );
     assert_eq!(library.state().await.unwrap(), before);
     drop(library);
