@@ -430,7 +430,9 @@ impl HttpFeed {
         let Some(claim) = s.claim_primary(m, release).await? else {
             return Ok(Download::Skipped);
         };
-        self.transfer(s, e, &claim, &tag, stop).await
+        // Keep the transfer and the CAS/catalog transaction out of each
+        // scheduler poll frame. Await in place so revocation still drains it.
+        Box::pin(self.transfer(s, e, &claim, &tag, stop)).await
     }
 
     async fn transfer(
@@ -481,6 +483,6 @@ impl HttpFeed {
         if file.metadata().await?.len() != e.length {
             return Err(Error::Conflict);
         }
-        s.publish(claim, &path, &self.verifier, stop).await
+        Box::pin(s.publish(claim, &path, &self.verifier, stop)).await
     }
 }
