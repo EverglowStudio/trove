@@ -194,7 +194,9 @@ fn valid(
 ) -> Option<()> {
     let scale = track.timescale.as_ref()?.0;
     let duration = track.duration.as_ref()?.0;
-    if track.tkhd.as_ref()?.disabled
+    // A non-default AAC track can legitimately have the enabled bit clear.
+    // Its complete sample table is still checked below.
+    if (track.tkhd.as_ref()?.disabled && matches!(track.track_type, TrackType::Video))
         || scale == 0
         || duration == 0
         || duration > scale.checked_mul(12 * 3600)?

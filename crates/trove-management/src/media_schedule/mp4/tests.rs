@@ -19,6 +19,16 @@ async fn mac_rss_requires_local_video_and_intact_audio_samples() {
                 "lavfi",
                 "-i",
                 "sine=frequency=440:sample_rate=48000",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "1:a:0",
+                "-disposition:a:0",
+                "default",
+                "-disposition:a:1",
+                "0",
                 "-t",
                 "1",
                 "-c:v",
@@ -59,7 +69,7 @@ async fn mac_rss_requires_local_video_and_intact_audio_samples() {
         .enumerate()
         .filter_map(|(i, tag)| (tag == b"stco").then_some(i))
         .collect();
-    assert_eq!(offsets.len(), 2);
+    assert_eq!(offsets.len(), 3);
     for offset in offsets {
         let mut damaged = bytes.clone();
         damaged[offset + 12..offset + 16].fill(0);
