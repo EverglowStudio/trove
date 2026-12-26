@@ -333,8 +333,11 @@ function MediaSourceSurface({
     const retire = () => {
       if (retired) return;
       retired = true;
-      if (handle) handle.revoke();
-      else if (directUrl?.startsWith("blob:")) URL.revokeObjectURL?.(directUrl);
+      if (handle) {
+        // Retirement can precede React's commit of the queued URL.
+        setLoadedAssetUrl(null);
+        handle.revoke();
+      } else if (directUrl?.startsWith("blob:")) URL.revokeObjectURL?.(directUrl);
     };
     retireAsset.current = retire;
     const { loadMediaAsset, target } = request.current;

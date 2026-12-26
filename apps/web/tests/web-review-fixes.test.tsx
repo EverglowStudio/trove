@@ -1695,6 +1695,75 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
     }
   });
 
+  it("never binds or plays an asset retired after resolution but before React commits", async () => {
+    const registry = new WebAudioHandoffRegistry();
+    const target = {
+      row_id: "row",
+      file_id: "file",
+      expected_hash: "a".repeat(64),
+      expected_size: 1024,
+      title: "Clip",
+      media_kind: "video" as const,
+    };
+    const ctx: MediaSurfaceRenderContext = {
+      snapshot: {
+        ...createInitialMediaStageSnapshot("pane"),
+        media_generation: 1,
+        current_target: target,
+        playback_state: { state: "playing" },
+        playback_intent: "playing",
+      },
+      target,
+      isActiveAudio: true,
+      effectiveMuted: false,
+      isPlaying: true,
+      restorePendingPositionMs: null,
+      onObservePosition: () => {},
+      onObserveFrame: () => {},
+      onObserveError: () => {},
+      onRestorePositionSettled: () => {},
+    };
+    let revocations = 0;
+    const asset = Promise.resolve({
+      url: "blob:queued",
+      revoke: () => {
+        revocations++;
+      },
+    });
+    const render = mountReact(
+      <WebMediaSurface ctx={ctx} audioRegistry={registry} loadMediaAsset={() => asset} />,
+    );
+    try {
+      const video = registry.getElement("pane")!;
+      const bindings: string[] = [];
+      const setAttribute = video.setAttribute.bind(video);
+      video.setAttribute = (name, value) => {
+        if (name === "src") bindings.push(value);
+        setAttribute(name, value);
+      };
+      let plays = 0;
+      video.play = async () => {
+        plays++;
+      };
+      await act(async () => {
+        // The surface registered its then handler first. React flushes when act exits.
+        await asset;
+        expect(video.getAttribute("src")).toBeNull();
+        registry.retirePane("pane");
+        expect(revocations).toBe(1);
+      });
+      expect({ bindings, plays, src: video.getAttribute("src") }).toEqual({
+        bindings: [],
+        plays: 0,
+        src: null,
+      });
+      render.unmount();
+      expect(revocations).toBe(1);
+    } finally {
+      render.cleanup();
+    }
+  });
+
   it("reads real bytes via reserveResource/readAt/copyInto, sets playbackBridgeAvailable=true, and revokes blob URLs", async () => {
     const sampleBytes = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
     const counters = { reserveCalls: 0, finishCalls: 0, readCalls: 0, closeCalls: 0 };
@@ -1773,7 +1842,8 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
     expect(revokedUrls).toEqual([]);
     expect(videoEl?.getAttribute("src")).toBe("blob:mock-real-video-1");
 
-    audioRegistry.retirePane("pane-play");
+    act(() => audioRegistry.retirePane("pane-play"));
+    expect(videoEl?.getAttribute("src")).toBeNull();
     expect(revokedUrls).toEqual(["blob:mock-real-video-1"]);
     render.cleanup();
 
