@@ -44,7 +44,9 @@ final class SearchAndRateTests: XCTestCase {
                 let firstFailure = root.appendingPathComponent("mac-failure.txt")
                 try? Data(String(describing: error).utf8).write(to: firstFailure, options: .withoutOverwriting)
                 if driver.app.state == .runningForeground {
-                    let shot = XCTAttachment(screenshot: driver.app.screenshot())
+                    let screenshot = driver.app.screenshot()
+                    try? screenshot.pngRepresentation.write(to: root.appendingPathComponent("failure.png"), options: .withoutOverwriting)
+                    let shot = XCTAttachment(screenshot: screenshot)
                     shot.lifetime = .keepAlways
                     add(shot)
                     try? driver.quit()

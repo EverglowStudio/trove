@@ -82,6 +82,8 @@ async function launchWeb(server, launch) {
       if (browser.isConnected()) {
         const cdp = await bounded(browser.newBrowserCDPSession(), "Chrome CDP session");
         await bounded(cdp.send("Browser.close"), "Chrome close request");
+        // connectOverCDP does not own Chrome. Detach the debugger while the process drains.
+        if (browser.isConnected()) await bounded(browser.close(), "Chrome CDP disconnect");
       }
       return await bounded(exit, `Chrome exit (pid ${pid})`);
     } catch (error) {
@@ -116,6 +118,10 @@ async function launchWeb(server, launch) {
         try {
           const { bundle, ...close } = await bounded(page.evaluate(() => window.troveSmoke.close()), "Web close");
           receipt = close;
+          // Preserve the real Worker acknowledgement even if process exit times out.
+          await writeFile(join(dir, `close-${launch}.json`), JSON.stringify({ pid, ...receipt }), {
+            flag: "wx", mode: 0o600,
+          });
           if (bundle?.length) {
             await writeFile(join(dir, `launch-${launch}.rsb1`), Buffer.from(bundle), { flag: "wx", mode: 0o600 });
           } else if (close.ui_clean && close.library_clean && close.ack) {
