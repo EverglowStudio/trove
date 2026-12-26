@@ -2,6 +2,7 @@
 import importlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -9,11 +10,14 @@ import unittest
 from unittest.mock import patch
 
 with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+    import apple
     example = importlib.import_module("library-example")
 
 RECORDER = """import json, os, sys
 from pathlib import Path
 target = Path(os.environ["CARGO_TARGET_DIR"])
+if sys.argv[1] == "ios":
+    (target / "ios-env").write_text(json.dumps([os.getenv("WEFT_LIBERIKA_NATIVE_DIR"), os.getenv("CC")]))
 (target / Path(sys.argv[0]).stem).write_text(json.dumps(sys.argv[1:]))
 """
 
@@ -29,7 +33,24 @@ class LibraryExample(unittest.TestCase):
         self.generator.parent.mkdir(parents=True)
         self.generator.write_text(f"#!{sys.executable}\n" + RECORDER)
         self.generator.chmod(0o700)
-        origin = {"uniffi": {"root": str(self.target)}, "platform": {"revision": "pin"}}
+        platform = self.target / "platform"
+        native = platform / "apple/Liberika/native.py"
+        native.parent.mkdir(parents=True)
+        native.write_text("""import json, sys
+from pathlib import Path
+root = Path(sys.argv[3])
+if root.name == "missing":
+    sys.exit("missing native slice")
+with (root.parent / "calls").open("a") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+print("{}")
+""")
+        self.enterContext(patch.object(apple, "OUT", self.target))
+        self.enterContext(patch.dict(os.environ, CARGO_NET_OFFLINE="true"))
+        os.environ.pop("WEFT_LIBERIKA_NATIVE_DIR", None)
+        self.bindgen = self.enterContext(patch.object(
+            apple, "bindgen_environment", side_effect=lambda targets, env: env.update(CC="test-clang")))
+        origin = {"uniffi": {"root": str(self.target)}, "platform": {"revision": "pin", "root": str(platform)}}
         self.enterContext(patch.object(example, "sources", return_value=origin))
         self.enterContext(patch.object(example, "owned_target", return_value=self.target))
 
@@ -56,6 +77,23 @@ class LibraryExample(unittest.TestCase):
                 self.assertEqual(Path(options["--manifest-path"]), example.MANIFEST)
                 self.assertEqual(Path(options["--generator"]), self.generator)
                 self.assertEqual(options["--features"], "library-example,owned-byte-bindings")
+
+        self.assertEqual(json.loads((self.target / "ios-env").read_text()),
+                         [str(self.target / "native"), "test-clang"])
+        self.assertEqual(self.bindgen.call_count, 1)
+        self.assertEqual(self.bindgen.call_args.args[0], ["aarch64-apple-ios-sim"])
+        self.assertEqual([json.loads(line) for line in (self.target / "calls").read_text().splitlines()],
+                         [[action, "--root", str(self.target / "native"), "--target", "aarch64-apple-ios-sim",
+                           "--offline"] for action in ("prepare", "verify")])
+
+    def test_missing_offline_ios_slice_stops_before_generator_and_mobile_build(self):
+        os.environ["WEFT_LIBERIKA_NATIVE_DIR"] = str(self.target / "missing")
+        with patch.object(sys, "argv", ["library-example.py", "ios", "--device", "selected"]), \
+                patch.object(example, "build_generator", return_value=self.generator) as generator:
+            with self.assertRaisesRegex(RuntimeError, "missing native slice"):
+                example.main()
+            generator.assert_not_called()
+        self.assertFalse((self.target / "build").exists())
 
     def test_repeated_outputs_are_managed_and_leave_unmarked_packages_alone(self):
         old = self.target / "bindings/library-harmony/package"

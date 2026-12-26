@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+import apple  # noqa: E402
 from apple_sources import ROOT, build_generator, metadata, owned_target, sources, unique  # noqa: E402
 
 APP = ROOT / "apps/library-example"
@@ -53,9 +54,13 @@ def build(host: str, cached_generator: bool, device: str | None) -> None:
     offline = os.getenv("CARGO_NET_OFFLINE") == "true"
     origin = sources(offline)
     target = owned_target(ROOT / "target")
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_PROFILE_DEV_DEBUG="0",
-               CARGO_INCREMENTAL="0", WEFT_CARGO_CONSUMER_ROOT=str(ROOT),
-               WEFT_CARGO_CONSUMER_TARGET=str(target))
+    env = apple.native_environment() if host == "ios" else os.environ.copy()
+    env.update(CARGO_TARGET_DIR=str(target), CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0",
+               WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=str(target))
+    if host == "ios":
+        targets = [apple.SLICES["ios", "simulator"]]
+        apple.bindgen_environment(targets, env)
+        native = apple.native_dependencies(origin, targets, env, offline, "prepare")
     if cached_generator:
         revision = origin["platform"]["revision"]
         generator = target / "binding-cache/generator" / revision / "debug/weft-bindgen"
@@ -73,6 +78,8 @@ def build(host: str, cached_generator: bool, device: str | None) -> None:
         command = [mobile / "run.py", host, "--library", package / "artifacts/harmony/trove-sdk.har"]
     subprocess.run([sys.executable, "-B", *command, "--device", device, "--example", APP / MOBILE_EXAMPLES[host]],
                    cwd=ROOT, env=env, check=True)
+    if host == "ios" and apple.native_dependencies(origin, targets, env, offline) != native:
+        raise RuntimeError("iOS native dependencies changed during the SDK example run")
 
 
 def main() -> None:

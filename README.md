@@ -41,9 +41,13 @@ For mobile, follow the [UniFFI simulator setup](https://github.com/EverglowStudi
 Start an ARM64 simulator or emulator and pass its identifier explicitly. For iOS,
 use an Apple silicon Mac, Xcode with Swift 6, an iOS 17+ simulator and the
 `aarch64-apple-ios-sim` Rust target. Set `SIMULATOR_UDID` to the chosen device's
-UDID from `xcrun simctl list devices booted`. The SDK example uses ImageIO and
-Core Graphics and does not require the full Apple app's video bundle. For Android
-and HarmonyOS, unlock the emulator and replace the sample serial or local address.
+UDID from `xcrun simctl list devices booted`. Install Homebrew FFmpeg and pkg-config
+as described in the [Apple build guide](tools/apple.md). The iOS example prepares
+and verifies the liberika simulator slice in `.artifacts/apple/native` by default.
+Set `WEFT_LIBERIKA_NATIVE_DIR` to an absolute path to use another native root.
+With `CARGO_NET_OFFLINE=true`, the slice must already be present and valid.
+
+For Android and HarmonyOS, unlock the emulator and replace the sample serial or local address.
 Android requires the `aarch64-linux-android` Rust target and
 `ANDROID_NDK_HOME` pointing to an installed NDK. HarmonyOS requires the
 `aarch64-unknown-linux-ohos` target and `OHOS_NDK_HOME=$DEVECO_SDK_HOME/default/openharmony`.
