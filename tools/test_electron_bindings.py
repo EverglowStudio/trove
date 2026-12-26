@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import copy
-import importlib
+import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -15,7 +16,19 @@ sys.dont_write_bytecode = True
 with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
     import apple_sources
     node_smoke = importlib.import_module("node-smoke")
-    electron_bindings = importlib.import_module("electron-bindings")
+
+
+def load_electron_bindings(*, smoke: bool):
+    # Mode and paths are fixed at import time. Keep both instances out of sys.modules.
+    spec = importlib.util.spec_from_file_location("electron-bindings", Path(__file__).with_name("electron-bindings.py"))
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(os.environ, TROVE_UI_SMOKE="1" if smoke else "0"):
+        spec.loader.exec_module(module)
+    return module
+
+
+electron_bindings = load_electron_bindings(smoke=False)
+SMOKE_EXPORTS = ("uiSmokeObserveJson", "seedUiSmokeOpfs", "startUiSmokeRecording", "finishUiSmokeRecording")
 
 PLATFORM_REV = "a" * 40
 PLATFORM_SOURCE = f"git+https://github.com/EverglowStudio/weft.git?rev={PLATFORM_REV}#{PLATFORM_REV}"
@@ -40,7 +53,8 @@ def make_origin(root: Path, platform_root: Path, target_dir: Path) -> dict:
     }
 
 
-def make_raw_host_metadata(root: Path, platform_root: Path, origin: dict) -> dict:
+def make_raw_host_metadata(root: Path, platform_root: Path, origin: dict, *, smoke: bool = False) -> dict:
+    package = root / "target/bindings" / ("ui-smoke-electron" if smoke else "trove-electron")
     uniffi_root = Path(origin["uniffi"]["root"])
     host_id = "path+file:///tmp/stage/native/hosts/napi#trove-ffi-napi-host@0.0.0"
     ffi_id = f"path+file://{root}/crates/trove-ffi#trove-ffi@0.1.0"
@@ -54,7 +68,7 @@ def make_raw_host_metadata(root: Path, platform_root: Path, origin: dict) -> dic
             "id": host_id,
             "name": "trove-ffi-napi-host",
             "version": "0.0.0",
-            "manifest_path": str(root / "target/bindings/trove-electron/native/hosts/napi/Cargo.toml"),
+            "manifest_path": str(package / "native/hosts/napi/Cargo.toml"),
             "source": None,
         },
         {
@@ -157,7 +171,7 @@ def make_raw_host_metadata(root: Path, platform_root: Path, origin: dict) -> dic
         },
         {
             "id": ffi_id,
-            "features": ["native-file-bindings", "owned-byte-bindings"],
+            "features": ["native-file-bindings", "owned-byte-bindings"] + (["ui-smoke"] if smoke else []),
             "deps": [
                 dep("trove_ui", ui_id),
                 dep("trove_core", core_id),
@@ -535,6 +549,36 @@ class ElectronBindingsTests(unittest.TestCase):
         node_rs.write_text(original_rs.replace("copy_bytes", "copy_into"))
         with self.assertRaises(RuntimeError):
             electron_bindings.verify_node_exports(self.package, smoke=False)
+
+    def test_ui_smoke_requires_its_host_feature_and_exclusive_exports(self):
+        smoke = load_electron_bindings(smoke=True)
+        self.assertEqual(smoke.PACKAGE, self.target / "bindings/ui-smoke-electron")
+        self.assertEqual(smoke.RECEIPT, self.root / ".artifacts/ui-smoke-electron/bindings.json")
+        populate_generated_package(smoke.PACKAGE)
+        argv = smoke.build_command(Path("weft-bindgen"), self.target, profile="release")
+        features = ["native-file-bindings", "owned-byte-bindings", "ui-smoke"]
+        self.assertEqual(argv[argv.index("--cargo-feature") + 1], ",".join(features))
+        metadata = make_raw_host_metadata(self.root, self.platform, self.origin, smoke=True)
+        with patch.object(smoke, "metadata", side_effect=lambda *args: copy.deepcopy(metadata)):
+            plan = smoke.build_plan("release", offline=True, build_argv=argv)
+            self.assertEqual(plan["cargo_features"], features)
+            self.assertEqual(plan["host_feature_args"], ["--features", ",".join(f"trove_ffi/{f}" for f in features)])
+            with self.assertRaisesRegex(RuntimeError, "missing required trove-ffi features: ui-smoke"):
+                smoke.validate_host(self.origin, self.raw_metadata)
+
+            dts = smoke.PACKAGE / "src/ffi/components/trove_ffi/index.d.ts"
+            regular = dts.read_text()
+            complete = regular + "".join(f"export function {name}(): void;\n" for name in SMOKE_EXPORTS)
+            dts.write_text(complete)
+            smoke.artifacts(self.origin, offline=True, plan=plan)
+            for symbol in SMOKE_EXPORTS:
+                with self.subTest(symbol=symbol):
+                    dts.write_text(complete.replace(symbol, "removedSymbol"))
+                    with self.assertRaisesRegex(RuntimeError, symbol):
+                        smoke.artifacts(self.origin, offline=True, plan=plan)
+                    dts.write_text(regular + f"export function {symbol}(): void;\n")
+                    with self.assertRaisesRegex(RuntimeError, symbol):
+                        electron_bindings.verify_node_exports(smoke.PACKAGE, smoke=False)
 
     def test_check_plan_rejects_feature_target_profile_or_uniffi_toml_drift(self):
         populate_generated_package(self.package)
