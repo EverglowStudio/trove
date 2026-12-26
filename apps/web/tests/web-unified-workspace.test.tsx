@@ -26,6 +26,7 @@ import type {
   WorkspaceIntent,
   WorkspaceSnapshot,
 } from "@trove/panels";
+import { WebWorkspaceView } from "../src/workspace/WebWorkspaceView.tsx";
 import { WEB_CAPABILITY_REASONS } from "../src/capabilities.ts";
 import {
   createInMemoryWorkerTransport,
@@ -232,6 +233,7 @@ function makeWorkRow(id: string, workId: string, title: string, rating100: numbe
 }
 
 function makeFullAppleParityBackend(options: {
+  readonly beforeOpenView?: (sessionId: string) => Promise<void>;
   readonly failOnOpenActionCenter?: boolean;
   readonly initialOpaqueLedger?: string;
   readonly libraryCloseReport?: Partial<WorkerLibraryCloseReport>;
@@ -331,6 +333,7 @@ function makeFullAppleParityBackend(options: {
           opaqueLedger = json;
         },
         openCoordinator: coordinatorFixture({
+          thumbnails: () => trackHandle(makeMockSession({ generation: 1, ready_leases: [] }, (_, cur) => cur).handle),
           connection: (nId: string, wId: string) => {
             const initial: ConnectionSnapshot = {
               node_id: nId,
@@ -451,23 +454,31 @@ function makeFullAppleParityBackend(options: {
               }
               if (intent.kind === "double_click_media") {
                 const tab = cur.tabs[intent.tab_id];
-                if (!tab) return cur;
+                if (tab?.root.node !== "leaf" || tab.root.kind.kind !== "view") return cur;
                 const mediaPaneId = "media-pane-1";
                 return {
                   ...cur,
+                  active_tab_id: "tab-split",
+                  unpinned_tabs: [...cur.unpinned_tabs, "tab-split"],
                   focused_pane_id: mediaPaneId,
                   active_audio_pane_id: mediaPaneId,
                   tabs: {
                     ...cur.tabs,
-                    [intent.tab_id]: {
+                    "tab-split": {
                       ...tab,
+                      tab_id: "tab-split",
+                      pin_state: "unpinned",
                       kind: { kind: "split", source_tab_id: intent.tab_id, source_view_id: "recent_imports" },
                       root: {
                         node: "split",
                         id: "split-1",
                         axis: "horizontal",
                         ratio: 0.4,
-                        first: tab.root,
+                        first: {
+                          ...tab.root,
+                          pane_id: "pane-17",
+                          kind: { ...tab.root.kind, session_id: "vs-19" },
+                        },
                         second: {
                           node: "leaf",
                           pane_id: mediaPaneId,
@@ -573,6 +584,7 @@ function makeFullAppleParityBackend(options: {
             return trackHandle(box.handle);
           },
           view: async (sessionId: string, viewId: string) => {
+            await options.beforeOpenView?.(sessionId);
             const rows = rowsByView[viewId] ?? rowsByView.recent_imports!;
             const initial: ViewSessionSnapshot = {
               session_id: sessionId,
@@ -626,6 +638,9 @@ function makeFullAppleParityBackend(options: {
 
             const box = makeMockSession(initial, (raw, cur) => {
               const intent = raw as ViewIntent;
+              if (intent.kind === "set_available_width" && cur.list_columns) {
+                return { ...cur, list_columns: { ...cur.list_columns, available_width: intent.width } };
+              }
               if (intent.kind === "set_batch_context") return { ...cur, batch_context: intent.context };
               if (intent.kind === "run_action") {
                 rowActionCalls.push({ sessionId, rowId: intent.row_id, actionKey: intent.action_key,
@@ -1173,6 +1188,87 @@ describe("createWebTroveHostClient full Apple-parity contract", () => {
 // ---------------------------------------------------------------------------
 
 describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
+  it("applies the initial width even when no coordinator view has attached yet", async () => {
+    const opening = createDeferred<void>();
+    const allowOpen = createDeferred<void>();
+    const harness = makeFullAppleParityBackend({
+      beforeOpenView: async (sid) => {
+        if (sid !== "vs-1") return;
+        opening.resolve();
+        await allowOpen.promise;
+      },
+    });
+    const { transport } = createInMemoryWorkerTransport(harness.backend);
+    const host = createWebTroveHostClient({ transport });
+    try {
+      const connected = host.connectOpfsLocal({ workspaceId: "ws-width", storageKey: "opfs-width" });
+      await opening.promise;
+      await host.computeWorkspaceLayout({ x: 0, y: 0, width: 800, height: 600 });
+      const resized = host.dispatchView("vs-1", { kind: "set_available_width", width: 800 });
+      await flushMicrotasks();
+      allowOpen.resolve();
+      await Promise.all([connected, resized]);
+      expect(host.getViewStore("vs-1").getSnapshot().list_columns?.available_width).toBe(800);
+      expect(host.statusStore.getSnapshot().lastError).toBeNull();
+    } finally {
+      allowOpen.resolve();
+      await host.dispose();
+    }
+  });
+
+  it("delivers the first automatic split width to the cloned view while reconciliation is pending", async () => {
+    const allowClone = createDeferred<void>();
+    const harness = makeFullAppleParityBackend({
+      beforeOpenView: async (sid) => {
+        if (sid === "vs-19") await allowClone.promise;
+      },
+    });
+    const { transport } = createInMemoryWorkerTransport(harness.backend);
+    const host = createWebTroveHostClient({ transport });
+    await host.connectHttpsRemote({
+      workspaceId: "ws-split", url: "https://nas.example.test", token: "tok-split",
+    });
+    const render = mountReact(
+      <WebWorkspaceView client={host.workerClient} hostClient={host} resolveMediaUrl={() => "blob:test"} />,
+    );
+    try {
+      await act(async () => { await flushMicrotasks(); });
+      const width = (sid: string) => host.getViewStore(sid).getSnapshot().list_columns?.available_width;
+      expect(width("vs-1")).toBe(1024);
+      await act(async () => {
+        const list = render.container.querySelector('[data-testid="virtualized-list"]');
+        fireEvent(list!, "keydown", { key: "Enter" });
+        await flushMicrotasks(32);
+      });
+      expect(host.workspaceStore.getSnapshot().active_tab_id).toBe("tab-split");
+      expect(harness.openedViews.has("vs-19")).toBe(false);
+      // A pending clone must not stall the already mounted source.
+      await act(async () => {
+        await host.dispatchView("vs-1", { kind: "set_available_width", width: 1000 });
+      });
+      expect(host.statusStore.getSnapshot().lastError).toBeNull();
+      await act(async () => {
+        allowClone.resolve();
+        await flushMicrotasks(64);
+      });
+      expect(width("vs-19")).toBe(512);
+      const disconnect = render.container.querySelector('[data-testid="web-disconnect-button"]');
+      expect(disconnect?.disabled).toBe(false);
+      expect(width("vs-1")).toBe(1000);
+      expect(host.statusStore.getSnapshot().lastError).toBeNull();
+      expect(render.container.querySelector('[data-testid="web-workspace-error"]')).toBeNull();
+      await act(async () => {
+        await expect(host.dispatchView("vs-missing", { kind: "set_available_width", width: 320 }))
+          .rejects.toMatchObject({ code: "not_found" });
+      });
+      expect(host.statusStore.getSnapshot().lastError?.code).toBe("not_found");
+    } finally {
+      allowClone.resolve();
+      render.cleanup();
+      await host.dispose();
+    }
+  });
+
   it("mounts real WorkspaceShell with split panes, sidebar navigation, Subscriptions/Routes/Activity panels, and pane-local Inspector", async () => {
     const mgmtFetch: typeof fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);

@@ -1250,6 +1250,7 @@ export class TroveWorkerRuntime {
   private coordThumbPendingStream: WorkerAsyncStream<string> | null = null;
   private coordThumbPendingPump: Promise<void> | null = null;
   private coordReconcileQueue: Promise<unknown> = Promise.resolve();
+  private readonly pendingViewLayouts = new Map<string, Promise<unknown>>();
   // Reconciliation is serialized, so at most one initial page can block the workspace pump.
   private cancelCoordinatorPageWait: (() => void) | null = null;
   private readonly coordViewPaneBySessionId = new Map<string, string>();
@@ -2825,6 +2826,7 @@ export class TroveWorkerRuntime {
     this.workspacePump = null;
     this.viewEditorPump = null;
     this.viewPumps.clear();
+    this.pendingViewLayouts.clear();
     this.mediaStagePumps.clear();
     this.inspectorPumps.clear();
     this.coordViewPaneBySessionId.clear();
@@ -4648,7 +4650,31 @@ export class TroveWorkerRuntime {
       );
     }
 
-    if (intent.kind === "set_available_width" && this.viewPumps.size === 0) {
+    if (intent.kind === "set_available_width" && sessionId !== undefined && this.coordinatorHandle) {
+      // A split can reach the shell before reconciliation attaches the cloned view.
+      // Order later resizes behind its first width without blocking unrelated views.
+      let pending = this.pendingViewLayouts.get(sessionId);
+      if (
+        !pending &&
+        !this.viewPumps.has(sessionId) &&
+        Object.values(this.snapshots.workspace.tabs).some((tab) =>
+          collectWorkspacePanes(tab.root).some(
+            (pane) => pane.kind.kind === "view" && pane.kind.session_id === sessionId,
+          ),
+        )
+      ) {
+        pending = this.coordReconcileQueue;
+        this.pendingViewLayouts.set(sessionId, pending);
+      }
+      if (pending) {
+        const coord = this.coordinatorHandle;
+        await pending;
+        if (this.closed || this.coordinatorHandle !== coord) {
+          throw new HostCapabilityError("cancelled", "Workspace replaced during view layout");
+        }
+        this.pendingViewLayouts.delete(sessionId);
+      }
+    } else if (intent.kind === "set_available_width" && this.viewPumps.size === 0) {
       return (sessionId ? this.viewSnapshots.get(sessionId) : undefined) ?? this.snapshots.view;
     }
 
