@@ -1,4 +1,8 @@
 #![cfg(unix)]
+
+#[path = "library_job_progress/paired_media.rs"]
+mod paired_media;
+
 use futures::StreamExt;
 use std::{
     sync::{
@@ -394,6 +398,10 @@ async fn open_pair(authority: &Arc<trove_host::TroveHost>, root: &std::path::Pat
         LIBRARY,
     )
     .unwrap();
+    let tls = authority
+        .files()
+        .with_lan_files(tls, "trove", WORKSPACE)
+        .unwrap();
     let router = rpc::router(rpc::Handler::scoped_owner(
         authority.files().owner(),
         false,
