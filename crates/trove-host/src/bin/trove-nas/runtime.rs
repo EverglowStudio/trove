@@ -679,6 +679,7 @@ impl Services {
             } else {
                 None
             };
+            let media_consumer = Arc::new(std::sync::OnceLock::new());
             self.transport = Some(
                 Transport::start(
                     layout,
@@ -687,6 +688,7 @@ impl Services {
                     logging,
                     &config,
                     super::transport::Lan {
+                        media_consumer: media_consumer.clone(),
                         workspace_id: config.workspace_id.clone(),
                         health_listen: config.health_listen,
                         volume: config.volume.clone(),
@@ -726,7 +728,7 @@ impl Services {
             // Only the exclusive owner reaches this point, after transport and
             // operator-supplied video tools have completed startup.
             if !stop.is_cancelled() {
-                self.start_media(&config, probe, admission)?;
+                self.start_media(&config, probe, admission, &stop, &media_consumer)?;
             }
         }
         Ok(())
@@ -737,6 +739,8 @@ impl Services {
         config: &Config,
         probe: Option<std::path::PathBuf>,
         admission: weft_ingest::DownloadAdmission,
+        stop: &CancellationToken,
+        consumer: &std::sync::OnceLock<CancellationToken>,
     ) -> Result<()> {
         let Some(probe) = probe else {
             return Ok(());
@@ -744,14 +748,24 @@ impl Services {
         if self.media.is_some() || self.rolling.is_some() {
             return Err(Error::Invalid("media requires a single exclusive owner"));
         }
+        // The driver exclusively owns this admission callback. Revoke the
+        // capability on driver exit (including startup failure) or host stop.
+        let lifetime = stop.child_token();
+        let guard = lifetime.clone().drop_guard();
         self.media = Some(NasMedia::start(
             self.management.as_ref().expect("opened Management").clone(),
-            admission,
+            Arc::new(move || {
+                let _keep_alive = &guard;
+                admission()
+            }),
             config.workspace_id.clone(),
             config.data_root.clone(),
             probe,
             self.logging.as_ref().expect("opened logs").dispatch(),
         )?);
+        consumer
+            .set(lifetime)
+            .map_err(|_| Error::Invalid("duplicate NAS media consumer"))?;
         Ok(())
     }
 

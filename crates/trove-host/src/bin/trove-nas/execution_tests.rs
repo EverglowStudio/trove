@@ -814,16 +814,29 @@ async fn media_requires_trusted_tools_and_drains_before_the_owner() {
         .unwrap();
 
     let admission: weft_ingest::DownloadAdmission = Arc::new(|| Ok(()));
+    let stop = CancellationToken::new();
+    let consumer = std::sync::OnceLock::new();
     services
-        .start_media(&config, None, admission.clone())
+        .start_media(&config, None, admission.clone(), &stop, &consumer)
         .unwrap();
     assert!(services.media.is_none());
+    assert!(consumer.get().is_none());
     let verifier = Some(root.path().join("unused"));
     services
-        .start_media(&config, verifier.clone(), admission.clone())
+        .start_media(
+            &config,
+            verifier.clone(),
+            admission.clone(),
+            &stop,
+            &consumer,
+        )
         .unwrap();
-    assert!(services.start_media(&config, verifier, admission).is_err());
-    let host = NasHost::finish_spawn(services, CancellationToken::new());
+    assert!(
+        services
+            .start_media(&config, verifier, admission, &stop, &consumer)
+            .is_err()
+    );
+    let host = NasHost::finish_spawn(services, stop);
     timeout(WAIT, async {
         let (mut stream, _) = server.accept().await.unwrap();
         let mut request = Vec::new();
@@ -839,6 +852,7 @@ async fn media_requires_trusted_tools_and_drains_before_the_owner() {
         assert!(host.close().now_or_never().is_none());
         host.wait_stopped().await.unwrap();
         assert!(owner.lifetime().is_cancelled());
+        assert!(consumer.get().unwrap().is_cancelled());
         assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
         assert!(
             host.services
@@ -852,4 +866,116 @@ async fn media_requires_trusted_tools_and_drains_before_the_owner() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_imports_require_both_direct_proofs_and_a_live_exclusive_consumer() {
+    use crate::transport::{MANAGEMENT_HEADER, management_authorizer};
+    use common::{ListMediaImportsRequest, ManagementService, RequestMediaImportRequest};
+    use trove_management::rpc::Rpc;
+
+    const ADMIN: &str = "nas-media-test-management-0123456789abcdef";
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let mut services = sqlite_services(root.path()).await;
+    let config = input(root.path());
+    let manager = services.current_management();
+    let consumer = Arc::new(std::sync::OnceLock::new());
+    let stop = CancellationToken::new();
+    let scoped = || {
+        Rpc::new(
+            manager.clone(),
+            management_authorizer(ADMIN, TOKEN).unwrap(),
+        )
+        .with_workspace_scope(&config.workspace_id)
+    };
+    let rpc =
+        scoped().with_nas_media_imports(crate::retention::authorizer(TOKEN), consumer.clone());
+    let mut headers = http::HeaderMap::new();
+    headers.insert(MANAGEMENT_HEADER, ADMIN.parse().unwrap());
+    headers.insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {TOKEN}").parse().unwrap(),
+    );
+
+    async fn list(
+        rpc: &Rpc,
+        headers: http::HeaderMap,
+        workspace: &str,
+    ) -> std::result::Result<(), ErrorCode> {
+        let body = bytes::Bytes::from(
+            ListMediaImportsRequest {
+                workspace_id: workspace.into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        let view = ListMediaImportsRequest::decode_view(&body).unwrap();
+        rpc.list_media_imports(
+            RequestContext::new(headers),
+            ServiceRequest::from_parts(&view, &body),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.code)
+    }
+    let workspace = &config.workspace_id;
+    let denied = Err(ErrorCode::PermissionDenied);
+    assert_eq!(list(&rpc, headers.clone(), workspace).await, denied);
+    services
+        .start_media(
+            &config,
+            Some(root.path().join("unused")),
+            Arc::new(|| Ok(())),
+            &stop,
+            &consumer,
+        )
+        .unwrap();
+    assert_eq!(list(&scoped(), headers.clone(), workspace).await, denied);
+    list(&rpc, headers.clone(), workspace).await.unwrap();
+    assert_eq!(list(&rpc, headers.clone(), "other").await, denied);
+    for name in ["x-weft-pair", "x-weft-remote"] {
+        let mut forwarded = headers.clone();
+        forwarded.insert(name, "target".parse().unwrap());
+        assert_eq!(list(&rpc, forwarded, workspace).await, denied);
+    }
+    let mut library_only = headers.clone();
+    library_only.remove(MANAGEMENT_HEADER);
+    assert_eq!(list(&rpc, library_only, workspace).await, denied);
+    let mut admin_only = headers.clone();
+    admin_only.remove(http::header::AUTHORIZATION);
+    assert_eq!(
+        list(&rpc, admin_only, workspace).await,
+        Err(ErrorCode::Unauthenticated)
+    );
+
+    let drain = manager.begin_drain(30_000).await.unwrap();
+    assert_eq!(
+        list(&rpc, headers.clone(), workspace).await,
+        Err(ErrorCode::Aborted)
+    );
+    let body = bytes::Bytes::from(
+        RequestMediaImportRequest {
+            workspace_id: workspace.clone(),
+            subscription: uuid::Uuid::now_v7().to_string(),
+            ticket: uuid::Uuid::now_v7().to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let view = RequestMediaImportRequest::decode_view(&body).unwrap();
+    let rejected = rpc
+        .request_media_import(
+            RequestContext::new(headers.clone()),
+            ServiceRequest::from_parts(&view, &body),
+        )
+        .await
+        .err()
+        .expect("an active drain must fence imports");
+    assert_eq!(rejected.code, ErrorCode::Aborted);
+    manager.resume_drain(drain.token).await.unwrap();
+    list(&rpc, headers.clone(), workspace).await.unwrap();
+    services.media.as_ref().unwrap().close().await.unwrap();
+    assert!(!stop.is_cancelled());
+    assert_eq!(list(&rpc, headers, workspace).await, denied);
+    services.close().await.unwrap();
 }

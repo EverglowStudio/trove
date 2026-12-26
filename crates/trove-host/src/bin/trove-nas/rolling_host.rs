@@ -838,6 +838,7 @@ impl RollingController {
             config.workspace_id.clone(),
             control_authorizer.clone(),
             lan.management_authorizer.clone(),
+            None, // Rolling slots never own the RSS consumer.
             None,
             None,
             None,
@@ -1720,6 +1721,7 @@ impl RollingController {
                     self.config.workspace_id.clone(),
                     self.account_private.clone(),
                     self.management_authorizer.clone(),
+                    None, // No RSS consumer even after promotion.
                     pull_receiver,
                     act.receiver.clone(),
                     retention,

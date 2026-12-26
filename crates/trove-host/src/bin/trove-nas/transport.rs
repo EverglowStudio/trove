@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -113,6 +113,7 @@ pub struct Lan {
     pub config: weft_core::lan::LanConfig,
     pub account_pull_issuer: Option<issuer::Endpoint>,
     pub management_authorizer: Option<Authorizer>,
+    pub media_consumer: Arc<OnceLock<CancellationToken>>,
     pub account_private: weft_account_private::Authorizer,
     pub pull: Option<Arc<trove_host::subscription_pull::Receiver>>,
     pub receiver: Option<Arc<crate::writeback::receiver::Receiver>>,
@@ -278,6 +279,7 @@ pub(super) fn build_lan_router(
     workspace_id: String,
     account_private: weft_account_private::Authorizer,
     management_authorizer: Option<Authorizer>,
+    media_consumer: Option<Arc<OnceLock<CancellationToken>>>,
     pull: Option<Arc<trove_host::subscription_pull::Receiver>>,
     receiver: Option<Arc<crate::writeback::receiver::Receiver>>,
     retention: Option<trove_host::execution_placement::replication::control::RetentionControl>,
@@ -288,7 +290,7 @@ pub(super) fn build_lan_router(
     let router = trove_host::platform_router_for_workspace(
         owner.clone(),
         workspace_id.clone(),
-        account_private,
+        account_private.clone(),
     );
     let router = match receiver {
         Some(receiver) => receiver.register(router),
@@ -319,12 +321,16 @@ pub(super) fn build_lan_router(
         None => router,
     };
     let router = match management_authorizer {
-        Some(authorize) => Arc::new(
-            trove_management::rpc::Rpc::new(management, authorize)
+        Some(authorize) => {
+            let rpc = trove_management::rpc::Rpc::new(management, authorize)
                 .with_trash_scope(trash_scope)
-                .with_workspace_scope(workspace_id),
-        )
-        .register(router),
+                .with_workspace_scope(workspace_id);
+            let rpc = match media_consumer {
+                Some(consumer) => rpc.with_nas_media_imports(account_private, consumer),
+                None => rpc,
+            };
+            Arc::new(rpc).register(router)
+        }
         None => router,
     };
     Ok(router)
@@ -360,6 +366,7 @@ impl Transport {
             lan.workspace_id,
             lan.account_private,
             lan.management_authorizer,
+            Some(lan.media_consumer),
             lan.pull,
             lan.receiver,
             lan.retention,
