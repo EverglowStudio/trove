@@ -1,0 +1,322 @@
+#if TROVE_LIBERIKA
+import UIKit
+import TroveFfiApple
+
+@MainActor
+final class MediaSourcesController: UITableViewController {
+    private let browser: TroveMediaBrowser
+    private var projection: MediaBrowserState
+    private var updates: Task<Void, Never>?
+    private var action: Task<Void, Never>?
+    private let busy = UIActivityIndicatorView(style: .medium)
+
+    init(browser: TroveMediaBrowser) {
+        self.browser = browser
+        projection = browser.snapshot()
+        super.init(style: .plain)
+        title = "Media"
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        tableView.accessibilityIdentifier = "trove.media.browser"
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "row")
+        tableView.remembersLastFocusedIndexPath = true
+        #if !os(tvOS)
+        navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in
+            self?.dismiss(animated: true)
+        })
+        navigationItem.rightBarButtonItem = UIBarButtonItem(customView: busy)
+        #endif
+        let stream = browser.states()
+        updates = Task { @MainActor [weak self] in
+            do {
+                for try await state in stream {
+                    guard let self, !Task.isCancelled else { break }
+                    projection = state
+                    tableView.reloadData()
+                    if state.closed {
+                        #if !os(tvOS)
+                        navigationController?.presentingViewController?.dismiss(animated: false)
+                        #endif
+                        break
+                    }
+                }
+            } catch { self?.failure(error) }
+            try? await stream.close()
+        }
+        perform { [browser] in try await browser.restore() }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || navigationController?.isBeingDismissed == true {
+            updates?.cancel()
+            action?.cancel()
+        }
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int { 3 }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        switch section {
+        #if os(tvOS)
+        case 0: 3
+        #else
+        case 0: 6
+        #endif
+        case 1: projection.plugins.count + projection.inactive.count
+        default: projection.entries.count + (projection.hasNext ? 1 : 0) + (projection.hasParent ? 1 : 0)
+        }
+    }
+
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        switch section {
+        case 0: "Library and sources"
+        case 1: "Installed"
+        default: projection.plugins.first { $0.key == projection.selected }?.name
+        }
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "row", for: indexPath)
+        var config = cell.defaultContentConfiguration()
+        switch indexPath.section {
+        case 0:
+            config.text = ["Plugin repository", "Manifest URL", "WebDAV folder", "Continue offline", "Subscriptions", "Downloads"][indexPath.row]
+            let symbol = ["plus.circle", "plus.circle", "plus.circle", "play.circle", "calendar", "arrow.down.circle"][indexPath.row]
+            config.image = UIImage(systemName: symbol)
+        case 1:
+            let plugin = (projection.plugins + projection.inactive)[indexPath.row]
+            config.text = plugin.name
+            config.secondaryText = plugin.capabilities.isEmpty ? "Sign in or reinstall the approved package"
+                : "\(plugin.version)   \(plugin.capabilities.joined(separator: ", "))"
+            config.image = UIImage(systemName: "puzzlepiece.extension")
+        default:
+            let number = indexPath.row - (projection.hasParent ? 1 : 0)
+            if number < 0 {
+                config.text = "Back to list"
+                config.image = UIImage(systemName: "arrow.uturn.backward")
+            } else if number < projection.entries.count {
+                let row = projection.entries[number]
+                config.text = row.title
+                config.image = UIImage(systemName: row.folder ? "folder" : "play.rectangle")
+            } else {
+                config.text = "Next page"
+                config.image = UIImage(systemName: "arrow.right")
+            }
+        }
+        cell.contentConfiguration = config
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        guard action == nil else { return }
+        switch indexPath.section {
+        case 0:
+            #if !os(tvOS)
+            if indexPath.row == 3 {
+                perform { [browser] in try await browser.continueOffline() }
+                return
+            }
+            if indexPath.row == 4 {
+                let feeds = MediaSubscriptionsController(service: browser.subscriptions())
+                navigationController?.pushViewController(feeds, animated: true)
+                return
+            }
+            if indexPath.row == 5 {
+                perform { [browser] in try await browser.downloads() }
+                return
+            }
+            #endif
+            address(kind: indexPath.row)
+        case 1: actions(for: (projection.plugins + projection.inactive)[indexPath.row])
+        default:
+            let page = projection
+            let row = indexPath.row - (page.hasParent ? 1 : 0)
+            perform { [self] in
+                if row < 0 {
+                    try browser.parent(revision: page.revision)
+                } else if row == page.entries.count {
+                    try await browser.nextPage(revision: page.revision)
+                } else if page.entries[row].folder {
+                    try await browser.folder(revision: page.revision, index: UInt32(row))
+                } else {
+                    let playback = try await browser.play(revision: page.revision, index: UInt32(row),
+                                                          device: UIDevice.current.identifierForVendor?.uuidString ?? "local")
+                    guard !Task.isCancelled, viewIfLoaded?.window != nil else {
+                        _ = try? await playback.media().close()
+                        return
+                    }
+                    let player = OnlinePlayerController(playback: playback, browser: browser)
+                    player.modalPresentationStyle = .fullScreen
+                    present(player, animated: true)
+                }
+            }
+        }
+    }
+
+    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+        guard action == nil else { return }
+        busy.startAnimating()
+        action = Task { @MainActor [weak self] in
+            defer {
+                self?.busy.stopAnimating()
+                self?.action = nil
+            }
+            do { try await work() } catch { self?.failure(error) }
+        }
+    }
+
+    private func failure(_ error: Error) {
+        guard viewIfLoaded?.window != nil, !Task.isCancelled else { return }
+        let message = "Check the source, its permissions and the selected media version."
+        let panel = UIAlertController(title: "Media unavailable", message: message, preferredStyle: .alert)
+        panel.addAction(UIAlertAction(title: "OK", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func address(kind: Int) {
+        let panel = UIAlertController(title: "Source address", message: "Use a URL without credentials.", preferredStyle: .alert)
+        panel.addTextField { field in
+            field.placeholder = "https://"
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+        }
+        for local in [false, true] {
+            panel.addAction(UIAlertAction(title: local ? "Allow local network" : "HTTPS only", style: .default) {
+                [weak self, weak panel] _ in
+                guard let self, let address = panel?.textFields?.first?.text, !address.isEmpty else { return }
+                perform { [self] in
+                    if kind == 0 {
+                        let repo = try await TroveMediaIndex.fetch(url: address, allowLocal: local)
+                        choose(repo, local: local)
+                    } else if kind == 1 {
+                        let preview = try await TroveMediaPreview.fetch(url: address, allowLocal: local)
+                        approve(preview, local: local)
+                    } else {
+                        let settings = ["id": "personal.dav", "type": "webdav", "base": address, "version": "1"]
+                        let bytes = try JSONEncoder().encode(settings)
+                        let preview = try TroveMediaPreview.local(manifest: String(decoding: bytes, as: UTF8.self), script: nil)
+                        approve(preview, local: local)
+                    }
+                }
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func choose(_ repo: TroveMediaIndex, local: Bool) {
+        let panel = UIAlertController(title: "Repository", message: nil, preferredStyle: .alert)
+        for (index, name) in repo.plugins().enumerated() {
+            panel.addAction(UIAlertAction(title: name, style: .default) { [weak self] _ in
+                self?.perform { [weak self] in
+                    let preview = try await repo.inspect(index: UInt32(index))
+                    self?.approve(preview, local: local)
+                }
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func signIn(_ confirm: @escaping (MediaPluginAccess) -> Void) {
+        let panel = UIAlertController(title: "Sign in for this session",
+                                      message: "Credentials go to the approved origin. They are never saved with the plugin.",
+                                      preferredStyle: .alert)
+        panel.addTextField { field in
+            field.placeholder = "Username for Basic authentication"
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+        }
+        panel.addTextField { field in
+            field.placeholder = "Password, key or token"
+            field.isSecureTextEntry = true
+        }
+        for name in ["Basic", "API key", "Bearer"] {
+            panel.addAction(UIAlertAction(title: name, style: .default) { [weak panel] _ in
+                guard let fields = panel?.textFields, let secret = fields[1].text, !secret.isEmpty else { return }
+                fields[1].text = nil
+                switch name {
+                case "Basic": confirm(.basic(username: fields[0].text ?? "", password: secret))
+                case "API key": confirm(.apiKey(key: secret))
+                default: confirm(.bearer(token: secret))
+                }
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func approve(_ preview: TroveMediaPreview, local: Bool) {
+        let info = preview.info()
+        let details = [info.id, info.capabilities.joined(separator: ", "), info.base,
+                       info.domains.joined(separator: ", "), local ? "Local network allowed" : "Public HTTPS only",
+                       "Digest \(info.digest.prefix(16))"].compactMap { $0 }.filter { !$0.isEmpty }
+        let panel = UIAlertController(title: "\(info.name) \(info.version)", message: details.joined(separator: "\n"), preferredStyle: .alert)
+        panel.addTextField { field in
+            field.placeholder = "Base URL"
+            field.text = info.base
+            field.isEnabled = info.base == nil
+            field.autocapitalizationType = .none
+        }
+        panel.addTextField { $0.placeholder = "Test query (if required)" }
+        panel.addTextField { $0.placeholder = "Server scraper ID (optional)" }
+        for (name, post, login) in [
+            ("Install and test", false, false), ("Sign in and test", false, true),
+            ("Allow POST and test", true, false), ("Sign in and allow POST", true, true),
+        ] {
+            panel.addAction(UIAlertAction(title: name, style: .default) { [weak self, weak panel] _ in
+                guard let self, let fields = panel?.textFields, let base = fields[0].text else { return }
+                let scraper = fields[2].text ?? ""
+                let query = fields[1].text ?? ""
+                let install: (MediaPluginAccess?) -> Void = { [weak self] access in
+                    guard let self else { return }
+                    let grant = MediaPluginGrant(digest: info.digest, instance: "personal", base: base,
+                                                 allowLocal: local, allowPost: post,
+                                                 scraperId: scraper.isEmpty ? nil : scraper, access: access)
+                    perform { [self] in
+                        let key = try await browser.install(preview: preview, grant: grant, trialTitle: query)
+                        if info.capabilities.contains("catalog") || info.capabilities.contains("webdav") {
+                            try await browser.browse(id: key, title: query)
+                        }
+                    }
+                }
+                if login { signIn { install($0) } } else { install(nil) }
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func actions(for plugin: MediaPluginInfo) {
+        let panel = UIAlertController(title: plugin.name, message: plugin.base, preferredStyle: .alert)
+        if plugin.capabilities.contains("catalog") || plugin.capabilities.contains("webdav") {
+            panel.addTextField { $0.placeholder = "Search or leave blank to browse" }
+            panel.addAction(UIAlertAction(title: "Browse", style: .default) { [weak self, weak panel] _ in
+                guard let self else { return }
+                let query = panel?.textFields?.first?.text ?? ""
+                perform { [self] in try await browser.browse(id: plugin.key, title: query) }
+            })
+        }
+        if plugin.capabilities.isEmpty {
+            panel.addAction(UIAlertAction(title: "Sign in", style: .default) { [weak self] _ in
+                self?.signIn { [weak self] access in
+                    guard let self else { return }
+                    perform { [self] in try await browser.unlock(key: plugin.key, access: access) }
+                }
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Disable", style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            perform { [self] in try await browser.disable(id: plugin.key) }
+        })
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+}
+#endif

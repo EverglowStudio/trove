@@ -34,14 +34,12 @@ final class NativeVideoBackend {
 
     static func open(session: TroveMediaSession, surface: VideoSurface.SurfaceView,
                      onError: @escaping (Error) -> Void) async throws -> NativeVideoBackend {
-        #if !targetEnvironment(macCatalyst)
         // Audio focus belongs to the workspace. Retiring one pane must not
         // deactivate the shared session while another pane is playing.
-        try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try AVAudioSession.sharedInstance().setActive(true)
-        #endif
+        let channels = try MediaAudioRoute.activate()
         let size = surface.pixelDimensions
-        let presenter = try await session.presentNative(width: size.width, height: size.height, scale: size.scale)
+        let presenter = try await session.presentNative(width: size.width, height: size.height, scale: size.scale,
+                                                        outputChannels: channels)
         guard let pointer = UnsafeRawPointer(bitPattern: UInt(presenter.retainedLayer())) else {
             try await presenter.close().requireSuccess()
             throw MediaError.Backend
@@ -65,7 +63,8 @@ final class NativeVideoBackend {
         let size = surface.pixelDimensions
         do {
             try presenter.draw(width: size.width, height: size.height, scale: size.scale,
-                               delay: min(1, max(0, clock.targetTimestamp - CACurrentMediaTime())))
+                               delay: min(1, max(0, clock.targetTimestamp - CACurrentMediaTime())),
+                               headroom: Float(surface.window?.windowScene?.screen.potentialEDRHeadroom ?? 0))
         } catch {
             stopDrawing()
             onError(error)

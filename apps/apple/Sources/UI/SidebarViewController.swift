@@ -1,4 +1,7 @@
 import UIKit
+#if TROVE_LIBERIKA
+import TroveFfiApple
+#endif
 
 /// Display density mode for the left sidebar itself (independent of per-tab `SidebarPinState`).
 enum SidebarDisplayWidthMode: String, Sendable, Equatable {
@@ -201,6 +204,9 @@ final class SidebarViewController: UIViewController {
     private let fixedFooterStack = UIStackView()
     let targetStatusButton = LibraryConnectionButton(frame: .zero)
     private let routesButton = UIButton(type: .system)
+    #if TROVE_LIBERIKA
+    private let onlineButton = UIButton(type: .system)
+    #endif
     private let jobsButton = UIButton(type: .system)
     private let jobsBadgeLabel = UILabel()
 
@@ -505,6 +511,14 @@ final class SidebarViewController: UIViewController {
         ])
 
         fixedFooterStack.addArrangedSubview(targetStatusButton)
+        #if TROVE_LIBERIKA
+        if host.library != nil {
+            configureFooterButton(onlineButton, title: "Media", symbol: "play.rectangle.on.rectangle",
+                                  id: "trove.sidebar.media")
+            onlineButton.addTarget(self, action: #selector(openMedia), for: .touchUpInside)
+            fixedFooterStack.addArrangedSubview(onlineButton)
+        }
+        #endif
         fixedFooterStack.addArrangedSubview(routesButton)
         fixedFooterStack.addArrangedSubview(jobsButton)
     }
@@ -584,6 +598,9 @@ final class SidebarViewController: UIViewController {
         appTitleLabel.isHidden = isCompact
         newViewHeaderButton.isHidden = isCompact
         routesButton.configuration?.title = isCompact ? nil : "Routes"
+        #if TROVE_LIBERIKA
+        onlineButton.configuration?.title = isCompact ? nil : "Media"
+        #endif
         jobsButton.configuration?.title = isCompact ? nil : "Jobs"
         updateTargetStatusButton()
         collectionView.collectionViewLayout.invalidateLayout()
@@ -683,6 +700,16 @@ final class SidebarViewController: UIViewController {
             host.onOpenManagementSection?(.routes)
         }
     }
+
+    #if TROVE_LIBERIKA
+    @objc private func openMedia() {
+        guard let browser = host.onlineMedia, presentedViewController == nil else { return }
+        let root = MediaSourcesController(browser: browser)
+        let navigation = UINavigationController(rootViewController: root)
+        navigation.modalPresentationStyle = .fullScreen
+        present(navigation, animated: true)
+    }
+    #endif
 
     @objc private func handleJobsTapped() {
         Task { @MainActor in

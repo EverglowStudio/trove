@@ -5,6 +5,33 @@ use std::sync::Arc;
 use weft_liberika::live::{Player, Sidecars};
 use weft_media::MediaCommand;
 
+/// This reflects the renderer and requested PCM layout. The external
+/// receiver's actual HDMI mode can only be observed on the receiver.
+#[derive(uniffi::Record)]
+pub struct MediaRenderReport {
+    pub dolby_vision_profile: Option<u8>,
+    pub hdr_input_frames: u64,
+    pub sdr_tonemap_frames: u64,
+    pub hardware_frames: u64,
+    pub software_frames: u64,
+    pub extended_linear_frames: u64,
+    pub output_channels: u32,
+}
+
+#[derive(uniffi::Object)]
+pub struct TroveDisplayCriteria(weft_liberika::display_criteria::DisplayCriteria);
+
+#[uniffi::export]
+impl TroveDisplayCriteria {
+    pub fn refresh_rate(&self) -> f32 {
+        self.0.refresh_rate()
+    }
+    /// Transfer a single +1 reference to the caller if the probe is still current.
+    pub fn retained_format_description(&self) -> Option<u64> {
+        self.0.retained_format_description()
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct TroveMetalPresenter {
     player: Player,
@@ -45,10 +72,30 @@ impl TroveMetalPresenter {
         Ok(self.player.set_comments(tracks.xml().await?)?)
     }
 
-    pub fn draw(&self, width: u32, height: u32, scale: f64, delay: f64) -> Result<(), MediaError> {
+    pub fn draw(
+        &self,
+        width: u32,
+        height: u32,
+        scale: f64,
+        delay: f64,
+        headroom: f32,
+    ) -> Result<(), MediaError> {
         self.player
-            .draw(width, height, scale, delay)
+            .draw_on_display(width, height, scale, delay, headroom)
             .map_err(Into::into)
+    }
+
+    pub fn render_report(&self) -> MediaRenderReport {
+        let tick = self.player.observations();
+        MediaRenderReport {
+            dolby_vision_profile: tick.dolby_vision_profile,
+            hdr_input_frames: tick.hdr_input_frames,
+            sdr_tonemap_frames: tick.sdr_tonemap_frames,
+            hardware_frames: tick.hardware_frames,
+            software_frames: tick.software_frames,
+            extended_linear_frames: tick.extended_linear_frames,
+            output_channels: tick.output_channels,
+        }
     }
 
     pub async fn close(&self) -> Result<MediaCloseResult, MediaError> {
@@ -67,12 +114,20 @@ impl TroveOnlinePlayback {
         width: u32,
         height: u32,
         scale: f64,
+        output_channels: u32,
     ) -> Result<Arc<TroveMetalPresenter>, LibraryError> {
         let sidecars = Sidecars {
             subtitle: self.tracks.subtitle.clone(),
             comments_xml: self.tracks.xml().await?,
         };
-        let player = Player::attach(self.media.inner.clone(), width, height, scale, sidecars)?;
+        let player = Player::attach_with_output_channels(
+            self.media.inner.clone(),
+            width,
+            height,
+            scale,
+            sidecars,
+            output_channels,
+        )?;
         if self.progress.position_ms > 0 {
             self.media.inner.command(MediaCommand::Seek {
                 position_us: self.progress.position_ms.saturating_mul(1000),
@@ -88,19 +143,29 @@ impl TroveOnlinePlayback {
 
 #[uniffi::export]
 impl TroveMediaSession {
+    pub async fn display_criteria(&self) -> Result<Arc<TroveDisplayCriteria>, MediaError> {
+        let generation = self.inner.snapshot().generation;
+        let stop = weft_media::CancellationToken::new();
+        let criteria =
+            weft_liberika::display_criteria::probe(&self.inner, generation, &stop).await?;
+        Ok(Arc::new(TroveDisplayCriteria(criteria)))
+    }
+
     /// A local file or CAS source uses the same backend as an online selection.
     pub async fn present_native(
         &self,
         width: u32,
         height: u32,
         scale: f64,
+        output_channels: u32,
     ) -> Result<Arc<TroveMetalPresenter>, MediaError> {
-        let player = Player::attach(
+        let player = Player::attach_with_output_channels(
             self.inner.clone(),
             width,
             height,
             scale,
             Sidecars::default(),
+            output_channels,
         )?;
         Ok(Arc::new(TroveMetalPresenter {
             player,

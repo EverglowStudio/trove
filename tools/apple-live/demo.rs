@@ -72,13 +72,21 @@ async fn preview() -> Outcome<()> {
     let page = browser.snapshot();
     assert_eq!(page.entries.len(), 2);
     let candidates = browser.lookup(keys[1].clone(), "A&B".into()).await?;
+    browser
+        .set_metadata_priority(ffi::MediaMetadataPriority {
+            title: vec!["meta".into()],
+            summary: vec!["meta".into()],
+        })
+        .await?;
     let mut saved = vec![];
     for n in 0..2 {
         let start = Instant::now();
         let playback = browser.play(page.revision, n, "phone".into()).await?;
-        playback.accept(candidates[n as usize].clone()).await?;
+        playback
+            .accept(vec![candidates[n as usize].clone()])
+            .await?;
         let session = playback.media();
-        let renderer = playback.present(640, 360, 1.).await?;
+        let renderer = playback.present(640, 360, 1., 2).await?;
         // SAFETY: block_on polls this future on main. Consume one retained native layer.
         unsafe { weft_test_show(renderer.retained_layer()) }
         let _window = Window;
@@ -88,7 +96,7 @@ async fn preview() -> Outcome<()> {
             loop {
                 // SAFETY: on the main thread, while the guard owns the window.
                 unsafe { weft_test_tick() }
-                renderer.draw(640, 360, 1., 1. / 60.)?;
+                renderer.draw(640, 360, 1., 1. / 60., 1.)?;
                 let state = session.snapshot();
                 if let Some(error) = state.error {
                     return Err(error.into());
@@ -120,7 +128,7 @@ async fn preview() -> Outcome<()> {
                                 .command(ffi::MediaCommand::Seek { position_us })?
                                 .generation,
                         );
-                        renderer.draw(640, 360, 1., 1. / 60.)?;
+                        renderer.draw(640, 360, 1., 1. / 60., 1.)?;
                     }
                 }
                 if target == Some(stats.generation) && stats.position_us >= 6_600_000 {
