@@ -109,30 +109,87 @@ impl CoordinatorEngineRef {
         &self,
         meta: &SessionMeta,
         ended_from_tape: bool,
+        explicit_ended_global_seq: Option<u64>,
         tape_meta: TapeMeta,
         limits: &ReplayLimits,
     ) -> Result<Arc<DecodedSessionIndex>, FlightError> {
         match self {
             Self::Connection(e) => {
-                export_session_index(e, meta, ended_from_tape, tape_meta, limits).await
+                export_session_index(
+                    e,
+                    meta,
+                    ended_from_tape,
+                    explicit_ended_global_seq,
+                    tape_meta,
+                    limits,
+                )
+                .await
             }
             Self::Workspace(e) => {
-                export_session_index(e, meta, ended_from_tape, tape_meta, limits).await
+                export_session_index(
+                    e,
+                    meta,
+                    ended_from_tape,
+                    explicit_ended_global_seq,
+                    tape_meta,
+                    limits,
+                )
+                .await
             }
             Self::ActionCenter(e) => {
-                export_session_index(e, meta, ended_from_tape, tape_meta, limits).await
+                export_session_index(
+                    e,
+                    meta,
+                    ended_from_tape,
+                    explicit_ended_global_seq,
+                    tape_meta,
+                    limits,
+                )
+                .await
             }
             Self::Thumbnails(e) => {
-                export_session_index(e, meta, ended_from_tape, tape_meta, limits).await
+                export_session_index(
+                    e,
+                    meta,
+                    ended_from_tape,
+                    explicit_ended_global_seq,
+                    tape_meta,
+                    limits,
+                )
+                .await
             }
             Self::View(e) => {
-                export_session_index(e, meta, ended_from_tape, tape_meta, limits).await
+                export_session_index(
+                    e,
+                    meta,
+                    ended_from_tape,
+                    explicit_ended_global_seq,
+                    tape_meta,
+                    limits,
+                )
+                .await
             }
             Self::Media(e) => {
-                export_session_index(e, meta, ended_from_tape, tape_meta, limits).await
+                export_session_index(
+                    e,
+                    meta,
+                    ended_from_tape,
+                    explicit_ended_global_seq,
+                    tape_meta,
+                    limits,
+                )
+                .await
             }
             Self::Inspector(e) => {
-                export_session_index(e, meta, ended_from_tape, tape_meta, limits).await
+                export_session_index(
+                    e,
+                    meta,
+                    ended_from_tape,
+                    explicit_ended_global_seq,
+                    tape_meta,
+                    limits,
+                )
+                .await
             }
         }
     }
@@ -320,6 +377,7 @@ impl Default for ArchiveLimits {
 
 pub(crate) struct CoordinatorRecording {
     pub enabled: bool,
+    pub enabling: bool,
     pub auth_generation: Arc<AtomicU64>,
     pub topology_version: u64,
     pub config: FlightConfig,
@@ -365,6 +423,7 @@ impl CoordinatorRecording {
         let thumbnails = mk_core(alloc(&next_instance_id), "thumbnails");
         Self {
             enabled: false,
+            enabling: false,
             auth_generation: Arc::new(AtomicU64::new(1)),
             topology_version: 0,
             config,
@@ -500,6 +559,7 @@ impl CoordinatorRecording {
     pub fn revoke_sync(&mut self) -> u64 {
         let next = self.auth_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.enabled = false;
+        self.enabling = false;
         self.causal_edges.clear();
         self.causal_edges_evicted = false;
         self.retiring_sessions.clear();
@@ -579,6 +639,7 @@ pub(crate) async fn export_session_index<S>(
     engine: &Engine<S>,
     meta: &SessionMeta,
     ended_from_tape: bool,
+    explicit_ended_global_seq: Option<u64>,
     tape_meta: TapeMeta,
     limits: &ReplayLimits,
 ) -> Result<Arc<DecodedSessionIndex>, FlightError>
@@ -593,7 +654,7 @@ where
         meta.created_global_seq,
         meta.fact_cursor_baseline_zero,
         ended_from_tape,
-        None,
+        explicit_ended_global_seq,
         tape_bytes,
         limits,
     )
@@ -654,9 +715,11 @@ where
         }
     }
 
-    let ended_global_seq = explicit_ended_global_seq.or_else(|| {
-        ended_from_tape.then_some(max_global_event_seq.max(created_global_seq))
-    });
+    let ended_global_seq = explicit_ended_global_seq
+        .map(|seq| seq.max(max_global_event_seq).max(created_global_seq))
+        .or_else(|| {
+            ended_from_tape.then_some(max_global_event_seq.max(created_global_seq))
+        });
 
     let tape_len = tape_bytes.len();
     let estimated_bytes = DecodedSessionIndex::compute_estimated_bytes(
@@ -701,6 +764,7 @@ pub(crate) struct CutConditions {
     pub quiescent_global_seq: bool,
     pub no_retiring_sessions: bool,
     pub no_archive_failures: bool,
+    pub all_active_recorded: bool,
     pub causal_edges_evicted: bool,
     pub retired_sessions_evicted: bool,
 }
@@ -842,6 +906,7 @@ pub(crate) fn assemble_bundle(
         && conditions.quiescent_global_seq
         && conditions.no_retiring_sessions
         && conditions.no_archive_failures
+        && conditions.all_active_recorded
         && !conditions.causal_edges_evicted
         && !conditions.retired_sessions_evicted
         && all_edges_closed
@@ -930,6 +995,7 @@ mod tests {
             quiescent_global_seq: true,
             no_retiring_sessions: true,
             no_archive_failures: true,
+            all_active_recorded: true,
             causal_edges_evicted: false,
             retired_sessions_evicted: false,
         }

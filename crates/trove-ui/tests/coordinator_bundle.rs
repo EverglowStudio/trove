@@ -517,3 +517,134 @@ async fn coordinator_revoke_wipes_archives_and_blocks_stale_exports_and_disabled
 
     let _ = coord.close().await;
 }
+
+#[tokio::test]
+async fn cancelled_revocation_drains_all_engines_and_retired_idle_panes_release_route_groups() {
+    use futures::FutureExt;
+
+    let coord = start_coordinator();
+    reconcile(&coord).await;
+    coord
+        .enable_flight_recording(FlightConfig::default())
+        .await
+        .expect("enable flight recording");
+
+    let (tab_to_close, sample_view_pane) = coord
+        .workspace()
+        .snapshot()
+        .expect("workspace snapshot")
+        .view
+        .tabs
+        .iter()
+        .find_map(|(tab_id, tab)| {
+            let mut ids = Vec::new();
+            tab.root.collect_pane_ids(&mut ids);
+            ids.into_iter().next().map(|pid| (tab_id.clone(), pid))
+        })
+        .expect("initial pane");
+    let weak_retired_view = {
+        let live = coord
+            .view_panes()
+            .get(&sample_view_pane)
+            .expect("initial view pane engine");
+        Arc::downgrade(&live)
+    };
+    let retired_instance_id = coord
+        .session_instance_id_for_view(&sample_view_pane)
+        .expect("initial view instance id");
+
+    // Advance shared global sequence on another session while `sample_view_pane` stays idle.
+    for _ in 0..3 {
+        let _ = coord
+            .connection()
+            .dispatch(ConnectionIntent::UpdateCapabilities {
+                capabilities: Capabilities::all(),
+            })
+            .await
+            .expect("advance global seq");
+    }
+
+    // Retire the idle view pane via workspace tab close + reconcile.
+    let _ = coord
+        .workspace()
+        .dispatch(WorkspaceIntent::CloseTab {
+            tab_id: tab_to_close,
+        })
+        .await
+        .expect("close tab");
+    reconcile(&coord).await;
+
+    // P1-2: retired view pane engine MUST NOT be retained by route groups.
+    let dropped_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while weak_retired_view.upgrade().is_some() && tokio::time::Instant::now() < dropped_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        weak_retired_view.upgrade().is_none(),
+        "retired pane engine leaked in route group or coordinator"
+    );
+
+    // P1-5: retired idle pane MUST record `ended_global_seq` at the retirement boundary,
+    // strictly after its `created_global_seq` (since connection advanced global_sequence).
+    let bundle = coord
+        .export_bundle(TapeMeta::default())
+        .await
+        .expect("export bundle after retiring idle pane");
+    let retired_span = bundle
+        .manifest
+        .sessions
+        .iter()
+        .find(|s| s.instance_id == retired_instance_id)
+        .expect("retired idle pane span present");
+    let ended = retired_span
+        .ended_global_seq
+        .expect("retired pane must have ended_global_seq");
+    assert!(
+        ended > retired_span.created_global_seq,
+        "idle retired pane ended_global_seq ({ended}) must reflect shared retirement boundary (> created {})",
+        retired_span.created_global_seq
+    );
+
+    // P0-1: dropping/cancelling `revoke_flight_recording()` immediately after its first poll
+    // MUST still revoke every underlying engine (including core engines and active panes).
+    {
+        let mut fut = Box::pin(coord.revoke_flight_recording());
+        let _ = fut.as_mut().now_or_never();
+        drop(fut);
+    }
+    assert!(!coord.is_flight_recording_enabled());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let conn_revoked = coord
+            .connection()
+            .export_flight_tape(None, TapeMeta::default())
+            .await
+            .is_err();
+        let ws_revoked = coord
+            .workspace()
+            .export_flight_tape(None, TapeMeta::default())
+            .await
+            .is_err();
+        let ac_revoked = coord
+            .action_center()
+            .export_flight_tape(None, TapeMeta::default())
+            .await
+            .is_err();
+        let thumb_revoked = coord
+            .thumbnails()
+            .export_flight_tape(None, TapeMeta::default())
+            .await
+            .is_err();
+        if conn_revoked && ws_revoked && ac_revoked && thumb_revoked {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cancelled revoke_flight_recording left an engine recording: conn={conn_revoked} ws={ws_revoked} ac={ac_revoked} thumb={thumb_revoked}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = coord.close().await;
+}

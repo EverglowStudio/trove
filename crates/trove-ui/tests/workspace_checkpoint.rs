@@ -393,3 +393,57 @@ fn workspace_session_close_tab_and_reorg_reconcile_active_split_preview() {
     );
     assert_eq!(divider_x(eq_store.state()), 500.0);
 }
+
+#[test]
+fn close_first_active_and_last_independent_tab_maintains_valid_active_selection() {
+    use trove_ui::workspace::TAB_SUBSCRIPTIONS;
+
+    let mut store = Store::new(WorkspaceSession::new("close-first-tab"));
+    let init = store.state().view();
+    assert!(init.tabs.contains_key(TAB_SUBSCRIPTIONS));
+
+    // Selecting and closing the first active independent tab (`TAB_SUBSCRIPTIONS`) MUST
+    // switch to a remaining tab instead of selecting the deleted tab ID.
+    let _ = store.dispatch(rust_state::Input::Send(WorkspaceIntent::SelectTab {
+        tab_id: TAB_SUBSCRIPTIONS.into(),
+    }));
+    let _ = store.dispatch(rust_state::Input::Send(WorkspaceIntent::CloseTab {
+        tab_id: TAB_SUBSCRIPTIONS.into(),
+    }));
+    let after_first = store.state().view();
+    assert!(!after_first.tabs.contains_key(TAB_SUBSCRIPTIONS));
+    assert_ne!(after_first.active_tab_id, TAB_SUBSCRIPTIONS);
+    assert!(
+        after_first.tabs.contains_key(&after_first.active_tab_id),
+        "active_tab_id `{}` must exist in tabs",
+        after_first.active_tab_id
+    );
+    assert_eq!(store.state().check(), Ok(()));
+
+    // Closing all remaining tabs down to the final tab MUST reopen `TAB_RECENT_IMPORTS`
+    // as a valid active fallback present in both `tabs` and sidebar sections.
+    loop {
+        let current = store.state().view();
+        if current.tabs.len() == 1 {
+            let last_id = current.active_tab_id.clone();
+            let _ = store.dispatch(rust_state::Input::Send(WorkspaceIntent::CloseTab {
+                tab_id: last_id,
+            }));
+            break;
+        }
+        let next_to_close = current.active_tab_id.clone();
+        let _ = store.dispatch(rust_state::Input::Send(WorkspaceIntent::CloseTab {
+            tab_id: next_to_close,
+        }));
+    }
+    let after_last = store.state().view();
+    assert_eq!(after_last.active_tab_id, TAB_RECENT_IMPORTS);
+    assert!(after_last.tabs.contains_key(TAB_RECENT_IMPORTS));
+    assert!(
+        after_last.icon_only_tabs.contains(&TAB_RECENT_IMPORTS.to_string())
+            || after_last.normal_tabs.contains(&TAB_RECENT_IMPORTS.to_string())
+            || after_last.unpinned_tabs.contains(&TAB_RECENT_IMPORTS.to_string()),
+        "reopened fallback tab must remain in sidebar sections"
+    );
+    assert_eq!(store.state().check(), Ok(()));
+}

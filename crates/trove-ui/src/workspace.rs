@@ -1907,6 +1907,20 @@ impl WorkspaceSession {
         self.unpinned_tabs.retain(|id| id != tab_id);
     }
 
+    fn remove_from_sections_with_slot(&mut self, tab_id: &str) -> Option<(SidebarPinState, usize)> {
+        for (pin_state, list) in [
+            (SidebarPinState::IconOnly, &mut self.icon_only_tabs),
+            (SidebarPinState::Normal, &mut self.normal_tabs),
+            (SidebarPinState::Unpinned, &mut self.unpinned_tabs),
+        ] {
+            if let Some(pos) = list.iter().position(|id| id == tab_id) {
+                list.remove(pos);
+                return Some((pin_state, pos));
+            }
+        }
+        None
+    }
+
     fn try_insert_tab_record(
         &mut self,
         mut tab: WorkspaceTab,
@@ -3347,6 +3361,7 @@ impl Feature for WorkspaceSession {
                     let Some(removed_tab) = self.tabs.remove(tab_id) else {
                         return;
                     };
+                    let removed_slot = self.remove_from_sections_with_slot(tab_id);
                     let was_active =
                         self.active_tab_id == *tab_id && self.active_fixed_entry.is_none();
                     let mut reopened_source_view = false;
@@ -3371,10 +3386,14 @@ impl Feature for WorkspaceSession {
                         Some(self.active_tab_id.clone())
                     };
                     let Some(next_active_tab_id) = replacement_tab_id else {
+                        if let Some((pin_state, pos)) = removed_slot {
+                            let section = self.section_vec_mut(pin_state);
+                            let idx = pos.min(section.len());
+                            section.insert(idx, tab_id.clone());
+                        }
                         self.tabs.insert(tab_id.clone(), removed_tab);
                         return;
                     };
-                    self.remove_from_sections(tab_id);
                     let (pane_ids, view_session_ids, media_pane_ids) =
                         Self::collect_tab_resources(&removed_tab);
                     for id in media_pane_ids.iter().chain(&view_session_ids) {

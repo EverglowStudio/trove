@@ -888,67 +888,90 @@ impl TroveUiCoordinator {
             });
     }
 
+    #[cfg(feature = "flight-recording")]
+    fn spawn_engine_revocations(
+        targets: Vec<crate::coordinator_recording::CoordinatorEngineRef>,
+    ) -> rust_runtime::TaskHandle<Result<(), rust_state::recording::FlightError>> {
+        rust_runtime::spawn(async move {
+            let mut first_err = None;
+            for target in targets {
+                if let Err(err) = target.revoke().await
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        })
+    }
+
+    #[cfg(feature = "flight-recording")]
+    fn collect_all_recording_targets(
+        &self,
+        rec: &crate::coordinator_recording::CoordinatorRecording,
+    ) -> Vec<crate::coordinator_recording::CoordinatorEngineRef> {
+        use crate::coordinator_recording::CoordinatorEngineRef;
+
+        let mut targets = vec![
+            CoordinatorEngineRef::Connection(Arc::clone(&self.connection)),
+            CoordinatorEngineRef::Workspace(Arc::clone(&self.workspace)),
+            CoordinatorEngineRef::ActionCenter(Arc::clone(&self.action_center)),
+            CoordinatorEngineRef::Thumbnails(Arc::clone(&self.thumbnails)),
+        ];
+        for retiring in rec.retiring_sessions.values() {
+            targets.push(retiring.engine.clone());
+        }
+        for (_, engine) in self.view_panes.entries() {
+            targets.push(CoordinatorEngineRef::View(engine));
+        }
+        for (_, engine) in self.media_panes.entries() {
+            targets.push(CoordinatorEngineRef::Media(engine));
+        }
+        for (_, engine) in self.inspector_panes.entries() {
+            targets.push(CoordinatorEngineRef::Inspector(engine));
+        }
+        for (_, engine) in self.view_route_group.entries() {
+            targets.push(CoordinatorEngineRef::View(engine));
+        }
+        for (_, engine) in self.media_route_group.entries() {
+            targets.push(CoordinatorEngineRef::Media(engine));
+        }
+        for (_, engine) in self.inspector_route_group.entries() {
+            targets.push(CoordinatorEngineRef::Inspector(engine));
+        }
+        targets
+    }
+
     /// Synchronously invalidate active exports, disable Bridge edge collection, wipe
     /// retired archives/retiring entries/causal edges, and revoke every live engine
-    /// recorder (R13).
+    /// recorder (R13). Revocation runs in an independently owned `rust_runtime::spawn`
+    /// task so cancelling the caller future never leaves any engine recording.
     #[cfg(feature = "flight-recording")]
     pub async fn revoke_flight_recording(&self) -> Result<(), rust_state::recording::FlightError> {
         let targets = {
             let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-            let mut targets = vec![
-                crate::coordinator_recording::CoordinatorEngineRef::Connection(Arc::clone(
-                    &self.connection,
-                )),
-                crate::coordinator_recording::CoordinatorEngineRef::Workspace(Arc::clone(
-                    &self.workspace,
-                )),
-                crate::coordinator_recording::CoordinatorEngineRef::ActionCenter(Arc::clone(
-                    &self.action_center,
-                )),
-                crate::coordinator_recording::CoordinatorEngineRef::Thumbnails(Arc::clone(
-                    &self.thumbnails,
-                )),
-            ];
-            for retiring in rec.retiring_sessions.values() {
-                targets.push(retiring.engine.clone());
-            }
-            for (_, engine) in self.view_panes.entries() {
-                targets.push(crate::coordinator_recording::CoordinatorEngineRef::View(
-                    engine,
-                ));
-            }
-            for (_, engine) in self.media_panes.entries() {
-                targets.push(crate::coordinator_recording::CoordinatorEngineRef::Media(
-                    engine,
-                ));
-            }
-            for (_, engine) in self.inspector_panes.entries() {
-                targets.push(
-                    crate::coordinator_recording::CoordinatorEngineRef::Inspector(engine),
-                );
-            }
+            let targets = self.collect_all_recording_targets(&rec);
             rec.revoke_sync();
             targets
         };
 
-        let mut first_err = None;
-        for target in targets {
-            if let Err(err) = target.revoke().await
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
+        // Independently owned task: dropping `task.wait()` detaches it so every engine
+        // finishes revoking even if the caller cancels `revoke_flight_recording()`.
+        let task = Self::spawn_engine_revocations(targets);
+        match task.wait().await {
+            Ok(res) => res,
+            Err(_) => Err(rust_state::recording::FlightError::Revoked),
         }
     }
 
     /// Transactionally enable unified `RST4` flight recording across all coordinator-owned
     /// core and active pane sessions using one shared monotonic `global_sequence` (R11/R12).
-    /// Publishes `enabled = true` only after every engine succeeds; any error or cancellation
-    /// rolls back and revokes all partially enabled engines.
+    /// Publishes `enabled = true` only after every engine (including any panes spawned
+    /// concurrently during enablement) succeeds; any error or cancellation rolls back and
+    /// revokes every potentially enabled engine via an independently owned, WASM-safe task.
     /// Management sessions (`RouteOps`, `SubscriptionOps`, `PortableManagementCore`)
     /// are never owned here and remain strictly `MetadataOnly`.
     #[cfg(feature = "flight-recording")]
@@ -974,17 +997,14 @@ impl TroveUiCoordinator {
                     let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
                     if rec.auth_generation.load(Ordering::Acquire) == self.auth_gen {
                         rec.revoke_sync();
+                    } else {
+                        rec.enabling = false;
                     }
                 }
                 let to_revoke = std::mem::take(&mut self.enabled);
-                if !to_revoke.is_empty()
-                    && let Ok(handle) = tokio::runtime::Handle::try_current()
-                {
-                    handle.spawn(async move {
-                        for target in to_revoke {
-                            let _ = target.revoke().await;
-                        }
-                    });
+                if !to_revoke.is_empty() {
+                    // Dropping the `TaskHandle` detaches the task on both native and wasm32.
+                    drop(TroveUiCoordinator::spawn_engine_revocations(to_revoke));
                 }
             }
         }
@@ -1000,11 +1020,16 @@ impl TroveUiCoordinator {
             Inspector,
         }
 
-        let (auth_gen, plan) = {
-            let rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+        let (auth_gen, mut pending_plan) = {
+            let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
             if rec.enabled {
                 return Err(rust_state::recording::FlightError::PolicyRejected(
                     "flight recording already enabled",
+                ));
+            }
+            if rec.enabling {
+                return Err(rust_state::recording::FlightError::PolicyRejected(
+                    "flight recording enablement already in progress",
                 ));
             }
             let auth_gen = rec.auth_generation.load(Ordering::Acquire);
@@ -1084,118 +1109,177 @@ impl TroveUiCoordinator {
                     .unwrap_or(usize::MAX);
             config.max_retained_events = config.max_retained_events.min(per_session_events);
             config.global_sequence = Some(Arc::clone(&rec.global_sequence));
+            rec.enabling = true;
             (auth_gen, plan)
         };
 
         let mut guard = EnableRollbackGuard {
             recording: Arc::clone(&self.recording),
             auth_gen,
-            enabled: Vec::with_capacity(plan.len()),
+            enabled: Vec::with_capacity(pending_plan.len()),
             committed: false,
         };
-        let mut enabled_meta = Vec::with_capacity(plan.len());
+        let mut enabled_meta: Vec<(TargetSlot, Option<PaneId>, u64, bool)> =
+            Vec::with_capacity(pending_plan.len());
+        let mut enabled_instances: BTreeSet<u64> = BTreeSet::new();
 
-        for (slot, pid_opt, meta, eng) in plan {
-            if self
-                .recording
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .auth_generation
-                .load(Ordering::Acquire)
-                != auth_gen
-            {
-                let to_revoke = std::mem::take(&mut guard.enabled);
-                guard.committed = true;
-                for target in to_revoke {
-                    let _ = target.revoke().await;
-                }
-                return Err(rust_state::recording::FlightError::Revoked);
-            }
-            let zero_facts = eng.has_zero_facts();
-            if let Err(err) = eng.enable(&config, &meta).await {
-                let to_revoke = std::mem::take(&mut guard.enabled);
-                guard.committed = true;
+        loop {
+            for (slot, pid_opt, meta, eng) in pending_plan {
+                if self
+                    .recording
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .auth_generation
+                    .load(Ordering::Acquire)
+                    != auth_gen
                 {
-                    let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                    if rec.auth_generation.load(Ordering::Acquire) == auth_gen {
-                        rec.revoke_sync();
+                    let to_revoke = std::mem::take(&mut guard.enabled);
+                    guard.committed = true;
+                    {
+                        let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                        rec.enabling = false;
+                    }
+                    let _ = Self::spawn_engine_revocations(to_revoke).wait().await;
+                    return Err(rust_state::recording::FlightError::Revoked);
+                }
+                let zero_facts = eng.has_zero_facts();
+                // Register `eng` BEFORE awaiting `enable()` so cancellation during this await
+                // still revokes `eng` even if its enable completes asynchronously (P0-1).
+                guard.enabled.push(eng.clone());
+                if let Err(err) = eng.enable(&config, &meta).await {
+                    let to_revoke = std::mem::take(&mut guard.enabled);
+                    guard.committed = true;
+                    {
+                        let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                        if rec.auth_generation.load(Ordering::Acquire) == auth_gen {
+                            rec.revoke_sync();
+                        } else {
+                            rec.enabling = false;
+                        }
+                    }
+                    let _ = Self::spawn_engine_revocations(to_revoke).wait().await;
+                    return Err(err);
+                }
+                enabled_instances.insert(meta.instance_id);
+                enabled_meta.push((slot, pid_opt, meta.instance_id, zero_facts));
+            }
+
+            // Re-check under lock for panes created concurrently during enablement (P1-4).
+            let follow_up = {
+                let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                if rec.auth_generation.load(Ordering::Acquire) != auth_gen {
+                    rec.enabling = false;
+                    None
+                } else {
+                    let mut missing = Vec::new();
+                    for (pid, m) in &rec.active_views {
+                        if !enabled_instances.contains(&m.instance_id)
+                            && let Some(e) = self.view_panes.get(pid)
+                        {
+                            missing.push((
+                                TargetSlot::View,
+                                Some(pid.clone()),
+                                m.clone(),
+                                CoordinatorEngineRef::View(e),
+                            ));
+                        }
+                    }
+                    for (pid, m) in &rec.active_media {
+                        if !enabled_instances.contains(&m.instance_id)
+                            && let Some(e) = self.media_panes.get(pid)
+                        {
+                            missing.push((
+                                TargetSlot::Media,
+                                Some(pid.clone()),
+                                m.clone(),
+                                CoordinatorEngineRef::Media(e),
+                            ));
+                        }
+                    }
+                    for (pid, m) in &rec.active_inspectors {
+                        if !enabled_instances.contains(&m.instance_id)
+                            && let Some(e) = self.inspector_panes.get(pid)
+                        {
+                            missing.push((
+                                TargetSlot::Inspector,
+                                Some(pid.clone()),
+                                m.clone(),
+                                CoordinatorEngineRef::Inspector(e),
+                            ));
+                        }
+                    }
+                    if !missing.is_empty() {
+                        Some(Ok(missing))
+                    } else {
+                        rec.config = config.clone();
+                        rec.enabling = false;
+                        rec.enabled = true;
+                        for (slot, pid_opt, instance_id, zero_facts) in &enabled_meta {
+                            match (slot, pid_opt) {
+                                (TargetSlot::Connection, _) => {
+                                    rec.connection.recorded = true;
+                                    rec.connection.fact_cursor_baseline_zero = *zero_facts;
+                                }
+                                (TargetSlot::Workspace, _) => {
+                                    rec.workspace.recorded = true;
+                                    rec.workspace.fact_cursor_baseline_zero = *zero_facts;
+                                }
+                                (TargetSlot::ActionCenter, _) => {
+                                    rec.action_center.recorded = true;
+                                    rec.action_center.fact_cursor_baseline_zero = *zero_facts;
+                                }
+                                (TargetSlot::Thumbnails, _) => {
+                                    rec.thumbnails.recorded = true;
+                                    rec.thumbnails.fact_cursor_baseline_zero = *zero_facts;
+                                }
+                                (TargetSlot::View, Some(pid)) => {
+                                    if let Some(entry) = rec.active_views.get_mut(pid)
+                                        && entry.instance_id == *instance_id
+                                    {
+                                        entry.recorded = true;
+                                        entry.fact_cursor_baseline_zero = *zero_facts;
+                                    }
+                                }
+                                (TargetSlot::Media, Some(pid)) => {
+                                    if let Some(entry) = rec.active_media.get_mut(pid)
+                                        && entry.instance_id == *instance_id
+                                    {
+                                        entry.recorded = true;
+                                        entry.fact_cursor_baseline_zero = *zero_facts;
+                                    }
+                                }
+                                (TargetSlot::Inspector, Some(pid)) => {
+                                    if let Some(entry) = rec.active_inspectors.get_mut(pid)
+                                        && entry.instance_id == *instance_id
+                                    {
+                                        entry.recorded = true;
+                                        entry.fact_cursor_baseline_zero = *zero_facts;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(Err(()))
                     }
                 }
-                for target in to_revoke {
-                    let _ = target.revoke().await;
-                }
-                return Err(err);
-            }
-            guard.enabled.push(eng);
-            enabled_meta.push((slot, pid_opt, meta.instance_id, zero_facts));
-        }
+            };
 
-        let committed_ok = {
-            let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-            if rec.auth_generation.load(Ordering::Acquire) != auth_gen {
-                false
-            } else {
-                rec.config = config;
-                rec.enabled = true;
-                for (slot, pid_opt, instance_id, zero_facts) in enabled_meta {
-                    match (slot, pid_opt) {
-                        (TargetSlot::Connection, _) => {
-                            rec.connection.recorded = true;
-                            rec.connection.fact_cursor_baseline_zero = zero_facts;
-                        }
-                        (TargetSlot::Workspace, _) => {
-                            rec.workspace.recorded = true;
-                            rec.workspace.fact_cursor_baseline_zero = zero_facts;
-                        }
-                        (TargetSlot::ActionCenter, _) => {
-                            rec.action_center.recorded = true;
-                            rec.action_center.fact_cursor_baseline_zero = zero_facts;
-                        }
-                        (TargetSlot::Thumbnails, _) => {
-                            rec.thumbnails.recorded = true;
-                            rec.thumbnails.fact_cursor_baseline_zero = zero_facts;
-                        }
-                        (TargetSlot::View, Some(pid)) => {
-                            if let Some(entry) = rec.active_views.get_mut(&pid)
-                                && entry.instance_id == instance_id
-                            {
-                                entry.recorded = true;
-                                entry.fact_cursor_baseline_zero = zero_facts;
-                            }
-                        }
-                        (TargetSlot::Media, Some(pid)) => {
-                            if let Some(entry) = rec.active_media.get_mut(&pid)
-                                && entry.instance_id == instance_id
-                            {
-                                entry.recorded = true;
-                                entry.fact_cursor_baseline_zero = zero_facts;
-                            }
-                        }
-                        (TargetSlot::Inspector, Some(pid)) => {
-                            if let Some(entry) = rec.active_inspectors.get_mut(&pid)
-                                && entry.instance_id == instance_id
-                            {
-                                entry.recorded = true;
-                                entry.fact_cursor_baseline_zero = zero_facts;
-                            }
-                        }
-                        _ => {}
-                    }
+            match follow_up {
+                Some(Ok(missing)) => {
+                    pending_plan = missing;
                 }
-                true
+                Some(Err(())) => {
+                    guard.committed = true;
+                    return Ok(());
+                }
+                None => {
+                    let to_revoke = std::mem::take(&mut guard.enabled);
+                    guard.committed = true;
+                    let _ = Self::spawn_engine_revocations(to_revoke).wait().await;
+                    return Err(rust_state::recording::FlightError::Revoked);
+                }
             }
-        };
-
-        if !committed_ok {
-            let to_revoke = std::mem::take(&mut guard.enabled);
-            guard.committed = true;
-            for target in to_revoke {
-                let _ = target.revoke().await;
-            }
-            return Err(rust_state::recording::FlightError::Revoked);
         }
-        guard.committed = true;
-        Ok(())
     }
 
     #[cfg(feature = "flight-recording")]
@@ -1271,12 +1355,17 @@ impl TroveUiCoordinator {
             gseq_start,
             retiring_start_empty,
             archive_start_ok,
+            all_active_start_recorded,
             retired,
             to_export,
         ) = {
             let rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
             rec.validate_enabled_generation(expected_auth_gen)?;
             let mut to_export = Vec::new();
+            let mut all_active_recorded = rec.connection.recorded
+                && rec.workspace.recorded
+                && rec.action_center.recorded
+                && rec.thumbnails.recorded;
             if rec.connection.recorded {
                 to_export.push((
                     rec.connection.clone(),
@@ -1302,24 +1391,30 @@ impl TroveUiCoordinator {
                 ));
             }
             for (pid, m) in &rec.active_views {
-                if m.recorded
-                    && let Some(e) = self.view_panes.get(pid)
-                {
-                    to_export.push((m.clone(), CoordinatorEngineRef::View(e)));
+                if let Some(e) = self.view_panes.get(pid) {
+                    if m.recorded {
+                        to_export.push((m.clone(), CoordinatorEngineRef::View(e)));
+                    } else {
+                        all_active_recorded = false;
+                    }
                 }
             }
             for (pid, m) in &rec.active_media {
-                if m.recorded
-                    && let Some(e) = self.media_panes.get(pid)
-                {
-                    to_export.push((m.clone(), CoordinatorEngineRef::Media(e)));
+                if let Some(e) = self.media_panes.get(pid) {
+                    if m.recorded {
+                        to_export.push((m.clone(), CoordinatorEngineRef::Media(e)));
+                    } else {
+                        all_active_recorded = false;
+                    }
                 }
             }
             for (pid, m) in &rec.active_inspectors {
-                if m.recorded
-                    && let Some(e) = self.inspector_panes.get(pid)
-                {
-                    to_export.push((m.clone(), CoordinatorEngineRef::Inspector(e)));
+                if let Some(e) = self.inspector_panes.get(pid) {
+                    if m.recorded {
+                        to_export.push((m.clone(), CoordinatorEngineRef::Inspector(e)));
+                    } else {
+                        all_active_recorded = false;
+                    }
                 }
             }
             for retiring in rec.retiring_sessions.values() {
@@ -1333,6 +1428,7 @@ impl TroveUiCoordinator {
                 rec.global_sequence.load(Ordering::Acquire),
                 rec.retiring_sessions.is_empty(),
                 rec.archive_failures.is_empty(),
+                all_active_recorded,
                 rec.retired_sessions.iter().cloned().collect::<Vec<_>>(),
                 to_export,
             )
@@ -1340,7 +1436,7 @@ impl TroveUiCoordinator {
 
         let mut decoded = retired;
         for (m, engine) in to_export {
-            let exported = engine.export(&m, false, meta.clone(), &limits).await?;
+            let exported = engine.export(&m, false, None, meta.clone(), &limits).await?;
             self.recording
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1357,6 +1453,22 @@ impl TroveUiCoordinator {
             let gseq_end = rec.global_sequence.load(Ordering::Acquire);
             let retiring_end_empty = rec.retiring_sessions.is_empty();
             let archive_end_ok = rec.archive_failures.is_empty();
+            let all_active_end_recorded = rec.connection.recorded
+                && rec.workspace.recorded
+                && rec.action_center.recorded
+                && rec.thumbnails.recorded
+                && rec
+                    .active_views
+                    .iter()
+                    .all(|(pid, m)| self.view_panes.get(pid).is_none() || m.recorded)
+                && rec
+                    .active_media
+                    .iter()
+                    .all(|(pid, m)| self.media_panes.get(pid).is_none() || m.recorded)
+                && rec
+                    .active_inspectors
+                    .iter()
+                    .all(|(pid, m)| self.inspector_panes.get(pid).is_none() || m.recorded);
             let causal_edges: Vec<_> = rec.causal_edges.iter().cloned().collect();
             let conditions = CutConditions {
                 topology_unchanged: topo_start == topo_end,
@@ -1364,6 +1476,7 @@ impl TroveUiCoordinator {
                 quiescent_global_seq: gseq_start == gseq_end,
                 no_retiring_sessions: retiring_start_empty && retiring_end_empty,
                 no_archive_failures: archive_start_ok && archive_end_ok,
+                all_active_recorded: all_active_start_recorded && all_active_end_recorded,
                 causal_edges_evicted: rec.causal_edges_evicted,
                 retired_sessions_evicted: rec.retired_sessions_evicted,
             };
@@ -1473,21 +1586,45 @@ impl TroveUiCoordinator {
                 recording: Arc<Mutex<crate::coordinator_recording::CoordinatorRecording>>,
                 auth_gen: u64,
                 pending_ids: BTreeSet<u64>,
+                pending_route_keys: Vec<(RetireKind, u64)>,
+                view_route_group: SessionGroup<u64, Arc<Engine<ViewSession>>>,
+                media_route_group: SessionGroup<u64, Arc<Engine<MediaStageSession>>>,
+                inspector_route_group: SessionGroup<u64, Arc<Engine<InspectorSession>>>,
             }
 
             impl Drop for RetireDropGuard {
                 fn drop(&mut self) {
-                    if self.pending_ids.is_empty() {
-                        return;
+                    if !self.pending_ids.is_empty() {
+                        let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                        if rec.auth_generation.load(Ordering::Acquire) == self.auth_gen {
+                            for id in self.pending_ids.iter() {
+                                rec.retiring_sessions.remove(id);
+                                rec.archive_failures.push(format!(
+                                    "retirement cancelled for session instance {id}"
+                                ));
+                            }
+                        }
                     }
-                    let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                    if rec.auth_generation.load(Ordering::Acquire) != self.auth_gen {
-                        return;
-                    }
-                    for id in self.pending_ids.iter() {
-                        rec.retiring_sessions.remove(id);
-                        rec.archive_failures
-                            .push(format!("retirement cancelled for session instance {id}"));
+                    let route_keys = std::mem::take(&mut self.pending_route_keys);
+                    if !route_keys.is_empty() {
+                        let mut closings = Vec::with_capacity(route_keys.len());
+                        for (kind, id) in route_keys {
+                            let closing = match kind {
+                                RetireKind::View => self.view_route_group.close_key(&id),
+                                RetireKind::Media => self.media_route_group.close_key(&id),
+                                RetireKind::Inspector => self.inspector_route_group.close_key(&id),
+                            };
+                            if let Some(c) = closing {
+                                closings.push(c);
+                            }
+                        }
+                        if !closings.is_empty() {
+                            drop(rust_runtime::spawn(async move {
+                                for c in closings {
+                                    let _ = c.wait().await;
+                                }
+                            }));
+                        }
                     }
                 }
             }
@@ -1581,6 +1718,25 @@ impl TroveUiCoordinator {
                 (auth_gen, enabled, plan, bridge_ids, notify)
             };
 
+            // Install `RetireDropGuard` BEFORE awaiting bridge close so cancellation during
+            // `b.close().await` cleans `retiring_sessions` and drains route-group keys (P1-3).
+            let mut guard = RetireDropGuard {
+                recording: Arc::clone(&self.recording),
+                auth_gen,
+                pending_ids: retiring_plan
+                    .iter()
+                    .filter(|(_, _, _, _, rec)| *rec)
+                    .map(|(_, _, m, _, _)| m.instance_id)
+                    .collect(),
+                pending_route_keys: retiring_plan
+                    .iter()
+                    .map(|(k, _, m, _, _)| (*k, m.instance_id))
+                    .collect(),
+                view_route_group: self.view_route_group.clone(),
+                media_route_group: self.media_route_group.clone(),
+                inspector_route_group: self.inspector_route_group.clone(),
+            };
+
             let mut retired_bridges = Vec::new();
             {
                 let mut map = self.pane_bridges.lock().unwrap_or_else(|e| e.into_inner());
@@ -1600,15 +1756,6 @@ impl TroveUiCoordinator {
                 }
             }
 
-            let mut guard = RetireDropGuard {
-                recording: Arc::clone(&self.recording),
-                auth_gen,
-                pending_ids: retiring_plan
-                    .iter()
-                    .filter(|(_, _, _, _, rec)| *rec)
-                    .map(|(_, _, m, _, _)| m.instance_id)
-                    .collect(),
-            };
             let limits = rust_state::recording::ReplayLimits::default();
             for (kind, pid, meta, eng_ref, was_recorded) in retiring_plan {
                 let instance_id = meta.instance_id;
@@ -1630,8 +1777,22 @@ impl TroveUiCoordinator {
                 .await;
 
                 if was_recorded && enabled {
+                    // Capture the shared global timeline position at retirement so idle
+                    // panes retain their true active lifetime span (P1-5).
+                    let retired_at_global_seq = {
+                        let rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                        rec.global_sequence
+                            .load(Ordering::Acquire)
+                            .max(meta.created_global_seq)
+                    };
                     let export_res = eng_ref
-                        .export(&meta, true, rust_state::recording::TapeMeta::default(), &limits)
+                        .export(
+                            &meta,
+                            true,
+                            Some(retired_at_global_seq),
+                            rust_state::recording::TapeMeta::default(),
+                            &limits,
+                        )
                         .await;
                     guard.pending_ids.remove(&instance_id);
                     let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
@@ -1666,16 +1827,18 @@ impl TroveUiCoordinator {
                     retirement_errors.push(msg);
                 }
 
-                match kind {
-                    RetireKind::View => {
-                        let _ = self.view_route_group.close_key(&instance_id);
-                    }
-                    RetireKind::Media => {
-                        let _ = self.media_route_group.close_key(&instance_id);
-                    }
-                    RetireKind::Inspector => {
-                        let _ = self.inspector_route_group.close_key(&instance_id);
-                    }
+                guard.pending_route_keys.retain(|(_, id)| *id != instance_id);
+                let closing = match kind {
+                    RetireKind::View => self.view_route_group.close_key(&instance_id),
+                    RetireKind::Media => self.media_route_group.close_key(&instance_id),
+                    RetireKind::Inspector => self.inspector_route_group.close_key(&instance_id),
+                };
+                if let Some(closing) = closing {
+                    let _ = rust_runtime::spawn(async move {
+                        let _ = closing.wait().await;
+                    })
+                    .wait()
+                    .await;
                 }
             }
         }
@@ -1718,12 +1881,13 @@ impl TroveUiCoordinator {
             let media_entries = self.media_panes.entries();
             let insp_entries = self.inspector_panes.entries();
 
-            let (auth_gen, enabled, cfg, to_adopt, to_enable) = {
+            let (auth_gen, enabled, cfg, to_adopt, stale_route_keys, to_enable) = {
                 let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
                 let auth_gen = rec.auth_generation.load(Ordering::Acquire);
                 let enabled = rec.enabled;
                 let cfg = rec.config.clone();
                 let mut to_adopt = Vec::new();
+                let mut stale_route_keys = Vec::new();
                 let mut to_enable = Vec::new();
 
                 for (pid, engine) in &view_entries {
@@ -1734,6 +1898,11 @@ impl TroveUiCoordinator {
                             .is_some_and(|rg| !Arc::ptr_eq(&rg, engine))
                     });
                     if existing_meta.is_none() || stale_identity {
+                        if let Some(old) = existing_meta
+                            && stale_identity
+                        {
+                            stale_route_keys.push((ActiveKind::View, old.instance_id));
+                        }
                         rec.topology_version = rec.topology_version.saturating_add(1);
                         let meta = rec.alloc_pane("view");
                         rec.active_views.insert(pid.clone(), meta.clone());
@@ -1750,14 +1919,22 @@ impl TroveUiCoordinator {
                                 CoordinatorEngineRef::View(Arc::clone(engine)),
                             ));
                         }
-                    } else if let Some(meta) = existing_meta
-                        && self.view_route_group.get(&meta.instance_id).is_none()
-                    {
-                        to_adopt.push((
-                            ActiveKind::View,
-                            meta.instance_id,
-                            CoordinatorEngineRef::View(Arc::clone(engine)),
-                        ));
+                    } else if let Some(meta) = existing_meta {
+                        if self.view_route_group.get(&meta.instance_id).is_none() {
+                            to_adopt.push((
+                                ActiveKind::View,
+                                meta.instance_id,
+                                CoordinatorEngineRef::View(Arc::clone(engine)),
+                            ));
+                        }
+                        if enabled && !meta.recorded {
+                            to_enable.push((
+                                ActiveKind::View,
+                                pid.clone(),
+                                meta,
+                                CoordinatorEngineRef::View(Arc::clone(engine)),
+                            ));
+                        }
                     }
                 }
                 for (pid, engine) in &media_entries {
@@ -1768,6 +1945,11 @@ impl TroveUiCoordinator {
                             .is_some_and(|rg| !Arc::ptr_eq(&rg, engine))
                     });
                     if existing_meta.is_none() || stale_identity {
+                        if let Some(old) = existing_meta
+                            && stale_identity
+                        {
+                            stale_route_keys.push((ActiveKind::Media, old.instance_id));
+                        }
                         rec.topology_version = rec.topology_version.saturating_add(1);
                         let meta = rec.alloc_pane("media_stage");
                         rec.active_media.insert(pid.clone(), meta.clone());
@@ -1784,14 +1966,22 @@ impl TroveUiCoordinator {
                                 CoordinatorEngineRef::Media(Arc::clone(engine)),
                             ));
                         }
-                    } else if let Some(meta) = existing_meta
-                        && self.media_route_group.get(&meta.instance_id).is_none()
-                    {
-                        to_adopt.push((
-                            ActiveKind::Media,
-                            meta.instance_id,
-                            CoordinatorEngineRef::Media(Arc::clone(engine)),
-                        ));
+                    } else if let Some(meta) = existing_meta {
+                        if self.media_route_group.get(&meta.instance_id).is_none() {
+                            to_adopt.push((
+                                ActiveKind::Media,
+                                meta.instance_id,
+                                CoordinatorEngineRef::Media(Arc::clone(engine)),
+                            ));
+                        }
+                        if enabled && !meta.recorded {
+                            to_enable.push((
+                                ActiveKind::Media,
+                                pid.clone(),
+                                meta,
+                                CoordinatorEngineRef::Media(Arc::clone(engine)),
+                            ));
+                        }
                     }
                 }
                 for (pid, engine) in &insp_entries {
@@ -1802,6 +1992,11 @@ impl TroveUiCoordinator {
                             .is_some_and(|rg| !Arc::ptr_eq(&rg, engine))
                     });
                     if existing_meta.is_none() || stale_identity {
+                        if let Some(old) = existing_meta
+                            && stale_identity
+                        {
+                            stale_route_keys.push((ActiveKind::Inspector, old.instance_id));
+                        }
                         rec.topology_version = rec.topology_version.saturating_add(1);
                         let meta = rec.alloc_pane("inspector");
                         rec.active_inspectors.insert(pid.clone(), meta.clone());
@@ -1818,18 +2013,41 @@ impl TroveUiCoordinator {
                                 CoordinatorEngineRef::Inspector(Arc::clone(engine)),
                             ));
                         }
-                    } else if let Some(meta) = existing_meta
-                        && self.inspector_route_group.get(&meta.instance_id).is_none()
-                    {
-                        to_adopt.push((
-                            ActiveKind::Inspector,
-                            meta.instance_id,
-                            CoordinatorEngineRef::Inspector(Arc::clone(engine)),
-                        ));
+                    } else if let Some(meta) = existing_meta {
+                        if self.inspector_route_group.get(&meta.instance_id).is_none() {
+                            to_adopt.push((
+                                ActiveKind::Inspector,
+                                meta.instance_id,
+                                CoordinatorEngineRef::Inspector(Arc::clone(engine)),
+                            ));
+                        }
+                        if enabled && !meta.recorded {
+                            to_enable.push((
+                                ActiveKind::Inspector,
+                                pid.clone(),
+                                meta,
+                                CoordinatorEngineRef::Inspector(Arc::clone(engine)),
+                            ));
+                        }
                     }
                 }
-                (auth_gen, enabled, cfg, to_adopt, to_enable)
+                (auth_gen, enabled, cfg, to_adopt, stale_route_keys, to_enable)
             };
+
+            for (kind, old_id) in stale_route_keys {
+                let closing = match kind {
+                    ActiveKind::View => self.view_route_group.close_key(&old_id),
+                    ActiveKind::Media => self.media_route_group.close_key(&old_id),
+                    ActiveKind::Inspector => self.inspector_route_group.close_key(&old_id),
+                };
+                if let Some(closing) = closing {
+                    let _ = rust_runtime::spawn(async move {
+                        let _ = closing.wait().await;
+                    })
+                    .wait()
+                    .await;
+                }
+            }
 
             for (kind, instance_id, eng_ref) in to_adopt {
                 match (kind, eng_ref) {
@@ -1847,8 +2065,18 @@ impl TroveUiCoordinator {
             }
 
             if enabled {
+                struct PaneEnableDropGuard(Option<CoordinatorEngineRef>);
+                impl Drop for PaneEnableDropGuard {
+                    fn drop(&mut self) {
+                        if let Some(eng) = self.0.take() {
+                            drop(TroveUiCoordinator::spawn_engine_revocations(vec![eng]));
+                        }
+                    }
+                }
+
                 for (kind, pid, meta, eng_ref) in to_enable {
                     let zero_facts = eng_ref.has_zero_facts();
+                    let mut pane_guard = PaneEnableDropGuard(Some(eng_ref.clone()));
                     match eng_ref.enable(&cfg, &meta).await {
                         Ok(()) => {
                             let still_matches = {
@@ -1916,12 +2144,14 @@ impl TroveUiCoordinator {
                                     }
                                 }
                             };
+                            pane_guard.0 = None;
                             if !still_matches {
-                                let _ = eng_ref.revoke().await;
+                                let _ = Self::spawn_engine_revocations(vec![eng_ref]).wait().await;
                             }
                         }
                         Err(err) => {
-                            let _ = eng_ref.revoke().await;
+                            pane_guard.0 = None;
+                            let _ = Self::spawn_engine_revocations(vec![eng_ref]).wait().await;
                             let kind_name = match kind {
                                 ActiveKind::View => "view",
                                 ActiveKind::Media => "media",
@@ -2580,6 +2810,16 @@ impl TroveUiCoordinator {
         barrier.add_group(2, "media_panes", self.media_panes.clone());
         barrier.add_group(2, "view_panes", self.view_panes.clone());
         barrier.add_group(2, "inspector_panes", self.inspector_panes.clone());
+        #[cfg(feature = "flight-recording")]
+        {
+            barrier.add_group(2, "media_route_group", self.media_route_group.clone());
+            barrier.add_group(2, "view_route_group", self.view_route_group.clone());
+            barrier.add_group(
+                2,
+                "inspector_route_group",
+                self.inspector_route_group.clone(),
+            );
+        }
 
         // Stage 3: domain cleanup + drain for shared thumbnails and action center.
         let thumbnails = Arc::clone(&self.thumbnails);
@@ -2710,6 +2950,15 @@ impl TroveUiCoordinator {
                 report
             })
         });
+        #[cfg(feature = "flight-recording")]
+        {
+            barrier.add_group(5, "action_route_group", self.action_route_group.clone());
+            barrier.add_group(
+                5,
+                "workspace_route_group",
+                self.workspace_route_group.clone(),
+            );
+        }
 
         let mut report = barrier.drain().await;
         self.scoped_calls.retire();
