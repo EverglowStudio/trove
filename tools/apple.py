@@ -296,14 +296,19 @@ def bindings(args, evidence: Path, env: dict) -> None:
 
 
 def build(args, evidence: Path, env: dict) -> None:
+    env["TUIST_TROVE_LIBERIKA"] = "1" if env.get("TROVE_LIBERIKA") == "1" else "0"
+    target, platform = DESTINATIONS[args.platform]
+    tv = target in TV_TARGETS
+    if tv and env["TUIST_TROVE_LIBERIKA"] != "1":
+        raise RuntimeError("The tvOS target TroveTV is unavailable. Set TROVE_LIBERIKA=1 to enable it.")
+    scheme = "TroveTV" if tv else "Trove"
     with checkout_bindings_lock(OUT, exclusive=False):
         if not REPORT.is_file():
             raise RuntimeError("请先用 bindings 子命令生成并核验正式来源制品")
         receipt = json.loads(REPORT.read_text())
         before = sources(args.offline)
         artifacts = check_package(PACKAGE)
-        target, platform = DESTINATIONS[args.platform]
-        if target in TV_TARGETS and not any(lib["SupportedPlatform"] == "tvos" for lib in artifacts["libraries"]):
+        if tv and not any(lib["SupportedPlatform"] == "tvos" for lib in artifacts["libraries"]):
             raise RuntimeError("请先用 bindings --tvos 生成 tvOS 切片")
     write(evidence / "sources.json", before)
     stale = changes({"rust": rust_inputs(receipt["sources"]), "artifacts": receipt["artifacts"]},
@@ -326,7 +331,6 @@ def build(args, evidence: Path, env: dict) -> None:
     elif shared.exists():
         raise RuntimeError(f"不覆盖已有目录：{shared}")
     shared.symlink_to(Path(inputs["platform_apple"]["root"]), target_is_directory=True)
-    env["TUIST_TROVE_LIBERIKA"] = "1" if env.get("TROVE_LIBERIKA") == "1" else "0"
     run(["tuist", "version"], evidence, "tuist-version", env=env)
     run(["xcodebuild", "-version"], evidence, "xcode-version", env=env)
     run(["tuist", "generate", "--path", APP, "--no-open"], evidence, "tuist-generate", env=env, cwd=APP)
@@ -337,14 +341,14 @@ def build(args, evidence: Path, env: dict) -> None:
     # A global -sdk macosx override made the Aster host link Release/*.o while
     # SwiftPM emitted Release-maccatalyst/*.o with this same invocation.
     sdk_args = [] if catalyst else ["-sdk", TARGET_SDKS[target]]
-    run(["xcodebuild", "-workspace", APP / "Trove.xcworkspace", "-scheme", "Trove",
+    run(["xcodebuild", "-workspace", APP / "Trove.xcworkspace", "-scheme", scheme,
          "-configuration", "Release", *sdk_args,
          "-destination", destination, "-derivedDataPath", derived, "-jobs", "2",
          "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO",
          "CODE_SIGNING_REQUIRED=NO", "build"], evidence, "xcodebuild", env=env, cwd=APP)
     suffix = "maccatalyst" if catalyst else TARGET_SDKS[target]
-    product = derived / f"Build/Products/Release-{suffix}/Trove.app"
-    binary = product / ("Contents/MacOS/Trove" if catalyst else "Trove")
+    product = derived / f"Build/Products/Release-{suffix}/{scheme}.app"
+    binary = product / (f"Contents/MacOS/{scheme}" if catalyst else scheme)
     check_binary(binary, target)
     frameworks = product / ("Contents/Frameworks" if catalyst else "Frameworks")
     check_binary(frameworks / "trove_ffiFFI.framework/trove_ffiFFI", target)
