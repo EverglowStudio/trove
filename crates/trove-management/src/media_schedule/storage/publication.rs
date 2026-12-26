@@ -307,23 +307,21 @@ impl MediaSchedule {
             ))
         };
         let (title, work) = self.change_locked(authorize).await?;
-        let clip = library
-            .media()
-            .register(
-                &MediaSource {
-                    instance: claim.release.source.clone(),
-                    work,
-                    season: claim.target.episode.season.to_string(),
-                    episode: claim.target.episode.number.to_string(),
-                    cut: claim.target.edition.clone(),
-                    source: claim.release.object.clone(),
-                    revision: claim.release.revision.clone(),
-                },
-                &title,
-            )
-            .await
-            .map_err(catalog)?
-            .clip_id;
+        let clip = Box::pin(library.media().register(
+            &MediaSource {
+                instance: claim.release.source.clone(),
+                work,
+                season: claim.target.episode.season.to_string(),
+                episode: claim.target.episode.number.to_string(),
+                cut: claim.target.edition.clone(),
+                source: claim.release.object.clone(),
+                revision: claim.release.revision.clone(),
+            },
+            &title,
+        ))
+        .await
+        .map_err(catalog)?
+        .clip_id;
         let version = library.state().await.map_err(catalog)?.applied_version;
         self.change_locked(authorize).await?;
         let create = ItemMutation::Create {

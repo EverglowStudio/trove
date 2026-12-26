@@ -917,6 +917,22 @@ async fn rss_resume_import_and_replay() {
     assert_eq!(hits.lock().unwrap().len(), count);
     drop(local);
     drop((library, s));
+    Box::pin(verify_manual_import(f, root, &origin, probe, &hits)).await;
+    server.abort();
+    let _ = server.await;
+}
+
+async fn verify_manual_import(
+    f: Fixture,
+    root: &std::path::Path,
+    origin: &str,
+    probe: std::path::PathBuf,
+    hits: &std::sync::Mutex<Vec<(usize, usize)>>,
+) {
+    use weft_core::CancellationToken;
+    let db = format!("sqlite:{}", root.join("rss.db").display());
+    let stop = CancellationToken::new();
+    let count = hits.lock().unwrap().len();
     let key = LocalRss::approve(
         &f.store,
         "media",
@@ -968,7 +984,7 @@ async fn rss_resume_import_and_replay() {
         assert_eq!(report.published.len(), 1);
         cancel.cancel();
     });
-    tokio::time::timeout(std::time::Duration::from_secs(15), run)
+    tokio::time::timeout(std::time::Duration::from_secs(15), Box::pin(run))
         .await
         .unwrap()
         .unwrap();
@@ -996,8 +1012,6 @@ async fn rss_resume_import_and_replay() {
     ));
     assert_eq!(hits.lock().unwrap().len(), count + 3);
     f.close().await;
-    server.abort();
-    let _ = server.await;
 }
 
 #[cfg(feature = "media-bt")]
