@@ -30,9 +30,11 @@ import { WebWorkspaceView } from "../src/workspace/WebWorkspaceView.tsx";
 import { WEB_CAPABILITY_REASONS } from "../src/capabilities.ts";
 import {
   createInMemoryWorkerTransport,
+  createMemoryCommandJournalStorage,
   createMemoryOpaqueLedgerStorage,
   createWebTroveHostClient,
   TroveUiWorkerClient,
+  WebCommandJournal,
   WorkerRpcError,
 } from "../src/worker/client.ts";
 import { createWebManagementActivityExecutor } from "../src/worker/activity-bridge.ts";
@@ -233,6 +235,7 @@ function makeWorkRow(id: string, workId: string, title: string, rating100: numbe
 }
 
 function makeFullAppleParityBackend(options: {
+  readonly beforeRateWork?: () => Promise<void>;
   readonly beforeOpenView?: (sessionId: string) => Promise<void>;
   readonly failOnOpenActionCenter?: boolean;
   readonly initialOpaqueLedger?: string;
@@ -257,6 +260,7 @@ function makeFullAppleParityBackend(options: {
     commandId: string;
     payloadJson: string | null;
   }> = [];
+  const widthCalls: Array<{ sessionId: string; width: number }> = [];
   const anchorCalls: Array<{ sessionId: string; firstRow: string; visible: readonly string[] }> = [];
   const openedViews = new Map<string, { viewId: string; handle: WorkerSessionHandle }>();
   const openedMediaStages = new Map<
@@ -564,9 +568,10 @@ function makeFullAppleParityBackend(options: {
               latest_undo: null,
               closed: false,
             };
-            const box = makeMockSession(initial, (raw, cur) => {
+            const box = makeMockSession(initial, async (raw, cur) => {
               const intent = raw as ActionIntent;
               if (intent.kind === "rate_work") {
+                await options.beforeRateWork?.();
                 return {
                   ...cur,
                   commands: {
@@ -639,6 +644,7 @@ function makeFullAppleParityBackend(options: {
             const box = makeMockSession(initial, (raw, cur) => {
               const intent = raw as ViewIntent;
               if (intent.kind === "set_available_width" && cur.list_columns) {
+                widthCalls.push({ sessionId, width: intent.width });
                 return { ...cur, list_columns: { ...cur.list_columns, available_width: intent.width } };
               }
               if (intent.kind === "set_batch_context") return { ...cur, batch_context: intent.context };
@@ -992,6 +998,7 @@ function makeFullAppleParityBackend(options: {
   return {
     backend,
     rowActionCalls,
+    widthCalls,
     anchorCalls,
     openedViews,
     openedMediaStages,
@@ -1188,6 +1195,60 @@ describe("createWebTroveHostClient full Apple-parity contract", () => {
 // ---------------------------------------------------------------------------
 
 describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
+  it("queues the first width while restored commands delay initial pane reconciliation", async () => {
+    const workspaceId = "ws-restore-width";
+    const commandJournal = new WebCommandJournal(createMemoryCommandJournalStorage());
+    await commandJournal.recordPending({
+      command_id: "rate-1", workspace_id: workspaceId, target_entity_id: "work-1",
+      category: "work_write", action_key: "work.rate", created_at_ms: 10,
+      status: "unknown_awaiting_reconcile", idempotent_reconcilable: true,
+      frozen: { target_entity_id: "work-1", params: { kind: "stars", stars: 1 } },
+      replay_intent: {
+        kind: "rate_work", command_id: "rate-1", work_id: "work-1", binding_id: null,
+        input: { kind: "stars", stars: 1 }, expected_version: null,
+        previous_rating100: null, active_filter_may_exclude: false,
+      },
+    });
+    const restoring = createDeferred<void>();
+    const allowRestore = createDeferred<void>();
+    const harness = makeFullAppleParityBackend({
+      beforeRateWork: () => {
+        restoring.resolve();
+        return allowRestore.promise;
+      },
+    });
+    const { transport } = createInMemoryWorkerTransport(harness.backend, { commandJournal });
+    const host = createWebTroveHostClient({ transport });
+    try {
+      const connected = host.connectOpfsLocal({ workspaceId, storageKey: "opfs-restore-width" });
+      await restoring.promise;
+      expect(host.workspaceStore.getSnapshot().tabs["tab-recent"]?.root).toMatchObject({
+        node: "leaf", kind: { kind: "view", session_id: "vs-1" },
+      });
+      const resize = (sid: string, width: number) =>
+        host.dispatchView(sid, { kind: "set_available_width", width });
+      const first = resize("vs-1", 720);
+      const other = resize("vs-2", 640);
+      const latest = resize("vs-1", 800);
+      await flushMicrotasks();
+      expect(harness.openedViews.size).toBe(0);
+      expect(harness.widthCalls).toEqual([]);
+      allowRestore.resolve();
+      await Promise.all([connected, first, other, latest]);
+      expect(harness.widthCalls).toEqual([
+        { sessionId: "vs-1", width: 720 },
+        { sessionId: "vs-2", width: 640 },
+        { sessionId: "vs-1", width: 800 },
+      ]);
+      expect(host.getViewStore("vs-2").getSnapshot().list_columns?.available_width).toBe(640);
+      expect(host.getViewStore("vs-1").getSnapshot().list_columns?.available_width).toBe(800);
+      expect(host.statusStore.getSnapshot().lastError).toBeNull();
+    } finally {
+      allowRestore.resolve();
+      await host.dispose();
+    }
+  });
+
   it("applies the initial width even when no coordinator view has attached yet", async () => {
     const opening = createDeferred<void>();
     const allowOpen = createDeferred<void>();

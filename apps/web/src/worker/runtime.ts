@@ -1250,6 +1250,8 @@ export class TroveWorkerRuntime {
   private coordThumbPendingStream: WorkerAsyncStream<string> | null = null;
   private coordThumbPendingPump: Promise<void> | null = null;
   private coordReconcileQueue: Promise<unknown> = Promise.resolve();
+  private initialPaneSync: Promise<unknown> | null = null;
+  private resolveInitialPaneSync: ((queue: Promise<unknown> | null) => void) | null = null;
   private readonly pendingViewLayouts = new Map<string, Promise<unknown>>();
   // Reconciliation is serialized, so at most one initial page can block the workspace pump.
   private cancelCoordinatorPageWait: (() => void) | null = null;
@@ -2826,6 +2828,7 @@ export class TroveWorkerRuntime {
     this.workspacePump = null;
     this.viewEditorPump = null;
     this.viewPumps.clear();
+    this.resolveInitialPaneSync?.(null);
     this.pendingViewLayouts.clear();
     this.mediaStagePumps.clear();
     this.inspectorPumps.clear();
@@ -3832,6 +3835,14 @@ export class TroveWorkerRuntime {
       };
       const wsPump = this.startSessionPump("workspace", "workspace", wsFacade, undefined, true);
       this.workspacePump = wsPump;
+      // Layout can arrive during command recovery, before the first pane sync is queued.
+      this.initialPaneSync = new Promise((resolve) => {
+        this.resolveInitialPaneSync = (queue) => {
+          this.initialPaneSync = null;
+          this.resolveInitialPaneSync = null;
+          resolve(queue);
+        };
+      });
       this.tryPublishRustEnvelope("workspace", wsFacade.snapshot(), wsPump);
       if (this.connectEpoch !== myConnectEpoch) return this.snapshots.connection;
 
@@ -3865,7 +3876,9 @@ export class TroveWorkerRuntime {
       this.startCoordinatorThumbnailPendingWatcher(coord, thumbPump);
 
       // Reconcile & mount ALL coordinator-owned view / media / inspector pane streams!
-      await this.syncCoordinatorPanes();
+      const initialSync = this.syncCoordinatorPanes();
+      this.resolveInitialPaneSync?.(this.coordReconcileQueue);
+      await initialSync;
       if (this.closed || this.connectEpoch !== myConnectEpoch) return this.snapshots.connection;
 
       await this.setupManagementDomains(
@@ -4663,7 +4676,7 @@ export class TroveWorkerRuntime {
           ),
         )
       ) {
-        pending = this.coordReconcileQueue;
+        pending = this.initialPaneSync ?? this.coordReconcileQueue;
         this.pendingViewLayouts.set(sessionId, pending);
       }
       if (pending) {
