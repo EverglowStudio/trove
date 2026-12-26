@@ -124,6 +124,11 @@ pub(super) async fn open_opfs_store(
             if !view_res.receipt.durable {
                 return Err(LibraryError::Storage);
             }
+        } else {
+            // OPFS has no native warmup daemon. Advance one bounded batch before
+            // route verification samples the search watermark after a restart.
+            trove_core::library::catalog::search::step_search_warmup(&owner, library.space())
+                .await?;
         }
         Ok::<(), LibraryError>(())
     }
