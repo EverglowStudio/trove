@@ -5758,3 +5758,239 @@ async fn account_scoped_lookup_refreshes_unscoped_canonical_work_and_blocks_cros
 
     harness.close().await;
 }
+
+async fn seed_enrichment_batch(
+    harness: &TestHarness,
+    root: &Path,
+    count: usize,
+    patch: NormalizedMetadataPatch,
+) -> (EnrichmentEngine, Vec<String>) {
+    let library = harness.library();
+    let fixture = Arc::new(FixtureMetadataLookup::new());
+    fixture.register_provider(provider_a_info(MetadataLookupAuthMode::Anonymous, 20));
+    let mut ids = Vec::new();
+    for index in 0..count {
+        let key = format!("work:shared-{index}");
+        let filename = format!("shared-{index}.mp4");
+        let file = harness
+            .import_bytes(root, &filename, "video/mp4", key.as_bytes())
+            .await;
+        let (work_id, _, _) = seed_canonical_work(
+            &library,
+            PROVIDER_A,
+            &key,
+            &format!("media:shared-{index}"),
+            &format!("Work {index}"),
+            "Original Creator",
+            "2026-04-01T12:00:00Z",
+            &file,
+            &filename,
+            None,
+        )
+        .await;
+        ids.push(work_id);
+        fixture
+            .insert_response(
+                PROVIDER_A,
+                Some(AuthScopeKey::Anonymous),
+                &MetadataLookupKey::CanonicalExternalId {
+                    provider: PROVIDER_A.into(),
+                    key: key.clone(),
+                },
+                FixtureLookupEntry {
+                    status: MetadataLookupStatus::Verified,
+                    candidates: vec![sample_candidate(
+                        PROVIDER_A,
+                        &key,
+                        MetadataLookupKeyKind::CanonicalExternalId,
+                        MetadataSourceTier::Official,
+                        9_900,
+                        patch.clone(),
+                    )],
+                    retry_after_ms: None,
+                    auth_required: false,
+                    diagnostic: None,
+                },
+            )
+            .unwrap();
+    }
+    (
+        EnrichmentEngine::new(harness.enrichment_store.clone()).with_lookup_backend(fixture),
+        ids,
+    )
+}
+
+async fn preview_enrichment_batch(
+    engine: &EnrichmentEngine,
+    library: &Library,
+    work_ids: &[String],
+) -> trove_management::enrichment::PreviewReport {
+    let scan = engine
+        .scan(
+            library,
+            ScanRequest {
+                work_ids: work_ids.to_vec(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .preview(
+            library,
+            PreviewRequest {
+                run_id: scan.run_id,
+                accept_threshold: AcceptThreshold::Strong,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn lane_a_body_preserves_selected_summary_credit_and_undo() {
+    use trove_core::library::media::{MediaMetadata, MetadataPriority};
+    let dir = tempfile::tempdir().unwrap();
+    let harness = TestHarness::open(dir.path()).await;
+    let library = harness.library();
+    let body = "New body paragraph. ".repeat(160);
+    let (engine, ids) = seed_enrichment_batch(
+        &harness,
+        dir.path(),
+        1,
+        NormalizedMetadataPatch {
+            summary: Some("Other summary".into()),
+            body_text: Some(body.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let work = &ids[0];
+    let media = library.media();
+    media.initialize_metadata().await.unwrap();
+    media
+        .apply_metadata(
+            work,
+            &[MediaMetadata {
+                provider: PROVIDER_B.into(),
+                revision: "selected".into(),
+                title: None,
+                summary: Some("Selected summary".into()),
+            }],
+            &MetadataPriority {
+                summary: vec![PROVIDER_B.into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let origin = media.metadata_credits(work).await.unwrap().summary.unwrap();
+    let preview = preview_enrichment_batch(&engine, &library, &ids).await;
+    for (field, action) in [("summary", "skip_owned"), ("body", "auto_apply")] {
+        assert!(
+            preview
+                .decisions
+                .iter()
+                .any(|d| d.field_path == field && d.action == action)
+        );
+    }
+    engine
+        .apply(
+            &library,
+            Some(&harness.management),
+            ApplyRequest {
+                run_id: preview.run_id,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        library.catalog().read_work_body_text(work).await.unwrap(),
+        Some(body)
+    );
+    assert_eq!(
+        library.get(work.clone()).await.unwrap().properties[facts::SUMMARY_PROPERTY],
+        "Selected summary"
+    );
+    assert_eq!(
+        media.metadata_credits(work).await.unwrap().summary.as_ref(),
+        Some(&origin)
+    );
+    assert_eq!(
+        media
+            .undo_metadata(work, &origin.command_id)
+            .await
+            .unwrap()
+            .restored,
+        ["summary"]
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn lane_b_reuses_author_within_batch_across_splits_and_on_next_run() {
+    for split in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = TestHarness::open(dir.path()).await;
+        let library = harness.library();
+        let (engine, ids) = seed_enrichment_batch(
+            &harness,
+            dir.path(),
+            3,
+            NormalizedMetadataPatch {
+                authors: vec![NormalizedMetadataAuthor {
+                    external_id: Some("shared".into()),
+                    display_name: "Shared Writer".into(),
+                    username: None,
+                    role: "writer".into(),
+                    aliases: vec![],
+                    source_url: None,
+                    ext: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await;
+        for works in [&ids[..2], &ids[2..]] {
+            let preview = preview_enrichment_batch(&engine, &library, works).await;
+            let report = engine
+                .apply(
+                    &library,
+                    Some(&harness.management),
+                    ApplyRequest {
+                        run_id: preview.run_id,
+                        budget_limits: split.then_some(ChangeSummaryBudgetLimits {
+                            max_distinct_ids: 2,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                report.lane_b_batches_committed,
+                if split { works.len() } else { 1 }
+            );
+        }
+        let mut writers = std::collections::BTreeSet::new();
+        for work in &ids {
+            let people = library.media().people(work).await.unwrap();
+            let writers_for_work: Vec<_> = people.iter().filter(|p| p.role == "writer").collect();
+            assert_eq!(writers_for_work.len(), 1);
+            writers.insert(writers_for_work[0].person_id.clone());
+        }
+        assert_eq!(writers.len(), 1);
+        harness.close().await;
+    }
+}
