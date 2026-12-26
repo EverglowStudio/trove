@@ -427,10 +427,13 @@ impl TroveUiCoordinatorHandle {
         .spec
     }
 
-    async fn reconcile_with(
+    async fn reconcile_with<Fut>(
         &self,
-        resolve: impl AsyncFn(&str) -> Result<trove_ui::driver::ResolvedViewReference, UiFfiError>,
-    ) -> Result<String, UiFfiError> {
+        resolve: impl Fn(String) -> Fut,
+    ) -> Result<String, UiFfiError>
+    where
+        Fut: Future<Output = Result<trove_ui::driver::ResolvedViewReference, UiFfiError>> + Send,
+    {
         let ws = self
             .inner
             .workspace()
@@ -458,7 +461,7 @@ impl TroveUiCoordinatorHandle {
             if self.inner.view_panes().get(&pane_id).is_some() {
                 continue;
             }
-            match resolve(&view_id).await {
+            match resolve(view_id.clone()).await {
                 Ok(resolved) => {
                     resolved_specs.insert(
                         pane_id,
@@ -1342,8 +1345,10 @@ impl TroveUiCoordinatorHandle {
     /// Reconcile child pane `SessionGroup`s against `WorkspaceSnapshot`, spawning live
     /// View / Media / Inspector sessions + declarative R2 bridges and draining retired panes.
     pub async fn reconcile_panes_json(&self) -> Result<String, UiFfiError> {
-        self.reconcile_with(async |id| self.app_coordinator.resolve_view_for_host(id).await)
-            .await
+        self.reconcile_with(
+            |id| async move { self.app_coordinator.resolve_view_for_host(&id).await },
+        )
+        .await
     }
 
     pub async fn dispatch_workspace_json(&self, intent_json: String) -> Result<String, UiFfiError> {
@@ -1812,9 +1817,10 @@ mod reconcile_tests {
         host.add("trigger", "native").await;
         // Interleave a workspace change after the first snapshot, before resolution returns.
         let late = OnceLock::new();
-        c.reconcile_with(async |id| {
-            late.set(host.add("late", "batch:run-1").await).unwrap();
-            c.app_coordinator.resolve_view_for_host(id).await
+        let (slot, source) = (&late, &host);
+        c.reconcile_with(|id| async move {
+            slot.set(source.add("late", "batch:run-1").await).unwrap();
+            c.app_coordinator.resolve_view_for_host(&id).await
         })
         .await
         .unwrap();
@@ -1864,7 +1870,7 @@ mod reconcile_tests {
         let failed = host.add("conflict", id).await;
         let pending = host.add("pending", "batch:run-2").await;
         let summary = c
-            .reconcile_with(async |view| {
+            .reconcile_with(|view| async move {
                 assert_eq!(view, id);
                 Err(UiFfiError::Conflict {
                     message: "definition changed".into(),
@@ -1883,7 +1889,7 @@ mod reconcile_tests {
         let error = errors[0].as_str().unwrap();
         assert!(error.contains(&failed) && error.contains("definition changed"));
         assert!(matches!(
-            c.reconcile_with(async |_| {
+            c.reconcile_with(|_| async {
                 Err(UiFfiError::PermissionDenied {
                     message: "denied".into(),
                 })
@@ -1892,7 +1898,8 @@ mod reconcile_tests {
             Err(UiFfiError::PermissionDenied { .. })
         ));
         assert!(matches!(
-            c.reconcile_with(async |_| Err(UiFfiError::Closed)).await,
+            c.reconcile_with(|_| async { Err(UiFfiError::Closed) })
+                .await,
             Err(UiFfiError::Closed)
         ));
         host.close().await;
