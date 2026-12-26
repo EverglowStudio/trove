@@ -64,20 +64,20 @@ impl Tracks {
     }
 }
 
-#[derive(uniffi::Object)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveCommentMatch {
     clip: String,
     episode: Episode,
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveCommentMatch {
     pub fn title(&self) -> String {
         self.episode.title.clone()
     }
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveMediaBrowser {
     /// The UI shows the title and destinations before requesting a cross-source match.
     /// A timeout, partial catalog or ambiguous edition leaves that track unselected.
@@ -187,7 +187,7 @@ impl TroveMediaBrowser {
     }
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveOnlinePlayback {
     pub async fn merge_comments(
         &self,

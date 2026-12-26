@@ -26,12 +26,12 @@ use weft_media::{
 
 type Outcome = Result<LibraryMediaOpenTarget, LibraryError>;
 
-#[derive(uniffi::Object)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveOfflineDownload {
     job: Owned<Outcome>,
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveOfflineDownload {
     /// Cooperative until Item publication begins. Always await wait() for the
     /// actual outcome, including when cancellation races the commit.
@@ -51,7 +51,7 @@ impl Drop for TroveOfflineDownload {
     }
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveOnlinePlayback {
     /// Pass the returned target from wait() to TroveLibrary::open_media_target.
     pub fn download_offline(

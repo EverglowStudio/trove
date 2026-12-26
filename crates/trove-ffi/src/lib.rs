@@ -5,8 +5,10 @@ mod convert;
 pub mod file_thumbnails;
 pub mod images;
 pub mod library;
+// Browser generation reads metadata from a native host library. Only native
+// bindings export online media, and generated native hosts use its module paths.
 #[cfg(unix)]
-mod online;
+pub mod online;
 pub mod reader;
 pub mod resources;
 pub mod source;

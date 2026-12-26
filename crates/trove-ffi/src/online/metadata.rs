@@ -5,7 +5,8 @@ use trove_core::library::{
     media::{MediaCredits, MediaMetadata, MetadataField, MetadataOrigin, MetadataPriority},
 };
 
-#[derive(Clone, Copy, uniffi::Enum)]
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Enum))]
 pub enum MediaMetadataField {
     Title,
     Summary,
@@ -20,7 +21,8 @@ impl From<MediaMetadataField> for MetadataField {
     }
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaMetadataValue {
     pub value: Option<String>,
     pub provider: Option<String>,
@@ -41,26 +43,29 @@ impl MediaMetadataValue {
     }
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaMetadataState {
     pub title: MediaMetadataValue,
     pub summary: MediaMetadataValue,
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaNfoPreview {
     pub title: Option<String>,
     pub summary: Option<String>,
     pub revision: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaMetadataPriority {
     pub title: Vec<String>,
     pub summary: Vec<String>,
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveMediaBrowser {
     pub async fn metadata_priority(&self) -> Result<MediaMetadataPriority, LibraryError> {
         let owner = self.clone();
@@ -103,7 +108,7 @@ impl TroveOnlinePlayback {
     }
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveOnlinePlayback {
     pub async fn metadata_state(&self) -> Result<MediaMetadataState, LibraryError> {
         let owner = self.clone();

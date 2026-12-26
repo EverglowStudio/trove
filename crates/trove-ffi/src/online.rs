@@ -1,13 +1,13 @@
 //! Native browser projections. UI handles contain no media URL, credentials or byte payload.
-mod metadata;
+pub mod metadata;
 pub use metadata::*;
-mod offline;
+pub mod offline;
 mod saved;
-mod scraping;
+pub mod scraping;
 pub use scraping::*;
-mod subscriptions;
+pub mod subscriptions;
 pub use subscriptions::*;
-mod tracks;
+pub mod tracks;
 use crate::{LibraryError, TroveLibrary, TroveMediaSession};
 use host::installation::{Authentication, Installations, Installed as Active, Receipt};
 pub use offline::TroveOfflineDownload;
@@ -51,7 +51,8 @@ impl From<host::Error> for LibraryError {
     }
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaPluginInfo {
     pub key: String,
     pub id: String,
@@ -78,13 +79,15 @@ impl From<&host::Preview> for MediaPluginInfo {
     }
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaListing {
     pub title: String,
     pub folder: bool,
 }
 
-#[derive(Clone, Default, uniffi::Record)]
+#[derive(Clone, Default)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaBrowserState {
     pub closed: bool,
     pub revision: u64,
@@ -96,7 +99,8 @@ pub struct MediaBrowserState {
     pub has_parent: bool,
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaPluginGrant {
     pub digest: String,
     pub instance: String,
@@ -107,7 +111,8 @@ pub struct MediaPluginGrant {
     pub access: Option<MediaPluginAccess>,
 }
 
-#[derive(Clone, uniffi::Enum)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Enum))]
 pub enum MediaPluginAccess {
     ApiKey { key: String },
     Bearer { token: String },
@@ -131,21 +136,21 @@ impl MediaPluginAccess {
     }
 }
 
-#[derive(uniffi::Object)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveMediaPreview {
     package: Mutex<Option<host::Package>>,
     info: MediaPluginInfo,
 }
 
-#[derive(uniffi::Object)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveMediaIndex {
     repository: host::Repository,
     entries: Vec<host::RepositoryEntry>,
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveMediaIndex {
-    #[uniffi::constructor]
+    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
     pub async fn fetch(url: String, allow_local: bool) -> Result<Arc<Self>, LibraryError> {
         let repository = host::Repository::new(&url, allow_local)?;
         let entries = repository.index().await?;
@@ -174,14 +179,14 @@ fn inspect(package: host::Package) -> Arc<TroveMediaPreview> {
     })
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveMediaPreview {
-    #[uniffi::constructor]
+    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
     pub fn local(manifest: String, script: Option<String>) -> Result<Arc<Self>, LibraryError> {
         Ok(inspect(host::Package::parse(&manifest, script.as_deref())?))
     }
 
-    #[uniffi::constructor]
+    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
     pub async fn fetch(url: String, allow_local: bool) -> Result<Arc<Self>, LibraryError> {
         Ok(inspect(
             host::Repository::new(&url, allow_local)?
@@ -369,7 +374,8 @@ impl Browser {
     }
 }
 
-#[derive(Clone, uniffi::Object)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveMediaBrowser {
     peers: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<TroveLibrary>>>>,
     shutdown: Arc<std::sync::OnceLock<weft_core::task::Owned<bool>>>,
@@ -511,9 +517,9 @@ impl TroveMediaBrowser {
     }
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveMediaBrowser {
-    #[uniffi::constructor]
+    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
     pub fn new(library: Arc<TroveLibrary>) -> Arc<Self> {
         Arc::new(Self {
             peers: Arc::default(),
@@ -916,7 +922,8 @@ impl TroveMediaBrowser {
     }
 }
 
-#[derive(Clone, uniffi::Object)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveOnlinePlayback {
     authority: Arc<MediaAuthority>,
     entry: Arc<Entry>,
@@ -928,7 +935,7 @@ pub struct TroveOnlinePlayback {
     progress: PlaybackSession,
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveOnlinePlayback {
     pub fn title(&self) -> String {
         self.entry.listing().title

@@ -6,7 +6,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use std::{collections::BTreeSet, sync::Arc};
 use trove_core::library::media::MediaMetadata;
 
-#[derive(Clone, uniffi::Enum)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Enum))]
 pub enum MediaMetadataQuery {
     Title { text: String },
     PublicPage { address: String },
@@ -53,7 +54,7 @@ impl MediaMetadataQuery {
     }
 }
 
-#[derive(uniffi::Object)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveMediaCandidate {
     authority: Arc<MediaAuthority>,
     provider: Arc<host::Source>,
@@ -61,7 +62,7 @@ pub struct TroveMediaCandidate {
     candidate: host::Candidate,
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveMediaCandidate {
     pub fn provider_id(&self) -> String {
         self.provider.id().to_owned()
@@ -80,7 +81,7 @@ impl TroveMediaCandidate {
     }
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveMediaBrowser {
     pub async fn lookup(
         &self,
@@ -143,7 +144,7 @@ impl TroveMediaBrowser {
     }
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveOnlinePlayback {
     /// Apply only the confirmed candidates under the library's current field
     /// priorities and locks. A candidate from another library or browser is invalid.

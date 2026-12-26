@@ -14,7 +14,8 @@ use trove_management::{
 };
 use weft_core::{CancellationToken, task::Owned};
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Enum))]
 pub enum MediaDownloadScope {
     Paused,
     All,
@@ -36,7 +37,8 @@ impl From<MediaDownloadScope> for RssScope {
     }
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaCalendarEpisode {
     pub season: u32,
     pub number: u32,
@@ -45,7 +47,8 @@ pub struct MediaCalendarEpisode {
     pub published: bool,
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaSubscription {
     pub id: String,
     pub title: String,
@@ -59,7 +62,8 @@ pub struct MediaSubscription {
     pub calendar: Vec<MediaCalendarEpisode>,
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaRefresh {
     pub id: String,
     pub discovered: u32,
@@ -69,7 +73,8 @@ pub struct MediaRefresh {
     pub clip_ids: Vec<String>,
 }
 
-#[derive(Clone, Default, uniffi::Record)]
+#[derive(Clone, Default)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
 pub struct MediaSubscriptionState {
     pub subscriptions: Vec<MediaSubscription>,
     pub refreshing: Option<String>,
@@ -78,7 +83,7 @@ pub struct MediaSubscriptionState {
     pub scheduler_running: bool,
 }
 
-#[derive(uniffi::Object)]
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveSubscriptions {
     session: Arc<Session>,
     job: tokio::sync::Mutex<Option<Owned<Result<(), LibraryError>>>>,
@@ -334,9 +339,9 @@ impl Drop for TroveSubscriptions {
     }
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveSubscriptions {
-    #[uniffi::constructor]
+    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
     pub fn new(library: Arc<TroveLibrary>) -> Arc<Self> {
         Arc::new(Self {
             job: Default::default(),
