@@ -1,0 +1,93 @@
+"""Exercise Web generation with Cargo and weft-bindgen stubbed out."""
+import argparse
+import importlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+    web = importlib.import_module("web-bindings")
+    import apple_sources
+
+
+class WebBindings(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.target = root / "target/binding-cache/ui-smoke"
+        self.library = self.target / "debug/from-cargo.dylib"
+        self.library.parent.mkdir(parents=True)
+        self.library.touch()
+        self.manifest = root / "crates/trove-ffi/Cargo.toml"
+        self.message = dict(reason="compiler-artifact", manifest_path=str(self.manifest),
+                            target=dict(name="trove_ffi", crate_types=["lib", "cdylib", "staticlib"]),
+                            features=["ui-smoke"], filenames=["other.rlib", str(self.library)])
+        self.enterContext(patch.object(apple_sources, "ROOT", root))
+        self.enterContext(patch.multiple(web, ROOT=root, RECEIPT=root / "receipt.json", SMOKE=True))
+        self.enterContext(patch.object(web, "sources", return_value={
+            "cargo_target_directory": str(root / "target"), "generator_manifest": "manifest"}))
+        self.enterContext(patch.object(web, "build_generator", return_value="weft-bindgen"))
+        self.enterContext(patch.object(web, "artifacts", return_value={}))
+        self.generator = self.enterContext(patch.object(web, "run", return_value={}))
+        self.cargo = self.enterContext(patch.object(web, "output"))
+
+    def build(self):
+        web.build(argparse.Namespace(target_dir=None, offline=True))
+        return self.generator.call_args.args[0]
+
+    def test_smoke(self):
+        self.cargo.return_value = "\n".join(map(json.dumps, [
+            self.message | {"target": {"name": "dependency"}}, self.message, {"reason": "build-finished"},
+        ]))
+        command = self.build()
+        self.assertIn("--library-path", command)
+        self.assertEqual(command[command.index("--library-path") + 1], str(self.library))
+        self.assertEqual(command[1:5], ["artifacts", "build", "--plan-json", "--release"])
+        self.assertEqual(command[command.index("--cargo-feature") + 1], "ui-smoke")
+        argv = self.cargo.call_args.args[0]
+        self.assertEqual(argv, ["cargo", "build", "--locked", "--manifest-path", str(self.manifest),
+                                "--lib", "--features", "ui-smoke", "--message-format=json-render-diagnostics"])
+        env = self.cargo.call_args.kwargs["env"]
+        for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+            self.assertEqual(env[key], str(self.target))
+        self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+
+    def test_reject_invalid_artifacts(self):
+        other = self.library.with_name("another.dylib")
+        other.touch()
+        outside = self.target / "outside.dylib"
+        outside.touch()
+        link = self.library.with_name("link.dylib")
+        link.symlink_to(outside)
+        for change in [
+            dict(manifest_path="/other/Cargo.toml"), dict(reason="build-script-executed"),
+            dict(target=dict(name="other")), dict(target=dict(name="trove_ffi", crate_types=["lib"])),
+            dict(features=[]), dict(features=["native-file-bindings", "ui-smoke"]),
+            dict(features=["owned-byte-bindings", "ui-smoke"]), dict(filenames=["other.rlib"]),
+            dict(filenames=[str(self.library), str(other)]), dict(filenames=[str(outside)]),
+            dict(filenames=[str(link)]), dict(filenames=[str(self.library.with_name("missing.so"))]),
+        ]:
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                self.cargo.return_value = json.dumps(self.message | change)
+                self.build()
+        self.cargo.return_value = "\n".join([json.dumps(self.message)] * 2)
+        with self.assertRaises(RuntimeError):
+            self.build()
+        self.generator.assert_not_called()
+
+    def test_reject_redirected_target_before_cargo(self):
+        self.target.rename(self.target.with_name("other"))
+        self.target.symlink_to("other")
+        with self.assertRaises(RuntimeError):
+            self.build()
+        self.cargo.assert_not_called()
+
+    def test_regular_web(self):
+        with patch.object(web, "SMOKE", False):
+            command = self.build()
+        self.cargo.assert_not_called()
+        self.assertEqual(command[1:5], ["artifacts", "build", "--plan-json", "--release"])
+        self.assertNotIn("--library-path", command)
+        self.assertNotIn("--cargo-feature", command)

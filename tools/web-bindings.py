@@ -12,7 +12,7 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from apple_sources import ROOT, build_generator, check_smoke_exports, hashes, metadata, owned_target, sources  # noqa: E402
+from apple_sources import ROOT, build_generator, check_smoke_exports, hashes, metadata, output, owned_target, sources  # noqa: E402
 
 SMOKE = os.environ.get("TROVE_UI_SMOKE") == "1"
 PACKAGE = ROOT / "target/bindings" / ("ui-smoke-wasm" if SMOKE else "wasm")
@@ -131,6 +131,27 @@ def run(argv: list[str], evidence: Path, env: dict[str, str], origin: dict) -> d
     return plan
 
 
+def smoke_library(manifest: Path, target: Path, env: dict[str, str]) -> Path:
+    directory = target / "binding-cache/ui-smoke"
+    debug = directory / "debug"
+    if owned_target(debug) != debug:
+        raise RuntimeError("UI smoke Debug 目录越界")
+    command = ["cargo", "build", "--locked", "--manifest-path", str(manifest), "--lib",
+               "--features", "ui-smoke", "--message-format=json-render-diagnostics"]
+    cargo_env = dict(env, CARGO_TARGET_DIR=str(directory), CARGO_BUILD_BUILD_DIR=str(directory))
+    messages = output(command, cwd=ROOT, env=cargo_env)
+    matches = [m for line in messages.splitlines()
+               if (m := json.loads(line))["reason"] == "compiler-artifact"
+               and m["target"]["name"] == "trove_ffi"]
+    if (len(matches) != 1 or Path(matches[0]["manifest_path"]).resolve() != manifest
+            or matches[0]["features"] != ["ui-smoke"] or "cdylib" not in matches[0]["target"]["crate_types"]):
+        raise RuntimeError("Cargo 未返回唯一的本仓 trove_ffi ui-smoke 制品")
+    libraries = [p for name in matches[0]["filenames"] if (p := Path(name)).suffix in (".dylib", ".so", ".dll")]
+    if len(libraries) != 1 or libraries[0].resolve().parent != debug or not libraries[0].is_file():
+        raise RuntimeError("Cargo 未返回唯一的 UI smoke Debug 动态库")
+    return libraries[0]
+
+
 def build(args: argparse.Namespace) -> None:
     RECEIPT.unlink(missing_ok=True)
     origin = sources(args.offline)
@@ -144,12 +165,14 @@ def build(args: argparse.Namespace) -> None:
         env["CARGO_NET_OFFLINE"] = "true"
     generator = build_generator(origin, env)
     write(evidence / "generator.json", {"manifest": origin["generator_manifest"], "executable": str(generator)})
+    manifest = ROOT / "crates/trove-ffi/Cargo.toml"
     command = [str(generator), "artifacts", "build", "--plan-json", "--release",
-               "--manifest-path", str(ROOT / "crates/trove-ffi/Cargo.toml"), "--target", "wasm",
+               "--manifest-path", str(manifest), "--target", "wasm",
                "--managed-layout", "--package-dir", str(PACKAGE), "--no-format", "--crate", "trove_ffi",
                "--wasm-target-dir", str(target / "binding-cache/trove-wasm")]
     if SMOKE:
-        command.extend(["--cargo-feature", "ui-smoke"])
+        library = smoke_library(manifest, target, env)
+        command.extend(["--cargo-feature", "ui-smoke", "--library-path", str(library)])
     plan = run(command, evidence, env, origin)
     generated = artifacts(origin, args.offline, plan)
     if sources(args.offline) != origin:
