@@ -381,7 +381,7 @@ impl<'a> ViewStore<'a> {
     /// Compile an unpersisted `ViewMountSpec` against the current library read state and
     /// verify that `subroot` resolves to an existing directory (failing closed with
     /// `NotFound` or `FailedPrecondition` when missing or pointing to a file).
-    /// Performs zero writes; shared by migration dry-run validation before any publish.
+    /// Performs zero writes.
     pub async fn validate_mount_subroot(
         &self,
         mount: &ViewMountSpec,

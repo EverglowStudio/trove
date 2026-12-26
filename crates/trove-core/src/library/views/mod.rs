@@ -22,7 +22,6 @@ pub use footprint::{
     localize_similar_media_refresh, read_native_work_ownership,
 };
 mod lower;
-pub mod migration_tool;
 pub mod model;
 pub mod names;
 mod plan;

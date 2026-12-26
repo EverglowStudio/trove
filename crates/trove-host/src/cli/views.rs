@@ -1,581 +1,23 @@
-//! `trove:view` mount startup selections and isolated M01-M03 migration rehearsal CLI.
-use std::{
-    fs,
-    io::Read,
-    path::{Component, Path, PathBuf},
-    time::Duration,
-};
-use trove_core::library::{
-    Library,
-    views::migration_tool::{
-        self, LegacyViewSnapshot, MigrationInventory, MigrationReceipt,
-        MigrationReconciliationReport, SubrootDryRunEntry, WorkspaceRecoveryRecord,
-    },
-};
-use trove_host::{Config, Error, Result, TroveHost};
-
-#[cfg(target_os = "macos")]
+//! Startup selection and publication of current `trove:view` mounts.
 use sha2::{Digest, Sha256};
-#[cfg(target_os = "macos")]
-use std::{collections::BTreeSet, future::Future, time::Instant};
-#[cfg(target_os = "macos")]
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    time::{Duration, Instant},
+};
+use trove_core::library::Library;
 use trove_host::{
+    Error, Result, TroveHost,
     mount::{Mounted, derived},
     progress::{ProgressCursor, ProgressEmitter, ProgressUpdate},
 };
-#[cfg(target_os = "macos")]
 use weft_core::{ConnectError, ErrorCode};
-#[cfg(target_os = "macos")]
 use weft_mount_catalog::{
     CatalogStore, DerivedGeneration, DerivedPhase, DerivedPlan, OccurrenceId, normalize_name,
 };
 
-const MAX_SNAPSHOT_JSON_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_RECOVERY_JSON_BYTES: u64 = 1024 * 1024;
-
-#[derive(clap::Subcommand)]
-pub(super) enum ViewsCommand {
-    /// Rehearse M01-M03 conversion of an exported legacy view snapshot into an isolated empty root.
-    MigrateRehearsal(MigrateRehearsalArgs),
-    /// Read-only M02 dry-run validating plan, recovery references, and live subroots against an
-    /// existing library (`--platform-socket` or `--library-root`) with zero writes or publication.
-    MigrateDryRun(MigrateDryRunArgs),
-}
-
-#[derive(clap::Args, Clone, Debug)]
-pub(super) struct MigrateRehearsalArgs {
-    /// Path to an exported `LegacyViewSnapshot` JSON file.
-    #[arg(long, value_name = "FILE")]
-    pub(super) snapshot: PathBuf,
-    /// Optional `WorkspaceRecoveryRecord` JSON file to verify 1:1 ID rewrites.
-    #[arg(long, value_name = "FILE")]
-    pub(super) recovery: Option<PathBuf>,
-    /// Brand-new or completely empty isolated directory for the rehearsal library.
-    #[arg(long, value_name = "DIR")]
-    pub(super) target_root: PathBuf,
-    /// Workspace ID inside the isolated rehearsal library.
-    #[arg(long, value_name = "WORKSPACE")]
-    pub(super) workspace: String,
-    /// Perform read-only dry-run validation (including subroot resolution) without writing or
-    /// publishing any `trove:view` items.
-    #[arg(long)]
-    pub(super) dry_run: bool,
-}
-
-#[derive(clap::Args, Clone, Debug)]
-pub(super) struct MigrateDryRunArgs {
-    /// Path to an exported `LegacyViewSnapshot` JSON file.
-    #[arg(long, value_name = "FILE")]
-    pub(super) snapshot: PathBuf,
-    /// Optional `WorkspaceRecoveryRecord` JSON file to verify 1:1 ID rewrites.
-    #[arg(long, value_name = "FILE")]
-    pub(super) recovery: Option<PathBuf>,
-    /// Running daemon `platform.sock` UDS path (mutually exclusive with `--library-root`).
-    #[arg(long, value_name = "SOCK", conflicts_with = "library_root")]
-    pub(super) platform_socket: Option<PathBuf>,
-    /// Existing offline Trove library directory (mutually exclusive with `--platform-socket`).
-    #[arg(long, value_name = "DIR", conflicts_with = "platform_socket")]
-    pub(super) library_root: Option<PathBuf>,
-    /// Workspace ID inside the target library.
-    #[arg(long, value_name = "WORKSPACE")]
-    pub(super) workspace: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct DryRunDiagnostic {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) redacted_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) subroot: Vec<String>,
-    pub(super) code: String,
-    pub(super) message: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct DryRunReport {
-    pub(super) ok: bool,
-    pub(super) workspace: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) snapshot_digest: Option<String>,
-    pub(super) inventory: MigrationInventory,
-    pub(super) checked_mounts: Vec<SubrootDryRunEntry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) diagnostics: Vec<DryRunDiagnostic>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct RehearsalReport {
-    pub(super) workspace: String,
-    pub(super) inventory: MigrationInventory,
-    pub(super) checked_mounts: Vec<SubrootDryRunEntry>,
-    pub(super) receipt: MigrationReceipt,
-    pub(super) idempotent_replay_verified: bool,
-    pub(super) reconciliation: MigrationReconciliationReport,
-}
-
-pub(super) async fn run_command(command: ViewsCommand) -> Result<()> {
-    match command {
-        ViewsCommand::MigrateRehearsal(args) => {
-            if args.dry_run {
-                let (report, error) = execute_migrate_rehearsal_dry_run(&args).await?;
-                let encoded = serde_json::to_string(&report)
-                    .map_err(|_| Error::Invalid("failed to serialize migration dry-run report"))?;
-                println!("{encoded}");
-                if let Some(error) = error {
-                    return Err(error);
-                }
-                return Ok(());
-            }
-            let report = execute_migrate_rehearsal(&args).await?;
-            let encoded = serde_json::to_string(&report)
-                .map_err(|_| Error::Invalid("failed to serialize migration rehearsal report"))?;
-            println!("{encoded}");
-            Ok(())
-        }
-        ViewsCommand::MigrateDryRun(args) => {
-            let (report, error) = execute_migrate_dry_run(&args).await?;
-            let encoded = serde_json::to_string(&report)
-                .map_err(|_| Error::Invalid("failed to serialize migration dry-run report"))?;
-            println!("{encoded}");
-            if let Some(error) = error {
-                return Err(error);
-            }
-            Ok(())
-        }
-    }
-}
-
-fn read_bounded_json_file<T: serde::de::DeserializeOwned>(
-    path: &Path,
-    max_bytes: u64,
-    invalid_msg: &'static str,
-) -> Result<T> {
-    let meta = fs::metadata(path)?;
-    if !meta.is_file() || meta.len() > max_bytes {
-        return Err(Error::Invalid(invalid_msg));
-    }
-    let file = fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(Error::Invalid(invalid_msg));
-    }
-    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid(invalid_msg))
-}
-
-fn looks_like_live_library_dir(dir: &Path) -> bool {
-    const MARKERS: &[&str] = &[
-        "library.sqlite",
-        "library.sqlite-wal",
-        "library.sqlite-shm",
-        "platform.sock",
-        "management.sock",
-        "cas",
-    ];
-    MARKERS.iter().any(|marker| dir.join(marker).exists())
-}
-
-fn canonical_or_lexical(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let mut base = if path.is_absolute() {
-        PathBuf::new()
-    } else {
-        std::env::current_dir().unwrap_or_default()
-    };
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => base.push(Component::RootDir),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                base.pop();
-            }
-            Component::Normal(part) => base.push(part),
-            Component::Prefix(prefix) => base.push(prefix.as_os_str()),
-        }
-    }
-    // Canonicalize the deepest existing ancestor to defeat symlinked aliases.
-    let mut existing = base.clone();
-    let mut suffix = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
-            break;
-        };
-        suffix.push(name);
-        if !existing.pop() {
-            break;
-        }
-    }
-    if let Ok(mut resolved) = fs::canonicalize(&existing) {
-        for part in suffix.into_iter().rev() {
-            resolved.push(part);
-        }
-        resolved
-    } else {
-        base
-    }
-}
-
-fn is_known_daily_data_root(candidate: &Path) -> bool {
-    let resolved = canonical_or_lexical(candidate);
-    let mut protected_roots = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let home = PathBuf::from(home);
-        protected_roots.push(home.join("Library/Application Support/Trove"));
-        protected_roots.push(home.join(".local/share/trove"));
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        protected_roots.push(PathBuf::from(xdg).join("trove"));
-    }
-    protected_roots.into_iter().any(|root| {
-        let protected = canonical_or_lexical(&root);
-        resolved == protected || resolved.starts_with(&protected)
-    })
-}
-
-fn validate_rehearsal_target_root(target_root: &Path) -> Result<PathBuf> {
-    let raw = target_root
-        .to_str()
-        .ok_or(Error::Invalid("--target-root must be valid UTF-8"))?;
-    if raw.trim().is_empty() || raw.contains('\0') {
-        return Err(Error::Invalid("--target-root must not be empty"));
-    }
-    if is_known_daily_data_root(target_root) {
-        return Err(Error::Invalid(
-            "migrate-rehearsal refuses default or live daily Trove data roots",
-        ));
-    }
-    // Refuse if target_root or any existing ancestor directory already hosts a Trove library.
-    let resolved = canonical_or_lexical(target_root);
-    for ancestor in resolved.ancestors() {
-        if ancestor.is_dir() && looks_like_live_library_dir(ancestor) {
-            return Err(Error::Invalid(
-                "migrate-rehearsal refuses existing library or live root",
-            ));
-        }
-    }
-    match fs::symlink_metadata(target_root) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(Error::Invalid(
-                    "--target-root must be an empty directory or absent path",
-                ));
-            }
-            let mut entries = fs::read_dir(target_root)?;
-            if entries.next().is_some() {
-                return Err(Error::Invalid(
-                    "migrate-rehearsal requires an empty --target-root; refusing non-empty directory",
-                ));
-            }
-            // FileHost::initialize rejects even an existing empty directory; initialize inside a
-            // dedicated child directory within the verified empty target root.
-            Ok(target_root.join("rehearsal-library"))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(target_root.to_path_buf()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn connect_error_code_name(code: weft_core::ErrorCode) -> String {
-    format!("{code:?}").to_ascii_lowercase()
-}
-
-fn validate_workspace_arg(workspace: &str) -> Result<()> {
-    if workspace.is_empty() || workspace.len() > 128 || workspace.contains('\0') {
-        return Err(Error::Invalid("--workspace must be 1..=128 non-NUL bytes"));
-    }
-    Ok(())
-}
-
-fn load_migration_inputs(
-    snapshot_path: &Path,
-    recovery_path: Option<&Path>,
-) -> Result<(LegacyViewSnapshot, Option<WorkspaceRecoveryRecord>)> {
-    let snapshot: LegacyViewSnapshot = read_bounded_json_file(
-        snapshot_path,
-        MAX_SNAPSHOT_JSON_BYTES,
-        "invalid legacy view snapshot JSON",
-    )?;
-    let recovery: Option<WorkspaceRecoveryRecord> = recovery_path
-        .map(|path| {
-            read_bounded_json_file(
-                path,
-                MAX_RECOVERY_JSON_BYTES,
-                "invalid workspace recovery JSON",
-            )
-        })
-        .transpose()?;
-    Ok((snapshot, recovery))
-}
-
-fn rehearsal_host_config(data_root: PathBuf) -> Config {
-    Config {
-        files: weft_file_host::Config {
-            data_root,
-            ingest: weft_ingest::Config {
-                provider_capacity: Default::default(),
-                lease_ms: 30_000,
-                call_timeout: Duration::from_secs(60),
-                max_staging_bytes: 64 * 1024 * 1024,
-            },
-            log_filter: "error".into(),
-        },
-        routes: None,
-    }
-}
-
-async fn evaluate_dry_run(
-    library: &Library,
-    workspace: &str,
-    snapshot: &LegacyViewSnapshot,
-    recovery: Option<&WorkspaceRecoveryRecord>,
-) -> (DryRunReport, Option<Error>) {
-    match migration_tool::dry_run_migration(library, snapshot, recovery).await {
-        Ok(dry_run) => (
-            DryRunReport {
-                ok: true,
-                workspace: workspace.to_owned(),
-                snapshot_digest: Some(dry_run.plan.snapshot_digest),
-                inventory: dry_run.plan.inventory,
-                checked_mounts: dry_run.checked_mounts,
-                diagnostics: Vec::new(),
-            },
-            None,
-        ),
-        Err(primary_err) => {
-            let mut checked_mounts = Vec::new();
-            let mut diagnostics = Vec::new();
-            let (snapshot_digest, inventory) = match migration_tool::plan_migration(snapshot) {
-                Ok(plan) => {
-                    let store = library.view_store();
-                    for entry in &plan.entries {
-                        let Some(mount) = &entry.spec.mount else {
-                            continue;
-                        };
-                        match store.validate_mount_subroot(mount, &mount.subroot).await {
-                            Ok(_) => {
-                                checked_mounts.push(SubrootDryRunEntry {
-                                    redacted_id: entry.redacted_id.clone(),
-                                    subroot_depth: mount.subroot.len(),
-                                    publish: mount.publish,
-                                    resolved: true,
-                                });
-                            }
-                            Err(err) => {
-                                checked_mounts.push(SubrootDryRunEntry {
-                                    redacted_id: entry.redacted_id.clone(),
-                                    subroot_depth: mount.subroot.len(),
-                                    publish: mount.publish,
-                                    resolved: false,
-                                });
-                                diagnostics.push(DryRunDiagnostic {
-                                    redacted_id: Some(entry.redacted_id.clone()),
-                                    subroot: mount.subroot.clone(),
-                                    code: connect_error_code_name(err.code),
-                                    message: err
-                                        .message
-                                        .unwrap_or_else(|| "subroot resolution failed".into()),
-                                });
-                            }
-                        }
-                    }
-                    (Some(plan.snapshot_digest), plan.inventory)
-                }
-                Err(_) => (None, migration_tool::inventory_legacy_snapshot(snapshot)),
-            };
-            if diagnostics.is_empty() {
-                diagnostics.push(DryRunDiagnostic {
-                    redacted_id: None,
-                    subroot: Vec::new(),
-                    code: connect_error_code_name(primary_err.code),
-                    message: primary_err
-                        .message
-                        .clone()
-                        .unwrap_or_else(|| "migration dry-run failed".into()),
-                });
-            }
-            (
-                DryRunReport {
-                    ok: false,
-                    workspace: workspace.to_owned(),
-                    snapshot_digest,
-                    inventory,
-                    checked_mounts,
-                    diagnostics,
-                },
-                Some(Error::from(primary_err)),
-            )
-        }
-    }
-}
-
-fn offline_library_database_url(root: &Path) -> Result<String> {
-    let root_meta = fs::symlink_metadata(root)?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(Error::Invalid(
-            "--library-root must be an existing library directory",
-        ));
-    }
-    let db_path = root.join("library.sqlite");
-    let db_meta = fs::symlink_metadata(&db_path)?;
-    if db_meta.file_type().is_symlink() || !db_meta.is_file() || db_meta.len() == 0 {
-        return Err(Error::Invalid(
-            "--library-root must contain an existing non-empty library.sqlite",
-        ));
-    }
-    let canonical = fs::canonicalize(&db_path)?;
-    let url = url::Url::from_file_path(&canonical)
-        .map_err(|_| Error::Invalid("invalid --library-root database path"))?;
-    // When no non-empty WAL/journal sidecar is present, `immutable=1` prevents SQLite from
-    // creating even empty `-wal`/`-shm` sidecars during offline read-only inspection.
-    let has_pending_sidecar = ["-wal", "-journal"].iter().any(|suffix| {
-        let sidecar = canonical.with_file_name(format!("library.sqlite{suffix}"));
-        fs::symlink_metadata(sidecar).is_ok_and(|meta| !meta.is_file() || meta.len() > 0)
-    });
-    if has_pending_sidecar {
-        Ok(format!("sqlite://{}?mode=ro", url.path()))
-    } else {
-        Ok(format!("sqlite://{}?mode=ro&immutable=1", url.path()))
-    }
-}
-
-pub(super) async fn execute_migrate_dry_run(
-    args: &MigrateDryRunArgs,
-) -> Result<(DryRunReport, Option<Error>)> {
-    validate_workspace_arg(&args.workspace)?;
-    let (snapshot, recovery) = load_migration_inputs(&args.snapshot, args.recovery.as_deref())?;
-    match (&args.platform_socket, &args.library_root) {
-        (Some(sock), None) => {
-            let sock_str = sock
-                .to_str()
-                .ok_or(Error::Invalid("--platform-socket must be valid UTF-8"))?;
-            let client = weft_core::client::Client::unix(sock_str)?;
-            let library = Library::new(client.clone(), &args.workspace);
-            let outcome =
-                evaluate_dry_run(&library, &args.workspace, &snapshot, recovery.as_ref()).await;
-            client.close().await;
-            Ok(outcome)
-        }
-        (None, Some(root)) => {
-            // Open SQLite directly in strict read-only owner mode WITHOUT starting TroveHost
-            // (no route-attempt pruning, no placement recovery, no search warmup writes).
-            let db_url = offline_library_database_url(root)?;
-            let owner = weft_core::service::Owner::open_existing(&db_url).await?;
-            let library = Library::local(owner.clone(), &args.workspace);
-            let outcome =
-                evaluate_dry_run(&library, &args.workspace, &snapshot, recovery.as_ref()).await;
-            owner.close().await?;
-            Ok(outcome)
-        }
-        _ => Err(Error::Invalid(
-            "migrate-dry-run requires exactly one of --platform-socket or --library-root",
-        )),
-    }
-}
-
-pub(super) async fn execute_migrate_rehearsal_dry_run(
-    args: &MigrateRehearsalArgs,
-) -> Result<(DryRunReport, Option<Error>)> {
-    validate_workspace_arg(&args.workspace)?;
-    let host_root = validate_rehearsal_target_root(&args.target_root)?;
-    let (snapshot, recovery) = load_migration_inputs(&args.snapshot, args.recovery.as_deref())?;
-
-    // Pre-flight plan validation BEFORE creating any database or files on disk.
-    let _plan = migration_tool::plan_migration(&snapshot)?;
-
-    let host = TroveHost::initialize(rehearsal_host_config(host_root)).await?;
-    let outcome = async {
-        let library = Library::local(host.files().owner(), &args.workspace);
-        let initial_state = library.state().await?;
-        if initial_state.head != 0 || initial_state.change_head != 0 {
-            return Err(Error::Invalid(
-                "migrate-rehearsal target workspace already contains data",
-            ));
-        }
-        let existing_views = library.view_store().list(String::new(), 1).await?;
-        if !existing_views.entries.is_empty() {
-            return Err(Error::Invalid(
-                "migrate-rehearsal target workspace already contains views",
-            ));
-        }
-        Ok(evaluate_dry_run(&library, &args.workspace, &snapshot, recovery.as_ref()).await)
-    }
-    .await;
-    Error::combine(outcome, host.close().await)
-}
-
-pub(super) async fn execute_migrate_rehearsal(
-    args: &MigrateRehearsalArgs,
-) -> Result<RehearsalReport> {
-    validate_workspace_arg(&args.workspace)?;
-    let host_root = validate_rehearsal_target_root(&args.target_root)?;
-    let (snapshot, recovery) = load_migration_inputs(&args.snapshot, args.recovery.as_deref())?;
-
-    // Pre-flight inventory and validation BEFORE creating any database or files on disk.
-    let plan = migration_tool::plan_migration(&snapshot)?;
-    let inventory = plan.inventory;
-
-    let host = TroveHost::initialize(rehearsal_host_config(host_root)).await?;
-    let result = async {
-        let library = Library::local(host.files().owner(), &args.workspace);
-        let initial_state = library.state().await?;
-        if initial_state.head != 0 || initial_state.change_head != 0 {
-            return Err(Error::Invalid(
-                "migrate-rehearsal target workspace already contains data",
-            ));
-        }
-        let existing_views = library.view_store().list(String::new(), 1).await?;
-        if !existing_views.entries.is_empty() {
-            return Err(Error::Invalid(
-                "migrate-rehearsal target workspace already contains views",
-            ));
-        }
-        // M02 pre-publish dry-run gate: validate recovery refs and live subroot resolution
-        // BEFORE writing or publishing any `trove:view` items.
-        let (dry_report, dry_error) =
-            evaluate_dry_run(&library, &args.workspace, &snapshot, recovery.as_ref()).await;
-        if let Some(error) = dry_error {
-            if let Ok(encoded) = serde_json::to_string(&dry_report) {
-                eprintln!("{encoded}");
-            }
-            return Err(error);
-        }
-        let receipt =
-            migration_tool::execute_migration(&library, &snapshot, recovery.as_ref()).await?;
-        let replay =
-            migration_tool::execute_migration(&library, &snapshot, recovery.as_ref()).await?;
-        let idempotent_replay_verified = replay.id_map == receipt.id_map
-            && (snapshot.entries.is_empty() || replay.idempotent_replay);
-        if !idempotent_replay_verified {
-            return Err(Error::Invalid(
-                "migrate-rehearsal idempotent replay check failed",
-            ));
-        }
-        let reconciliation =
-            migration_tool::reconcile_migration(&library, &snapshot, &receipt, &[]).await?;
-        if !reconciliation.is_clean() {
-            return Err(Error::Invalid(
-                "migrate-rehearsal reconciliation reported mismatches",
-            ));
-        }
-        Ok(RehearsalReport {
-            workspace: args.workspace.clone(),
-            inventory,
-            checked_mounts: dry_report.checked_mounts,
-            receipt,
-            idempotent_replay_verified,
-            reconciliation,
-        })
-    }
-    .await;
-    Error::combine(result, host.close().await)
-}
-
-#[cfg(target_os = "macos")]
 const STALE_VIEW_OPEN_MAX_ATTEMPTS: usize = 8;
 
-#[cfg(target_os = "macos")]
 async fn retry_stale_view<T, F, Fut>(
     max_attempts: usize,
     base_delay: Duration,
@@ -602,31 +44,23 @@ where
     }
 }
 
-#[cfg(target_os = "macos")]
 enum StaleViewError {
     Connect(ConnectError),
     Invalid(&'static str),
 }
 
-#[cfg(target_os = "macos")]
 impl From<ConnectError> for StaleViewError {
     fn from(error: ConnectError) -> Self {
         Self::Connect(error)
     }
 }
 
-#[cfg(target_os = "macos")]
 const RATED_VIEW_ID: &str = "trove:rated";
-#[cfg(target_os = "macos")]
 const DATE_TYPE_VIEW_ID: &str = "trove:date_type";
-#[cfg(target_os = "macos")]
 const NATIVE_VIEW_ID: &str = "trove:native";
-#[cfg(target_os = "macos")]
 const SIMILAR_MEDIA_VIEW_ID: &str = "trove:similar_media";
-#[cfg(target_os = "macos")]
 const OBJECTS_VIEW_ID: &str = "trove:objects";
 
-#[cfg(target_os = "macos")]
 fn is_rated_view(name: &str, view_id: Option<&str>) -> bool {
     name.eq_ignore_ascii_case("rated")
         || view_id.is_some_and(|id| {
@@ -634,7 +68,6 @@ fn is_rated_view(name: &str, view_id: Option<&str>) -> bool {
         })
 }
 
-#[cfg(target_os = "macos")]
 fn is_foreground_partitioned_view(name: &str, view_id: Option<&str>) -> bool {
     name.eq_ignore_ascii_case("date-type")
         || name.eq_ignore_ascii_case("native")
@@ -645,7 +78,6 @@ fn is_foreground_partitioned_view(name: &str, view_id: Option<&str>) -> bool {
         )
 }
 
-#[cfg(target_os = "macos")]
 fn is_objects_view(name: &str, view_id: Option<&str>) -> bool {
     name == "_objects" || view_id == Some(OBJECTS_VIEW_ID)
 }
@@ -655,7 +87,6 @@ fn is_objects_view(name: &str, view_id: Option<&str>) -> bool {
 /// 1: high-frequency partitioned views (`date-type`, `native`) publish ahead of heavy views,
 /// 2: `imported-file` and custom background views,
 /// 3: heaviest `_objects` view publishes last.
-#[cfg(target_os = "macos")]
 fn publication_priority(name: &str, view_id: Option<&str>) -> u8 {
     if is_rated_view(name, view_id) {
         0
@@ -668,7 +99,6 @@ fn publication_priority(name: &str, view_id: Option<&str>) -> u8 {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn order_for_publication<'a>(
     selections: &'a [Selection],
     view_ids: &[Option<String>],
@@ -690,7 +120,6 @@ fn order_for_publication<'a>(
         .collect()
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq, Eq)]
 enum BoundaryAction {
     KeepCurrent,
@@ -698,7 +127,6 @@ enum BoundaryAction {
     InitialPublish,
 }
 
-#[cfg(target_os = "macos")]
 fn classify_boundary(
     generations: &[DerivedGeneration],
     boundary_id: &str,
@@ -737,7 +165,6 @@ fn classify_boundary(
     Ok(BoundaryAction::InitialPublish)
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Selection {
     pub(super) item_id: String,
@@ -745,7 +172,6 @@ pub(super) struct Selection {
     path: Vec<String>,
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn parse(values: &[String], manages_files: bool) -> Result<Vec<Selection>> {
     let available = weft_mount_catalog::MAX_DERIVED_BOUNDARIES - usize::from(manages_files);
     if values.len() > available {
@@ -805,7 +231,6 @@ pub(super) fn parse(values: &[String], manages_files: bool) -> Result<Vec<Select
         .collect()
 }
 
-#[cfg(target_os = "macos")]
 pub(super) async fn publish(
     host: &TroveHost,
     mounted: &Mounted,
@@ -1122,7 +547,6 @@ pub(super) async fn publish(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn identity_key(domain: &[u8], mount_id: &str, parent: OccurrenceId, item_id: &str) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"trove-daemon:view:v1\0");
@@ -1134,7 +558,6 @@ fn identity_key(domain: &[u8], mount_id: &str, parent: OccurrenceId, item_id: &s
     digest.finalize().into()
 }
 
-#[cfg(target_os = "macos")]
 fn swap_operation_key(
     mount_id: &str,
     parent: OccurrenceId,
