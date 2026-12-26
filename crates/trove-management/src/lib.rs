@@ -38,6 +38,8 @@ mod integration_wire;
 #[cfg(unix)]
 pub mod maintenance;
 #[cfg(unix)]
+pub mod media_schedule;
+#[cfg(unix)]
 pub mod placement;
 #[cfg(unix)]
 pub mod progress_meter;
