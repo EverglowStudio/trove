@@ -129,15 +129,15 @@ fn release_eligibility_and_priority() {
     assert_eq!(p.select(&candidates).unwrap().height, 720);
 }
 
-struct Fixture {
-    owner: Arc<Owner>,
+pub(super) struct Fixture {
+    pub(super) owner: Arc<Owner>,
     db: Store,
-    store: ManagementStore,
+    pub(super) store: ManagementStore,
     now: Arc<AtomicI64>,
 }
 
 impl Fixture {
-    async fn open(url: &str) -> Self {
+    pub(super) async fn open(url: &str) -> Self {
         let owner = Owner::open(url).await.unwrap();
         let db = Store::open(url).await.unwrap();
         let now = Arc::new(AtomicI64::new(1));
@@ -190,7 +190,7 @@ impl Fixture {
     fn tick(&self, ms: i64) {
         self.now.fetch_add(ms, Ordering::SeqCst);
     }
-    async fn close(self) {
+    pub(super) async fn close(self) {
         drop(self.store);
         self.db.close().await.unwrap();
         self.owner.close().await.unwrap();
@@ -548,7 +548,9 @@ async fn library_distribution_replay() {
     f.close().await;
 }
 
-fn synthetic_mp4(root: &std::path::Path) -> (std::path::PathBuf, Vec<u8>, std::path::PathBuf) {
+pub(super) fn synthetic_mp4(
+    root: &std::path::Path,
+) -> (std::path::PathBuf, Vec<u8>, std::path::PathBuf) {
     let video = root.join("fixture.mp4");
     let status = std::process::Command::new("ffmpeg")
         .args([

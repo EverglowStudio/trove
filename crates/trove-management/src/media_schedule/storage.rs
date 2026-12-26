@@ -3,6 +3,8 @@ pub(super) mod bt;
 pub(super) mod http;
 mod publication;
 pub(super) mod refresh;
+#[cfg(test)]
+mod revocation;
 pub(super) mod rss;
 use super::*;
 use sea_orm::{
