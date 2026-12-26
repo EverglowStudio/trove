@@ -453,8 +453,8 @@ impl<'a> Catalog<'a> {
     /// emitting any write when an incompatible older Catalog schema already exists.
     /// The durable base schema receipt carries the stable Catalog identities.
     pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
-        let pre = schema::assert_v4_compatible_verified(self.library).await?;
-        let (result, _) = self.apply_schema_commands(pre.base_installed).await?;
+        schema::assert_v4_compatible_verified(self.library).await?;
+        let (result, _) = self.apply_schema_commands().await?;
         Ok(result)
     }
 
@@ -470,7 +470,7 @@ impl<'a> Catalog<'a> {
             summary_pages: 0,
             reverified: false,
         };
-        let (result, any_applied_new) = self.apply_schema_commands(pre.base_installed).await?;
+        let (result, any_applied_new) = self.apply_schema_commands().await?;
         let after_version = ItemReadVersion::from(&self.library.state().await?);
 
         let verified_at = if pre.complete
@@ -560,36 +560,21 @@ impl<'a> Catalog<'a> {
             .await
     }
 
-    async fn apply_schema_commands(
-        &self,
-        base_installed: bool,
-    ) -> Result<(ItemMutationResult, bool), ConnectError> {
-        // An edited definition can match the current schema despite a different
-        // original command digest. Check that receipt before adding any groups.
-        let mut any_applied_new = false;
-        if !base_installed {
-            any_applied_new = self.apply_additional_schema_commands().await?;
-        }
-        let installed = self
+    async fn apply_schema_commands(&self) -> Result<(ItemMutationResult, bool), ConnectError> {
+        // A conflicting seed receipt can outlive every declaration it created.
+        // Check it before writing any additional groups.
+        let space = self.library.space();
+        let mut installed = self
             .library
             .client
-            .item_apply(schema().command(self.library.space())?)
+            .item_apply(schema().command(space.clone())?)
             .await?;
         if !installed.receipt.durable || !installed.receipt.applied {
             return Err(ConnectError::internal(
                 "catalog schema command was not durably applied",
             ));
         }
-        if base_installed {
-            any_applied_new = self.apply_additional_schema_commands().await?;
-        }
-        any_applied_new |= !installed.receipt.duplicate;
-        Ok((installed, any_applied_new))
-    }
-
-    async fn apply_additional_schema_commands(&self) -> Result<bool, ConnectError> {
-        let space = self.library.space();
-        let mut any_applied_new = false;
+        let mut any_applied_new = !installed.receipt.duplicate;
         for command in [
             weft_core::items::schema::SchemaSet::directories().command(space.clone())?,
             schema::subscriptions().command(space.clone())?,
@@ -606,8 +591,10 @@ impl<'a> Catalog<'a> {
                 ));
             }
             any_applied_new |= !applied.receipt.duplicate;
+            // Keep the base receipt and IDs, but report the state after all groups.
+            installed.state = applied.state;
         }
-        Ok(any_applied_new)
+        Ok((installed, any_applied_new))
     }
 
     pub async fn create(

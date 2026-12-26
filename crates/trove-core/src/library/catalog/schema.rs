@@ -61,7 +61,6 @@ pub(super) struct SchemaCheckReport {
     pub(super) pages_read: u32,
     pub(super) retries: u32,
     pub(super) complete: bool,
-    pub(super) base_installed: bool,
 }
 
 async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
@@ -311,13 +310,9 @@ async fn check_v4_definitions(
     {
         return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
     }
-    let base_installed =
-        !installed_items(existing, schema().mutations()?, INCOMPATIBLE_CATALOG)?.is_empty();
-    if require_complete && !base_installed {
-        return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
-    }
-    let mut complete = base_installed;
+    let mut complete = true;
     for mutations in [
+        schema().mutations()?,
         SchemaSet::directories().mutations()?,
         subscriptions().mutations()?,
         enrichment_properties().mutations()?,
@@ -343,7 +338,6 @@ async fn check_v4_definitions(
         pages_read: verified.pages_read,
         retries: verified.retries,
         complete,
-        base_installed,
     })
 }
 
