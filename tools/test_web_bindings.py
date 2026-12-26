@@ -29,7 +29,8 @@ class WebBindings(unittest.TestCase):
                                          PACKAGE=root / "target/bindings/ui-smoke-wasm"))
         self.enterContext(patch.object(web, "sources", return_value={
             "cargo_target_directory": str(root / "target"), "generator_manifest": "manifest"}))
-        self.enterContext(patch.object(web, "build_generator", return_value="weft-bindgen"))
+        self.metadata = self.enterContext(patch.object(web, "metadata"))
+        self.build_generator = self.enterContext(patch.object(web, "build_generator", return_value="weft-bindgen"))
         self.enterContext(patch.object(web, "artifacts", return_value={}))
         self.generator = self.enterContext(patch.object(web, "run", return_value={}))
         self.cargo = self.enterContext(patch.object(web, "output"))
@@ -37,6 +38,17 @@ class WebBindings(unittest.TestCase):
     def build(self):
         web.build(argparse.Namespace(target_dir=None, offline=True))
         return self.generator.call_args.args[0]
+
+    def test_missing_optional_dependency_stops_before_generator_build(self):
+        self.metadata.side_effect = RuntimeError("optional dependency missing")
+        for smoke in (True, False):
+            with self.subTest(smoke=smoke), patch.object(web, "SMOKE", smoke):
+                with self.assertRaisesRegex(RuntimeError, "optional dependency missing"):
+                    self.build()
+                self.metadata.assert_called_once_with(self.manifest, True, "--all-features")
+                self.metadata.reset_mock()
+                self.build_generator.assert_not_called()
+                self.cargo.assert_not_called()
 
     def test_smoke(self):
         self.cargo.return_value = "\n".join(map(json.dumps, [
