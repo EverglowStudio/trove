@@ -232,20 +232,21 @@ impl TroveUiActionCenter {
         let recorder = self.session.smoke.get().ok_or_else(missing)?;
         let mut active = recorder.active.clone().lock_owned().await;
         let scope = active.as_ref().ok_or_else(missing)?;
-        let allowed = self.check_scope(scope);
+        let allowed = self.check_scope(scope).map(|()| {
+            // RST4 has no custom tags. Bind this deployment to the live smoke workspace.
+            let workspace = self.coordinator.library.workspace_id();
+            TapeMeta {
+                dto_version: 1,
+                app_version: format!("{}+workspace.{workspace}", env!("CARGO_PKG_VERSION")),
+                ..TapeMeta::default()
+            }
+        });
         let engine = self.session.smoke_engine()?.clone();
         // The task owns the lock until revocation completes, even if Swift stops waiting.
         let (scope, bytes) = rust_runtime::spawn(async move {
             let result = match allowed {
-                Ok(()) => engine
-                    .export_flight_tape(
-                        None,
-                        TapeMeta {
-                            dto_version: 1,
-                            app_version: env!("CARGO_PKG_VERSION").into(),
-                            ..TapeMeta::default()
-                        },
-                    )
+                Ok(meta) => engine
+                    .export_flight_tape(None, meta)
                     .await
                     .map_err(|_| failure("smoke action export failed")),
                 Err(error) => Err(error),
@@ -343,6 +344,7 @@ mod tests {
         let tape = actions.finish_ui_smoke_recording().await.unwrap();
         let verified = trove_ui::smoke_replay::verify_action_tape(&tape).unwrap();
         let report: serde_json::Value = serde_json::from_str(&verified).unwrap();
+        assert_eq!(report["workspace_id"], "ui-smoke-action");
         let users = report["user_actions"].as_array().unwrap();
         assert_eq!(users.len(), 1);
         assert_eq!(users[0]["action_name"], "work.rate");

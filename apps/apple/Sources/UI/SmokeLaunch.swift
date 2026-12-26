@@ -6,9 +6,19 @@ struct SmokeLaunch {
     let workspace: String
     let launch: Int
 
+    private var libraryRoot: URL { root.appendingPathComponent("library") }
+
+    func canOpenExisting(libraryPath: String?, workspaceId: String) -> Bool {
+        guard libraryPath == libraryRoot.path, workspaceId == workspace,
+              let database = try? libraryRoot.appendingPathComponent("library.sqlite")
+                  .resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        else { return false }
+        return database.isRegularFile == true && (database.fileSize ?? 0) > 0
+    }
+
     var arguments: [String] {
         [
-            "-trove-library-root", root.appendingPathComponent("library").path,
+            "-trove-library-root", libraryRoot.path,
             "-trove-store-dir", root.appendingPathComponent("store").path,
             "-trove-cache-root", root.appendingPathComponent("cache").path,
             "-trove-workspace", workspace,

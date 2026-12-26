@@ -1325,6 +1325,17 @@ final class UiHostController {
     /// independent remote sync peer & management execution node configuration without blocking local mode.
     static func openDefaultOrConfigured(configuration: TroveLaunchConfiguration) async throws -> UiHostController {
         let controller: UiHostController
+        #if TROVE_UI_SMOKE
+        guard let launch = SmokeLaunch.current, configuration.platformSock == nil,
+              launch.canOpenExisting(libraryPath: configuration.libraryRoot, workspaceId: configuration.workspaceId)
+        else {
+            let reason = "Missing or mismatched smoke library"
+            SmokeLaunch.current?.save("error", ["reason": reason])
+            throw UiError(code: .invalidArgument, message: reason)
+        }
+        // Never fall back to initialization, even if the database disappears after validation.
+        controller = try await openExisting(configuration: configuration)
+        #else
         switch resolveBootstrapMode(configuration: configuration) {
         case .connectDaemon:
             controller = try await connectDaemon(configuration: configuration)
@@ -1335,6 +1346,7 @@ final class UiHostController {
             let effectiveConfig = configurationWithResolvedLibraryRoot(configuration, root: root)
             controller = try await initializeLocal(configuration: effectiveConfig)
         }
+        #endif
 
         // Permissions (`readOnlyCeiling` & `setManagementAuthorization`) were already applied by
         // `completeInitialBootstrap()` before connection streams or Save-As reconciliation started (P0-1).

@@ -230,11 +230,20 @@ pub fn verify_bundle(bytes: &[u8]) -> Result<String, String> {
 
 /// Verify the actual launch and rating command before crediting a recording.
 pub fn correlate(report: &str, launch: u8, workspace: &str, bytes: &[u8]) -> Result<(), String> {
-    let bundle;
-    let tape = if bytes.starts_with(b"RST4") {
-        bytes
+    let mut player = if bytes.starts_with(b"RST4") {
+        #[derive(serde::Deserialize)]
+        struct ReportIdentity {
+            workspace_id: String,
+        }
+        let identity: ReportIdentity =
+            serde_json::from_str(report).map_err(|_| "invalid smoke report")?;
+        let player = checked_action_tape(bytes)?;
+        if identity.workspace_id != workspace || action_workspace(&player)? != workspace {
+            return Err("recording belongs to a different workspace".into());
+        }
+        player
     } else {
-        bundle = checked_bundle(bytes)?;
+        let bundle = checked_bundle(bytes)?;
         let session = |kind: &str| {
             let span = bundle
                 .manifest
@@ -255,18 +264,30 @@ pub fn correlate(report: &str, launch: u8, workspace: &str, bytes: &[u8]) -> Res
         if ws.current_frame().view.workspace_id != workspace {
             return Err("recording belongs to a different workspace".into());
         }
-        session("action_center")?
+        ReplayPlayer::<ActionCenter>::from_cloneable(
+            session("action_center")?,
+            ReplayLimits::default(),
+        )
+        .map_err(|e| e.to_string())?
     };
-    let mut player = ReplayPlayer::<ActionCenter>::from_cloneable(tape, ReplayLimits::default())
-        .map_err(|e| e.to_string())?;
     let frame = player
         .seek(player.summary().total_events)
         .map_err(|e| e.to_string())?;
     crate::smoke::match_recording(report, launch, frame.view.clone())
 }
 
-/// Catalyst records the standalone ActionCenter that handles the visible controls.
-pub fn verify_action_tape(bytes: &[u8]) -> Result<String, String> {
+fn action_workspace(player: &ReplayPlayer<ActionCenter>) -> Result<&str, String> {
+    player
+        .summary()
+        .meta
+        .app_version
+        .split_once("+workspace.")
+        .map(|(_, id)| id)
+        .filter(|id| id.starts_with("ui-smoke-") && *id != "ui-smoke-")
+        .ok_or_else(|| "missing smoke workspace in ActionCenter recording".into())
+}
+
+fn checked_action_tape(bytes: &[u8]) -> Result<ReplayPlayer<ActionCenter>, String> {
     let player = ReplayPlayer::<ActionCenter>::from_cloneable(bytes, ReplayLimits::default())
         .map_err(|e| e.to_string())?;
     let summary = player.summary();
@@ -276,6 +297,14 @@ pub fn verify_action_tape(bytes: &[u8]) -> Result<String, String> {
     {
         return Err("unverified or incomplete ActionCenter recording".into());
     }
+    Ok(player)
+}
+
+/// Catalyst records the standalone ActionCenter that handles the visible controls.
+pub fn verify_action_tape(bytes: &[u8]) -> Result<String, String> {
+    let player = checked_action_tape(bytes)?;
+    let workspace = action_workspace(&player)?;
+    let summary = player.summary();
     let users: Vec<_> = player
         .events()
         .iter()
@@ -287,6 +316,7 @@ pub fn verify_action_tape(bytes: &[u8]) -> Result<String, String> {
         .collect();
     Ok(json!({
         "consistency":"single_session",
+        "workspace_id":workspace,
         "sessions":[{"kind":"action_center","event_count":summary.total_events}],
         "user_actions":users,
         "unrecorded":["workspace","view","inspector","thumbnails","connection"]
@@ -451,6 +481,51 @@ mod tests {
         assert_eq!(sessions.len(), 4);
         assert!(sessions.iter().all(|s| s["result"]["verified"] == true));
         assert_eq!(sessions[0]["result"]["events"], 1);
+    }
+
+    #[test]
+    fn rejects_swapped_second_launch_tapes_with_empty_commands() {
+        fn tape(version: &str) -> Vec<u8> {
+            let store = Store::new(ActionCenter::new());
+            let log = FlightLog::new_flight(&store, FlightConfig::default(), 1).unwrap();
+            let meta = TapeMeta {
+                dto_version: 1,
+                app_version: version.into(),
+                ..TapeMeta::default()
+            };
+            log.export_tape(&store, None, meta)
+                .unwrap()
+                .to_bytes()
+                .unwrap()
+        }
+        let a = "ui-smoke-aaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "ui-smoke-bbbbbbbbbbbbbbbbbbbbbbbb";
+        let plan: serde_json::Value =
+            serde_json::from_str(&crate::smoke::plan("run-a", "mac", a).unwrap()).unwrap();
+        let mut report = json!({
+            "scenario": "search_and_rate", "run_id": "run-a", "workspace_id": a,
+            "platform": "mac", "steps": plan["steps"]
+        });
+        for (i, step) in report["steps"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            step["pid"] = json!(if i < 5 { 77 } else { 88 });
+        }
+        report["steps"][5]["rust"] = json!({
+            "ready": true, "query": "sunset", "rows": [], "commands": [],
+            "selected": null, "inspected": null
+        });
+        let report = report.to_string();
+        let own = tape(&format!("0.1.0+workspace.{a}"));
+        let other = tape(&format!("0.1.0+workspace.{b}"));
+        correlate(&report, 2, a, &own).unwrap();
+        verify_action_tape(&other).unwrap();
+        assert!(correlate(&report, 2, a, &other).is_err());
+        assert!(correlate(&report, 2, b, &other).is_err());
+        assert!(correlate(&report, 2, a, &tape("0.1.0")).is_err());
     }
 
     #[test]
