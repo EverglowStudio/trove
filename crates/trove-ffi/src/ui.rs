@@ -2198,7 +2198,7 @@ async fn execute_action_work_with_journal_checkpoint(
                 status: JournalCommandStatus::Pending,
                 replay_intent: None,
             };
-            if let Err(error) = store.checkpoint_ordinary_pending(entry) {
+            if let Err(error) = store.current_journal().checkpoint_rating(entry, *patch) {
                 return ActionReply::Failed {
                     command_id: command_id.clone(),
                     error,

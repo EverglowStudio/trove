@@ -418,12 +418,19 @@ struct PreparedSaveAsTicket {
 
 const MAX_ORDINARY_CAS_ATTEMPTS: usize = 16;
 
+#[derive(Default)]
+struct JournalSession {
+    // A Web host must flush its registration to IndexedDB before dispatching.
+    // Only this live journal can hand that specific registration to its writer.
+    prepared_ratings: BTreeMap<(String, String), ActionIntent>,
+}
+
 /// Unified Rust dual-class command journal covering BOTH Save-As ledger checkpoints
 /// AND ordinary `ActionCenter` commands over one portable [`CommandJournalStoragePort`].
 #[derive(Clone)]
 pub struct DualClassCommandJournal {
     storage: Arc<dyn CommandJournalStoragePort>,
-    serialize_lock: Arc<Mutex<()>>,
+    serialize_lock: Arc<Mutex<JournalSession>>,
     pending_tickets: Arc<Mutex<BTreeMap<String, PreparedSaveAsTicket>>>,
 }
 
@@ -431,7 +438,7 @@ impl DualClassCommandJournal {
     pub fn new(storage: Arc<dyn CommandJournalStoragePort>) -> Self {
         Self {
             storage,
-            serialize_lock: Arc::new(Mutex::new(())),
+            serialize_lock: Arc::default(),
             pending_tickets: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -516,7 +523,7 @@ impl DualClassCommandJournal {
                 "command_id and workspace_id must not be empty",
             ));
         }
-        let _guard = self
+        let mut session = self
             .serialize_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -536,7 +543,58 @@ impl DualClassCommandJournal {
             }
             current.push(entry.clone());
             Ok((true, ()))
-        })
+        })?;
+        if let Some(intent @ ActionIntent::RateWork { .. }) = entry.replay_intent
+            && entry.status == JournalCommandStatus::Pending
+        {
+            session
+                .prepared_ratings
+                .insert((workspace_id, entry.command_id), intent);
+        }
+        Ok(())
+    }
+
+    /// Claim a matching, already flushed rating exactly once, or checkpoint a
+    /// rating sent directly to Rust. A reopened journal has no live claims.
+    pub fn checkpoint_rating(
+        &self,
+        entry: OrdinaryJournalEntry,
+        patch: trove_core::library::catalog::projection::RatingPatch,
+    ) -> Result<(), UiError> {
+        let mut session = self
+            .serialize_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (entry.workspace_id.clone(), entry.command_id.clone());
+        let Some(intent) = session.prepared_ratings.remove(&key) else {
+            drop(session);
+            return self.record_ordinary_pending(entry);
+        };
+        let (_, current) = self.load_ordinary_raw_unlocked(&entry.workspace_id)?;
+        let matches_work = matches!(&intent,
+            ActionIntent::RateWork { command_id, work_id, expected_version, input, .. }
+                if command_id == &entry.command_id && work_id == &entry.target_entity_id
+                    && expected_version == &entry.frozen.expected_version
+                    && input.to_rating_patch().ok() == Some(patch));
+        if matches_work
+            && current.iter().any(|stored| {
+                stored.workspace_id == entry.workspace_id
+                    && stored.command_id == entry.command_id
+                    && stored.category == entry.category
+                    && stored.action_key == entry.action_key
+                    && stored.target_entity_id == entry.target_entity_id
+                    && stored.frozen.target_entity_id == entry.target_entity_id
+                    && stored.frozen.expected_version == entry.frozen.expected_version
+                    && stored.status != JournalCommandStatus::UnknownAwaitingReconcile
+                    && stored.replay_intent.as_ref() == Some(&intent)
+            })
+        {
+            return Ok(());
+        }
+        Err(UiError::new(
+            UiErrorCode::Conflict,
+            "rating checkpoint does not match the prepared command",
+        ))
     }
 
     /// Transition all unresolved ordinary entries in `workspace_id` to
@@ -545,10 +603,13 @@ impl DualClassCommandJournal {
         &self,
         workspace_id: &str,
     ) -> Result<Vec<OrdinaryJournalEntry>, UiError> {
-        let _guard = self
+        let mut session = self
             .serialize_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        session
+            .prepared_ratings
+            .retain(|(ws, _), _| ws != workspace_id);
         self.cas_update_ordinary_unlocked(workspace_id, |current| {
             if current.is_empty() {
                 return Ok((false, Vec::new()));
@@ -573,10 +634,13 @@ impl DualClassCommandJournal {
         if command_ids.is_empty() {
             return Ok(0);
         }
-        let _guard = self
+        let mut session = self
             .serialize_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        session
+            .prepared_ratings
+            .retain(|(ws, id), _| ws != workspace_id || !command_ids.contains(id));
         self.cas_update_ordinary_unlocked(workspace_id, |current| {
             let before = current.len();
             current.retain(|item| !command_ids.iter().any(|id| id == &item.command_id));
@@ -593,10 +657,20 @@ impl DualClassCommandJournal {
         workspace_id: &str,
         snapshot: &ActionCenterSnapshot,
     ) -> Result<Vec<OrdinaryJournalEntry>, UiError> {
-        let _guard = self
+        let mut session = self
             .serialize_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        for record in snapshot.commands.values() {
+            if !matches!(
+                record.status,
+                CommandStatus::Pending | CommandStatus::Queued
+            ) {
+                session
+                    .prepared_ratings
+                    .remove(&(workspace_id.to_owned(), record.command_id.clone()));
+            }
+        }
         self.cas_update_ordinary_unlocked(workspace_id, |current| {
             let mut by_id: BTreeMap<String, OrdinaryJournalEntry> = current
                 .drain(..)
@@ -1088,6 +1162,69 @@ mod tests {
     use rust_state::{Effect, Store};
     use trove_core::ItemPeerVersion;
     use trove_core::library::views::presets::app_builtin_views;
+
+    #[test]
+    fn a_prepared_rating_is_bound_to_one_live_writer_and_one_exact_write() {
+        use crate::action_center::WorkRatingInput;
+        use trove_core::library::catalog::projection::RatingPatch;
+        let patch = RatingPatch::Set { value: 80 };
+        let storage = Arc::new(InMemoryJournalStoragePort::new());
+        let journal = DualClassCommandJournal::new(storage.clone());
+        let prepare = |id: &str| {
+            let mut entry = OrdinaryJournalEntry {
+                command_id: id.into(),
+                workspace_id: "ws".into(),
+                category: ActionCategory::WorkWrite,
+                action_key: "work.rate".into(),
+                target_entity_id: "work".into(),
+                frozen: FrozenActionTarget {
+                    target_entity_id: "work".into(),
+                    binding_id: None,
+                    expected_version: None,
+                    params: serde_json::json!({"kind":"stars","stars":4}),
+                    previous_rating100: None,
+                    active_filter_may_exclude: false,
+                },
+                idempotent_reconcilable: true,
+                created_at_ms: 1,
+                status: JournalCommandStatus::Pending,
+                replay_intent: Some(ActionIntent::RateWork {
+                    command_id: id.into(),
+                    work_id: "work".into(),
+                    binding_id: None,
+                    expected_version: None,
+                    previous_rating100: None,
+                    input: WorkRatingInput::Stars { stars: 4 },
+                    active_filter_may_exclude: false,
+                }),
+            };
+            journal.record_ordinary_pending(entry.clone()).unwrap();
+            entry.replay_intent = None;
+            entry.frozen.params = serde_json::json!({"rating100":80});
+            entry
+        };
+        let entry = prepare("first");
+        let fresh = DualClassCommandJournal::new(storage);
+        assert!(fresh.checkpoint_rating(entry.clone(), patch).is_err());
+        journal
+            .clone()
+            .checkpoint_rating(entry.clone(), patch)
+            .unwrap();
+        assert!(journal.checkpoint_rating(entry, patch).is_err());
+        assert_eq!(journal.load_ordinary("ws").unwrap().len(), 1);
+        let mut other = prepare("other");
+        other.target_entity_id = "unrelated".into();
+        assert!(journal.checkpoint_rating(other, patch).is_err());
+        let wrong = prepare("wrong-value");
+        assert!(
+            journal
+                .checkpoint_rating(wrong, RatingPatch::Set { value: 60 })
+                .is_err()
+        );
+        let unknown = prepare("lost");
+        journal.mark_all_ordinary_unknown("ws").unwrap();
+        assert!(journal.checkpoint_rating(unknown, patch).is_err());
+    }
 
     #[test]
     fn dual_class_journal_recovers_ordinary_and_save_as_by_original_command_id() {
