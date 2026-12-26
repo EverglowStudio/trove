@@ -175,16 +175,16 @@ pub fn frozen_write_to_action_intent(
     })
 }
 
-/// Pure R2 `RouteTable`: `ViewFact::MediaOpenReady` -> `WorkspaceIntent::DoubleClickMedia` (Sink 2).
+/// Pure R2 `RouteTable`: `ViewFact::MediaOpenReady` -> `WorkspaceIntent::OpenResolvedMedia` (Sink 2).
 pub fn view_to_workspace_routes(
     tab_id: TabId,
     pane_id: PaneId,
 ) -> RouteTable<ViewFact, WorkspaceIntent> {
     RouteTable::new().route("view.media_open_ready->workspace", move |fact| match fact {
-        ViewFact::MediaOpenReady { target } => Some(WorkspaceIntent::DoubleClickMedia {
+        ViewFact::MediaOpenReady { target } => Some(WorkspaceIntent::OpenResolvedMedia {
             tab_id: tab_id.clone(),
             pane_id: pane_id.clone(),
-            media: MediaPaneBinding::from(target.as_ref()),
+            target: target.clone(),
         }),
         _ => None,
     })
@@ -431,7 +431,7 @@ pub struct TroveUiCoordinator {
     scoped_calls: ScopedCallHub<(), ()>,
     next_command_seq: Arc<AtomicU64>,
     pane_viewport_generations: Mutex<BTreeMap<PaneId, u64>>,
-    pending_media_opens: Mutex<BTreeMap<PaneId, MediaOpenTarget>>,
+    pending_media_opens: Arc<Mutex<BTreeMap<PaneId, MediaOpenTarget>>>,
     retained_close_errors: Mutex<Vec<String>>,
     #[cfg(feature = "flight-recording")]
     recording: Arc<Mutex<crate::coordinator_recording::CoordinatorRecording>>,
@@ -440,6 +440,44 @@ pub struct TroveUiCoordinator {
     #[cfg(feature = "flight-recording")]
     export_semaphore: tokio::sync::Semaphore,
     closed: AtomicBool,
+}
+
+fn route_media_open<K>(
+    pending: &Mutex<BTreeMap<PaneId, MediaOpenTarget>>,
+    workspace: &Engine<WorkspaceSession>,
+    pane_id: &PaneId,
+    target: &MediaOpenTarget,
+    map_live: impl FnOnce() -> Vec<K>,
+) -> Vec<K> {
+    let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if !workspace
+        .snapshot()
+        .is_some_and(|ws| media_target_is_current(&ws.view, pane_id, target))
+    {
+        return Vec::new();
+    }
+    let deliveries = map_live();
+    if deliveries.is_empty() {
+        queue.insert(pane_id.clone(), target.clone());
+    } else {
+        queue.remove(pane_id);
+    }
+    deliveries
+}
+
+fn media_target_is_current(
+    workspace: &crate::workspace::WorkspaceSnapshot,
+    pane_id: &PaneId,
+    target: &MediaOpenTarget,
+) -> bool {
+    !workspace.closed
+        && workspace
+            .tabs
+            .values()
+            .find_map(|tab| tab.root.find_pane(pane_id))
+            .and_then(|pane| pane.as_media())
+            .and_then(|media| media.binding.as_ref())
+            .is_some_and(|binding| *binding == MediaPaneBinding::from(target))
 }
 
 impl TroveUiCoordinator {
@@ -596,7 +634,12 @@ impl TroveUiCoordinator {
             core_bridges.push(handle);
         }
 
-        // Bridge 2 (Sink 8): Workspace audio ownership mutex -> all MediaStage panes
+        // The workspace alone chooses a player. Serialize queue insertion with reconciliation
+        // so a player created while the fact is in flight cannot miss its initial target.
+        let pending_media_opens = Arc::new(Mutex::new(BTreeMap::new()));
+        let pending = pending_media_opens.clone();
+        let ws = workspace.clone();
+        // Bridge 2 (Sinks 2 and 8): resolved targets and audio ownership -> MediaStage panes
         if let Ok(builder) = Bridge::from_engine(&workspace, 0) {
             #[cfg(feature = "flight-recording")]
             let handle = {
@@ -611,7 +654,7 @@ impl TroveUiCoordinator {
                         tracker_obs.finish_item(ws_instance_id, event);
                     })
                     .route_to_group(
-                        "workspace.audio_mutex->media_panes",
+                        "workspace->media_panes",
                         media_group.clone(),
                         false,
                         move |fact| match fact {
@@ -630,6 +673,21 @@ impl TroveUiCoordinator {
                                         .unwrap_or_default()
                                 })
                             }
+                            WorkspaceFact::MediaOpenRequested {
+                                media_pane_id,
+                                target,
+                            } => route_media_open(&pending, &ws, media_pane_id, target, || {
+                                tracker_map.begin_mapped(&media_group.keys(), |rec, ti| {
+                                    if rec.active_media_pane_id(ti) == Some(media_pane_id.as_str())
+                                    {
+                                        vec![MediaStageIntent::OpenTarget {
+                                            target: (**target).clone(),
+                                        }]
+                                    } else {
+                                        Vec::new()
+                                    }
+                                })
+                            }),
                             _ => Vec::new(),
                         },
                     )
@@ -640,7 +698,7 @@ impl TroveUiCoordinator {
                 let media_group = media_panes.clone();
                 builder
                     .route_to_group(
-                        "workspace.audio_mutex->media_panes",
+                        "workspace->media_panes",
                         media_group.clone(),
                         false,
                         move |fact| match fact {
@@ -659,6 +717,21 @@ impl TroveUiCoordinator {
                                 }
                                 out
                             }
+                            WorkspaceFact::MediaOpenRequested {
+                                media_pane_id,
+                                target,
+                            } => route_media_open(&pending, &ws, media_pane_id, target, || {
+                                if media_group.contains(media_pane_id) {
+                                    vec![(
+                                        media_pane_id.clone(),
+                                        MediaStageIntent::OpenTarget {
+                                            target: (**target).clone(),
+                                        },
+                                    )]
+                                } else {
+                                    Vec::new()
+                                }
+                            }),
                             _ => Vec::new(),
                         },
                     )
@@ -811,7 +884,7 @@ impl TroveUiCoordinator {
             scoped_calls,
             next_command_seq: Arc::new(AtomicU64::new(1)),
             pane_viewport_generations: Mutex::new(BTreeMap::new()),
-            pending_media_opens: Mutex::new(BTreeMap::new()),
+            pending_media_opens,
             retained_close_errors: Mutex::new(Vec::new()),
             #[cfg(feature = "flight-recording")]
             recording,
@@ -2467,10 +2540,9 @@ impl TroveUiCoordinator {
                 .pending_media_opens
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&pane_id)
-                .cloned();
+                .contains_key(&pane_id);
             let needs_audio_sync = media_change.spawned.contains(&pane_id)
-                || queued.is_some()
+                || queued
                 || media_engine
                     .snapshot()
                     .is_some_and(|s| s.view.audio_owner != is_owner);
@@ -2482,21 +2554,36 @@ impl TroveUiCoordinator {
                     })
                     .await;
             }
-            if let Some(target) = queued
-                && media_engine
-                    .dispatch(MediaStageIntent::OpenTarget {
-                        target: target.clone(),
-                    })
-                    .await
-                    .is_ok()
-            {
+            // Claim and submit together. A concurrent reconcile or cancellation while
+            // waiting for the receipt must never resubmit an accepted open.
+            let ticket = {
                 let mut pending = self
                     .pending_media_opens
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if pending.get(&pane_id) == Some(&target) {
+                let Some(target) = pending.get(&pane_id) else {
+                    continue;
+                };
+                if !self
+                    .workspace
+                    .snapshot()
+                    .is_some_and(|ws| media_target_is_current(&ws.view, &pane_id, target))
+                {
+                    pending.remove(&pane_id);
+                    continue;
+                }
+                let ticket = media_engine.try_dispatch(MediaStageIntent::OpenTarget {
+                    target: target.clone(),
+                });
+                if ticket.is_ok() {
                     pending.remove(&pane_id);
                 }
+                ticket
+            };
+            if let Ok(ticket) = ticket {
+                let _ = ticket.wait().await;
+            } else {
+                retirement_errors.push(format!("could not submit media open for pane `{pane_id}`"));
             }
         }
 
@@ -2730,11 +2817,17 @@ impl TroveUiCoordinator {
         for (pid, err) in &inspector_change.errors {
             retirement_errors.push(format!("spawn inspector pane `{pid}`: {err}"));
         }
-        for pid in &retired_media_panes {
-            self.pending_media_opens
+        // A tab can close before its first reconcile and never appear as retired.
+        {
+            let mut pending = self
+                .pending_media_opens
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(pid);
+                .unwrap_or_else(|e| e.into_inner());
+            if !pending.is_empty()
+                && let Some(ws) = self.workspace.snapshot()
+            {
+                pending.retain(|id, target| media_target_is_current(&ws.view, id, target));
+            }
         }
         for pid in &retired_view_panes {
             let _ = self
@@ -2809,6 +2902,9 @@ impl TroveUiCoordinator {
         view_pane_id: PaneId,
         target: MediaOpenTarget,
     ) -> Result<Option<PaneId>, UiError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(UiError::new(UiErrorCode::Closed, "coordinator closed"));
+        }
         let decision = self
             .workspace
             .dispatch(WorkspaceIntent::DoubleClickMedia {
@@ -2824,21 +2920,20 @@ impl TroveUiCoordinator {
             | WorkspaceFact::PlayerReused { media_pane_id, .. } => Some(media_pane_id.clone()),
             _ => None,
         });
-        if let Some(media_pane_id) = &target_media_pane {
-            if let Some(media_engine) = self.media_panes.get(media_pane_id) {
-                self.pending_media_opens
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(media_pane_id);
-                let _ = media_engine
-                    .dispatch(MediaStageIntent::OpenTarget { target })
-                    .await;
-            } else {
-                self.pending_media_opens
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(media_pane_id.clone(), target);
-            }
+        if let Some(id) = &target_media_pane
+            && let Some(engine) = route_media_open(
+                &self.pending_media_opens,
+                &self.workspace,
+                id,
+                &target,
+                || self.media_panes.get(id).into_iter().collect(),
+            )
+            .pop()
+        {
+            engine
+                .dispatch(MediaStageIntent::OpenTarget { target })
+                .await
+                .map_err(|_| UiError::new(UiErrorCode::Closed, "media pane closed"))?;
         }
         Ok(target_media_pane)
     }
@@ -3263,6 +3358,10 @@ impl TroveUiCoordinator {
         }
 
         let mut report = barrier.drain().await;
+        self.pending_media_opens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.scoped_calls.retire();
 
         // Merge stage cleanup errors & any retained pane-retirement / persistence errors into
@@ -3694,8 +3793,7 @@ mod tests {
         assert!(report.outcome.is_ok());
     }
 
-    #[tokio::test]
-    async fn coordinator_end_to_end_panes_routes_rating_undo_thumbnails_audio_and_close_barrier() {
+    fn start_pane_coordinator() -> Arc<TroveUiCoordinator> {
         let events = NonZeroUsize::new(64).unwrap();
         let conn = Arc::new(
             Engine::builder(ConnectionSession::new("node-1", "ws-1"))
@@ -3823,7 +3921,55 @@ mod tests {
             .unwrap(),
         );
 
-        let coord = TroveUiCoordinator::start(conn, ws, action_center, thumbs).unwrap();
+        TroveUiCoordinator::start(conn, ws, action_center, thumbs).unwrap()
+    }
+
+    fn test_media_stage(pid: &PaneId) -> Result<Arc<Engine<MediaStageSession>>, UiError> {
+        let events = NonZeroUsize::new(64).unwrap();
+        Ok(Arc::new(
+            Engine::builder(MediaStageSession::new(pid.clone()))
+                .events(events)
+                .start(|_, work, _| async move {
+                    Ok(match work {
+                        crate::MediaStageWork::OpenMedia {
+                            media_generation, ..
+                        } => MediaStageReply::MediaOpened {
+                            media_generation,
+                            duration_ms: None,
+                        },
+                        crate::MediaStageWork::RetireNativeMedia { generation, .. } => {
+                            MediaStageReply::NativeMediaRetired {
+                                generation,
+                                error: None,
+                            }
+                        }
+                        crate::MediaStageWork::DrainReads { .. } => {
+                            MediaStageReply::ReadsDrained { error: None }
+                        }
+                        crate::MediaStageWork::StopAudio { .. } => {
+                            MediaStageReply::AudioStopped { error: None }
+                        }
+                        crate::MediaStageWork::ReleaseSurfaces { .. } => {
+                            MediaStageReply::SurfacesReleased { error: None }
+                        }
+                        crate::MediaStageWork::AwaitBackendClose { .. } => {
+                            MediaStageReply::BackendClosed {
+                                acknowledged: true,
+                                error: None,
+                            }
+                        }
+                        crate::MediaStageWork::CloseRustReader { .. } => {
+                            MediaStageReply::RustReaderClosed { error: None }
+                        }
+                        _ => MediaStageReply::AudioStopped { error: None },
+                    })
+                })
+                .unwrap(),
+        ))
+    }
+
+    async fn reconcile_loaded_views(coord: &TroveUiCoordinator) -> PaneReconcileSummary {
+        let events = NonZeroUsize::new(64).unwrap();
         let spec = app_builtin_views()
             .into_iter()
             .find(|p| p.id == "recent_imports")
@@ -3831,7 +3977,7 @@ mod tests {
             .spec;
 
         // 1. Reconcile panes from WorkspaceSession into R2 SessionGroups.
-        let summary = coord
+        coord
             .reconcile_panes(
                 |pane_id, session_id| {
                     let s = spec.clone();
@@ -3893,30 +4039,27 @@ mod tests {
                                     anchor_row_id: None,
                                     directory_mount: None,
                                 }),
+                                crate::ViewWork::ResolveOpenMedia {
+                                    session_id,
+                                    generation,
+                                    row_id,
+                                    ..
+                                } => Ok(ViewReply::MediaResolved {
+                                    generation,
+                                    target: Box::new(MediaOpenTarget {
+                                        session_id: session_id.clone(),
+                                        query_generation: generation,
+                                        row_id,
+                                        ..sample_media_target(&session_id)
+                                    }),
+                                }),
                                 _ => Err(rust_state::ActorError::ExecutorStopped),
                             }
                         })
                         .unwrap();
                     Ok(Arc::new(eng))
                 },
-                |pane_id| {
-                    let eng = Engine::builder(MediaStageSession::new(pane_id.clone()))
-                        .events(events)
-                        .start(|_, work, _| async move {
-                            match work {
-                                crate::media_stage::MediaStageWork::OpenMedia {
-                                    media_generation,
-                                    ..
-                                } => Ok(MediaStageReply::MediaOpened {
-                                    media_generation,
-                                    duration_ms: Some(10_000),
-                                }),
-                                _ => Ok(MediaStageReply::ReadsDrained { error: None }),
-                            }
-                        })
-                        .unwrap();
-                    Ok(Arc::new(eng))
-                },
+                test_media_stage,
                 |_pane_id| {
                     let eng = Engine::builder(InspectorSession::new())
                         .events(events)
@@ -3955,7 +4098,13 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn coordinator_end_to_end_panes_routes_rating_undo_thumbnails_audio_and_close_barrier() {
+        let coord = start_pane_coordinator();
+        let summary = reconcile_loaded_views(&coord).await;
         assert!(!summary.spawned_view_panes.is_empty());
         let first_pane = summary.spawned_view_panes[0].clone();
 
@@ -4276,42 +4425,7 @@ mod tests {
                             .unwrap(),
                     ))
                 },
-                |pid| {
-                    Ok(Arc::new(
-                        Engine::builder(MediaStageSession::new(pid.clone()))
-                            .events(events)
-                            .start(|_, work, _| async move {
-                                Ok(match work {
-                                    crate::MediaStageWork::OpenMedia {
-                                        media_generation, ..
-                                    } => MediaStageReply::MediaOpened {
-                                        media_generation,
-                                        duration_ms: None,
-                                    },
-                                    crate::MediaStageWork::DrainReads { .. } => {
-                                        MediaStageReply::ReadsDrained { error: None }
-                                    }
-                                    crate::MediaStageWork::StopAudio { .. } => {
-                                        MediaStageReply::AudioStopped { error: None }
-                                    }
-                                    crate::MediaStageWork::ReleaseSurfaces { .. } => {
-                                        MediaStageReply::SurfacesReleased { error: None }
-                                    }
-                                    crate::MediaStageWork::AwaitBackendClose { .. } => {
-                                        MediaStageReply::BackendClosed {
-                                            acknowledged: true,
-                                            error: None,
-                                        }
-                                    }
-                                    crate::MediaStageWork::CloseRustReader { .. } => {
-                                        MediaStageReply::RustReaderClosed { error: None }
-                                    }
-                                    _ => MediaStageReply::AudioStopped { error: None },
-                                })
-                            })
-                            .unwrap(),
-                    ))
-                },
+                test_media_stage,
                 |_| {
                     Ok(Arc::new(
                         Engine::builder(InspectorSession::new())
@@ -4380,6 +4494,163 @@ mod tests {
             "expected retained persist error: {:?}",
             coord.retained_close_errors()
         );
+    }
+
+    async fn open_loaded_row(view: Arc<Engine<ViewSession>>) -> MediaOpenTarget {
+        let mut updates = view.updates();
+        view.dispatch(ViewIntent::RequestPage {
+            direction: crate::view_session::PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+        while view.snapshot().unwrap().view.read_version.is_none() {
+            updates.next().await.unwrap().unwrap();
+        }
+        let snapshot = view.snapshot().unwrap().view;
+        view.dispatch(ViewIntent::OpenMedia {
+            row_id: "row-w1".into(),
+            member_index: None,
+        })
+        .await
+        .unwrap();
+        MediaOpenTarget {
+            session_id: snapshot.session_id.clone(),
+            query_generation: snapshot.generation,
+            row_id: "row-w1".into(),
+            ..sample_media_target(&snapshot.session_id)
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_media_open_spawns_once_and_reuses_without_reconcile() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let coord = start_pane_coordinator();
+            let initial = reconcile_loaded_views(&coord).await;
+            let original_tabs = coord.workspace().snapshot().unwrap().view.tabs.len();
+            let mut facts = coord.workspace().facts(0).unwrap();
+            let first = open_loaded_row(
+                coord
+                    .view_panes()
+                    .get(&initial.spawned_view_panes[0])
+                    .unwrap(),
+            )
+            .await;
+            let (view_id, media_id) = loop {
+                if let rust_state::Event::Item {
+                    value:
+                        WorkspaceFact::SplitTabSpawned {
+                            view_pane_id,
+                            media_pane_id,
+                            ..
+                        },
+                    ..
+                } = facts.next().await.unwrap()
+                {
+                    break (view_pane_id, media_pane_id);
+                }
+            };
+            let spawned = reconcile_loaded_views(&coord).await;
+            assert_eq!(spawned.spawned_media_panes, vec![media_id.clone()]);
+            let stage = coord.media_panes().get(&media_id).unwrap();
+            let mut updates = stage.updates();
+            while stage.snapshot().unwrap().view.active_media_generation != Some(1) {
+                updates.next().await.unwrap().unwrap();
+            }
+            assert_eq!(stage.snapshot().unwrap().view.current_target, Some(first));
+            assert_eq!(stage.snapshot().unwrap().view.media_generation, 1);
+            let second = open_loaded_row(coord.view_panes().get(&view_id).unwrap()).await;
+            while stage.snapshot().unwrap().view.active_media_generation != Some(2) {
+                updates.next().await.unwrap().unwrap();
+            }
+            assert_eq!(stage.snapshot().unwrap().view.current_target, Some(second));
+            assert_eq!(stage.snapshot().unwrap().view.media_generation, 2);
+            assert_eq!(
+                coord.workspace().snapshot().unwrap().view.tabs.len(),
+                original_tabs + 1
+            );
+            assert!(
+                reconcile_loaded_views(&coord)
+                    .await
+                    .spawned_media_panes
+                    .is_empty()
+            );
+            assert_eq!(stage.snapshot().unwrap().view.media_generation, 2);
+            assert!(coord.close().await.is_clean());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_or_stale_media_sources_cannot_redirect_pending_opens() {
+        let coord = start_pane_coordinator();
+        let ws = coord.workspace().snapshot().unwrap().view;
+        let tab_id = ws.active_tab_id.clone();
+        let mut ids = Vec::new();
+        ws.tabs[&tab_id].root.collect_pane_ids(&mut ids);
+        let pane_id = ids[0].clone();
+        let mut target = sample_media_target("repeat");
+        target.session_id = "stale-session".into();
+        let stale = coord
+            .workspace()
+            .dispatch(WorkspaceIntent::OpenResolvedMedia {
+                tab_id: tab_id.clone(),
+                pane_id: pane_id.clone(),
+                target: Box::new(target.clone()),
+            })
+            .await
+            .unwrap();
+        assert!(stale.facts.is_empty());
+        assert_eq!(
+            coord.workspace().snapshot().unwrap().view.tabs.len(),
+            ws.tabs.len()
+        );
+
+        target.session_id = ws.tabs[&tab_id]
+            .root
+            .find_pane(&pane_id)
+            .unwrap()
+            .as_view()
+            .unwrap()
+            .session_id
+            .clone();
+        // Two separate explicit requests for identical media are independent opens.
+        let first = coord
+            .open_media_from_view(tab_id.clone(), pane_id.clone(), target.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let closed_tab = coord.workspace().snapshot().unwrap().view.active_tab_id;
+        coord
+            .workspace()
+            .dispatch(WorkspaceIntent::CloseTab {
+                tab_id: closed_tab.clone(),
+            })
+            .await
+            .unwrap();
+        let second = coord
+            .open_media_from_view(tab_id, pane_id, target.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(first, second);
+        let spawned = reconcile_loaded_views(&coord).await;
+        assert_eq!(spawned.spawned_media_panes, vec![second.clone()]);
+        assert!(coord.pending_media_opens.lock().unwrap().is_empty());
+        let stage = coord.media_panes().get(&second).unwrap();
+        assert_eq!(
+            stage.snapshot().unwrap().view.current_target.as_ref(),
+            Some(&target)
+        );
+        assert!(
+            coord
+                .open_media_from_view(closed_tab, first, target)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(stage.snapshot().unwrap().view.media_generation, 1);
+        assert!(coord.close().await.is_clean());
     }
 
     #[cfg(feature = "flight-recording")]

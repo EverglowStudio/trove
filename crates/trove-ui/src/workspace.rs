@@ -1265,6 +1265,12 @@ pub enum WorkspaceIntent {
         pane_id: PaneId,
         media: MediaPaneBinding,
     },
+    /// View resolution retains the complete, transient target until the player is chosen.
+    OpenResolvedMedia {
+        tab_id: TabId,
+        pane_id: PaneId,
+        target: Box<MediaOpenTarget>,
+    },
     /// Toggle a media pane's independent `player_pinned` flag (orthogonal to tab `SidebarPinState`).
     SetPlayerPinned {
         tab_id: TabId,
@@ -1476,6 +1482,10 @@ pub enum WorkspaceFact {
         media_pane_id: PaneId,
         reused_existing_player: bool,
     },
+    MediaOpenRequested {
+        media_pane_id: PaneId,
+        target: Box<MediaOpenTarget>,
+    },
     PlayerReused {
         tab_id: TabId,
         media_pane_id: PaneId,
@@ -1617,6 +1627,7 @@ impl WorkspaceSession {
             }
             WorkspaceIntent::SelectFixedBottom { .. }
             | WorkspaceIntent::DoubleClickMedia { .. }
+            | WorkspaceIntent::OpenResolvedMedia { .. }
             | WorkspaceIntent::AddViewTab { .. } => self
                 .tabs
                 .get(&self.active_tab_id)
@@ -2331,11 +2342,13 @@ impl Feature for WorkspaceSession {
             {
                 vec![WorkspaceMetric::TabSelected]
             }
-            Input::Send(WorkspaceIntent::DoubleClickMedia { .. })
-                if step
-                    .facts
-                    .iter()
-                    .any(|f| matches!(f, WorkspaceFact::SplitTabSpawned { .. })) =>
+            Input::Send(
+                WorkspaceIntent::DoubleClickMedia { .. }
+                | WorkspaceIntent::OpenResolvedMedia { .. },
+            ) if step
+                .facts
+                .iter()
+                .any(|f| matches!(f, WorkspaceFact::SplitTabSpawned { .. })) =>
             {
                 vec![WorkspaceMetric::SplitTabCreated]
             }
@@ -2575,9 +2588,10 @@ impl Feature for WorkspaceSession {
                     }
                 }
                 WorkspaceIntent::DoubleClickMedia {
-                    tab_id,
-                    pane_id,
-                    media,
+                    tab_id, pane_id, ..
+                }
+                | WorkspaceIntent::OpenResolvedMedia {
+                    tab_id, pane_id, ..
                 } => {
                     let Some(source_tab) = self.tabs.get(tab_id).cloned() else {
                         return;
@@ -2590,6 +2604,28 @@ impl Feature for WorkspaceSession {
                     else {
                         return;
                     };
+
+                    let resolved;
+                    let media = match intent {
+                        WorkspaceIntent::DoubleClickMedia { media, .. } => media,
+                        WorkspaceIntent::OpenResolvedMedia { target, .. } => {
+                            if source_view.session_id != target.session_id {
+                                return;
+                            }
+                            resolved = MediaPaneBinding::from(target.as_ref());
+                            &resolved
+                        }
+                        _ => unreachable!(),
+                    };
+                    let request_open =
+                        |media_pane_id: &PaneId, cx: &mut Context<Self::Work, Self::Fact>| {
+                            if let WorkspaceIntent::OpenResolvedMedia { target, .. } = intent {
+                                cx.fact(WorkspaceFact::MediaOpenRequested {
+                                    media_pane_id: media_pane_id.clone(),
+                                    target: target.clone(),
+                                });
+                            }
+                        };
 
                     // Case B: inside an existing split tab -> reuse an unpinned player if available.
                     if source_tab.is_split_tab() {
@@ -2654,6 +2690,7 @@ impl Feature for WorkspaceSession {
                                 },
                                 cx,
                             );
+                            request_open(&target_media_pane_id, cx);
                             cx.fact(WorkspaceFact::PlayerReused {
                                 tab_id: tab_id.clone(),
                                 media_pane_id: target_media_pane_id,
@@ -2768,6 +2805,7 @@ impl Feature for WorkspaceSession {
                         },
                         cx,
                     );
+                    request_open(&new_media_pane_id, cx);
                     cx.fact(WorkspaceFact::SplitTabSpawned {
                         tab_id: inserted_tab_id,
                         source_tab_id: origin_tab_id,
