@@ -172,7 +172,7 @@ def apple_inputs(facts: dict, artifacts: dict, *, env: dict | None = None, offli
                for lib in artifacts["libraries"]]
     return {"rust": rust_inputs(facts), "package": artifacts["sha256"],
             "native_dependencies": native_dependencies(facts, targets, env, offline),
-            "consumer": hashes(APP / "Sources"),
+            "consumer": {name: hashes(APP / name) for name in ("Sources", "TV")},
             "consumer_tests": hashes(APP / "Tests"),
             "manifests": {name: digest(APP / name) for name in ("Project.swift", "Tuist.swift")},
             "orchestration": orchestration_inputs()}

@@ -15,6 +15,22 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]
 
 
 class AppleBuildTests(unittest.TestCase):
+    def test_tv_source_change_invalidates_consumer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for subdir in ("Sources", "Tests", "TV"):
+                (root / subdir).mkdir()
+            for manifest in ("Project.swift", "Tuist.swift"):
+                (root / manifest).touch()
+            app = root / "TV/Main.swift"
+            app.write_text("let start = 1")
+            artifacts = {"libraries": [{"SupportedPlatform": "tvos"}], "sha256": {}}
+            with patch.multiple(apple, APP=root, native_dependencies=Mock(return_value={})):
+                before = apple.apple_inputs({}, artifacts, env={})
+                app.write_text("let start = 2")
+                after = apple.apple_inputs({}, artifacts, env={})
+            self.assertEqual(apple.changes(before, after), ["consumer/TV/Main.swift"])
+
     def test_platform_products(self):
         for platform, suffix, name, executable in (
             ("tvos", "appletvos", "TroveTV", "TroveTV"),
