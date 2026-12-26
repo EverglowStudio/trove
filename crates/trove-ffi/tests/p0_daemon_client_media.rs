@@ -3355,7 +3355,10 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         .expect("unacknowledged BackendClosed MUST NOT block in close()");
     assert!(!unack_report.clean);
     assert!(
-        unack_report.errors.iter().any(|e| e.contains("renderer unack")),
+        unack_report
+            .errors
+            .iter()
+            .any(|e| e.contains("renderer unack")),
         "unexpected unack report: {unack_report:?}"
     );
     assert!(
