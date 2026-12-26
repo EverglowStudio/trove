@@ -125,7 +125,7 @@ async fn tracks(library: &TroveLibrary, clip: &str) -> Result<Tracks, LibraryErr
     })
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveMediaBrowser {
     pub fn subscriptions(&self) -> Arc<super::TroveSubscriptions> {
         self.subscriptions.clone()

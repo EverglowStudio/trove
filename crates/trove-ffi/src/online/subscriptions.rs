@@ -15,7 +15,7 @@ use trove_management::{
 use weft_core::{CancellationToken, task::Owned};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Enum))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Enum))]
 pub enum MediaDownloadScope {
     Paused,
     All,
@@ -38,7 +38,7 @@ impl From<MediaDownloadScope> for RssScope {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaCalendarEpisode {
     pub season: u32,
     pub number: u32,
@@ -48,7 +48,7 @@ pub struct MediaCalendarEpisode {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaSubscription {
     pub id: String,
     pub title: String,
@@ -63,7 +63,7 @@ pub struct MediaSubscription {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaRefresh {
     pub id: String,
     pub discovered: u32,
@@ -74,7 +74,7 @@ pub struct MediaRefresh {
 }
 
 #[derive(Clone, Default)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaSubscriptionState {
     pub subscriptions: Vec<MediaSubscription>,
     pub refreshing: Option<String>,
@@ -83,7 +83,7 @@ pub struct MediaSubscriptionState {
     pub scheduler_running: bool,
 }
 
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveSubscriptions {
     session: Arc<Session>,
     job: tokio::sync::Mutex<Option<Owned<Result<(), LibraryError>>>>,
@@ -339,9 +339,9 @@ impl Drop for TroveSubscriptions {
     }
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveSubscriptions {
-    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
+    #[cfg_attr(feature = "apple-bindings", uniffi::constructor)]
     pub fn new(library: Arc<TroveLibrary>) -> Arc<Self> {
         Arc::new(Self {
             job: Default::default(),

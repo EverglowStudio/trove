@@ -2298,7 +2298,7 @@ pub struct TroveUiApp {
 }
 
 #[cfg(unix)]
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveUiApp {
     /// A local device may run its own approved media plugins without a daemon.
     /// Existing remote handles and explicit write restrictions do not grant that authority.

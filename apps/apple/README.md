@@ -84,7 +84,7 @@ python3 tools/apple.py --offline build --platform catalyst
 
 Run these from the Trove root, serialized with other builds using this cache.
 `bindings` builds the actual Weft `tools/weft-bindgen`, then invokes `artifacts
-build --target apple --release --cargo-feature native-file-bindings --managed-layout` for `aarch64-apple-ios-sim` and
+build --target apple --release --cargo-feature apple-bindings --managed-layout` for `aarch64-apple-ios-sim` and
 `aarch64-apple-ios-macabi`. Supply one `--target` per requested slice, including aarch64-apple-ios for physical iOS.
 Offline mode uses only cached dependencies; it never installs a missing target.
 The generator is not copied or replaced by a prebuilt probe. Web host Web generation

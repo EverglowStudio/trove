@@ -16,6 +16,7 @@ import tempfile
 import time
 
 from apple_sources import (
+    APPLE_BINDING_FEATURE,
     ROOT,
     TARGET_SDKS,
     atomic_replace_dir,
@@ -247,7 +248,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
             write(evidence / "inputs-before.json", inputs)
             target = str(owned_target(before["cargo_target_directory"]))
             env.update(CARGO_TARGET_DIR=target, WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=target)
-            features = ("native-file-bindings", "ui-smoke") if SMOKE else ("native-file-bindings",)
+            features = (APPLE_BINDING_FEATURE, "ui-smoke") if SMOKE else (APPLE_BINDING_FEATURE,)
             profile = "debug" if SMOKE else "release"
             cache_identity = shareable_cache_identity(before, targets, env, profile=profile, cargo_features=features)
             cache_identity["native_dependencies"] = native

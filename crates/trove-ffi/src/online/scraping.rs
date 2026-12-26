@@ -6,7 +6,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Clone)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Enum))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Enum))]
 pub enum MediaMetadataQuery {
     Title { text: String },
     PublicPage { address: String },
@@ -53,19 +53,19 @@ impl MediaMetadataQuery {
     }
 }
 
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaCandidateAuthor {
     pub name: String,
     pub role: String,
 }
 
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaAuthorBatch {
     pub command_id: String,
     pub authors: Vec<MediaCandidateAuthor>,
 }
 
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveMediaCandidate {
     authority: Arc<MediaAuthority>,
     provider: Arc<host::Source>,
@@ -82,7 +82,7 @@ impl TroveMediaCandidate {
     }
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveMediaCandidate {
     pub fn provider_id(&self) -> String {
         self.provider.id().to_owned()
@@ -118,7 +118,7 @@ impl TroveMediaCandidate {
     }
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveMediaBrowser {
     pub async fn lookup(
         &self,
@@ -181,7 +181,7 @@ impl TroveMediaBrowser {
     }
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveOnlinePlayback {
     /// Approve only the displayed people and roles for this instance.
     pub async fn accept_authors(

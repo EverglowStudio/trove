@@ -58,7 +58,7 @@ impl From<host::Error> for LibraryError {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaPluginInfo {
     pub key: String,
     pub id: String,
@@ -86,14 +86,14 @@ impl From<&host::Preview> for MediaPluginInfo {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaListing {
     pub title: String,
     pub folder: bool,
 }
 
 #[derive(Clone, Default)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaBrowserState {
     pub closed: bool,
     pub revision: u64,
@@ -106,7 +106,7 @@ pub struct MediaBrowserState {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaPluginGrant {
     pub digest: String,
     pub instance: String,
@@ -118,7 +118,7 @@ pub struct MediaPluginGrant {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Enum))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Enum))]
 pub enum MediaPluginAccess {
     ApiKey { key: String },
     Bearer { token: String },
@@ -142,21 +142,21 @@ impl MediaPluginAccess {
     }
 }
 
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveMediaPreview {
     package: Mutex<Option<host::Package>>,
     info: MediaPluginInfo,
 }
 
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveMediaIndex {
     repository: host::Repository,
     entries: Vec<host::RepositoryEntry>,
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveMediaIndex {
-    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
+    #[cfg_attr(feature = "apple-bindings", uniffi::constructor)]
     pub async fn fetch(url: String, allow_local: bool) -> Result<Arc<Self>, LibraryError> {
         let repository = host::Repository::new(&url, allow_local)?;
         let entries = repository.index().await?;
@@ -185,14 +185,14 @@ fn inspect(package: host::Package) -> Arc<TroveMediaPreview> {
     })
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveMediaPreview {
-    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
+    #[cfg_attr(feature = "apple-bindings", uniffi::constructor)]
     pub fn local(manifest: String, script: Option<String>) -> Result<Arc<Self>, LibraryError> {
         Ok(inspect(host::Package::parse(&manifest, script.as_deref())?))
     }
 
-    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
+    #[cfg_attr(feature = "apple-bindings", uniffi::constructor)]
     pub async fn fetch(url: String, allow_local: bool) -> Result<Arc<Self>, LibraryError> {
         Ok(inspect(
             host::Repository::new(&url, allow_local)?
@@ -382,7 +382,7 @@ impl Browser {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveMediaBrowser {
     management: std::sync::Weak<crate::ui::AppCoordinator>,
     peers: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<TroveLibrary>>>>,
@@ -542,9 +542,9 @@ impl TroveMediaBrowser {
     }
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveMediaBrowser {
-    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
+    #[cfg_attr(feature = "apple-bindings", uniffi::constructor)]
     pub fn new(library: Arc<TroveLibrary>) -> Arc<Self> {
         Self::with_management(library, std::sync::Weak::new())
     }
@@ -943,7 +943,7 @@ impl TroveMediaBrowser {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveOnlinePlayback {
     authority: Arc<MediaAuthority>,
     entry: Arc<Entry>,
@@ -955,7 +955,7 @@ pub struct TroveOnlinePlayback {
     progress: PlaybackSession,
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveOnlinePlayback {
     pub fn title(&self) -> String {
         self.entry.listing().title

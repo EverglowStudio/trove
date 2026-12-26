@@ -111,7 +111,11 @@ class WebBindings(unittest.TestCase):
         smoke_api = "uiSmokeObserveJson seedUiSmokeOpfs startUiSmokeRecording finishUiSmokeRecording"
         for smoke, api in [(False, ""), (True, smoke_api)]:
             with patch.object(web, "SMOKE", smoke):
+                api += "\nexport declare class TroveLibrary {}\nexport declare class TroveUiApp {}"
                 web.check_web_exports(api)
+                for name in ("TroveLibrary", "TroveUiApp"):
+                    with self.subTest(smoke=smoke, missing=name), self.assertRaisesRegex(RuntimeError, name):
+                        web.check_web_exports(api.replace(name, name + "Image"))
                 for symbol in ("TroveMediaBrowser", "onlineMedia", "revokeOnlineMedia",
                                "TroveNasImports", "pairedImports", "NasImportPage",
                                "TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport"):

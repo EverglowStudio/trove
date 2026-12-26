@@ -13,6 +13,7 @@ required-features = ["ui-smoke"]
 [features]
 ui-smoke = ["trove-ui/ui-smoke"]
 native-file-bindings = ["weft-archive/native-libarchive"]
+apple-bindings = ["native-file-bindings"]
 owned-byte-bindings = []
 library-example = [
     "dep:png", "dep:tempfile", "dep:blake3", "dep:js-sys", "dep:wasm-bindgen",

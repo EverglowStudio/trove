@@ -8,10 +8,7 @@ use weft_media::MediaCommand;
 
 /// This reflects the renderer and requested PCM layout. The external
 /// receiver's actual HDMI mode can only be observed on the receiver.
-#[cfg_attr(
-    all(feature = "native-file-bindings", not(feature = "owned-byte-bindings")),
-    derive(uniffi::Record)
-)]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaRenderReport {
     pub dolby_vision_profile: Option<u8>,
     pub hdr_input_frames: u64,
@@ -24,16 +21,10 @@ pub struct MediaRenderReport {
     pub subtitle_frames: u64,
 }
 
-#[cfg_attr(
-    all(feature = "native-file-bindings", not(feature = "owned-byte-bindings")),
-    derive(uniffi::Object)
-)]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveDisplayCriteria(weft_liberika::display_criteria::DisplayCriteria);
 
-#[cfg_attr(
-    all(feature = "native-file-bindings", not(feature = "owned-byte-bindings")),
-    uniffi::export
-)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveDisplayCriteria {
     pub fn refresh_rate(&self) -> f32 {
         self.0.refresh_rate()
@@ -44,10 +35,7 @@ impl TroveDisplayCriteria {
     }
 }
 
-#[cfg_attr(
-    all(feature = "native-file-bindings", not(feature = "owned-byte-bindings")),
-    derive(uniffi::Object)
-)]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveMetalPresenter {
     player: Player,
     tracks: Option<Arc<super::Tracks>>,
@@ -59,10 +47,7 @@ impl TroveMetalPresenter {
     }
 }
 
-#[cfg_attr(
-    all(feature = "native-file-bindings", not(feature = "owned-byte-bindings")),
-    uniffi::export
-)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveMetalPresenter {
     /// The caller consumes exactly one native +1 reference using takeRetainedValue.
     pub fn retained_layer(&self) -> u64 {
@@ -127,10 +112,7 @@ impl TroveMetalPresenter {
     }
 }
 
-#[cfg_attr(
-    all(feature = "native-file-bindings", not(feature = "owned-byte-bindings")),
-    uniffi::export
-)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveOnlinePlayback {
     pub async fn present(
         &self,
@@ -157,10 +139,7 @@ impl TroveOnlinePlayback {
     }
 }
 
-#[cfg_attr(
-    all(feature = "native-file-bindings", not(feature = "owned-byte-bindings")),
-    uniffi::export
-)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveMediaSession {
     pub async fn display_criteria(&self) -> Result<Arc<TroveDisplayCriteria>, MediaError> {
         let generation = self.inner.snapshot().generation;

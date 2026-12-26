@@ -143,7 +143,14 @@ def unique(data: dict, name: str) -> dict:
     return matches[0]
 
 
-APPLE_MEDIA_TYPES = ("TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport")
+APPLE_BINDING_FEATURE = "apple-bindings"
+APPLE_MEDIA_TYPES = (
+    "TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport",
+    "TroveMediaBrowser", "TroveNasImports", "NasImportPage",
+    "TroveMediaPreview", "TroveMediaIndex", "TroveOnlinePlayback", "TroveSubscriptions",
+    "TroveOfflineDownload", "TroveMediaCandidate", "TroveCommentMatch",
+)
+APPLE_MEDIA_DTS_SYMBOLS = (*APPLE_MEDIA_TYPES, "onlineMedia", "revokeOnlineMedia", "pairedImports")
 NODE_FEATURES = ("native-file-bindings", "owned-byte-bindings")
 REQUIRED_NATIVE_FILE_DTS_SYMBOLS = (
     "connectDaemon",
@@ -153,9 +160,11 @@ REQUIRED_NATIVE_FILE_DTS_SYMBOLS = (
     "openFile",
 )
 REQUIRED_OWNED_BYTE_DTS_SYMBOLS = ("copyBytes",)
-FORBIDDEN_DTS_SYMBOLS = ("copyInto", *APPLE_MEDIA_TYPES)
+FORBIDDEN_DTS_SYMBOLS = ("copyInto", *APPLE_MEDIA_DTS_SYMBOLS)
 REQUIRED_NATIVE_NODE_RS_SYMBOLS = ("connect_daemon", "copy_bytes")
-FORBIDDEN_NATIVE_NODE_RS_SYMBOLS = ("copy_into", *APPLE_MEDIA_TYPES)
+FORBIDDEN_NATIVE_NODE_RS_SYMBOLS = (
+    "copy_into", *APPLE_MEDIA_TYPES, "online_media", "revoke_online_media", "paired_imports",
+)
 
 
 def check_smoke_exports(source: str, smoke: bool) -> None:
@@ -452,7 +461,7 @@ def shareable_cache_identity(
     env: dict[str, str],
     *,
     profile: str = "release",
-    cargo_features: tuple[str, ...] = ("native-file-bindings",),
+    cargo_features: tuple[str, ...] = (APPLE_BINDING_FEATURE,),
 ) -> dict:
     """Build a path-independent cache identity decoupled from checkout and target paths."""
     generator_dir = Path(facts["generator_manifest"]).resolve().parent

@@ -238,6 +238,12 @@ claim. The root Cargo manifest pins the published Weft revision containing the s
 
 ## Target-specific exports
 
+Apple builds select `apple-bindings`, which includes `native-file-bindings`
+and exposes the device browser, subscriptions, downloads, paired NAS imports
+and Metal presenter to Swift. UniFFI discovers metadata on a native host
+even for Web builds. Only the Apple binding feature enables these exports.
+Unix Rust callers can use the same implementation directly.
+
 Apple and Node generation enable the `native-file-bindings` Cargo feature to
 export the Unix `open_file`, `open_existing`, and `connect_daemon` constructors,
 `TroveUiApp::open_portable_management_unix` / `open_portable_management_paired`
@@ -283,7 +289,7 @@ drain.
 ## Unified `trove-ui` session bindings
 
 `src/ui.rs` exports `TroveUiApp` and the nine `trove-ui` session handles over
-UniFFI on both Apple (`native-file-bindings`) and WASM:
+UniFFI on both Apple (`apple-bindings`) and WASM:
 
 - Shared types: `UiFfiError`, `UiSnapshotEnvelope { revision, generation, json }`,
   `UiFactEvent { kind, json }`, and `UiCloseReport { clean, errors }`.

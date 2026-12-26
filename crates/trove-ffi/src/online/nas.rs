@@ -10,7 +10,7 @@ use trove_management::api::{self, ManagementServiceClient};
 use weft_core::{CancellationToken, transport::Transport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Enum))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Enum))]
 pub enum NasImportPhase {
     Available,
     Pending,
@@ -19,7 +19,7 @@ pub enum NasImportPhase {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct NasImportEpisode {
     pub title: String,
     pub season: u32,
@@ -28,7 +28,7 @@ pub struct NasImportEpisode {
 }
 
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct NasImportPage {
     pub revision: u64,
     pub episodes: Vec<NasImportEpisode>,
@@ -182,7 +182,7 @@ impl Opening {
     }
 }
 
-#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveNasImports {
     library: Arc<TroveLibrary>,
     pairing: Arc<LivePairingAuth>,
@@ -190,7 +190,7 @@ pub struct TroveNasImports {
     tx: watch::Sender<NasImportPage>,
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveMediaBrowser {
     /// A Library pairing alone never confers NAS administration rights.
     pub async fn paired_imports(
@@ -324,7 +324,7 @@ impl TroveNasImports {
     }
 }
 
-#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
 impl TroveNasImports {
     pub fn states(&self) -> BoxStream<'static, Result<NasImportPage, LibraryError>> {
         let mut rx = self.tx.subscribe();

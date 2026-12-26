@@ -7,13 +7,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 
 sys.dont_write_bytecode = True
 from apple_sources import (  # noqa: E402
-    APPLE_MEDIA_TYPES, ROOT, build_generator, check_smoke_exports, hashes, metadata, output, owned_target, sources,
+    APPLE_MEDIA_DTS_SYMBOLS, ROOT, build_generator, check_smoke_exports, hashes, metadata, output,
+    owned_target, sources,
 )
 
 SMOKE = os.environ.get("TROVE_UI_SMOKE") == "1"
@@ -92,8 +94,10 @@ def host_graph(offline: bool) -> dict:
 
 def check_web_exports(source: str) -> None:
     check_smoke_exports(source, SMOKE)
-    for symbol in ("TroveMediaBrowser", "onlineMedia", "revokeOnlineMedia",
-                   "TroveNasImports", "pairedImports", "NasImportPage", *APPLE_MEDIA_TYPES):
+    for symbol in ("TroveLibrary", "TroveUiApp"):
+        if not re.search(rf"\b{symbol}\b", source):
+            raise RuntimeError(f"Missing browser binding: {symbol}")
+    for symbol in APPLE_MEDIA_DTS_SYMBOLS:
         if symbol in source:
             raise RuntimeError(f"Unexpected native media export in browser bindings: {symbol}")
 

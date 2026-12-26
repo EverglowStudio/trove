@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
@@ -214,7 +215,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
             _write_fake_apple_bundle(pkg_dir, payload=payload)
             self.assertEqual("--release" in argv, not apple.SMOKE)
             self.assertEqual(argv[argv.index("--cargo-feature") + 1],
-                             "native-file-bindings,ui-smoke" if apple.SMOKE else "native-file-bindings")
+                             "apple-bindings,ui-smoke" if apple.SMOKE else "apple-bindings")
             if apple.SMOKE:
                 package = pkg_dir / "artifacts/apple"
                 symbols = "uiSmokeObserveJson seedUiSmokeOpfs startUiSmokeRecording finishUiSmokeRecording"
@@ -256,7 +257,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
             self.assertEqual(calls, 1)
             record = json.loads((evidence / "cache-identity.json").read_text())["identity"]
             self.assertEqual(record["profile"], "debug")
-            self.assertEqual(record["cargo_features"], ["native-file-bindings", "ui-smoke"])
+            self.assertEqual(record["cargo_features"], ["apple-bindings", "ui-smoke"])
             self.assertNotEqual(prod["cache_key"], first["cache_key"])
             hot, _, calls, _ = self._run_bindings(root, facts, **args)
             self.assertEqual(calls, 0)
@@ -293,6 +294,9 @@ class AppleBindingsCacheTests(unittest.TestCase):
 
         # Verify cache identity contains ZERO local checkout or target absolute paths.
         identity_json = (ev_a / "cache-identity.json").read_text()
+        self.assertEqual(json.loads(identity_json)["identity"]["cargo_features"], ["apple-bindings"])
+        manifest = tomllib.loads((TOOLS_DIR.parent / "crates/trove-ffi/Cargo.toml").read_text())
+        self.assertIn("native-file-bindings", manifest["features"]["apple-bindings"])
         for forbidden in (str(root_a), facts_a["cargo_target_directory"], facts_a["platform"]["root"],
                           facts_a["uniffi"]["root"], facts_a["generator_manifest"], facts_a["trove"]["revision"]):
             self.assertNotIn(forbidden, identity_json)
