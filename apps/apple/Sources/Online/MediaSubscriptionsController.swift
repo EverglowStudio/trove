@@ -52,7 +52,7 @@ final class MediaSubscriptionsController: UITableViewController {
     }
 
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        "New feeds start paused. An automatic check downloads matching episodes every 15 minutes while Trove is active. Pause to stop a check."
+        "New feeds start paused. An automatic check downloads matching episodes every 15 minutes while Trove is active. Changing the scope stops automatic checks."
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
@@ -67,6 +67,8 @@ final class MediaSubscriptionsController: UITableViewController {
         case .season(let number): label = "Season \(number)"
         case .newEpisodes: label = "New episodes"
         case .newSeason(let number): label = "New episodes in season \(number)"
+        case .episodes(let season, let numbers):
+            label = "Season \(season) · Episodes " + numbers.map { String($0) }.joined(separator: ", ")
         }
         var details = [label, row.origin]
         if row.automatic {
@@ -120,6 +122,9 @@ final class MediaSubscriptionsController: UITableViewController {
         let row = projection.subscriptions[path.row]
         let panel = UIAlertController(title: row.title, message: row.origin, preferredStyle: .alert)
         panel.addTextField { $0.placeholder = "Season number"; $0.keyboardType = .numberPad }
+        panel.addAction(UIAlertAction(title: "Choose episodes…", style: .default) { [weak self] _ in
+            self?.chooseEpisodes(row)
+        })
         panel.addAction(UIAlertAction(title: "Only this season", style: .default) { [weak self, weak panel] _ in
             guard let text = panel?.textFields?.first?.text, let number = UInt32(text) else { return }
             self?.setScope(row.id, .season(number: number))
@@ -157,6 +162,40 @@ final class MediaSubscriptionsController: UITableViewController {
                 self?.setScope(row.id, .paused)
             })
         }
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func chooseEpisodes(_ row: MediaSubscription) {
+        let panel = UIAlertController(title: "Choose episodes",
+            message: "Enter a season (1–999) and up to 256 distinct episode numbers (1–99999), separated by commas. Saving replaces the current scope. Use Check now to download.",
+            preferredStyle: .alert)
+        panel.addTextField {
+            $0.placeholder = "Season number"
+            $0.keyboardType = .numberPad
+            switch row.scope {
+            case .episodes(let season, _), .season(let season), .newSeason(let season):
+                $0.text = String(season)
+            default: break
+            }
+        }
+        panel.addTextField {
+            $0.placeholder = "Episodes, e.g. 1, 3, 5"
+            $0.keyboardType = .numbersAndPunctuation
+            if case .episodes(_, let numbers) = row.scope {
+                $0.text = numbers.map { String($0) }.joined(separator: ", ")
+            }
+        }
+        panel.addAction(UIAlertAction(title: "Save selection", style: .default) { [weak self, weak panel] _ in
+            guard let self, let fields = panel?.textFields else { return }
+            let parts = (fields[1].text ?? "").components(separatedBy: ",")
+            let numbers = parts.compactMap { UInt32($0.trimmingCharacters(in: .whitespaces)) }
+            guard let season = UInt32(fields[0].text ?? ""), numbers.count == parts.count else {
+                failed()
+                return
+            }
+            setScope(row.id, .episodes(season: season, numbers: numbers))
+        })
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         present(panel, animated: true)
     }

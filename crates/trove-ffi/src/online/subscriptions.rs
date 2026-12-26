@@ -14,13 +14,14 @@ use trove_management::{
 };
 use weft_core::{CancellationToken, task::Owned};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MediaDownloadScope {
     Paused,
     All,
     Season { number: u32 },
     NewEpisodes,
     NewSeason { number: u32 },
+    Episodes { season: u32, numbers: Vec<u32> },
 }
 impl From<MediaDownloadScope> for RssScope {
     fn from(value: MediaDownloadScope) -> Self {
@@ -30,6 +31,7 @@ impl From<MediaDownloadScope> for RssScope {
             MediaDownloadScope::NewSeason { number } => Self::NewSeason(number),
             MediaDownloadScope::All => Self::All,
             MediaDownloadScope::Season { number } => Self::Season(number),
+            MediaDownloadScope::Episodes { season, numbers } => Self::Episodes { season, numbers },
         }
     }
 }
@@ -176,6 +178,9 @@ impl Session {
                     RssScope::Paused => MediaDownloadScope::Paused,
                     RssScope::All => MediaDownloadScope::All,
                     RssScope::Season(number) => MediaDownloadScope::Season { number },
+                    RssScope::Episodes { season, numbers } => {
+                        MediaDownloadScope::Episodes { season, numbers }
+                    }
                 },
             })
             .collect();

@@ -11,7 +11,11 @@ use crate::{
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    time::Duration,
+};
 use tokio::sync::Notify;
 
 use trove_core::library::catalog::{
@@ -24,13 +28,14 @@ pub const RSS_INTERVAL_MS: i64 = 15 * 60 * 1000;
 const CALENDAR_LIMIT: usize = 256;
 pub(super) const SOURCE: &str = "media-rss";
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub enum RssScope {
     Paused,
     All,
     Season(u32),
     NewEpisodes,
     NewSeason(u32),
+    Episodes { season: u32, numbers: Vec<u32> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,18 +119,31 @@ pub(super) fn authorized(state: &State, item: &SubscriptionItem) -> Result<()> {
 }
 
 impl RssScope {
-    fn new_only(self) -> bool {
+    fn new_only(&self) -> bool {
         matches!(self, Self::NewEpisodes | Self::NewSeason(_))
     }
 
-    fn apply(self, p: &mut Preferences, known: &[Episode]) -> Result<()> {
+    fn apply(&self, p: &mut Preferences, known: &[Episode]) -> Result<()> {
         p.set_scope(None, Scope::Off, &[]);
-        match self {
+        match *self {
             Self::Paused => {}
             Self::All => p.set_scope(None, Scope::All, &[]),
             Self::Season(n @ 1..=999) => p.set_scope(Some(n), Scope::All, &[]),
             Self::NewEpisodes => p.set_scope(None, Scope::New, known),
             Self::NewSeason(n @ 1..=999) => p.set_scope(Some(n), Scope::New, known),
+            Self::Episodes {
+                season: season @ 1..=999,
+                ref numbers,
+            } => {
+                if numbers.is_empty()
+                    || numbers.len() > CALENDAR_LIMIT
+                    || numbers.iter().any(|n| !(1..=99_999).contains(n))
+                    || numbers.iter().collect::<BTreeSet<_>>().len() != numbers.len()
+                {
+                    return Err(Error::Invalid("invalid episode selection"));
+                }
+                p.pick(numbers.iter().map(|&number| Episode { season, number }));
+            }
             _ => return Err(Error::Invalid("invalid season")),
         }
         Ok(())
@@ -187,9 +205,9 @@ impl LocalRss {
                 state.revision = item.revision;
                 state.rss = Some(Grant {
                     url,
+                    baseline_pending: scope.new_only(),
                     scope,
                     next_poll_ms: None,
-                    baseline_pending: scope.new_only(),
                     highest: Default::default(),
                     calendar: vec![],
                 });
@@ -238,7 +256,7 @@ impl LocalRss {
                             id: item.item_id.clone(),
                             title: item.subscription.title.clone(),
                             origin: endpoint(&grant.url)?.origin().ascii_serialization(),
-                            scope: grant.scope,
+                            scope: grant.scope.clone(),
                             next_poll_ms: grant.next_poll_ms,
                             height: prefs.height,
                             subtitle_group: prefs.subtitle_group.clone(),
@@ -373,8 +391,10 @@ impl MediaSchedule {
                     state.preferences.as_mut().ok_or(Error::Schema)?,
                     &grant.known(),
                 )?;
-                grant.scope = scope;
                 grant.baseline_pending = scope.new_only() && grant.highest.is_empty();
+                // Automatic checks require fresh consent for the changed scope.
+                grant.next_poll_ms = None;
+                grant.scope = scope;
             }
             Ok(())
         })
@@ -387,6 +407,9 @@ impl MediaSchedule {
             binding(state, item)?;
             let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
             if enabled {
+                if grant.scope == RssScope::Paused {
+                    return Err(Error::Disabled);
+                }
                 grant.next_poll_ms.get_or_insert(now);
             } else {
                 grant.next_poll_ms = None;
