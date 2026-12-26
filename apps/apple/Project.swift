@@ -1,7 +1,6 @@
-import Foundation
 import ProjectDescription
 
-let smoke = ProcessInfo.processInfo.environment["TROVE_UI_SMOKE"] == "1"
+let smoke = Environment.troveUiSmoke.getBoolean(default: false)
 // The native candidate is staged with the verified player dependency and generated bindings.
 let liveMedia = !smoke && Environment.troveLiberika.getBoolean(default: false)
 let televisionTargets: [Target] = liveMedia ? [

@@ -344,6 +344,7 @@ def build(args, evidence: Path, env: dict) -> None:
     shared.symlink_to(Path(inputs["platform_apple"]["root"]), target_is_directory=True)
     run(["tuist", "version"], evidence, "tuist-version", env=env)
     run(["xcodebuild", "-version"], evidence, "xcode-version", env=env)
+    env["TUIST_TROVE_UI_SMOKE"] = "1" if SMOKE else "0"
     run(["tuist", "generate", "--path", APP, "--no-open"], evidence, "tuist-generate", env=env, cwd=APP)
     if args.command == "smoke-project":
         return
