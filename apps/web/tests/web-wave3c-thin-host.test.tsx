@@ -478,7 +478,12 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
       ],
     };
 
-    const makeBackend = (opts: { readonly dropRateReceipt?: boolean; readonly settleSaveAsOnReconcile?: boolean } = {}): WorkerWasmBackend => ({
+    const pageStarted = createSignal();
+    const releasePage = createSignal();
+    const audioStopped = createSignal();
+    const receipts: unknown[] = [];
+    const stageSubscriptions: string[] = [];
+    const makeBackend = (opts: { readonly blockClone?: boolean; readonly dropRateReceipt?: boolean; readonly settleSaveAsOnReconcile?: boolean } = {}): WorkerWasmBackend => ({
       openLibrary: async (config) => {
         let attachedPort: WebUiStoragePort | null = null;
         let exportedLedger = JSON.stringify({
@@ -589,7 +594,11 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                   split_id: "sp-media",
                   axis: "horizontal",
                   ratio: 0.5,
-                  first: wsSnap.tabs["tab-1"]!.root,
+                  first: opts.blockClone ? {
+                    node: "leaf",
+                    pane_id: "clone",
+                    kind: { kind: "view", session_id: "vs-clone", context: { view_id: "recent_imports", layout: "list" } },
+                  } : wsSnap.tabs["tab-1"]!.root,
                   second: {
                     node: "leaf",
                     pane_id: mediaPaneId,
@@ -602,6 +611,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
         }
         const activeViewPanes = new Set<string>();
         const activeMediaPanes = new Set<string>();
+        let stopping = false;
         const activeInspectorPanes = new Set<string>();
         const thumbPendingWork: Array<{ session_id: string; generation: number; task_id: number; work: Record<string, unknown> }> = [
           {
@@ -732,7 +742,9 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                     coordCalls.push({ op: "acknowledge_thumbnail_batch", count: tasks.length, sessionIds: tasks.map((t) => t.sessionId) });
                     return tasks.length;
                   },
-                  viewSnapshotJson: (_paneId: string) => JSON.stringify(viewSnap),
+                  viewSnapshotJson: (paneId: string) => JSON.stringify(paneId === "clone"
+                    ? { ...viewSnap, session_id: "vs-clone", phase: { phase: "idle" } }
+                    : viewSnap),
                   viewStatesJson: (paneId: string) => {
                     let s = viewStreams.get(paneId);
                     if (!s) {
@@ -741,11 +753,24 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                     }
                     return s;
                   },
-                  dispatchViewJson: async (_paneId: string, intentJson: string) => {
+                  dispatchViewJson: async (paneId: string, intentJson: string) => {
                     const intent = JSON.parse(intentJson);
+                    if (paneId === "clone" && intent.kind === "request_page") {
+                      pageStarted.resolve();
+                      await releasePage.promise;
+                      return JSON.stringify({ ...viewSnap, session_id: "vs-clone" });
+                    }
                     if (intent.kind === "open_media") {
-                      addMediaPane("routed-media", { ...mediaTarget, row_id: intent.row_id });
-                      wsStream.push(JSON.stringify(wsSnap));
+                      const target = { ...mediaTarget, row_id: intent.row_id };
+                      const existing = mediaStates.get("routed-media");
+                      if (existing && activeMediaPanes.has("routed-media")) {
+                        const updated = { ...existing, current_target: target, media_generation: existing.media_generation + 1 };
+                        mediaStates.set("routed-media", updated);
+                        mediaStreams.get("routed-media")?.push(JSON.stringify(updated));
+                      } else {
+                        addMediaPane("routed-media", target);
+                        wsStream.push(JSON.stringify(wsSnap));
+                      }
                     }
                     return JSON.stringify(viewSnap);
                   },
@@ -764,6 +789,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                       },
                     ),
                   mediaStageStatesJson: (paneId: string) => {
+                    if (opts.blockClone) stageSubscriptions.push(paneId);
                     let s = mediaStreams.get(paneId);
                     if (!s) {
                       s = createMockStream<string>();
@@ -773,9 +799,15 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                   },
                   dispatchMediaStageJson: async (paneId: string) =>
                     JSON.stringify(mediaStates.get(paneId) ?? { pane_id: paneId }),
-                  mediaStagePendingWorkJson: () => "[]",
-                  completeMediaStageWorkJson: async (paneId: string) =>
-                    JSON.stringify(mediaStates.get(paneId) ?? { pane_id: paneId }),
+                  mediaStagePendingWorkJson: (paneId: string) => JSON.stringify(stopping && activeMediaPanes.has(paneId)
+                    ? [{ session_id: "stage", generation: 1, task_id: 42, work: { kind: "stop_audio" } }]
+                    : []),
+                  completeMediaStageWorkJson: async (paneId: string, task: WorkerTaskRef, reply: string) => {
+                    receipts.push({ paneId, task, reply: JSON.parse(reply) });
+                    stopping = false;
+                    audioStopped.resolve();
+                    return JSON.stringify(mediaStates.get(paneId) ?? { pane_id: paneId });
+                  },
                   acknowledgeMediaStageWork: () => true,
                   inspectorSnapshotJson: () => JSON.stringify(inspSnap),
                   inspectorStatesJson: (paneId: string) => {
@@ -862,6 +894,10 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                   },
                   close: async () => {
                     coordCalls.push({ op: "coordinator_close" });
+                    if (opts.blockClone) {
+                      stopping = true;
+                      await Promise.race([audioStopped.promise, Bun.sleep(200)]);
+                    }
                     wsStream.close();
                     connStream.close();
                     acStream.close();
@@ -870,6 +906,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                     for (const s of viewStreams.values()) s.close();
                     for (const s of mediaStreams.values()) s.close();
                     for (const s of inspStreams.values()) s.close();
+                    if (stopping) return { clean: false, errors: ["StoppingAudio"] };
                     return { clean: true, errors: [] };
                   },
                 },
@@ -1036,6 +1073,14 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
     unsubscribe();
     expect(client1.workspaceStore.getSnapshot().tabs["tab-1"]!.root.node).toBe("split");
     expect(routedStage.getSnapshot().current_target?.row_id).toBe("r-auto");
+    // Reusing the stage only publishes a media update, without another workspace frame.
+    const reused = createSignal();
+    const stopReused = routedStage.subscribe(() => {
+      if (routedStage.getSnapshot().current_target?.row_id === "r-reused") reused.resolve();
+    });
+    await client1.dispatchView("vs-1", { kind: "open_media", row_id: "r-reused", member_index: null });
+    await reused.promise;
+    stopReused();
     expect(coordCalls.filter((c) => c.op === "open_media_from_view")).toEqual([]);
     await client1.dispatchWorkspace({ kind: "close_pane", pane_id: "routed-media" });
 
@@ -1155,6 +1200,36 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
 
     const close2 = await client2.close();
     expect(close2.clean).toBe(true);
+    expect(releasedCount).toBe(acquiredCount);
+
+    // Rust already owns both panes while the cloned view's first page is blocked.
+    const w3 = createInMemoryWorkerTransport(makeBackend({ blockClone: true }), {
+      storagePort: createMemoryUiStoragePort(new Map()),
+      ledgerStorage: makeFreshEmptyLedgerStorage(),
+    });
+    const client3 = createWebTroveHostClient({ client: new TroveUiWorkerClient(w3.transport) });
+    await client3.connectOpfsLocal({ workspaceId: "ws-w3c", storageKey: "k-w3c" });
+    const reply = { kind: "audio_stopped", error: null };
+    client3.onFact((fact) => {
+      if (fact.kind === "stop_audio" && fact.sessionKey) {
+        void client3.settleMediaStageWork(fact.sessionKey, (fact.payload as { taskId: string }).taskId, reply);
+      }
+    });
+    await client3.dispatchView("vs-1", { kind: "open_media", row_id: "r-auto", member_index: null });
+    await pageStarted.promise;
+    expect(stageSubscriptions).toEqual([]);
+    const closing = client3.close();
+    const report = await Promise.race([closing, Bun.sleep(500).then(() => null)]);
+    releasePage.resolve();
+    await closing;
+    await Bun.sleep(0);
+    expect(receipts).toEqual([{
+      paneId: "routed-media",
+      task: { sessionId: "stage", generation: 1n, taskId: 42n },
+      reply,
+    }]);
+    expect(report?.clean).toBe(true);
+    expect(stageSubscriptions).toEqual(["routed-media"]);
     expect(releasedCount).toBe(acquiredCount);
   });
 });

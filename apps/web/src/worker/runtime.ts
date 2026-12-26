@@ -1449,6 +1449,8 @@ export class TroveWorkerRuntime {
   private coordThumbPendingStream: WorkerAsyncStream<string> | null = null;
   private coordThumbPendingPump: Promise<void> | null = null;
   private coordReconcileQueue: Promise<unknown> = Promise.resolve();
+  // Reconciliation is serialized, so at most one initial page can block the workspace pump.
+  private cancelCoordinatorPageWait: (() => void) | null = null;
   private readonly coordViewPaneBySessionId = new Map<string, string>();
   private readonly coordViewSessionByPaneId = new Map<string, string>();
   private commandJournalHandle: RustCommandJournalHandle | null = null;
@@ -3493,6 +3495,7 @@ export class TroveWorkerRuntime {
   }
 
   private detachActiveResources(): DetachedResources {
+    this.cancelCoordinatorPageWait?.();
     const views = Array.from(this.viewPumps.values());
     const mediaStages = Array.from(this.mediaStagePumps.values());
     const inspectors = Array.from(this.inspectorPumps.values());
@@ -3636,9 +3639,20 @@ export class TroveWorkerRuntime {
     const thumbStatesFn = getRustFfiMethod(coord, "thumbnails_states_json");
     const thumbUpdatesFn = getRustFfiMethod(coord, "thumbnails_pending_updates_json");
 
-    const mediaPaneIds = detached.mediaStages
-      .map((p) => p.sessionKey)
-      .filter((id): id is string => typeof id === "string" && id.length > 0);
+    // Rust may already own a media pane before the cloned view finishes its first page.
+    const mediaPaneIds = new Set<string>();
+    const snapshot = getRustFfiMethod(coord, "snapshot_json");
+    if (snapshot) {
+      try {
+        const topology = JSON.parse(snapshot() as string) as CoordinatorSnapshot;
+        for (const id of topology.active_media_pane_ids) mediaPaneIds.add(id);
+      } catch (error) {
+        errors.push(`coordinator close snapshot failed: ${String(error)}`);
+      }
+    }
+    for (const pump of detached.mediaStages) {
+      if (pump.sessionKey) mediaPaneIds.add(pump.sessionKey);
+    }
     for (const paneId of mediaPaneIds) {
       try {
         attachWatch(mediaStatesFn?.(paneId) as WorkerAsyncStream<unknown> | undefined);
@@ -5538,13 +5552,25 @@ export class TroveWorkerRuntime {
             const viewSnap = this.viewSnapshots.get(sid);
             if (viewSnap?.phase?.phase === "idle") {
               try {
-                const pageEnv = await facade.dispatchJson(
+                const detached = new Promise<void>((resolve) => {
+                  this.cancelCoordinatorPageWait = resolve;
+                });
+                const page = facade.dispatchJson(
                   JSON.stringify({ kind: "request_page", direction: { direction: "initial" } }),
-                );
-                if (!this.closed && this.connectEpoch === myEpoch && this.isActivePump(pump)) {
-                  await this.waitForRows(pump, pageEnv);
-                }
-              } catch {}
+                ).then((pageEnv) => {
+                  if (!this.closed && this.connectEpoch === myEpoch && this.isActivePump(pump)) {
+                    return this.waitForRows(pump, pageEnv);
+                  }
+                });
+                await Promise.race([page, detached]);
+              } catch {
+                // The view stream can still publish after a failed initial request.
+              } finally {
+                this.cancelCoordinatorPageWait = null;
+              }
+              if (this.closed || this.connectEpoch !== myEpoch || this.coordinatorHandle !== coord) {
+                return summary;
+              }
             }
           }
         }
