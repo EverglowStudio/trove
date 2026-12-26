@@ -285,7 +285,8 @@ def validate_host(origin: dict, graph: dict) -> None:
         src = pkg.get("source")
         manifest_path = Path(pkg["manifest_path"]).resolve()
         if name.startswith("weft-"):
-            expected_manifest = platform_root / "crates" / name / "Cargo.toml"
+            crate_dir = Path("apple/Liberika") if name == "weft-liberika" else Path("crates") / name
+            expected_manifest = platform_root / crate_dir / "Cargo.toml"
             if manifest_path != expected_manifest or src != platform_source:
                 raise RuntimeError(
                     f"Reachable Weft crate {name} does not match the pinned Weft platform source"

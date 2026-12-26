@@ -393,6 +393,32 @@ class ElectronBindingsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             electron_bindings.parse_host_manifest(host_toml)
 
+    def test_reachable_liberika_requires_the_pinned_apple_manifest(self):
+        with patch.object(electron_bindings, "metadata", return_value=copy.deepcopy(self.raw_metadata)):
+            graph = electron_bindings.host_graph(offline=True, feature_args=())
+        media = next(pkg for pkg in graph["packages"] if pkg["name"] == "weft-media")
+        player = {
+            "id": f"{PLATFORM_SOURCE}#weft-liberika@0.1.0",
+            "name": "weft-liberika",
+            "version": "0.1.0",
+            "manifest_path": str(self.platform / "apple/Liberika/Cargo.toml"),
+            "source": PLATFORM_SOURCE,
+        }
+        graph["packages"].append(player)
+        nodes = graph["resolve"]["nodes"]
+        next(node for node in nodes if node["id"] == media["id"])["deps"].append(
+            {"name": "weft_liberika", "pkg": player["id"]}
+        )
+        nodes.append({"id": player["id"], "deps": [], "features": []})
+        electron_bindings.validate_host(self.origin, graph)
+        for change in (
+            {"manifest_path": str(self.platform / "crates/weft-liberika/Cargo.toml")},
+            {"source": None},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "weft-liberika"):
+                graph["packages"][-1] = player | change
+                electron_bindings.validate_host(self.origin, graph)
+
     def test_validate_host_enforces_edge_features_and_all_reachable_weft_crates(self):
         with patch.object(electron_bindings, "metadata", return_value=copy.deepcopy(self.raw_metadata)):
             graph = electron_bindings.host_graph(offline=True, feature_args=())
