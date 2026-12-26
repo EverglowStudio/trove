@@ -1,3 +1,4 @@
+pub(super) mod http;
 use super::*;
 use sea_orm::{
     ConnectionTrait,
@@ -50,6 +51,13 @@ impl MediaSchedule {
         edit: impl FnOnce(&mut State, &SubscriptionItem, i64) -> Result<T>,
     ) -> Result<T> {
         let _gate = self.store.subscription_gate.lock().await;
+        self.change_locked(edit).await
+    }
+
+    async fn change_locked<T>(
+        &self,
+        edit: impl FnOnce(&mut State, &SubscriptionItem, i64) -> Result<T>,
+    ) -> Result<T> {
         let item = self
             .store
             .library(&self.workspace)?

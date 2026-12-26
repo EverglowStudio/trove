@@ -9,7 +9,10 @@ use crate::{Error, ManagementStore, Result, store};
 pub use policy::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-pub use storage::MediaSchedule;
+pub use storage::{
+    MediaSchedule,
+    http::{Download, EpisodeMatch, FeedEntry, HttpFeed},
+};
 
 const WAIT_MS: i64 = 30 * 60 * 1000;
 
@@ -137,6 +140,7 @@ pub enum Outcome {
 
 #[derive(Serialize, Deserialize, Default)]
 struct Slot {
+    primary_blocked: bool,
     watch: Option<Watch>,
     hold: Option<Hold>,
     pending: Option<Claim>,
@@ -170,6 +174,7 @@ impl Slot {
     ) -> Result<Decision> {
         use Decision::*;
         use Transfer::*;
+        self.primary_blocked = sample.unidentified_pending || sample.transfer != Missing;
         if let Some(claim) = &self.pending {
             return Ok(Pending(claim.clone()));
         }
