@@ -280,6 +280,48 @@ describe("ViewBrowserPanel", () => {
     expect(store.listenerCount()).toBe(0);
   });
 
+  for (const mode of ["list", "gallery", "column", "column search"] as const) {
+    it(`sends one open per Enter or double-click in ${mode}`, () => {
+      let snapshot = makeViewSnapshot({ layout: mode === "column search" ? "column" : mode });
+      if (mode === "column") {
+        snapshot = {
+          ...snapshot,
+          search: { ...snapshot.search, is_active: false },
+          column_navigator: {
+            breadcrumb_collapsed_ancestors: [],
+            visible_column_indices: [0],
+            columns: [
+              {
+                column_index: 0,
+                title: "Root",
+                path: ["Root"],
+                generation: 1,
+                rows: snapshot.rows,
+                selection: snapshot.selection,
+                has_more: false,
+                loading: false,
+              },
+            ],
+          },
+        };
+      }
+      const intents: ViewIntent[] = [];
+      activeMount = mountReact(
+        <ViewBrowserPanel snapshot={snapshot} onIntent={(intent) => intents.push(intent)} />,
+      );
+      const list = activeMount.container.querySelector('[role="listbox"]')!;
+      const row = activeMount.container.querySelector('[data-row-id="row-1"]')!;
+      const opens = () => intents.filter((intent) => intent.kind === "open_media");
+      const open = { kind: "open_media", row_id: "row-1", member_index: null };
+      fireEvent(list, "keydown", { key: "Enter" });
+      expect(opens()).toEqual([open]);
+      fireEvent(row, "dblclick");
+      expect(opens()).toEqual([open, open]);
+      fireEvent(row, "dblclick");
+      expect(opens()).toEqual([open, open, open]);
+    });
+  }
+
   it("handles keyboard navigation (ArrowDown/Enter/1-5/0) and pagination controls", () => {
     const intents: ViewIntent[] = [];
     const rated: Array<[string, number]> = [];

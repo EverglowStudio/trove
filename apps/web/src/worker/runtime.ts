@@ -2970,7 +2970,24 @@ export class TroveWorkerRuntime {
             for (const wake of entry.waiting) wake();
             entry.waiting.clear();
           } else {
-            this.tryPublishRustEnvelope(domain, frame, entry);
+            const published = this.tryPublishRustEnvelope(domain, frame, entry);
+            if (published && domain === "workspace" && isCoordinatorFacade) {
+              // Rust can spawn a split from MediaOpenReady without a host workspace dispatch.
+              const ws = this.snapshots.workspace;
+              const needsStage = Object.values(ws.tabs).some((tab) =>
+                collectWorkspacePanes(tab.root).some(
+                  (pane) => pane.kind.kind === "media" && !this.mediaStagePumps.has(pane.pane_id),
+                ),
+              );
+              if (!ws.closed && needsStage) {
+                try {
+                  await this.syncCoordinatorPanes();
+                } catch (error) {
+                  // Keep the workspace stream live for the next snapshot on a transient failure.
+                  if (isAuthRevocationError(error, classifyError(error))) throw error;
+                }
+              }
+            }
             for (const wake of entry.waiting) wake();
             entry.waiting.clear();
           }

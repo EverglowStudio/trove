@@ -4,7 +4,7 @@
  *    fails closed when IndexedDB is unavailable AND preserves `dirty` across concurrent
  *    synchronous writes occurring mid-IndexedDB-transaction (P0-6).
  * 2. Single-owner `TroveUiCoordinatorHandle` on Web (P0-1):
- *    ZERO duplicate standalone sessions opened; pane mounting, double-click `openMediaFromView`,
+ *    ZERO duplicate standalone sessions opened; pane mounting, streamed splits and explicit `openMediaFromView`,
  *    `lookupWorkRatingContext`, same-session `acknowledgeThumbnailBatch`, pane retirement,
  *    `"list_column_preferences"` restart durability (P0-6), and R2 `close()` with 0 leaked handles.
  * 3. Dual-class Rust `TroveUiCommandJournal` over shared `attachStoragePort` + `openCommandJournal(null)`:
@@ -567,6 +567,39 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
         const mediaStreams = new Map<string, ReturnType<typeof createMockStream<string>>>();
         const inspStreams = new Map<string, ReturnType<typeof createMockStream<string>>>();
         const mediaStates = new Map<string, MediaStageSnapshot>();
+        function addMediaPane(mediaPaneId: string, target: MediaOpenTarget) {
+          mediaStates.set(mediaPaneId, {
+            pane_id: mediaPaneId,
+            media_generation: 1,
+            phase: { phase: "ready" },
+            current_target: target,
+            playback: { playing: false, position_ms: 0, duration_ms: 10_000, rate: 1, volume: 1 },
+            user_muted: false,
+            effective_muted: false,
+            audio_owner: true,
+            closed: false,
+          } as unknown as MediaStageSnapshot);
+          wsSnap = {
+            ...wsSnap,
+            tabs: {
+              "tab-1": {
+                ...wsSnap.tabs["tab-1"]!,
+                root: {
+                  node: "split",
+                  split_id: "sp-media",
+                  axis: "horizontal",
+                  ratio: 0.5,
+                  first: wsSnap.tabs["tab-1"]!.root,
+                  second: {
+                    node: "leaf",
+                    pane_id: mediaPaneId,
+                    kind: { kind: "media", position_ms: 0, paused: true, muted: false },
+                  },
+                },
+              },
+            },
+          };
+        }
         const activeViewPanes = new Set<string>();
         const activeMediaPanes = new Set<string>();
         const activeInspectorPanes = new Set<string>();
@@ -708,7 +741,14 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                     }
                     return s;
                   },
-                  dispatchViewJson: async () => JSON.stringify(viewSnap),
+                  dispatchViewJson: async (_paneId: string, intentJson: string) => {
+                    const intent = JSON.parse(intentJson);
+                    if (intent.kind === "open_media") {
+                      addMediaPane("routed-media", { ...mediaTarget, row_id: intent.row_id });
+                      wsStream.push(JSON.stringify(wsSnap));
+                    }
+                    return JSON.stringify(viewSnap);
+                  },
                   mediaStageSnapshotJson: (paneId: string) =>
                     JSON.stringify(
                       mediaStates.get(paneId) ?? {
@@ -790,37 +830,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                     const target = JSON.parse(targetJson) as MediaOpenTarget;
                     const mediaPaneId = `media-${viewPaneId}`;
                     coordCalls.push({ op: "open_media_from_view", tabId, viewPaneId, target });
-                    mediaStates.set(mediaPaneId, {
-                      pane_id: mediaPaneId,
-                      media_generation: 1,
-                      phase: { phase: "ready" },
-                      current_target: target,
-                      playback: { playing: false, position_ms: 0, duration_ms: 10_000, rate: 1, volume: 1 },
-                      user_muted: false,
-                      effective_muted: false,
-                      audio_owner: true,
-                      closed: false,
-                    } as unknown as MediaStageSnapshot);
-                    wsSnap = {
-                      ...wsSnap,
-                      tabs: {
-                        "tab-1": {
-                          ...wsSnap.tabs["tab-1"]!,
-                          root: {
-                            node: "split",
-                            split_id: "sp-media",
-                            axis: "horizontal",
-                            ratio: 0.5,
-                            first: wsSnap.tabs["tab-1"]!.root,
-                            second: {
-                              node: "leaf",
-                              pane_id: mediaPaneId,
-                              kind: { kind: "media", position_ms: 0, paused: true, muted: false },
-                            },
-                          },
-                        },
-                      },
-                    };
+                    addMediaPane(mediaPaneId, target);
                     return mediaPaneId;
                   },
                   ["resolve_work_rating_context_json"]: (workId: string) =>
@@ -1017,6 +1027,18 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
       expected_size: 2048,
       media_kind: "video",
     };
+    // A Rust bridge can spawn a pane via the workspace stream without a host workspace command.
+    const routedStage = client1.getMediaStageStore("routed-media");
+    const stageMounted = createSignal();
+    const unsubscribe = routedStage.subscribe(() => stageMounted.resolve());
+    await client1.dispatchView("vs-1", { kind: "open_media", row_id: "r-auto", member_index: null });
+    await stageMounted.promise;
+    unsubscribe();
+    expect(client1.workspaceStore.getSnapshot().tabs["tab-1"]!.root.node).toBe("split");
+    expect(routedStage.getSnapshot().current_target?.row_id).toBe("r-auto");
+    expect(coordCalls.filter((c) => c.op === "open_media_from_view")).toEqual([]);
+    await client1.dispatchWorkspace({ kind: "close_pane", pane_id: "routed-media" });
+
     expect(await client1.openMediaFromView!("tab-1", "pane-view-1", mediaTarget)).toBe("media-pane-view-1");
     expect(client1.getMediaStageStore("media-pane-view-1").getSnapshot().current_target?.row_id).toBe("r-1");
     expect(coordCalls.some((c) => c.op === "acknowledge_thumbnail_batch")).toBe(true);

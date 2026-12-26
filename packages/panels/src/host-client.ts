@@ -151,8 +151,8 @@ export interface TroveHostClient {
 
   dispatchMediaStage(paneId: string, intent: MediaStageIntent): Promise<void>;
   /**
-   * Sink 2: Route `View -> Workspace -> MediaStage` opening atomically through Rust
-   * `TroveUiCoordinatorHandle.open_media_from_view_json`.
+   * Explicitly open an independently supplied target. Row activation sends only
+   * `open_media` because Rust routes its resolved target to the workspace.
    */
   openMediaFromView?(
     tabId: string,

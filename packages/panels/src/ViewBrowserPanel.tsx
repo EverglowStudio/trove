@@ -41,7 +41,6 @@ export interface ViewBrowserPanelBaseProps {
   readonly onIntent: (intent: ViewIntent) => void;
   readonly onRateRow?: (row: ViewRow, stars: StarRating) => void;
   readonly onClearRowRating?: (row: ViewRow) => void;
-  readonly onOpenMedia?: (row: ViewRow) => void;
   readonly onRunRowAction?: (
     row: ViewRow,
     action: AvailableAction,
@@ -212,7 +211,6 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
     onIntent,
     onRateRow,
     onClearRowRating,
-    onOpenMedia,
     onRunRowAction,
     onSortColumn,
     sortField,
@@ -509,13 +507,10 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
       if (row?.binding?.is_directory) {
         return;
       }
-      if (row && onOpenMedia) {
-        onOpenMedia(row);
-      } else {
-        onIntent({ kind: "open_media", row_id: rowId, member_index: null });
-      }
+      // Rust routes MediaOpenReady to the workspace after resolving the row.
+      onIntent({ kind: "open_media", row_id: rowId, member_index: null });
     },
-    [onIntent, onOpenMedia, rowsById],
+    [onIntent, rowsById],
   );
 
   const handleListShortcut = useCallback(

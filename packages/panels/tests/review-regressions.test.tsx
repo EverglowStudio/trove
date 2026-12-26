@@ -1126,7 +1126,7 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
   // -------------------------------------------------------------------------
   // P1-6: Never splice cover media_ref with content binding & never forge directory media targets
   // -------------------------------------------------------------------------
-  it("P1-6: resolves content binding without splicing cover media_ref and refuses media open on directory rows", async () => {
+  it("P1-6: skips directories and shows Rust resolution errors without opening the binding or cover", async () => {
     const harness = makeShellHarness({
       focusedPaneId: "pane-view",
       viewRows: [
@@ -1157,26 +1157,13 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
           },
         },
       ],
-      onOpenMediaIntent: (sessionId, rowId) => {
-        if (rowId === "row-work-with-cover") {
-          const s = harness.stores.getViewStore(sessionId);
-          s.setSnapshot({
-            ...s.getSnapshot(),
-            resolved_media: {
-              session_id: sessionId,
-              query_generation: 1,
-              row_id: "row-work-with-cover",
-              title: "Movie With Poster",
-              work_id: "work-cover",
-              artifact_id: "art-movie",
-              binding_id: "bind-movie",
-              file_id: "file-movie-mp4",
-              expected_hash: "hash-movie-mp4",
-              expected_size: 9_000_000,
-              media_kind: "video",
-            },
-          });
-        }
+      onOpenMediaIntent: (sessionId) => {
+        const store = harness.stores.getViewStore(sessionId);
+        store.setSnapshot({
+          ...store.getSnapshot(),
+          resolved_media: null,
+          media_error: { code: "version_changed", message: "The movie version changed" },
+        });
       },
     });
 
@@ -1194,21 +1181,16 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
     expect(harness.logs.workspaceIntents.some((i) => i.kind === "double_click_media")).toBe(false);
     expect(harness.logs.viewIntents.some(([, i]) => i.kind === "open_media")).toBe(false);
 
-    // 2. Double-clicking real Work with separate cover uses Rust resolved_media (movie mp4, NEVER cover jpg!)
+    // Even a complete binding cannot authorize a second open after resolution failed.
     const workRowEl = activeMount.container.querySelector('[data-row-id="row-work-with-cover"]')!;
     fireEvent(workRowEl, "dblclick");
     await flushMicrotasks();
-    const dbl = harness.logs.workspaceIntents.find((i) => i.kind === "double_click_media");
-    expect(dbl).toBeDefined();
-    if (dbl && dbl.kind === "double_click_media") {
-      expect(dbl.media.file_id).toBe("file-movie-mp4");
-      expect(dbl.media.expected_hash).toBe("hash-movie-mp4");
-      expect(dbl.media.expected_size).toBe(9_000_000);
-      expect(dbl.media.media_kind).toBe("video");
-    }
-    expect(harness.logs.openedMediaSequences).toEqual([
-      ["pane-media", "vs-1", "row-work-with-cover", null],
+    expect(activeMount.container.querySelector('[role="alert"]')?.textContent).toContain("The movie version changed");
+    expect(harness.logs.viewIntents.filter(([, i]) => i.kind === "open_media")).toEqual([
+      ["vs-1", { kind: "open_media", row_id: "row-work-with-cover", member_index: null }],
     ]);
+    expect(harness.logs.workspaceIntents.filter((i) => i.kind === "double_click_media")).toEqual([]);
+    expect(harness.logs.openedMediaSequences).toEqual([]);
   });
 
   // -------------------------------------------------------------------------
@@ -1757,7 +1739,7 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
     expect(editorIntents).toHaveLength(0);
   });
 
-  it("Wave 3C Sinks 2, 6, 8, 9b: renders Rust rendered_groups verbatim, obeys effective_muted, routes openMediaFromView, and persists list column prefs", async () => {
+  it("Wave 3C Sinks 2, 6, 8, 9b: renders Rust rendered_groups verbatim, obeys effective_muted, leaves media routing to Rust, and persists list column prefs", async () => {
     const openedFromView: Array<[string, string, string]> = [];
     const savedPrefs: Array<[string, number]> = [];
     const loadedKeys: string[] = [];
@@ -1790,6 +1772,7 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
         },
       ],
       viewOverrides: {
+        selection: "r1",
         rendered_groups: [
           {
             id: "exact/cluster-7",
@@ -1894,13 +1877,19 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
     expect(loadedKeys).toEqual(["recent_imports"]);
     expect(harness.logs.viewIntents.some(([, i]) => i.kind === "set_list_column_preferences")).toBe(true);
 
-    // Sink 2 + P0-1: Double-clicking a row routes through Rust `openMediaFromView`
-    // and NEVER triggers a redundant `openMediaSequenceFromView` call!
-    const firstRow = activeMount.container.querySelector('[data-row-id="r1"]') as HTMLElement | null;
-    expect(firstRow).not.toBeNull();
-    fireEvent(firstRow!, "dblclick");
+    // Each activation asks Rust to resolve once. MediaOpenReady already routes to Workspace.
+    const firstRow = activeMount.container.querySelector('[data-row-id="r1"]')!;
+    const list = activeMount.container.querySelector('[role="listbox"]')!;
+    const open = ["vs-1", { kind: "open_media", row_id: "r1", member_index: null }];
+    const opens = () => harness.logs.viewIntents.filter(([, i]) => i.kind === "open_media");
+    fireEvent(list, "keydown", { key: "Enter" });
     await flushMicrotasks();
-    expect(openedFromView).toEqual([["tab-split", "pane-view", "r1"]]);
+    expect(opens()).toEqual([open]);
+    fireEvent(firstRow, "dblclick");
+    await flushMicrotasks();
+    expect(opens()).toEqual([open, open]);
+    expect(openedFromView).toEqual([]);
+    expect(harness.logs.workspaceIntents.filter((i) => i.kind === "double_click_media")).toEqual([]);
     expect(harness.logs.openedMediaSequences).toEqual([]);
     expect(savedPrefs).toBeDefined();
   });

@@ -24,7 +24,6 @@ import type {
   ViewEditorIntent,
   ViewEditorSnapshot,
   ViewIntent,
-  ViewRow,
   ViewSessionSnapshot,
   ViewThisBatchState,
 } from "./types.ts";
@@ -60,7 +59,6 @@ export interface RatingWorkspacePanelProps {
     workId: string,
     expectedVersion?: ItemVersion | null,
   ) => void;
-  readonly onOpenMedia?: (row: ViewRow) => void;
   readonly onOpenMember?: (member: InspectorMemberSummary) => void;
   readonly onReloadConflict?: (record: ActionRecord) => void;
   readonly onOpenBatchWorks?: (
@@ -139,7 +137,6 @@ export function RatingWorkspacePanel({
   onRatingFilterChange,
   onRateWork,
   onClearWorkRating,
-  onOpenMedia,
   onOpenMember,
   onReloadConflict,
   onOpenBatchWorks,
@@ -235,7 +232,6 @@ export function RatingWorkspacePanel({
           onClearRowRating={(row) => {
             if (row.work_id) onClearWorkRating?.(row.work_id);
           }}
-          {...(onOpenMedia ? { onOpenMedia } : {})}
           {...(onOpenViewEditor ? { onOpenViewEditor } : {})}
         />
 

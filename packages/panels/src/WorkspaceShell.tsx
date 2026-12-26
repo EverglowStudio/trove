@@ -44,8 +44,6 @@ import type {
   LayoutChrome,
   ListColumnSpec,
   ListColumnsLayoutSnapshot,
-  MediaOpenTarget,
-  MediaPaneBinding,
   MediaPaneState,
   Pane,
   ViewPaneState,
@@ -173,71 +171,6 @@ function buildFallbackLayout(
       any_ancestor_columns_collapsed: false,
       stacked_subtrees: [],
     },
-  };
-}
-
-function isMediaOpenTarget(value: unknown): value is MediaOpenTarget {
-  if (typeof value !== "object" || value === null) return false;
-  const candidate = value as Record<string, unknown>;
-  return (
-    typeof candidate.row_id === "string" &&
-    typeof candidate.file_id === "string" &&
-    candidate.file_id.length > 0 &&
-    typeof candidate.expected_hash === "string" &&
-    candidate.expected_hash.length > 0 &&
-    typeof candidate.expected_size === "number" &&
-    typeof candidate.media_kind === "string"
-  );
-}
-
-/**
- * 1:1 mirror of Rust `impl From<&MediaOpenTarget> for MediaPaneBinding`.
- */
-function mediaOpenTargetToBinding(target: MediaOpenTarget): MediaPaneBinding {
-  return {
-    title: target.title,
-    row_id: target.row_id,
-    work_id: target.work_id ?? null,
-    artifact_id: target.artifact_id ?? null,
-    binding_id: target.binding_id ?? null,
-    file_id: target.file_id,
-    expected_hash: target.expected_hash,
-    expected_size: target.expected_size,
-    alias_occurrence: target.alias_occurrence ?? null,
-    media_kind: target.media_kind,
-  };
-}
-
-/**
- * Build a `MediaPaneBinding` ONLY from a verified non-directory `row.binding` carrying
- * complete authoritative content identity (`file_id`, `expected_hash`, `expected_size`).
- * NEVER splices cover `row.media_ref` with `row.binding`, and NEVER fabricates a target
- * for directory or unresolved rows!
- */
-function verifiedRowBindingToMediaBinding(row: ViewRow): MediaPaneBinding | null {
-  const b = row.binding;
-  if (!b || b.is_directory) return null;
-  if (
-    !b.file_id ||
-    b.file_id.trim().length === 0 ||
-    !b.expected_hash ||
-    b.expected_hash.trim().length === 0 ||
-    typeof b.expected_size !== "number"
-  ) {
-    return null;
-  }
-  const sameMediaRefFile = row.media_ref?.file_id === b.file_id;
-  return {
-    title: row.title,
-    row_id: row.row_id,
-    work_id: row.work_id ?? null,
-    artifact_id: b.artifact_id ?? null,
-    binding_id: b.binding_id ?? null,
-    file_id: b.file_id,
-    expected_hash: b.expected_hash,
-    expected_size: b.expected_size,
-    alias_occurrence: b.alias_occurrence ?? null,
-    media_kind: sameMediaRefFile ? (row.media_ref?.media_kind ?? "other") : "other",
   };
 }
 
@@ -628,86 +561,6 @@ function WorkspaceViewPane({
     };
   }, [client, viewSnapshot.view_id, viewState.session_id]);
 
-  const handleOpenMediaFromRow = useCallback(
-    async (row: ViewRow) => {
-      // Strictly never open media for directory rows!
-      if (row.binding?.is_directory) {
-        return;
-      }
-
-      // Ask Rust ViewSession to resolve the exact fixed-version `MediaOpenTarget` first.
-      await client.dispatchView(viewState.session_id, {
-        kind: "open_media",
-        row_id: row.row_id,
-        member_index: null,
-      });
-
-      const latestView = client.getViewStore(viewState.session_id).getSnapshot();
-      const resolvedTarget =
-        isMediaOpenTarget(latestView.resolved_media) &&
-        latestView.resolved_media.row_id === row.row_id
-          ? latestView.resolved_media
-          : null;
-
-      // Sink 2: Route `View -> Workspace -> MediaStage` atomically via Rust coordinator when available!
-      // Coordinator owns Workspace + MediaStage directly — do NOT call standalone openMediaSequenceFromView.
-      if (resolvedTarget && client.openMediaFromView) {
-        const openedPaneId = await client.openMediaFromView(tabId, paneId, resolvedTarget);
-        if (openedPaneId) {
-          return;
-        }
-      }
-
-      // Build binding strictly from Rust `resolved_media`, or from a verified non-directory
-      // `row.binding` (NEVER splicing cover `media_ref` with `binding` or forging targets!).
-      const binding = resolvedTarget
-        ? mediaOpenTargetToBinding(resolvedTarget)
-        : verifiedRowBindingToMediaBinding(row);
-
-      if (!binding) {
-        return;
-      }
-
-      await client.dispatchWorkspace({
-        kind: "double_click_media",
-        tab_id: tabId,
-        pane_id: paneId,
-        media: binding,
-      });
-
-      const updatedWs = client.workspaceStore.getSnapshot();
-      const activeTabAfter = updatedWs.tabs[updatedWs.active_tab_id];
-      const focusedAfter =
-        updatedWs.focused_pane_id && activeTabAfter
-          ? findPaneInTree(activeTabAfter.root, updatedWs.focused_pane_id)
-          : null;
-      const mediaPanesAfter = activeTabAfter
-        ? collectPanes(activeTabAfter.root).filter((p) => p.kind.kind === "media")
-        : [];
-      const targetMediaPane =
-        (focusedAfter && focusedAfter.kind.kind === "media" ? focusedAfter : null) ??
-        mediaPanesAfter.find(
-          (p) =>
-            p.kind.kind === "media" &&
-            p.kind.binding?.file_id === binding.file_id &&
-            p.kind.binding?.row_id === binding.row_id,
-        ) ??
-        mediaPanesAfter.find((p) => p.kind.kind === "media" && !p.kind.player_pinned) ??
-        mediaPanesAfter[0] ??
-        null;
-
-      if (targetMediaPane && targetMediaPane.kind.kind === "media") {
-        await client.openMediaSequenceFromView(
-          targetMediaPane.pane_id,
-          viewState.session_id,
-          row.row_id,
-          null,
-        );
-      }
-    },
-    [client, paneId, tabId, viewState.session_id],
-  );
-
   return (
     <div
       className="trove-workspace-view-pane"
@@ -825,9 +678,6 @@ function WorkspaceViewPane({
                 binding_id: row.binding?.binding_id ?? null,
               },
             );
-          }}
-          onOpenMedia={(row) => {
-            void handleOpenMediaFromRow(row);
           }}
           onRunRowAction={(row, action, payload) => {
             void client.dispatchViewRowAction(
