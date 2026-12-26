@@ -16,6 +16,7 @@ import tomllib
 
 sys.dont_write_bytecode = True
 from apple_sources import (  # noqa: E402
+    APPLE_MEDIA_TYPES,
     ROOT,
     build_generator,
     checkout_bindings_lock,
@@ -58,9 +59,9 @@ REQUIRED_NATIVE_FILE_DTS_SYMBOLS = (
     "openFile",
 )
 REQUIRED_OWNED_BYTE_DTS_SYMBOLS = ("copyBytes",)
-FORBIDDEN_OWNED_BYTE_DTS_SYMBOLS = ("copyInto",)
+FORBIDDEN_DTS_SYMBOLS = ("copyInto", *APPLE_MEDIA_TYPES)
 REQUIRED_NATIVE_NODE_RS_SYMBOLS = ("connect_daemon", "copy_bytes")
-FORBIDDEN_NATIVE_NODE_RS_SYMBOLS = ("copy_into",)
+FORBIDDEN_NATIVE_NODE_RS_SYMBOLS = ("copy_into", *APPLE_MEDIA_TYPES)
 RECEIPT_SCHEMA = 2
 
 
@@ -176,10 +177,10 @@ def verify_compiled_feature_surface() -> None:
             "Generated trove_ffi TypeScript declarations lack owned-byte-bindings exports: "
             + ", ".join(missing_owned)
         )
-    forbidden_dts = [sym for sym in FORBIDDEN_OWNED_BYTE_DTS_SYMBOLS if sym in dts]
+    forbidden_dts = [sym for sym in FORBIDDEN_DTS_SYMBOLS if sym in dts]
     if forbidden_dts:
         raise RuntimeError(
-            "Generated trove_ffi TypeScript declarations unexpectedly contain non-owned-byte exports: "
+            "Generated trove_ffi TypeScript declarations unexpectedly contain unsupported exports: "
             + ", ".join(forbidden_dts)
         )
 
@@ -193,7 +194,7 @@ def verify_compiled_feature_surface() -> None:
     forbidden_rs = [sym for sym in FORBIDDEN_NATIVE_NODE_RS_SYMBOLS if sym in node_rs]
     if forbidden_rs:
         raise RuntimeError(
-            "Generated native/node.rs adapter unexpectedly contains non-owned-byte symbols: "
+            "Generated native/node.rs adapter unexpectedly contains unsupported symbols: "
             + ", ".join(forbidden_rs)
         )
 

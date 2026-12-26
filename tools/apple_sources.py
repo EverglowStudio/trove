@@ -143,6 +143,9 @@ def unique(data: dict, name: str) -> dict:
     return matches[0]
 
 
+APPLE_MEDIA_TYPES = ("TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport")
+
+
 def check_smoke_exports(source: str, smoke: bool) -> None:
     """A feature plan alone does not prove the generated API surface."""
     for symbol in ("uiSmokeObserveJson", "seedUiSmokeOpfs", "startUiSmokeRecording", "finishUiSmokeRecording"):

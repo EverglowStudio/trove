@@ -12,7 +12,9 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from apple_sources import ROOT, build_generator, check_smoke_exports, hashes, metadata, output, owned_target, sources  # noqa: E402
+from apple_sources import (  # noqa: E402
+    APPLE_MEDIA_TYPES, ROOT, build_generator, check_smoke_exports, hashes, metadata, output, owned_target, sources,
+)
 
 SMOKE = os.environ.get("TROVE_UI_SMOKE") == "1"
 PACKAGE = ROOT / "target/bindings" / ("ui-smoke-wasm" if SMOKE else "wasm")
@@ -90,7 +92,7 @@ def host_graph(offline: bool) -> dict:
 
 def check_web_exports(source: str) -> None:
     check_smoke_exports(source, SMOKE)
-    for symbol in ("TroveMediaBrowser", "onlineMedia", "revokeOnlineMedia"):
+    for symbol in ("TroveMediaBrowser", "onlineMedia", "revokeOnlineMedia", *APPLE_MEDIA_TYPES):
         if symbol in source:
             raise RuntimeError(f"Unexpected native media export in browser bindings: {symbol}")
 

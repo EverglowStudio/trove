@@ -454,15 +454,18 @@ class ElectronBindingsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             electron_bindings.verify_compiled_feature_surface()
 
-        # Presence of forbidden non-owned-byte symbol (`copyInto`) -> fails!
-        dts_path.write_text(original_dts + "\nexport function copyInto(): void;\n")
-        with self.assertRaises(RuntimeError):
-            electron_bindings.verify_compiled_feature_surface()
+        for symbol in ("copyInto", "TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport"):
+            dts_path.write_text(original_dts + f"\nexport function {symbol}(): void;\n")
+            with self.subTest(symbol=symbol), self.assertRaisesRegex(RuntimeError, symbol):
+                electron_bindings.verify_compiled_feature_surface()
         dts_path.write_text(original_dts)
 
         # Missing feature symbol in generated `native/node.rs` -> fails!
         node_rs = self.package / "native/node.rs"
         original_rs = node_rs.read_text()
+        node_rs.write_text(original_rs + "\nuse trove_ffi::TroveMetalPresenter;\n")
+        with self.assertRaisesRegex(RuntimeError, "TroveMetalPresenter"):
+            electron_bindings.verify_compiled_feature_surface()
         node_rs.write_text(original_rs.replace("copy_bytes", "copy_into"))
         with self.assertRaises(RuntimeError):
             electron_bindings.verify_compiled_feature_surface()

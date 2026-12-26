@@ -100,6 +100,7 @@ class WebBindings(unittest.TestCase):
         for smoke, api in [(False, ""), (True, smoke_api)]:
             with patch.object(web, "SMOKE", smoke):
                 web.check_web_exports(api)
-                for symbol in ("TroveMediaBrowser", "onlineMedia", "revokeOnlineMedia"):
+                for symbol in ("TroveMediaBrowser", "onlineMedia", "revokeOnlineMedia",
+                               "TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport"):
                     with self.subTest(smoke=smoke, symbol=symbol), self.assertRaisesRegex(RuntimeError, symbol):
                         web.check_web_exports(f"{api} {symbol}")
