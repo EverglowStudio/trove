@@ -97,6 +97,43 @@ fn placement() -> PlacementSnapshot {
     }
 }
 
+#[test]
+fn space_version_publication_and_retention_check_schema_writers() {
+    let mut record = records(&placement(), &id()).remove(0);
+    let mut file = record.request.artifact.output.clone();
+    let receipt = record.retained.as_mut().unwrap();
+    let mixed: ItemVersion = (1..=1024)
+        .chain([1 << 63])
+        .map(|peer_id| ItemPeerVersion {
+            peer_id,
+            counter: 1,
+        })
+        .collect();
+    file.required_applied = mixed.clone();
+    file.validate().unwrap();
+    receipt.applied = mixed;
+    receipt.validate(&record.request).unwrap();
+
+    for invalid in [
+        vec![],
+        vec![
+            ItemPeerVersion {
+                peer_id: 1,
+                counter: 1,
+            },
+            ItemPeerVersion {
+                peer_id: 1 << 63,
+                counter: 2,
+            },
+        ],
+    ] {
+        file.required_applied = invalid.clone();
+        receipt.applied = invalid;
+        assert!(file.validate().is_err());
+        assert!(receipt.validate(&record.request).is_err());
+    }
+}
+
 fn records(placement: &PlacementSnapshot, epoch: &str) -> Vec<RetentionRecord> {
     let artifact = placement.artifact().unwrap();
     placement

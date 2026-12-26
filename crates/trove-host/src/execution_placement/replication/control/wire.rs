@@ -132,6 +132,35 @@ mod subscription_inputs {
     use super::*;
 
     #[test]
+    fn space_version_wire_requires_a_nonempty_canonical_prefix() {
+        let mixed: ItemVersion = (1..=1024)
+            .chain([1 << 63])
+            .map(|peer_id| ItemPeerVersion {
+                peer_id,
+                counter: 1,
+            })
+            .collect();
+        assert_eq!(version(version_wire(mixed.clone())).unwrap(), mixed);
+        assert!(version(vec![]).is_err());
+        for peer_id in [1, 1_u64 << 63] {
+            let excess = (peer_id..=peer_id + 1024)
+                .map(|peer_id| ItemPeerVersion {
+                    peer_id,
+                    counter: 1,
+                })
+                .collect();
+            assert!(version(version_wire(excess)).is_err());
+        }
+        assert!(
+            version(version_wire(vec![ItemPeerVersion {
+                peer_id: 1 << 63,
+                counter: 2
+            }]))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn retention_roundtrips_the_original_publication_intent() {
         let ordinary = SubmitJob {
             key: JobKey {

@@ -2529,6 +2529,38 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn space_version_limits_apply_per_writer_class_after_sorting() {
+        let schema = 1_u64 << 63;
+        let mut full: ItemVersion = (1..=1024)
+            .chain(schema..schema + 1024)
+            .map(|peer_id| ItemPeerVersion {
+                peer_id,
+                counter: 1,
+            })
+            .collect();
+        validate_version(&full).unwrap();
+        let expected = full.clone();
+        full.reverse();
+        assert!(validate_version(&full).is_err());
+        assert_eq!(canonicalize_version(full).unwrap(), expected);
+        assert!(canonicalize_version(vec![]).unwrap().is_empty());
+
+        for first in [1, schema] {
+            let excess = (first..=first + 1024)
+                .map(|peer_id| ItemPeerVersion {
+                    peer_id,
+                    counter: 1,
+                })
+                .collect();
+            assert!(canonicalize_version(excess).is_err());
+        }
+        for invalid in [(schema, 2), (u64::MAX, 1), (1, 0), (1, i32::MAX as u32 + 1)] {
+            assert!(validate_version(&v(&[invalid])).is_err());
+            assert!(canonicalize_version(v(&[invalid])).is_err());
+        }
+    }
+
     fn state(
         epoch: &str,
         peer_id: u64,

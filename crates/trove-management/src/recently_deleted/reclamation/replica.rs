@@ -76,6 +76,44 @@ pub(super) fn edge_digest(edge: ItemEdge) -> Result<String> {
     Ok(blake3::hash(&encode(&edge)?).to_hex().to_string())
 }
 
+#[test]
+fn space_version_grant_requires_a_nonempty_organization_prefix() {
+    use weft_storage::items::ItemPeerVersion;
+    let file = ItemFile {
+        hash: blake3::hash(b"x").to_hex().to_string(),
+        size: 1,
+        media_type: "application/octet-stream".into(),
+    };
+    let mut grant = Grant {
+        authority: "authority".into(),
+        workspace: "space".into(),
+        trash_id: uuid::Uuid::now_v7().to_string(),
+        deletion_revision: 1,
+        expires_at_ms: 1,
+        file: file.clone(),
+        required_version: (1..=1024)
+            .chain([1 << 63])
+            .map(|peer_id| ItemPeerVersion {
+                peer_id,
+                counter: 1,
+            })
+            .collect(),
+        files: vec![AuthorizedFile {
+            id: uuid::Uuid::now_v7().to_string(),
+            file,
+            edges: vec![],
+        }],
+    };
+    grant.validate("authority", "space").unwrap();
+    grant.required_version.clear();
+    assert!(grant.validate("authority", "space").is_err());
+    grant.required_version.push(ItemPeerVersion {
+        peer_id: 1 << 63,
+        counter: 2,
+    });
+    assert!(grant.validate("authority", "space").is_err());
+}
+
 impl Grant {
     fn manifest(&self) -> Manifest {
         Manifest {

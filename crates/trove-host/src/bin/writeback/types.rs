@@ -87,6 +87,30 @@ pub fn version(value: &ItemVersion) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn space_version_writeback_allows_empty_and_mixed_prefixes() {
+    use weft_storage::items::ItemPeerVersion;
+    version(&vec![]).unwrap();
+    let mut applied: ItemVersion = (1..=1024)
+        .map(|peer_id| ItemPeerVersion {
+            peer_id,
+            counter: 1,
+        })
+        .collect();
+    applied.push(ItemPeerVersion {
+        peer_id: 1 << 63,
+        counter: 1,
+    });
+    version(&applied).unwrap();
+    assert!(
+        version(&vec![ItemPeerVersion {
+            peer_id: 1 << 63,
+            counter: 2
+        }])
+        .is_err()
+    );
+}
+
 pub fn covers(actual: &ItemVersion, required: &ItemVersion) -> bool {
     required.iter().all(|v| {
         actual
