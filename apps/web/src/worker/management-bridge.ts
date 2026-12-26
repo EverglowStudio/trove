@@ -41,7 +41,7 @@ import type {
   UiErrorCode,
 } from "@trove/panels";
 import { generateUuidV7 } from "@trove/panels";
-import type { WorkerAsyncStream, WorkerSessionHandle, WorkerSnapshotEnvelope } from "./runtime.ts";
+import type { WorkerAsyncStream } from "./runtime.ts";
 
 const MANAGEMENT_SERVICE_PREFIX = "/trove.management.v1.ManagementService";
 const MANAGEMENT_HEADER_NAME = "x-trove-management";
@@ -147,20 +147,6 @@ class SanitizedManagementRpcError extends Error {
 // FFI Contracts (`TroveUiPortableManagement`, `UiManagementTransportCallback`)
 // ---------------------------------------------------------------------------
 
-export interface WorkerFactEvent {
-  readonly kind: string;
-  readonly json: string;
-}
-
-export interface WorkerManagementOpsSessionHandle extends WorkerSessionHandle {
-  readonly facts?: () => WorkerAsyncStream<WorkerFactEvent>;
-  readonly pendingWorkJson?: () => string;
-  readonly takePendingWorkJson: () => Promise<string>;
-  readonly completeWorkJson: (taskId: bigint, replyJson: string) => Promise<WorkerSnapshotEnvelope>;
-  readonly acknowledgeTaskCancelled: (taskId: bigint) => Promise<WorkerSnapshotEnvelope>;
-  readonly beginClose?: () => Promise<WorkerSnapshotEnvelope>;
-}
-
 export interface WebManagementCancellationToken {
   readonly isCancelled?: () => boolean;
   readonly cancelled?: (opts?: { signal?: AbortSignal }) => Promise<void>;
@@ -180,7 +166,7 @@ export type PortableManagementDomain = "subscriptions" | "routes" | "activity";
 /** UniFFI handle mirroring Rust `TroveUiPortableManagement`. */
 export interface WorkerPortableManagementHandle {
   readonly snapshotJson: () => string;
-  readonly statesJson?: () => WorkerAsyncStream<string>;
+  readonly statesJson: () => WorkerAsyncStream<string>;
   readonly transportKind: () => string;
   readonly dispatchSubscriptionsJson: (intentJson: string) => Promise<string>;
   readonly dispatchRoutesJson: (intentJson: string) => Promise<string>;
@@ -207,22 +193,14 @@ export interface WorkerPortableManagementHandle {
 // Redacted snapshot projections (Worker -> Main Thread boundary)
 // ---------------------------------------------------------------------------
 
-interface RedactedPendingWorkSummary {
-  readonly task_id: number | string;
-  readonly state: string;
-  readonly is_write: boolean;
-}
-
 export interface ProjectedSubscriptionsSnapshot {
   readonly snapshot: SubscriptionOpsSnapshot;
   readonly canManage: boolean;
-  readonly hasQueuedWork: boolean;
 }
 
 export interface ProjectedRoutesSnapshot {
   readonly snapshot: RouteOpsSnapshot;
   readonly canManage: boolean;
-  readonly hasQueuedWork: boolean;
 }
 
 const sanitizeOptErr = (error: UiError | null | undefined): UiError | null =>
@@ -230,10 +208,8 @@ const sanitizeOptErr = (error: UiError | null | undefined): UiError | null =>
 
 export function parseAndSanitizeSubscriptionsSnapshot(rawJson: string): ProjectedSubscriptionsSnapshot {
   const p = JSON.parse(rawJson) as Record<string, unknown>;
-  const pending = Array.isArray(p.pending_work) ? (p.pending_work as RedactedPendingWorkSummary[]) : [];
   return {
     canManage: p.can_manage === true,
-    hasQueuedWork: pending.some((e) => e.state === "queued"),
     snapshot: {
       node_id: typeof p.node_id === "string" ? p.node_id : "",
       workspace_id: typeof p.workspace_id === "string" ? p.workspace_id : "",
@@ -256,14 +232,12 @@ export function parseAndSanitizeRoutesSnapshot(rawJson: string): ProjectedRoutes
   if (!frozen || typeof frozen !== "object" || Array.isArray(frozen)) {
     throw new TypeError("Expected frozen_active_routes in route snapshot");
   }
-  const pending = Array.isArray(p.pending_work) ? (p.pending_work as RedactedPendingWorkSummary[]) : [];
   const rawCat = (p.catalog as RouteCatalogSnapshot | undefined) ?? {
     generation: 0, direct_enabled: false, active_leases: 0, queued_leases: 0,
     closed: true, candidate_pending: false, failure: null, subscriptions: [], nodes: [], pools: [],
   };
   return {
     canManage: p.can_manage === true,
-    hasQueuedWork: pending.some((e) => e.state === "queued"),
     snapshot: {
       node_id: typeof p.node_id === "string" ? p.node_id : "",
       catalog: {
@@ -679,7 +653,7 @@ function mapWireRouteListToCatalog(raw: unknown): RouteCatalogSnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// Public Management Ops Executor Contract (Unified Portable + Legacy Sessions)
+// Public Management Ops Executor Contract (Portable Management)
 // ---------------------------------------------------------------------------
 
 export interface WebManagementOpsExecutorOptions {
@@ -689,12 +663,6 @@ export interface WebManagementOpsExecutorOptions {
   readonly managementToken: string;
   readonly bearerToken?: string;
   readonly fetchImpl?: typeof fetch;
-}
-
-export interface ManagementOpsAttachHooks {
-  readonly onSubscriptionsEnvelope: (envelope: WorkerSnapshotEnvelope) => void;
-  readonly onRoutesEnvelope: (envelope: WorkerSnapshotEnvelope) => void;
-  readonly onAuthRevoked: (error: UiError) => void;
 }
 
 export interface PortableManagementAttachHooks {
@@ -709,22 +677,12 @@ export interface WebManagementOpsExecutor {
   readonly setBoundNodeId: (nodeId: string) => void;
   /** Create a Wave 3A `UiManagementTransportCallback` (`"web_worker_bridge"`) for `openPortableManagementWithTransport`. */
   readonly createTransportCallback: () => WebUiManagementTransportCallback;
-  /** Attach a Wave 3A `TroveUiPortableManagement` handle in R3 host-claim mode (`pendingUpdatesJson` / `claimReadyJson`). */
+  /** Subscribe to the portable snapshot stream and, for host claims, pending work. */
   readonly attachPortableManagement: (
     handle: WorkerPortableManagementHandle,
     hooks: PortableManagementAttachHooks,
   ) => void;
   readonly pumpPortableWork: (domain: PortableManagementDomain) => void;
-  readonly attachSubscriptions: (
-    session: WorkerManagementOpsSessionHandle,
-    hooks: Pick<ManagementOpsAttachHooks, "onSubscriptionsEnvelope" | "onAuthRevoked">,
-  ) => void;
-  readonly attachRoutes: (
-    session: WorkerManagementOpsSessionHandle,
-    hooks: Pick<ManagementOpsAttachHooks, "onRoutesEnvelope" | "onAuthRevoked">,
-  ) => void;
-  readonly pumpSubscriptionsWork: () => void;
-  readonly pumpRoutesWork: () => void;
   readonly close: () => Promise<void>;
 }
 
@@ -744,10 +702,6 @@ export function createWebManagementOpsExecutor(
   let authRevokedNotified = false;
   let boundNodeId = (options.nodeId ?? "").trim();
 
-  let subSession: WorkerManagementOpsSessionHandle | null = null;
-  let subHooks: Pick<ManagementOpsAttachHooks, "onSubscriptionsEnvelope" | "onAuthRevoked"> | null = null;
-  let routesSession: WorkerManagementOpsSessionHandle | null = null;
-  let routesHooks: Pick<ManagementOpsAttachHooks, "onRoutesEnvelope" | "onAuthRevoked"> | null = null;
   let portableHandle: WorkerPortableManagementHandle | null = null;
   let portableHooks: PortableManagementAttachHooks | null = null;
 
@@ -760,7 +714,7 @@ export function createWebManagementOpsExecutor(
   const toBigIntTaskId = (id: number | string | bigint): bigint => (typeof id === "bigint" ? id : BigInt(id));
   const track = <T>(set: Set<Promise<unknown>>, p: Promise<T>): Promise<T> => {
     set.add(p);
-    void p.finally(() => set.delete(p));
+    void p.then(() => set.delete(p), () => set.delete(p));
     return p;
   };
 
@@ -768,8 +722,6 @@ export function createWebManagementOpsExecutor(
     if (authRevokedNotified || closing) return;
     authRevokedNotified = true;
     const err = sanitizeManagementUiError(code, false);
-    subHooks?.onAuthRevoked(err);
-    routesHooks?.onAuthRevoked(err);
     portableHooks?.onAuthRevoked(err);
   }
 
@@ -827,7 +779,6 @@ export function createWebManagementOpsExecutor(
 
   async function runSubscriptionRpc(work: ClaimedSubscriptionWork, ctrl: AbortController): Promise<{
     readonly reply: Record<string, unknown>;
-    readonly fallbackFailed?: Record<string, unknown>;
   }> {
     switch (work.kind) {
       case "list_provider_groups": {
@@ -848,7 +799,6 @@ export function createWebManagementOpsExecutor(
         }
         return {
           reply: { kind: "provider_groups_loaded", ...(respNodeId ? { node_id: respNodeId } : {}), groups },
-          fallbackFailed: mismatchFailed,
         };
       }
       case "list_group_subscriptions": {
@@ -1154,7 +1104,7 @@ export function createWebManagementOpsExecutor(
   function createTransportCallback(): WebUiManagementTransportCallback {
     return {
       transportKind: () => "web_worker_bridge",
-      async executeJson(requestJson, cancellation) {
+      executeJson: (requestJson, cancellation) => track(inFlightTasks, (async () => {
         const ctrl = new AbortController();
         const key = `transport:${generateUuidV7()}`;
         activeControllers.set(key, ctrl);
@@ -1199,55 +1149,20 @@ export function createWebManagementOpsExecutor(
           await obs;
           if (activeControllers.get(key) === ctrl) activeControllers.delete(key);
         }
-      },
+      })()),
     };
   }
 
   // -------------------------------------------------------------------------
-  // Unified Claim & Execution Helpers (Portable R3 + Legacy Session Handles)
+  // Unified Claim & Execution Helpers (Portable Management)
   // -------------------------------------------------------------------------
-
-  async function ackCancelLegacy(
-    session: WorkerManagementOpsSessionHandle,
-    taskId: bigint,
-    onEnvelope: ((env: WorkerSnapshotEnvelope) => void) | undefined,
-  ): Promise<void> {
-    try {
-      const env = await session.acknowledgeTaskCancelled(taskId);
-      if (!closing) onEnvelope?.(env);
-    } catch {}
-  }
-
-  async function completeLegacy(
-    session: WorkerManagementOpsSessionHandle,
-    taskId: bigint,
-    reply: unknown,
-    onEnvelope: ((env: WorkerSnapshotEnvelope) => void) | undefined,
-    fallbackFailed?: unknown,
-  ): Promise<void> {
-    try {
-      const env = await session.completeWorkJson(taskId, JSON.stringify(reply));
-      if (!closing) onEnvelope?.(env);
-      return;
-    } catch {
-      if (closing) return;
-      if (fallbackFailed !== undefined) {
-        try {
-          const env = await session.completeWorkJson(taskId, JSON.stringify(fallbackFailed));
-          if (!closing) onEnvelope?.(env);
-          return;
-        } catch {}
-      }
-      await ackCancelLegacy(session, taskId, onEnvelope);
-    }
-  }
 
   function executeWorkItem<W extends ClaimedSubscriptionWork | ClaimedRouteWork>(
     domain: "subscriptions" | "routes",
     ctrlKey: string,
     work: W,
     isStillActive: () => boolean,
-    onComplete: (reply: Record<string, unknown>, fallbackFailed?: Record<string, unknown>) => Promise<void>,
+    onComplete: (reply: Record<string, unknown>) => Promise<void>,
     onCancel: () => Promise<void>,
   ): Promise<void> {
     return (async () => {
@@ -1259,9 +1174,9 @@ export function createWebManagementOpsExecutor(
       activeControllers.set(ctrlKey, ctrl);
       try {
         if (domain === "subscriptions") {
-          const { reply, fallbackFailed } = await runSubscriptionRpc(work as ClaimedSubscriptionWork, ctrl);
+          const { reply } = await runSubscriptionRpc(work as ClaimedSubscriptionWork, ctrl);
           if (closing || ctrl.signal.aborted || !isStillActive()) { await onCancel(); return; }
-          await onComplete(reply, fallbackFailed);
+          await onComplete(reply);
         } else {
           const reply = await runRouteRpc(work as ClaimedRouteWork, ctrl);
           if (closing || ctrl.signal.aborted || !isStillActive()) { await onCancel(); return; }
@@ -1328,10 +1243,13 @@ export function createWebManagementOpsExecutor(
 
   function pumpPortableWork(domain: PortableManagementDomain): void {
     const handle = portableHandle;
-    if (!handle?.claimReadyJson || !handle.completeWorkJson || domain === "activity") return;
+    if (closing || domain === "activity" || handle?.transportKind() !== "host_claim") return;
+    if (!handle.claimReadyJson || !handle.completeWorkJson || !handle.acknowledgeCancelledBatch) {
+      throw new TypeError("Incomplete host claim binding");
+    }
     const claimReady = handle.claimReadyJson.bind(handle);
     const completeWork = handle.completeWorkJson.bind(handle);
-    const ackCancel = handle.acknowledgeCancelledBatch?.bind(handle);
+    const ackCancel = handle.acknowledgeCancelledBatch.bind(handle);
     pumpDomain(
       `portable:${domain}`,
       () => portableHandle === handle,
@@ -1345,28 +1263,21 @@ export function createWebManagementOpsExecutor(
             `portable:${domain}:${String(d.task_id)}`,
             d.work as ClaimedSubscriptionWork | ClaimedRouteWork,
             () => portableHandle === handle,
-            async (reply, fallbackFailed) => {
+            async (reply) => {
               try {
                 const snapJson = await completeWork(domain, tid, JSON.stringify(reply));
                 if (!closing && portableHandle === handle) portableHooks?.onSnapshotJson(snapJson);
               } catch {
                 if (closing || portableHandle !== handle) return;
-                if (fallbackFailed) {
-                  try {
-                    const snapJson = await completeWork(domain, tid, JSON.stringify(fallbackFailed));
-                    if (!closing) portableHooks?.onSnapshotJson(snapJson);
-                    return;
-                  } catch {}
-                }
-                await Promise.resolve(ackCancel?.(domain, [tid])).catch(() => {});
+                await Promise.resolve(ackCancel(domain, [tid])).catch(() => {});
               }
             },
-            async () => { await Promise.resolve(ackCancel?.(domain, [tid])).catch(() => {}); },
+            async () => { await Promise.resolve(ackCancel(domain, [tid])).catch(() => {}); },
           ),
         );
       },
       async (ids) => {
-        if (ids.length > 0 && ackCancel) await Promise.resolve(ackCancel(domain, ids)).catch(() => {});
+        if (ids.length > 0) await Promise.resolve(ackCancel(domain, ids)).catch(() => {});
       },
     );
   }
@@ -1376,6 +1287,7 @@ export function createWebManagementOpsExecutor(
     hooks: PortableManagementAttachHooks,
   ): void {
     if (closing) return;
+    if (portableHandle) throw new Error("Management owner already attached");
     portableHandle = handle;
     portableHooks = hooks;
 
@@ -1383,32 +1295,29 @@ export function createWebManagementOpsExecutor(
     // AND `host_claim`) so async transport completions and live progress streams publish
     // continuously to subscriptions, routes, and activity UI domains, and are deterministically
     // cancelled + awaited during `close()` BEFORE `handle.close()`.
-    if (typeof handle.statesJson === "function") {
-      try {
-        const statesStream = handle.statesJson();
-        activeStreams.add(statesStream);
-        void track(
-          inFlightTasks,
-          (async () => {
-            try {
-              for await (const rawSnap of statesStream) {
-                if (closing || portableHandle !== handle) break;
-                if (typeof rawSnap === "string") {
-                  portableHooks?.onSnapshotJson(rawSnap);
-                }
-              }
-            } catch {
-            } finally {
-              activeStreams.delete(statesStream);
-            }
-          })(),
-        );
-      } catch {
-        // Ignore if mock does not support statesJson()
-      }
-    }
+    const statesStream = handle.statesJson();
+    activeStreams.add(statesStream);
+    void track(
+      inFlightTasks,
+      (async () => {
+        try {
+          for await (const rawSnap of statesStream) {
+            if (closing || portableHandle !== handle) break;
+            hooks.onSnapshotJson(rawSnap);
+          }
+        } catch {
+          if (!closing && portableHandle === handle) notifyAuthRevoked("permission_denied");
+        } finally {
+          activeStreams.delete(statesStream);
+        }
+      })(),
+    );
 
-    if (handle.transportKind() !== "host_claim" || !handle.pendingUpdatesJson) return;
+    if (handle.transportKind() !== "host_claim") return;
+    if (!handle.pendingUpdatesJson || !handle.acknowledgeCancelledBatch) {
+      throw new TypeError("Incomplete host claim binding");
+    }
+    const acknowledge = handle.acknowledgeCancelledBatch.bind(handle);
     for (const domain of ["subscriptions", "routes"] as const) {
       const stream = handle.pendingUpdatesJson(domain);
       activeStreams.add(stream);
@@ -1433,7 +1342,7 @@ export function createWebManagementOpsExecutor(
                 }
               }
               if (cancelledIds.length > 0) {
-                await Promise.resolve(handle.acknowledgeCancelledBatch?.(domain, cancelledIds)).catch(() => {});
+                await Promise.resolve(acknowledge(domain, cancelledIds)).catch(() => {});
               }
               if (hasQueued) pumpPortableWork(domain);
             }
@@ -1447,74 +1356,11 @@ export function createWebManagementOpsExecutor(
     }
   }
 
-  function attachLegacyDomain(
-    domain: "subscriptions" | "routes",
-    session: WorkerManagementOpsSessionHandle,
-    onEnvelope: () => ((env: WorkerSnapshotEnvelope) => void) | undefined,
-  ): void {
-    if (typeof session.facts !== "function") return;
-    const stream = session.facts();
-    activeStreams.add(stream);
-    void track(
-      inFlightTasks,
-      (async () => {
-        try {
-          for await (const fact of stream) {
-            if (fact.kind !== "work.cancel_task") continue;
-            let parsed: { task_id?: number | string } | null = null;
-            try { parsed = JSON.parse(fact.json) as { task_id?: number | string }; } catch { continue; }
-            if (parsed?.task_id === undefined) continue;
-            const k = `${domain}:${String(parsed.task_id)}`;
-            activeControllers.get(k)?.abort();
-            activeControllers.delete(k);
-            void track(inFlightTasks, ackCancelLegacy(session, toBigIntTaskId(parsed.task_id), onEnvelope()));
-          }
-        } catch {
-        } finally {
-          activeStreams.delete(stream);
-        }
-      })(),
-    );
-  }
-
-  function pumpLegacyDomain(domain: "subscriptions" | "routes"): void {
-    const session = domain === "subscriptions" ? subSession : routesSession;
-    if (!session) return;
-    const getEnv = () => (domain === "subscriptions" ? subHooks?.onSubscriptionsEnvelope : routesHooks?.onRoutesEnvelope);
-    const isActive = () => (domain === "subscriptions" ? subSession === session : routesSession === session);
-    pumpDomain(
-      domain,
-      isActive,
-      () => session.takePendingWorkJson(),
-      (d) => {
-        const tid = toBigIntTaskId(d.task_id);
-        void track(
-          inFlightTasks,
-          executeWorkItem(
-            domain,
-            `${domain}:${String(d.task_id)}`,
-            d.work as ClaimedSubscriptionWork | ClaimedRouteWork,
-            isActive,
-            (reply, fb) => completeLegacy(session, tid, reply, getEnv(), fb),
-            () => ackCancelLegacy(session, tid, getEnv()),
-          ),
-        );
-      },
-      async (ids) => {
-        await Promise.allSettled(ids.map((id) => ackCancelLegacy(session, id, getEnv())));
-      },
-    );
-  }
-
   function close(): Promise<void> {
     if (closingPromise) return closingPromise;
     closing = true;
     closingPromise = (async () => {
       try { portableHandle?.revokeAuthorization(); } catch {}
-      const beginClosers: Promise<unknown>[] = [];
-      if (subSession?.beginClose) beginClosers.push(subSession.beginClose().catch(() => {}));
-      if (routesSession?.beginClose) beginClosers.push(routesSession.beginClose().catch(() => {}));
-      if (beginClosers.length > 0) await Promise.allSettled(beginClosers);
       for (const ctrl of Array.from(activeControllers.values())) ctrl.abort();
       for (const stream of Array.from(activeStreams)) {
         try { await stream.cancel?.(); } catch {}
@@ -1524,10 +1370,6 @@ export function createWebManagementOpsExecutor(
       }
       activeControllers.clear();
       activeStreams.clear();
-      subSession = null;
-      subHooks = null;
-      routesSession = null;
-      routesHooks = null;
       portableHandle = null;
       portableHooks = null;
     })();
@@ -1566,20 +1408,6 @@ export function createWebManagementOpsExecutor(
     createTransportCallback,
     attachPortableManagement,
     pumpPortableWork,
-    attachSubscriptions: (session, hooks) => {
-      if (closing) return;
-      subSession = session;
-      subHooks = hooks;
-      attachLegacyDomain("subscriptions", session, () => subHooks?.onSubscriptionsEnvelope);
-    },
-    attachRoutes: (session, hooks) => {
-      if (closing) return;
-      routesSession = session;
-      routesHooks = hooks;
-      attachLegacyDomain("routes", session, () => routesHooks?.onRoutesEnvelope);
-    },
-    pumpSubscriptionsWork: () => pumpLegacyDomain("subscriptions"),
-    pumpRoutesWork: () => pumpLegacyDomain("routes"),
     close,
   };
 }

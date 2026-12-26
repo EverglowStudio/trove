@@ -1,3 +1,5 @@
+import { resetStream, seededActivity } from "./row-fixtures.ts";
+import { coordinatorFixture, portableFixture, claimFixture } from "./coordinator-fixture.ts";
 import { describe, expect, it } from "bun:test";
 import {
   act,
@@ -35,6 +37,7 @@ import { createWebManagementOpsExecutor } from "../src/worker/management-bridge.
 import { createWasmWorkerBackend } from "../src/worker/wasm-backend.ts";
 import {
   createInitialViewSnapshot,
+  createInitialMediaStageSnapshot,
   type WorkerConnectConfig,
   type WorkerOutboundMessage,
   type WorkerRequest,
@@ -43,17 +46,11 @@ import type {
   WorkerAsyncStream,
   WorkerLibraryCloseReport,
   WorkerLibraryMediaHandle,
-  WorkerMediaStageSessionHandle,
-  WorkerRoutesSessionHandle,
   WorkerSessionHandle,
   WorkerSnapshotEnvelope,
-  WorkerSubscriptionsSessionHandle,
-  WorkerThumbnailsSessionHandle,
   WorkerUiAppHandle,
   WorkerViewEditorSessionHandle,
-  WorkerViewSessionHandle,
   WorkerWasmBackend,
-  WorkerWorkspaceSessionHandle,
 } from "../src/worker/runtime.ts";
 import {
   createLazyMediaHostStarter,
@@ -198,16 +195,13 @@ function makeMockLibraryMedia(
 
 function makeBaseBackend(overrides: {
   readonly openActivitySpy?: (nodeId: string, canControlJobs: boolean) => void;
-  readonly openSubscriptionsSpy?: (nodeId: string, canManage: boolean) => void;
-  readonly openRoutesSpy?: (nodeId: string, canManage: boolean) => void;
-  readonly openWorkspaceSpy?: (persistedJson: string | null) => void;
-  readonly persistedWorkspaceJsonOut?: () => string;
+  readonly openPortableSpy?: (nodeId: string) => void;
+  readonly onManagementIntent?: (domain: string, intent: string) => void;
+  readonly openCoordinatorSpy?: (persistedJson: string | null) => void;
   readonly initialWorkspaceSnapshot?: (wsId: string) => WorkspaceSnapshot;
-  readonly onOpenView?: (viewId: string) => Promise<void>;
   readonly onOpenViewEditor?: () => Promise<void>;
   readonly onCloseView?: (sessionId: string) => Promise<void>;
   readonly onViewDispatch?: (sessionId: string, intent: unknown) => void;
-  readonly onViewRowAction?: (sessionId: string, rowId: string, actionKey: string) => void;
   readonly onMediaStageDispatch?: (paneId: string, intent: unknown) => void;
   readonly mediaBytes?: Uint8Array;
   readonly mediaMimeType?: string;
@@ -244,7 +238,6 @@ function makeBaseBackend(overrides: {
   const mediaCompletedWork = new Map<string, Array<{ taskId: string; reply: Record<string, unknown> }>>();
   let opaqueLedger = "";
   let wasmClosedAt: number | null = null;
-  let viewSeq = 0;
 
   const backend: WorkerWasmBackend = {
     openLibrary: async (config: WorkerConnectConfig) => {
@@ -274,319 +267,310 @@ function makeBaseBackend(overrides: {
           }
           opaqueLedger = json;
         },
-        openConnection: (nId, wId) => {
-          const initial: ConnectionSnapshot = {
-            node_id: nId,
-            workspace_id: wId,
-            route_generation: 1,
-            phase: "connected",
-            capabilities: {
-              local_library: config.mode === "opfs_local",
-              local_management: false,
-              remote_media: config.mode === "https_remote",
-              remote_management:
-                config.mode === "https_remote" && Boolean(config.managementAuthorized),
-              search_ready: true,
-            },
-            remote_confirmed_watermark: null,
-            sync_commits: {},
-            reconciling_commands: [],
-            last_error: null,
-            closed: false,
-          };
-          return track(makeSessionBox(initial).handle);
-        },
-        openWorkspace: (persistedJson?: string | null) => {
-          overrides.openWorkspaceSpy?.(persistedJson ?? null);
-          let wsInit: WorkspaceSnapshot;
-          if (persistedJson) {
-            wsInit = JSON.parse(persistedJson) as WorkspaceSnapshot;
-          } else if (overrides.initialWorkspaceSnapshot) {
-            wsInit = overrides.initialWorkspaceSnapshot(wsId);
-          } else {
-            wsInit = {
-              workspace_id: wsId,
-              active_tab_id: "tab-1",
-              active_fixed_entry: null,
-              focused_pane_id: "pane-1",
-              active_audio_pane_id: null,
-              icon_only_tabs: [],
-              normal_tabs: ["tab-1"],
-              unpinned_tabs: [],
-              fixed_bottom: [],
-              tabs: {
-                "tab-1": {
-                  tab_id: "tab-1",
-                  title: "Recent",
-                  pin_state: "normal",
-                  kind: { kind: "independent", view_id: "recent_imports" },
-                  root: {
-                    node: "leaf",
-                    pane_id: "pane-1",
-                    kind: {
-                      kind: "view",
-                      session_id: "vs-1",
-                      context: { view_id: "recent_imports", layout: "list" },
-                    },
-                  },
-                },
+        openCoordinator: coordinatorFixture({
+          connection: (nId, wId) => {
+            const initial: ConnectionSnapshot = {
+              node_id: nId,
+              workspace_id: wId,
+              route_generation: 1,
+              phase: "connected",
+              capabilities: {
+                local_library: config.mode === "opfs_local",
+                local_management: false,
+                remote_media: config.mode === "https_remote",
+                remote_management:
+                  config.mode === "https_remote" && Boolean(config.managementAuthorized),
+                search_ready: true,
               },
+              remote_confirmed_watermark: null,
+              sync_commits: {},
+              reconciling_commands: [],
+              last_error: null,
               closed: false,
             };
-          }
-          const box = makeSessionBox<WorkspaceSnapshot>(wsInit, (intent, cur) => {
-            const raw = intent as { kind?: string; pane_id?: string };
-            if (raw.kind === "close_pane" && raw.pane_id) {
-              // Remove secondary pane cleanly
-              const tab = cur.tabs[cur.active_tab_id];
-              if (tab && tab.root.node === "split") {
-                return {
-                  ...cur,
-                  tabs: {
-                    ...cur.tabs,
-                    [cur.active_tab_id]: { ...tab, root: tab.root.first },
-                  },
-                };
-              }
-            }
-            return cur;
-          });
-          const wsHandle: WorkerWorkspaceSessionHandle = track({
-            ...box.handle,
-            computeLayoutJson: (width, height) =>
-              JSON.stringify({
-                content_bounds: { x: 0, y: 0, width, height },
-                panes: {
-                  "pane-1": {
-                    pane_id: "pane-1",
-                    frame: { x: 0, y: 0, width, height },
-                    content_frame: { x: 0, y: 36, width, height: Math.max(0, height - 36) },
-                    degradation: {
-                      collapsed_search_and_secondary_tools: false,
-                      collapsed_secondary_list_columns: false,
-                      collapsed_distant_ancestor_columns: false,
-                      stacked_hidden: false,
+            return track(makeSessionBox(initial).handle);
+          },
+          workspace: (persistedJson?: string | null) => {
+            overrides.openCoordinatorSpy?.(persistedJson ?? null);
+            let wsInit: WorkspaceSnapshot;
+            if (persistedJson) {
+              wsInit = JSON.parse(persistedJson) as WorkspaceSnapshot;
+            } else if (overrides.initialWorkspaceSnapshot) {
+              wsInit = overrides.initialWorkspaceSnapshot(wsId);
+            } else {
+              wsInit = {
+                workspace_id: wsId,
+                active_tab_id: "tab-1",
+                active_fixed_entry: null,
+                focused_pane_id: "pane-1",
+                active_audio_pane_id: null,
+                icon_only_tabs: [],
+                normal_tabs: ["tab-1"],
+                unpinned_tabs: [],
+                fixed_bottom: [],
+                tabs: {
+                  "tab-1": {
+                    tab_id: "tab-1",
+                    title: "Recent",
+                    pin_state: "normal",
+                    kind: { kind: "independent", view_id: "recent_imports" },
+                    root: {
+                      node: "leaf",
+                      pane_id: "pane-1",
+                      kind: {
+                        kind: "view",
+                        session_id: "vs-1",
+                        context: { view_id: "recent_imports", layout: "list" },
+                      },
                     },
                   },
                 },
-                dividers: [],
-                degradation: {
-                  any_search_collapsed: false,
-                  any_list_columns_collapsed: false,
-                  any_ancestor_columns_collapsed: false,
-                  stacked_subtrees: [],
-                },
-              }),
-            persistJson: () =>
-              overrides.persistedWorkspaceJsonOut
-                ? overrides.persistedWorkspaceJsonOut()
-                : JSON.stringify(box.getState()),
-          });
-          return wsHandle;
-        },
-        openView: async (_specJson: string, viewId: string) => {
-          await overrides.onOpenView?.(viewId);
-          viewSeq += 1;
-          const sid = `vs-${viewSeq}`;
-          const rows = overrides.thumbnailRows ?? [
-            {
-              row_id: "row-1",
-              work_id: "work-1",
-              title: "Alpine Sunrise",
-              media_ref: {
-                file_id: "file-1",
-                expected_hash: "a".repeat(64),
-                expected_size: 16,
-                media_type: "image/png",
-                media_kind: "image",
-              },
-              binding: {
-                artifact_id: "art-1",
-                binding_id: "bind-1",
-                file_id: "file-1",
-                expected_hash: "a".repeat(64),
-                expected_size: 16,
-                is_directory: false,
-              },
-            },
-          ];
-          const baseView = createInitialViewSnapshot(sid);
-          const init: ViewSessionSnapshot = {
-            ...baseView,
-            session_id: sid,
-            view_id: viewId,
-            title: viewId,
-            phase: { phase: "ready" },
-            rows,
-            total_count: rows.length,
-            selection: rows[0]?.row_id ?? null,
-            capabilities: {
-              ...baseView.capabilities,
-              can_search: true,
-              can_save: true,
-              can_save_as: true,
-            },
-          };
-          const box = makeSessionBox(init, (_i, s) => s, {
-            onDispatch: (intent) => overrides.onViewDispatch?.(sid, intent),
-            onClose: () => overrides.onCloseView?.(sid) ?? Promise.resolve(),
-          });
-          const vh: WorkerViewSessionHandle = track({
-            ...box.handle,
-            sessionId: () => sid,
-            setViewportAnchor: async () => box.handle.snapshot(),
-            reloadDefinition: async () => box.handle.snapshot(),
-          });
-          return vh;
-        },
-        openMediaStage: (paneId: string) => {
-          const completed: Array<{ taskId: string; reply: Record<string, unknown> }> = [];
-          mediaCompletedWork.set(paneId, completed);
-          let pendingWork: Array<{ task_id: number; work: Record<string, unknown> }> = [];
-          let closeWorkEmitted = false;
-          let closeResolve: (() => void) | null = null;
-          let mediaHandle: WorkerLibraryMediaHandle | null = null;
-
-          const init: MediaStageSnapshot = {
-            pane_id: paneId,
-            media_generation: 0,
-            current_target: null,
-            sequence: null,
-            playback_state: { state: "idle" },
-            position_ms: 0,
-            duration_ms: null,
-            position_is_explicit: false,
-            restore_pending_position_ms: null,
-            volume: 1,
-            user_muted: false,
-            active_audio_pane: true,
-            effective_muted: false,
-            last_error: null,
-            closed: false,
-          };
-
-          const box = makeSessionBox<MediaStageSnapshot>(init, (rawIntent, cur) => {
-            const intent = rawIntent as MediaStageIntent;
-            overrides.onMediaStageDispatch?.(paneId, intent);
-            if (intent.kind === "open_target" || intent.kind === "restore_target") {
-              const nextGen = cur.media_generation + 1;
-              if (overrides.mediaBytes && overrides.mediaCounters) {
-                mediaHandle = makeMockLibraryMedia(
-                  overrides.mediaBytes,
-                  overrides.mediaMimeType ?? "video/mp4",
-                  overrides.mediaCounters,
-                );
-              }
-              if (overrides.emitMediaPendingWorkOnOpen) {
-                pendingWork.push({
-                  task_id: nextGen * 10 + 1,
-                  work: { kind: "retire_native_media", pane_id: paneId, generation: nextGen - 1 },
-                });
-              }
-              return {
-                ...cur,
-                media_generation: nextGen,
-                current_target: intent.target,
-                playback_state: { state: "ready" },
-                position_ms: intent.kind === "restore_target" ? intent.position_ms : 0,
-                restore_pending_position_ms:
-                  intent.kind === "restore_target" ? intent.position_ms : null,
-                position_is_explicit: false,
+                closed: false,
               };
             }
-            return cur;
-          });
-
-          const stageHandle: WorkerMediaStageSessionHandle = track({
-            ...box.handle,
-            activeMedia: () => mediaHandle,
-            pendingWorkJson: () => JSON.stringify(pendingWork),
-            completeWorkJson: async (taskId: bigint, replyJson: string) => {
-              const reply = JSON.parse(replyJson) as Record<string, unknown>;
-              completed.push({ taskId: taskId.toString(10), reply });
-              pendingWork = pendingWork.filter((d) => BigInt(d.task_id) !== taskId);
-              if (reply.kind === "backend_closed" && closeResolve) {
-                const fn = closeResolve;
-                closeResolve = null;
-                fn();
+            const box = makeSessionBox<WorkspaceSnapshot>(wsInit, (intent, cur) => {
+              const raw = intent as { kind?: string; pane_id?: string };
+              if (raw.kind === "close_pane" && raw.pane_id) {
+                // Remove secondary pane cleanly
+                const tab = cur.tabs[cur.active_tab_id];
+                if (tab && tab.root.node === "split") {
+                  return {
+                    ...cur,
+                    tabs: {
+                      ...cur.tabs,
+                      [cur.active_tab_id]: { ...tab, root: tab.root.first },
+                    },
+                  };
+                }
               }
-              return box.handle.snapshot();
-            },
-            close: async () => {
-              if (overrides.emitMediaCloseWork && !closeWorkEmitted) {
-                closeWorkEmitted = true;
-                pendingWork.push(
-                  { task_id: 901, work: { kind: "stop_audio", pane_id: paneId } },
-                  { task_id: 902, work: { kind: "release_surfaces", pane_id: paneId } },
-                  { task_id: 903, work: { kind: "await_backend_close", pane_id: paneId } },
-                );
-                await new Promise<void>((resolve) => {
-                  closeResolve = resolve;
-                });
-              }
-              await box.handle.close();
-              const failedClose = completed.some(
-                (w) =>
-                  w.reply.kind === "backend_closed" &&
-                  (w.reply.acknowledged === false || w.reply.error != null),
-              );
-              return {
-                clean: !failedClose,
-                errors: failedClose ? ["media host did not acknowledge close"] : [],
-              };
-            },
-          });
-          return stageHandle;
-        },
-        openInspector: () => {
-          const init: InspectorSnapshot = {
-            generation: 1,
-            phase: { phase: "ready" },
-            target: { row_id: "row-1", work_id: "work-1" },
-            detail: {
-              title: "Alpine Sunrise",
-              media_count: 1,
-              disambiguation: { kind: "single_work", work_id: "work-1" },
-              members: [
-                {
+              return cur;
+            });
+            return track(box.handle);
+          },
+          view: async (sid: string, viewId: string) => {
+            const rows = overrides.thumbnailRows ?? [
+              {
+                row_id: "row-1",
+                work_id: "work-1",
+                title: "Alpine Sunrise",
+                media_ref: {
+                  file_id: "file-1",
+                  expected_hash: "a".repeat(64),
+                  expected_size: 16,
+                  media_type: "image/png",
+                  media_kind: "image",
+                },
+                binding: {
                   artifact_id: "art-1",
                   binding_id: "bind-1",
-                  file_id: "file-insp-1",
-                  title: "Cover",
-                  media_kind: "image",
-                  expected_hash: "b".repeat(64),
-                  expected_size: 20,
+                  file_id: "file-1",
+                  expected_hash: "a".repeat(64),
+                  expected_size: 16,
+                  is_directory: false,
                 },
-              ],
-            },
-            can_preview: true,
-            can_rate: true,
-            resolved_work_id: "work-1",
-          };
-          return track(makeSessionBox(init).handle);
-        },
-        openActionCenter: () => {
-          const box = makeSessionBox({
-            commands: {},
-            latest_undo_token: null,
-            closed: false,
-          });
-          return track({
-            ...box.handle,
-            dispatchViewRowAction: async (
-              viewHandle: WorkerViewSessionHandle,
-              target: { readonly rowId: string },
-              actionKey: string,
-            ) => {
-              overrides.onViewRowAction?.(
-                (viewHandle as unknown as { sessionId?: () => string }).sessionId?.() ?? "unknown",
-                target.rowId,
-                actionKey,
-              );
-              return box.handle.snapshot();
-            },
-          });
-        },
+              },
+            ];
+            const baseView = createInitialViewSnapshot(sid);
+            const init: ViewSessionSnapshot = {
+              ...baseView,
+              session_id: sid,
+              view_id: viewId,
+              title: viewId,
+              phase: { phase: "ready" },
+              rows,
+              total_count: rows.length,
+              selection: rows[0]?.row_id ?? null,
+              capabilities: {
+                ...baseView.capabilities,
+                can_search: true,
+                can_save: true,
+                can_save_as: true,
+              },
+            };
+            const box = makeSessionBox(init, (_i, s) => s, {
+              onDispatch: (intent) => overrides.onViewDispatch?.(sid, intent),
+              onClose: () => overrides.onCloseView?.(sid) ?? Promise.resolve(),
+            });
+            return track(box.handle);
+          },
+          media: (paneId: string) => {
+            const completed: Array<{ taskId: string; reply: Record<string, unknown> }> = [];
+            mediaCompletedWork.set(paneId, completed);
+            let pendingWork: Array<{ task_id: number; work: Record<string, unknown> }> = [];
+            let closeWorkEmitted = false;
+            let closeResolve: (() => void) | null = null;
+            let mediaHandle: WorkerLibraryMediaHandle | null = null;
+
+            const init = createInitialMediaStageSnapshot(paneId);
+
+            const box = makeSessionBox<MediaStageSnapshot>(init, (rawIntent, cur) => {
+              const intent = rawIntent as MediaStageIntent;
+              overrides.onMediaStageDispatch?.(paneId, intent);
+              if (intent.kind === "open_target" || intent.kind === "restore_target") {
+                const nextGen = cur.media_generation + 1;
+                if (overrides.mediaBytes && overrides.mediaCounters) {
+                  mediaHandle = makeMockLibraryMedia(
+                    overrides.mediaBytes,
+                    overrides.mediaMimeType ?? "video/mp4",
+                    overrides.mediaCounters,
+                  );
+                }
+                if (overrides.emitMediaPendingWorkOnOpen) {
+                  pendingWork.push({
+                    task_id: nextGen * 10 + 1,
+                    work: { kind: "retire_native_media", pane_id: paneId, generation: nextGen - 1 },
+                  });
+                }
+                return {
+                  ...cur,
+                  media_generation: nextGen,
+                  current_target: intent.target,
+                  playback_state: { state: "ready" },
+                  position_ms: intent.kind === "restore_target" ? intent.position_ms : 0,
+                  restore_pending_position_ms:
+                    intent.kind === "restore_target" ? intent.position_ms : null,
+                  position_is_explicit: false,
+                };
+              }
+              return cur;
+            });
+
+            const stageHandle = track({
+              ...box.handle,
+              activeMedia: () => mediaHandle,
+              pendingWorkJson: () => JSON.stringify(pendingWork),
+              completeWorkJson: async (taskId: bigint, replyJson: string) => {
+                const reply = JSON.parse(replyJson) as Record<string, unknown>;
+                completed.push({ taskId: taskId.toString(10), reply });
+                pendingWork = pendingWork.filter((d) => BigInt(d.task_id) !== taskId);
+                if (reply.kind === "backend_closed" && closeResolve) {
+                  const fn = closeResolve;
+                  closeResolve = null;
+                  fn();
+                }
+                return box.handle.snapshot();
+              },
+              close: async () => {
+                if (overrides.emitMediaCloseWork && !closeWorkEmitted) {
+                  closeWorkEmitted = true;
+                  pendingWork.push(
+                    { task_id: 901, work: { kind: "stop_audio", pane_id: paneId } },
+                    { task_id: 902, work: { kind: "release_surfaces", pane_id: paneId } },
+                    { task_id: 903, work: { kind: "await_backend_close", pane_id: paneId } },
+                  );
+                  await new Promise<void>((resolve) => {
+                    closeResolve = resolve;
+                  });
+                }
+                await box.handle.close();
+                const failedClose = completed.some(
+                  (w) =>
+                    w.reply.kind === "backend_closed" &&
+                    (w.reply.acknowledged === false || w.reply.error != null),
+                );
+                return {
+                  clean: !failedClose,
+                  errors: failedClose ? ["media host did not acknowledge close"] : [],
+                };
+              },
+            });
+            return stageHandle;
+          },
+          inspector: () => {
+            const init: InspectorSnapshot = {
+              generation: 1,
+              phase: { phase: "ready" },
+              target: { row_id: "row-1", work_id: "work-1" },
+              detail: {
+                title: "Alpine Sunrise",
+                media_count: 1,
+                disambiguation: { kind: "single_work", work_id: "work-1" },
+                members: [
+                  {
+                    artifact_id: "art-1",
+                    binding_id: "bind-1",
+                    file_id: "file-insp-1",
+                    title: "Cover",
+                    media_kind: "image",
+                    expected_hash: "b".repeat(64),
+                    expected_size: 20,
+                  },
+                ],
+              },
+              can_preview: true,
+              can_rate: true,
+              resolved_work_id: "work-1",
+            };
+            return track(makeSessionBox(init).handle);
+          },
+          actions: () => {
+            const box = makeSessionBox({
+              commands: {},
+              latest_undo_token: null,
+              closed: false,
+            });
+            return track(box.handle);
+          },
+          thumbnails: () => {
+            let pendingWork: Array<{ task_id: number; work: Record<string, unknown> }> = [];
+            let taskSeq = 500;
+            const init = {
+              viewport_id: "web-main",
+              generation: 0,
+              ready_leases: [],
+              closed: false,
+            };
+            const box = makeSessionBox(init, (intent, cur) => {
+              overrides.onThumbnailsIntent?.(intent);
+              const raw = intent as {
+                kind?: string;
+                generation?: number;
+                viewport_id?: string;
+                visible?: Array<{ key: Record<string, unknown>; file_id: string; expected_size: number }>;
+              };
+              if (raw.kind === "set_viewport" && overrides.emitThumbnailWorkOnViewport) {
+                for (const req of raw.visible ?? []) {
+                  taskSeq += 1;
+                  pendingWork.push({
+                    task_id: taskSeq,
+                    work: {
+                      kind: "decode_thumbnail",
+                      viewport_id: raw.viewport_id ?? "web-main",
+                      generation: raw.generation ?? 1,
+                      priority: "visible",
+                      request: req,
+                    },
+                  });
+                }
+                return { ...cur, generation: raw.generation ?? cur.generation };
+              }
+              return cur;
+            });
+
+            overrides.onOpenThumbnailsReady?.({
+              triggerEvict: (key) => {
+                taskSeq += 1;
+                pendingWork.push({
+                  task_id: taskSeq,
+                  work: { kind: "evict_cache_entry", key },
+                });
+                box.push({ ...box.getState(), generation: box.getState().generation + 1 });
+              },
+            });
+
+            const th = track({
+              ...box.handle,
+              pendingWorkJson: () => JSON.stringify(pendingWork),
+              completeWorkJson: async (taskId: bigint, replyJson: string) => {
+                const parsed = JSON.parse(replyJson) as Record<string, unknown>;
+                overrides.onThumbnailsComplete?.(taskId.toString(10), parsed);
+                pendingWork = pendingWork.filter((d) => BigInt(d.task_id) !== taskId);
+                return box.handle.snapshot();
+              },
+            });
+            return th;
+          },
+        }, wsId, nodeId, (h) => backend.releaseReference?.(h)),
         openViewEditor: async () => {
           await overrides.onOpenViewEditor?.();
           const init: ViewEditorSnapshot = {
@@ -655,114 +639,29 @@ function makeBaseBackend(overrides: {
           const box = makeSessionBox(init, (_i, s) => s, {
             onDispatch: (intent) => overrides.onActivityDispatch?.(intent),
           });
-          return track({
+          return track(seededActivity({
             ...box.handle,
-            takePendingWorkJson: () => "[]",
-            completeWorkJson: async () => box.handle.snapshot(),
-            acknowledgeTaskCancelled: async () => box.handle.snapshot(),
-          });
+            rowUpdates: () => resetStream("activity", box.handle.states(), box.handle.snapshot()),
+          }).openActivity());
         },
-        openSubscriptions: (nId: string, canManage: boolean) => {
-          overrides.openSubscriptionsSpy?.(nId, canManage);
-          const init: SubscriptionOpsSnapshot = {
-            node_id: nId,
-            can_manage: canManage,
-            provider_groups: [],
-            paid_sync_preview: null,
-            last_paid_sync_receipt: null,
-            in_flight_paid_sync_applies: [],
-            loading_groups: false,
-            last_error: null,
-            closed: false,
-          };
-          const box = makeSessionBox(init);
-          const h: WorkerSubscriptionsSessionHandle = track({
-            ...box.handle,
-            takePendingWorkJson: () => "[]",
-            completeWorkJson: async () => box.handle.snapshot(),
-            acknowledgeTaskCancelled: async () => box.handle.snapshot(),
+        openPortableManagementWithTransport: (id) => {
+          const node = id!;
+          overrides.openPortableSpy?.(node);
+          const snapshotJson = () => JSON.stringify({
+              subscriptions: { node_id: node, workspace_id: wsId, groups: [] },
+              routes: { node_id: node, frozen_active_routes: {} },
           });
-          return h;
-        },
-        openRoutes: (nId: string, canManage: boolean) => {
-          overrides.openRoutesSpy?.(nId, canManage);
-          const init: RouteOpsSnapshot = {
-            node_id: nId,
-            catalog: null,
-            provider_overrides: {},
-            frozen_active_routes: {},
-            refreshing_subscriptions: [],
-            loading: false,
-            last_error: null,
-            closed: false,
-          };
-          const box = makeSessionBox(init);
-          const h: WorkerRoutesSessionHandle = track({
-            ...box.handle,
-            takePendingWorkJson: () => "[]",
-            completeWorkJson: async () => box.handle.snapshot(),
-            acknowledgeTaskCancelled: async () => box.handle.snapshot(),
-          });
-          return h;
-        },
-        openThumbnails: () => {
-          let pendingWork: Array<{ task_id: number; work: Record<string, unknown> }> = [];
-          let taskSeq = 500;
-          const init = {
-            viewport_id: "web-main",
-            generation: 0,
-            ready_leases: [],
-            closed: false,
-          };
-          const box = makeSessionBox(init, (intent, cur) => {
-            overrides.onThumbnailsIntent?.(intent);
-            const raw = intent as {
-              kind?: string;
-              generation?: number;
-              viewport_id?: string;
-              visible?: Array<{ key: Record<string, unknown>; file_id: string; expected_size: number }>;
-            };
-            if (raw.kind === "set_viewport" && overrides.emitThumbnailWorkOnViewport) {
-              for (const req of raw.visible ?? []) {
-                taskSeq += 1;
-                pendingWork.push({
-                  task_id: taskSeq,
-                  work: {
-                    kind: "decode_thumbnail",
-                    viewport_id: raw.viewport_id ?? "web-main",
-                    generation: raw.generation ?? 1,
-                    priority: "visible",
-                    request: req,
-                  },
-                });
-              }
-              return { ...cur, generation: raw.generation ?? cur.generation };
-            }
-            return cur;
-          });
-
-          overrides.onOpenThumbnailsReady?.({
-            triggerEvict: (key) => {
-              taskSeq += 1;
-              pendingWork.push({
-                task_id: taskSeq,
-                work: { kind: "evict_cache_entry", key },
-              });
-              box.push({ ...box.getState(), generation: box.getState().generation + 1 });
+          return portableFixture({
+            snapshotJson,
+            dispatchSubscriptionsJson: async (intent) => {
+              overrides.onManagementIntent?.("subscriptions", JSON.parse(intent).kind);
+              return snapshotJson();
+            },
+            dispatchRoutesJson: async (intent) => {
+              overrides.onManagementIntent?.("routes", JSON.parse(intent).kind);
+              return snapshotJson();
             },
           });
-
-          const th: WorkerThumbnailsSessionHandle = track({
-            ...box.handle,
-            pendingWorkJson: () => JSON.stringify(pendingWork),
-            completeWorkJson: async (taskId: bigint, replyJson: string) => {
-              const parsed = JSON.parse(replyJson) as Record<string, unknown>;
-              overrides.onThumbnailsComplete?.(taskId.toString(10), parsed);
-              pendingWork = pendingWork.filter((d) => BigInt(d.task_id) !== taskId);
-              return box.handle.snapshot();
-            },
-          });
-          return th;
         },
         openMediaTarget: async () => {
           const bytes = overrides.mediaBytes ?? new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -875,22 +774,17 @@ describe("P0-1: Management bridge blocks cross-origin redirects on write-only pa
       },
     ];
 
-    const routeHandle: WorkerRoutesSessionHandle = {
-      snapshot: () => ({ generation: 1n, revision: 1n, json: "{}" }),
-      dispatchJson: async () => ({ generation: 1n, revision: 1n, json: "{}" }),
-      states: () => makeSimpleStream(),
-      close: async () => ({ clean: true, errors: [] }),
-      takePendingWorkJson: () => {
+    const routeHandle = claimFixture("routes",
+      () => {
         const out = JSON.stringify(pending);
         pending = [];
         return out;
       },
-      completeWorkJson: async (_taskId, replyJson) => {
+      async (_taskId, replyJson) => {
         replies.push(JSON.parse(replyJson) as Record<string, unknown>);
         return { generation: 1n, revision: 2n, json: "{}" };
       },
-      acknowledgeTaskCancelled: async () => ({ generation: 1n, revision: 2n, json: "{}" }),
-    };
+    );
 
     const exec = createWebManagementOpsExecutor({
       endpoint: "https://nas.example.test",
@@ -899,8 +793,7 @@ describe("P0-1: Management bridge blocks cross-origin redirects on write-only pa
       managementToken: secretToken,
       fetchImpl,
     });
-    exec.attachRoutes(routeHandle, { onSnapshotEnvelope: () => {}, onAuthRevoked: () => {} });
-    exec.pumpRoutesWork();
+    exec.attachPortableManagement(routeHandle, { onSnapshotJson: () => {}, onAuthRevoked: () => {} });
     await flushMicrotasks(16);
 
     expect(capturedInits).toHaveLength(1);
@@ -926,7 +819,7 @@ describe("P0-1: Management bridge blocks cross-origin redirects on write-only pa
         },
       },
     ];
-    exec.pumpRoutesWork();
+    exec.pumpPortableWork("routes");
     await flushMicrotasks(16);
     expect(replies).toHaveLength(2);
     expect(JSON.stringify(replies[1])).not.toContain(secretUrl);
@@ -1329,8 +1222,8 @@ describe("P0-4: Auth probe and management error channels never leak tokens or se
 
 describe("P1-1: Probes authoritative server node_id and settles completeWorkJson mismatches without stalling", () => {
   it("probes store.node_id from ListSubscriptionProviderGroups before opening management sessions and settles mismatch errors honestly", async () => {
-    const openedSubs: Array<{ nodeId: string; canManage: boolean }> = [];
-    const openedRoutes: Array<{ nodeId: string; canManage: boolean }> = [];
+    const openedPortable: string[] = [];
+    const dispatched: string[][] = [];
     const openedAct: Array<{ nodeId: string; canControlJobs: boolean }> = [];
 
     const mgmtFetch: typeof fetch = (async (input: RequestInfo | URL) => {
@@ -1352,8 +1245,8 @@ describe("P1-1: Probes authoritative server node_id and settles completeWorkJson
     }) as typeof fetch;
 
     const harness = makeBaseBackend({
-      openSubscriptionsSpy: (nodeId, canManage) => openedSubs.push({ nodeId, canManage }),
-      openRoutesSpy: (nodeId, canManage) => openedRoutes.push({ nodeId, canManage }),
+      openPortableSpy: (node) => openedPortable.push(node),
+      onManagementIntent: (domain, kind) => dispatched.push([domain, kind]),
       openActivitySpy: (nodeId, canControlJobs) => openedAct.push({ nodeId, canControlJobs }),
       managementFetchImpl: mgmtFetch,
     });
@@ -1372,29 +1265,26 @@ describe("P1-1: Probes authoritative server node_id and settles completeWorkJson
     });
 
     expect(openedAct).toEqual([{ nodeId: "nas-real-store-node-77", canControlJobs: true }]);
-    expect(openedSubs).toEqual([{ nodeId: "nas-real-store-node-77", canManage: true }]);
-    expect(openedRoutes).toEqual([{ nodeId: "nas-real-store-node-77", canManage: true }]);
+    expect(openedPortable).toEqual(["nas-real-store-node-77"]);
+    await client.dispatchSubscriptions({ kind: "load_provider_groups" });
+    await client.dispatchRoutes({ kind: "load_routes" });
+    expect(dispatched).toEqual([["subscriptions", "load_provider_groups"], ["routes", "load_routes"]]);
     await client.dispose();
 
     // Now test server node_id mismatch -> executor settles with `failed` reply (NEVER hangs loading!)
     const settledReplies: Array<Record<string, unknown>> = [];
     let pendingSubs = [{ task_id: 41, work: { kind: "list_provider_groups" } }];
-    const subHandle: WorkerSubscriptionsSessionHandle = {
-      snapshot: () => ({ generation: 1n, revision: 1n, json: "{}" }),
-      dispatchJson: async () => ({ generation: 1n, revision: 1n, json: "{}" }),
-      states: () => makeSimpleStream(),
-      close: async () => ({ clean: true, errors: [] }),
-      takePendingWorkJson: () => {
+    const subHandle = claimFixture("subscriptions",
+      () => {
         const out = JSON.stringify(pendingSubs);
         pendingSubs = [];
         return out;
       },
-      completeWorkJson: async (_tid, replyJson) => {
+      async (_tid, replyJson) => {
         settledReplies.push(JSON.parse(replyJson) as Record<string, unknown>);
         return { generation: 1n, revision: 2n, json: "{}" };
       },
-      acknowledgeTaskCancelled: async () => ({ generation: 1n, revision: 2n, json: "{}" }),
-    };
+    );
 
     const exec = createWebManagementOpsExecutor({
       endpoint: "https://nas.example.test",
@@ -1407,8 +1297,7 @@ describe("P1-1: Probes authoritative server node_id and settles completeWorkJson
           headers: { "content-type": "application/json" },
         })) as typeof fetch,
     });
-    exec.attachSubscriptions(subHandle, { onSnapshotEnvelope: () => {}, onAuthRevoked: () => {} });
-    exec.pumpSubscriptionsWork();
+    exec.attachPortableManagement(subHandle, { onSnapshotJson: () => {}, onAuthRevoked: () => {} });
     await flushMicrotasks(16);
 
     expect(settledReplies).toHaveLength(1);
@@ -1422,6 +1311,15 @@ describe("P1-1: Probes authoritative server node_id and settles completeWorkJson
 // ---------------------------------------------------------------------------
 
 describe("P1-2: Unbacked subscriptions/routes read intents reject cleanly without stalling in loading=true", () => {
+  it("does not synthesize workspace navigation while disconnected", async () => {
+    const harness = makeBaseBackend();
+    const client = new TroveUiWorkerClient(createInMemoryWorkerTransport(harness.backend).transport);
+    await expect(client.dispatchWorkspace({ kind: "select_fixed_bottom", entry: "routes" }))
+      .rejects.toMatchObject({ code: "failed_precondition" });
+    expect(client.workspaceStore.getSnapshot().active_fixed_entry).toBeNull();
+    await client.close();
+  });
+
   it("rejects load_provider_groups and load_routes in OPFS-only mode and keeps loading=false", async () => {
     const harness = makeBaseBackend();
     const client = createWebTroveHostClient({
@@ -1447,26 +1345,10 @@ describe("P1-2: Unbacked subscriptions/routes read intents reject cleanly withou
 // ---------------------------------------------------------------------------
 
 describe("P1-3: Same-connection open/replace/close races leak zero handles and never clobber newer sessions", () => {
-  it("handles concurrent openView+closeView, duplicate openView, and closeViewEditor+reopen cleanly", async () => {
-    let releaseFirstViewOpen!: () => void;
-    let firstViewOpenStartedResolve!: () => void;
-    const firstViewOpenStarted = new Promise<void>((resolve) => {
-      firstViewOpenStartedResolve = resolve;
-    });
-    let openViewCallCount = 0;
-    let releaseFirstEditorClose!: () => void;
+  it("rejects unknown view panes and handles editor and media reopen races", async () => {
     let openEditorCallCount = 0;
 
     const harness = makeBaseBackend({
-      onOpenView: async (viewId) => {
-        openViewCallCount += 1;
-        if (viewId === "slow_view") {
-          firstViewOpenStartedResolve();
-          await new Promise<void>((resolve) => {
-            releaseFirstViewOpen = resolve;
-          });
-        }
-      },
       onOpenViewEditor: async () => {
         openEditorCallCount += 1;
         if (openEditorCallCount === 1) return;
@@ -1477,14 +1359,9 @@ describe("P1-3: Same-connection open/replace/close races leak zero handles and n
     const client = new TroveUiWorkerClient(createInMemoryWorkerTransport(harness.backend).transport);
     await client.connectOpfsLocal({ workspaceId: "ws-p13", storageKey: "opfs-p13" });
 
-    // Race 1: Start slow `openViewSession("vs-race", "slow_view")` and immediately close it!
-    const slowOpenPromise = client.openViewSession("vs-race", "slow_view");
-    await firstViewOpenStarted;
-    const closePromise = client.closeViewSession("vs-race");
-    await flushMicrotasks(8);
-    releaseFirstViewOpen();
-    await expect(slowOpenPromise).rejects.toMatchObject({ code: "cancelled" });
-    await closePromise;
+    await expect(client.openViewSession("vs-race", "slow_view")).rejects.toMatchObject({
+      code: "not_found",
+    });
 
     // Race 2: Open editor -> close editor + immediately reopen editor concurrently
     await client.openViewEditor(null);
@@ -1500,12 +1377,11 @@ describe("P1-3: Same-connection open/replace/close races leak zero handles and n
     const reopenStage = client.openMediaStage("pane-race");
     await Promise.all([closeStage, reopenStage]);
     await flushMicrotasks(8);
-    expect(client.getMediaStageStore("pane-race").getSnapshot().closed).toBe(false);
+    expect(client.getMediaStageStore("pane-race").getSnapshot().close_phase.phase).toBe("idle");
 
     const report = await client.close();
     expect(report.clean).toBe(true);
     expect(harness.getLeakedHandleCount()).toBe(0);
-    void releaseFirstEditorClose;
   });
 });
 
@@ -1516,11 +1392,9 @@ describe("P1-3: Same-connection open/replace/close races leak zero handles and n
 describe("P1-4: resolveViewPump enforces exact sessionId matching without cross-pane fallback", () => {
   it("rejects dispatchView, setViewportAnchor, reloadViewDefinition, and dispatchViewRowAction for unopened sessionId", async () => {
     const viewDispatches: string[] = [];
-    const rowActions: string[] = [];
 
     const harness = makeBaseBackend({
       onViewDispatch: (sid) => viewDispatches.push(sid),
-      onViewRowAction: (sid) => rowActions.push(sid),
     });
     const client = createWebTroveHostClient({
       transport: createInMemoryWorkerTransport(harness.backend).transport,
@@ -1542,7 +1416,6 @@ describe("P1-4: resolveViewPump enforces exact sessionId matching without cross-
     ).rejects.toMatchObject({ code: "not_found" });
 
     expect(viewDispatches).toHaveLength(0);
-    expect(rowActions).toHaveLength(0);
     await client.dispose();
   });
 });
@@ -1623,7 +1496,7 @@ describe("P1-5: close() seals management claims before persistence and drains tr
     await client.connectOpfsLocal({ workspaceId: "ws-p15", storageKey: "opfs-p15" });
     await client.openViewSession("vs-2", "rated_works");
 
-    // Closing pane-2 triggers background `pruneOrphanedPaneSessions` tracked in `activeTeardowns`!
+    // The coordinator owns the retired pane until its close completes.
     await client.dispatchWorkspace({ kind: "close_pane", tab_id: "tab-1", pane_id: "pane-2" });
     await flushMicrotasks(6);
 
@@ -1811,10 +1684,6 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
           },
           TroveUiApp: {
             fromLibrary: () => ({
-              openConnection: () => makeSessionBox({}).handle,
-              openInspector: () => makeSessionBox({}).handle,
-              openActionCenter: () => makeSessionBox({}).handle,
-              openView: async () => makeSessionBox({}).handle,
               openViewEditor: async () => makeSessionBox({}).handle,
               listViewsJson: async () => JSON.stringify({ builtin: [], persisted: [] }),
               close: async () => ({ clean: true, errors: [] }),
@@ -1840,7 +1709,7 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
 // ---------------------------------------------------------------------------
 
 describe("P1-8: Persisted workspace media restore, no false 0ms seeked settle, and mediaGeneration remount sync", () => {
-  it("persists workspace.persistJson(), restores into openWorkspace, and auto-dispatches RestoreTarget for saved media panes", async () => {
+  it("restores the persisted workspace through the coordinator without a second media dispatch", async () => {
     const wsStorage = createMemoryOpaqueLedgerStorage();
     const persistedWs: WorkspaceSnapshot = {
       workspace_id: "ws-p18",
@@ -1911,7 +1780,7 @@ describe("P1-8: Persisted workspace media restore, no false 0ms seeked settle, a
     let restoredArg: string | null = null;
     const stageDispatches: unknown[] = [];
     const h2 = makeBaseBackend({
-      openWorkspaceSpy: (json) => {
+      openCoordinatorSpy: (json) => {
         restoredArg = json;
       },
       onMediaStageDispatch: (_paneId, intent) => stageDispatches.push(intent),
@@ -1924,6 +1793,7 @@ describe("P1-8: Persisted workspace media restore, no false 0ms seeked settle, a
 
     const snap = await c2.openMediaStage("media-pane-1");
     expect(snap.restore_pending_position_ms).toBe(42500);
+    expect(stageDispatches).toHaveLength(1);
     expect(stageDispatches[0]).toMatchObject({
       kind: "restore_target",
       position_ms: 42500,
@@ -2212,24 +2082,6 @@ describe("P1-10: Cold-starting #/workspace runs zero main-thread WASM and TroveL
       close: async () => ({ clean: true, firstError: null, errors: [] }),
     };
     const mockApp = {
-      openWorkspace: () => ({
-        snapshot: () => ({ revision: 1, generation: 1, json: "{}" }),
-        states: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
-        dispatchJson: async () => ({ revision: 1, generation: 1, json: "{}" }),
-        close: async () => ({ clean: true, errors: [] }),
-      }),
-      openConnection: () => ({
-        snapshot: () => ({ revision: 1, generation: 1, json: "{}" }),
-        states: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
-        dispatchJson: async () => ({ revision: 1, generation: 1, json: "{}" }),
-        close: async () => ({ clean: true, errors: [] }),
-      }),
-      openActionCenter: () => ({
-        snapshot: () => ({ revision: 1, generation: 1, json: "{}" }),
-        states: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
-        dispatchJson: async () => ({ revision: 1, generation: 1, json: "{}" }),
-        close: async () => ({ clean: true, errors: [] }),
-      }),
       close: async () => ({ clean: true, errors: [] }),
     };
     const backend = createWasmWorkerBackend(

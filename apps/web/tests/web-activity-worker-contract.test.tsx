@@ -1,3 +1,4 @@
+import { coordinatorFixture, portableFixture } from "./coordinator-fixture.ts";
 /**
  * End-to-end contract & regression tests for Web live job activity driven by
  * Rust `TroveUiActivity` (`dispatch_json` -> `pending_work_json` -> thin HTTPS
@@ -358,9 +359,64 @@ function createMockWasmBindings(options: {
 
     return {
       ...emptyLedger(workspaceId),
-      openConnection: () => connCtrl.handle,
-      openInspector: () => inspectorSession.handle,
-      openActionCenter: () => actionSession.handle,
+      openPortableManagementWithTransport: () => portableFixture(),
+      openCoordinator: coordinatorFixture({
+        connection: () => connCtrl.handle,
+        inspector: () => inspectorSession.handle,
+        actions: () => actionSession.handle,
+        view: async (sessionId, viewId) => {
+          const viewSession = createFakeSession<ViewSessionSnapshot, ViewIntent>(
+            {
+              session_id: sessionId,
+              view_id: viewId,
+              title: "Recent Imports",
+              source_kind: "works",
+              generation: 1,
+              revision: 1,
+              read_version: { epoch: "ep-1", change_head: 1 },
+              phase: { phase: "ready" },
+              capabilities: {
+                can_search: true,
+                can_rate: true,
+                can_edit_view: true,
+                can_rerandomize: false,
+                supported_layouts: ["list", "gallery", "column"],
+              },
+              layout: "list",
+              sections: [],
+              rows: [sampleRow],
+              selection: "row-1",
+              anchor: { row_id: "row-1" },
+              has_previous: false,
+              has_next: false,
+              resident_page_count: 1,
+              total_rows: 1,
+              pending_actions: [],
+              refresh_notice: null,
+              search: {
+                is_active: false,
+                input_expanded: false,
+                query_text: "",
+                readiness: "ready",
+                restore_context: null,
+              },
+              column_navigator: null,
+              list_columns: {
+                is_compact: false,
+                show_sticky_header: true,
+                available_width: 960,
+                min_wide_width: 640,
+                visible_columns: [],
+                overflow_to_inspector: [],
+              },
+              resolved_media: null,
+              media_error: null,
+            },
+            (cur) => cur,
+          );
+          return viewSession.handle;
+        },
+      }, workspaceId),
       setManagementAuthorization: async (localMgmt, remoteMgmt, mgmtNodeId) => {
         authCalls.push({
           localManagement: localMgmt,
@@ -383,58 +439,6 @@ function createMockWasmBindings(options: {
         });
         openedActivities.push(rustAct);
         return rustAct.handle;
-      },
-      openView: async (sessionId, viewId) => {
-        const viewSession = createFakeSession<ViewSessionSnapshot, ViewIntent>(
-          {
-            session_id: sessionId,
-            view_id: viewId,
-            title: "Recent Imports",
-            source_kind: "works",
-            generation: 1,
-            revision: 1,
-            read_version: { epoch: "ep-1", change_head: 1 },
-            phase: { phase: "ready" },
-            capabilities: {
-              can_search: true,
-              can_rate: true,
-              can_edit_view: true,
-              can_rerandomize: false,
-              supported_layouts: ["list", "gallery", "column"],
-            },
-            layout: "list",
-            sections: [],
-            rows: [sampleRow],
-            selection: "row-1",
-            anchor: { row_id: "row-1" },
-            has_previous: false,
-            has_next: false,
-            resident_page_count: 1,
-            total_rows: 1,
-            pending_actions: [],
-            refresh_notice: null,
-            search: {
-              is_active: false,
-              input_expanded: false,
-              query_text: "",
-              readiness: "ready",
-              restore_context: null,
-            },
-            column_navigator: null,
-            list_columns: {
-              is_compact: false,
-              show_sticky_header: true,
-              available_width: 960,
-              min_wide_width: 640,
-              visible_columns: [],
-              overflow_to_inspector: [],
-            },
-            resolved_media: null,
-            media_error: null,
-          },
-          (cur) => cur,
-        );
-        return viewSession.handle;
       },
       openViewEditor: async () => {
         throw new Error("not used in activity contract test");
@@ -1784,7 +1788,9 @@ describe("Web activity P1 regressions (#5 re-watch recovery, #6 stale durable gu
 
       failWatchesUntil = watchOpenCount + 6;
       streams[streams.length - 1]!.dropAbruptly();
-      await flushMicrotasks(80);
+      // The fixture returns immediate 503s. Drain the entire retry chain across
+      // runtimes instead of assuming a fixed number of promise continuations.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
       const countAfterExhaustion = watchOpenCount;
       expect(countAfterExhaustion).toBeGreaterThanOrEqual(7); // 2 + 5 bounded reconnect attempts
 

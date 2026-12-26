@@ -560,6 +560,9 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
           column_navigator: null,
           list_columns: { is_compact: false, show_sticky_header: true, available_width: 800, min_wide_width: 500, visible_columns: [], overflow_to_inspector: [] },
         };
+        const viewForPane = (paneId: string): ViewSessionSnapshot => paneId === "clone"
+          ? { ...viewSnap, session_id: "vs-clone", phase: { phase: "idle" } }
+          : viewSnap;
         const inspSnap: InspectorSnapshot = { generation: 1, phase: { phase: "empty" }, target: null, detail: null, can_preview: true, can_rate: true };
         let acSnap: ActionCenterSnapshot = { commands: {}, active_by_entity: {}, unresolved_count: 0, latest_undo: null, closed: false };
 
@@ -723,6 +726,8 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                     }
                     return JSON.stringify(acSnap);
                   },
+                  dispatchThumbnailsJson: async () => JSON.stringify(thumbSnap),
+                  activeMediaForPane: () => null,
                   thumbnailsSnapshotJson: () => JSON.stringify(thumbSnap),
                   thumbnailsStatesJson: () => thumbsStream,
                   thumbnailsPendingWorkJson: () => JSON.stringify(thumbPendingWork),
@@ -742,9 +747,15 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                     coordCalls.push({ op: "acknowledge_thumbnail_batch", count: tasks.length, sessionIds: tasks.map((t) => t.sessionId) });
                     return tasks.length;
                   },
-                  viewSnapshotJson: (paneId: string) => JSON.stringify(paneId === "clone"
-                    ? { ...viewSnap, session_id: "vs-clone", phase: { phase: "idle" } }
-                    : viewSnap),
+                  viewSnapshotJson: (paneId: string) => JSON.stringify(viewForPane(paneId)),
+                  viewRowUpdates: (paneId: string) => ({
+                    async *[Symbol.asyncIterator]() {
+                      const view = viewForPane(paneId);
+                      yield { sessionId: view.session_id, base: null, lists: [], snapshot: {
+                        revision: BigInt(view.revision), generation: BigInt(view.generation), json: JSON.stringify(view),
+                      } };
+                    },
+                  }),
                   viewStatesJson: (paneId: string) => {
                     let s = viewStreams.get(paneId);
                     if (!s) {
@@ -761,7 +772,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                       return JSON.stringify({ ...viewSnap, session_id: "vs-clone" });
                     }
                     if (intent.kind === "open_media") {
-                      const target = { ...mediaTarget, row_id: intent.row_id };
+                      const target = intent.row_id === "r-reused" ? replacementTarget : { ...mediaTarget, row_id: intent.row_id };
                       const existing = mediaStates.get("routed-media");
                       if (existing && activeMediaPanes.has("routed-media")) {
                         const updated = { ...existing, current_target: target, media_generation: existing.media_generation + 1 };
@@ -865,7 +876,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                     addMediaPane(mediaPaneId, target);
                     return mediaPaneId;
                   },
-                  ["resolve_work_rating_context_json"]: (workId: string) =>
+                  resolveWorkRatingContextJson: (workId: string) =>
                     workId === "work-77"
                       ? JSON.stringify({
                           work_id: "work-77",
@@ -1064,6 +1075,14 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
       expected_size: 2048,
       media_kind: "video",
     };
+    const replacementTarget: MediaOpenTarget = {
+      ...mediaTarget,
+      row_id: "r-reused",
+      file_id: "f-2",
+      title: "Next.mp4",
+      expected_hash: "h-2",
+      expected_size: 4096,
+    };
     // A Rust bridge can spawn a pane via the workspace stream without a host workspace command.
     const routedStage = client1.getMediaStageStore("routed-media");
     const stageMounted = createSignal();
@@ -1072,7 +1091,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
     await stageMounted.promise;
     unsubscribe();
     expect(client1.workspaceStore.getSnapshot().tabs["tab-1"]!.root.node).toBe("split");
-    expect(routedStage.getSnapshot().current_target?.row_id).toBe("r-auto");
+    expect(routedStage.getSnapshot().current_target).toEqual({ ...mediaTarget, row_id: "r-auto" });
     // Reusing the stage only publishes a media update, without another workspace frame.
     const reused = createSignal();
     const stopReused = routedStage.subscribe(() => {
@@ -1081,6 +1100,8 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
     await client1.dispatchView("vs-1", { kind: "open_media", row_id: "r-reused", member_index: null });
     await reused.promise;
     stopReused();
+    expect(routedStage.getSnapshot().current_target).toEqual(replacementTarget);
+    expect(routedStage.getSnapshot().media_generation).toBe(2);
     expect(coordCalls.filter((c) => c.op === "open_media_from_view")).toEqual([]);
     await client1.dispatchWorkspace({ kind: "close_pane", pane_id: "routed-media" });
 

@@ -1,3 +1,4 @@
+import { coordinatorFixture, portableFixture } from "./coordinator-fixture.ts";
 import { emptyLedger, idleEditor } from "./save-as-fixture.ts";
 import type { RowSessionHandle } from "../src/worker/row-frames.ts";
 import { resetStream, seededActivity } from "./row-fixtures.ts";
@@ -221,6 +222,7 @@ function createFakeWorkerBackend(options: {
   readonly initialRating100?: number | null;
   readonly searchReady?: boolean;
   readonly remoteManagementCap?: boolean;
+  readonly connection?: ReturnType<typeof createRustConnectionController>["handle"];
 } = {}): FakeBackendHarness {
   const closedSessions: string[] = [];
   const releasedHandles: unknown[] = [];
@@ -592,85 +594,88 @@ function createFakeWorkerBackend(options: {
       const app = {
         openActivity: activity.openActivity,
         ...emptyLedger(config.workspaceId),
-        openConnection: () => connSession.handle,
-        openInspector: () => inspectorSession.handle,
-        openActionCenter: () => actionSession.handle,
-        openView: async (sessionId: string, viewId: string) => {
-          const viewInitial: ViewSessionSnapshot = {
-            session_id: sessionId,
-            view_id: viewId,
-            title: "Recent Imports",
-            source_kind: "works",
-            generation: 1,
-            revision: 1,
-            read_version: { epoch: "ep-1", change_head: 1 },
-            phase: { phase: "ready" },
-            capabilities: {
-              can_search: true,
-              can_rate: true,
-              can_edit_view: true,
-              can_rerandomize: false,
-              supported_layouts: ["list", "gallery", "column"],
-            },
-            layout: "list",
-            sections: [],
-            rows: [sampleRow],
-            selection: sampleRow.row_id,
-            anchor: { row_id: sampleRow.row_id },
-            has_previous: false,
-            has_next: false,
-            resident_page_count: 1,
-            total_rows: 1,
-            pending_actions: [],
-            refresh_notice: null,
-            search: {
-              is_active: false,
-              input_expanded: false,
-              query_text: "",
-              readiness: "ready",
-              restore_context: null,
-            },
-            column_navigator: null,
-            list_columns: {
-              is_compact: false,
-              show_sticky_header: true,
-              available_width: 960,
-              min_wide_width: 640,
-              visible_columns: [
-                { field_key: "work.title", label: "Title", width: 280, min_width: 140, sortable: true, compact_priority: 1 },
-                { field_key: "work.rating100", label: "Rating", width: 120, min_width: 90, sortable: true, compact_priority: 2 },
-              ],
-              overflow_to_inspector: [],
-            },
-            resolved_media: null,
-            media_error: null,
-          };
+        openPortableManagementWithTransport: () => portableFixture(),
+        openCoordinator: coordinatorFixture({
+          connection: () => options.connection ?? connSession.handle,
+          inspector: () => inspectorSession.handle,
+          actions: () => actionSession.handle,
+          view: async (sessionId: string, viewId: string) => {
+            const viewInitial: ViewSessionSnapshot = {
+              session_id: sessionId,
+              view_id: viewId,
+              title: "Recent Imports",
+              source_kind: "works",
+              generation: 1,
+              revision: 1,
+              read_version: { epoch: "ep-1", change_head: 1 },
+              phase: { phase: "ready" },
+              capabilities: {
+                can_search: true,
+                can_rate: true,
+                can_edit_view: true,
+                can_rerandomize: false,
+                supported_layouts: ["list", "gallery", "column"],
+              },
+              layout: "list",
+              sections: [],
+              rows: [sampleRow],
+              selection: sampleRow.row_id,
+              anchor: { row_id: sampleRow.row_id },
+              has_previous: false,
+              has_next: false,
+              resident_page_count: 1,
+              total_rows: 1,
+              pending_actions: [],
+              refresh_notice: null,
+              search: {
+                is_active: false,
+                input_expanded: false,
+                query_text: "",
+                readiness: "ready",
+                restore_context: null,
+              },
+              column_navigator: null,
+              list_columns: {
+                is_compact: false,
+                show_sticky_header: true,
+                available_width: 960,
+                min_wide_width: 640,
+                visible_columns: [
+                  { field_key: "work.title", label: "Title", width: 280, min_width: 140, sortable: true, compact_priority: 1 },
+                  { field_key: "work.rating100", label: "Rating", width: 120, min_width: 90, sortable: true, compact_priority: 2 },
+                ],
+                overflow_to_inspector: [],
+              },
+              resolved_media: null,
+              media_error: null,
+            };
 
-          const viewSession = createFakeSession<ViewSessionSnapshot, ViewIntent>(
-            viewInitial,
-            (cur, intent) => {
-              dispatchedViewIntents.push(intent);
-              if (intent.kind === "set_layout") {
-                return { ...cur, layout: intent.layout };
-              }
-              if (intent.kind === "select") {
-                return { ...cur, selection: intent.row_id };
-              }
-              if (intent.kind === "enter_search") {
-                return {
-                  ...cur,
-                  search: { ...cur.search, is_active: true, input_expanded: true },
-                };
-              }
-              if (intent.kind === "change_query") {
-                return { ...cur, title: intent.spec.name };
-              }
-              return cur;
-            },
-            () => closedSessions.push(sessionId),
-          );
-          return viewSession.handle;
-        },
+            const viewSession = createFakeSession<ViewSessionSnapshot, ViewIntent>(
+              viewInitial,
+              (cur, intent) => {
+                dispatchedViewIntents.push(intent);
+                if (intent.kind === "set_layout") {
+                  return { ...cur, layout: intent.layout };
+                }
+                if (intent.kind === "select") {
+                  return { ...cur, selection: intent.row_id };
+                }
+                if (intent.kind === "enter_search") {
+                  return {
+                    ...cur,
+                    search: { ...cur.search, is_active: true, input_expanded: true },
+                  };
+                }
+                if (intent.kind === "change_query") {
+                  return { ...cur, title: intent.spec.name };
+                }
+                return cur;
+              },
+              () => closedSessions.push(sessionId),
+            );
+            return viewSession.handle;
+          },
+        }, config.workspaceId, config.nodeId),
         openViewEditor: async (existingViewId: string | null, canPublishMounts: boolean) => {
           openedViewEditors.push({ existingViewId, canPublishMounts });
           const editorInitial: ViewEditorSnapshot = {
@@ -1552,21 +1557,20 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
     };
 
     const buildRealishApp = async (mode: "opfs_local" | "https_remote", workspaceId: string) => {
-      const fakeHarness = createFakeWorkerBackend({ remoteManagementCap: false });
-      const bundle = await fakeHarness.backend.openLibrary(
-        mode === "opfs_local"
-          ? { mode: "opfs_local", workspaceId, storageKey: "opfs-key" }
-          : { mode: "https_remote", workspaceId, url: "https://nas.example.test", token: "tok" },
-      );
       // Real Rust ConnectionSession starts with `remote_management: false`!
       const connCtrl = createRustConnectionController({
         mode,
         workspaceId,
         initialRemoteManagement: false,
       });
+      const fakeHarness = createFakeWorkerBackend({ connection: connCtrl.handle });
+      const bundle = await fakeHarness.backend.openLibrary(
+        mode === "opfs_local"
+          ? { mode: "opfs_local", workspaceId, storageKey: "opfs-key" }
+          : { mode: "https_remote", workspaceId, url: "https://nas.example.test", token: "tok" },
+      );
       const app: import("../src/worker/runtime.ts").WorkerUiAppHandle = {
         ...bundle.app,
-        openConnection: () => connCtrl.handle,
         setManagementAuthorization: async (localMgmt, remoteMgmt, mgmtNodeId) => {
           authCalls.push({ localManagement: localMgmt, remoteManagement: remoteMgmt, managementNodeId: mgmtNodeId });
           return connCtrl.setManagementAuthorization(localMgmt, remoteMgmt, mgmtNodeId);

@@ -1,3 +1,4 @@
+import { coordinatorFixture, portableFixture } from "./coordinator-fixture.ts";
 import { emptyLedger, idleEditor, FixtureStorage, SaveAsOwner } from "./save-as-fixture.ts";
 import type { RowFrame, RowSessionHandle } from "../src/worker/row-frames.ts";
 import { seededActivity } from "./row-fixtures.ts";
@@ -428,6 +429,24 @@ function createControllableBackend(
         },
         (cur, intent) => {
           ctx.receivedActions.push(intent);
+          if (intent.kind === "dispatch_undo") {
+            const { new_command_id: id, undo_token: token } = intent;
+            const pending = {
+              command_id: id, category: "work_write", action_key: "work.undo_rating",
+              target_entity_id: token.work_id, undo_of_command_id: token.original_command_id,
+              frozen: {
+                target_entity_id: token.work_id, binding_id: null, expected_version: token.confirmed_version,
+                params: null, previous_rating100: null, active_filter_may_exclude: false,
+              },
+              idempotent_reconcilable: true, status: { status: "pending" },
+              created_at_ms: 1000, updated_at_ms: 1000,
+            } as const;
+            return {
+              ...cur, commands: { ...cur.commands, [id]: pending },
+              active_by_entity: { ...cur.active_by_entity, [token.work_id]: id },
+              unresolved_count: cur.unresolved_count + 1,
+            };
+          }
           if (intent.kind === "rate_work") {
             const targetRating =
               intent.input.kind === "clear"
@@ -557,88 +576,91 @@ function createControllableBackend(
       const app: WorkerUiAppHandle = {
         ...(activity && { openActivity: activity.openActivity }),
         ...(options.owner?.app ?? emptyLedger(config.workspaceId)),
-        openConnection: () => connSession.handle,
-        openInspector: () => inspectorSession.handle,
-        openActionCenter: () => actionSession.handle,
-        openView: async (sessionId: string, viewId: string) => {
-          // Real Rust ViewSession starts idle/empty until `request_page(initial)` is dispatched!
-          const viewSession = createControlledSession<ViewSessionSnapshot, Record<string, unknown>>(
-            {
-              session_id: sessionId,
-              view_id: viewId,
-              title: viewId === "rated" ? "Rated Works" : "Recent Imports",
-              source_kind: "works",
-              generation: 1,
-              revision: 1,
-              read_version: { epoch: "ep-1", change_head: 1 },
-              phase: { phase: "idle" },
-              capabilities: {
-                can_search: true,
-                can_rate: true,
-                can_edit_view: true,
-                can_rerandomize: false,
-                supported_layouts: ["list", "gallery", "column"],
+        openPortableManagementWithTransport: () => portableFixture(),
+        openCoordinator: coordinatorFixture({
+          connection: () => connSession.handle,
+          inspector: () => inspectorSession.handle,
+          actions: () => actionSession.handle,
+          view: async (sessionId: string, viewId: string) => {
+            // Real Rust ViewSession starts idle/empty until `request_page(initial)` is dispatched!
+            const viewSession = createControlledSession<ViewSessionSnapshot, Record<string, unknown>>(
+              {
+                session_id: sessionId,
+                view_id: viewId,
+                title: viewId === "rated" ? "Rated Works" : "Recent Imports",
+                source_kind: "works",
+                generation: 1,
+                revision: 1,
+                read_version: { epoch: "ep-1", change_head: 1 },
+                phase: { phase: "idle" },
+                capabilities: {
+                  can_search: true,
+                  can_rate: true,
+                  can_edit_view: true,
+                  can_rerandomize: false,
+                  supported_layouts: ["list", "gallery", "column"],
+                },
+                layout: "list",
+                sections: [],
+                rows: [],
+                selection: null,
+                anchor: null,
+                has_previous: false,
+                has_next: false,
+                resident_page_count: 0,
+                total_rows: 0,
+                pending_actions: [],
+                refresh_notice: null,
+                search: {
+                  is_active: false,
+                  input_expanded: false,
+                  query_text: "",
+                  readiness: "ready",
+                  restore_context: null,
+                },
+                column_navigator: null,
+                list_columns: {
+                  is_compact: false,
+                  show_sticky_header: true,
+                  available_width: 960,
+                  min_wide_width: 640,
+                  visible_columns: [
+                    { field_key: "work.title", label: "Title", width: 280, min_width: 140, sortable: true, compact_priority: 1 },
+                  ],
+                  overflow_to_inspector: [],
+                },
+                resolved_media: null,
+                media_error: null,
               },
-              layout: "list",
-              sections: [],
-              rows: [],
-              selection: null,
-              anchor: null,
-              has_previous: false,
-              has_next: false,
-              resident_page_count: 0,
-              total_rows: 0,
-              pending_actions: [],
-              refresh_notice: null,
-              search: {
-                is_active: false,
-                input_expanded: false,
-                query_text: "",
-                readiness: "ready",
-                restore_context: null,
+              (cur, intent) => {
+                ctx.receivedViewIntents.push(intent);
+                if (intent.kind === "request_page") {
+                  return {
+                    ...cur,
+                    phase: { phase: "ready" },
+                    rows: [...rows],
+                    selection: rows[0]?.row_id ?? null,
+                    anchor: rows[0] ? { row_id: rows[0].row_id } : null,
+                    resident_page_count: 1,
+                    total_rows: rows.length,
+                  };
+                }
+                if (intent.kind === "apply_refresh") {
+                  return { ...cur, refresh_notice: null, phase: { phase: "ready" } };
+                }
+                if (intent.kind === "select") {
+                  return { ...cur, selection: (intent.row_id as string | null) ?? null };
+                }
+                if (intent.kind === "set_layout") {
+                  return { ...cur, layout: intent.layout as ViewSessionSnapshot["layout"] };
+                }
+                return cur;
               },
-              column_navigator: null,
-              list_columns: {
-                is_compact: false,
-                show_sticky_header: true,
-                available_width: 960,
-                min_wide_width: 640,
-                visible_columns: [
-                  { field_key: "work.title", label: "Title", width: 280, min_width: 140, sortable: true, compact_priority: 1 },
-                ],
-                overflow_to_inspector: [],
-              },
-              resolved_media: null,
-              media_error: null,
-            },
-            (cur, intent) => {
-              ctx.receivedViewIntents.push(intent);
-              if (intent.kind === "request_page") {
-                return {
-                  ...cur,
-                  phase: { phase: "ready" },
-                  rows: [...rows],
-                  selection: rows[0]?.row_id ?? null,
-                  anchor: rows[0] ? { row_id: rows[0].row_id } : null,
-                  resident_page_count: 1,
-                  total_rows: rows.length,
-                };
-              }
-              if (intent.kind === "apply_refresh") {
-                return { ...cur, refresh_notice: null, phase: { phase: "ready" } };
-              }
-              if (intent.kind === "select") {
-                return { ...cur, selection: (intent.row_id as string | null) ?? null };
-              }
-              if (intent.kind === "set_layout") {
-                return { ...cur, layout: intent.layout as ViewSessionSnapshot["layout"] };
-              }
-              return cur;
-            },
-          );
-          ctx.latestViewSession = viewSession;
-          return viewSession.handle;
-        },
+            );
+            ctx.latestViewSession = viewSession;
+            return viewSession.handle;
+          },
+        }, config.workspaceId, config.nodeId),
         openViewEditor: async (existingViewId: string | null, canPublishMounts: boolean) => {
           const editorSession = createControlledSession<ViewEditorSnapshot, ViewEditorIntent>(
             {
@@ -1172,7 +1194,7 @@ describe("P1 #13: Strict (handleId, generation, revision) ordering without promo
     expect(resolvedSnap.layout).toBe("gallery");
     expect(client.viewStore.getSnapshot().layout).toBe("gallery");
 
-    // Part B: Session switch — slow dispatch on view #1 resolves AFTER openView("rated")!
+    // Part B: Session switch — slow dispatch on view #1 resolves after Rust selects a new view!
     const switchReply = createDeferred<WorkerSnapshotEnvelope>();
     view1.setDispatchOverride((intent, defaultApply) => {
       if (intent.kind === "set_layout" && intent.layout === "list") {
@@ -1866,7 +1888,7 @@ describe("Row subscriptions, dispatch receipts and Worker message boundaries", (
       if (++calls === 1) return slow.promise;
       return {
         ...first, revision: BigInt(session.getRevision() + 1), json: JSON.stringify(moved),
-        decisionJson: decision("second"),
+
       };
     });
     const command = { kind: "set_layout", layout: "gallery" } as const;
@@ -1878,9 +1900,11 @@ describe("Row subscriptions, dispatch receipts and Worker message boundaries", (
     expect(client.viewStore.getSnapshot().rows).toEqual([a, b]);
     session.pushDelta(moved, header, reverse);
     expect((await later).rows).toEqual([b, a]);
-    slow.resolve({ ...first, decisionJson: decision("first") });
+    expect(receipts[1]).toBeNull();
+    expect(receipts[0]).toBe(undefined);
+    slow.resolve(first);
     expect((await earlier).rows).toEqual([b, a]);
-    expect(receipts).toEqual([decision("first"), decision("second")]);
+    expect(receipts).toEqual([null, null]); // Coordinator dispatch returns a snapshot only.
     const pushes = sent.filter((m) => m.type === "snapshot" && m.domain === "view");
     expect(pushes).toHaveLength(1);
     expect(pushes[0]).toMatchObject({ snapshot: { rows: [] }, edits: { lists: [{
@@ -2060,16 +2084,10 @@ describe("Rust admission and durable Web command ownership", () => {
     const actions = harness.latestActionSession!;
     const version = [{ peer_id: U64_MAX_STR, counter: 41 }];
     await client.rateWork("work-1", 4, version, { commandId: "A" });
-    const duplicate = {
-      kind: "duplicate_deduplicated", existing_command_id: "A", target_entity_id: "work-1", action_key: "work.rate",
-    };
-    const rejected = { kind: "command_rejected", command_id: "C", action_key: "work.rate" };
-    for (const [id, admission, facts] of [
-      ["B", "applied", [duplicate]], ["C", "applied", [rejected]], ["D", "busy", []],
-    ] as const) {
-      actions.setDispatchOverride(async () => ({
-        ...actions.handle.snapshot(), decisionJson: JSON.stringify({ admission, facts, view_revision: 2, pending_revision: 1 }),
-      }));
+    // Coordinator returns only the authoritative command map. An unadmitted
+    // command has no record and must not be replayed on restart.
+    actions.setDispatchOverride(async () => actions.handle.snapshot());
+    for (const id of ["B", "C", "D"]) {
       await client.rateWork("work-1", 4, version, { commandId: id });
       expect((await commandJournal.loadWorkspace("same")).map(x => x.command_id)).toEqual(["A"]);
     }
