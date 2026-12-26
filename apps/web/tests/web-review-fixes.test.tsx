@@ -1580,6 +1580,121 @@ describe("P1-6: MediaStage waits for genuine main-thread settle and reports hone
 // ---------------------------------------------------------------------------
 
 describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders blob URL, and revokes on retire", () => {
+  it("keeps a live URL across deserialized snapshots and discards a late generation once", async () => {
+    let registry = new WebAudioHandoffRegistry();
+    const loads: number[] = [];
+    const revoked: string[] = [];
+    const originalRevoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = (url) => revoked.push(url);
+    let finishSecond!: () => void;
+    let finishThird!: () => void;
+    const second = new Promise<void>((resolve) => {
+      finishSecond = resolve;
+    });
+    const third = new Promise<void>((resolve) => {
+      finishThird = resolve;
+    });
+    let resolutions = 0;
+    const resolveDirect = () => `blob:direct-${++resolutions}`;
+    const surface = (generation: number, playing = false, direct = false) => {
+      const target = {
+        session_id: "view",
+        query_generation: 1,
+        row_id: "row",
+        file_id: "file",
+        expected_hash: "a".repeat(64),
+        expected_size: 1024,
+        title: "Clip",
+        media_kind: "video" as const,
+      };
+      const ctx: MediaSurfaceRenderContext = {
+        snapshot: {
+          ...createInitialMediaStageSnapshot("pane"),
+          media_generation: generation,
+          current_target: target,
+          playback_state: { state: playing ? "playing" : "paused" },
+          playback_intent: playing ? "playing" : "paused",
+        },
+        target,
+        isActiveAudio: true,
+        effectiveMuted: false,
+        isPlaying: playing,
+        restorePendingPositionMs: null,
+        onObservePosition: () => {},
+        onObserveFrame: () => {},
+        onObserveError: () => {},
+        onRestorePositionSettled: () => {},
+      };
+      return (
+        <WebMediaSurface
+          ctx={ctx}
+          audioRegistry={registry}
+          {...(direct ? { resolveMediaUrl: resolveDirect } : {})}
+          loadMediaAsset={async (_, gen) => {
+            loads.push(gen);
+            if (gen === 2) await second;
+            if (gen === 3) await third;
+            const url = `blob:clip-${gen}`;
+            return { url, revoke: () => URL.revokeObjectURL(url) };
+          }}
+        />
+      );
+    };
+    const render = mountReact(surface(1));
+    try {
+      await act(async () => flushMicrotasks());
+      const video = registry.getElement("pane")!;
+      expect(video.getAttribute("src")).toBe("blob:clip-1");
+      let pauses = 0;
+      let plays = 0;
+      video.play = async () => {
+        plays++;
+      };
+      video.pause = () => {
+        pauses++;
+      };
+      for (const playing of [false, true, true]) {
+        await act(async () => render.rerender(surface(1, playing)));
+      }
+      expect(loads).toEqual([1]);
+      const previous = registry;
+      registry = new WebAudioHandoffRegistry();
+      await act(async () => render.rerender(surface(1, true)));
+      previous.retirePane("pane");
+      expect(registry.getElement("pane")).toBe(video);
+      expect(video.getAttribute("src")).toBe("blob:clip-1");
+      expect(plays).toBe(1);
+      expect(pauses).toBe(0);
+      expect(revoked).toEqual([]);
+
+      await act(async () => render.rerender(surface(2)));
+      expect(registry.getElement("pane")!.getAttribute("src")).toBeNull();
+      expect(revoked).toEqual(["blob:clip-1"]);
+      await act(async () => render.rerender(surface(2)));
+      await act(async () => render.rerender(surface(3, true)));
+      const nextVideo = registry.getElement("pane")!;
+      const played: (string | null)[] = [];
+      nextVideo.play = async () => {
+        played.push(nextVideo.getAttribute("src"));
+      };
+      await act(async () => finishThird());
+      expect(played).toEqual(["blob:clip-3"]);
+      await act(async () => finishSecond());
+      expect(loads).toEqual([1, 2, 3]);
+      expect(registry.getElement("pane")!.getAttribute("src")).toBe("blob:clip-3");
+      expect(revoked).toEqual(["blob:clip-1", "blob:clip-2"]);
+      await act(async () => render.rerender(surface(4, false, true)));
+      await act(async () => render.rerender(surface(4, false, true)));
+      expect(registry.getElement("pane")!.getAttribute("src")).toBe("blob:direct-1");
+      expect(loads).toEqual([1, 2, 3]);
+      render.unmount();
+      expect(revoked).toEqual(["blob:clip-1", "blob:clip-2", "blob:clip-3", "blob:direct-1"]);
+    } finally {
+      render.cleanup();
+      URL.revokeObjectURL = originalRevoke;
+    }
+  });
+
   it("reads real bytes via reserveResource/readAt/copyInto, sets playbackBridgeAvailable=true, and revokes blob URLs", async () => {
     const sampleBytes = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
     const counters = { reserveCalls: 0, finishCalls: 0, readCalls: 0, closeCalls: 0 };
@@ -1631,25 +1746,31 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
       onObserveError: () => {},
       onRestorePositionSettled: () => {},
     };
-    const render = mountReact(
+    const loadMediaAsset = async (paneId: string, gen: number) => {
+      const loaded = await client.loadMediaStageAsset(paneId, gen);
+      expect(loaded.bytes.byteLength).toBe(sampleBytes.byteLength);
+      const url = "blob:mock-real-video-1";
+      return { url, revoke: () => revokedUrls.push(url) };
+    };
+    const surface = (snapshot: MediaStageSnapshot) => (
       <WebMediaSurface
-        ctx={ctx}
+        ctx={{ ...ctx, snapshot, target: snapshot.current_target! }}
         audioRegistry={audioRegistry}
-        loadMediaAsset={async (paneId, gen) => {
-          const loaded = await client.loadMediaStageAsset(paneId, gen);
-          expect(loaded.bytes.byteLength).toBe(sampleBytes.byteLength);
-          const url = "blob:mock-real-video-1";
-          return {
-            url,
-            revoke: () => revokedUrls.push(url),
-          };
-        }}
-      />,
+        loadMediaAsset={loadMediaAsset}
+      />
     );
+    const render = mountReact(surface(ctx.snapshot));
     await act(async () => {
       await flushMicrotasks(12);
     });
     const videoEl = render.container.querySelector("video") as HTMLVideoElement | null;
+    expect(videoEl?.getAttribute("src")).toBe("blob:mock-real-video-1");
+
+    await act(async () => {
+      render.rerender(surface(structuredClone(ctx.snapshot)));
+    });
+    expect(counters.readCalls).toBe(3);
+    expect(revokedUrls).toEqual([]);
     expect(videoEl?.getAttribute("src")).toBe("blob:mock-real-video-1");
 
     audioRegistry.retirePane("pane-play");

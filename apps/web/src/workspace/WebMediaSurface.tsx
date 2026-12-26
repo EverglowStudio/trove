@@ -255,14 +255,35 @@ function readCurrentPositionMs(el: HTMLMediaElement): number {
   return Math.round(el.currentTime * 1000);
 }
 
-export function WebMediaSurface({
+export function WebMediaSurface(props: WebMediaSurfaceProps) {
+  const { snapshot, target } = props.ctx;
+  const { resolveMediaUrl } = props;
+  // A fresh Rust snapshot can describe the same source. Reset both the DOM and
+  // the pending asset together only when the source itself changes.
+  const sourceKey = JSON.stringify([
+    snapshot.pane_id,
+    snapshot.media_generation,
+    target.file_id,
+    target.expected_hash,
+    target.expected_size,
+    target.media_kind,
+  ]);
+  const directUrl = useMemo(
+    () => resolveMediaUrl?.(target) ?? null,
+    [resolveMediaUrl, sourceKey],
+  );
+  const key = `${sourceKey}:${directUrl ?? (props.loadMediaAsset ? "worker" : "empty")}`;
+  return <MediaSourceSurface key={key} {...props} directUrl={directUrl} />;
+}
+
+function MediaSourceSurface({
   ctx,
   audioRegistry,
-  resolveMediaUrl,
+  directUrl,
   loadMediaAsset,
   onOpenInStandaloneStage,
   onSurfaceRetired,
-}: WebMediaSurfaceProps) {
+}: WebMediaSurfaceProps & { readonly directUrl: string | null }) {
   const {
     snapshot,
     target,
@@ -279,9 +300,6 @@ export function WebMediaSurface({
   const paneId = snapshot.pane_id;
   const mediaGeneration = snapshot.media_generation;
   const mediaElRef = useRef<HTMLMediaElement | null>(null);
-  const lastBoundMediaElRef = useRef<HTMLMediaElement | null>(null);
-  const initializedElementsRef = useRef<WeakSet<HTMLMediaElement>>(new WeakSet());
-  const [elementVersion, setElementVersion] = useState(0);
   const restoreGuardRef = useRef<RestoreGuardState | null>(null);
   const lastExplicitSeekRef = useRef<string | null>(null);
   const callbacksRef = useRef({
@@ -299,111 +317,64 @@ export function WebMediaSurface({
     onSurfaceRetired,
   };
 
-  // P1-8: Stable callback ref (never inline!) tracking real DOM element replacements
-  // across `mediaGeneration` remounts WITHOUT triggering a redundant cleanup on initial mount.
   const setMediaElementRef = useCallback((node: HTMLMediaElement | null) => {
-    if (mediaElRef.current === node) return;
     mediaElRef.current = node;
-    if (node) {
-      if (!initializedElementsRef.current.has(node)) {
-        initializedElementsRef.current.add(node);
-        // Newly mounted media element always starts muted until `syncAudio` confirms ownership.
-        node.muted = true;
-      }
-      if (lastBoundMediaElRef.current !== null && lastBoundMediaElRef.current !== node) {
-        setElementVersion((prev) => prev + 1);
-      }
-      lastBoundMediaElRef.current = node;
-    }
+    if (node) node.muted = true;
   }, []);
 
-  const directUrl = useMemo(
-    () => (resolveMediaUrl ? resolveMediaUrl(target) : null),
-    [resolveMediaUrl, target],
-  );
-
-  // P1-7: Load real playable bytes from Rust `TroveUiMediaStage.activeMedia()` when no direct URL is supplied.
+  // Capture the opening request for this keyed source. Subsequent snapshots
+  // still drive playback, observations and standalone-stage input below.
+  const request = useRef({ loadMediaAsset, target });
   const [loadedAssetUrl, setLoadedAssetUrl] = useState<string | null>(null);
+  const retireAsset = useRef<() => void>(() => {});
   useEffect(() => {
-    if (directUrl || !loadMediaAsset) {
-      setLoadedAssetUrl(null);
-      return undefined;
+    let retired = false;
+    let handle: LoadedMediaAssetHandle | null = null;
+    const retire = () => {
+      if (retired) return;
+      retired = true;
+      if (handle) handle.revoke();
+      else if (directUrl?.startsWith("blob:")) URL.revokeObjectURL?.(directUrl);
+    };
+    retireAsset.current = retire;
+    const { loadMediaAsset, target } = request.current;
+    if (!directUrl && loadMediaAsset) {
+      void loadMediaAsset(paneId, mediaGeneration, target)
+        .then((asset) => {
+          if (retired) {
+            asset?.revoke();
+            return;
+          }
+          handle = asset;
+          setLoadedAssetUrl(asset?.url ?? null);
+        })
+        .catch(() => {
+          if (!retired) setLoadedAssetUrl(null);
+        });
     }
-
-    let cancelled = false;
-    let activeRevoke: (() => void) | null = null;
-    let unregisterRegistryCleanup: (() => void) | null = null;
-
-    const cleanupAsset = () => {
-      if (unregisterRegistryCleanup) {
-        unregisterRegistryCleanup();
-        unregisterRegistryCleanup = null;
-      }
-      if (activeRevoke) {
-        const fn = activeRevoke;
-        activeRevoke = null;
-        try {
-          fn();
-        } catch {
-          // Ignore revoke failure
-        }
-      }
-    };
-
-    void loadMediaAsset(paneId, mediaGeneration, target)
-      .then((asset) => {
-        if (cancelled) {
-          asset?.revoke();
-          return;
-        }
-        if (!asset) {
-          setLoadedAssetUrl(null);
-          return;
-        }
-        let revoked = false;
-        const safeRevoke = () => {
-          if (revoked) return;
-          revoked = true;
-          asset.revoke();
-        };
-        activeRevoke = safeRevoke;
-        unregisterRegistryCleanup = audioRegistry.registerAssetCleanup(paneId, safeRevoke);
-        setLoadedAssetUrl(asset.url);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setLoadedAssetUrl(null);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-      setLoadedAssetUrl(null);
-      cleanupAsset();
-    };
-  }, [
-    audioRegistry,
-    directUrl,
-    loadMediaAsset,
-    mediaGeneration,
-    paneId,
-    target.expected_hash,
-    target.file_id,
-    target,
-  ]);
+    return retire;
+  }, [directUrl, mediaGeneration, paneId]);
 
   const resolvedUrl = directUrl ?? loadedAssetUrl;
-
   const isTimeBasedMedia = target.media_kind === "video" || target.media_kind === "audio";
 
-  // 1. Register media element with audio handoff registry + deterministic teardown
-  //    on unmount or `(paneId, file_id, expected_hash, media_generation, elementVersion)` change.
+  // Registry replacement transfers ownership without pausing the live element.
+  useEffect(() => {
+    const el = mediaElRef.current;
+    if (el) audioRegistry.register(paneId, el);
+    const unregister = audioRegistry.registerAssetCleanup(paneId, retireAsset.current);
+    return () => {
+      unregister();
+      if (el) audioRegistry.unregister(paneId, el);
+    };
+  }, [audioRegistry, paneId]);
+
+  // 1. Attach media listeners and tear down the element with its source.
   useEffect(() => {
     if (!isTimeBasedMedia) return undefined;
     const el = mediaElRef.current;
     if (!el) return undefined;
 
-    audioRegistry.register(paneId, el);
     restoreGuardRef.current = null;
     lastExplicitSeekRef.current = null;
 
@@ -513,20 +484,11 @@ export function WebMediaSurface({
       } catch {
         // Ignore pause failure during teardown
       }
-      audioRegistry.unregister(paneId, el);
-      const srcAttr = el.getAttribute("src");
       el.removeAttribute("src");
       try {
         el.load();
       } catch {
         // Ignore load failure during teardown
-      }
-      if (srcAttr && srcAttr.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
-        try {
-          URL.revokeObjectURL(srcAttr);
-        } catch {
-          // Ignore revoke failure
-        }
       }
       callbacksRef.current.onSurfaceRetired?.({
         paneId,
@@ -535,8 +497,6 @@ export function WebMediaSurface({
       });
     };
   }, [
-    audioRegistry,
-    elementVersion,
     isTimeBasedMedia,
     mediaGeneration,
     paneId,
@@ -597,7 +557,6 @@ export function WebMediaSurface({
       }
     }
   }, [
-    elementVersion,
     isTimeBasedMedia,
     mediaGeneration,
     restorePendingPositionMs,
@@ -620,7 +579,6 @@ export function WebMediaSurface({
   }, [
     audioRegistry,
     effectiveMuted,
-    elementVersion,
     isActiveAudio,
     isTimeBasedMedia,
     mediaGeneration,
@@ -640,6 +598,7 @@ export function WebMediaSurface({
     if (!el) return;
 
     if (isPlaying) {
+      if (!resolvedUrl) return;
       if (restorePendingPositionMs !== null) {
         // Wait until restore seek finishes before playing from the restored timestamp.
         return;
@@ -662,16 +621,14 @@ export function WebMediaSurface({
       }
     }
   }, [
-    elementVersion,
     isPlaying,
+    resolvedUrl,
     isTimeBasedMedia,
     mediaGeneration,
     restorePendingPositionMs,
     target.expected_hash,
     target.file_id,
   ]);
-
-  const stageKey = `${paneId}:${target.file_id}:${target.expected_hash}:${mediaGeneration}`;
 
   if (target.media_kind === "video") {
     return (
@@ -686,7 +643,6 @@ export function WebMediaSurface({
         data-restore-pending-ms={restorePendingPositionMs !== null ? String(restorePendingPositionMs) : ""}
       >
         <video
-          key={stageKey}
           ref={setMediaElementRef}
           className="web-media-surface-video"
           data-testid="web-media-video-element"
@@ -725,7 +681,6 @@ export function WebMediaSurface({
         data-restore-pending-ms={restorePendingPositionMs !== null ? String(restorePendingPositionMs) : ""}
       >
         <audio
-          key={stageKey}
           ref={setMediaElementRef}
           data-testid="web-media-audio-element"
           data-pane-id={paneId}
@@ -751,7 +706,6 @@ export function WebMediaSurface({
     >
       {resolvedUrl ? (
         <img
-          key={stageKey}
           src={resolvedUrl}
           alt={target.title}
           className="web-media-surface-image"
