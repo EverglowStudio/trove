@@ -22,9 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     Item, ItemMutation, ItemProperties, ItemRef, Library,
     catalog::{
-        Assertion, ChangeSummaryBatchPacker, ChangeSummaryBudget, ChangeSummaryBudgetLimits,
-        EXTERNAL_ID_PROPERTY, ExternalId, Record, TAG_TYPE, WORK_TAG_RELATION, assertion_mutation,
-        facts, identity,
+        AUTHORED_RELATION, Assertion, ChangeSummaryBatchPacker, ChangeSummaryBudget,
+        ChangeSummaryBudgetLimits, EXTERNAL_ID_PROPERTY, ExternalId, PUBLIC_IDENTITY_TYPE, Record,
+        TAG_TYPE, WORK_TAG_RELATION, assertion_mutation, facts, identity,
         projection::{PlannedWorkMetadataPatch, WorkBodyPatch, WorkBodyVersion, WorkMetadataPatch},
         record_mutation,
     },
@@ -1598,6 +1598,7 @@ impl EnrichmentEngine {
             let batches = packer.finish();
             let mut aborted_remaining: Vec<String> = Vec::new();
 
+            let mut committed_authors = BTreeMap::new();
             for batch in batches {
                 if self.stop.is_cancelled() {
                     report.cancelled = true;
@@ -1611,7 +1612,8 @@ impl EnrichmentEngine {
                 }
                 let current_seq = batch_seq;
                 batch_seq += 1;
-                let flattened = batch.flattened_mutations();
+                let mut flattened = batch.flattened_mutations();
+                let pending_authors = coalesce_author_creates(&mut flattened, &committed_authors);
                 let payload =
                     serde_json::to_vec(&(&request.run_id, "lane-b", current_seq, &flattened))
                         .map_err(|_| Error::Schema)?;
@@ -1635,6 +1637,10 @@ impl EnrichmentEngine {
                 };
                 if !applied.receipt.applied || !applied.receipt.durable {
                     return Err(Error::Conflict);
+                }
+                for (key, temp) in pending_authors {
+                    let id = applied.created_items.get(&temp).ok_or(Error::Schema)?;
+                    committed_authors.insert(key, id.clone());
                 }
                 pinned_graph_ver = applied.state.applied_version;
                 report.lane_b_batches_committed += 1;
@@ -2382,6 +2388,53 @@ pub(crate) async fn append_tag_mutations(
         );
     }
     Ok(())
+}
+
+// Pack self-contained units first so rejected works cannot supply a temp ID.
+// Only coalesce new public identities by their full (namespace, value) key.
+// Each authored edge keeps its work, role and source.
+fn coalesce_author_creates(
+    mutations: &mut Vec<ItemMutation>,
+    committed: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut pending = BTreeMap::<String, String>::new();
+    let mut redirects = BTreeMap::new();
+    mutations.retain_mut(|mutation| {
+        match mutation {
+            ItemMutation::Create {
+                temp_id,
+                types,
+                properties,
+                ..
+            } if types.iter().any(|ty| ty == PUBLIC_IDENTITY_TYPE) => {
+                let Some(key) = properties.get(EXTERNAL_ID_PROPERTY).and_then(Value::as_str) else {
+                    return true;
+                };
+                let target = if let Some(id) = committed.get(key) {
+                    ItemRef::Id(id.clone())
+                } else if let Some(temp) = pending.get(key) {
+                    ItemRef::Temp(temp.clone())
+                } else {
+                    pending.insert(key.to_owned(), temp_id.clone());
+                    return true;
+                };
+                redirects.insert(temp_id.clone(), target);
+                return false;
+            }
+            ItemMutation::Link {
+                relation, parent, ..
+            } if relation == AUTHORED_RELATION => {
+                if let ItemRef::Temp(temp) = parent
+                    && let Some(target) = redirects.get(temp)
+                {
+                    *parent = target.clone();
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    pending
 }
 
 pub(crate) async fn append_author_mutations(
