@@ -66,6 +66,88 @@ async fn foreground_catalog_work_stays_off_the_swift_polling_stack() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_batch_allows_pane_retirement_before_binding_its_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = TroveLibrary::initialize_local(
+        dir.path().join("host").display().to_string(),
+        "default".into(),
+    )
+    .await
+    .unwrap();
+    let app = TroveUiApp::from_library(library.clone(), "phone".into(), None).unwrap();
+    let coordinator = app.open_coordinator(None, None).unwrap();
+    let reconcile = || async {
+        let summary = coordinator.reconcile_panes_json().await.unwrap();
+        serde_json::from_str::<serde_json::Value>(&summary).unwrap()
+    };
+    let add_tab = |tab: &'static str, view: &'static str| {
+        coordinator.dispatch_workspace_json(
+            serde_json::json!({
+                "kind": "add_view_tab", "tab_id": tab, "view_id": view,
+                "title": view, "layout": "list", "select": true
+            })
+            .to_string(),
+        )
+    };
+    reconcile().await;
+    add_tab("outgoing", "native").await.unwrap();
+    let previous = reconcile().await["spawned_view_panes"][0].clone();
+    assert!(previous.is_string());
+    add_tab("batch:run-1", "batch:run-1").await.unwrap();
+    coordinator
+        .dispatch_workspace_json(r#"{"kind":"close_tab","tab_id":"outgoing"}"#.into())
+        .await
+        .unwrap();
+    let summary = reconcile().await;
+    assert_eq!(summary["retired_view_panes"], serde_json::json!([previous]));
+    let pane = summary["spawned_view_panes"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let snapshot = |value: &str| serde_json::from_str::<serde_json::Value>(value).unwrap();
+    let initial = snapshot(&coordinator.view_snapshot_json(pane.clone()).unwrap());
+    assert_eq!(initial["view_id"], "batch:run-1");
+    assert!(initial["batch_context"].is_null());
+    assert_eq!(initial["rows"], serde_json::json!([]));
+    let page = coordinator
+        .dispatch_view_json(
+            pane.clone(),
+            r#"{"kind":"request_page","direction":{"direction":"initial"}}"#.into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot(&page)["generation"], initial["generation"]);
+    let work = "00000000-0000-4000-8000-000000000001";
+    for run in ["other", "run-1"] {
+        let state = coordinator
+            .dispatch_view_json(
+                pane.clone(),
+                serde_json::json!({
+                    "kind": "set_batch_context",
+                    "context": {"run_command_id": run, "work_ids": [work, work], "has_pending_sync": false}
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let bound = snapshot(&state);
+        if run == "other" {
+            assert!(bound["batch_context"].is_null());
+            assert_eq!(bound["generation"], initial["generation"]);
+        } else {
+            assert_eq!(
+                bound["batch_context"]["work_ids"],
+                serde_json::json!([work])
+            );
+            assert_ne!(bound["generation"], initial["generation"]);
+        }
+    }
+    assert!(coordinator.close().await.clean);
+    assert!(app.close().await.clean);
+    assert!(library.close().await.media_drained);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_grant_survives_reopen_without_network() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("host").display().to_string();

@@ -7741,6 +7741,32 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
 }
 
 #[test]
+fn pending_batch_never_queries_unrelated_works() {
+    let mut store = Store::new(ViewSession::pending_batch("session", "run-1"));
+    let first = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Initial,
+    });
+    assert!(first.step.effects.is_empty());
+    assert!(first.view.rows.is_empty());
+    let bind = |run: &str, works: &[&str]| ViewIntent::SetBatchContext {
+        context: Some(trove_ui::BatchViewOpenContext {
+            run_command_id: run.into(),
+            work_ids: works.iter().map(|id| (*id).to_owned()).collect(),
+            ..Default::default()
+        }),
+    };
+    assert!(store.send(bind("run-2", &["w2"])).step.effects.is_empty());
+    assert!(store.send(bind("run-1", &[])).step.effects.is_empty());
+    let applied = store.send(bind("run-1", &["w1", "w3", "w1"]));
+    let expected = build_batch_works_view_spec("run-1", &["w1".into(), "w3".into()]).unwrap();
+    assert_eq!(applied.view.batch_context.unwrap().work_ids, ["w1", "w3"]);
+    assert!(applied.step.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Run { work: ViewWork::QueryPage { spec, .. }, .. } if **spec == expected
+    )));
+}
+
+#[test]
 fn batch_works_view_spec_chunks_large_work_id_lists_validly() {
     assert!(build_batch_works_view_spec("run-1", &[]).is_err());
     assert!(build_batch_works_view_spec("   ", &["w-1".into()]).is_err());

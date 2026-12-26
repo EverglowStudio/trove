@@ -44,8 +44,8 @@ use trove_ui::{
     MediaStageReply, MediaStageSession, MediaStageWork, PaneId, PaneKind, ResourceBudget,
     ThumbnailDerivationKind, ThumbnailIntent, ThumbnailPixelTier, ThumbnailReply,
     ThumbnailWindowSession, ThumbnailWork, TroveUiCoordinator, UiError, UiErrorCode, ViewIntent,
-    ViewReply, ViewSession, ViewWork, WorkspaceIntent, WorkspaceReply, WorkspaceSession,
-    WorkspaceSnapshot, WorkspaceWork, canonical_category_for_action_key,
+    ViewReference, ViewReply, ViewSession, ViewWork, WorkspaceIntent, WorkspaceReply,
+    WorkspaceSession, WorkspaceSnapshot, WorkspaceWork, canonical_category_for_action_key,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, execute_connection_work, execute_inspector_work,
         execute_view_work,
@@ -429,10 +429,7 @@ impl TroveUiCoordinatorHandle {
 
     fn spawn_view_engine(
         &self,
-        session_id: &str,
-        view_id: String,
-        spec: ViewSpec,
-        definition_version: Option<ItemVersion>,
+        initial: ViewSession,
     ) -> Result<Arc<Engine<ViewSession>>, trove_ui::UiError> {
         let events = NonZeroUsize::new(COORD_EVENT_CAPACITY).unwrap();
         let clock = MonotonicClock::default();
@@ -440,8 +437,7 @@ impl TroveUiCoordinatorHandle {
         let lib = self.core_library.clone();
         let app_coord = self.app_coordinator.clone();
         let read_only = self.app_coordinator.read_only_ceiling();
-        let initial = ViewSession::new(session_id.to_owned(), view_id, spec)
-            .with_definition_version(definition_version)
+        let initial = initial
             .with_read_only_ceiling(read_only)
             .with_write_views(self.app_coordinator.can_write_views() && !read_only);
         let engine = Engine::builder(initial)
@@ -1263,10 +1259,17 @@ impl TroveUiCoordinatorHandle {
             .ok_or(UiFfiError::Closed)?
             .view;
         let mut view_refs: BTreeMap<PaneId, String> = BTreeMap::new();
+        let mut pending_batches = BTreeMap::new();
         for tab in ws.tabs.values() {
             tab.root.for_each_pane(&mut |pane| {
                 if let PaneKind::View(view) = &pane.kind {
-                    view_refs.insert(pane.pane_id.clone(), view.context.view_id.clone());
+                    if let Ok(ViewReference::Batch { run_command_id }) =
+                        view.context.view_reference()
+                    {
+                        pending_batches.insert(pane.pane_id.clone(), run_command_id);
+                    } else {
+                        view_refs.insert(pane.pane_id.clone(), view.context.view_id.clone());
+                    }
                 }
             });
         }
@@ -1294,6 +1297,10 @@ impl TroveUiCoordinatorHandle {
             .inner
             .reconcile_panes(
                 |pane_id, session_id| {
+                    if let Some(run_id) = pending_batches.remove(pane_id) {
+                        return self
+                            .spawn_view_engine(ViewSession::pending_batch(session_id, &run_id));
+                    }
                     let (view_id, spec, version) =
                         resolved_specs.remove(pane_id).unwrap_or_else(|| {
                             (
@@ -1302,7 +1309,10 @@ impl TroveUiCoordinatorHandle {
                                 None,
                             )
                         });
-                    self.spawn_view_engine(session_id, view_id, spec, version)
+                    self.spawn_view_engine(
+                        ViewSession::new(session_id, view_id, spec)
+                            .with_definition_version(version),
+                    )
                 },
                 |pane_id| self.spawn_media_engine(pane_id),
                 |_pane_id| self.spawn_inspector_engine(),

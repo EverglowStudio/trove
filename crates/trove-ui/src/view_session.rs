@@ -344,6 +344,12 @@ pub fn build_batch_works_view_spec(
     } else {
         AppPredicate::any(chunks)
     };
+    let spec = batch_works_spec(trimmed_run, Some(predicate));
+    validate_view_spec(&spec).map_err(|err| UiError::invalid_argument(err.to_string()))?;
+    Ok(spec)
+}
+
+fn batch_works_spec(trimmed_run: &str, predicate: Option<AppPredicate>) -> ViewSpec {
     let clean_run: String = trimmed_run
         .chars()
         .filter(|ch| !ch.is_control())
@@ -354,12 +360,12 @@ pub fn build_batch_works_view_spec(
     } else {
         format!("Imported Works ({clean_run})")
     };
-    let spec = ViewSpec {
+    ViewSpec {
         version: VIEW_SPEC_VERSION,
         name,
         source: ViewSource::Works,
         query: AppViewQuery {
-            predicate: Some(predicate),
+            predicate,
             groups: Vec::new(),
             orders: vec![ScopedOrder::field(
                 Vec::<String>::new(),
@@ -391,9 +397,7 @@ pub fn build_batch_works_view_spec(
             ViewActionSpec::new("work.rate", ActionScope::Row),
         ],
         mount: None,
-    };
-    validate_view_spec(&spec).map_err(|err| UiError::invalid_argument(err.to_string()))?;
-    Ok(spec)
+    }
 }
 
 fn deserialize_opt_anchor_row_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -2064,6 +2068,18 @@ pub struct ViewSession {
 }
 
 impl ViewSession {
+    /// The workspace allocates a session before the host can submit this run's
+    /// selected works. Until then the pane has a layout but cannot issue reads.
+    pub fn pending_batch(session_id: &str, run_id: &str) -> Self {
+        let mut session = Self::new(
+            session_id,
+            format!("batch:{run_id}"),
+            batch_works_spec(run_id, None),
+        );
+        session.phase = ViewPhase::Empty;
+        session
+    }
+
     pub fn new(session_id: impl Into<String>, view_id: impl Into<String>, spec: ViewSpec) -> Self {
         let layout = spec.presentation.layout;
         let restored_path = match &spec.source {
@@ -3085,6 +3101,19 @@ impl Feature for ViewSession {
         if self.closed {
             return;
         }
+        if self.batch_context.is_none()
+            && self.view_id.starts_with("batch:")
+            && let Input::Send(intent) = input
+            && !matches!(
+                intent,
+                ViewIntent::SetBatchContext { .. }
+                    | ViewIntent::SetReadOnlyCeiling { .. }
+                    | ViewIntent::SetWriteAuthorization { .. }
+                    | ViewIntent::Close
+            )
+        {
+            return;
+        }
         match input {
             Input::Send(intent) => match intent {
                 ViewIntent::ChangeQuery {
@@ -3826,8 +3855,32 @@ impl Feature for ViewSession {
                     );
                 }
                 ViewIntent::SetBatchContext { context } => {
-                    self.batch_context = context.clone();
-                    self.revision = self.revision.saturating_add(1);
+                    if let Some(run_id) = self.view_id.strip_prefix("batch:") {
+                        let Some(ctx) = context.as_ref().filter(|ctx| ctx.run_command_id == run_id)
+                        else {
+                            return;
+                        };
+                        match build_batch_view_context(
+                            run_id,
+                            &ctx.work_ids,
+                            &ctx.batch_member_ids,
+                            &ctx.pending_sync_file_ids,
+                        ) {
+                            Ok((spec, context)) => {
+                                self.batch_context = Some(context);
+                                self.spec = spec;
+                                self.query_override = None;
+                                self.dispatch_primary_query(PageRequestDirection::Initial, cx);
+                            }
+                            Err(error) => {
+                                self.phase = ViewPhase::Error { error };
+                                self.revision = self.revision.saturating_add(1);
+                            }
+                        }
+                    } else {
+                        self.batch_context = context.clone();
+                        self.revision = self.revision.saturating_add(1);
+                    }
                 }
                 ViewIntent::SetReadOnlyCeiling { read_only } => {
                     self.read_only_ceiling = *read_only;
