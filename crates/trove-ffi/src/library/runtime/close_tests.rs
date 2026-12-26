@@ -156,6 +156,44 @@ async fn omitted_only_projection_is_failure_and_wait_failure_leaves_report_uncla
 }
 
 #[tokio::test]
+async fn startup_reloads_a_retired_first_query_but_never_reopens_a_closed_library() {
+    let root = tempfile::tempdir().unwrap();
+    let library = crate::TroveLibrary::initialize_local(
+        root.path().join("library").to_string_lossy().into_owned(),
+        "startup".into(),
+    )
+    .await
+    .unwrap();
+    let runtime = &library.inner;
+    let shared = &runtime.shared;
+    let mut stamp = runtime.core_library().0.state().await.unwrap();
+    shared
+        .dispatch(
+            &mut shared.lock(),
+            Input::Send(Intent::Changed(stamp.clone())),
+        )
+        .unwrap();
+    // Inject the watch event after admission, before the current-thread worker can read.
+    let mut opening = Box::pin(runtime.initial_refresh());
+    assert!(futures::poll!(&mut opening).is_pending());
+    stamp.change_head += 1;
+    {
+        let mut state = shared.lock();
+        let first = state.directory().page.revision;
+        assert!(!state.directory.pending().is_empty());
+        shared
+            .dispatch(&mut state, Input::Send(Intent::Changed(stamp)))
+            .unwrap();
+        assert!(state.directory.pending().is_empty());
+        assert_eq!(state.directory().page.revision, first);
+    }
+    opening.await.unwrap();
+    shared.lock().directory().ready().unwrap();
+    assert!(library.close().await.first_error.is_none());
+    assert_eq!(runtime.initial_refresh().await, Err(LibraryError::Closed));
+}
+
+#[tokio::test]
 async fn a_second_source_change_wakes_active_consumers_even_when_the_view_stays_pending() {
     let shared = Shared::new(ItemSpaceKey {
         app_id: "trove".into(),

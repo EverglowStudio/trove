@@ -327,9 +327,9 @@ pub(super) async fn assemble(
             expected_pairing,
         }),
     );
-    if let Err(error) = inner.refresh().await {
-        inner.close().await;
-        return Err(error);
+    if let Err(error) = inner.initial_refresh().await {
+        let report = inner.close().await;
+        return Err(report.first_error.unwrap_or(error));
     }
     Ok(Arc::new(TroveLibrary { inner }))
 }

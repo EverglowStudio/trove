@@ -753,6 +753,20 @@ impl Runtime {
     pub async fn refresh(&self) -> Result<()> {
         self.page(Navigation::Refresh).await
     }
+    #[cfg(unix)]
+    pub(super) async fn initial_refresh(&self) -> Result<()> {
+        // Before publication there is no user navigation to supersede. An
+        // arriving Item batch can retire the first query or change its stamp
+        // between reads. Reissue a bounded number of fully authorized reads.
+        for _ in 0..2 {
+            match self.refresh().await {
+                Err(LibraryError::Cancelled | LibraryError::NotReady) if !self.is_closed() => {}
+                result => return result,
+            }
+        }
+        self.refresh().await
+    }
+
     pub async fn next_page(&self) -> Result<()> {
         self.page(Navigation::Next).await
     }

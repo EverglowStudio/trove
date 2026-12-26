@@ -150,23 +150,7 @@ pub async fn connect_daemon(
                 grant: Mutex::new(grant),
             }),
         );
-        let mut refresh_err = None;
-        for _ in 0..3 {
-            match inner.refresh().await {
-                Ok(()) => {
-                    refresh_err = None;
-                    break;
-                }
-                Err(error @ (LibraryError::NotReady | LibraryError::Cancelled)) => {
-                    refresh_err = Some(error);
-                }
-                Err(error) => {
-                    refresh_err = Some(error);
-                    break;
-                }
-            }
-        }
-        if let Some(error) = refresh_err {
+        if let Err(error) = inner.initial_refresh().await {
             let report = inner.close().await;
             return Err(report.first_error.unwrap_or(error));
         }
