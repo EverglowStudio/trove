@@ -287,6 +287,24 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
     .unwrap();
     let lib_a = Library::local(owner_a.clone(), "medias");
     let lib_b = Library::local(owner_b.clone(), "medias");
+    // Poll the two independent phases as siblings so the debug build does
+    // not retain the entire checkpoint poll frame during Catalog transactions.
+    let (pair, stop, server) = serve(&owner_a, &lib_a).await;
+    let binding = scenario(|| sync_checkpoints(&lib_a, &lib_b, &owner_b, pair)).await;
+    scenario(|| sync_catalog(&lib_a, &lib_b, binding)).await;
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    drop((lib_a, lib_b));
+    owner_b.close().await.unwrap();
+    owner_a.close().await.unwrap();
+}
+
+async fn sync_checkpoints(
+    lib_a: &Library,
+    lib_b: &Library,
+    owner_b: &std::sync::Arc<Owner>,
+    mut pair: weft_core::proto::weft::items::v1::PairRequest,
+) -> trove_core::library::media::MediaBinding {
     let a = lib_a.media();
     let b = lib_b.media();
     a.initialize().await.unwrap();
@@ -294,10 +312,9 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
     let clip = &binding.clip_id;
     let phone = a.start(clip, "phone", Resume).await.unwrap();
     a.save(&phone, 1, 60000, false).await.unwrap();
-    let (mut pair, stop, server) = serve(&owner_a, &lib_a).await;
     owner_b.item_pair(pair.clone()).await.unwrap();
 
-    converge(&lib_a, &lib_b).await;
+    converge(lib_a, lib_b).await;
     pair.enabled = false;
     owner_b.item_pair(pair.clone()).await.unwrap();
     a.set_favorite(&binding.work_id, true).await.unwrap();
@@ -311,7 +328,7 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
     assert_eq!(b.resume(clip).await.unwrap().len(), 1);
     pair.enabled = true;
     owner_b.item_pair(pair.clone()).await.unwrap();
-    converge(&lib_a, &lib_b).await;
+    converge(lib_a, lib_b).await;
     let heads = a.resume(clip).await.unwrap();
     assert_eq!(heads, b.resume(clip).await.unwrap());
     assert_eq!(heads.len(), 2);
@@ -343,24 +360,18 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
     assert!(a.save(&mac, 2, 84000, false).await.unwrap());
     pair.enabled = true;
     owner_b.item_pair(pair.clone()).await.unwrap();
-    converge(&lib_a, &lib_b).await;
+    converge(lib_a, lib_b).await;
     assert_eq!(a.resume(clip).await.unwrap(), [selected]);
     assert!(!a.save(&mac, 3, 99000, false).await.unwrap());
     assert!(!b.save(&tablet, 5, 100000, true).await.unwrap());
     assert!(b.is_favorite(&binding.work_id).await.unwrap());
     b.set_favorite(&binding.work_id, false).await.unwrap();
-    converge(&lib_a, &lib_b).await;
+    converge(lib_a, lib_b).await;
     assert!(!a.is_favorite(&binding.work_id).await.unwrap());
     a.set_favorite(&binding.work_id, true).await.unwrap();
-    converge(&lib_a, &lib_b).await;
+    converge(lib_a, lib_b).await;
     assert!(b.is_favorite(&binding.work_id).await.unwrap());
-
-    scenario(|| sync_catalog(&lib_a, &lib_b, binding)).await;
-    stop.cancel();
-    server.await.unwrap().unwrap();
-    drop((lib_a, lib_b));
-    owner_b.close().await.unwrap();
-    owner_a.close().await.unwrap();
+    binding
 }
 
 async fn sync_catalog(
