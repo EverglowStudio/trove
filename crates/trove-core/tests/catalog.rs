@@ -87,14 +87,14 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let catalog = library.catalog();
     let initialized = catalog.initialize().await.unwrap();
     // The receipt preserves the 82 base Catalog v4 IDs. The state also includes
-    // five directory, subscription and enrichment declarations, 40 similarity
+    // ten directory, subscription and enrichment declarations, 40 similarity
     // declarations and three work reference properties.
     assert_eq!(initialized.created_items.len(), 82);
     assert_eq!(
         initialized.created_items,
         schema().created_items(library.space()).unwrap()
     );
-    assert_eq!(initialized.state.item_count, 130);
+    assert_eq!(initialized.state.item_count, 135);
     assert!(schema::similarity_schema_installed(&library).await.unwrap());
     let registered_types = library
         .query(
@@ -104,7 +104,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         )
         .await
         .unwrap();
-    assert_eq!(registered_types.entries.len(), 16);
+    assert_eq!(registered_types.entries.len(), 17);
     assert!(!registered_types.has_more);
     let mut type_names = std::collections::BTreeSet::new();
     for entry in registered_types.entries {
@@ -122,6 +122,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             AUTHOR_TYPE,
             COLLECTION_TYPE,
             SUBSCRIPTION_TYPE,
+            "trove:media_metadata_revision",
             WORK_TYPE,
             WORK_BODY_TYPE,
             ARTIFACT_TYPE,
@@ -161,6 +162,9 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
                     | facts::BODY_FORMAT_PROPERTY
                     | facts::USER_NOTE_PROPERTY
                     | facts::LOCKED_FIELDS_PROPERTY
+                    | "trove:media_title_origin"
+                    | "trove:media_summary_origin"
+                    | "trove:media_metadata_changes"
                     | facts::MOVED_FROM_BINDINGS_PROPERTY
                     | facts::MEDIA_VPDQ_SUMMARY
                     | facts::SIM_OVERLAP_MS
@@ -172,14 +176,20 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         );
         if matches!(
             definition.name.as_str(),
-            SUBSCRIPTION_CONFIG_PROPERTY | projection::WORK_REFERENCES_PROPERTY
+            SUBSCRIPTION_CONFIG_PROPERTY
+                | projection::WORK_REFERENCES_PROPERTY
+                | "trove:media_title_origin"
+                | "trove:media_summary_origin"
         ) {
             assert_eq!(definition.value_type, ItemSchemaValueType::Object);
             assert_eq!(definition.cardinality, ItemSchemaCardinality::One);
         }
         if matches!(
             definition.name.as_str(),
-            projection::PENDING_REPLY_PROPERTY | projection::PENDING_QUOTE_PROPERTY
+            projection::PENDING_REPLY_PROPERTY
+                | projection::PENDING_QUOTE_PROPERTY
+                | "trove:media_metadata_changes"
+                | "trove:media_metadata_command"
         ) {
             assert_eq!(definition.value_type, ItemSchemaValueType::String);
             assert_eq!(definition.cardinality, ItemSchemaCardinality::One);
@@ -212,6 +222,10 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         [
             EXTERNAL_ID_PROPERTY,
             SUBSCRIPTION_CONFIG_PROPERTY,
+            "trove:media_title_origin",
+            "trove:media_summary_origin",
+            "trove:media_metadata_command",
+            "trove:media_metadata_changes",
             SOURCE_PROPERTY,
             CONFIRMED_PROPERTY,
             ROLE_PROPERTY,
