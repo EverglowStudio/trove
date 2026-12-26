@@ -25,7 +25,8 @@ class WebBindings(unittest.TestCase):
                             target=dict(name="trove_ffi", crate_types=["lib", "cdylib", "staticlib"]),
                             features=["ui-smoke"], filenames=["other.rlib", str(self.library)])
         self.enterContext(patch.object(apple_sources, "ROOT", root))
-        self.enterContext(patch.multiple(web, ROOT=root, RECEIPT=root / "receipt.json", SMOKE=True))
+        self.enterContext(patch.multiple(web, ROOT=root, RECEIPT=root / "receipt.json", SMOKE=True,
+                                         PACKAGE=root / "target/bindings/ui-smoke-wasm"))
         self.enterContext(patch.object(web, "sources", return_value={
             "cargo_target_directory": str(root / "target"), "generator_manifest": "manifest"}))
         self.enterContext(patch.object(web, "build_generator", return_value="weft-bindgen"))
@@ -88,6 +89,7 @@ class WebBindings(unittest.TestCase):
     def test_regular_web(self):
         with patch.object(web, "SMOKE", False):
             command = self.build()
+        self.assertEqual(self.generator.call_args.args[2]["WEFT_CARGO_CONSUMER_TARGET"], str(web.PACKAGE.parent))
         self.cargo.assert_not_called()
         self.assertEqual(command[1:5], ["artifacts", "build", "--plan-json", "--release"])
         self.assertNotIn("--library-path", command)

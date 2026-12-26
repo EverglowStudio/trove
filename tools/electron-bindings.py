@@ -579,7 +579,8 @@ def build(args: argparse.Namespace) -> None:
                 "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"),
                 "CARGO_INCREMENTAL": "0",
                 "WEFT_CARGO_CONSUMER_ROOT": str(ROOT),
-                "WEFT_CARGO_CONSUMER_TARGET": str(target),
+                # The generated workspace is staged next to PACKAGE, even with a custom cache.
+                "WEFT_CARGO_CONSUMER_TARGET": str(PACKAGE.parent),
             }
             if args.offline:
                 env["CARGO_NET_OFFLINE"] = "true"

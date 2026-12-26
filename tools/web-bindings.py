@@ -168,7 +168,7 @@ def build(args: argparse.Namespace) -> None:
     write(evidence / "sources.json", origin)
     target = owned_target(args.target_dir or origin["cargo_target_directory"])
     env = {**os.environ, "CARGO_TARGET_DIR": str(target), "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_INCREMENTAL": "0"}
-    env.update(WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=str(target))
+    env.update(WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=str(PACKAGE.parent))
     if args.offline:
         env["CARGO_NET_OFFLINE"] = "true"
     generator = build_generator(origin, env)

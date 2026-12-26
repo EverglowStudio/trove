@@ -502,6 +502,7 @@ class ElectronBindingsTests(unittest.TestCase):
         def fake_run_build(argv: list[str], evidence: Path, env: dict[str, str]) -> None:
             captured_argv.extend(argv)
             self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+            self.assertEqual(env["WEFT_CARGO_CONSUMER_TARGET"], str(self.package.parent))
             populate_generated_package(self.package)
             electron_bindings.write(evidence / "bindings.json", {"argv": argv, "exit_code": 0})
 
